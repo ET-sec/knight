@@ -647,7 +647,7 @@ jobs:
       # this job installs Knight's dependencies by hash and not Knight itself, so the knight command on the path is a
       # two line launcher for python -m knight.cli, and the install's CI form puts src on PYTHONPATH for it; the anchor
       # goes in with admin mode off; and --accept-lock consents to the lock hash the marker step above wrote. The step
-      # sets no KNIGHT_LAB_TESTS, so the live test step stays the job's one, and it reads no secret. It reads no event
+      # sets no live test marker, so the live test step stays the job's one, and it reads no secret. It reads no event
       # either: CI mode refuses a fork's change (src/knight/ci.py event_refusal), so on a fork's pull request
       # --accept-lock refuses and this step fails the lab check; it is never skipped.
       # This job needs no other, so the step runs scripts/check_quickstart.py first and fails on a guide it refuses
@@ -677,10 +677,11 @@ jobs:
 
   # The second lab job: it runs the M5 live tests, and for now the existing live modules
   # no doc ties to the lab job, so the required lab job stays under its minute budget. check_lab_list
-  # holds this job to lab's whole step list, in order and step for step, differing only in the
-  # live step's name and module list, the capture artifact's name, and the lab-only gVisor runtime tests it omits;
-  # its one live step is an exact pytest form, and the live test switch may appear in no other step, job or file. So a
-  # change cannot keep every name in place and still move the witness off the tests or switch them off.
+  # holds this job to the pinned LAB_STEPS constant in scripts/check_repo.py, step for step and in
+  # order, less the lab-only gVisor runtime tests it omits, and holds lab itself to the same constant, so the same edit
+  # to both jobs is refused; the only differences allowed are this live step's name and module list and the capture
+  # artifact's name. The live step is an exact pytest form, and the live test switch may appear in no other step, job
+  # or file. So a change cannot keep every name in place and still move the witness off the tests or switch them off.
   lab-2:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -797,6 +798,7 @@ jobs:
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
+          KNIGHT_EXPECT_LAB_IPV6: "1"
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -rs tests/test_audit.py

@@ -16,10 +16,10 @@ the repository's own .github, called here as they are, so they have one source:
 - scripts/facts.py other_workflow_errors: no other workflow takes a required check's name, writes checks or
   statuses, or leaves its permissions unset;
 - check_workflows: every action is pinned to a commit;
-- check_lab_list: a lab job is one allowed shape (keys runs-on, timeout-minutes and steps; a live step of the exact
-  pytest form; KNIGHT_LAB_TESTS found by name only in that step's env across all of .github/; every lab-<n> holds
-  lab's whole step list in order, differing only in the live step's name and modules, the capture artifact name and
-  the lab-only steps it omits), and over that every marked module is on exactly one lab job's list, none a non-live
+- check_lab_list: a lab job is one pinned shape (lab equals the LAB_STEPS constant step for step, every lab-<n> equals
+  it less the lab-only steps it omits, the lab jobs are exactly LAB_JOB_NAMES, the runner and timeout are pinned by
+  value, the live step is the exact pytest form, and KNIGHT_LAB_TESTS is found by name only in a lab job's live step
+  env across all of .github/), and over that every marked module is on exactly one lab job's list, none a non-live
   module;
 - check_test_hooks: no Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result;
 - check_opa_versions: every setup-opa step installs the OPA version src/knight/opa.py pins;

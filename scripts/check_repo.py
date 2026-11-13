@@ -1250,7 +1250,6 @@ def _lab_live_steps(job: dict) -> list[dict]:
 # the one way a lab-N job may differ from lab. Anything else is refused, so a change cannot keep every name in place
 # and still switch the live tests off, run a listed module as a no-op, or move the witness off the tests.
 LAB_JOB_KEYS = frozenset({"runs-on", "timeout-minutes", "steps"})
-LIVE_STEP_KEYS = frozenset({"name", "env", "run"})
 # The live step runs exactly pytest over tracked test modules: `python -m pytest -q -rs`, then one or more tests/
 # module paths, then `--durations=N`, and nothing else. No -k, --deselect, --ignore, --collect-only, shell operator,
 # comment or echo can ride along, so every listed module runs.
@@ -1259,7 +1258,134 @@ LIVE_RUN = re.compile(r"python -m pytest -q -rs(?P<mods>(?: tests/[A-Za-z0-9_./-
 # lab whole and in order.
 LAB_ONLY_STEPS = {
     "gVisor runtime tests": "the gVisor runtime tests (tests/test_runsc.py under KNIGHT_RUNSC_TESTS) run in lab only",
+    "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan": "the quickstart step (scripts/check_quickstart.py then the guide's commands through the first lab scan) runs in lab only",
 }
+
+
+# The pinned lab job, as SHARD_SETUP pins the shard jobs: LAB_STEPS is the lab job's whole step list with _lab_normalize
+# applied (action SHAs, the OPA/Python versions and the gVisor release and checksum nulled, so a Dependabot bump passes;
+# the live step's own name and run and the capture artifact name nulled, the lab-N named differences). check_lab_list
+# holds lab equal to it and every lab-<n> to it less the lab-only steps. A deliberate lab step change updates these
+# values in the same change and takes the three-PR path (docs/maintenance.md), as a shard change updates SHARD_SETUP.
+LAB_RUN_2 = 'want="$(grep -oE \'"opa_linux_amd64": "[0-9a-f]{64}"\' src/knight/opa.py | cut -d\'"\' -f4)"\ntest "$(printf \'%s\\n\' "$want" | grep -cE \'^[0-9a-f]{64}$\')" -eq 1\necho "$want  $(command -v opa)" | sha256sum --check --strict -\n'
+
+LAB_RUN_5 = 'set -euo pipefail\nhash="$(python -m knight.cli tools lock-hash)"\nif ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then\n  echo "knight tools lock-hash printed no lock hash, so no marker is written"\n  exit 1\nfi\nsudo install -d -m 0755 -o root -g root /etc/knight\nprintf \'%s\\n\' "$hash" | sudo tee /etc/knight/ci-runner >/dev/null\nsudo chmod 0644 /etc/knight/ci-runner\nsudo chown root:root /etc/knight/ci-runner\necho "CI runner marker written for lock hash ${hash}"\n'
+
+LAB_RUN_6 = 'curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"\necho "${SHA256}  gvisor.tar.bz2" | sha256sum -c -\n# runsc and its sidecars from the pinned archive; never an unpinned download.\nsudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin\nsudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap\nsudo systemctl restart docker\nrm -f gvisor.tar.bz2\n'
+
+LAB_RUN_7 = 'set -euo pipefail\n# Whether a route on the runner already touches the range: every address or prefix on any route line counts.\ntaken() {\nip -4 route show | python -c \'\nimport ipaddress, sys\nwant = ipaddress.ip_network(sys.argv[1])\nseen = []\nfor line in sys.stdin:\n    for word in line.split():\n        try:\n            seen.append(ipaddress.ip_network(word))\n        except ValueError:\n            pass\nsys.exit(0 if any(net.overlaps(want) for net in seen) else 1)\n\' "$1"\n}\nfor _ in $(seq 1 20); do\n  base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"\n  if ! taken "$base"; then break; fi\n  echo "a route already covers ${base}; picking again"\n  base=""\ndone\ntest -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }\nsudo jq --arg base "$base" \'. + {"default-address-pools": [{"base": $base, "size": 24}]}\' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null\nsudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json\nsudo systemctl restart docker\ndocker info >/dev/null\necho "Docker address pool for this run: ${base}"\necho "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"\n'
+
+LAB_RUN_8 = 'set -euo pipefail\ndir=/var/lib/knight-witness\nsudo install -d -m 0755 -o root -g root "$dir"\ncommand -v tcpdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends tcpdump; }\n. /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"\ndocker --version\ntcpdump --version 2>&1 | head -3\nsudo sh -c \'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"\' sh "$dir" "$KNIGHT_WITNESS_RANGE"\nfor _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done\nsudo grep "listening on" "$dir/tcpdump.log"\necho "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"\n'
+
+LAB_RUN_10 = 'dir=/var/lib/knight-witness\npid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"\nif [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi\nsudo kill -INT "$pid" || true\nfor _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done\nsudo ls -l "$dir"\nsudo cat "$dir/tcpdump.log"\nif sudo grep -Eq \'^[1-9][0-9]* packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi\nif ! sudo grep -Eq \'^0 packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi\n'
+
+LAB_RUN_QUICKSTART = 'set -euo pipefail\nPYTHONPATH=src python scripts/check_quickstart.py\nwork="$(mktemp -d)"\nexport KNIGHT_HOME="$work/home"\nmkdir "$work/bin"\nprintf \'#!/bin/sh\\nexec %s -m knight.cli "$@"\\n\' "$(command -v python)" > "$work/bin/knight"\nchmod 0755 "$work/bin/knight"\nexport PATH="$work/bin:$PATH"\npython scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"\ncat "$work/quickstart.sh"\nstart=$(date +%s)\ncode=0\nbash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?\necho "the quickstart script exited ${code} after $(( $(date +%s) - start )) seconds"\ntest "$code" -eq 0\ngrep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }\ngrep -Eq \'^chain intact: [1-9][0-9]* entries$\' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }\n'
+
+LAB_STEPS = [
+    {
+        'uses': 'actions/checkout',
+        'with': {
+            'persist-credentials': False,
+        },
+    },
+    {
+        'uses': 'open-policy-agent/setup-opa',
+        'with': {
+            'version': None,
+        },
+    },
+    {
+        'name': 'Check the OPA binary against the SHA-256 src/knight/opa.py pins',
+        'run': LAB_RUN_2,
+    },
+    {
+        'uses': 'actions/setup-python',
+        'with': {
+            'python-version': None,
+        },
+    },
+    {
+        'run': 'pip install --require-hashes -r requirements-dev.txt',
+    },
+    {
+        'name': "Write the CI runner marker as root, holding this checkout's lock hash",
+        'shell': 'bash',
+        'env': {
+            'PYTHONPATH': 'src',
+        },
+        'run': LAB_RUN_5,
+    },
+    {
+        'name': 'Install gVisor runsc on systrap (release and checksum pinned)',
+        'env': {
+            'RELEASE': None,
+            'SHA256': None,
+        },
+        'run': LAB_RUN_6,
+    },
+    {
+        'name': 'Give Docker an address range picked for this run',
+        'run': LAB_RUN_7,
+    },
+    {
+        'name': "Start the capture witness on the runner's own network namespace, outside every container",
+        'run': LAB_RUN_8,
+    },
+    {
+        'name': None,
+        'env': {
+            'PYTHONPATH': 'src',
+            'KNIGHT_LAB_TESTS': '1',
+            'KNIGHT_EXPECT_LAB_IPV6': '1',
+            'KNIGHT_SHARD_COUNT': '1',
+        },
+        'run': None,
+    },
+    {
+        'name': 'Stop the capture witness, and fail if it dropped a packet',
+        'if': 'always()',
+        'run': LAB_RUN_10,
+    },
+    {
+        'name': 'Keep the capture when the job failed',
+        'if': 'failure()',
+        'uses': 'actions/upload-artifact',
+        'with': {
+            'path': '/var/lib/knight-witness/lab.pcap\n/var/lib/knight-witness/tcpdump.log\n',
+            'if-no-files-found': 'ignore',
+        },
+    },
+    {
+        'name': 'gVisor runtime tests',
+        'env': {
+            'PYTHONPATH': 'src',
+            'KNIGHT_RUNSC_TESTS': '1',
+        },
+        'run': 'python -m pytest -q -rs tests/test_runsc.py',
+    },
+    {
+        'name': "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan",
+        'run': LAB_RUN_QUICKSTART,
+    },
+    {
+        'name': 'Take the lab down',
+        'if': 'always()',
+        'run': 'docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans',
+    },
+]
+
+LAB_LIVE_ENV = {
+    'PYTHONPATH': 'src',
+    'KNIGHT_LAB_TESTS': '1',
+    'KNIGHT_EXPECT_LAB_IPV6': '1',
+    'KNIGHT_SHARD_COUNT': '1',
+}
+
+# The lab jobs that are required checks; a lab-<n> off this list is refused (one more adds a name here).
+LAB_JOB_NAMES = ('lab', 'lab-2')
+LAB_RUNS_ON = 'ubuntu-24.04'
+LAB_TIMEOUT = 45
+# END pinned lab job
 
 
 def _is_live_step(step: object) -> bool:
@@ -1270,23 +1396,65 @@ def _is_upload_step(step: object) -> bool:
     return isinstance(step, dict) and "upload-artifact" in str(step.get("uses", ""))
 
 
-def _check_live_step_form(errors: list[str], name: str, step: dict, lab_env_keys: frozenset, tracked: set) -> None:
-    """A lab job's one live step is an exact form: its keys are name, env and run only; its env holds only the keys
-    lab's live step holds, with the switch the string "1" and KNIGHT_SHARD_COUNT "1"; its run is exactly
-    `python -m pytest -q -rs`, then tracked tests/ module paths, then `--durations=N`, with no other option, shell
-    operator or comment. So a listed module cannot be deselected, ignored, collected only, commented out, echoed or
-    run behind `|| true`, and the switch cannot be unquoted."""
-    extra = set(step) - LIVE_STEP_KEYS
+def _lab_normalize(step: dict) -> dict:
+    """A lab step with its Dependabot-bumpable bits and its lab-N named differences nulled, so it compares equal across
+    an action SHA bump, an OPA or Python version bump, a gVisor release and checksum bump, the live step's own name
+    and module list, and a per-job capture artifact name, and across nothing else. LAB_STEPS is the lab job's steps
+    with this same normalization applied, so a deliberate lab step change updates LAB_STEPS in the same change."""
+    out: dict = {}
+    for k, v in step.items():
+        if k == "uses":
+            out[k] = str(v).split("@")[0]
+        elif k == "with" and isinstance(v, dict):
+            out[k] = {wk: (None if wk in ("version", "python-version") else wv) for wk, wv in v.items()}
+        elif k == "env" and isinstance(v, dict):
+            out[k] = {ek: (None if ek in ("RELEASE", "SHA256") else ev) for ek, ev in v.items()}
+        else:
+            out[k] = v
+    if _is_live_step(out):
+        out["name"] = None
+        out["run"] = None
+    if _is_upload_step(out) and isinstance(out.get("with"), dict):
+        out["with"] = {wk: wv for wk, wv in out["with"].items() if wk != "name"}
+    return out
+
+
+def _check_lab_job_shape(errors: list[str], name: str, job: dict) -> None:
+    """A lab job's keys are runs-on, timeout-minutes and steps only, and its runner and timeout are held by value, so
+    it cannot be skipped (if), made optional (continue-on-error), handed a token (env, permissions), given a matrix,
+    needs, services or a container, or moved to a self-hosted runner, each of which could keep the required check green
+    while the live tests do not run."""
+    extra = set(job) - LAB_JOB_KEYS
     if extra:
-        errors.append(f"{CI}: the {name} job's live step has {sorted(extra)} beyond name, env and run; a live step is name, env and run only")
-    env = step.get("env") or {}
-    if env.get(livemods.LAB) != "1":
-        errors.append(f"{CI}: the {name} job's live step must set {livemods.LAB}: \"1\" (the string) in its env")
-    if env.get(LAB_SHARD_COUNT) != "1":
-        errors.append(f"{CI}: the {name} job's live step must set {LAB_SHARD_COUNT}: \"1\" in its env so it prints each module's seconds")
-    extra_env = set(env) - set(lab_env_keys)
-    if extra_env:
-        errors.append(f"{CI}: the {name} job's live step env has {sorted(extra_env)}, keys lab's live step does not; its env holds only lab's live-step keys")
+        errors.append(f"{CI}: the {name} job has {sorted(extra)} beyond runs-on, timeout-minutes and steps; a lab job is those three only (no if, continue-on-error, env, permissions, needs, strategy, services or container)")
+    if job.get("runs-on") != LAB_RUNS_ON:
+        errors.append(f"{CI}: the {name} job runs on {job.get('runs-on')!r}, not the pinned {LAB_RUNS_ON!r}")
+    if job.get("timeout-minutes") != LAB_TIMEOUT:
+        errors.append(f"{CI}: the {name} job's timeout-minutes is {job.get('timeout-minutes')!r}, not the pinned {LAB_TIMEOUT}")
+
+
+def _check_lab_steps_against_constant(errors: list[str], name: str, job: dict, is_lab: bool) -> None:
+    """lab must equal LAB_STEPS step for step; a lab-<n> job must equal LAB_STEPS less the lab-only steps it omits.
+    Both sides are normalized first, so a Dependabot bump and the committed named differences pass and nothing else
+    does: the same edit made to lab AND to lab-<n> is refused, because neither is held only to the other, both are held
+    to the pinned shape. A deliberate change to lab's steps updates LAB_STEPS in the same change (the three-PR path,
+    docs/maintenance.md), as a shard change updates SHARD_SETUP."""
+    want = list(LAB_STEPS) if is_lab else [s for s in LAB_STEPS if s.get("name") not in LAB_ONLY_STEPS]
+    got = [_lab_normalize(s) for s in job.get("steps") or [] if isinstance(s, dict)]
+    whose = "lab holds the pinned LAB_STEPS" if is_lab else "a lab-<n> job holds LAB_STEPS less the lab-only steps it omits"
+    if len(got) != len(want):
+        errors.append(f"{CI}: the {name} job has {len(got)} steps, not {len(want)}; {whose}")
+        return
+    for i, (g, w) in enumerate(zip(got, want, strict=True), start=1):
+        if g != w:
+            errors.append(f"{CI}: the {name} job's step {i} differs from the pinned lab step {i} (LAB_STEPS in scripts/check_repo.py); {whose}, bar the live step's name and modules, the capture artifact name and the lab-only steps")
+            return
+
+
+def _check_live_step_run(errors: list[str], name: str, step: dict, tracked: set) -> None:
+    """The live step's run, which LAB_STEPS nulls, is exactly `python -m pytest -q -rs`, then tracked tests/ module
+    paths, then `--durations=N`: no -k, --deselect, --ignore, --collect-only, shell operator, comment or echo, so every
+    listed module runs."""
     run = str(step.get("run", ""))
     m = LIVE_RUN.fullmatch(run)
     if not m:
@@ -1297,48 +1465,13 @@ def _check_live_step_form(errors: list[str], name: str, step: dict, lab_env_keys
             errors.append(f"{CI}: the {name} job's live step runs {mod}, which is not a tracked test module under tests/")
 
 
-def _check_lab_job_shape(errors: list[str], name: str, job: dict) -> None:
-    """A lab job's keys are runs-on, timeout-minutes and steps, no others, so it cannot be skipped (if), made optional
-    (continue-on-error), handed a token (env, permissions), or given a matrix, needs, services or a container that
-    would stop its live tests from running while the required check still goes green."""
-    extra = set(job) - LAB_JOB_KEYS
-    if extra:
-        errors.append(f"{CI}: the {name} job has {sorted(extra)} beyond runs-on, timeout-minutes and steps; a lab job is those three only (no if, continue-on-error, env, permissions, needs, strategy, services or container)")
-
-
-def _upload_without_name(step: dict) -> tuple:
-    """A capture upload step with its artifact name removed, the one part a lab-N job may differ in."""
-    rest = {k: v for k, v in step.items() if k != "with"}
-    with_rest = {k: v for k, v in (step.get("with") or {}).items() if k != "name"}
-    return (tuple(sorted(rest.items(), key=repr)), tuple(sorted(with_rest.items(), key=repr)))
-
-
-def _check_lab_steps_equal(errors: list[str], lab: dict, name: str, job: dict) -> None:
-    """A lab-N job holds every step of lab, whole (name, uses, with, env, if, run, shell) and in the same place,
-    except the lab-only steps it omits, the live step (its name and module list differ, its form is checked apart)
-    and the capture upload (its artifact name differs). An extra, missing, moved or changed step, a changed unnamed
-    step included, is refused, so the witness cannot be moved off the tests or a step slipped in to turn them off."""
-    shared = [s for s in lab.get("steps") or [] if isinstance(s, dict) and s.get("name") not in LAB_ONLY_STEPS]
-    steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
-    if len(steps) != len(shared):
-        errors.append(f"{CI}: the {name} job has {len(steps)} steps; it holds lab's steps in order, every one but the lab-only {sorted(LAB_ONLY_STEPS)} ({len(shared)} steps)")
-        return
-    for i, (ls, js) in enumerate(zip(shared, steps, strict=True), start=1):
-        if _is_live_step(ls):
-            if not _is_live_step(js):
-                errors.append(f"{CI}: the {name} job's step {i} is where lab's live step is, but it does not run the live tests")
-        elif _is_upload_step(ls):
-            if not _is_upload_step(js) or _upload_without_name(js) != _upload_without_name(ls):
-                errors.append(f"{CI}: the {name} job's capture upload (step {i}) differs from lab's apart from its artifact name")
-        elif js != ls:
-            errors.append(f"{CI}: the {name} job's step {i} differs from lab's step {i}; a lab-N job holds every step of lab whole and in order, except the live step, the capture upload name and the lab-only steps")
-
-
 def _check_lab_switch_text(errors: list[str], source: "facts.Tree", expected_in_ci: int) -> None:
-    """The live switch is found by its name in the text of every file under .github/: KNIGHT_LAB_TESTS may appear only
-    as the env key of a lab job's one live step, once per lab job, all in ci.yml. A job or workflow env, a run line,
-    an export, a comment, a second workflow file, in any spelling of the value, is refused, so no job outside a lab
-    job's live step can run the live tests."""
+    """The live switch is found by its name in the text of every file under .github/: the literal KNIGHT_LAB_TESTS may
+    appear only as the env key of a lab job's one live step, once per lab job, all in ci.yml. A job or workflow env, a
+    run line, an export, a comment or a second workflow file is refused, in any spelling of the value (quoted or not).
+    LIMITS (low 7, 2026-11-13): this is a literal, upper-case, whole-token scan, so a lower-case or backslash-escaped
+    spelling of the name, or a script outside .github that sets it, is not caught here; those are out of scope for a
+    text scan of the workflow files and are covered, where they run, by the live tests' own skip-at-source gate."""
     for fn in sorted(n for n in source.names() if n.startswith(".github/")):
         count = source.read(fn).count(livemods.LAB)
         if fn == CI:
@@ -1349,15 +1482,17 @@ def _check_lab_switch_text(errors: list[str], source: "facts.Tree", expected_in_
 
 
 def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """A lab job is one allowed shape: its keys are runs-on, timeout-minutes and steps; its
-    one live step is an exact pytest form; the switch KNIGHT_LAB_TESTS is found by name only in that step's env across
-    all of .github/; and every lab-<n> job holds lab's whole step list in order, differing only in the live step's name
-    and modules, the capture artifact's name, and the lab-only steps it omits. Over that, every tracked test module with
-    the marker is on exactly one lab job's list and no list names a non-live module.
+    """A lab job is one pinned shape. lab equals the LAB_STEPS constant step
+    for step; every lab-<n> job equals LAB_STEPS less the lab-only steps it omits; the lab jobs are exactly LAB_JOB_NAMES;
+    each job's keys are runs-on, timeout-minutes and steps, with the runner and timeout pinned by value; the one live
+    step runs the exact pytest form over tracked modules; and the switch KNIGHT_LAB_TESTS is found by name only in a
+    lab job's live step env across all of .github/. Over that, every tracked module with the marker is on exactly one
+    lab job's list and no list names a non-live module.
 
-    The old rules checked that names and words were present; a change could keep every name and still switch the live
-    tests off, run a listed module as a no-op, or move the witness off the tests. Listing the one allowed shape, as the
-    quickstart check does, refuses the next spelling too, and a green check here then means the live tests ran.
+    An earlier check held lab and lab-<n> equal to each other but pinned neither, so the same edit to both passed; this
+    one pins lab to LAB_STEPS, as SHARD_SETUP pins the shards, so a change in both is refused too. Listing the one
+    allowed shape, as the quickstart check does, refuses the next spelling, and a green check here then means the live
+    tests ran under the witness.
     """
     source = tree or facts.Tree(ROOT)
     names = source.names()
@@ -1371,38 +1506,36 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         return
     jobs = {n: j for n, j in (ci.get("jobs") or {}).items()
             if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)}
+    # M5: the lab jobs are exactly the pinned set (the required checks); a lab-<n> off the list, or a missing one, is
+    # refused, so a new lab-3 cannot take a module off lab's list until it is named in the constant.
+    if tuple(sorted(jobs)) != tuple(sorted(LAB_JOB_NAMES)):
+        errors.append(f"{CI}: the lab jobs are {tuple(sorted(jobs))!r}, not the pinned {tuple(sorted(LAB_JOB_NAMES))!r}"
+                      " (LAB_JOB_NAMES in scripts/check_repo.py); a lab-<n> is added by naming it there in the same change")
     if not jobs:
         # No lab job runs the live tests; the switch must then appear nowhere under .github/.
-        errors.append(f"{CI}: no job named lab or lab-<n> runs the live tests")
         _check_lab_switch_text(errors, source, 0)
         return
-    root = jobs.get("lab")
-    if root is None:
-        errors.append(f"{CI}: a lab job exists ({', '.join(sorted(jobs))}) but none is named lab; lab is the job every"
-                      " lab-<n> job is held equal to, so its shape cannot be checked without it")
     tracked = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")}
     live = {n for n in tracked if livemods.live_markers(ast.parse(source.read(n), filename=n))}
-    lab_live = _lab_live_steps(root) if root is not None else []
-    lab_env_keys = frozenset((lab_live[0].get("env") or {})) if lab_live else LIVE_STEP_KEYS
     before = len(errors)
     listed_by_job: dict[str, set[str]] = {}
     live_step_count = 0
     for name in sorted(jobs):
         job = jobs[name]
-        _check_lab_job_shape(errors, name, job)
-        steps = _lab_live_steps(job)
-        live_step_count += len(steps)
-        if len(steps) != 1:
-            errors.append(f"{CI}: the {name} job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
-            continue
-        _check_live_step_form(errors, name, steps[0], lab_env_keys, tracked)
-        listed_by_job[name] = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
+        try:
+            _check_lab_job_shape(errors, name, job)
+            _check_lab_steps_against_constant(errors, name, job, is_lab=(name == "lab"))
+            steps = _lab_live_steps(job)
+            live_step_count += len(steps)
+            if len(steps) != 1:
+                errors.append(f"{CI}: the {name} job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
+                continue
+            _check_live_step_run(errors, name, steps[0], tracked)
+            listed_by_job[name] = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
+        except Exception as exc:  # noqa: BLE001 - low 6: a trailing backslash or a YAML merge key is an error line, not a traceback
+            errors.append(f"{CI}: the {name} job could not be read ({type(exc).__name__}: {exc}); a lab job must parse to the one pinned shape")
     # The switch appears only in lab jobs' live step envs, once per lab job, all in ci.yml.
     _check_lab_switch_text(errors, source, live_step_count)
-    # Every lab-<n> job holds lab's exact shape, step for step.
-    for name in sorted(jobs):
-        if name != "lab" and root is not None:
-            _check_lab_steps_equal(errors, root, name, jobs[name])
     if len(errors) > before:
         return
     # The module partition: every live module on exactly one lab job's list, no list names a non-live module.

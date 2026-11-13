@@ -61,14 +61,18 @@ def _set_live_modules(job, modules):
 
 def _add_lab_job(doc, name, modules, break_step=None):
     """Add a lab job `name` as a valid copy of `lab`: its live step runs `modules`, its capture artifact is renamed,
-    and it omits lab's lab-only steps (the gVisor runtime tests), so it holds lab's exact shape. `break_step(job)` may
-    then change one step to test a guard."""
+    and it omits lab's lab-only steps (the gVisor runtime tests and the quickstart step), so it holds lab's exact shape.
+    `break_step(job)` may then change one step to test a guard."""
     job = copy.deepcopy(doc["jobs"]["lab"])
     _set_live_modules(job, modules)
     for s in job["steps"]:
         if "upload-artifact" in str(s.get("uses", "")):
             s.setdefault("with", {})["name"] = f"capture-witness-{name}"
-    job["steps"] = [s for s in job["steps"] if s.get("name") != "gVisor runtime tests"]
+    lab_only = {
+        "gVisor runtime tests",
+        "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan",
+    }
+    job["steps"] = [s for s in job["steps"] if s.get("name") not in lab_only]
     if break_step is not None:
         break_step(job)
     doc["jobs"][name] = job
@@ -164,17 +168,6 @@ def test_a_live_module_listed_on_two_lab_jobs_is_reported(lab_list):
     assert "(lab and lab-2)" in errors[0]
 
 
-def test_lab_3_is_read_like_lab_2(lab_list):
-    # A third lab job lab-3 is read like lab-2: a module moved to lab-3 alone counts as covered, not missing.
-    victim = "tests/test_guard.py"  # on lab in the real tree
-
-    def three_jobs(doc):
-        _set_live_modules(doc["jobs"]["lab"], [m for m in _lab_modules(doc, "lab") if m != victim])
-        _add_lab_job(doc, "lab-3", [victim])
-
-    assert lab_list.edit(three_jobs) == []
-
-
 def test_a_shared_step_that_differs_between_lab_jobs_is_reported(lab_list):
     # The modules are partitioned cleanly, then a step shared by name between lab and lab-2 is changed in lab-2,
     # which would let a capture flag reach one job and miss the other.
@@ -199,8 +192,8 @@ def test_the_live_step_prints_each_modules_seconds(lab_list):
         (_live_step(doc["jobs"]["lab"]["steps"])["env"] or {}).pop("KNIGHT_SHARD_COUNT", None)
 
     errors = lab_list.edit(drop_count)
-    # Dropping the key from lab's live step also makes lab-2's copy of it an extra key, so assert the key error is present.
-    assert any("KNIGHT_SHARD_COUNT" in e for e in errors), errors
+    # KNIGHT_SHARD_COUNT is part of the pinned live-step env (LAB_LIVE_ENV), so dropping it makes lab's live step differ.
+    assert any("pinned lab step" in e for e in errors), errors
 
 
 def test_a_ci_file_git_does_not_track_is_reported(tmp_path):
@@ -291,7 +284,7 @@ def test_an_extra_key_on_the_live_step_is_refused(lab_list, key, val):
         _live_step(doc["jobs"]["lab-2"]["steps"])[key] = val
 
     errors = lab_list.edit(add)
-    assert any("live step" in e and "name, env and run" in e for e in errors), errors
+    assert any("pinned lab step" in e for e in errors), errors
 
 
 # Probe 2: the switch is found by its name; anywhere but a lab job's one live step env, in any spelling, is refused.
@@ -372,6 +365,99 @@ def test_a_lab_n_with_the_capture_upload_dropped_is_refused(lab_list):
 
     errors = lab_list.edit(drop_upload)
     assert any("lab-2" in e and "steps" in e for e in errors), errors
+
+
+# The same edit made to BOTH lab and lab-2 kept them equal, so the older rules passed it.
+# lab is now held to the pinned LAB_STEPS constant, not only to lab-N, so the edit is refused in both jobs.
+def _both(doc, fn):
+    for name in ("lab", "lab-2"):
+        fn(doc["jobs"][name])
+
+
+def _live_index(steps):
+    return next(i for i, s in enumerate(steps) if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+
+
+def test_removing_the_capture_from_both_lab_jobs_is_refused(lab_list):
+    def drop(job):
+        job["steps"] = [s for s in job["steps"] if not str(s.get("name", "")).startswith(("Start the capture witness", "Stop the capture witness"))]
+
+    errors = lab_list.edit(lambda d: _both(d, drop))
+    assert sum("pinned lab step" in e or "steps, not" in e for e in errors) >= 2, errors
+
+
+def test_weakening_the_stop_step_in_both_lab_jobs_is_refused(lab_list):
+    def weaken(job):
+        next(s for s in job["steps"] if str(s.get("name", "")).startswith("Stop the capture witness"))["run"] = "echo stopped"
+
+    errors = lab_list.edit(lambda d: _both(d, weaken))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_continue_on_error_on_the_stop_in_both_lab_jobs_is_refused(lab_list):
+    def coe(job):
+        next(s for s in job["steps"] if str(s.get("name", "")).startswith("Stop the capture witness"))["continue-on-error"] = True
+
+    errors = lab_list.edit(lambda d: _both(d, coe))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_a_collect_only_env_step_in_both_lab_jobs_is_refused(lab_list):
+    def add_step(job):
+        job["steps"].insert(_live_index(job["steps"]), {"run": 'echo "PYTEST_ADDOPTS=--collect-only" >> "$GITHUB_ENV"'})
+
+    errors = lab_list.edit(lambda d: _both(d, add_step))
+    assert sum("steps, not" in e or "pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_stripping_both_lab_jobs_to_checkout_and_live_is_refused(lab_list):
+    def strip(job):
+        job["steps"] = [s for s in job["steps"] if "checkout" in str(s.get("uses", "")) or (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"]
+
+    errors = lab_list.edit(lambda d: _both(d, strip))
+    assert sum("steps, not" in e for e in errors) >= 2, errors
+
+
+def test_an_extra_env_key_on_the_live_step_of_both_jobs_is_refused(lab_list):
+    # HIGH 2: PYTEST_ADDOPTS=--collect-only in the live step's env would collect, not run; the env is pinned by value.
+    def add_env(doc):
+        for name in ("lab", "lab-2"):
+            _live_step(doc["jobs"][name]["steps"])["env"]["PYTEST_ADDOPTS"] = "--collect-only"
+
+    errors = lab_list.edit(add_env)
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_a_lab_only_named_step_moved_before_the_live_step_is_refused(lab_list):
+    # M3: a step named "gVisor runtime tests" is no longer exempt by name; it is held at its place in the constant.
+    def move(doc):
+        for name in ("lab", "lab-2"):
+            steps = doc["jobs"][name]["steps"]
+            steps.insert(_live_index(steps), {"name": "gVisor runtime tests", "run": "sudo pkill tcpdump"})
+
+    errors = lab_list.edit(move)
+    assert any("steps, not" in e or "pinned lab step" in e for e in errors), errors
+
+
+def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
+    # M4: the runner label is held by value, so self-hosted is refused even when both jobs agree.
+    errors = lab_list.edit(lambda d: _both(d, lambda j: j.update({"runs-on": "self-hosted"})))
+    assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
+
+
+def test_a_lab_3_off_the_pinned_names_is_refused(lab_list):
+    # M5: a new lab-3 not in LAB_JOB_NAMES is refused, so it cannot take a module off lab's list without being named.
+    def add_lab3(doc):
+        _add_lab_job(doc, "lab-3", ["tests/test_guard.py"])
+
+    errors = lab_list.edit(add_lab3)
+    assert any("lab-3" in e and "not the pinned" in e for e in errors), errors
+
+
+def test_a_trailing_backslash_in_a_live_step_run_is_an_error_not_a_traceback(lab_list):
+    # A run that breaks shlex gives an error line, not a traceback.
+    errors = lab_list(lambda run: run + " \\")
+    assert any("could not be read" in e or "exact form" in e for e in errors), errors
 
 
 def test_lab_2_is_a_copy_of_lab_apart_from_its_live_step():
