@@ -1746,3 +1746,21 @@ def test_knight_findings_refuses_a_finding_no_row_holds_and_prints_none(home, mo
     got = capsys.readouterr()
     assert got.out == ""
     assert got.err == f"refuse: finding {last['id']} is of lane 'no-such-lane', which the lane table does not hold, so Knight lists no finding of it\n"
+
+
+def test_collect_builds_a_records_results_with_the_row_of_its_own_lane_alone(home, monkeypatch):
+    built = []
+    web_row = findings.LANES["web"]
+
+    def recording(lane):
+        def build(engagement, reader, entry, data, body, results):
+            built.append((lane, data["record"]))
+            return web_row.build(engagement, reader, entry, data, body, results)
+        return build
+
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(web_row, build=recording("web")))
+    stand_in(monkeypatch, build=recording("zz"))
+    rec = zz_scan()
+    found = findings.collect(ENGAGEMENT)
+    assert found and {f["lane"] for f in found} == {"zz"}
+    assert built == [("zz", rec["data"]["record"])]

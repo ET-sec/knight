@@ -1952,3 +1952,37 @@ def test_section_6_refuses_two_rows_that_print_different_criteria_tables(home, s
         rendered(signed)
     assert str(err.value) == ("the report is not rendered: lanes 'web' and 'zz' print criteria tables of different SHA-256 in section 6, "
                               "and a report records one")
+
+
+def test_sections_4_and_6_print_a_finding_through_its_own_lanes_row_and_never_the_web_rows(home, signed, monkeypatch):
+    import dataclasses
+
+    from test_findings import replay_of_lane, stand_in, zz_scan
+
+    seen: dict[str, list] = {"web 4": [], "web 6": [], "zz 4": [], "zz 6": []}
+    web_row = findings.LANES["web"]
+
+    def four(lane):
+        def section4(chain, finding, life, renderer):
+            seen[f"{lane} 4"].append(finding["id"])
+            return web_row.section4(chain, finding, life, renderer)
+        return section4
+
+    def six(lane):
+        def section6(chain, rows, life, renderer):
+            seen[f"{lane} 6"].append([g["id"] for g in rows])
+            return web_row.section6(chain, rows, life, renderer)
+        return section6
+
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(web_row, section4=four("web"), section6=six("web")))
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"), section4=four("zz"), section6=six("zz"))
+    zz_scan()
+    f = csp_at_root()
+    rep = replay_of_lane("zz", f, "10038-positive.jsonl")
+    verdict("finding_replayed", f, rep)
+    rendered(signed)
+    found = findings.collect(ENGAGEMENT)
+    others = [g["id"] for g in found if g["id"] != f["id"]]
+    assert {g["lane"] for g in found} == {"zz"} and others
+    # The web row is asked for section 6 with no finding, as every row is; it prints none of zz's.
+    assert seen == {"web 4": [], "web 6": [[]], "zz 4": [f["id"]], "zz 6": [others]}
