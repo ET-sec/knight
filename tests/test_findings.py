@@ -1548,3 +1548,49 @@ def test_collect_refuses_a_record_whose_lane_is_another_rows_than_the_rows_whose
     with pytest.raises(findings.FindingError) as err:
         findings.collect(ENGAGEMENT)
     assert str(err.value) == f"record {name} is of lane 'ai' and holds alerts, which only lane 'web' reports"
+
+
+# --- A finding reaches its own lane's row and no other ---------------------
+
+def stand_in(monkeypatch, **parts):
+    """Install a second row, lane "zz", a copy of the web row with `parts` changed, and let the schema's lane enum name
+    it, so a finding of lane zz can be listed. Its record field is zz_alerts unless `parts` names one, since two rows
+    never read one field. No real lane is ever named zz."""
+    row = dataclasses.replace(findings.LANES["web"], name="zz", **{"field": "zz_alerts", **parts})
+    monkeypatch.setitem(findings.LANES, "zz", row)
+    widened = findings.finding_schema()
+    widened["properties"]["lane"]["enum"] = [*widened["properties"]["lane"]["enum"], "zz"]
+    monkeypatch.setattr(findings, "finding_schema", lambda root=None: widened)
+    return row
+
+
+def relaned(doc, lane="zz"):
+    doc["lane"] = doc["found_by"]["lane"] = lane
+    return doc
+
+
+def test_problems_runs_the_rules_of_the_findings_own_row_and_not_the_web_rows(monkeypatch):
+    seen = []
+
+    def zz_rules(doc):
+        seen.append(doc["lane"])
+        return ["the zz row's own rule"]
+
+    stand_in(monkeypatch, problems=zz_rules)
+    # A replay by the tool that reported the finding, and a verdict citing other evidence than its replay's: each breaks
+    # one of web's rules, the second-tool rule and the rule that a verdict rests on its replay.
+    doc = finding_2()
+    doc["reproduce"]["tool"] = doc["found_by"]["tool"]
+    doc["verification"]["evidence_sha256"] = "e" * 64
+    assert findings.problems(relaned(json.loads(json.dumps(doc)))) == ["the zz row's own rule"]
+    assert seen == ["zz"]
+    web_lines = findings.problems(doc)
+    assert seen == ["zz"]
+    assert web_lines[:2] == ["finding.reproduce.tool: 'zap' is the tool that reported the finding; the replay needs a second tool",
+                             f"finding.verification.evidence_sha256: {'e' * 64} is not the replay's evidence {doc['reproduce']['evidence_sha256']}"]
+    # A finding/1 document has no lane, and both rules still hold it.
+    old = finding_1("verified")
+    old["reproduce"]["tool"] = old["found_by"]["tool"]
+    old["verification"]["evidence_sha256"] = "e" * 64
+    assert findings.problems(old) == web_lines[:2]
+    assert seen == ["zz"]

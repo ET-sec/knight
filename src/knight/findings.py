@@ -222,21 +222,35 @@ def problems(finding: Any) -> list[str]:
         # The top level lists lane for finding/2, so the schema alone would let a finding/1 document carry one.
         if finding.get("schema") == SCHEMA_IDS[0] and "lane" in finding:
             out.append(f"finding.lane: a {SCHEMA_IDS[0]} document has no lane; the lane came with {SCHEMA_IDS[1]}")
-        # The replay must come from a second tool, never the scanner that reported the finding.
-        rep, by = finding.get("reproduce"), finding.get("found_by")
-        if isinstance(rep, dict) and isinstance(by, dict) and rep.get("tool") is not None and rep.get("tool") == by.get("tool"):
-            out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")
-        out += _verdict_problems(rep, finding.get("verification"))
         if finding.get("schema") == SCHEMA_IDS[1]:
             # The lane's own rules; a lane the schema does not allow is named by the schema above.
             lane = finding.get("lane")
             row = LANES.get(lane) if isinstance(lane, str) else None
             if row is not None:
                 out += row.problems(finding)
+        else:
+            # A finding/1 document has no lane, and every finding/1 finding is a web one, so web's replay rules hold it.
+            out += _replay_problems(finding)
     return out
 
 
+def _replay_problems(f: dict[str, Any]) -> list[str]:
+    """The replay comes from a second tool, never the scanner that reported the finding, and a verifier's verdict rests
+    on the replay that gave it (`_verdict_problems`): the web lane's rules, and every finding/1 document's."""
+    out: list[str] = []
+    rep, by = f.get("reproduce"), f.get("found_by")
+    if isinstance(rep, dict) and isinstance(by, dict) and rep.get("tool") is not None and rep.get("tool") == by.get("tool"):
+        out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")
+    return out + _verdict_problems(rep, f.get("verification"))
+
+
 def _web_problems(f: dict[str, Any]) -> list[str]:
+    """The web row's rules beyond the schema: the replay rules every finding/1 document keeps too (`_replay_problems`),
+    then the rules of a knight.finding/2 web finding (`_web_finding_2_problems`)."""
+    return _replay_problems(f) + _web_finding_2_problems(f)
+
+
+def _web_finding_2_problems(f: dict[str, Any]) -> list[str]:
     """The rules a knight.finding/2 web finding keeps that the schema cannot state, read from the document alone.
 
     The lane is the one the finding was found in. A reproduce block is empty
