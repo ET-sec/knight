@@ -1210,3 +1210,44 @@ def test_a_web_candidate_is_planned_as_before_the_location_check(verified, home,
     assert [g.key[3] for g in groups] == REQUESTS
     assert [g.url for g in groups] == [f"http://juice-shop.lab.test:3000{path}" for path in REQUESTS]
     assert sorted((f["id"], why) for f, why in skipped) == sorted((f["id"], web.replayable(f)) for f in found if web.replayable(f) is not None)
+
+
+# --- knight verify judges no lane but web until a second lane brings its own judge ---------------------
+
+# The words knight verify refuses a candidate of a lane with a replay hook in, until that lane brings its own judge.
+NO_JUDGE = ("finding {fid} of lane {lane!r} is not replayed: knight verify judges a replay only with the web lane's judge and "
+            "criteria table, and lane {lane!r} brings no judge of its own")
+
+
+def zz_hooked(monkeypatch):
+    """Install a second row, lane zz, with its own record field, its own replay call and a hook that replays every finding, and add one zz
+    candidate at the Juice Shop root to the findings the chain vouches for. No real lane is ever named zz."""
+    row = dataclasses.replace(findings.LANES["web"], name="zz", field="zz_alerts", replay_call=("zz", "replay", "request"), replayable=lambda f: None)
+    monkeypatch.setitem(findings.LANES, "zz", row)
+    loc = {"url": "http://juice-shop.lab.test:3000/", "scheme": "http", "host": "juice-shop.lab.test", "port": 3000, "path": "/",
+           "path_truncated": False, "method": "GET", "param": None}
+    zz = {"id": ZZ_ID, "lane": "zz", "status": "candidate", "location": loc}
+    real = findings.collect
+    monkeypatch.setattr(findings, "collect", lambda engagement, *args, **kw: [*real(engagement, *args, **kw), zz])
+    return zz
+
+
+@needs_opa
+def test_knight_verify_refuses_by_name_a_candidate_of_a_hooked_lane_other_than_web_before_any_call(verified, home, docker, monkeypatch, capsys):
+    # Web's judge, criteria table and sends are the only ones knight verify has, so a hooked zz candidate would be
+    # judged by them and its verdict would carry web's table hash. It is refused by name, and nothing is replayed.
+    scanned(verified, docker, monkeypatch)
+    zz_hooked(monkeypatch)
+    judged = []
+    monkeypatch.setattr(web, "judge_replays", lambda f, replies: judged.append(f["id"]) or web.Verdict("reproduced", [], [], "judged"))
+    sent = answer(docker, monkeypatch, OPEN)
+    before = len(audit.entries(ENGAGEMENT))
+    want = NO_JUDGE.format(fid=ZZ_ID, lane="zz")
+    with pytest.raises(verifier.VerifierError) as err:
+        verifier.verify(ENGAGEMENT, "v1", verified[0], verified[2], dry_run=True)
+    assert str(err.value) == want
+    capsys.readouterr()
+    assert verify(verified, "--workers", "1") == 2
+    assert capsys.readouterr().err == f"refuse: {want}\n"
+    assert sent == [] and judged == []
+    assert len(audit.entries(ENGAGEMENT)) == before and verdicts() == []

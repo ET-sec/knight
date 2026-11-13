@@ -10,7 +10,10 @@ The steps, in order:
    and split them by the hook of each one's lane row (`replayable`,
    verify.web.replayable for the web lane): a finding whose row has no hook
    is skipped with `NO_HOOK`, one the hook says the table cannot judge with
-   its reason, and no chain entry records the skip.
+   its reason, and no chain entry records the skip. The judge, criteria
+   table and sends are web's alone (verify.web), so a replayable finding of
+   any other lane is refused by name (`NO_JUDGE`), before any call and
+   before a dry run returns, until a second lane brings its own judge.
 3. Group the replayable ones by request (scheme, port, method, path, host),
    so one request's replay calls cover every finding seen at that request.
    Each request gets three calls of one send, ordinals 1 to 3; they name the
@@ -82,6 +85,12 @@ LOCATION: dict[str, tuple[type, ...]] = {"scheme": (str,), "host": (str,), "port
 # Why plan refuses a finding its lane's hook calls replayable that lacks one of them, naming the finding and its lane alone.
 NO_LOCATION = ("finding {fid} of lane {lane!r} is not replayed: the lane's findings lack the location fields knight verify groups and "
                "replays by (scheme, host, port, method, path and param)")
+# The one lane whose judge, criteria table and sends knight verify has (verify.web). A candidate of any other lane whose
+# row has a replay hook is refused in these fixed words, naming the finding and its lane, until a second lane brings
+# its own judge.
+JUDGED = "web"
+NO_JUDGE = ("finding {fid} of lane {lane!r} is not replayed: knight verify judges a replay only with the web lane's judge and "
+            "criteria table, and lane {lane!r} brings no judge of its own")
 
 
 class VerifierError(Exception):
@@ -207,6 +216,12 @@ def verify(
     if why is not None:
         raise VerifierError(why)
     groups, skipped = plan(engagement, only)
+    # Every group's findings are judged with web's judge and table (_judge_group, _append), so a hooked lane other than
+    # web is refused here, before the dry run returns and before any call.
+    for group in groups:
+        for f in group.findings:
+            if f["lane"] != JUDGED:
+                raise VerifierError(NO_JUDGE.format(fid=f["id"], lane=f["lane"]))
     report = Report(groups, skipped)
     if dry_run or not groups:
         return report
