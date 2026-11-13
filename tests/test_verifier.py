@@ -6,6 +6,7 @@ fake Docker that prints one replay tool line per send the call's argv asks for, 
 reaches Docker, the network or a model.
 """
 
+import dataclasses
 import importlib.util
 import json
 import subprocess
@@ -1155,3 +1156,57 @@ def test_a_first_call_refused_with_a_mark_the_credential_never_counts_leaves_the
             assert e["kind"] == "finding_replay_inconclusive" and e["data"]["reason"].startswith("replay call 1 of 3 was refused")
         else:
             assert e["kind"] == "finding_replayed" and len(e["data"]["replay_entries"]) == 3
+
+
+# --- A lane with a replay hook and no web location fields is refused by name ---------------------
+
+# The finding of the second row below: a candidate that its lane's hook calls replayable, with no location.
+ZZ_ID = "F-" + "0" * 23 + "1"
+
+
+def zz_candidates(monkeypatch, location):
+    """Install a second row, lane zz, a copy of the web row whose replayable hook replays every finding, and let
+    findings.collect list one candidate of it, with `location` when that is not None. No real lane is ever named zz."""
+    monkeypatch.setitem(findings.LANES, "zz", dataclasses.replace(findings.LANES["web"], name="zz", replayable=lambda f: None))
+    f = {"id": ZZ_ID, "lane": "zz", "status": "candidate", **({"location": location} if location is not None else {})}
+    monkeypatch.setattr(findings, "collect", lambda engagement, **kw: [f])
+
+
+WEB_LOCATION = {"url": "http://example.com/", "scheme": "http", "host": "example.com", "port": 80, "path": "/", "path_truncated": False,
+                "method": "GET", "param": None}
+
+
+@pytest.mark.parametrize("location", [
+    None,
+    {},
+    {k: v for k, v in WEB_LOCATION.items() if k != "param"},
+    {**WEB_LOCATION, "port": "80"},
+    {**WEB_LOCATION, "port": True},
+    {**WEB_LOCATION, "host": None},
+    "http://example.com/",
+], ids=["none", "empty", "no-param", "port-text", "port-bool", "host-null", "text"])
+def test_knight_verify_refuses_by_name_a_finding_whose_lane_has_a_replay_hook_but_no_web_location_fields(location, home, monkeypatch):
+    # The hook says the finding is replayable, and its lane gives it none of the fields plan groups by, or one of the
+    # wrong type: the refusal names the lane and the finding and quotes no field's value.
+    zz_candidates(monkeypatch, location)
+    with pytest.raises(verifier.VerifierError) as err:
+        verifier.plan(ENGAGEMENT)
+    assert str(err.value) == (f"finding {ZZ_ID} of lane 'zz' is not replayed: the lane's findings lack the location fields knight verify "
+                              "groups and replays by (scheme, host, port, method, path and param)")
+
+
+@needs_opa
+def test_a_web_candidate_is_planned_as_before_the_location_check(verified, home, docker, monkeypatch):
+    # Every replayable web finding holds each field with its type, param null or text, so the groups are the ones the
+    # request alone gives, in the order of each one's lowest finding id, and the skips are the hook's.
+    found = scanned(verified, docker, monkeypatch)
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    replayable = sorted((f for f in found if web.replayable(f) is None), key=lambda f: f["id"])
+    by_key = {}
+    for f in replayable:
+        loc = f["location"]
+        by_key.setdefault((loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"]), []).append(f["id"])
+    assert [(g.key, [f["id"] for f in g.findings]) for g in groups] == sorted(by_key.items(), key=lambda kv: kv[1][0])
+    assert [g.key[3] for g in groups] == REQUESTS
+    assert [g.url for g in groups] == [f"http://juice-shop.lab.test:3000{path}" for path in REQUESTS]
+    assert sorted((f["id"], why) for f, why in skipped) == sorted((f["id"], web.replayable(f)) for f in found if web.replayable(f) is not None)

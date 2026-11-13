@@ -77,6 +77,11 @@ MOVES = frozenset(row[1] for row in findings.TRANSITIONS)
 CALL_SENDS = 1
 # Why a candidate whose lane row has no verify hook is not replayed, naming its lane.
 NO_HOOK = "knight verify replays no finding of lane {lane!r}"
+# The location fields plan, Group and _append read, with the types they need: param may be null, and a bool is no port.
+LOCATION: dict[str, tuple[type, ...]] = {"scheme": (str,), "host": (str,), "port": (int,), "method": (str,), "path": (str,), "param": (str, type(None))}
+# Why plan refuses a finding its lane's hook calls replayable that lacks one of them, naming the finding and its lane alone.
+NO_LOCATION = ("finding {fid} of lane {lane!r} is not replayed: the lane's findings lack the location fields knight verify groups and "
+               "replays by (scheme, host, port, method, path and param)")
 
 
 class VerifierError(Exception):
@@ -145,7 +150,8 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
 
     A lane that gives its row a `replayable` hook must give its findings the web location fields (scheme, host, port,
     method and path, and the param `_append` also reads) that this grouping, `_append` and `Group` read, or route those
-    reads through its row first."""
+    reads through its row first; a finding whose location lacks one of them, or holds one of another type, is refused
+    by name (NO_LOCATION) before any group is made."""
     candidates = [f for f in findings.collect(engagement) if f["status"] == "candidate"]
     if only:
         ids = {f["id"] for f in candidates}
@@ -164,11 +170,18 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
         if why is not None:
             skipped.append((f, why))
             continue
-        loc = f["location"]
+        loc = f.get("location")
+        if not _located(loc):
+            raise VerifierError(NO_LOCATION.format(fid=f["id"], lane=f["lane"]))
         # One group per lane and request, so each group's calls are its own row's replay call.
         groups.setdefault((f["lane"], (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])), []).append(f)
     ordered = [Group(k, sorted(v, key=lambda f: str(f["id"]))) for (_lane, k), v in groups.items()]
     return sorted(ordered, key=lambda g: str(g.findings[0]["id"])), skipped
+
+
+def _located(loc: Any) -> bool:
+    """Whether a finding's location holds every field of LOCATION with its type."""
+    return isinstance(loc, dict) and all(k in loc and isinstance(loc[k], t) and not isinstance(loc[k], bool) for k, t in LOCATION.items())
 
 
 def verify(
