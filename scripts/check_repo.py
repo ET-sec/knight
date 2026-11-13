@@ -1394,10 +1394,11 @@ def _is_upload_step(step: object) -> bool:
 # A lab step's Dependabot-bumpable value is nulled for the compare ONLY when it is the well formed thing a bump produces,
 # so a tampered value (a path-traversal RELEASE, a wrong-length or upper-case SHA256, a non numeric version) keeps its
 # value and the compare refuses it. The real ci.yml holds the well formed forms, so a genuine bump still passes.
-_LAB_RELEASE_RE = re.compile(r"release-\d{8}\.\d+")       # release-, eight digits, a dot, one or more digits
-_LAB_SHA256_RE = re.compile(r"[0-9a-f]{64}")              # exactly 64 lower case hex
-_LAB_OPA_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")        # three numbers with dots
-_LAB_PY_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")    # two or three numbers with dots
+# [0-9], not \d: \d matches any Unicode digit, so a full-width-digit value would be nulled as if well formed.
+_LAB_RELEASE_RE = re.compile(r"release-[0-9]{8}\.[0-9]+")        # release-, eight digits, a dot, one or more digits
+_LAB_SHA256_RE = re.compile(r"[0-9a-f]{64}")                     # exactly 64 lower case hex
+_LAB_OPA_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")      # three numbers with dots
+_LAB_PY_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?")  # two or three numbers with dots
 
 
 def _lab_null_if(value: object, pattern: re.Pattern) -> object:

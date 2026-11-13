@@ -697,3 +697,16 @@ def test_lab_live_env_is_the_single_source_for_the_live_step():
     mod = _module(REPO)
     live = next(s for s in mod.LAB_STEPS if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
     assert live["env"] is mod.LAB_LIVE_ENV
+
+
+def test_a_full_width_digit_release_in_both_lab_jobs_is_refused(lab_list):
+    #  \d matches any Unicode digit, so a RELEASE whose eight digits are full width would be
+    # nulled as if well formed. "well formed" is ASCII digits only, so a full-width-digit RELEASE keeps its value and
+    # the step differs from the pinned LAB_STEPS.
+    fullwidth = "release-" + "".join(chr(0xFF10 + d) for d in (2, 0, 2, 6, 1, 0, 2, 6)) + ".0"
+
+    def tamper(job):
+        _gvisor_step(job)["env"]["RELEASE"] = fullwidth
+
+    errors = lab_list.edit(lambda d: _both(d, tamper))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
