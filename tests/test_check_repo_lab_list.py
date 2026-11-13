@@ -159,7 +159,7 @@ def test_a_live_module_listed_on_two_lab_jobs_is_reported(lab_list):
 
     errors = lab_list.edit(duplicate)
     assert len(errors) == 1 and errors[0].startswith(f"{victim}:")
-    assert "lab" in errors[0] and "lab-2" in errors[0]
+    assert "(lab and lab-2)" in errors[0]
 
 
 def test_lab_3_is_read_like_lab_2(lab_list):
@@ -256,61 +256,48 @@ def test_each_lab_job_runs_the_capture_around_the_live_tests():
 
 
 def test_a_lab_n_jobs_capture_and_down_steps_use_labs_exact_names(lab_list):
-    # The capture rule accepts any step whose name starts with "Start the capture witness", and the drift rule
-    # compares only steps of the same name, so a lab-2 step renamed "Start the capture witness (lab-2)" slips past
-    # both. A lab-N must hold lab's capture start, capture stop and lab down steps under lab's exact names.
-    def rename_capture_start(job):
-        start = next(s for s in job["steps"] if str(s.get("name", "")).startswith("Start the capture witness"))
+    # The capture rule accepts any name starting with the witness prefix and the drift rule compares only same-named
+    # steps, so a lab-2 step renamed "Start the capture witness (lab-2)" slips past both. The real lab-2 is renamed in
+    # place and keeps its six modules, so the only error is the exact-name one.
+    def rename(doc):
+        start = next(s for s in doc["jobs"]["lab-2"]["steps"] if str(s.get("name", "")).startswith("Start the capture witness"))
         start["name"] = "Start the capture witness (lab-2)"
 
-    def two_jobs(doc):
-        mods = _lab_modules(doc)
-        half = len(mods) // 2
-        _set_live_modules(doc["jobs"]["lab"], mods[:half])
-        _add_lab_job(doc, "lab-2", mods[half:], break_step=rename_capture_start)
-
-    errors = lab_list.edit(two_jobs)
-    assert any("lab-2" in e and "Start the capture witness" in e for e in errors), errors
+    errors = lab_list.edit(rename)
+    assert len(errors) == 1 and "lab-2" in errors[0] and "Start the capture witness" in errors[0], errors
 
 
 def test_a_job_with_the_lab_tests_switch_must_be_named_lab_or_lab_n(lab_list):
-    # A job named "live" whose step sets KNIGHT_LAB_TESTS: "1" runs the live tests outside the lab/lab-N name
-    # pattern, so no witness rule and no list rule reaches it. Such a job must be named lab or lab-<n>, else an error.
+    # A job named "live" whose step sets KNIGHT_LAB_TESTS runs the live tests outside the lab/lab-N name pattern, so no
+    # witness rule and no list rule reaches it. Its modules are lab-2's, so the only error is the naming one.
     def add_live_job(doc):
-        _add_lab_job(doc, "live", ["tests/test_zap.py"])
+        _add_lab_job(doc, "live", _lab_modules(doc, "lab-2"))
 
     errors = lab_list.edit(add_live_job)
-    assert any("live" in e and "KNIGHT_LAB_TESTS" in e for e in errors), errors
+    assert len(errors) == 1 and "the job 'live' sets" in errors[0], errors
 
 
-def test_a_lab_n_jobs_ground_and_pre_install_steps_equal_labs(lab_list):
-    # A lab-N keeps lab's pinned runner and its token, and holds lab's named steps before the
-    # first install (the root owned runner marker among them). Three ways to weaken the ground, each an error.
-    def partitioned(break_step):
-        def edit(doc):
-            mods = _lab_modules(doc)
-            half = len(mods) // 2
-            _set_live_modules(doc["jobs"]["lab"], mods[:half])
-            _add_lab_job(doc, "lab-2", mods[half:], break_step=break_step)
-        return edit
+def test_a_lab_n_jobs_runs_on_must_equal_labs(lab_list):
+    # A lab-N on a runner other than lab's pinned ubuntu-24.04 leaves the ground the 2026-11-12 decision fixed.
+    errors = lab_list.edit(lambda d: d["jobs"]["lab-2"].update({"runs-on": "ubuntu-latest"}))
+    assert len(errors) == 1 and "lab-2" in errors[0] and "runs-on" in errors[0], errors
 
-    def diff_runner(job):
-        job["runs-on"] = "ubuntu-latest"
 
-    errors = lab_list.edit(partitioned(diff_runner))
-    assert any("lab-2" in e and "runs-on" in e for e in errors), errors
+def test_a_lab_n_jobs_permissions_must_equal_labs(lab_list):
+    # A lab-N with a job token lab does not grant leaves lab's read-only ground.
+    errors = lab_list.edit(lambda d: d["jobs"]["lab-2"].update({"permissions": {"contents": "write"}}))
+    assert len(errors) == 1 and "lab-2" in errors[0] and "permissions" in errors[0], errors
 
-    def add_permissions(job):
-        job["permissions"] = {"contents": "write"}
 
-    errors = lab_list.edit(partitioned(add_permissions))
-    assert any("lab-2" in e and "permissions" in e for e in errors), errors
+def test_a_lab_n_jobs_holds_labs_pre_install_marker(lab_list):
+    # Dropping lab-2's root owned runner marker, a named step before the first install, is caught although the drift
+    # rule, which compares only steps present in both jobs, cannot see a missing step.
+    def drop_marker(doc):
+        steps = doc["jobs"]["lab-2"]["steps"]
+        doc["jobs"]["lab-2"]["steps"] = [s for s in steps if not str(s.get("name", "")).startswith("Write the CI runner marker")]
 
-    def drop_marker(job):
-        job["steps"] = [s for s in job["steps"] if not str(s.get("name", "")).startswith("Write the CI runner marker")]
-
-    errors = lab_list.edit(partitioned(drop_marker))
-    assert any("lab-2" in e and "runner marker" in e.lower() for e in errors), errors
+    errors = lab_list.edit(drop_marker)
+    assert len(errors) == 1 and "lab-2" in errors[0] and "runner marker" in errors[0].lower(), errors
 
 
 def test_lab_2_is_a_copy_of_lab_apart_from_its_live_step():
@@ -383,15 +370,16 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total passes the 2400 s stop line.
+    # One module's seconds are raised so lab's recorded total (1500 pushes it to ~2561 s) passes the 2400 s stop line.
     errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1500.0'))
-    assert any("stop line" in e and "lab" in e for e in errors), errors
+    assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # Raised so lab's total is between 2160 and 2400: a warning, never an error.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1200.0'))
-    assert any("warning line" in w for w in warnings), (errors, warnings)
+    # 1110 puts lab at ~2171 s, inside the 2160 to 2400 band. It is chosen close to 2160 so that dropping setup_seconds
+    # (38) or install_seconds (253) from the total would fall below 2160: both are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1110.0'))
+    assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
 
@@ -406,13 +394,39 @@ def test_a_row_for_an_unlisted_module_is_an_error(lab_minutes):
 
 
 def test_a_lab_timeout_above_45_is_an_error(lab_minutes):
-    errors, _ = lab_minutes.ci(lambda d: d["jobs"]["lab"].update({"timeout-minutes": 50}))
-    assert any("timeout-minutes" in e and "over 45" in e for e in errors), errors
+    # 46 is just over the 45 minute budget, so the boundary (not merely > 50) is pinned.
+    errors, _ = lab_minutes.ci(lambda d: d["jobs"]["lab"].update({"timeout-minutes": 46}))
+    assert any("the lab job's timeout-minutes" in e for e in errors), errors
+
+
+def test_a_missing_lab_timeout_is_an_error(lab_minutes):
+    # No timeout-minutes means GitHub's 360 minute default, far past the 45 minute budget, so it must be present.
+    errors, _ = lab_minutes.ci(lambda d: d["jobs"]["lab"].pop("timeout-minutes", None))
+    assert any("the lab job's timeout-minutes" in e for e in errors), errors
 
 
 def test_a_lab_job_off_ubuntu_24_04_is_an_error(lab_minutes):
     errors, _ = lab_minutes.ci(lambda d: d["jobs"]["lab-2"].update({"runs-on": "ubuntu-latest"}))
     assert any("ubuntu-24.04" in e and "lab-2" in e for e in errors), errors
+
+
+def test_a_lab_job_with_no_minutes_table_is_an_error(lab_minutes):
+    # Dropping lab-2's whole [lab-2] table from the toml leaves it unbudgeted.
+    errors, _ = lab_minutes.toml(lambda t: t.split("[lab-2]")[0])
+    assert any("no [lab-2] table" in e for e in errors), errors
+
+
+def test_a_minutes_table_for_a_missing_lab_job_is_an_error(lab_minutes):
+    # A stale [lab-3] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger.
+    extra = '\n[lab-3]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-3.modules]\n"tests/test_zap.py" = 1.0\n'
+    errors, _ = lab_minutes.toml(lambda t: t + extra)
+    assert any("[lab-3]" in e and "does not hold" in e for e in errors), errors
+
+
+def test_run_wires_in_check_lab_minutes():
+    # The budget check must be called by the top-level runner, not only reachable in isolation: deleting the call
+    # would otherwise keep the suite green. co_names holds the global names run() references.
+    assert "check_lab_minutes" in _module(REPO).run.__code__.co_names
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "warning"])

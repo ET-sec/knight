@@ -261,7 +261,7 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
     doc["jobs"]["lab"]["permissions"] = {"contents": "read"}
     del doc["jobs"]["unit-1"]
     lab = next(s for s in doc["jobs"]["lab"]["steps"] if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
-    lab["run"] = lab["run"].replace(" tests/test_zap.py", "")
+    lab["run"] = lab["run"].replace(" tests/test_graph.py", "")  # a module still on lab after the lab-2 split
     (at / CI).write_text(yaml.safe_dump(doc, sort_keys=False))
     _plant_hook(at)
     gitrepo.stage(at, ".")
@@ -271,7 +271,7 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
                   check_repo.check_semgrepignore, check_repo.check_lab_list, check_repo.check_test_hooks,
                   check_repo.check_opa_versions, check_repo.check_pins, check_repo.check_workflow_guard):
         check(found)
-    assert any("tests/test_zap.py" in e for e in found) and any("pytest_runtest_call" in e for e in found), found
+    assert any("tests/test_graph.py: holds a KNIGHT_LAB_TESTS marker but no lab job" in e for e in found) and any("pytest_runtest_call" in e for e in found), found
     assert sorted(_module().audit(at / ".github", at)) == sorted(found)
 
 
@@ -301,16 +301,16 @@ def test_a_live_module_the_lab_job_drops_is_reported(pr):
     assert _real("check_lab_list") == []
 
     def drop(doc):
-        _lab_step(doc)["run"] = _lab_step(doc)["run"].replace(" tests/test_zap.py", "")
+        _lab_step(doc)["run"] = _lab_step(doc)["run"].replace(" tests/test_graph.py", "")  # on lab after the split
 
-    assert any(e.startswith("tests/test_zap.py: holds a KNIGHT_LAB_TESTS marker but no lab job's live test step")
+    assert any(e.startswith("tests/test_graph.py: holds a KNIGHT_LAB_TESTS marker but no lab job's live test step")
                for e in pr(drop)), pr(drop)
 
 
 def test_the_live_markers_come_from_the_repo_root_given(pr, root):
     (root / "tests/test_zap.py").write_text("def test_nothing_live():\n    pass\n")
     gitrepo.stage(root, "tests/test_zap.py")
-    assert (f"{CI}: the lab job's live test step names tests/test_zap.py, which is not a tracked test module with a"
+    assert (f"{CI}: the lab-2 job's live test step names tests/test_zap.py, which is not a tracked test module with a"
             " KNIGHT_LAB_TESTS marker") in pr(repo_root=root)
 
 

@@ -1370,6 +1370,9 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         for n in sorted(listed_by_job[name] - live):
             errors.append(f"{CI}: the {name} job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
     root = jobs.get("lab")
+    if root is None and jobs:
+        errors.append(f"{CI}: a lab job exists ({', '.join(sorted(jobs))}) but none is named lab; lab is the job every"
+                      " lab-<n> job is held equal to, so its ground, capture and down steps cannot be checked without it")
     for name in sorted(jobs):
         _check_lab_capture(errors, name, jobs[name])
         if name != "lab" and root is not None:
@@ -1401,6 +1404,11 @@ def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree |
     for key in budget:
         if LAB_JOB.fullmatch(key) and key not in jobs:
             errors.append(f"{LAB_MINUTES}: [{key}] is a table for a lab job {CI} does not hold")
+    def nonneg_number(v: object) -> bool:
+        # A real time in seconds: an int or float that is not a bool and not negative. A string, bool or negative
+        # would otherwise crash the sum or silently hide a module, so each is an error here, not a number.
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+
     for name in sorted(jobs):
         job = jobs[name]
         row = budget.get(name)
@@ -1409,17 +1417,33 @@ def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree |
             continue
         steps = _lab_live_steps(job)
         listed = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")} if steps else set()
-        mods = row.get("modules") or {}
+        mods = row.get("modules")
+        if not isinstance(mods, dict):
+            errors.append(f"{LAB_MINUTES}: [{name}.modules] must be a table of module to seconds; found "
+                          f"{type(mods).__name__ if mods is not None else 'nothing'}")
+            mods = {}
         for m in sorted(listed - set(mods)):
             errors.append(f"{LAB_MINUTES}: [{name}.modules] has no row for {m}, which {CI} runs in the {name} job")
         for m in sorted(set(mods) - listed):
             errors.append(f"{LAB_MINUTES}: [{name}.modules] has a row for {m}, which the {name} job in {CI} does not run")
         timeout = job.get("timeout-minutes")
-        if isinstance(timeout, int) and timeout > 45:
-            errors.append(f"{CI}: the {name} job's timeout-minutes is {timeout}, over 45; a lab job's budget is 45 minutes")
+        if not (isinstance(timeout, int) and not isinstance(timeout, bool) and 0 < timeout <= 45):
+            errors.append(f"{CI}: the {name} job's timeout-minutes must be an integer from 1 to 45, the lab budget; found {timeout!r}")
         if job.get("runs-on") != "ubuntu-24.04":
             errors.append(f"{CI}: the {name} job runs on {job.get('runs-on')!r}, not ubuntu-24.04")
-        total = (row.get("setup_seconds") or 0) + (row.get("install_seconds") or 0) + sum(float(v) for v in mods.values())
+        parts = {"setup_seconds": row.get("setup_seconds"), "install_seconds": row.get("install_seconds")}
+        bad = False
+        for key, v in parts.items():
+            if not nonneg_number(v):
+                errors.append(f"{LAB_MINUTES}: [{name}] {key} must be a non-negative number; found {v!r}")
+                bad = True
+        for m in sorted(mods):
+            if not nonneg_number(mods[m]):
+                errors.append(f"{LAB_MINUTES}: [{name}.modules] {m} must be a non-negative number; found {mods[m]!r}")
+                bad = True
+        if bad:
+            continue  # a total from a missing, negative or non-numeric value is meaningless, so the budget is not read
+        total = parts["setup_seconds"] + parts["install_seconds"] + sum(mods.values())
         if total > LAB_STOP_SECONDS:
             errors.append(f"{LAB_MINUTES}: the {name} job's recorded minutes total {total:.0f} s, over the {LAB_STOP_SECONDS} s stop line")
         elif total > LAB_WARN_SECONDS:
