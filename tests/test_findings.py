@@ -1594,3 +1594,60 @@ def test_problems_runs_the_rules_of_the_findings_own_row_and_not_the_web_rows(mo
     old["verification"]["evidence_sha256"] = "e" * 64
     assert findings.problems(old) == web_lines[:2]
     assert seen == ["zz"]
+
+
+def zz_scan():
+    """The ZAP baseline record `scan` writes, as a call of lane zz whose alerts sit in the zz row's field."""
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    run.write_record(run.Result("done", {**SCAN, "lane": "zz", "resolved_address": APPROVED}, evidence_sha256=ev),
+                     {"origin": {"scheme": "http", "port": 3000}, "zz_alerts": alerts})
+    return last_call()
+
+
+def replay_of_lane(lane, finding, fixture, run_id="v1"):
+    """A finished replay call of the finding's request, as `replay` writes one, made in lane `lane`; its chain entry."""
+    loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
+    out = b"".join(json.dumps({**json.loads(line), "request_sha256": sha256}).encode() + b"\n" for line in (REPLIES / fixture).read_text().splitlines())
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, out)
+    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256}
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": "replay", "profile": "request", "target": SCAN["target"],
+            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"]}, "resolved_address": APPROVED, "replay_of": named}
+    responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)]
+    run.write_record(run.Result("done", call, evidence_sha256=ev, responses=responses), {})
+    return last_call()
+
+
+def test_a_web_verdict_citing_another_rows_replay_entry_is_refused(home, monkeypatch):
+    # The zz row's replay call is web's in every field but the lane, so only the row it belongs to tells the two apart.
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"))
+    scan()
+    f = csp_at_root()
+    rep = replay_of_lane("zz", f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == (f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']}, cites entry {rep['seq']}, "
+                              "which is not a done replay call the audit chain vouches for")
+
+
+def test_each_rows_verdict_reader_sees_the_replay_entries_of_its_own_row_alone(home, monkeypatch):
+    seen = []
+
+    def zz_judged(reader, f, entry, replays, by_seq):
+        seen.append((f["lane"], sorted(replays)))
+        return findings._judged_again(reader, f, entry, replays, by_seq)
+
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"), judged_again=zz_judged)
+    zz_scan()
+    f = csp_at_root()
+    assert f["lane"] == "zz"
+    replay(f, "10038-positive.jsonl")
+    rep = replay_of_lane("zz", f, "10038-positive.jsonl", run_id="v2")
+    verdict("finding_replayed", f, rep)
+    got = by_id(f["id"])
+    assert (got["lane"], got["status"]) == ("zz", "verified")
+    assert seen == [("zz", [rep["seq"]])]

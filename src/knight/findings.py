@@ -174,9 +174,9 @@ class Lane:
     findings. `problems` holds a finding/2 document of the lane to the rules
     the schema cannot state. `replay_call` is the lane, tool and profile of the
     call a verdict is judged on, `judged_again` judges a verdict entry again
-    from the chain, `blocks` fills the reproduce and verification blocks, and
-    `reported_after` names a later call that may have reported the finding
-    again. `section4` gives the report's section 4 lines for one verified
+    from the chain, on the finished replay calls of that call alone, `blocks`
+    fills the reproduce and verification blocks, and `reported_after` names a
+    later call that may have reported the finding again. `section4` gives the report's section 4 lines for one verified
     finding, between its heading and the tester's notes, and `section6` the
     section 6 lines for the lane's findings that are not in section 4, with
     the SHA-256 of a criteria table when a line printed it.
@@ -523,17 +523,19 @@ def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[s
 def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """The findings by id, each moved by the verdicts that hold, and the entries that named each, from one read of the chain."""
     found: dict[str, dict[str, Any]] = {}
-    # The finished replay calls the chain vouches for, by sequence number, each with its entry data and record.
-    replays: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+    # The finished replay calls the chain vouches for, by the row whose replay call each is and then by sequence number,
+    # each with its entry data and record, so a row judges a verdict again only on its own lane's replays.
+    replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]] = {name: {} for name in LANES}
     try:
         if reader is not None and reader.engagement != engagement:
             raise FindingError(f"the reader given is for engagement {reader.engagement}, not {engagement}")
         reader = reader or records.open(engagement)
         head, vouched = reader.vouched_records(upto)
-        replay_calls = [row.replay_call for row in LANES.values()]
         for entry, data, body in vouched:
-            if (data.get("lane"), data.get("tool"), data.get("profile")) in replay_calls:
-                replays[entry["seq"]] = (data, body)
+            called = (data.get("lane"), data.get("tool"), data.get("profile"))
+            for row in LANES.values():
+                if called == row.replay_call:
+                    replays[row.name][entry["seq"]] = (data, body)
             # Each lane's results field gives that lane's candidates, built by its row.
             for row in LANES.values():
                 results = body.get(row.field)
@@ -572,10 +574,11 @@ def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any
     return entries
 
 
-def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], entries: list[dict[str, Any]],
-              reopen: bool) -> dict[str, list[dict[str, Any]]]:
+def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]],
+              entries: list[dict[str, Any]], reopen: bool) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
-    With `reopen` False no scan reopens a drop."""
+    A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
+    False no scan reopens a drop."""
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
     by_seq = {e["seq"]: e for e in entries}
@@ -621,7 +624,8 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if f is None:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
-        held = lane_row(f["lane"], f"finding {f['id']}").judged_again(reader, f, entry, replays, by_seq)
+        own = lane_row(f["lane"], f"finding {f['id']}")
+        held = own.judged_again(reader, f, entry, replays[own.name], by_seq)
         row = rows.get((f["status"], kind))
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
