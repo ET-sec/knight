@@ -655,7 +655,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if f is None:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
-        own = lane_row(f["lane"], f"finding {f['id']}")
+        own = lane_row(f.get("lane"), f"finding {f['id']}")
         held = own.judged_again(reader, f, entry, replays[own.name], by_seq)
         row = rows.get((f["status"], kind))
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
@@ -795,7 +795,7 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
     # The finding's own row: its replay call's tool and its blocks.
-    own = lane_row(f["lane"], f"finding {f['id']}")
+    own = lane_row(f.get("lane"), f"finding {f['id']}")
     if data.get("by") != VERIFIER:
         raise FindingError(f"{where} was not written by knight verify")
     if data.get("result") != VERDICTS[kind]:

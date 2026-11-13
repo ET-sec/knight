@@ -1819,3 +1819,54 @@ def test_collect_refuses_an_id_held_under_another_lane_in_either_order(web_first
         findings.collect(ENGAGEMENT)
     assert str(err.value) == (f"finding {fid} is held under lane {first!r}, and record {name} reports it under lane {second!r}; "
                               "an id names one finding of one lane")
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize("lane", ["no-such-lane", None], ids=["unknown-lane", "no-lane-key"])
+def test_knight_findings_asks_every_findings_row_before_either_mode_prints(mode, lane, home, monkeypatch, capsys):
+    # A zz row and a zz scan, and the last finding's lane changed to one no row holds or taken away: both output modes
+    # refuse it by name and print nothing, the JSON one too.
+    stand_in(monkeypatch)
+    zz_scan()
+    collect = findings.collect
+
+    def changed(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        if lane is None:
+            del found[-1]["lane"]
+        else:
+            found[-1]["lane"] = lane
+        return found
+
+    monkeypatch.setattr(findings, "collect", changed)
+    last = changed(ENGAGEMENT)[-1]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, *mode]) == 2
+    got = capsys.readouterr()
+    assert got.out == ""
+    assert got.err == f"refuse: finding {last['id']} is of lane {lane!r}, which the lane table does not hold, so Knight lists no finding of it\n"
+
+
+def test_the_verdict_reader_refuses_by_name_a_finding_with_no_lane_key(home, monkeypatch):
+    # A zz row whose builder leaves the lane out, and a verdict entry naming one of its findings: the verdict reader asks
+    # the row with the missing lane and refuses by name, before the schema check would name it.
+    web_row = findings.LANES["web"]
+
+    def laneless(*args):
+        out = web_row.build(*args)
+        for f in out:
+            del f["lane"]
+        return out
+
+    stand_in(monkeypatch, build=laneless)
+    zz_scan()
+    fid = findings.finding_id(ENGAGEMENT, SCAN["target"], parse.zap_json_v1(ZAP_JUICE_SHOP.read_bytes())[0])
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", {"finding": fid})
+    want = f"finding {fid} is of lane None, which the lane table does not hold, so Knight lists no finding of it"
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == want
+    entry = {"seq": 9, "kind": "finding_replayed", "data": {"finding": fid}}
+    with pytest.raises(findings.FindingError) as err:
+        findings._judged_again(None, {"id": fid, "status": "candidate"}, entry, {}, {})
+    assert str(err.value) == want

@@ -2551,14 +2551,16 @@ def _findings(args: argparse.Namespace) -> int:
     rows = findings.collect(args.engagement, args.at)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
+    # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
+    held = [findings.lane_row(f.get("lane"), f"finding {f['id']}") for f in rows]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
         return 0 if rows else 1
     if not rows:
         print("no findings recorded")
         return 1
-    # Each finding's lane row gives its lines; every line is printed before any, so a finding no row holds prints nothing.
-    lines = [line for f in rows for line in findings.lane_row(f["lane"], f"finding {f['id']}").listing(f)]
+    # Each finding's lane row gives its lines; every line is printed before any.
+    lines = [line for f, row in zip(rows, held, strict=True) for line in row.listing(f)]
     for line in lines:
         print(line)
     return 0

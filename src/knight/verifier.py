@@ -123,7 +123,7 @@ class Group:
         builds the request from it, and they differ only in their ordinal."""
         scheme, port, _method, _path, host = self.key
         # A group holds findings of one lane (plan), and its row names the replay call.
-        lane, tool, prof = findings.lane_row(self.findings[0]["lane"], f"finding {self.findings[0]['id']}").replay_call
+        lane, tool, prof = findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}").replay_call
         return [{"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool, "profile": prof, "target": host,
                  "inputs": {"finding": self.findings[0]["id"], "scheme": scheme, "port": port, "sends": CALL_SENDS, "ordinal": n}}
                 for n in range(1, web.SENDS + 1)]
@@ -171,7 +171,7 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
     groups: dict[tuple[str, Key], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
-        hook = findings.lane_row(f["lane"], f"finding {f['id']}").replayable
+        hook = findings.lane_row(f.get("lane"), f"finding {f['id']}").replayable
         if hook is None:
             skipped.append((f, NO_HOOK.format(lane=f["lane"])))
             continue
@@ -360,7 +360,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
     verdict on one call of three sends has."""
     loc, fid = f["location"], f["id"]
-    row = findings.lane_row(f["lane"], f"finding {fid}")
+    row = findings.lane_row(f.get("lane"), f"finding {fid}")
     header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
     _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
     cdata: dict[str, Any] = call["data"] if call is not None else {}
@@ -434,7 +434,7 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     if not to:
         return None
     seq = entries[-1]["seq"] + 1 if entries else 0
-    row = findings.lane_row(f["lane"], f"finding {f['id']}")
+    row = findings.lane_row(f.get("lane"), f"finding {f['id']}")
     reproduce, verification = row.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"],
                                          data["reason"], audit._now(), seq, replays)
     wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})

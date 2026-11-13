@@ -1251,3 +1251,29 @@ def test_knight_verify_refuses_by_name_a_candidate_of_a_hooked_lane_other_than_w
     assert capsys.readouterr().err == f"refuse: {want}\n"
     assert sent == [] and judged == []
     assert len(audit.entries(ENGAGEMENT)) == before and verdicts() == []
+
+
+def laneless():
+    """A candidate with the web location fields and no lane key."""
+    return {"id": ZZ_ID, "status": "candidate", "location": dict(WEB_LOCATION)}
+
+
+@pytest.mark.parametrize("site", ["plan", "group-calls", "append", "moved-problem"])
+def test_knight_verify_refuses_by_name_a_finding_with_no_lane_key(site, home, monkeypatch):
+    # With a second row zz installed, a finding that has no lane key at all reaches each place that asks its row: each
+    # gives the lane table's named refusal for lane None, never a bare KeyError.
+    zz_candidates(monkeypatch, WEB_LOCATION)
+    f = laneless()
+    monkeypatch.setattr(findings, "collect", lambda engagement, **kw: [f])
+    key = ("http", 80, "GET", "/", "example.com")
+    verdict = web.Verdict("reproduced", [], [], "x")
+    data = {"result": "reproduced", "request": {}, "criteria": [], "run_id": "v1", "evidence_sha256": None, "reason": "x"}
+    run_site = {
+        "plan": lambda: verifier.plan(ENGAGEMENT),
+        "group-calls": lambda: verifier.Group(key, [f]).calls(ENGAGEMENT, "v1"),
+        "append": lambda: verifier._append(ENGAGEMENT, f, None, verdict, {}),
+        "moved-problem": lambda: verifier._moved_problem(f, data, 0, []),
+    }[site]
+    with pytest.raises(findings.FindingError) as err:
+        run_site()
+    assert str(err.value) == f"finding {ZZ_ID} is of lane None, which the lane table does not hold, so Knight lists no finding of it"
