@@ -1986,3 +1986,59 @@ def test_sections_4_and_6_print_a_finding_through_its_own_lanes_row_and_never_th
     assert {g["lane"] for g in found} == {"zz"} and others
     # The web row is asked for section 6 with no finding, as every row is; it prints none of zz's.
     assert seen == {"web 4": [], "web 6": [[]], "zz 4": [f["id"]], "zz 6": [others]}
+
+
+# --- The report fails closed on a lane no row holds, and reads the criteria table with no finding left ---
+
+
+def only(monkeypatch, pick, lanes=()):
+    """findings.collect keeping the findings `pick` takes, the first ones moved to the lanes `lanes` names, in order; the rest keep theirs."""
+    collect = findings.collect
+
+    def kept(*args, **kwargs):
+        found = [f for f in collect(*args, **kwargs) if pick(f)]
+        for f, lane in zip(found, lanes, strict=False):
+            f["lane"] = lane
+        return found
+
+    monkeypatch.setattr(findings, "collect", kept)
+
+
+def test_a_report_whose_only_finding_is_of_a_lane_no_row_holds_is_refused(home, signed, monkeypatch):
+    f, _rep, _v = verified_csp()
+    only(monkeypatch, lambda g: g["id"] == f["id"], ["no-such-lane"])
+    with pytest.raises(importlib.import_module("knight.report").ReportError) as err:
+        rendered(signed)
+    assert str(err.value) == "the report is not rendered: 1 finding is of lane 'no-such-lane', which the lane table does not hold"
+
+
+def test_findings_of_two_lanes_no_row_holds_are_named_in_one_refusal(home, signed, monkeypatch):
+    verified_csp()
+    only(monkeypatch, lambda g: True, ["no-such-lane-2", "no-such-lane", "no-such-lane-2"])
+    with pytest.raises(importlib.import_module("knight.report").ReportError) as err:
+        rendered(signed)
+    assert str(err.value) == ("the report is not rendered: 1 finding is of lane 'no-such-lane', which the lane table does not hold; "
+                              "2 findings are of lane 'no-such-lane-2', which the lane table does not hold")
+
+
+@pytest.mark.parametrize("left", ["no finding", "every finding verified"])
+def test_with_no_finding_left_for_section_6_the_criteria_table_is_still_read(home, signed, monkeypatch, left):
+    verified_csp()
+    only(monkeypatch, (lambda g: False) if left == "no finding" else (lambda g: g["status"] == "verified"))
+    head = audit.entries(ENGAGEMENT)[-1]["seq"]
+    assert f"Every finding was verified as of audit chain entry {head}" in section(rendered(signed), 6)
+
+    class Broken:
+        """verify.web as the report reads it, with a criteria table that cannot be read; the verdict reader keeps the real one."""
+
+        def __getattr__(self, name):
+            return getattr(verify_web, name)
+
+        def table(self):
+            raise importlib.import_module("knight.verify").VerifyError("the table is broken for this test")
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(report, "verify_web", Broken())
+    with pytest.raises(report.ReportError) as err:
+        rendered(signed)
+    assert str(err.value) == "the verifier's criteria table cannot be read: the table is broken for this test"
