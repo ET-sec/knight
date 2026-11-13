@@ -842,7 +842,8 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     # profile.validate holds a profile with a finding input to a scheme input and one port.
     if port is None or not isinstance(values.get("scheme"), str):
         raise profile.ProfileError("a profile with a finding input must name a scheme and one port")
-    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader)
+    # The finding must be of the call's own lane, so a replay call never builds a request from another lane's finding.
+    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"])
     _, sha256 = findings.request_bytes(req["method"], req["path"], req["host_header"])
     slots = {"replay.host_header": req["host_header"], "replay.method": req["method"], "replay.path": req["path"]}
     return slots, {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}

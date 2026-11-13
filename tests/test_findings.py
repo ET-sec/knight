@@ -1764,3 +1764,38 @@ def test_collect_builds_a_records_results_with_the_row_of_its_own_lane_alone(hom
     found = findings.collect(ENGAGEMENT)
     assert found and {f["lane"] for f in found} == {"zz"}
     assert built == [("zz", rec["data"]["record"])]
+
+
+# --- Each lane's ids, replay requests and listing go through its own row ---------------------
+
+def web_replay_call(fid):
+    """A web replay call naming finding `fid`, and the replay profile it runs, as the run loop hands them to run.replay_request."""
+    call = {"engagement": ENGAGEMENT, "run_id": "v1", "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
+            "inputs": {"finding": fid, "scheme": "http", "port": 3000}}
+    return call, run.profile.load("web", "replay", catalog_profile="request")
+
+
+def test_a_web_replay_call_naming_a_finding_of_another_lane_gets_no_request(home, monkeypatch):
+    # The zz row is web's in every part but its lane, field and replay call, so only the finding's lane tells the two
+    # apart: the request is refused by name before its location or found_by is read, and no slot or replay_of is built.
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"))
+    zz_scan()
+    f = csp_at_root()
+    assert f["lane"] == "zz"
+    call, prof = web_replay_call(f["id"])
+    want = f"finding {f['id']} is of lane 'zz', and this replay call is of lane 'web', so it is not replayed"
+    with pytest.raises(findings.FindingError) as err:
+        run.replay_request(call, prof, {"finding": f["id"], "scheme": "http"}, 3000)
+    assert str(err.value) == want
+    with pytest.raises(findings.FindingError) as err:
+        findings.request(ENGAGEMENT, f["id"], SCAN["target"], None, "http", 3000, lane="web")
+    assert str(err.value) == want
+
+
+def test_a_web_replay_call_naming_a_web_finding_gets_webs_request_as_before(home):
+    scan()
+    f = csp_at_root()
+    call, prof = web_replay_call(f["id"])
+    slots, replay_of = run.replay_request(call, prof, {"finding": f["id"], "scheme": "http"}, 3000)
+    assert slots == {"replay.host_header": "juice-shop.lab.test:3000", "replay.method": "GET", "replay.path": "/"}
+    assert replay_of == {"finding": f["id"], "tool": "zap", "profile": "baseline", "request_sha256": request_of(f)["request_sha256"]}

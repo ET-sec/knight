@@ -931,18 +931,23 @@ def request_bytes(method: str, path: str, host: str) -> tuple[bytes, str]:
 
 
 def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
-            reader: records.Reader | None = None) -> dict[str, Any]:
+            reader: records.Reader | None = None, lane: str = REPLAY_CALL[0]) -> dict[str, Any]:
     """The request a replay call resends for a candidate finding the audit chain vouches for; FindingError says why there is none.
 
     `target` is the call's target as the gate judges it and `approved` the
     address the gate approved for it, or None while none is known. The
     finding's host must be one of the two, and the Host header is built from
     that value of the call's, never from the finding's text. `reader` reads the findings, as for `collect`.
+    `lane` is the lane of the replay call served, web's unless named: a
+    finding of another lane is refused by name before its location or
+    found_by is read.
     """
     found = {f["id"]: f for f in collect(engagement, reader=reader)}
     f = found.get(finding_id)
     if f is None:
         raise FindingError(f"finding {finding_id} is not one the audit chain vouches for in engagement {engagement}, so it is not replayed")
+    if f.get("lane") != lane:
+        raise FindingError(f"finding {finding_id} is of lane {f.get('lane')!r}, and this replay call is of lane {lane!r}, so it is not replayed")
     if f["status"] != "candidate":
         raise FindingError(f"finding {finding_id} is {f['status']}, and only a candidate is replayed")
     by, loc = f["found_by"], f["location"]
