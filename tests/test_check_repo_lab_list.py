@@ -619,3 +619,81 @@ def test_an_injection_scope_git_does_not_track_is_reported(tmp_path):
     message = f"{INJECTION_SCOPE}: missing or not tracked; the injection suite reads it and its window is checked here"
     assert errors.count(message) == 1
     assert not any(m.startswith(INJECTION_SCOPE) and m != message for m in errors)
+
+
+# --- A16: the bumpable bits are nulled only when well formed, and LAB_LIVE_ENV is the one source of the live env ---
+
+
+def _gvisor_step(job):
+    return next(s for s in job["steps"] if "RELEASE" in (s.get("env") or {}))
+
+
+def _opa_step(job):
+    return next(s for s in job["steps"] if "setup-opa" in str(s.get("uses", "")))
+
+
+def _py_step(job):
+    return next(s for s in job["steps"] if "setup-python" in str(s.get("uses", "")))
+
+
+def test_a_path_traversal_release_in_both_lab_jobs_is_refused(lab_list):
+    # curl folds dot segments, so RELEASE=../../../../evil/.../x with a matching SHA256,
+    # set in BOTH jobs, would install another archive and still compare equal while _lab_normalize nulled RELEASE whatever
+    # its value. It is now nulled only when it is release-, eight digits, a dot, digits, so this value keeps its value and
+    # the step differs from the pinned LAB_STEPS.
+    def tamper(job):
+        _gvisor_step(job)["env"]["RELEASE"] = "../../../../evil/fork/releases/download/x"
+
+    errors = lab_list.edit(lambda d: _both(d, tamper))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_a_malformed_sha256_in_both_lab_jobs_is_refused(lab_list):
+    # SHA256 is nulled only when it is exactly 64 lower case hex; an upper case or short digest keeps its value, so a
+    # checksum that does not match the real archive cannot ride along by being nulled.
+    def tamper(job):
+        _gvisor_step(job)["env"]["SHA256"] = "DEADBEEF"
+
+    errors = lab_list.edit(lambda d: _both(d, tamper))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_a_nonnumeric_opa_version_in_both_lab_jobs_is_refused(lab_list):
+    # setup-opa version is nulled only when it is three numbers with dots; "latest" would float the pin, so it keeps its
+    # value and the step differs.
+    def tamper(job):
+        _opa_step(job)["with"]["version"] = "latest"
+
+    errors = lab_list.edit(lambda d: _both(d, tamper))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_a_nonnumeric_python_version_in_both_lab_jobs_is_refused(lab_list):
+    # setup-python python-version is nulled only when it is two or three numbers with dots; a floating spec keeps its
+    # value and the step differs.
+    def tamper(job):
+        _py_step(job)["with"]["python-version"] = "3.x"
+
+    errors = lab_list.edit(lambda d: _both(d, tamper))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_a_well_formed_bump_of_all_four_keys_still_passes(lab_list):
+    # Dependabot's own bumps stay well formed, so bumping the OPA version, the python version, the gVisor release and its
+    # checksum together, in both jobs, still normalizes to the pin and passes: the tightening does not break Dependabot.
+    def bump(job):
+        _opa_step(job)["with"]["version"] = "1.23.0"
+        _py_step(job)["with"]["python-version"] = "3.13"
+        g = _gvisor_step(job)
+        g["env"]["RELEASE"] = "release-20270101.0"
+        g["env"]["SHA256"] = "a" * 64
+
+    errors = lab_list.edit(lambda d: _both(d, bump))
+    assert errors == [], errors
+
+
+def test_lab_live_env_is_the_single_source_for_the_live_step():
+    # LAB_LIVE_ENV is the one copy: LAB_STEPS' live step takes its env from it, so the two cannot drift apart.
+    mod = _module(REPO)
+    live = next(s for s in mod.LAB_STEPS if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+    assert live["env"] is mod.LAB_LIVE_ENV

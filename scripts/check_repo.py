@@ -1281,6 +1281,13 @@ LAB_RUN_10 = 'dir=/var/lib/knight-witness\npid="$(sudo cat "$dir/tcpdump.pid" 2>
 
 LAB_RUN_QUICKSTART = 'set -euo pipefail\nPYTHONPATH=src python scripts/check_quickstart.py\nwork="$(mktemp -d)"\nexport KNIGHT_HOME="$work/home"\nmkdir "$work/bin"\nprintf \'#!/bin/sh\\nexec %s -m knight.cli "$@"\\n\' "$(command -v python)" > "$work/bin/knight"\nchmod 0755 "$work/bin/knight"\nexport PATH="$work/bin:$PATH"\npython scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"\ncat "$work/quickstart.sh"\nstart=$(date +%s)\ncode=0\nbash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?\necho "the quickstart script exited ${code} after $(( $(date +%s) - start )) seconds"\ntest "$code" -eq 0\ngrep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }\ngrep -Eq \'^chain intact: [1-9][0-9]* entries$\' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }\n'
 
+LAB_LIVE_ENV = {
+    'PYTHONPATH': 'src',
+    'KNIGHT_LAB_TESTS': '1',
+    'KNIGHT_EXPECT_LAB_IPV6': '1',
+    'KNIGHT_SHARD_COUNT': '1',
+}
+
 LAB_STEPS = [
     {
         'uses': 'actions/checkout',
@@ -1333,12 +1340,7 @@ LAB_STEPS = [
     },
     {
         'name': None,
-        'env': {
-            'PYTHONPATH': 'src',
-            'KNIGHT_LAB_TESTS': '1',
-            'KNIGHT_EXPECT_LAB_IPV6': '1',
-            'KNIGHT_SHARD_COUNT': '1',
-        },
+        'env': LAB_LIVE_ENV,
         'run': None,
     },
     {
@@ -1374,13 +1376,6 @@ LAB_STEPS = [
     },
 ]
 
-LAB_LIVE_ENV = {
-    'PYTHONPATH': 'src',
-    'KNIGHT_LAB_TESTS': '1',
-    'KNIGHT_EXPECT_LAB_IPV6': '1',
-    'KNIGHT_SHARD_COUNT': '1',
-}
-
 # The lab jobs that are required checks; a lab-<n> off this list is refused (one more adds a name here).
 LAB_JOB_NAMES = ('lab', 'lab-2')
 LAB_RUNS_ON = 'ubuntu-24.04'
@@ -1396,19 +1391,52 @@ def _is_upload_step(step: object) -> bool:
     return isinstance(step, dict) and "upload-artifact" in str(step.get("uses", ""))
 
 
+# A lab step's Dependabot-bumpable value is nulled for the compare ONLY when it is the well formed thing a bump produces,
+# so a tampered value (a path-traversal RELEASE, a wrong-length or upper-case SHA256, a non numeric version) keeps its
+# value and the compare refuses it. The real ci.yml holds the well formed forms, so a genuine bump still passes.
+_LAB_RELEASE_RE = re.compile(r"release-\d{8}\.\d+")       # release-, eight digits, a dot, one or more digits
+_LAB_SHA256_RE = re.compile(r"[0-9a-f]{64}")              # exactly 64 lower case hex
+_LAB_OPA_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")        # three numbers with dots
+_LAB_PY_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")    # two or three numbers with dots
+
+
+def _lab_null_if(value: object, pattern: re.Pattern) -> object:
+    """None when value is a string fully matching pattern (so a well formed bump compares equal), else the value kept."""
+    return None if isinstance(value, str) and pattern.fullmatch(value) else value
+
+
+def _lab_null_with(key: str, value: object) -> object:
+    if key == "version":
+        return _lab_null_if(value, _LAB_OPA_VERSION_RE)
+    if key == "python-version":
+        return _lab_null_if(value, _LAB_PY_VERSION_RE)
+    return value
+
+
+def _lab_null_env(key: str, value: object) -> object:
+    if key == "RELEASE":
+        return _lab_null_if(value, _LAB_RELEASE_RE)
+    if key == "SHA256":
+        return _lab_null_if(value, _LAB_SHA256_RE)
+    return value
+
+
 def _lab_normalize(step: dict) -> dict:
     """A lab step with its Dependabot-bumpable bits and its lab-N named differences nulled, so it compares equal across
     an action SHA bump, an OPA or Python version bump, a gVisor release and checksum bump, the live step's own name
-    and module list, and a per-job capture artifact name, and across nothing else. LAB_STEPS is the lab job's steps
-    with this same normalization applied, so a deliberate lab step change updates LAB_STEPS in the same change."""
+    and module list, and a per-job capture artifact name, and across nothing else. The version, python-version, RELEASE
+    and SHA256 values are nulled ONLY when well formed (a three- or two/three-number version, release- then eight digits
+    a dot and digits, 64 lower case hex), so a tampered value (a path-traversal RELEASE with a matching checksum) keeps
+    its value and the compare refuses it. LAB_STEPS is the lab job's steps with this same
+    normalization applied, so a deliberate lab step change updates LAB_STEPS in the same change."""
     out: dict = {}
     for k, v in step.items():
         if k == "uses":
             out[k] = str(v).split("@")[0]
         elif k == "with" and isinstance(v, dict):
-            out[k] = {wk: (None if wk in ("version", "python-version") else wv) for wk, wv in v.items()}
+            out[k] = {wk: _lab_null_with(wk, wv) for wk, wv in v.items()}
         elif k == "env" and isinstance(v, dict):
-            out[k] = {ek: (None if ek in ("RELEASE", "SHA256") else ev) for ek, ev in v.items()}
+            out[k] = {ek: _lab_null_env(ek, ev) for ek, ev in v.items()}
         else:
             out[k] = v
     if _is_live_step(out):
