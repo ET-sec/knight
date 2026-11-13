@@ -107,14 +107,25 @@ def tree(tmp_path: Path, module: str) -> Path:
     return root
 
 
-def step(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+def step(root: Path, tmp_path: Path, timeout: str | None = None) -> subprocess.CompletedProcess:
     """The policy job's Semgrep step as CI runs it under bash -e, in `root`, with the planted case test left out, since
-    the tree has no planted cases."""
+    the tree has no planted cases.
+
+    Semgrep's scan has a per-rule, per-file timeout (5 seconds by default, used here since the CI scan line sets none),
+    and `--error` turns a timeout into a non-zero exit. A GitHub runner is idle enough to scan the largest file,
+    src/knight/cli.py, well inside 5 seconds, but on a developer box running a mutation run and several suites at once
+    (load 15 to 19) the same scan can pass 5 seconds and the step exits non-zero on a timeout, not a finding. A test
+    that only cares which folders the ignore file leaves in or out, not the timeout behaviour, passes `timeout="0"` to
+    turn the per-rule timeout off, so its result is decided by the scan, not the clock; the overall run is still bounded
+    by this call's SCAN_SECONDS. The CI step keeps the default, and test_semgrep_timeout.py tests that a timeout there
+    fails the step."""
     if SEMGREP is None:
         pytest.fail("CI is set and Semgrep is missing, so the policy job's scan was never tested")
     lines = [line for line in scan_step() if " --test " not in line]
     script = "\n".join(lines).replace(SEMGREP_IN_CI, shlex.quote(SEMGREP)).replace(
         "python scripts/", f"{shlex.quote(sys.executable)} {shlex.quote(str(REPO))}/scripts/")
+    if timeout is not None:
+        script = script.replace(f"{shlex.quote(SEMGREP)} scan", f"{shlex.quote(SEMGREP)} scan --timeout {shlex.quote(timeout)}", 1)
     return subprocess.run(["bash", "-e", "-c", script], cwd=root, env=semgrep_env(tmp_path), capture_output=True,
                           text=True, timeout=SCAN_SECONDS, check=False)
 
@@ -155,7 +166,9 @@ def test_the_step_scans_every_python_file_but_the_tests_and_the_planted_cases(tm
     # a flag added to its scan line that drops a folder fails here, as does a Semgrep that stops leaving tests/ out or
     # a new folder of Python that SCANNED_TOP, and so the docs, do not name.
     (tmp_path / "runner").mkdir()
-    run = step(REPO, tmp_path)
+    # timeout="0" so a loaded box cannot trip the per-rule timeout on src/knight/cli.py and decide this with the clock;
+    # the ignore file's effect, which folders are scanned, is what this asserts.
+    run = step(REPO, tmp_path, timeout="0")
     assert run.returncode == 0, run.stdout + run.stderr
     scanned = set(json.loads((tmp_path / "runner" / "semgrep.json").read_text(encoding="utf-8"))["paths"]["scanned"])
     sys.path.insert(0, str(REPO / "scripts"))
