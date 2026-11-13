@@ -111,9 +111,10 @@ def test_the_real_lab_list_passes():
     assert errors == []
 
 
-def test_a_live_module_left_off_the_single_lab_list_is_reported(lab_list):
-    errors = lab_list(lambda run: run.replace(" tests/test_zap.py", ""))
-    assert len(errors) == 1 and "tests/test_zap.py" in errors[0] and "KNIGHT_LAB_TESTS" in errors[0]
+def test_a_live_module_left_off_its_lab_list_is_reported(lab_list):
+    # A module dropped from lab's list (and on no other lab job) would never run in CI.
+    errors = lab_list(lambda run: run.replace(" tests/test_guard.py", ""))
+    assert len(errors) == 1 and "tests/test_guard.py" in errors[0] and "KNIGHT_LAB_TESTS" in errors[0]
 
 
 def test_a_listed_module_that_is_gone_is_reported(lab_list):
@@ -133,35 +134,40 @@ def test_a_lab_marker_under_another_name_is_still_found(lab_list):
 
 
 def test_a_live_module_on_no_lab_job_is_reported(lab_list):
-    # Two lab jobs partition the modules; one module is put on neither, so it would never run in CI.
-    def two_jobs(doc):
-        mods = _lab_modules(doc)
-        victim = "tests/test_graph.py"
-        assert victim in mods
-        on_lab_2 = ["tests/test_zap.py"]
-        _set_live_modules(doc["jobs"]["lab"], [m for m in mods if m != victim and m not in on_lab_2])
-        _add_lab_job(doc, "lab-2", on_lab_2)
+    # A module dropped from whichever lab job holds it, and on no other, would never run in CI. The real tree
+    # partitions the live modules across lab and lab-2 already.
+    victim = "tests/test_graph.py"
 
-    errors = lab_list.edit(two_jobs)
-    assert len(errors) == 1 and errors[0].startswith("tests/test_graph.py:") and "no lab job" in errors[0]
+    def drop_victim(doc):
+        for job in doc["jobs"]:
+            if LAB_JOB.match(job):
+                mods = _lab_modules(doc, job)
+                if victim in mods:
+                    _set_live_modules(doc["jobs"][job], [m for m in mods if m != victim])
+
+    errors = lab_list.edit(drop_victim)
+    assert len(errors) == 1 and errors[0].startswith(f"{victim}:") and "no lab job" in errors[0]
 
 
 def test_a_live_module_listed_on_two_lab_jobs_is_reported(lab_list):
-    # lab keeps the full list; lab-2 also lists one of its modules, so that module is on two jobs.
-    def two_jobs(doc):
-        _add_lab_job(doc, "lab-2", ["tests/test_zap.py"])
+    # A module on lab is also put on lab-2, so it is on two jobs and would run twice.
+    victim = "tests/test_guard.py"  # on lab in the real tree
 
-    errors = lab_list.edit(two_jobs)
-    assert len(errors) == 1 and errors[0].startswith("tests/test_zap.py:")
+    def duplicate(doc):
+        _set_live_modules(doc["jobs"]["lab-2"], _lab_modules(doc, "lab-2") + [victim])
+
+    errors = lab_list.edit(duplicate)
+    assert len(errors) == 1 and errors[0].startswith(f"{victim}:")
     assert "lab" in errors[0] and "lab-2" in errors[0]
 
 
 def test_lab_3_is_read_like_lab_2(lab_list):
-    # A third lab job lab-3 is read like lab-2: a module only on lab-3 counts as covered, not missing.
+    # A third lab job lab-3 is read like lab-2: a module moved to lab-3 alone counts as covered, not missing.
+    victim = "tests/test_guard.py"  # on lab in the real tree
+
     def three_jobs(doc):
-        mods = _lab_modules(doc)
-        _set_live_modules(doc["jobs"]["lab"], [m for m in mods if m != "tests/test_zap.py"])
-        _add_lab_job(doc, "lab-3", ["tests/test_zap.py"])
+        _set_live_modules(doc["jobs"]["lab"], [m for m in _lab_modules(doc, "lab") if m != victim])
+        _add_lab_job(doc, "lab-3", [victim])
 
     assert lab_list.edit(three_jobs) == []
 
@@ -246,6 +252,97 @@ def test_each_lab_job_runs_the_capture_around_the_live_tests():
         for flag in ("-i any", "-s 128", "--nano", "-w"):
             assert f" {flag} " in start, f"the {name} job's capture start step does not run tcpdump with {flag}"
         assert any(s.get("name") == "Take the lab down" for s in steps), f"the {name} job needs a lab down step"
+
+
+def test_a_lab_n_jobs_capture_and_down_steps_use_labs_exact_names(lab_list):
+    # The capture rule accepts any step whose name starts with "Start the capture witness", and the drift rule
+    # compares only steps of the same name, so a lab-2 step renamed "Start the capture witness (lab-2)" slips past
+    # both. A lab-N must hold lab's capture start, capture stop and lab down steps under lab's exact names.
+    def rename_capture_start(job):
+        start = next(s for s in job["steps"] if str(s.get("name", "")).startswith("Start the capture witness"))
+        start["name"] = "Start the capture witness (lab-2)"
+
+    def two_jobs(doc):
+        mods = _lab_modules(doc)
+        half = len(mods) // 2
+        _set_live_modules(doc["jobs"]["lab"], mods[:half])
+        _add_lab_job(doc, "lab-2", mods[half:], break_step=rename_capture_start)
+
+    errors = lab_list.edit(two_jobs)
+    assert any("lab-2" in e and "Start the capture witness" in e for e in errors), errors
+
+
+def test_a_job_with_the_lab_tests_switch_must_be_named_lab_or_lab_n(lab_list):
+    # A job named "live" whose step sets KNIGHT_LAB_TESTS: "1" runs the live tests outside the lab/lab-N name
+    # pattern, so no witness rule and no list rule reaches it. Such a job must be named lab or lab-<n>, else an error.
+    def add_live_job(doc):
+        _add_lab_job(doc, "live", ["tests/test_zap.py"])
+
+    errors = lab_list.edit(add_live_job)
+    assert any("live" in e and "KNIGHT_LAB_TESTS" in e for e in errors), errors
+
+
+def test_a_lab_n_jobs_ground_and_pre_install_steps_equal_labs(lab_list):
+    # A lab-N keeps lab's pinned runner and its token, and holds lab's named steps before the
+    # first install (the root owned runner marker among them). Three ways to weaken the ground, each an error.
+    def partitioned(break_step):
+        def edit(doc):
+            mods = _lab_modules(doc)
+            half = len(mods) // 2
+            _set_live_modules(doc["jobs"]["lab"], mods[:half])
+            _add_lab_job(doc, "lab-2", mods[half:], break_step=break_step)
+        return edit
+
+    def diff_runner(job):
+        job["runs-on"] = "ubuntu-latest"
+
+    errors = lab_list.edit(partitioned(diff_runner))
+    assert any("lab-2" in e and "runs-on" in e for e in errors), errors
+
+    def add_permissions(job):
+        job["permissions"] = {"contents": "write"}
+
+    errors = lab_list.edit(partitioned(add_permissions))
+    assert any("lab-2" in e and "permissions" in e for e in errors), errors
+
+    def drop_marker(job):
+        job["steps"] = [s for s in job["steps"] if not str(s.get("name", "")).startswith("Write the CI runner marker")]
+
+    errors = lab_list.edit(partitioned(drop_marker))
+    assert any("lab-2" in e and "runner marker" in e.lower() for e in errors), errors
+
+
+def test_lab_2_is_a_copy_of_lab_apart_from_its_live_step():
+    # lab-2 exists and is lab's ground, install, pool and capture steps unchanged, with only its own live step and its
+    # own capture artifact name different, and without lab's gVisor runtime tests (which stay in lab only).
+    doc = yaml.safe_load((REPO / CI).read_text())
+    jobs = doc["jobs"]
+    assert "lab-2" in jobs, "ci.yml has no lab-2 job"
+    lab, lab2 = jobs["lab"], jobs["lab-2"]
+    assert lab2.get("runs-on") == lab.get("runs-on")
+    assert lab2.get("timeout-minutes") == lab.get("timeout-minutes")
+    assert lab2.get("permissions") == lab.get("permissions")
+
+    def shared(job):
+        out = {}
+        for s in job["steps"]:
+            nm = s.get("name")
+            if nm and (s.get("env") or {}).get("KNIGHT_LAB_TESTS") != "1" and "upload-artifact" not in str(s.get("uses", "")):
+                out[nm] = s
+        return out
+
+    lab_shared, lab2_shared = shared(lab), shared(lab2)
+    for nm, s in lab2_shared.items():
+        if nm in lab_shared:
+            assert s == lab_shared[nm], f"lab-2 step {nm!r} differs from lab's"
+    for prefix in ("Start the capture witness", "Stop the capture witness", "Take the lab down"):
+        labname = next(s["name"] for s in lab["steps"] if str(s.get("name", "")).startswith(prefix))
+        assert any(s.get("name") == labname for s in lab2["steps"]), f"lab-2 missing lab's step {labname!r}"
+    live = _live_step(lab2["steps"])
+    assert "tests/test_audit.py" in str(live["run"]) and (live.get("env") or {}).get("KNIGHT_SHARD_COUNT") == "1"
+    arts = [s for s in lab2["steps"] if "upload-artifact" in str(s.get("uses", ""))]
+    assert arts and arts[0]["with"]["name"] == "capture-witness-lab-2"
+    assert not any(s.get("name") == "gVisor runtime tests" for s in lab2["steps"])
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "warning"])

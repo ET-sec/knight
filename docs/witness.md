@@ -21,7 +21,7 @@ A fourth test, `test_the_capture_sees_a_connection_attempt_the_test_makes_on_pur
 
 ## What the CI steps do
 
-All of them are in the lab job of `.github/workflows/ci.yml`:
+All of them are in the lab job of `.github/workflows/ci.yml` (the second lab job, `lab-2`, copies the same Docker range, capture start, capture stop and lab down steps, with its own `capture-witness-lab-2` artifact):
 
 - **Give Docker an address range picked for this run.** A random /20 between 172.18.0.0 and 172.31.240.0, rerolled while a route on the runner already covers it, is merged with `jq` into the `daemon.json` the gVisor install step left, and Docker is restarted. The range goes to `KNIGHT_WITNESS_RANGE`, so a test cannot rely on a fixed lab address; the capture filter and the first witness test read the range from that variable.
 - **Start the capture witness.** The step uses the image's `tcpdump` when present and installs it from the Ubuntu archive otherwise; prints the runner's OS, kernel, Docker and `tcpdump` versions so a break after an image change reads at a glance; starts `tcpdump -i any -n -p -U -s 128 --nano -Z root -w` with the filter `net $KNIGHT_WITNESS_RANGE`; waits for `listening on` in its log; and names the file in `KNIGHT_WITNESS_PCAP`. `-i any` is chosen because it should see each container's host-side interface and survive the lab going down and up; the first lab run settles it ([decision 0037](decisions/0037-capture-witness.md), Consequences). `-U` writes every packet at once, so a test can read the growing file.

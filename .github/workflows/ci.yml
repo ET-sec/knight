@@ -600,17 +600,11 @@ jobs:
           python -m pytest -q -rs tests/test_lab.py
           tests/test_guard.py
           tests/test_run.py
-          tests/test_audit.py
-          tests/test_dispatch.py
           tests/test_graph.py
-          tests/test_plan.py
-          tests/test_tools.py
-          tests/test_zap.py
           tests/test_m1_exit.py
           tests/injection/test_m2_exit.py
           tests/test_m3_exit.py
           tests/live/test_witness_live.py
-          tests/live/test_crash_points_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_broker_live.py
           tests/live/test_tools_install_live.py
@@ -677,6 +671,164 @@ jobs:
           test "$code" -eq 0
           grep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }
           grep -Eq '^chain intact: [1-9][0-9]* entries$' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }
+      - name: Take the lab down
+        if: always()
+        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans
+
+  # The second lab job: it runs the M5 live tests, and for now the existing live modules
+  # no doc ties to the lab job, so the required lab job stays under its minute budget. It is a copy of lab's
+  # ground, install, pool and capture steps with its own live step and its own capture artifact; check_lab_list
+  # holds every shared step identical to lab's and holds this job to lab's exact capture, ground and marker
+  # steps, so a change to one job cannot miss the other. The gVisor runtime tests stay in lab only.
+  lab-2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      # setup-opa checks no hash, so the opa it put on the path must be the
+      # release asset src/knight/opa.py pins for linux amd64 before anything runs it.
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      # The CI runner marker (src/knight/ci.py marker_path), written as root before anything installs: the one lock
+      # hash knight tools install --accept-lock may consent to on this runner, read with knight tools lock-hash, the
+      # hash the consent screen shows. The live tests below install through a stand-in marker of their own
+      # (tests/livelab.py installed_tools), so no step in this job runs knight tools install.
+      - name: Write the CI runner marker as root, holding this checkout's lock hash
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          hash="$(python -m knight.cli tools lock-hash)"
+          if ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "knight tools lock-hash printed no lock hash, so no marker is written"
+            exit 1
+          fi
+          sudo install -d -m 0755 -o root -g root /etc/knight
+          printf '%s\n' "$hash" | sudo tee /etc/knight/ci-runner >/dev/null
+          sudo chmod 0644 /etc/knight/ci-runner
+          sudo chown root:root /etc/knight/ci-runner
+          echo "CI runner marker written for lock hash ${hash}"
+      - name: Install gVisor runsc on systrap (release and checksum pinned)
+        env:
+          # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),
+          # and a GitHub release is what the tool freshness check can follow.
+          RELEASE: release-20261026.0
+          SHA256: 096589d2d6078ba4caa26aa0200932f571aa5da9d08a5156b98ab1d93fa54468
+        run: |
+          curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
+          echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
+          # runsc and its sidecars from the pinned archive; never an unpinned download.
+          sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
+          sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
+          sudo systemctl restart docker
+          rm -f gvisor.tar.bz2
+      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
+      # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
+      # too, so the pool is merged into the file it left, and docker is restarted once more to read it.
+      - name: Give Docker an address range picked for this run
+        run: |
+          set -euo pipefail
+          # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
+          taken() {
+          ip -4 route show | python -c '
+          import ipaddress, sys
+          want = ipaddress.ip_network(sys.argv[1])
+          seen = []
+          for line in sys.stdin:
+              for word in line.split():
+                  try:
+                      seen.append(ipaddress.ip_network(word))
+                  except ValueError:
+                      pass
+          sys.exit(0 if any(net.overlaps(want) for net in seen) else 1)
+          ' "$1"
+          }
+          for _ in $(seq 1 20); do
+            base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
+            if ! taken "$base"; then break; fi
+            echo "a route already covers ${base}; picking again"
+            base=""
+          done
+          test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
+          sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info >/dev/null
+          echo "Docker address pool for this run: ${base}"
+          echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+      # The witness itself: one tcpdump on the runner host's own network namespace, outside every container and
+      # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any should see
+      # each container's own interface and survive the lab going down and up; the first lab run settles it (decision
+      # 0037, Consequences). -s 128 keeps headers and little payload; -U --nano writes every packet at once with
+      # nanosecond stamps, so a test can read the growing file; -Z root keeps the file root's, readable by the test
+      # user and writable by no one else. The filter is the lab range alone. The versions below read at a glance when
+      # the runner image changes.
+      - name: Start the capture witness on the runner's own network namespace, outside every container
+        run: |
+          set -euo pipefail
+          dir=/var/lib/knight-witness
+          sudo install -d -m 0755 -o root -g root "$dir"
+          command -v tcpdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends tcpdump; }
+          . /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"
+          docker --version
+          tcpdump --version 2>&1 | head -3
+          sudo sh -c 'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
+          for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
+          sudo grep "listening on" "$dir/tcpdump.log"
+          echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
+      # The M5 live tests join this list as parts 1, 1b, 2, 4 and 7 rebase onto this job; today it carries the
+      # existing live modules no doc ties to the required lab job, so lab stays under its minute budget.
+      - name: Live tests against the bundled lab, the M5 exit tests and the modules no doc ties to lab
+        env:
+          PYTHONPATH: src
+          KNIGHT_LAB_TESTS: "1"
+          KNIGHT_SHARD_COUNT: "1"
+        run: >-
+          python -m pytest -q -rs tests/test_audit.py
+          tests/test_dispatch.py
+          tests/test_plan.py
+          tests/test_tools.py
+          tests/test_zap.py
+          tests/live/test_crash_points_live.py
+          --durations=15
+      # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
+      # capture that left no count, whatever the live tests did.
+      - name: Stop the capture witness, and fail if it dropped a packet
+        if: always()
+        run: |
+          dir=/var/lib/knight-witness
+          pid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"
+          if [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi
+          sudo kill -INT "$pid" || true
+          for _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+          sudo ls -l "$dir"
+          sudo cat "$dir/tcpdump.log"
+          if sudo grep -Eq '^[1-9][0-9]* packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi
+          if ! sudo grep -Eq '^0 packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi
+      # The capture is kept only when the job failed, so a red run can be read packet by packet.
+      - name: Keep the capture when the job failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: capture-witness-lab-2
+          path: |
+            /var/lib/knight-witness/lab.pcap
+            /var/lib/knight-witness/tcpdump.log
+          if-no-files-found: ignore
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans

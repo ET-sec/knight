@@ -1279,6 +1279,36 @@ def _check_lab_capture(errors: list[str], name: str, job: dict) -> None:
         errors.append(f"{CI}: the {name} job has no lab down step; a lab job takes the lab down after its tests")
 
 
+def _check_lab_matches_lab(errors: list[str], lab: dict, name: str, job: dict) -> None:
+    """A lab-N job keeps lab's ground (its pinned runner and its token), holds lab's capture start, capture stop and
+    lab down steps under lab's exact names, and holds lab's named steps before the first install (the root owned
+    runner marker among them), so a second lab job cannot run the live tests on weaker ground, past a renamed witness,
+    or without the marker that bounds what knight tools install may consent to on the runner."""
+    step_names = {s["name"] for s in job.get("steps") or [] if isinstance(s, dict) and "name" in s}
+    lab_steps = [s for s in lab.get("steps") or [] if isinstance(s, dict)]
+    # The capture rule accepts any name starting with the witness prefix and the drift rule compares only same-named
+    # steps, so each slip past a renamed copy; here lab's capture start, capture stop and lab down names are required
+    # exactly.
+    for exact in [s["name"] for s in lab_steps if str(s.get("name", "")).startswith(
+            ("Start the capture witness", "Stop the capture witness", "Take the lab down"))]:
+        if exact not in step_names:
+            errors.append(f"{CI}: the {name} job has no step named {exact!r}; a lab-N job holds lab's capture start,"
+                          " capture stop and lab down steps under lab's exact names")
+    if job.get("runs-on") != lab.get("runs-on"):
+        errors.append(f"{CI}: the {name} job's runs-on differs from the lab job's; a lab-N job keeps lab's pinned runner")
+    if job.get("permissions") != lab.get("permissions"):
+        errors.append(f"{CI}: the {name} job's permissions differ from the lab job's; a lab-N job keeps lab's token")
+    # lab's named steps before its first install (the OPA pin check and the root owned runner marker, which the
+    # 2026-11-12 decision requires written before anything installs) must be present under the same names.
+    installs = [i for i, s in enumerate(lab_steps) if str(s.get("name", "")).startswith("Install")]
+    boundary = installs[0] if installs else len(lab_steps)
+    for s in lab_steps[:boundary]:
+        nm = s.get("name")
+        if nm and nm not in step_names:
+            errors.append(f"{CI}: the {name} job has no step named {nm!r}; a lab-N job holds lab's named steps before"
+                          " the first install, the root owned runner marker among them")
+
+
 def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
     """Every tracked test module with a KNIGHT_LAB_TESTS marker is on exactly one lab job's live test step, no lab
     list names a module that is not live, each live step prints its modules' seconds, and a step two lab jobs share
@@ -1300,6 +1330,13 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         return
     jobs = {n: j for n, j in (ci.get("jobs") or {}).items()
             if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)}
+    # A job that runs the live tests (a step sets KNIGHT_LAB_TESTS) but is named outside the lab/lab-<n> pattern is
+    # read by neither the list rule nor the witness rule, so it would run live tests unwitnessed and off every list.
+    for jn, jj in (ci.get("jobs") or {}).items():
+        if (isinstance(jj, dict) and _lab_live_steps(jj)
+                and not (isinstance(jn, str) and LAB_JOB.fullmatch(jn))):
+            errors.append(f"{CI}: the job {jn!r} sets {livemods.LAB}: \"1\" to run the live tests but is not named lab"
+                          " or lab-<n>; a live step belongs to a lab job the list and witness rules read")
     if not jobs:
         errors.append(f"{CI}: no job named lab or lab-<n> runs the live tests")
         return
@@ -1333,6 +1370,7 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         _check_lab_capture(errors, name, jobs[name])
         if name != "lab" and root is not None:
             _check_lab_drift(errors, root, name, jobs[name])
+            _check_lab_matches_lab(errors, root, name, jobs[name])
 
 
 # Work stealing evens the workers out when a module runs long, and --durations=30 prints the slowest tests from the

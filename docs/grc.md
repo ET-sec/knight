@@ -77,10 +77,10 @@ The roles below come from [architecture.md sections 5 and 17](architecture.md#5-
 | Step | What happens | Evidence |
 |------|--------------|----------|
 | Proposal | A pull request against `policy/`, `catalog/` or any other path. A new tool enters the catalog as `status: proposed`, which the gate refuses until it has a tool profile, a policy test and a lab fixture | [maintenance.md](maintenance.md), "Swapping or adding a tool" |
-| Required checks | Five<!--fact:required_checks--> CI jobs must pass: `policy`, `repo-checks`, `secrets`, `workflow-audit` and `lab` | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| Required checks | Six<!--fact:required_checks--> CI jobs must pass: `policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab` and `lab-2` | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
 | Coverage | Every gate rule and every refusal reason has a test, and CI fails if any line of the gate is uncovered | `policy` job, `--coverage --threshold 100` |
 | Review | CODEOWNERS names the maintainer on `policy/`, `catalog/`, `.github/`, `wrapper/` and the security checklist | [.github/CODEOWNERS](../.github/CODEOWNERS) |
-| Protected `main` | The branch ruleset blocks deletion and force pushes, requires linear history and requires the five<!--fact:required_checks--> checks. It does not require owner review; that review is manual ([security-checklist.md](security-checklist.md), section 8) | Repository ruleset `protect-main` |
+| Protected `main` | The branch ruleset blocks deletion and force pushes, requires linear history and requires the six<!--fact:required_checks--> checks. It does not require owner review; that review is manual ([security-checklist.md](security-checklist.md), section 8) | Repository ruleset `protect-main` |
 | Merge | By rebase, so `main` stays linear | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 
 Locked policy tests are built: `policy/locked.txt` pairs each locked test with the rule it covers, and CI fails a pull request that changes both ([threat model 4.9](threat-model.md#49-ci-and-release)); required reviewers on `policy/` are an owner setting, off today. In solo mode a user changes policy by commit to their own copy, which every plan records by hash today (built); the run record does not carry the policy hash yet (designed, no milestone set). In team mode a policy admin changes it through a signed update that goes through the policy tests and is recorded in the audit chain (designed, later).
@@ -270,7 +270,7 @@ Retention, transfer, model provider use, legal hold, destruction and incident ha
    ```
 
    Each control row above names the test that proves it. The unit tests run the gate only on a release binary whose SHA-256 matches the one Knight pins (`src/knight/opa.py`): the one `KNIGHT_TEST_OPA` names, alone, when it is set, and otherwise the first found in `~/.knight/bin` or on your path. A build from source matches none, and the tests that need it skip locally and fail in CI. `KNIGHT_LAB_TESTS=1 python -m pytest -q tests/test_lab.py` also starts the real lab and checks that its network is internal.
-3. **Read CI.** Every pull request shows the five<!--fact:required_checks--> required checks, and the workflow file shows what each job runs.
+3. **Read CI.** Every pull request shows the six<!--fact:required_checks--> required checks, and the workflow file shows what each job runs.
 4. **Read the ruleset and CODEOWNERS.** The `protect-main` ruleset and [.github/CODEOWNERS](../.github/CODEOWNERS) show what protects `main` and who reviews policy changes.
 5. **Check the history.** Decision records change only through superseding records or dated notes, and `main` has linear history.
 
@@ -296,7 +296,7 @@ The [templates index](../templates/README.md) gives their order of use and maps 
 
 | When | What is reviewed | Where |
 |------|------------------|-------|
-| Every pull request | The five<!--fact:required_checks--> required checks | [maintenance.md](maintenance.md), "What runs automatically" |
+| Every pull request | The six<!--fact:required_checks--> required checks | [maintenance.md](maintenance.md), "What runs automatically" |
 | Daily | Tools past their review date and example scopes whose window has ended fail the build | [maintenance.md](maintenance.md) |
 | Weekly | Dependabot proposes dependency updates | [maintenance.md](maintenance.md) |
 | At least every 180<!--fact:review_every_days--> days per tool | Is it maintained, still in use, superseded, or under changed license terms | [maintenance.md](maintenance.md), "Reviewing a tool" |

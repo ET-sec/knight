@@ -1802,13 +1802,13 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
     gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
     for phrase in ("`unit-1`, `unit-2` and `unit-3`", "skip on a pull request", "only when every shard was skipped",
                    "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
-                   "next daily run", "`lab`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
+                   "next daily run", "`lab`, `lab-2`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
         assert phrase in effect, phrase
     assert closed.startswith("The debut") and "run on pull requests again" in closed
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     for shard in ("unit-1", "unit-2", "unit-3"):
         assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
-    for job in ("lab", "repo-checks", "secrets", "workflow-audit", "policy"):
+    for job in ("lab", "lab-2", "repo-checks", "secrets", "workflow-audit", "policy"):
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
 
 
@@ -1844,7 +1844,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit` and `lab`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab` and `lab-2`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase
