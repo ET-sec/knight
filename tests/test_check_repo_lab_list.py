@@ -60,13 +60,15 @@ def _set_live_modules(job, modules):
 
 
 def _add_lab_job(doc, name, modules, break_step=None):
-    """Add a second lab job `name` copied from `lab`, its live step running `modules`, with its own capture
-    artifact name; `break_step(job)` may then change one of its steps to test the drift guard."""
+    """Add a lab job `name` as a valid copy of `lab`: its live step runs `modules`, its capture artifact is renamed,
+    and it omits lab's lab-only steps (the gVisor runtime tests), so it holds lab's exact shape. `break_step(job)` may
+    then change one step to test a guard."""
     job = copy.deepcopy(doc["jobs"]["lab"])
     _set_live_modules(job, modules)
     for s in job["steps"]:
         if "upload-artifact" in str(s.get("uses", "")):
             s.setdefault("with", {})["name"] = f"capture-witness-{name}"
+    job["steps"] = [s for s in job["steps"] if s.get("name") != "gVisor runtime tests"]
     if break_step is not None:
         break_step(job)
     doc["jobs"][name] = job
@@ -131,7 +133,7 @@ def test_a_lab_marker_under_another_name_is_still_found(lab_list):
     gitrepo.stage(lab_list.root, "tests/test_new_lab.py")
     errors = lab_list()
     assert len(errors) == 1 and "tests/test_new_lab.py" in errors[0]
-    assert lab_list(lambda run: run + " tests/test_new_lab.py") == []
+    assert lab_list(lambda run: run.replace(" --durations", " tests/test_new_lab.py --durations")) == []
 
 
 def test_a_live_module_on_no_lab_job_is_reported(lab_list):
@@ -197,7 +199,8 @@ def test_the_live_step_prints_each_modules_seconds(lab_list):
         (_live_step(doc["jobs"]["lab"]["steps"])["env"] or {}).pop("KNIGHT_SHARD_COUNT", None)
 
     errors = lab_list.edit(drop_count)
-    assert len(errors) == 1 and "KNIGHT_SHARD_COUNT" in errors[0] and "lab" in errors[0]
+    # Dropping the key from lab's live step also makes lab-2's copy of it an extra key, so assert the key error is present.
+    assert any("KNIGHT_SHARD_COUNT" in e for e in errors), errors
 
 
 def test_a_ci_file_git_does_not_track_is_reported(tmp_path):
@@ -221,7 +224,8 @@ def _edit_lab_steps(root, edit):
 def test_a_lab_job_with_no_live_test_step_is_reported(lab_list):
     # A live module would then skip the lab with no error, so the check must not pass on an empty list.
     _edit_lab_steps(lab_list.root, lambda steps: _live_step(steps)["env"].pop("KNIGHT_LAB_TESTS"))
-    assert lab_list() == [f'{CI}: the lab job needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 0']
+    # Breaking lab's live step also makes lab-2 differ from it, so assert the found-0 error is among those reported.
+    assert any('needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 0' in e for e in lab_list())
 
 
 def test_a_lab_job_with_two_live_test_steps_is_reported(lab_list):
@@ -230,7 +234,7 @@ def test_a_lab_job_with_two_live_test_steps_is_reported(lab_list):
         steps.insert(steps.index(step) + 1, dict(step, name="A second live step"))
 
     _edit_lab_steps(lab_list.root, twice)
-    assert lab_list() == [f'{CI}: the lab job needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 2']
+    assert any('needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 2' in e for e in lab_list())
 
 
 def test_each_lab_job_runs_the_capture_around_the_live_tests():
@@ -255,49 +259,119 @@ def test_each_lab_job_runs_the_capture_around_the_live_tests():
         assert any(s.get("name") == "Take the lab down" for s in steps), f"the {name} job needs a lab down step"
 
 
-def test_a_lab_n_jobs_capture_and_down_steps_use_labs_exact_names(lab_list):
-    # The capture rule accepts any name starting with the witness prefix and the drift rule compares only same-named
-    # steps, so a lab-2 step renamed "Start the capture witness (lab-2)" slips past both. The real lab-2 is renamed in
-    # place and keeps its six modules, so the only error is the exact-name one.
+# The probes that once gave 0 errors against the old name-and-word rules, each now a test that
+# the one-allowed-shape rules refuse it. Probe 1: a listed module need not run. Probe 2: the switch is seen in one
+# spelling. Probe 3: a lab job can be switched off. Probe 4: the step order and the unnamed steps are not checked.
+
+
+# Probe 1: the live step run is exactly pytest over tracked modules, so no option, operator or comment rides along.
+@pytest.mark.parametrize("mutate", [
+    lambda r: r + " -k not_a_test",
+    lambda r: r + " --collect-only",
+    lambda r: r + " || true",
+    lambda r: "echo " + r,
+    lambda r: r.replace(" tests/test_graph.py", " --deselect tests/test_graph.py"),
+    lambda r: r.replace(" tests/test_graph.py", " --ignore tests/test_graph.py"),
+    lambda r: r.replace(" tests/test_graph.py", " # tests/test_graph.py"),
+], ids=["dash_k", "collect_only", "or_true", "echo", "deselect", "ignore", "comment"])
+def test_a_live_step_run_that_is_not_exactly_pytest_is_refused(lab_list, mutate):
+    errors = lab_list(mutate)
+    assert any("exact form" in e for e in errors), errors
+
+
+def test_a_live_step_that_names_a_module_not_tracked_is_refused(lab_list):
+    errors = lab_list(lambda r: r.replace(" tests/test_graph.py", " tests/test_not_a_real_module.py"))
+    assert any("not a tracked test module under tests/" in e for e in errors), errors
+
+
+# Probe 1 continued: an if or continue-on-error on the live step would skip it; the live step's keys are name/env/run.
+@pytest.mark.parametrize("key,val", [("if", "false"), ("continue-on-error", True)], ids=["if", "continue_on_error"])
+def test_an_extra_key_on_the_live_step_is_refused(lab_list, key, val):
+    def add(doc):
+        _live_step(doc["jobs"]["lab-2"]["steps"])[key] = val
+
+    errors = lab_list.edit(add)
+    assert any("live step" in e and "name, env and run" in e for e in errors), errors
+
+
+# Probe 2: the switch is found by its name; anywhere but a lab job's one live step env, in any spelling, is refused.
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.setdefault("env", {}).update({"KNIGHT_LAB_TESTS": "1"}),
+    lambda d: d["jobs"].update({"smoke": {"runs-on": "ubuntu-24.04", "steps": [{"run": "KNIGHT_LAB_TESTS=1 python -m pytest"}]}}),
+    lambda d: d["jobs"].update({"smoke": {"runs-on": "ubuntu-24.04", "env": {"KNIGHT_LAB_TESTS": 1}, "steps": [{"run": "true"}]}}),
+    lambda d: _live_step(d["jobs"]["lab"]["steps"]).__setitem__("run", _live_step(d["jobs"]["lab"]["steps"])["run"] + "  # KNIGHT_LAB_TESTS again"),
+], ids=["workflow_env", "inline_run", "unquoted_job_env", "comment_in_run"])
+def test_the_switch_outside_a_lab_jobs_live_step_env_is_refused(lab_list, mutate):
+    errors = lab_list.edit(mutate)
+    assert any("KNIGHT_LAB_TESTS appears" in e for e in errors), errors
+
+
+def test_the_switch_in_another_github_file_is_refused(lab_list):
+    (lab_list.root / ".github/workflows/extra.yml").write_text(
+        'on: push\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    env:\n      KNIGHT_LAB_TESTS: "1"\n    steps:\n      - run: "true"\n')
+    gitrepo.stage(lab_list.root, ".github/workflows/extra.yml")
+    errors = lab_list()
+    assert any("extra.yml" in e and "KNIGHT_LAB_TESTS appears here" in e for e in errors), errors
+
+
+# Probe 3: a lab job's keys are runs-on, timeout-minutes and steps only, so it cannot be skipped or made optional.
+@pytest.mark.parametrize("key,val", [
+    ("if", "false"),
+    ("if", "github.event_name != 'pull_request'"),
+    ("continue-on-error", True),
+    ("needs", ["policy"]),
+    ("env", {"FOO": "bar"}),
+    ("strategy", {"matrix": {"x": [1, 2]}}),
+    ("services", {"db": {"image": "postgres"}}),
+    ("container", "ubuntu:24.04"),
+], ids=["if_false", "if_event", "continue_on_error", "needs", "env", "matrix", "services", "container"])
+def test_a_lab_job_key_beyond_the_three_is_refused(lab_list, key, val):
+    errors = lab_list.edit(lambda d: d["jobs"]["lab-2"].update({key: val}))
+    assert any("lab-2" in e and "beyond runs-on, timeout-minutes and steps" in e for e in errors), errors
+
+
+# Probe 4: a lab-N holds lab's whole step list in order, so a moved, extra, missing or changed step is refused.
+def test_a_lab_n_step_moved_out_of_order_is_refused(lab_list):
+    # The runner marker is moved to after the live tests, so the ground is no longer before the install.
+    def move_marker(doc):
+        steps = doc["jobs"]["lab-2"]["steps"]
+        marker = next(s for s in steps if str(s.get("name", "")).startswith("Write the CI runner marker"))
+        steps.remove(marker)
+        live_i = next(i for i, s in enumerate(steps) if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+        steps.insert(live_i + 1, marker)
+
+    errors = lab_list.edit(move_marker)
+    assert any("lab-2" in e and "differs" in e for e in errors), errors
+
+
+def test_an_extra_unnamed_step_in_a_lab_n_is_refused(lab_list):
+    # An unnamed step that stops tcpdump before the live tests would leave them unwitnessed.
+    def add_step(doc):
+        steps = doc["jobs"]["lab-2"]["steps"]
+        live_i = next(i for i, s in enumerate(steps) if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+        steps.insert(live_i, {"run": "sudo pkill tcpdump"})
+
+    errors = lab_list.edit(add_step)
+    assert any("lab-2" in e and "steps" in e for e in errors), errors
+
+
+def test_a_renamed_unnamed_region_step_in_a_lab_n_is_refused(lab_list):
+    # The address range step is renamed and so differs from lab's step at its place.
     def rename(doc):
-        start = next(s for s in doc["jobs"]["lab-2"]["steps"] if str(s.get("name", "")).startswith("Start the capture witness"))
-        start["name"] = "Start the capture witness (lab-2)"
+        s = next(st for st in doc["jobs"]["lab-2"]["steps"] if str(st.get("name", "")).startswith("Give Docker an address range"))
+        s["name"] = "Give Docker some other range"
 
     errors = lab_list.edit(rename)
-    assert len(errors) == 1 and "lab-2" in errors[0] and "Start the capture witness" in errors[0], errors
+    assert any("lab-2" in e and "differs" in e for e in errors), errors
 
 
-def test_a_job_with_the_lab_tests_switch_must_be_named_lab_or_lab_n(lab_list):
-    # A job named "live" whose step sets KNIGHT_LAB_TESTS runs the live tests outside the lab/lab-N name pattern, so no
-    # witness rule and no list rule reaches it. Its modules are lab-2's, so the only error is the naming one.
-    def add_live_job(doc):
-        _add_lab_job(doc, "live", _lab_modules(doc, "lab-2"))
-
-    errors = lab_list.edit(add_live_job)
-    assert len(errors) == 1 and "the job 'live' sets" in errors[0], errors
-
-
-def test_a_lab_n_jobs_runs_on_must_equal_labs(lab_list):
-    # A lab-N on a runner other than lab's pinned ubuntu-24.04 leaves the ground the 2026-11-12 decision fixed.
-    errors = lab_list.edit(lambda d: d["jobs"]["lab-2"].update({"runs-on": "ubuntu-latest"}))
-    assert len(errors) == 1 and "lab-2" in errors[0] and "runs-on" in errors[0], errors
-
-
-def test_a_lab_n_jobs_permissions_must_equal_labs(lab_list):
-    # A lab-N with a job token lab does not grant leaves lab's read-only ground.
-    errors = lab_list.edit(lambda d: d["jobs"]["lab-2"].update({"permissions": {"contents": "write"}}))
-    assert len(errors) == 1 and "lab-2" in errors[0] and "permissions" in errors[0], errors
-
-
-def test_a_lab_n_jobs_holds_labs_pre_install_marker(lab_list):
-    # Dropping lab-2's root owned runner marker, a named step before the first install, is caught although the drift
-    # rule, which compares only steps present in both jobs, cannot see a missing step.
-    def drop_marker(doc):
+def test_a_lab_n_with_the_capture_upload_dropped_is_refused(lab_list):
+    def drop_upload(doc):
         steps = doc["jobs"]["lab-2"]["steps"]
-        doc["jobs"]["lab-2"]["steps"] = [s for s in steps if not str(s.get("name", "")).startswith("Write the CI runner marker")]
+        doc["jobs"]["lab-2"]["steps"] = [s for s in steps if "upload-artifact" not in str(s.get("uses", ""))]
 
-    errors = lab_list.edit(drop_marker)
-    assert len(errors) == 1 and "lab-2" in errors[0] and "runner marker" in errors[0].lower(), errors
+    errors = lab_list.edit(drop_upload)
+    assert any("lab-2" in e and "steps" in e for e in errors), errors
 
 
 def test_lab_2_is_a_copy_of_lab_apart_from_its_live_step():
@@ -371,20 +445,20 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
     # One module's seconds are raised so lab's recorded total (1500 pushes it to ~2561 s) passes the 2400 s stop line.
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1500.0'))
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 1110 puts lab at ~2171 s, inside the 2160 to 2400 band. It is chosen close to 2160 so that dropping setup_seconds
-    # (38) or install_seconds (253) from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 203.442', '"tests/test_m3_exit.py" = 1110.0'))
+    # 1020 puts lab at ~2181 s, inside the 2160 to 2400 band. It is chosen close to 2160 so that dropping setup_seconds
+    # (38) or install_seconds (284) from the total would fall below 2160: both are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 1020.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
 
 def test_a_row_missing_for_a_listed_module_is_an_error(lab_minutes):
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 16.984\n', ""))
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 17.830\n', ""))
     assert any("no row for" in e and "tests/test_graph.py" in e for e in errors), errors
 
 

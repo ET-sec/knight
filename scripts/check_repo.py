@@ -1246,81 +1246,118 @@ def _lab_live_steps(job: dict) -> list[dict]:
     return [s for s in job.get("steps") or [] if isinstance(s, dict) and (s.get("env") or {}).get(livemods.LAB) == "1"]
 
 
-def _lab_shared(step: dict) -> bool:
-    """A step compared across lab jobs: it has a name, it is not the live step, and it does not upload an artifact
-    (the capture upload names a per-job artifact, so it is allowed to differ between jobs)."""
-    if not isinstance(step, dict) or "name" not in step or (step.get("env") or {}).get(livemods.LAB) == "1":
-        return False
-    return "upload-artifact" not in str(step.get("uses", ""))
+# A lab job is one allowed shape: what follows lists its keys, its one live step's form and
+# the one way a lab-N job may differ from lab. Anything else is refused, so a change cannot keep every name in place
+# and still switch the live tests off, run a listed module as a no-op, or move the witness off the tests.
+LAB_JOB_KEYS = frozenset({"runs-on", "timeout-minutes", "steps"})
+LIVE_STEP_KEYS = frozenset({"name", "env", "run"})
+# The live step runs exactly pytest over tracked test modules: `python -m pytest -q -rs`, then one or more tests/
+# module paths, then `--durations=N`, and nothing else. No -k, --deselect, --ignore, --collect-only, shell operator,
+# comment or echo can ride along, so every listed module runs.
+LIVE_RUN = re.compile(r"python -m pytest -q -rs(?P<mods>(?: tests/[A-Za-z0-9_./-]+\.py)+) --durations=\d+")
+# Steps that belong to lab alone, each with its reason; a lab-N job omits exactly these and holds every other step of
+# lab whole and in order.
+LAB_ONLY_STEPS = {
+    "gVisor runtime tests": "the gVisor runtime tests (tests/test_runsc.py under KNIGHT_RUNSC_TESTS) run in lab only",
+}
 
 
-def _check_lab_drift(errors: list[str], lab: dict, name: str, job: dict) -> None:
-    """Every named step the lab-N job `job` shares with `lab` is identical to it, so a change to a shared step (a
-    capture flag, the lab down profiles) cannot reach one lab job and miss another."""
-    root = {s["name"]: s for s in lab.get("steps") or [] if _lab_shared(s)}
-    for s in job.get("steps") or []:
-        if _lab_shared(s) and s["name"] in root and s != root[s["name"]]:
-            errors.append(f"{CI}: the {name} job's step {s['name']!r} differs from the lab job's step of the same"
-                          " name; a step two lab jobs share must be identical so a change reaches both")
+def _is_live_step(step: object) -> bool:
+    return isinstance(step, dict) and (step.get("env") or {}).get(livemods.LAB) == "1"
 
 
-def _check_lab_capture(errors: list[str], name: str, job: dict) -> None:
-    """A lab job starts the capture witness before its live tests, stops it afterwards whatever they did, and takes
-    the lab down, so no lab job runs the live tests without the witness around them."""
+def _is_upload_step(step: object) -> bool:
+    return isinstance(step, dict) and "upload-artifact" in str(step.get("uses", ""))
+
+
+def _check_live_step_form(errors: list[str], name: str, step: dict, lab_env_keys: frozenset, tracked: set) -> None:
+    """A lab job's one live step is an exact form: its keys are name, env and run only; its env holds only the keys
+    lab's live step holds, with the switch the string "1" and KNIGHT_SHARD_COUNT "1"; its run is exactly
+    `python -m pytest -q -rs`, then tracked tests/ module paths, then `--durations=N`, with no other option, shell
+    operator or comment. So a listed module cannot be deselected, ignored, collected only, commented out, echoed or
+    run behind `|| true`, and the switch cannot be unquoted."""
+    extra = set(step) - LIVE_STEP_KEYS
+    if extra:
+        errors.append(f"{CI}: the {name} job's live step has {sorted(extra)} beyond name, env and run; a live step is name, env and run only")
+    env = step.get("env") or {}
+    if env.get(livemods.LAB) != "1":
+        errors.append(f"{CI}: the {name} job's live step must set {livemods.LAB}: \"1\" (the string) in its env")
+    if env.get(LAB_SHARD_COUNT) != "1":
+        errors.append(f"{CI}: the {name} job's live step must set {LAB_SHARD_COUNT}: \"1\" in its env so it prints each module's seconds")
+    extra_env = set(env) - set(lab_env_keys)
+    if extra_env:
+        errors.append(f"{CI}: the {name} job's live step env has {sorted(extra_env)}, keys lab's live step does not; its env holds only lab's live-step keys")
+    run = str(step.get("run", ""))
+    m = LIVE_RUN.fullmatch(run)
+    if not m:
+        errors.append(f"{CI}: the {name} job's live step run is not the exact form `python -m pytest -q -rs <tests/ modules> --durations=N`, so an option, operator or comment could ride along: {run!r}")
+        return
+    for mod in m.group("mods").split():
+        if mod not in tracked:
+            errors.append(f"{CI}: the {name} job's live step runs {mod}, which is not a tracked test module under tests/")
+
+
+def _check_lab_job_shape(errors: list[str], name: str, job: dict) -> None:
+    """A lab job's keys are runs-on, timeout-minutes and steps, no others, so it cannot be skipped (if), made optional
+    (continue-on-error), handed a token (env, permissions), or given a matrix, needs, services or a container that
+    would stop its live tests from running while the required check still goes green."""
+    extra = set(job) - LAB_JOB_KEYS
+    if extra:
+        errors.append(f"{CI}: the {name} job has {sorted(extra)} beyond runs-on, timeout-minutes and steps; a lab job is those three only (no if, continue-on-error, env, permissions, needs, strategy, services or container)")
+
+
+def _upload_without_name(step: dict) -> tuple:
+    """A capture upload step with its artifact name removed, the one part a lab-N job may differ in."""
+    rest = {k: v for k, v in step.items() if k != "with"}
+    with_rest = {k: v for k, v in (step.get("with") or {}).items() if k != "name"}
+    return (tuple(sorted(rest.items(), key=repr)), tuple(sorted(with_rest.items(), key=repr)))
+
+
+def _check_lab_steps_equal(errors: list[str], lab: dict, name: str, job: dict) -> None:
+    """A lab-N job holds every step of lab, whole (name, uses, with, env, if, run, shell) and in the same place,
+    except the lab-only steps it omits, the live step (its name and module list differ, its form is checked apart)
+    and the capture upload (its artifact name differs). An extra, missing, moved or changed step, a changed unnamed
+    step included, is refused, so the witness cannot be moved off the tests or a step slipped in to turn them off."""
+    shared = [s for s in lab.get("steps") or [] if isinstance(s, dict) and s.get("name") not in LAB_ONLY_STEPS]
     steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+    if len(steps) != len(shared):
+        errors.append(f"{CI}: the {name} job has {len(steps)} steps; it holds lab's steps in order, every one but the lab-only {sorted(LAB_ONLY_STEPS)} ({len(shared)} steps)")
+        return
+    for i, (ls, js) in enumerate(zip(shared, steps, strict=True), start=1):
+        if _is_live_step(ls):
+            if not _is_live_step(js):
+                errors.append(f"{CI}: the {name} job's step {i} is where lab's live step is, but it does not run the live tests")
+        elif _is_upload_step(ls):
+            if not _is_upload_step(js) or _upload_without_name(js) != _upload_without_name(ls):
+                errors.append(f"{CI}: the {name} job's capture upload (step {i}) differs from lab's apart from its artifact name")
+        elif js != ls:
+            errors.append(f"{CI}: the {name} job's step {i} differs from lab's step {i}; a lab-N job holds every step of lab whole and in order, except the live step, the capture upload name and the lab-only steps")
 
-    def named(prefix: str) -> list[dict]:
-        return [s for s in steps if str(s.get("name", "")).startswith(prefix)]
 
-    if not named("Start the capture witness"):
-        errors.append(f"{CI}: the {name} job has no capture start step; a lab job starts the witness before its live tests")
-    stops = named("Stop the capture witness")
-    if not stops:
-        errors.append(f"{CI}: the {name} job has no capture stop step; a lab job stops the witness after its live tests")
-    elif not any(s.get("if") == "always()" for s in stops):
-        errors.append(f"{CI}: the {name} job's capture stop step must run with if: always() so it stops the witness whatever the live tests did")
-    if not named("Take the lab down"):
-        errors.append(f"{CI}: the {name} job has no lab down step; a lab job takes the lab down after its tests")
-
-
-def _check_lab_matches_lab(errors: list[str], lab: dict, name: str, job: dict) -> None:
-    """A lab-N job keeps lab's ground (its pinned runner and its token), holds lab's capture start, capture stop and
-    lab down steps under lab's exact names, and holds lab's named steps before the first install (the root owned
-    runner marker among them), so a second lab job cannot run the live tests on weaker ground, past a renamed witness,
-    or without the marker that bounds what knight tools install may consent to on the runner."""
-    step_names = {s["name"] for s in job.get("steps") or [] if isinstance(s, dict) and "name" in s}
-    lab_steps = [s for s in lab.get("steps") or [] if isinstance(s, dict)]
-    # The capture rule accepts any name starting with the witness prefix and the drift rule compares only same-named
-    # steps, so each slip past a renamed copy; here lab's capture start, capture stop and lab down names are required
-    # exactly.
-    for exact in [s["name"] for s in lab_steps if str(s.get("name", "")).startswith(
-            ("Start the capture witness", "Stop the capture witness", "Take the lab down"))]:
-        if exact not in step_names:
-            errors.append(f"{CI}: the {name} job has no step named {exact!r}; a lab-N job holds lab's capture start,"
-                          " capture stop and lab down steps under lab's exact names")
-    if job.get("runs-on") != lab.get("runs-on"):
-        errors.append(f"{CI}: the {name} job's runs-on differs from the lab job's; a lab-N job keeps lab's pinned runner")
-    if job.get("permissions") != lab.get("permissions"):
-        errors.append(f"{CI}: the {name} job's permissions differ from the lab job's; a lab-N job keeps lab's token")
-    # lab's named steps before its first install (the OPA pin check and the root owned runner marker, which the
-    # 2026-11-12 decision requires written before anything installs) must be present under the same names.
-    installs = [i for i, s in enumerate(lab_steps) if str(s.get("name", "")).startswith("Install")]
-    boundary = installs[0] if installs else len(lab_steps)
-    for s in lab_steps[:boundary]:
-        nm = s.get("name")
-        if nm and nm not in step_names:
-            errors.append(f"{CI}: the {name} job has no step named {nm!r}; a lab-N job holds lab's named steps before"
-                          " the first install, the root owned runner marker among them")
+def _check_lab_switch_text(errors: list[str], source: "facts.Tree", expected_in_ci: int) -> None:
+    """The live switch is found by its name in the text of every file under .github/: KNIGHT_LAB_TESTS may appear only
+    as the env key of a lab job's one live step, once per lab job, all in ci.yml. A job or workflow env, a run line,
+    an export, a comment, a second workflow file, in any spelling of the value, is refused, so no job outside a lab
+    job's live step can run the live tests."""
+    for fn in sorted(n for n in source.names() if n.startswith(".github/")):
+        count = source.read(fn).count(livemods.LAB)
+        if fn == CI:
+            if count != expected_in_ci:
+                errors.append(f"{CI}: {livemods.LAB} appears {count} times, but only once per lab job's live step env is allowed ({expected_in_ci} live steps); it must not appear in a job or workflow env, a run line, a comment or any non-lab job")
+        elif count:
+            errors.append(f"{fn}: {livemods.LAB} appears here; the live test switch belongs only in a lab job's live step env in {CI}, nowhere else under .github/")
 
 
 def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """Every tracked test module with a KNIGHT_LAB_TESTS marker is on exactly one lab job's live test step, no lab
-    list names a module that is not live, each live step prints its modules' seconds, and a step two lab jobs share
-    is identical in both.
+    """A lab job is one allowed shape: its keys are runs-on, timeout-minutes and steps; its
+    one live step is an exact pytest form; the switch KNIGHT_LAB_TESTS is found by name only in that step's env across
+    all of .github/; and every lab-<n> job holds lab's whole step list in order, differing only in the live step's name
+    and modules, the capture artifact's name, and the lab-only steps it omits. Over that, every tracked test module with
+    the marker is on exactly one lab job's list and no list names a non-live module.
 
-    A live module on no lab job's list never runs in CI, so its tests would pass review without reaching a lab; a
-    module on two lab jobs runs twice; and a capture or lab down step that reached one lab job but not another would
-    leave that job's live tests unwitnessed.
+    The old rules checked that names and words were present; a change could keep every name and still switch the live
+    tests off, run a listed module as a no-op, or move the witness off the tests. Listing the one allowed shape, as the
+    quickstart check does, refuses the next spelling too, and a green check here then means the live tests ran.
     """
     source = tree or facts.Tree(ROOT)
     names = source.names()
@@ -1334,30 +1371,41 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         return
     jobs = {n: j for n, j in (ci.get("jobs") or {}).items()
             if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)}
-    # A job that runs the live tests (a step sets KNIGHT_LAB_TESTS) but is named outside the lab/lab-<n> pattern is
-    # read by neither the list rule nor the witness rule, so it would run live tests unwitnessed and off every list.
-    for jn, jj in (ci.get("jobs") or {}).items():
-        if (isinstance(jj, dict) and _lab_live_steps(jj)
-                and not (isinstance(jn, str) and LAB_JOB.fullmatch(jn))):
-            errors.append(f"{CI}: the job {jn!r} sets {livemods.LAB}: \"1\" to run the live tests but is not named lab"
-                          " or lab-<n>; a live step belongs to a lab job the list and witness rules read")
     if not jobs:
+        # No lab job runs the live tests; the switch must then appear nowhere under .github/.
         errors.append(f"{CI}: no job named lab or lab-<n> runs the live tests")
+        _check_lab_switch_text(errors, source, 0)
         return
+    root = jobs.get("lab")
+    if root is None:
+        errors.append(f"{CI}: a lab job exists ({', '.join(sorted(jobs))}) but none is named lab; lab is the job every"
+                      " lab-<n> job is held equal to, so its shape cannot be checked without it")
+    tracked = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")}
+    live = {n for n in tracked if livemods.live_markers(ast.parse(source.read(n), filename=n))}
+    lab_live = _lab_live_steps(root) if root is not None else []
+    lab_env_keys = frozenset((lab_live[0].get("env") or {})) if lab_live else LIVE_STEP_KEYS
     before = len(errors)
     listed_by_job: dict[str, set[str]] = {}
+    live_step_count = 0
     for name in sorted(jobs):
-        steps = _lab_live_steps(jobs[name])
+        job = jobs[name]
+        _check_lab_job_shape(errors, name, job)
+        steps = _lab_live_steps(job)
+        live_step_count += len(steps)
         if len(steps) != 1:
             errors.append(f"{CI}: the {name} job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
             continue
-        if (steps[0].get("env") or {}).get(LAB_SHARD_COUNT) != "1":
-            errors.append(f"{CI}: the {name} job's live test step must set {LAB_SHARD_COUNT}: \"1\" in its env so it prints each module's seconds")
+        _check_live_step_form(errors, name, steps[0], lab_env_keys, tracked)
         listed_by_job[name] = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
+    # The switch appears only in lab jobs' live step envs, once per lab job, all in ci.yml.
+    _check_lab_switch_text(errors, source, live_step_count)
+    # Every lab-<n> job holds lab's exact shape, step for step.
+    for name in sorted(jobs):
+        if name != "lab" and root is not None:
+            _check_lab_steps_equal(errors, root, name, jobs[name])
     if len(errors) > before:
         return
-    live = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")
-            and livemods.live_markers(ast.parse(source.read(n), filename=n))}
+    # The module partition: every live module on exactly one lab job's list, no list names a non-live module.
     union = set().union(*listed_by_job.values()) if listed_by_job else set()
     for n in sorted(live - union):
         errors.append(f"{n}: holds a {livemods.LAB} marker but no lab job's live test step in {CI} runs it; add it to one lab job's list")
@@ -1369,23 +1417,16 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
     for name in sorted(listed_by_job):
         for n in sorted(listed_by_job[name] - live):
             errors.append(f"{CI}: the {name} job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
-    root = jobs.get("lab")
-    if root is None and jobs:
-        errors.append(f"{CI}: a lab job exists ({', '.join(sorted(jobs))}) but none is named lab; lab is the job every"
-                      " lab-<n> job is held equal to, so its ground, capture and down steps cannot be checked without it")
-    for name in sorted(jobs):
-        _check_lab_capture(errors, name, jobs[name])
-        if name != "lab" and root is not None:
-            _check_lab_drift(errors, root, name, jobs[name])
-            _check_lab_matches_lab(errors, root, name, jobs[name])
 
 
 def check_lab_minutes(errors: list[str], warnings: list[str], tree: facts.Tree | None = None) -> None:
-    """Each lab job's recorded minutes in scripts/lab-minutes.toml stay under the budget, read by arithmetic on
-    committed numbers so the check cannot flake. For each lab job in ci.yml: the toml names it, its module rows equal
-    the job's live list exactly (a missing or extra row is an error), setup + install + sum(modules) is under the 40
-    minute stop line (an error) and the 36 minute warning line, its timeout-minutes is 45 or less, and it runs on
-    ubuntu-24.04. A toml table for a lab job that ci.yml does not hold is an error too."""
+    """scripts/lab-minutes.toml is a committed record of each lab job's minutes, for a person to read; the limit that
+    binds a job's wall clock is its own timeout-minutes, which GitHub enforces by stopping the job, not this check.
+    check_lab_minutes reads the record, never a clock, so it cannot flake: for each lab job in ci.yml the toml names it
+    and its module rows equal the job's live list exactly (a missing or extra row is an error), its timeout-minutes is
+    45 or less and it runs on ubuntu-24.04, and the recorded setup + install + sum(modules) is an error over the 40
+    minute line and a warning over the 36 minute line, two advisory marks on the record that ask a reviewer to
+    rebalance the jobs before the real timeout bites. A toml table for a lab job ci.yml does not hold is an error too."""
     source = tree or facts.Tree(ROOT)
     names = source.names()
     if LAB_MINUTES not in names:

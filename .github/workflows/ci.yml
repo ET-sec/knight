@@ -676,10 +676,11 @@ jobs:
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans
 
   # The second lab job: it runs the M5 live tests, and for now the existing live modules
-  # no doc ties to the lab job, so the required lab job stays under its minute budget. It is a copy of lab's
-  # ground, install, pool and capture steps with its own live step and its own capture artifact; check_lab_list
-  # holds every shared step identical to lab's and holds this job to lab's exact capture, ground and marker
-  # steps, so a change to one job cannot miss the other. The gVisor runtime tests stay in lab only.
+  # no doc ties to the lab job, so the required lab job stays under its minute budget. check_lab_list
+  # holds this job to lab's whole step list, in order and step for step, differing only in the
+  # live step's name and module list, the capture artifact's name, and the lab-only gVisor runtime tests it omits;
+  # its one live step is an exact pytest form, and the live test switch may appear in no other step, job or file. So a
+  # change cannot keep every name in place and still move the witness off the tests or switch them off.
   lab-2:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

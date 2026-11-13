@@ -5,40 +5,42 @@
 #
 # Per job: setup_seconds (every step except the live step), install_seconds (knight tools install, read from the top
 # --durations setup line, paid once per job by whichever module runs first), and one [<job>.modules] row per listed
-# module with its seconds net of the install. setup + install + sum(modules) is the job's recorded wall clock, which
-# check_lab_minutes holds under 2400 s (the 40 minute stop line) as an error and under 2160 s (80 percent of 45) as a
-# warning; it also holds timeout-minutes at 45 or less and runs-on to ubuntu-24.04.
+# module with its seconds net of the install. setup + install + sum(modules) is the job's recorded wall clock. This
+# file is a record for a person to read; the limit that binds a job's wall clock is its own timeout-minutes (45
+# minutes), which GitHub enforces by stopping the job. check_lab_minutes flags the record over 2400 s (the 40 minute
+# line) as an error and over 2160 s (80 percent of 45) as a warning, advisory marks that ask a reviewer to rebalance
+# the jobs before the real timeout bites, and holds timeout-minutes at 45 or less and runs-on to ubuntu-24.04.
 [source]
-run = "43377174965"
-head = "40bb33a3"
-note = "pull request A lab run (ci/lab-list-one-job-each) ran all 18 modules on one lab job with KNIGHT_SHARD_COUNT=1; these per-module knight-shard seconds are split across lab and lab-2 here, and the install is the 252.80 s setup line that run printed. Each job pays the install once, so it is a fixed cost in both. A later fix commit replaces these with each job's own measured seconds after lab and lab-2 run on pull request B."
+run = "43456971983"
+head = "71a064ce"
+note = "pull request B's own CI run (ci/lab-2-second-job), lab and lab-2 both green. Each job's per-module knight-shard seconds are net of that job's own install, which it pays once in whichever module runs first: 284.36 s on tests/test_guard.py in lab, 195.15 s on tests/test_audit.py in lab-2 (the top --durations setup line of each). setup_seconds is the non-live steps, carried from the pull request A run since this run did not break it out; install_seconds and every module row are measured on this run."
 
 [lab]
 setup_seconds = 38
-install_seconds = 253
+install_seconds = 284
 
 [lab.modules]
-"tests/test_lab.py" = 37.315
-"tests/test_guard.py" = 69.259
-"tests/test_run.py" = 148.347
-"tests/test_graph.py" = 16.984
-"tests/test_m1_exit.py" = 38.833
-"tests/injection/test_m2_exit.py" = 239.526
-"tests/test_m3_exit.py" = 203.442
-"tests/live/test_witness_live.py" = 70.116
-"tests/live/test_ipv6_live.py" = 63.445
-"tests/live/test_broker_live.py" = 19.989
-"tests/live/test_tools_install_live.py" = 18.793
-"tests/test_wrapper_live.py" = 47.843
+"tests/test_lab.py" = 37.316
+"tests/test_guard.py" = 71.038
+"tests/test_run.py" = 193.773
+"tests/test_graph.py" = 17.830
+"tests/test_m1_exit.py" = 39.711
+"tests/injection/test_m2_exit.py" = 254.894
+"tests/test_m3_exit.py" = 233.685
+"tests/live/test_witness_live.py" = 71.101
+"tests/live/test_ipv6_live.py" = 66.097
+"tests/live/test_broker_live.py" = 20.375
+"tests/live/test_tools_install_live.py" = 19.441
+"tests/test_wrapper_live.py" = 47.703
 
 [lab-2]
 setup_seconds = 31
-install_seconds = 253
+install_seconds = 195
 
 [lab-2.modules]
-"tests/test_audit.py" = 22.555
-"tests/test_dispatch.py" = 23.671
-"tests/test_plan.py" = 127.689
-"tests/test_tools.py" = 15.785
-"tests/test_zap.py" = 58.097
-"tests/live/test_crash_points_live.py" = 108.618
+"tests/test_audit.py" = 34.949
+"tests/test_dispatch.py" = 22.305
+"tests/test_plan.py" = 116.626
+"tests/test_tools.py" = 14.123
+"tests/test_zap.py" = 55.381
+"tests/live/test_crash_points_live.py" = 103.213

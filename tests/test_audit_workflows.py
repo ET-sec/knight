@@ -258,7 +258,9 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(tmp_path):
     spec.loader.exec_module(check_repo)
     at = _copy_tracked(gitrepo.init(tmp_path / "repo"))
     doc = yaml.safe_load((at / CI).read_text())
-    doc["jobs"]["lab"]["permissions"] = {"contents": "read"}
+    # A lab-list finding (a live module on no lab job) and a shard finding (a deleted shard), both read by the audit
+    # and by check_repo. A lab job shape change would short-circuit check_lab_list before the partition, so the planted
+    # lab-list finding is the dropped module, not a job-key change.
     del doc["jobs"]["unit-1"]
     lab = next(s for s in doc["jobs"]["lab"]["steps"] if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
     lab["run"] = lab["run"].replace(" tests/test_graph.py", "")  # a module still on lab after the lab-2 split
