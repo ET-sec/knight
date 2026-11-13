@@ -384,8 +384,8 @@ def test_a_requirements_file_with_an_unhashed_line_is_not_a_pin(tmp_path):
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []
-    # ci.yml's policy and lab jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the three
-    # unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
+    # ci.yml's policy, lab and lab-2 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
+    # three unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the crawler; and the dev requirements in each of the milestone Windows workflow's
     # two jobs, x64 and arm64.
@@ -393,7 +393,7 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "crawler/Dockerfile"]
-    assert len(installs) == 18
+    assert len(installs) == 19
 
 
 def apk(root, rel, text):
