@@ -526,8 +526,10 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
 def check_parsers(errors: list[str]) -> None:
     """Every registered parser names a corpus family whose file under tests/injection/corpus/ is tracked;
     findings.ALERT_PARSERS and loot.FIELDS name only registered tool parsers; every profile names a
-    registered parser of its lane's kind; and each osint source's catalog parser is a registered osint parser, the one
-    its profile names."""
+    registered parser of its lane's kind; each osint source's catalog parser is a registered osint parser, the one
+    its profile names; and every tool parser's record field is in exactly one of run.ROUTED_FIELDS and
+    run.REFUSED_FIELDS, which name no field that no tool parser has; and no profile names a tool parser whose record
+    field is not in run.ROUTED_FIELDS."""
     # The registry imports the parsers, which need Knight's runtime. The repo-checks job installs only
     # scripts/requirements.txt, so there this check stops, and tests/test_check_repo_parsers.py runs it on this tree.
     try:
@@ -554,6 +556,7 @@ def check_parsers(errors: list[str]) -> None:
             errors.append(f"src/knight/loot.py: FIELDS names {name}, which is not a registered tool parser")
     # The same rule profile.validate holds a profile to at load: a profile under profiles/osint/ names a parser of kind
     # osint, and a profile in any other lane one of kind tool.
+    shipped: list[tuple[str, str]] = []
     for f in under(ROOT / "profiles", "*/*.yaml"):
         data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict) or "parser" not in data:
@@ -567,6 +570,8 @@ def check_parsers(errors: list[str]) -> None:
             errors.append(
                 f"{f.relative_to(ROOT).as_posix()}: parser {p!r} is not a registered {kind} parser"
             )
+        elif kind == "tool":
+            shipped.append((f.relative_to(ROOT).as_posix(), p))
     # osint.py reads the parser for a source's replies from the catalog, and the profile's own copy is bound into
     # exec_sha256 through the profile's bytes, so the two must name the same registered osint parser. check_osint_source
     # reports a source with no parser; a tree with no catalog has no source to check.
@@ -592,6 +597,49 @@ def check_parsers(errors: list[str]) -> None:
             where = f"profiles/osint/{tool}.yaml"
             errors.append(
                 f"catalog: {tool} osint parser {p!r} is not the one {where} names, {named!r}"
+            )
+    # Every tool parser's record field is one run.py routes to a Result attribute of its own or one it refuses, so the
+    # next parser cannot reach the call before its author chose; a call whose field is in neither fails as the
+    # harness's (src/knight/run.py execute). Each table names only fields some tool parser has, and no field is in both.
+    # OSINT parsers' records go to osint.py, never to that branch. run.py needs more of Knight's runtime than the
+    # registry does, so a tree that cannot import it skips this rule alone; tests/test_parser_registry.py holds the same
+    # rule as a unit test.
+    try:
+        from knight import run
+    except ImportError:
+        return
+    routed, refused = run.ROUTED_FIELDS, run.REFUSED_FIELDS
+    used: set[str] = set()
+    for name, entry in parsers.REGISTRY.items():
+        if entry.kind != "tool":
+            continue
+        used.add(entry.record_field)
+        if entry.record_field not in routed and entry.record_field not in refused:
+            errors.append(
+                f"parsers: {name} has the record field {entry.record_field}, which src/knight/run.py names in neither "
+                "ROUTED_FIELDS nor REFUSED_FIELDS"
+            )
+    for field in routed:
+        if field in refused:
+            errors.append(f"src/knight/run.py: {field} is in both ROUTED_FIELDS and REFUSED_FIELDS")
+    for table, fields in (("ROUTED_FIELDS", routed), ("REFUSED_FIELDS", refused)):
+        for field in fields:
+            if field not in used:
+                errors.append(
+                    f"src/knight/run.py: {table} names {field}, which is no registered tool parser's record field"
+                )
+    # No profile names a tool parser whose field run.py refuses or does not route, since that call would run the tool
+    # and then be refused. The catalog names a parser only in an osint source's map, refused above unless it is an osint
+    # one. ROUTED_FIELDS stands for execute's branches here: tests/test_run.py
+    # test_every_routed_field_has_a_branch_of_its_own holds each field in it to a branch of its own, and
+    # test_no_shipped_profile_or_catalog_entry_names_a_parser_whose_field_has_no_branch holds this rule by the branches
+    # themselves, where a pull request runs it.
+    for where, p in shipped:
+        field = parsers.REGISTRY[p].record_field
+        if field not in routed:
+            errors.append(
+                f"{where}: parser {p!r} has the record field {field}, which no branch of src/knight/run.py routes "
+                "(ROUTED_FIELDS)"
             )
 
 

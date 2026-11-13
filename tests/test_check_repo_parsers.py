@@ -3,8 +3,11 @@
 `check_parsers` fails when a registry entry names no injection corpus family,
 when a family's file under tests/injection/corpus/ is not tracked,
 when findings.ALERT_PARSERS or loot.FIELDS names a parser that is not a
-registered tool parser, and when a profile names a parser that is not a registered one of
-its lane's kind: osint for profiles/osint/, tool for every other lane.
+registered tool parser, when a profile names a parser that is not a registered one of
+its lane's kind: osint for profiles/osint/, tool for every other lane, and when a tool
+parser's record field is in neither or both of run.ROUTED_FIELDS and run.REFUSED_FIELDS,
+or either table names a field no tool parser has, and when a profile names a tool parser
+whose record field is not in run.ROUTED_FIELDS.
 """
 
 import dataclasses
@@ -14,7 +17,7 @@ from pathlib import Path
 import gitrepo
 import pytest
 
-from knight import findings, loot, parsers
+from knight import findings, loot, parsers, run
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -213,4 +216,58 @@ def test_a_catalog_parser_that_disagrees_with_its_profile_fails(tree):
     assert check(mod) == [
         "catalog: crtsh osint parser 'rdap_json_v1' is not the one profiles/osint/crtsh.yaml names, 'crtsh_json_v1'",
         "catalog: shodan osint parser 'shodan_host_v1' is not the one profiles/osint/shodan.yaml names, None",
+    ]
+
+
+# --- M5 prep: every tool parser's record field is routed or refused ----------------------
+# Each test below failed before its fix: check_parsers read neither table in src/knight/run.py, so a tool parser could
+# name a field no branch of execute's parse routes and only the call would find it.
+
+
+def test_a_tool_parser_whose_record_field_is_neither_routed_nor_refused_fails(monkeypatch):
+    planted = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name="planted_v1", record_field="inventory")
+    monkeypatch.setitem(parsers.REGISTRY, "planted_v1", planted)
+    # The OSINT parsers' field, facts, is in neither table and passes: osint.py reads those records, never this branch.
+    assert check(load()) == [
+        "parsers: planted_v1 has the record field inventory, which src/knight/run.py names in neither ROUTED_FIELDS nor REFUSED_FIELDS"
+    ]
+
+
+def test_a_field_in_both_tables_fails(monkeypatch):
+    monkeypatch.setattr(run, "REFUSED_FIELDS", (*run.REFUSED_FIELDS, "assets"))
+    assert check(load()) == ["src/knight/run.py: assets is in both ROUTED_FIELDS and REFUSED_FIELDS"]
+
+
+def test_a_table_that_names_a_field_no_tool_parser_uses_fails(monkeypatch):
+    # facts is a field only OSINT parsers have, so it counts as unused here too.
+    monkeypatch.setattr(run, "ROUTED_FIELDS", (*run.ROUTED_FIELDS, "inventory"))
+    monkeypatch.setattr(run, "REFUSED_FIELDS", (*run.REFUSED_FIELDS, "facts"))
+    assert check(load()) == [
+        "src/knight/run.py: ROUTED_FIELDS names inventory, which is no registered tool parser's record field",
+        "src/knight/run.py: REFUSED_FIELDS names facts, which is no registered tool parser's record field",
+    ]
+
+
+# --- no profile or catalog entry names a parser whose record field has no branch -------------
+# Failed before its fix: check_parsers passed a profile naming the HTTP Archive (HAR) parser, whose field run.py
+# refuses, so the call would have run the tool and then been refused. The rule reads ROUTED_FIELDS, which tests/test_run.py
+# test_every_routed_field_has_a_branch_of_its_own holds to execute's real branches; tests/test_run.py
+# test_no_shipped_profile_or_catalog_entry_names_a_parser_whose_field_has_no_branch holds the same rule by those branches.
+
+
+def test_a_profile_or_catalog_entry_naming_a_parser_whose_field_has_no_branch_fails(tree):
+    profiles = {
+        "profiles/web/browser.yaml": "tool: browser\nparser: playwright_har_v1\n",
+        "profiles/web/zap.websocket.yaml": "tool: zap\nparser: zap_websocket_v1\n",
+        "profiles/scout/nmap.yaml": "tool: nmap\nparser: nmap_xml_v1\n",
+    }
+    # The catalog names a parser only in an osint source's map, so one naming a tool parser is refused by kind.
+    files = {"catalog/tools.yaml": catalog(browser="playwright_har_v1")}
+    mod = tree(CORPUS | profiles | files)
+    assert check(mod) == [
+        "catalog: browser osint parser 'playwright_har_v1' is not a registered osint parser",
+        "profiles/web/browser.yaml: parser 'playwright_har_v1' has the record field exchanges, which no branch of "
+        "src/knight/run.py routes (ROUTED_FIELDS)",
+        "profiles/web/zap.websocket.yaml: parser 'zap_websocket_v1' has the record field frames, which no branch of "
+        "src/knight/run.py routes (ROUTED_FIELDS)",
     ]

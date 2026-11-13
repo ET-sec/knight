@@ -280,9 +280,12 @@ def test_the_registry_names_the_har_parser_with_record_field_exchanges_and_famil
 def test_no_profile_names_a_fixture_only_parser():
     """No profile names a parser that reads only fixtures so far, because run.py routes neither record field.
 
-    run.py stores records of a field it does not route as assets after its foreign-address check, so a profile naming
-    the HAR parser would file browser exchanges as assets. The pull requests that add the M3b browser profile and the
-    ZAP WebSocket profile add their run.py branch and delete this test.
+    Before the M5 prep, run.py stored records of a field it did not route as assets after its foreign-address check, so
+    a profile naming the HTTP Archive (HAR) parser would have filed browser exchanges as assets. run.py now refuses
+    both fields (run.REFUSED_FIELDS): a call whose parser has one fails as the harness's and keeps nothing, so this
+    test guards the profile side and that refusal the run side. The pull requests that add the M3b browser profile and
+    the ZAP WebSocket profile each move their field from REFUSED_FIELDS to ROUTED_FIELDS with their run.py branch and
+    delete their half of this test.
     """
     import yaml
 
@@ -300,6 +303,21 @@ def test_no_profile_names_a_fixture_only_parser():
         and named["web/replay.request.yaml"] == "replay_v1"
     )
     assert not set(named.values()) & set(FIXTURE_ONLY)
+
+
+# Failed before its fix (at 95cd4598): run.py had neither table, and its last branch filed any field it did not name
+# as assets. scripts/check_repo.py check_parsers holds the same rule, but only where Knight imports, so this test holds
+# it as a unit test too.
+def test_every_record_field_is_routed_or_refused():
+    from knight import run
+
+    fields = set(parse.RECORD_FIELD.values())
+    routed, refused = run.ROUTED_FIELDS, run.REFUSED_FIELDS
+    assert len(set(routed)) == len(routed) and len(set(refused)) == len(refused)
+    assert not set(routed) & set(refused)
+    assert set(routed) | set(refused) == fields
+    # The two fields no profile feeds yet stay refused until M3b part 7 (exchanges) and part 10 (frames) route them.
+    assert set(refused) == {"exchanges", "frames"}
 
 
 def test_the_har_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():

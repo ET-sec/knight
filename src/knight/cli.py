@@ -2342,9 +2342,16 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
-        if isinstance(d.get("reason_code"), str):
-            # The full text quotes the tool's output, so the chain holds only the fixed reason (run.PARSER_REFUSED).
+        code = d.get("reason_code")
+        if isinstance(code, str) and code in run.DETAIL_CODES:
+            # The full text quotes the tool's output, so the chain holds only the fixed reason and the record the rest.
             print(f"{'':>6}  detail in the sealed run record {t(d.get('record'))}")
+        elif isinstance(code, str):
+            # A code outside DETAIL_CODES has at least one arm that writes no detail, so the listing names it and points
+            # nowhere. Some of its arms may still write one: output_manifest's broken-manifest arm keeps the reader's
+            # full message in the sealed run record, and the listing does not point at it (a known gap, see
+            # run.DETAIL_CODES).
+            print(f"{'':>6}  reason code {t(code)}")
     return 0
 
 

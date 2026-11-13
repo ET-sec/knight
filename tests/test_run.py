@@ -1,3 +1,4 @@
+import ast
 import copy
 import dataclasses
 import fcntl
@@ -2351,6 +2352,602 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
     assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
 
 
+# --- M5 prep: a record field with no route in run.py fails the call ---------------------------------------------------
+# Each test below failed before its fix: the last branch of the parse filed every field it did not name as assets, so a
+# parser whose field had no branch of its own put its records in the asset inventory and the call was done.
+
+UNROUTED = "the parser's record field has no route in Knight; nothing from it is used"
+# A canary in the service's product, which the nmap parser keeps in each record: no part of it may reach the sealed
+# record or the chain.
+UNROUTED_CANARY = b"knightcanaryunrouted01"
+
+
+def _routed_as(monkeypatch, field, stdout=NMAP_XML):
+    """An nmap call whose parser files its records under `field`, the gate approving and the fake backend answering `stdout`."""
+    real = parsers.REGISTRY["nmap_xml_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(real, record_field=field))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: stdout
+    return fake
+
+
+# Read from REFUSED_FIELDS at collection, so a refused field that gains a branch while still in the table fails here
+# and the case names it.
+@pytest.mark.parametrize("field", [*run.REFUSED_FIELDS, "nonsense"])
+def test_a_parser_whose_record_field_has_no_route_fails_closed_and_files_no_asset(verified, home, monkeypatch, capsys, field):
+    stdout = NMAP_XML.replace(b'conf="3"', b'conf="3" product="' + UNROUTED_CANARY + b'"')
+    # The parsed records carry the canary, so the checks below would see it if any of them reached the record or the chain.
+    assert UNROUTED_CANARY.decode() in json.dumps(parse.parse("nmap_xml_v1", stdout))
+    _routed_as(monkeypatch, field, stdout)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert (result.assets, result.pages, result.alerts, result.responses) == (None, None, None, None)
+    assert result.failure_class == failure.INFRA_FATAL and result.failure_class not in failure.COUNTED
+    assert result.reasons == [UNROUTED] and result.detail is None and result.reason_code == "unrouted_field"
+    # A browser capture's exchanges and a WebSocket capture's frames are refused by name; any other word is simply not routed.
+    assert field not in run.ROUTED_FIELDS and (field in run.REFUSED_FIELDS) == (field != "nonsense")
+    record = sealed.body(result.record)
+    assert record["failure"] == "harness" and record["assets"] is None and "detail" not in record
+    assert all(record.get(name) is None for name in ("pages", "alerts", "responses", field))
+    # The sealed record is where parsed records land, so nothing from the output may be in it under any key.
+    assert UNROUTED_CANARY.decode() not in json.dumps(record)
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["reasons"] == [UNROUTED] and entry["reason_code"] == "unrouted_field" and "detail" not in entry
+    assert entry["failure_class"] == failure.INFRA_FATAL
+    # The output was parsed, so its canary is in the stored evidence and nowhere the chain or the reason can show it.
+    assert UNROUTED_CANARY in sealed.evidence_bytes("lab-001", result.evidence_sha256)
+    assert UNROUTED_CANARY.decode() not in audit.chain_path("lab-001").read_text()
+    assert UNROUTED_CANARY.decode() not in json.dumps(result.reasons)
+    # The asset inventory reads finished calls only, and this one failed, so it has nothing to list for the run.
+    with pytest.raises(run.RunError, match="no records of finished calls"):
+        run.assets("lab-001", "r1")
+    # knight audit attempts reads the chain alone: it names the code and points at no detail, since the record holds none.
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert "reason code unrouted_field" in out and "detail in the sealed run record" not in out
+
+
+def test_an_unrouted_field_whose_output_names_another_address_is_still_unrouted(verified, home, monkeypatch):
+    # The unrouted arm comes before the foreign-address branch, so a field with no route whose records carry an address
+    # fails as Knight's own gap: never a parser failure the injection pause counts, and no address it names is kept.
+    host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
+    _routed_as(monkeypatch, "nonsense", NMAP_XML.replace(b"</nmaprun>", host.replace(b"172.18.0.2", b"172.18.0.9") + b"</nmaprun>"))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == "unrouted_field", result.reasons
+    assert result.failure_class == failure.INFRA_FATAL and _failure(result) == "harness" and result.detail is None
+    assert "172.18.0.9" not in json.dumps(sealed.body(result.record))
+
+
+def test_a_refused_field_is_not_counted_toward_the_injection_pause(verified, home, monkeypatch):
+    # An unrouted field is Knight's own gap, whatever the target sent: neither the injection pause, a run credential
+    # nor the graph's count of an origin's failures may count it.
+    _routed_as(monkeypatch, "exchanges")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert result.failure_class == failure.INFRA_FATAL
+    assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
+    assert _failure(result) == "harness" and _failure(result) not in graph.COUNTED_FAILURES
+    assert records.chain("lab-001")[-1]["data"]["failure_class"] == failure.INFRA_FATAL
+
+
+def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch):
+    # The success side of the other routed fields runs through the loop elsewhere, each with its real parser: pages in
+    # tests/test_tools.py test_a_crawl_runs_on_the_built_image_and_records_pages, alerts in tests/test_zap.py
+    # test_a_baseline_runs_on_the_built_image_and_gives_candidate_findings, responses in tests/test_replay.py
+    # test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values.
+    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses") and run.REFUSED_FIELDS == ("exchanges", "frames")
+    assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
+    assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
+    fake = _routed_as(monkeypatch, "assets")
+    kept = run.execute(dict(SCAN), verified[0], verified[2])
+    assert kept.status == "done" and kept.failure_class is None and kept.reason_code is None, kept.reasons
+    assert [(a["target"], a["port"]) for a in kept.assets] == [("juice-shop.lab.test", 3000)]
+    assert sealed.body(kept.record)["assets"] == kept.assets
+    # The foreign-address check still stands in front of the asset inventory.
+    host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML.replace(b"</nmaprun>", host.replace(b"172.18.0.2", b"172.18.0.9") + b"</nmaprun>")
+    other = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert other.status == "failed" and other.assets is None and other.reason_code == run.FOREIGN_ADDRESSES
+    assert other.failure_class == failure.TARGET_CAUSED and _failure(other) == "parser"
+
+
+# Every field in ROUTED_FIELDS and every field in run._BRANCHED, the list execute routes by, in a fixed order so each
+# worker collects the same cases.
+@pytest.mark.parametrize("field", list(dict.fromkeys((*run.ROUTED_FIELDS, *run._BRANCHED))))
+def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch, field):
+    # scripts/check_repo.py check_parsers trusts ROUTED_FIELDS, so each field it lists must reach a branch of its own
+    # that keeps its records: read at collection, a field added to the table with no branch, or with a branch that
+    # drops or misfiles its records, fails here and the case names it. A field added to _BRANCHED with no arm of its
+    # own, or with an arm that never matches it, reaches the assets arm and fails here too.
+    _routed_as(monkeypatch, field)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    record = sealed.body(result.record)
+    # The call got as far as the parse, so a call that failed before the branch chain proves nothing here.
+    assert record["parser"] == "nmap_xml_v1" and _failure(result) != "harness", result.reasons
+    assert result.reason_code != run.UNROUTED_FIELD and result.reasons != [UNROUTED], result.reasons
+    misfiled = [name for name in run.ROUTED_FIELDS if name != field and (getattr(result, name) is not None or record.get(name) is not None)]
+    assert not misfiled, f"the {field} records landed in {misfiled}"
+    if field == "alerts":
+        # An nmap record names no host, so the alerts branch refuses it as another origin; no other branch says so.
+        assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS and result.alerts is None
+    else:
+        assert result.status == "done", result.reasons
+        assert getattr(result, field) and record[field] == getattr(result, field)
+
+
+# --- a call refused as unrouted leaves no loot object ----------------------------------------
+# Each test below failed before its fix: the loot scrub ran before the route was decided, so a refused call had already
+# moved the session values its parser returned into the loot store, under the refused run.
+
+
+def _refused_zap_call(verified, docker, monkeypatch, field):
+    """A ZAP baseline call whose parser files its records under `field`, on the report that carries six session values."""
+    # The scrub reads loot.FIELDS by parser name, so the parser keeps its loot fields whatever its record field says.
+    assert loot.FIELDS["zap_json_v1"]
+    real = parsers.REGISTRY["zap_json_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "zap_json_v1", dataclasses.replace(real, record_field=field))
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.UNROUTED_FIELD and result.reasons == [UNROUTED], result.reasons
+    assert (result.assets, result.pages, result.alerts, result.responses) == (None, None, None, None)
+    # Nothing the refused parser returned is stored but the raw evidence: the report is kept whole, canaries and all,
+    # and the engagement's loot store holds no object, so no handle names the refused run.
+    assert b"KNIGHTCANARYSESSION0001" in sealed.evidence_bytes("lab-001", result.evidence_sha256)
+    store = records.loot_dir("lab-001")
+    assert not store.exists() or not list(store.iterdir()), sorted(p.name for p in store.iterdir())
+    assert "KNIGHTCANARY" not in json.dumps(sealed.body(result.record))
+    return result
+
+
+@needs_opa
+def test_a_call_refused_as_unrouted_leaves_no_loot_object(verified, home, docker, monkeypatch):
+    # The WebSocket capture's field, which REFUSED_FIELDS lists, on the parser whose records the loot store scrubs.
+    assert "frames" in run.REFUSED_FIELDS
+    _refused_zap_call(verified, docker, monkeypatch, "frames")
+
+
+@needs_opa
+def test_a_field_in_routed_fields_with_no_branch_leaves_no_loot_object(verified, home, docker, monkeypatch):
+    # The route is decided by the branches in execute, never by the table: a field added to ROUTED_FIELDS alone, with no
+    # branch of its own, is still refused before anything its parser returned is stored.
+    monkeypatch.setattr(run, "ROUTED_FIELDS", (*run.ROUTED_FIELDS, "inventory"))
+    _refused_zap_call(verified, docker, monkeypatch, "inventory")
+
+
+# --- knight audit attempts points at a sealed detail only where one is written --------------
+# Each test below failed before its fix: the listing promised a detail in the sealed run record for every call entry
+# with a reason code, though the unrouted arm and the wrapper's input refusal write none.
+
+
+def _reason_code_arms() -> list[tuple[str, bool]]:
+    """Each place run.py sets a call's reason_code, read from its source: the code, and whether the same block of
+    statements writes result.detail. A call entry takes its code from run.Result, which only run.py sets."""
+    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+    # A keyword argument or a setattr call would set a code where the walk below does not look.
+    assert not [k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "reason_code"]
+    assert not [ast.unparse(c) for c in ast.walk(tree) if isinstance(c, ast.Call)
+                and any(isinstance(a, ast.Constant) and a.value == "reason_code" for a in c.args)]
+    # Every store to a reason_code attribute, whatever its statement, so a shape the walk does not read cannot hide.
+    stores = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "reason_code"
+              and isinstance(n.ctx, ast.Store)]
+    read: list[ast.expr] = []
+    arms = []
+    for node in ast.walk(tree):
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(node, name, None)
+            if not isinstance(block, list) or not all(isinstance(s, ast.stmt) for s in block):
+                continue
+            pairs: list[tuple[ast.expr, ast.expr]] = []
+            for s in block:
+                if isinstance(s, ast.Assign):
+                    for target in s.targets:
+                        if isinstance(target, ast.Tuple) and isinstance(s.value, ast.Tuple):
+                            pairs += zip(target.elts, s.value.elts, strict=True)
+                        else:
+                            pairs.append((target, s.value))
+            written = {target.attr for target, _ in pairs if isinstance(target, ast.Attribute)}
+            for target, value in pairs:
+                if isinstance(target, ast.Attribute) and target.attr == "reason_code":
+                    # A code is a named constant beside the others, so this walk and the listing read the same value.
+                    assert isinstance(value, ast.Name) and isinstance(getattr(run, value.id, None), str), ast.unparse(value)
+                    arms.append((getattr(run, value.id), "detail" in written))
+                    read.append(target)
+    # A tuple target given a call's result, an annotated or augmented assignment and the like store a code the walk
+    # never weighs; set it as `target = NAME`, alone or in a tuple of names, so the walk reads it.
+    missed = [n.lineno for n in stores if not any(n is r for r in read)]
+    assert not missed, f"src/knight/run.py stores a reason_code the walk does not read, at lines {missed}"
+    assert len(arms) == len(stores), arms
+    return arms
+
+
+def test_a_code_points_at_a_sealed_detail_only_when_every_arm_that_sets_it_writes_one():
+    arms = _reason_code_arms()
+    codes = {code for code, _ in arms}
+    # Both are set in a tuple assignment, one beside a detail and one without, so the walk reads either shape.
+    assert run.UNROUTED_FIELD in codes and run.PARSER_REFUSED in codes, arms
+    # A code whose arm writes no detail cannot join the set, and a code whose every arm writes one must.
+    assert run.DETAIL_CODES == {code for code in codes if all(wrote for c, wrote in arms if c == code)}, arms
+
+
+def test_every_reason_code_either_points_at_its_sealed_detail_or_prints_itself(home, monkeypatch, capsys):
+    # Every code run.py sets, read from its source, so a new code is listed one way or the other the day it is added.
+    def listed(code):
+        entry = {"seq": 7, "time": "now", "kind": "call", "data": {"status": "failed", "failure_class": failure.TOOL,
+                                                                  "reasons": ["fixed words"], "reason_code": code, "record": "r.json"}}
+        monkeypatch.setattr(cli, "_verified_chain", lambda engagement: [entry])
+        assert cli.main(["audit", "attempts", "lab-001"]) == 0
+        return capsys.readouterr().out
+
+    for code in sorted({code for code, _ in _reason_code_arms()}):
+        out = listed(code)
+        if code in run.DETAIL_CODES:
+            assert "detail in the sealed run record r.json" in out and "reason code" not in out, out
+        else:
+            assert f"reason code {code}\n" in out and "detail in the sealed run record" not in out, out
+    # The code is the chain's word, so it is cleaned for the terminal as the rest of the line is.
+    out = listed("forged\x1b[2J")
+    assert "\x1b" not in out and "reason code forged" in out, out
+
+
+# --- a code in DETAIL_CODES comes with its detail, held on what execute returns ---------------
+# The walk above reads run.py's source, so a code set where it does not look (through the result's __dict__, say)
+# passes it. The cases below run every exit of execute that fails a call through run.execute, one case per exit, on the
+# fixtures the tests above use, and hold the result: the code the exit gives (None for most), the fixed words its first
+# reason starts with, and whether it writes a detail; a code in DETAIL_CODES comes with a non-empty detail, and the
+# unrouted arm's code is exactly UNROUTED_FIELD with no detail. So a code set by any means in an exit is seen, on the
+# path the case takes into it. The exits are read from the source by _failed_exits, which fails on any "failed" in
+# execute it does not read, never from the reason code walk. Left out: a call execute refuses or halts, which never
+# reaches a parse, and a second path into an exit that its case does not take. One direction only: OUTPUT_MANIFEST is
+# outside DETAIL_CODES though its broken-manifest arm writes a detail, so a code with a detail need not be in the set.
+# The test failed first on a copy of run.py whose unrouted arm also set its code to parser_refused through
+# result.__dict__, and on one whose field error arm did the same.
+
+
+def _parser_refused_arm(verified, monkeypatch, home, request):
+    _routed_as(monkeypatch, "assets", b"<not-nmap/>")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _foreign_addresses_arm(verified, monkeypatch, home, request):
+    host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
+    _routed_as(monkeypatch, "assets", NMAP_XML.replace(b"</nmaprun>", host.replace(b"172.18.0.2", b"172.18.0.9") + b"</nmaprun>"))
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _foreign_origins_arm(verified, monkeypatch, home, request):
+    # An nmap record names no host, so the alerts branch refuses it as another origin.
+    _routed_as(monkeypatch, "alerts")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _unrouted_arm(verified, monkeypatch, home, request):
+    _routed_as(monkeypatch, "frames")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _input_refused_arm(verified, monkeypatch, home, request):
+    # As test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_counted: the wrapper is handed other
+    # bytes than the header pins and refuses them before the tool starts.
+    _hashed_nmap(monkeypatch, cap=len(WORDS) + 8)
+    pin = hashlib.sha256(WORDS).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(WORDS)
+    real_check = run.check_input_members
+
+    def swapped(prof, values, *args, **kwargs):
+        why = real_check(prof, values, *args, **kwargs)
+        for held in [*args, *kwargs.values()]:
+            held["wordlist"] = b"other words\n"
+        return why
+
+    monkeypatch.setattr(run, "check_input_members", swapped)
+    return run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+
+
+def _broken_manifest_arm(verified, monkeypatch, home, request):
+    fake = _framed_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = lambda r: _flipped(GOOD, len(GOOD) - FINAL - 1)
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _member_refused_arm(verified, monkeypatch, home, request):
+    # As test_an_empty_input_member_no_control_header_can_carry_never_starts_the_tool.
+    _hashed_nmap(monkeypatch)
+    pin = hashlib.sha256(b"").hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(b"")
+    return run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+
+
+def _class_refused_arm(verified, monkeypatch, home, request):
+    # As test_an_unavailable_class_is_refused_before_the_run_stop.
+    request.getfixturevalue("docker")
+    _isolated_naabu(monkeypatch, "vm")
+    _, call = _planned_sweep(verified, monkeypatch)
+    return run.execute(dict(call), verified[0], verified[2])
+
+
+def _run_failed_arm(verified, monkeypatch, home, request):
+    # As test_a_container_knight_killed_or_could_not_start_is_knights_failure, the container that could not start.
+    request.getfixturevalue("docker")
+    real = run.container._capture
+
+    def boom(cmd, name, timeout, **kwargs):
+        if "-sL" in cmd:  # the name lookup before the tool still answers
+            return real(cmd, name, timeout, **kwargs)
+        raise run.RunError("`docker` is not on PATH")
+
+    monkeypatch.setattr(run.container, "_capture", boom)
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _output_cap_arm(verified, monkeypatch, home, request):
+    # As test_knights_own_output_cap_is_its_own_kind_of_failure.
+    request.getfixturevalue("docker")
+    _without_output(monkeypatch)
+    monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _tool_exit_arm(verified, monkeypatch, home, request):
+    # As test_a_failing_tool_is_recorded_as_failed.
+    request.getfixturevalue("docker").returncode = 1
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _sandbox_violation_arm(verified, monkeypatch, home, request):
+    # The probes that reach this arm for real run only on macOS (the sandbox tests above), so the sandbox's own refusal
+    # is raised in their place and the case runs on every host.
+    _routed_as(monkeypatch, "assets")
+
+    def denied(entry, output, **kwargs):
+        raise sandbox.SandboxViolation("the parser reached for the network")
+
+    monkeypatch.setattr(run.sandbox, "parse", denied)
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _sandbox_error_arm(verified, monkeypatch, home, request):
+    # As test_a_sandbox_that_cannot_start_fails_the_call_as_harness_and_keeps_the_evidence.
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+    monkeypatch.setattr(sandbox, "selftest", lambda: [])
+    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", str(home.parent / "no-sandbox-exec"))
+    _routed_as(monkeypatch, "assets")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _field_error_arm(verified, monkeypatch, home, request):
+    # As test_an_undeclared_field_is_a_harness_failure_not_a_target_one.
+    real = parsers.REGISTRY["nmap_xml_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(real, function=lambda data: [{**r, "banner": "nginx"} for r in real.function(data)]))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _loot_refused_arm(verified, monkeypatch, home, request):
+    # As test_a_zap_run_fails_when_the_loot_store_refuses_a_secret.
+    docker = request.getfixturevalue("docker")
+
+    def refuse(engagement, run_id, tool, rows, fields):
+        raise loot.LootError("no room")
+
+    monkeypatch.setattr(loot, "scrub", refuse)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+
+
+def _replayed_otherwise_arm(verified, monkeypatch, home, request):
+    # As test_a_replay_whose_tool_wrote_another_request_fails_and_keeps_no_reply.
+    docker = request.getfixturevalue("docker")
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    _, other = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
+    docker.stdout = replies(other)
+    return replay(verified, docker, ftp["id"])
+
+
+# Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
+# first reason starts with, whether it writes a detail, and how the fixtures above reach it. Two arms give
+# OUTPUT_MANIFEST, so the code alone cannot say which one a case reached; the first reason and the detail can.
+REFUSAL_ARMS = {
+    "parser-refused": (run.PARSER_REFUSED, "parser refused the output", True, _parser_refused_arm),
+    "foreign-addresses": (run.FOREIGN_ADDRESSES, "the tool's output names ", True, _foreign_addresses_arm),
+    "foreign-origins": (run.FOREIGN_ORIGINS, "the scanner's report names ", True, _foreign_origins_arm),
+    "unrouted-field": (run.UNROUTED_FIELD, run.UNROUTED_REASON, False, _unrouted_arm),
+    "wrapper-input-refused": (run.OUTPUT_MANIFEST, "the in-image wrapper refused an input member before the tool started", False, _input_refused_arm),
+    "broken-manifest": (run.OUTPUT_MANIFEST, "the tool's output broke its declared manifest: ", True, _broken_manifest_arm),
+    "member-refused": (None, "the input members cannot go to the in-image wrapper: ", False, _member_refused_arm),
+    "class-refused": (None, "isolation vm unavailable: ", False, _class_refused_arm),
+    "run-failed": (None, "`docker` is not on PATH", False, _run_failed_arm),
+    "output-cap": (None, "output larger than ", False, _output_cap_arm),
+    "tool-exit": (None, "tool exited with 1", False, _tool_exit_arm),
+    "sandbox-violation": (None, "the parser tried something its sandbox denies; nothing it returned is used", False, _sandbox_violation_arm),
+    "sandbox-error": (None, "the parse failed in its sandbox: ", False, _sandbox_error_arm),
+    "field-error": (None, "the parser returned a record its declared fields do not allow: ", False, _field_error_arm),
+    "loot-refused": (None, "the loot store refused a secret the output carried: ", False, _loot_refused_arm),
+    "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
+}
+# The cases whose fixtures ask the real gate, as the tests they copy do.
+OPA_ARMS = ("class-refused", "run-failed", "output-cap", "tool-exit", "loot-refused", "replayed-otherwise")
+
+
+def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
+    """Each target and the value it is given by a plain assignment in `block`, a tuple of targets given a tuple of values
+    taken pair by pair."""
+    pairs: list[tuple[ast.expr, ast.expr]] = []
+    for s in block:
+        if isinstance(s, ast.Assign):
+            for target in s.targets:
+                if isinstance(target, ast.Tuple) and isinstance(s.value, ast.Tuple):
+                    pairs += zip(target.elts, s.value.elts, strict=True)
+                else:
+                    pairs.append((target, s.value))
+    return pairs
+
+
+def _failed_exits() -> list[str | None]:
+    """Each exit of run.py's execute that fails a call, read from its source: the fixed words its first reason starts
+    with, or None where that reason is an error's text, a value worked out before the exit, or set further down."""
+    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+    (execute,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_execute"]
+
+    def lead(reasons: ast.expr | None) -> str | None:
+        first = reasons.elts[0] if isinstance(reasons, ast.List) and reasons.elts else None
+        if isinstance(first, ast.JoinedStr) and first.values:
+            first = first.values[0]
+        if isinstance(first, ast.Name) and isinstance(getattr(run, first.id, None), str):
+            return str(getattr(run, first.id))
+        return first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+
+    read: list[ast.expr] = []
+    exits: list[str | None] = []
+    for node in ast.walk(execute):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Result" and node.args:
+            status = node.args[0]
+            if isinstance(status, ast.Constant) and status.value == "failed":
+                read.append(status)
+                exits.append(lead(next((k.value for k in node.keywords if k.arg == "reasons"), None)))
+            elif isinstance(status, ast.IfExp):
+                # A tool that exited non-zero: its reason is set further down, from the exit and its hint.
+                read += [n for n in (status.body, status.orelse) if isinstance(n, ast.Constant) and n.value == "failed"]
+                exits.append(None)
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(node, name, None)
+            if not isinstance(block, list) or not all(isinstance(s, ast.stmt) for s in block):
+                continue
+            pairs = _assigned(block)
+            for target, value in pairs:
+                if isinstance(target, ast.Attribute) and target.attr == "status" and isinstance(value, ast.Constant) and value.value == "failed":
+                    read.append(value)
+                    exits.append(lead(next((v for t, v in pairs if isinstance(t, ast.Attribute) and t.attr == "reasons"), None)))
+    # Every "failed" in execute is one of the exits above, so an exit written in a shape this walk does not read fails
+    # here rather than going without a case.
+    missed = [n.lineno for n in ast.walk(execute) if isinstance(n, ast.Constant) and n.value == "failed" and not any(n is r for r in read)]
+    assert not missed, f"src/knight/run.py execute fails a call at lines {missed} in a shape the walk does not read"
+    return exits
+
+
+def test_the_refusal_arm_cases_reach_every_exit_that_fails_a_call():
+    exits = _failed_exits()
+    assert len(exits) == len(REFUSAL_ARMS), exits
+    # One case per exit: each exit with fixed words is the exit of exactly one case, and the cases left over are as
+    # many as the exits whose first reason is worked out at run time. An exit added to execute needs a case below.
+    left = [case[1] for case in REFUSAL_ARMS.values()]
+    for fixed in [e for e in exits if e is not None]:
+        hits = [lead for lead in left if lead.startswith(fixed)]
+        assert len(hits) == 1, (fixed, hits)
+        left.remove(hits[0])
+    assert len(left) == exits.count(None), (left, exits)
+    # The reason code walk agrees with the cases: each code it reads is the code of one case.
+    assert sorted(code for code, _ in _reason_code_arms()) == sorted(case[0] for case in REFUSAL_ARMS.values() if case[0] is not None)
+    assert run.DETAIL_CODES | {run.UNROUTED_FIELD} <= {case[0] for case in REFUSAL_ARMS.values()}
+
+
+@pytest.mark.parametrize("arm", REFUSAL_ARMS)
+def test_every_refusal_arm_gives_a_code_in_detail_codes_with_its_detail(verified, home, monkeypatch, request, arm):
+    code, lead, detailed, reach = REFUSAL_ARMS[arm]
+    if arm in OPA_ARMS:
+        # What needs_opa asks for, per case: pytest.param cannot add a usefixtures mark.
+        request.getfixturevalue("verified_opa")
+    result = reach(verified, monkeypatch, home, request)
+    assert result.status == "failed", result.reasons
+    # The case reached the arm it names, by its code and by the fixed words that arm's first reason starts with, so a
+    # call that failed somewhere else, or in another arm that gives the same code, proves nothing here.
+    assert result.reason_code == code and result.reasons and result.reasons[0].startswith(lead), (arm, result.reason_code, result.reasons)
+    record = sealed.body(result.record)
+    # The chain entry carries the code the result holds and never the detail, so knight audit attempts reads the same code.
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert entry.get("reason_code") == result.reason_code and "detail" not in entry, entry
+    if result.reason_code in run.DETAIL_CODES:
+        assert result.detail and all(isinstance(line, str) and line for line in result.detail), (arm, result.reason_code, result.detail)
+        assert record["detail"] == result.detail
+    if code == run.UNROUTED_FIELD:
+        assert result.reason_code == run.UNROUTED_FIELD and result.detail is None and "detail" not in record, (result.reason_code, result.detail)
+    # The arm's own detail: the input refusal writes none and the broken manifest writes the reader's full message.
+    if detailed:
+        assert result.detail and all(isinstance(line, str) and line for line in result.detail), (arm, result.detail)
+        assert record["detail"] == result.detail
+    else:
+        assert result.detail is None and "detail" not in record, (arm, result.detail)
+
+
+# --- no shipped profile or catalog entry names a parser whose record field has no branch -------
+# scripts/check_repo.py check_parsers holds the same rule for the pre-commit hook, but it stops when knight.run cannot be
+# imported, and its own test file runs in a unit shard that skips on a pull request. This file runs in the lab job on
+# every pull request, so the rule is held here too. The route is decided by the real branches of execute: each field a
+# shipped parser has runs through run.execute, never through ROUTED_FIELDS. The real tree test failed first on a copy of
+# the tree with a profile under profiles/web/ that names playwright_har_v1.
+
+
+def _named_tool_parsers(root: Path) -> dict[str, str]:
+    """Each profile under `root`/profiles and each catalog entry in `root`/catalog/tools.yaml that names a registered
+    tool parser, and that parser. run.py reads a profile's parser; the catalog names one only in an osint source's map."""
+    named = {}
+    for path in sorted((root / "profiles").rglob("*.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and isinstance(doc.get("parser"), str):
+            named[path.relative_to(root).as_posix()] = doc["parser"]
+    path = root / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+    tools = doc.get("catalog", {}).get("tools", {}) if isinstance(doc, dict) else {}
+    for tool, t in tools.items():
+        o = t.get("osint") if isinstance(t, dict) else None
+        if isinstance(o, dict) and isinstance(o.get("parser"), str):
+            named[f"catalog/tools.yaml {tool}"] = o["parser"]
+    return {where: name for where, name in named.items() if name in parsers.REGISTRY and parsers.REGISTRY[name].kind == "tool"}
+
+
+def _unrouted_where(root: Path, verified, monkeypatch) -> list[str]:
+    """Each place under `root` that names a tool parser whose record field execute refuses as unrouted."""
+    refused: dict[str, bool] = {}
+    for n, field in enumerate(sorted({parsers.REGISTRY[name].record_field for name in _named_tool_parsers(root).values()})):
+        with monkeypatch.context() as m:
+            _routed_as(m, field)
+            result = run.execute(dict(SCAN, run_id=f"shipped{n}"), verified[0], verified[2])
+        # The call got as far as the branch chain, so a call that failed before it proves nothing here: an nmap record
+        # is kept by the assets, pages and responses arms and refused as another origin by the alerts arm.
+        assert sealed.body(result.record)["parser"] == "nmap_xml_v1", result.reasons
+        assert result.status == "done" or result.reason_code in (run.UNROUTED_FIELD, run.FOREIGN_ORIGINS), result.reasons
+        refused[field] = result.reason_code == run.UNROUTED_FIELD
+    return [f"{where}: {name}" for where, name in _named_tool_parsers(root).items() if refused[parsers.REGISTRY[name].record_field]]
+
+
+def test_no_shipped_profile_or_catalog_entry_names_a_parser_whose_field_has_no_branch(verified, home, monkeypatch):
+    # The control: the walk reads every shipped tool profile, so an empty list below is the rule holding.
+    assert set(_named_tool_parsers(ROOT).items()) >= {
+        ("profiles/scout/nmap.yaml", "nmap_xml_v1"),
+        ("profiles/scout/naabu.yaml", "naabu_json_v1"),
+        ("profiles/web/scrapling.fetch.yaml", "scrapling_crawl_v1"),
+        ("profiles/web/zap.baseline.yaml", "zap_json_v1"),
+        ("profiles/web/replay.request.yaml", "replay_v1"),
+    }
+    assert _unrouted_where(ROOT, verified, monkeypatch) == []
+
+
+def test_the_shipped_parser_rule_names_a_profile_or_catalog_entry_whose_parser_field_has_no_branch(verified, home, monkeypatch, tmp_path):
+    # A tree of fixtures: a browser capture profile, a WebSocket capture profile and a catalog entry naming the HTTP
+    # Archive (HAR) parser are named; the nmap profile and an osint profile are not.
+    files = {
+        "profiles/web/browser.yaml": "tool: browser\nparser: playwright_har_v1\n",
+        "profiles/web/zap.websocket.yaml": "tool: zap\nparser: zap_websocket_v1\n",
+        "profiles/scout/nmap.yaml": "tool: nmap\nparser: nmap_xml_v1\n",
+        "profiles/osint/crtsh.yaml": "tool: crtsh\nparser: crtsh_json_v1\n",
+        "catalog/tools.yaml": "catalog:\n  tools:\n    browser:\n      osint:\n        parser: playwright_har_v1\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    assert _unrouted_where(tmp_path, verified, monkeypatch) == [
+        "profiles/web/browser.yaml: playwright_har_v1",
+        "profiles/web/zap.websocket.yaml: zap_websocket_v1",
+        "catalog/tools.yaml browser: playwright_har_v1",
+    ]
+
+
 # --- The run loop parses through the parser sandbox -----------------------------------------------------
 # Each test below failed while run.py called parsers.parse in its own process.
 
@@ -2770,7 +3367,7 @@ def test_a_call_with_no_sha256_input_sends_no_input_frame(verified, home, monkey
     assert tool.handed is None
 
 
-def test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_counted(verified, home, monkeypatch):
+def test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_counted(verified, home, monkeypatch, capsys):
     # The harness's own check passes, and what reaches the container is other bytes than the ones the header pins: the
     # wrapper refuses them before the tool starts, writes no frame and exits wire.INPUT_REFUSED. The call fails as the
     # tool's, with nothing stored and nothing the graph or a run credential counts.
@@ -2803,6 +3400,11 @@ def test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_count
     # What the wrapper said on stderr when it refused is kept sealed beside the record.
     said = sealed.evidence_bytes("lab-001", sealed.body(result.record)["stderr_sha256"])
     assert said.startswith(b"knight-wrapper: input refused: pin: input wordlist ")
+    # The record keeps no detail for this refusal, so knight audit attempts names the code and points at none.
+    assert "detail" not in sealed.body(result.record)
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert "reason code output_manifest" in out and "detail in the sealed run record" not in out
 
 
 def test_an_output_cap_over_the_ceiling_never_starts_the_tool(verified, home, monkeypatch):

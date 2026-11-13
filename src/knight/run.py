@@ -246,9 +246,28 @@ ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 # engagement's evidence, so its `call` entry keeps a fixed reason and the code (`reason_code`), and the full text goes
 # only into the sealed run record (`detail`).
 PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_addresses", "foreign_origins"
+# A tool parser's record field that no branch of execute's parse routes: Knight's own gap, so the call fails as the
+# harness's, with this fixed reason and code and nothing from the output (execute, the branch chain after the parse).
+UNROUTED_FIELD = "unrouted_field"
+UNROUTED_REASON = "the parser's record field has no route in Knight; nothing from it is used"
+# The record fields execute's parse files in a Result attribute of their own, and the ones it refuses until a branch
+# for them lands: a browser capture's exchanges and a WebSocket capture's frames. Any field in neither fails the call
+# as UNROUTED_FIELD too. A new parser's field moves into ROUTED_FIELDS in the commit that adds its branch.
+ROUTED_FIELDS = ("assets", "pages", "alerts", "responses")
+REFUSED_FIELDS = ("exchanges", "frames")
+# The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
+# ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
+# tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
+_BRANCHED = ("pages", "alerts", "responses", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
+# The codes whose every arm keeps its full text in the sealed run record (`detail`), the only ones knight audit attempts
+# points there for. OUTPUT_MANIFEST is left out because the wrapper's input refusal writes it with no detail, though
+# its broken-manifest arm writes one: for that call the listing prints the code and does not point at the detail the
+# record holds, a known gap until the input refusal has a code of its own. The other codes print themselves.
+# tests/test_run.py reads every arm that sets a code and holds this set to them.
+DETAIL_CODES = frozenset({PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS})
 # Why a call the caller's `held` callback stopped before its commit did not run (execute). Never written anywhere: the
 # dispatcher hands the call back to its caller (dispatch.HeldBack).
 HELD_BEFORE_COMMIT = "not run: the caller held the batch before this call's commit"
@@ -730,7 +749,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"cause": extra["cause"]} if extra.get("cause") else {}),
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
             **({"failure_class": result.failure_class} if result.failure_class else {}),
-            # Only a failure whose full text stays in the sealed run record carries its code beside the fixed reason.
+            # Only a failure with a code of its own carries it beside the fixed reason; a code in DETAIL_CODES also says
+            # the full text stays in the sealed run record.
             **({"reason_code": result.reason_code} if result.reason_code else {}),
         },
         # A call that committed takes one outcome: a second `call` entry naming its start is refused. No call is
@@ -2118,8 +2138,11 @@ def _execute(
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
                 records = sandbox.parse(entry, output)
+            # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
+            # unrouted stores nothing its parser returned but the raw evidence.
+            routed = entry.record_field in _BRANCHED
             fields = loot.FIELDS.get(entry.name)
-            if fields:
+            if fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
                 records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields)
@@ -2165,7 +2188,16 @@ def _execute(
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
             foreign = foreign_addresses(records, address)
-            if entry.record_field == "pages":
+            # Each routed field has its own branch (_BRANCHED); any other field fails the call first, unscrubbed and
+            # before the foreign-address branch, so its records reach no Result attribute, no loot object and no reason.
+            if not routed:
+                # A field no branch below routes (REFUSED_FIELDS, or one nobody routed) never reaches the asset inventory.
+                # Knight's wiring is at fault whatever the target sent, so nothing counts it, and the chain keeps fixed words only.
+                result.status = "failed"
+                extra["failure"] = "harness"
+                result.failure_class = failure.INFRA_FATAL
+                result.reasons, result.reason_code = [UNROUTED_REASON], UNROUTED_FIELD
+            elif entry.record_field == "pages":
                 result.pages = named
             elif entry.record_field == "alerts":
                 origin = {"scheme": values.get("scheme"), "port": values.get("port")}
@@ -2200,6 +2232,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
+                # Only the assets field reaches here: _BRANCHED admits four fields and the arms above take the other three.
                 result.assets = named
     result.record = write_record(result, extra)
     return result

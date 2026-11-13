@@ -263,3 +263,32 @@ def test_safety_md_rates_match_the_profiles():
     for data, entry in _safety_profiles():
         assert data["id"] in rows, f"docs/SAFETY.md has no row for {data['id']}"
         assert rows[data["id"]][4] == _safety_rate(data, entry), data["id"]
+
+
+def test_the_tool_pages_say_run_py_refuses_each_refused_field():
+    """M5 prep, an unrouted record field fails closed: the paragraph of the tool pages that names a parser and its record
+    field says run.py refuses that field while the field is in run.REFUSED_FIELDS, and only then, so the clause comes
+    out of the page in the commit that gives the field its branch. It holds with no field refused too: then no paragraph
+    may say it, so the last field's branch cannot leave its clause behind."""
+    from knight import parse, run
+
+    clause = ("run.py refuses the field until its part adds a branch (`src/knight/run.py` `REFUSED_FIELDS`), so a call"
+              f" through this parser fails as `{run.UNROUTED_FIELD}`.")
+    paragraphs = [
+        (page.name, paragraph)
+        for page in sorted((ROOT / "docs" / "tools").glob("*.md"))
+        for paragraph in page.read_text().split("\n\n")
+    ]
+    refused = {name: field for name, field in parse.RECORD_FIELD.items() if field in run.REFUSED_FIELDS}
+    # Checked first and whatever the table holds: a paragraph that says run.py refuses a field, or that a call fails as
+    # unrouted_field, must name a parser whose field is still refused.
+    for page, text in paragraphs:
+        if "run.py refuses the field" in text or f"fails as `{run.UNROUTED_FIELD}`" in text:
+            assert any(f"`{name}`" in text and f"`{field}`" in text for name, field in refused.items()), (
+                f"docs/tools/{page}: a paragraph says run.py refuses a field, or a call fails as {run.UNROUTED_FIELD},"
+                " for no parser whose field run.REFUSED_FIELDS holds; take the clause out of that paragraph")
+    for name, field in refused.items():
+        found = [(page, text) for page, text in paragraphs if f"`{name}`" in text and f"`{field}`" in text]
+        assert found, f"no paragraph of docs/tools names {name} and its record field {field}"
+        for page, text in found:
+            assert clause in text, f"docs/tools/{page}: the paragraph on {name} does not say run.py refuses {field}"
