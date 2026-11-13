@@ -125,7 +125,11 @@ def step(root: Path, tmp_path: Path, timeout: str | None = None) -> subprocess.C
     script = "\n".join(lines).replace(SEMGREP_IN_CI, shlex.quote(SEMGREP)).replace(
         "python scripts/", f"{shlex.quote(sys.executable)} {shlex.quote(str(REPO))}/scripts/")
     if timeout is not None:
-        script = script.replace(f"{shlex.quote(SEMGREP)} scan", f"{shlex.quote(SEMGREP)} scan --timeout {shlex.quote(timeout)}", 1)
+        target = f"{shlex.quote(SEMGREP)} scan"
+        assert script.count(target) == 1, (
+            f"cannot add the timeout: the scan line {target!r} appears {script.count(target)} times in the step, not once,"
+            " so this replace would miss it and the test would run with Semgrep's default timeout and go quiet on a load flake")
+        script = script.replace(target, f"{target} --timeout {shlex.quote(timeout)}", 1)
     return subprocess.run(["bash", "-e", "-c", script], cwd=root, env=semgrep_env(tmp_path), capture_output=True,
                           text=True, timeout=SCAN_SECONDS, check=False)
 
