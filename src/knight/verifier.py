@@ -7,8 +7,10 @@ The steps, in order:
    (decision.claimed_work), with the message `knight plan` gives, since a
    replay call and a verdict are both facts a running plan has not seen.
 2. Take every `candidate` findings.collect lists, or only the ones named,
-   and split them with verify.web.replayable: a finding the table cannot
-   judge is skipped with its reason, and no chain entry records the skip.
+   and split them by the hook of each one's lane row (`replayable`,
+   verify.web.replayable for the web lane): a finding whose row has no hook
+   is skipped with `NO_HOOK`, one the hook says the table cannot judge with
+   its reason, and no chain entry records the skip.
 3. Group the replayable ones by request (scheme, port, method, path, host),
    so one request's replay calls cover every finding seen at that request.
    Each request gets three calls of one send, ordinals 1 to 3; they name the
@@ -43,7 +45,7 @@ The steps, in order:
    one with a replay entry that is not in the chain or is a replay of another
    request, and one judged on finished replays that a later scan call on the
    finding's target overtook after the first of them
-   (findings.reported_after), which the reader would not accept, and one that
+   (the finding's row's reported_after), which the reader would not accept, and one that
    would leave the finding breaking its schema, which would stop the listing;
    that finding is reported unrecorded and stays a candidate.
 
@@ -73,6 +75,8 @@ KINDS = {result: kind for kind, result in findings.VERDICTS.items()}
 MOVES = frozenset(row[1] for row in findings.TRANSITIONS)
 # The sends each replay call asks for: a request's three calls of one send give the replies a verdict needs.
 CALL_SENDS = 1
+# Why a candidate whose lane row has no verify hook is not replayed, naming its lane.
+NO_HOOK = "knight verify replays no finding of lane {lane!r}"
 
 
 class VerifierError(Exception):
@@ -104,7 +108,8 @@ class Group:
         """The three replay calls for this request, one send each: they name the group's lowest finding id, the harness
         builds the request from it, and they differ only in their ordinal."""
         scheme, port, _method, _path, host = self.key
-        lane, tool, prof = findings.REPLAY_CALL
+        # A group holds findings of one lane (plan), and its row names the replay call.
+        lane, tool, prof = findings.lane_row(self.findings[0]["lane"], f"finding {self.findings[0]['id']}").replay_call
         return [{"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool, "profile": prof, "target": host,
                  "inputs": {"finding": self.findings[0]["id"], "scheme": scheme, "port": port, "sends": CALL_SENDS, "ordinal": n}}
                 for n in range(1, web.SENDS + 1)]
@@ -144,16 +149,21 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
             if fid not in ids:
                 raise VerifierError(f"finding {fid} is not a candidate the audit chain vouches for in engagement {engagement}")
         candidates = [f for f in candidates if f["id"] in set(only)]
-    groups: dict[Key, list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, Key], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
-        why = web.replayable(f)
+        hook = findings.lane_row(f["lane"], f"finding {f['id']}").replayable
+        if hook is None:
+            skipped.append((f, NO_HOOK.format(lane=f["lane"])))
+            continue
+        why = hook(f)
         if why is not None:
             skipped.append((f, why))
             continue
         loc = f["location"]
-        groups.setdefault((loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"]), []).append(f)
-    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"]))) for k, v in groups.items()]
+        # One group per lane and request, so each group's calls are its own row's replay call.
+        groups.setdefault((f["lane"], (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])), []).append(f)
+    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"]))) for (_lane, k), v in groups.items()]
     return sorted(ordered, key=lambda g: str(g.findings[0]["id"])), skipped
 
 
@@ -318,6 +328,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
     verdict on one call of three sends has."""
     loc, fid = f["location"], f["id"]
+    row = findings.lane_row(f["lane"], f"finding {fid}")
     header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
     _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
     cdata: dict[str, Any] = call["data"] if call is not None else {}
@@ -364,7 +375,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
             return None
         # The reader takes a verdict on finished replays only when no source of the finding is newer than the first of them.
         first = cited[0]["seq"] if cited else ref
-        later = findings.reported_after(f, first, entries) if cdata.get("status") == "done" else None
+        later = row.reported_after(f, first, entries) if cdata.get("status") == "done" else None
         if later is not None:
             return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {first}, so no verdict is written "
                     "on that replay; it stays a candidate for the next knight verify")
@@ -391,8 +402,9 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     if not to:
         return None
     seq = entries[-1]["seq"] + 1 if entries else 0
-    reproduce, verification = findings.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"],
-                                              data["reason"], audit._now(), seq, replays)
+    row = findings.lane_row(f["lane"], f"finding {f['id']}")
+    reproduce, verification = row.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"],
+                                         data["reason"], audit._now(), seq, replays)
     wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
     if wrong:
         return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"

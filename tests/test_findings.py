@@ -1466,7 +1466,7 @@ def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(
 
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
-LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "section4", "section6")
+LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "section4", "section6")
 
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
@@ -1485,6 +1485,8 @@ def test_each_row_of_the_lane_table_has_every_part():
         assert len(row.replay_call) == 3 and all(isinstance(n, str) for n in row.replay_call), lane
         for part in ("build", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
             assert callable(getattr(row, part)), (lane, part)
+        # A lane knight verify does not replay has no hook.
+        assert row.replayable is None or callable(row.replayable), lane
     with pytest.raises(dataclasses.FrozenInstanceError):
         findings.LANES["web"].field = "pages"
 
@@ -1496,6 +1498,7 @@ def test_the_web_row_holds_the_pieces_web_findings_were_listed_with():
     assert row.parsers is findings.ALERT_PARSERS
     assert row.problems is findings._web_problems and row.judged_again is findings._judged_again
     assert row.blocks is findings.blocks and row.reported_after is findings.reported_after
+    assert row.replayable is web.replayable
 
 
 def test_collect_problems_and_the_verdict_reader_each_go_through_the_findings_lane_row(home, monkeypatch):
@@ -1651,3 +1654,58 @@ def test_each_rows_verdict_reader_sees_the_replay_entries_of_its_own_row_alone(h
     got = by_id(f["id"])
     assert (got["lane"], got["status"]) == ("zz", "verified")
     assert seen == [("zz", [rep["seq"]])]
+
+
+def test_the_verifier_and_the_verdict_reader_call_the_blocks_and_reported_after_of_the_findings_own_row(home, monkeypatch):
+    seen = []
+
+    def recording(lane, part, real):
+        def call(*args):
+            seen.append((lane, part))
+            return real(*args)
+        return call
+
+    web_row = findings.LANES["web"]
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(web_row, blocks=recording("web", "blocks", web_row.blocks),
+                                                                   reported_after=recording("web", "reported_after", web_row.reported_after)))
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"), blocks=recording("zz", "blocks", web_row.blocks),
+             reported_after=recording("zz", "reported_after", web_row.reported_after))
+    zz_scan()
+    f = csp_at_root()
+    rep = replay_of_lane("zz", f, "10038-positive.jsonl")
+    body = records.open(ENGAGEMENT).read_record(rep["data"])
+    got = verifier._append(ENGAGEMENT, f, rep, web.judge(f, body["responses"]), {})
+    assert got.result == "reproduced"
+    # The check before the entry is written asks the row for a later report, then fills the blocks to test the schema.
+    assert seen == [("zz", "reported_after"), ("zz", "blocks")]
+    assert by_id(f["id"])["status"] == "verified"
+    # The reader fills the same blocks through the same row.
+    assert seen == [("zz", "reported_after"), ("zz", "blocks"), ("zz", "blocks")]
+
+
+def test_knight_verify_replays_a_lane_only_through_its_rows_hook(home, monkeypatch):
+    # A row with no verify hook: every candidate of its lane is skipped with the fixed reason, and none is grouped.
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"), replayable=None)
+    zz_scan()
+    found = findings.collect(ENGAGEMENT)
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert groups == []
+    assert [(f["id"], why) for f, why in skipped] == [(f["id"], "knight verify replays no finding of lane 'zz'") for f in found]
+
+
+def test_a_rows_verify_hook_decides_its_lane_and_its_groups_make_the_rows_replay_call(home, monkeypatch):
+    asked = []
+
+    def hook(f):
+        asked.append(f["lane"])
+        return None if f["location"]["path"] == "/" else "not this one"
+
+    stand_in(monkeypatch, replay_call=("zz", "replay", "request"), replayable=hook)
+    zz_scan()
+    found = findings.collect(ENGAGEMENT)
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert asked == ["zz"] * len(found)
+    assert {why for _f, why in skipped} == {"not this one"}
+    assert groups and all(f["location"]["path"] == "/" for g in groups for f in g.findings)
+    for call in groups[0].calls(ENGAGEMENT, "v1"):
+        assert (call["lane"], call["tool"], call["profile"]) == ("zz", "replay", "request")

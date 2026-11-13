@@ -176,7 +176,10 @@ class Lane:
     call a verdict is judged on, `judged_again` judges a verdict entry again
     from the chain, on the finished replay calls of that call alone, `blocks`
     fills the reproduce and verification blocks, and `reported_after` names a
-    later call that may have reported the finding again. `section4` gives the report's section 4 lines for one verified
+    later call that may have reported the finding again. `replayable` is the
+    lane's hook in `knight verify` (verifier.plan): why a candidate is not
+    replayed, or None when it is; a row with no hook has None there, and
+    knight verify replays none of its findings. `section4` gives the report's section 4 lines for one verified
     finding, between its heading and the tester's notes, and `section6` the
     section 6 lines for the lane's findings that are not in section 4, with
     the SHA-256 of a criteria table when a line printed it.
@@ -192,6 +195,7 @@ class Lane:
                            tuple[dict[str, Any], dict[str, Any]] | None]
     blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
     reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]]], int | None]
+    replayable: Callable[[dict[str, Any]], str | None] | None
     section4: Callable[[_Chain, dict[str, Any], dict[str, list[dict[str, Any]]], str], list[Line]]
     section6: Callable[[_Chain, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str], tuple[list[Line], str | None]]
 
@@ -460,7 +464,8 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
     record's chain entry as its one source, the same mapping for every candidate of the record."""
     name = data["record"]
     call = body["call"]
-    if call.get("tool") not in ALERT_PARSERS or not isinstance(alerts, list):
+    # _read has held the call's tool to the row's parsers.
+    if not isinstance(alerts, list):
         raise FindingError(f"record {name} holds alerts from a tool that reports none")
     if not alerts:
         return []
@@ -545,6 +550,9 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 lane = (body.get("call") or {}).get("lane")
                 if lane_row(lane, f"record {data.get('record')}") is not row:
                     raise FindingError(f"record {data.get('record')} is of lane {lane!r} and holds {row.field}, which only lane {row.name!r} reports")
+                # Only a tool the row names a parser for reports the lane's results.
+                if (body.get("call") or {}).get("tool") not in row.parsers:
+                    raise FindingError(f"record {data.get('record')} holds {row.field} from a tool that reports none")
                 for f in row.build(engagement, reader, entry, data, body, results):
                     source = f["sources"][0]
                     if f["id"] in found:
@@ -763,6 +771,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     """
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    # The finding's own row: its replay call's tool and its blocks.
+    own = lane_row(f["lane"], f"finding {f['id']}")
     if data.get("by") != VERIFIER:
         raise FindingError(f"{where} was not written by knight verify")
     if data.get("result") != VERDICTS[kind]:
@@ -791,7 +801,7 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
             cdata = call.get("data") or {}
             named = cdata.get("replay_of")
             # A replay that was refused, failed or halted leaves no replies, so its verdict can only be inconclusive.
-            if inconclusive and call.get("kind") == "call" and cdata.get("tool") == REPLAY_CALL[1] and cdata.get("status") != "done":
+            if inconclusive and call.get("kind") == "call" and cdata.get("tool") == own.replay_call[1] and cdata.get("status") != "done":
                 if isinstance(named, dict) and named.get("request_sha256") != sha256:
                     raise FindingError(f"{where} cites replay entry {n}, a replay of another request")
                 unfinished.append(n)
@@ -840,7 +850,7 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if [got.result, got.criteria, got.met, got.reason] != [data.get(k) for k in ("result", "criteria", "met", "reason")]:
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
-    return blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None)
+    return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None)
 
 
 def blocks(request: dict[str, Any], criteria: list[dict[str, Any]], run_id: Any, ref: int, evidence: Any, result: str, reason: str,
@@ -986,6 +996,7 @@ LANES: dict[str, Lane] = {
         judged_again=_judged_again,
         blocks=blocks,
         reported_after=reported_after,
+        replayable=web.replayable,
         section4=_web_section4,
         section6=_web_section6,
     ),
