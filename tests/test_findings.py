@@ -1462,3 +1462,60 @@ def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(
     ids = four_kinds(tmp_path, keys)
     for kind in ("candidate", "verified"):
         assert sarif.fingerprints(by_id(ids[kind])) == sarif.fingerprints(finding_1(kind)), kind
+
+
+# --- the lane table: one row per lane a finding can have ---------------------------------------
+
+LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "section4", "section6")
+
+
+def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
+    allowed = findings.finding_schema()["properties"]["lane"]["enum"]
+    assert allowed == ["web"]
+    assert list(findings.LANES) == allowed
+    for lane, row in findings.LANES.items():
+        assert row.name == lane
+
+
+def test_each_row_of_the_lane_table_has_every_part():
+    assert tuple(part.name for part in dataclasses.fields(findings.Lane)) == LANE_PARTS
+    for lane, row in findings.LANES.items():
+        assert isinstance(row.field, str) and row.field, lane
+        assert row.parsers and all(isinstance(k, str) and isinstance(v, str) for k, v in row.parsers.items()), lane
+        assert len(row.replay_call) == 3 and all(isinstance(n, str) for n in row.replay_call), lane
+        for part in ("build", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
+            assert callable(getattr(row, part)), (lane, part)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        findings.LANES["web"].field = "pages"
+
+
+def test_the_web_row_holds_the_pieces_web_findings_were_listed_with():
+    row = findings.LANES["web"]
+    assert (row.field, row.replay_call) == ("alerts", findings.REPLAY_CALL)
+    # The same mapping, so scripts/check_repo.py check_parsers still reads what collect reads.
+    assert row.parsers is findings.ALERT_PARSERS
+    assert row.problems is findings._web_problems and row.judged_again is findings._judged_again
+    assert row.blocks is findings.blocks and row.reported_after is findings.reported_after
+
+
+def test_collect_problems_and_the_verdict_reader_each_go_through_the_findings_lane_row(home, monkeypatch):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    verdict("finding_replayed", f, rep)
+    before = findings.collect(ENGAGEMENT)
+    row = findings.LANES["web"]
+    seen = {"build": 0, "problems": 0, "judged_again": 0}
+
+    def counted(part):
+        def call(*args, **kw):
+            seen[part] += 1
+            return getattr(row, part)(*args, **kw)
+        return call
+
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(row, **{part: counted(part) for part in seen}))
+    assert findings.collect(ENGAGEMENT) == before
+    assert seen == {"build": 1, "problems": len(before), "judged_again": 1}
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(row, problems=lambda doc: ["the web row's own rule"]))
+    assert findings.problems(finding_2()) == ["the web row's own rule"]
+    assert findings.problems(finding_1("verified")) == []

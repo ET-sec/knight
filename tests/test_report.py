@@ -1857,3 +1857,25 @@ def test_a_tool_set_entry_moves_only_the_head_the_report_states(home, signed):
     # rests on what it holds.
     assert {cid for cid, row in index_rows(after).items() if entry["hash"] in "".join(row)} == {
         cid for cid, row in index_rows(before).items() if old["hash"] in "".join(row) and row[-1] == "none"}
+
+
+def test_sections_4_and_6_print_each_finding_through_its_lanes_row(home, signed, monkeypatch):
+    import dataclasses
+
+    f, _rep, _v = verified_csp()
+    before = rendered(signed)
+    row = findings.LANES["web"]
+    seen: dict[str, list] = {"4": [], "6": []}
+
+    def four(chain, finding, life, renderer):
+        seen["4"].append(finding["id"])
+        return row.section4(chain, finding, life, renderer)
+
+    def six(chain, rows, life, renderer):
+        seen["6"].append([g["id"] for g in rows])
+        return row.section6(chain, rows, life, renderer)
+
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(row, section4=four, section6=six))
+    assert rendered(signed) == before
+    others = [g["id"] for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"]]
+    assert seen == {"4": [f["id"]], "6": [others]} and others

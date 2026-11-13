@@ -83,6 +83,14 @@ that holds a loot placeholder, since that is a secret Knight will not resend.
 `request_bytes` gives the exact bytes the replay tool writes for a request
 (replay/replay.py) and their SHA-256, which the call's chain entry carries in
 `replay_of` and each send's printed hash must equal.
+
+What differs between lanes lives in one table, `LANES`, keyed by a
+finding's `lane`, one `Lane` row each: the record field and parsers its
+candidates come from, its rules beyond the schema, how a verdict is judged
+again, its reproduce block, `reported_after`, and how report sections 4 and
+6 print it. `collect`, `problems` and the report read a finding's row and
+nothing else of its lane. The web lane, ZAP's alerts and their replays, is
+the one row today.
 """
 
 from __future__ import annotations
@@ -91,13 +99,18 @@ import base64
 import hashlib
 import ipaddress
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from knight import loot, records, schema
 from knight.gate import repo_root
 from knight.verify import web
+
+if TYPE_CHECKING:
+    # Only for the types of a row's report printers: report.py imports this module.
+    from knight.report import Line, _Chain
 
 SCHEMA_ID = "knight.finding/2"
 # The ids schemas/finding.schema.json takes, one branch each: finding/2 adds the lane and the web reproduce block's replays.
@@ -151,6 +164,38 @@ class FindingError(Exception):
     """Findings cannot be listed from records the audit chain vouches for."""
 
 
+@dataclass(frozen=True)
+class Lane:
+    """One row of the lane table (`LANES`): everything that differs between the lanes a finding can be found in.
+
+    `name` is the finding's `lane`. `field` names the vouched run record field
+    that holds the lane's parsed results, `parsers` the tool each comes from
+    and its parser, and `build` turns one record's results into candidate
+    findings. `problems` holds a finding/2 document of the lane to the rules
+    the schema cannot state. `replay_call` is the lane, tool and profile of the
+    call a verdict is judged on, `judged_again` judges a verdict entry again
+    from the chain, `blocks` fills the reproduce and verification blocks, and
+    `reported_after` names a later call that may have reported the finding
+    again. `section4` gives the report's section 4 lines for one verified
+    finding, between its heading and the tester's notes, and `section6` the
+    section 6 lines for the lane's findings that are not in section 4, with
+    the SHA-256 of a criteria table when a line printed it.
+    """
+
+    name: str
+    field: str
+    parsers: Mapping[str, str]
+    build: Callable[[str, records.Reader, dict[str, Any], dict[str, Any], dict[str, Any], Any], list[dict[str, Any]]]
+    problems: Callable[[dict[str, Any]], list[str]]
+    replay_call: tuple[str, str, str]
+    judged_again: Callable[[records.Reader, dict[str, Any], dict[str, Any], dict[int, tuple[dict[str, Any], dict[str, Any]]], dict[int, dict[str, Any]]],
+                           tuple[dict[str, Any], dict[str, Any]] | None]
+    blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
+    reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]]], int | None]
+    section4: Callable[[_Chain, dict[str, Any], dict[str, list[dict[str, Any]]], str], list[Line]]
+    section6: Callable[[_Chain, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str], tuple[list[Line], str | None]]
+
+
 def owasp_top10_2021(cwe: int | None) -> list[str]:
     """The OWASP Top 10 2021 categories that list this CWE, in order; empty when none does."""
     return [cat for cat, cwes in OWASP_TOP10_2021.items() if cwe in cwes]
@@ -175,7 +220,11 @@ def problems(finding: Any) -> list[str]:
             out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")
         out += _verdict_problems(rep, finding.get("verification"))
         if finding.get("schema") == SCHEMA_IDS[1]:
-            out += _web_problems(finding)
+            # The lane's own rules; a lane the schema does not allow is named by the schema above.
+            lane = finding.get("lane")
+            row = LANES.get(lane) if isinstance(lane, str) else None
+            if row is not None:
+                out += row.problems(finding)
     return out
 
 
@@ -383,6 +432,46 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     return origin["scheme"], origin["port"]
 
 
+def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                    alerts: Any) -> list[dict[str, Any]]:
+    """The web lane's candidates from one vouched record's alerts, one per alert, in the record's order; each names the
+    record's chain entry as its one source, the same mapping for every candidate of the record."""
+    name = data["record"]
+    call = body["call"]
+    if call.get("tool") not in ALERT_PARSERS or not isinstance(alerts, list):
+        raise FindingError(f"record {name} holds alerts from a tool that reports none")
+    if not alerts:
+        return []
+    # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01).
+    alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
+    evidence = reader.evidence_digest(body, name)
+    scheme, port = _origin(body, name)
+    target = records.canonical_target(call["target"])
+    approved = call.get("resolved_address")
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": evidence,
+        "resolved_address": approved,
+    }
+    out = []
+    for alert in alerts:
+        if not isinstance(alert, dict) or not isinstance(alert.get("host"), str):
+            raise FindingError(f"record {name} holds an alert that is not a mapping with a host")
+        # An alert speaks only for the origin the gate approved: its target or address, on the call's scheme and port.
+        if alert["host"] not in (target, approved):
+            raise FindingError(f"record {name} holds an alert for {alert['host']}, a host the gate did not approve for this call")
+        if (alert.get("scheme"), alert.get("port")) != (scheme, port):
+            raise FindingError(f"record {name} holds an alert for {alert.get('scheme')}://{alert['host']}:{alert.get('port')}, not the scheme and port the call used ({scheme}, {port})")
+        try:
+            out.append(candidate(engagement, call, alert, source))
+        except (KeyError, TypeError) as exc:
+            raise FindingError(f"record {name} holds an alert without the fields a finding needs: {exc}") from exc
+    return out
+
+
 def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
@@ -419,49 +508,22 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
             raise FindingError(f"the reader given is for engagement {reader.engagement}, not {engagement}")
         reader = reader or records.open(engagement)
         head, vouched = reader.vouched_records(upto)
+        replay_calls = [row.replay_call for row in LANES.values()]
         for entry, data, body in vouched:
-            if (data.get("lane"), data.get("tool"), data.get("profile")) == REPLAY_CALL:
+            if (data.get("lane"), data.get("tool"), data.get("profile")) in replay_calls:
                 replays[entry["seq"]] = (data, body)
-            alerts = body.get("alerts")
-            if alerts is None:
-                continue
-            name = data["record"]
-            call = body["call"]
-            if call.get("tool") not in ALERT_PARSERS or not isinstance(alerts, list):
-                raise FindingError(f"record {name} holds alerts from a tool that reports none")
-            if not alerts:
-                continue
-            # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01).
-            alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
-            evidence = reader.evidence_digest(body, name)
-            scheme, port = _origin(body, name)
-            target = records.canonical_target(call["target"])
-            approved = call.get("resolved_address")
-            source = {
-                "run_id": data["run_id"],
-                "chain_seq": entry["seq"],
-                "record": name,
-                "record_sha256": data["record_sha256"],
-                "evidence_sha256": evidence,
-                "resolved_address": approved,
-            }
-            for alert in alerts:
-                if not isinstance(alert, dict) or not isinstance(alert.get("host"), str):
-                    raise FindingError(f"record {name} holds an alert that is not a mapping with a host")
-                # An alert speaks only for the origin the gate approved: its target or address, on the call's scheme and port.
-                if alert["host"] not in (target, approved):
-                    raise FindingError(f"record {name} holds an alert for {alert['host']}, a host the gate did not approve for this call")
-                if (alert.get("scheme"), alert.get("port")) != (scheme, port):
-                    raise FindingError(f"record {name} holds an alert for {alert.get('scheme')}://{alert['host']}:{alert.get('port')}, not the scheme and port the call used ({scheme}, {port})")
-                try:
-                    f = candidate(engagement, call, alert, source)
-                except (KeyError, TypeError) as exc:
-                    raise FindingError(f"record {name} holds an alert without the fields a finding needs: {exc}") from exc
-                if f["id"] in found:
-                    if source not in found[f["id"]]["sources"]:
-                        found[f["id"]]["sources"].append(source)
+            # Each lane's results field gives that lane's candidates, built by its row.
+            for row in LANES.values():
+                results = body.get(row.field)
+                if results is None:
                     continue
-                found[f["id"]] = f
+                for f in row.build(engagement, reader, entry, data, body, results):
+                    source = f["sources"][0]
+                    if f["id"] in found:
+                        if source not in found[f["id"]]["sources"]:
+                            found[f["id"]]["sources"].append(source)
+                        continue
+                    found[f["id"]] = f
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
         life = _verdicts(reader, found, replays, _entries(engagement, head), reopen)
     except (records.RecordError, loot.LootError) as exc:
@@ -533,7 +595,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if f is None:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
-        held = _judged_again(reader, f, entry, replays, by_seq)
+        held = LANES[f["lane"]].judged_again(reader, f, entry, replays, by_seq)
         row = rows.get((f["status"], kind))
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
@@ -864,3 +926,37 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
         "url": f"{scheme}://{header}{loc['path']}",
         "source": {"tool": by["tool"], "profile": by["profile"]},
     }
+
+
+def _web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified web finding (report.web_section4)."""
+    # Imported here: report.py imports this module, and it is loaded whenever a report prints.
+    from knight import report
+
+    return report.web_section4(chain, f, life, renderer)
+
+
+def _web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the web findings that are not in section 4 (report.web_section6)."""
+    from knight import report
+
+    return report.web_section6(chain, rows, life, renderer)
+
+
+# The lane table: one row for each lane schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
+# checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum.
+LANES: dict[str, Lane] = {
+    "web": Lane(
+        name="web",
+        field="alerts",
+        parsers=ALERT_PARSERS,
+        build=_web_candidates,
+        problems=_web_problems,
+        replay_call=REPLAY_CALL,
+        judged_again=_judged_again,
+        blocks=blocks,
+        reported_after=reported_after,
+        section4=_web_section4,
+        section6=_web_section6,
+    ),
+}

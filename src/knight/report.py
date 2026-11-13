@@ -40,6 +40,12 @@ lint rehashes each. A finding with one replay entry renders as it did under
 `knight.report/1`, which `build` still renders for a report that names it:
 that version cites only the last replay entry of a verdict.
 
+Sections 4 and 6 print each finding through its lane's row of
+`findings.LANES`: section 4 gives the heading and the tester's notes, and the
+row the lines between them (`web_section4` for the web lane); section 6 asks
+each row for the lines of its findings (`web_section6`). What this docstring
+says a section 4 or 6 line holds is what the web row prints.
+
 Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
 inconclusive verdict, a drop a later scan reported again with the drop and
@@ -574,55 +580,9 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
     lines: list[Line] = [_text("Only findings a second tool reproduced appear here.")]
     said = notes.data.get("findings") or {}
     for f in verified:
-        loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
-        rep, ver = f["reproduce"], f["verification"]
-        sources = [s["chain_seq"] for s in f["sources"]]
-        evidence = [s.get("evidence_sha256") for s in f["sources"]]
-        seen = chain.claim("finding", sources, evidence)
         lines.append(Line("heading", ("Finding ", _v(f["id"], "id"), ": ", _v(f["title"], "text"))))
-        where: list[Part] = ["Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url")]
-        if loc.get("param"):
-            where += [", parameter ", _v(loc["param"], "param")]
-        lines.append(_fact(seen, *where, "."))
-        lines.append(_fact(seen, "ZAP risk ", _v(sev["risk"], "name"), ", confidence ", _v(sev["confidence"], "name"), ", as ZAP reported them."))
-        weak: list[Part] = [f"Weakness: CWE-{std['cwe']}" if std.get("cwe") is not None else "Weakness: no CWE given"]
-        owasp = std.get("owasp_top10_2021") or []
-        weak.append(f"; OWASP Top 10 2021: {', '.join(owasp)}." if owasp else "; no OWASP Top 10 2021 category lists it.")
-        lines.append(_fact(seen, *weak))
-        lines += _excerpt(seen, f)
-        lines.append(_fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"),
-                           ", profile ", _v(by.get("profile"), "name"), "."))
-        for s in f["sources"]:
-            lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
-                               "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
-        req = rep["request"]
-        ran = _replay_entries(rep, renderer)
-        cites = [seq for seq, _run, _evidence, _sends in ran]
-        replay = chain.claim("call", cites, [h for seq, _run, evidence, _sends in ran for h in (_record_sha(chain, seq), evidence)])
-        lines.append(_fact(replay, "Reproduced by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
-                           ", run ", _v(rep["run_id"], "id"), ": ", _v(req["method"], "name"), " ", _v(req["url"], "url"), ", request SHA-256 ",
-                           _v(req["request_sha256"], "hash"), ", evidence ", _v(rep.get("evidence_sha256"), "hash"), ".", full_only=True))
-        if len(ran) > 1:
-            # One line per replay call, each a claim on that entry's record and evidence alone, so lint rehashes every one.
-            for k, (seq, run_id, evidence, sends) in enumerate(ran, 1):
-                lines.append(_fact(chain.claim("call", [seq], [_record_sha(chain, seq), evidence]), f"Replay {k} of {len(ran)}: run ", _v(run_id, "id"),
-                                   f", entry {seq}, evidence ", _v(evidence, "hash"), f", sends {sends}.", full_only=True))
-        lines.append(_fact(replay, "Criteria the replies were judged by: ", _v(json.dumps(rep.get("criteria"), sort_keys=True), "text"), ".", full_only=True))
-        lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *cites], [ver.get("evidence_sha256")]),
-                           "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
-                           _v(ver["time"], "time"), f", judged on {_entries_named(cites)}: ", _v(ver["reason"], "text"), "."))
-        for e in life.get(f["id"], []):
-            d = e.get("data") or {}
-            if e.get("kind") != "finding_replayed" or e["seq"] == ver["chain_seq"]:
-                continue
-            again = d.get("replay_entries")
-            if renderer != CITES_ONE_REPLAY and isinstance(again, list):
-                lines.append(_fact(chain.claim("finding", [e["seq"], *again], [d.get("evidence_sha256")]),
-                                   f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on {_entries_named(again)}, result ", _v(d.get("result"), "name"), "."))
-                continue
-            lines.append(_fact(chain.claim("finding", [e["seq"], d.get("replay_entry", e["seq"])], [d.get("evidence_sha256")]),
-                               f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
-                               _v(d.get("result"), "name"), "."))
+        # The finding's lane prints what it holds; the heading and the tester's notes are the same for every lane.
+        lines += findings.LANES[f["lane"]].section4(chain, f, life, renderer)
         mine = said.get(f["id"])
         if mine:
             text = f"Why it matters: {mine['why']}\nHow to fix it: {mine['fix']}"
@@ -632,6 +592,61 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
         else:
             lines.append(_text("The tester's notes hold nothing for this finding."))
     return Section(4, "Findings", tuple(lines))
+
+
+def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified web finding, between its heading and the tester's notes: where ZAP saw it, its
+    weakness, sources, the replay calls that reproduced it and the verdicts (the web row of findings.LANES)."""
+    lines: list[Line] = []
+    loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    sources = [s["chain_seq"] for s in f["sources"]]
+    evidence = [s.get("evidence_sha256") for s in f["sources"]]
+    seen = chain.claim("finding", sources, evidence)
+    where: list[Part] = ["Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url")]
+    if loc.get("param"):
+        where += [", parameter ", _v(loc["param"], "param")]
+    lines.append(_fact(seen, *where, "."))
+    lines.append(_fact(seen, "ZAP risk ", _v(sev["risk"], "name"), ", confidence ", _v(sev["confidence"], "name"), ", as ZAP reported them."))
+    weak: list[Part] = [f"Weakness: CWE-{std['cwe']}" if std.get("cwe") is not None else "Weakness: no CWE given"]
+    owasp = std.get("owasp_top10_2021") or []
+    weak.append(f"; OWASP Top 10 2021: {', '.join(owasp)}." if owasp else "; no OWASP Top 10 2021 category lists it.")
+    lines.append(_fact(seen, *weak))
+    lines += _excerpt(seen, f)
+    lines.append(_fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"),
+                       ", profile ", _v(by.get("profile"), "name"), "."))
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    req = rep["request"]
+    ran = _replay_entries(rep, renderer)
+    cites = [seq for seq, _run, _evidence, _sends in ran]
+    replay = chain.claim("call", cites, [h for seq, _run, evidence, _sends in ran for h in (_record_sha(chain, seq), evidence)])
+    lines.append(_fact(replay, "Reproduced by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
+                       ", run ", _v(rep["run_id"], "id"), ": ", _v(req["method"], "name"), " ", _v(req["url"], "url"), ", request SHA-256 ",
+                       _v(req["request_sha256"], "hash"), ", evidence ", _v(rep.get("evidence_sha256"), "hash"), ".", full_only=True))
+    if len(ran) > 1:
+        # One line per replay call, each a claim on that entry's record and evidence alone, so lint rehashes every one.
+        for k, (seq, run_id, evidence, sends) in enumerate(ran, 1):
+            lines.append(_fact(chain.claim("call", [seq], [_record_sha(chain, seq), evidence]), f"Replay {k} of {len(ran)}: run ", _v(run_id, "id"),
+                               f", entry {seq}, evidence ", _v(evidence, "hash"), f", sends {sends}.", full_only=True))
+    lines.append(_fact(replay, "Criteria the replies were judged by: ", _v(json.dumps(rep.get("criteria"), sort_keys=True), "text"), ".", full_only=True))
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *cites], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on {_entries_named(cites)}: ", _v(ver["reason"], "text"), "."))
+    for e in life.get(f["id"], []):
+        d = e.get("data") or {}
+        if e.get("kind") != "finding_replayed" or e["seq"] == ver["chain_seq"]:
+            continue
+        again = d.get("replay_entries")
+        if renderer != CITES_ONE_REPLAY and isinstance(again, list):
+            lines.append(_fact(chain.claim("finding", [e["seq"], *again], [d.get("evidence_sha256")]),
+                               f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on {_entries_named(again)}, result ", _v(d.get("result"), "name"), "."))
+            continue
+        lines.append(_fact(chain.claim("finding", [e["seq"], d.get("replay_entry", e["seq"])], [d.get("evidence_sha256")]),
+                           f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
+                           _v(d.get("result"), "name"), "."))
+    return lines
 
 
 def _excerpt(claim: Claim, f: dict[str, Any]) -> list[Line]:
@@ -801,6 +816,23 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
     rows = [f for f in found if f["status"] != "verified" or _rejection(f["id"], chain.entries)]
     if not rows:
         lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}."))
+    # Each lane's row says why its findings are not in section 4, in the order `collect` lists them, lane by lane in the
+    # table's order; a row is asked even when it has none, as the web row reads its criteria table every time.
+    by_lane: dict[str, list[dict[str, Any]]] = {lane: [] for lane in findings.LANES}
+    for f in rows:
+        by_lane[f["lane"]].append(f)
+    criteria: str | None = None
+    for lane, row in findings.LANES.items():
+        more, printed = row.section6(chain, by_lane[lane], life, renderer)
+        lines += more
+        criteria = criteria or printed
+    return Section(6, "Attempts that did not produce a finding", tuple(lines)), criteria
+
+
+def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Section 6's lines for the web findings that are not in section 4, one each with the reason the chain gives, and
+    the SHA-256 of the verifier's criteria table when a line printed it (the web row of findings.LANES)."""
+    lines: list[Line] = []
     try:
         table = verify_web.table().sha256
     except VerifyError as exc:
@@ -825,7 +857,7 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
             seqs += more
             used = used or Value(table, "hash") in said
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
-    return Section(6, "Attempts that did not produce a finding", tuple(lines)), (table if used else None)
+    return lines, (table if used else None)
 
 
 def _rejection(fid: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
