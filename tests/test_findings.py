@@ -1799,3 +1799,23 @@ def test_a_web_replay_call_naming_a_web_finding_gets_webs_request_as_before(home
     slots, replay_of = run.replay_request(call, prof, {"finding": f["id"], "scheme": "http"}, 3000)
     assert slots == {"replay.host_header": "juice-shop.lab.test:3000", "replay.method": "GET", "replay.path": "/"}
     assert replay_of == {"finding": f["id"], "tool": "zap", "profile": "baseline", "request_sha256": request_of(f)["request_sha256"]}
+
+
+@pytest.mark.parametrize("web_first", [True, False], ids=["web-then-zz", "zz-then-web"])
+def test_collect_refuses_an_id_held_under_another_lane_in_either_order(web_first, home, monkeypatch):
+    # The web id hashes no lane, so the zz row, a copy of web's, gives the same alerts the same ids. A second lane's
+    # finding never merges into the first's as one more source: the first id the second record repeats is refused by
+    # name, with both lanes, whichever lane came first.
+    stand_in(monkeypatch)
+    first, second = ("web", "zz") if web_first else ("zz", "web")
+    (scan if web_first else zz_scan)()
+    held = findings.collect(ENGAGEMENT)
+    assert held and {f["lane"] for f in held} == {first}
+    (zz_scan if web_first else scan)()
+    name = last_call()["data"]["record"]
+    alert = parse.zap_json_v1(ZAP_JUICE_SHOP.read_bytes())[0]
+    fid = findings.finding_id(ENGAGEMENT, SCAN["target"], alert)
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == (f"finding {fid} is held under lane {first!r}, and record {name} reports it under lane {second!r}; "
+                              "an id names one finding of one lane")

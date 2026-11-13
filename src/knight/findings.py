@@ -191,6 +191,12 @@ class Lane:
     when a line printed it. `section10` gives the section 10 lines for one
     candidate, and `replay_seqs` the chain entries of the replays a finding's
     reproduce block rests on, which every claim on the finding cites.
+
+    A finding's id names one finding of one lane: `collect` merges the
+    sources of one id, and refuses an id already held under another lane.
+    A new lane's ids must not collide with another lane's, so a new lane
+    puts its lane into its own id hash. The web lane's ids (`finding_id`)
+    hash no lane and stay as they are, since every web finding rests on them.
     """
 
     name: str
@@ -567,9 +573,14 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                     raise FindingError(f"record {data.get('record')} holds {row.field} from a tool that reports none")
                 for f in row.build(engagement, reader, entry, data, body, results):
                     source = f["sources"][0]
-                    if f["id"] in found:
-                        if source not in found[f["id"]]["sources"]:
-                            found[f["id"]]["sources"].append(source)
+                    held = found.get(f["id"])
+                    if held is not None:
+                        # An id names one finding of one lane, so another lane's finding is refused, never merged in.
+                        if held.get("lane") != f.get("lane"):
+                            raise FindingError(f"finding {f['id']} is held under lane {held.get('lane')!r}, and record {data.get('record')} "
+                                               f"reports it under lane {f.get('lane')!r}; an id names one finding of one lane")
+                        if source not in held["sources"]:
+                            held["sources"].append(source)
                         continue
                     found[f["id"]] = f
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
