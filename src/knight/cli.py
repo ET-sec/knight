@@ -2557,17 +2557,10 @@ def _findings(args: argparse.Namespace) -> int:
     if not rows:
         print("no findings recorded")
         return 1
-    for f in rows:
-        loc, std, sev = f["location"], f["standards"], f["severity"]
-        cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"
-        owasp = " ".join(std["owasp_top10_2021"]) or "no OWASP 2021 category"
-        param = f" param {t(loc['param'])}" if loc["param"] else ""
-        seen = len(f["sources"])
-        print(f"{f['id']}  {f['status']:<9} {sev['risk']:<13} {sev['confidence']:<14} {t(f['title'])}")
-        print(f"{'':<28}{loc['method']} {t(loc['url'])}{param}  {cwe}  {owasp}  zap {std['zap_alert_ref']}  seen in {seen} record{'' if seen == 1 else 's'}")
-        ver, rep = f["verification"], f["reproduce"]
-        if ver is not None and "chain_seq" in rep:
-            print(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, replay entry {rep['chain_seq']}: {t(ver['reason'] or '')}")
+    # Each finding's lane row gives its lines; every line is printed before any, so a finding no row holds prints nothing.
+    lines = [line for f in rows for line in findings.lane_row(f["lane"], f"finding {f['id']}").listing(f)]
+    for line in lines:
+        print(line)
     return 0
 
 

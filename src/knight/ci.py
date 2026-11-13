@@ -725,8 +725,13 @@ def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
 
 
 def highest(doc: dict[str, Any], engagement: str, seq: int) -> str | None:
-    """The highest ZAP risk among the document's `fail` results, read from the findings at the head it names."""
-    risk = {sarif.fingerprints(f)["primary"]: f["severity"]["risk"] for f in findings.collect(engagement, seq) if f["status"] == "verified"}
+    """The highest ZAP risk among the document's `fail` results, read from the findings at the head it names. Only a web
+    finding has a ZAP risk, so a verified finding of any other lane is refused (sarif.WEB_LANE)."""
+    verified = [f for f in findings.collect(engagement, seq) if f["status"] == "verified"]
+    other = sorted({repr(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
+    if other:
+        raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
+    risk = {sarif.fingerprints(f)["primary"]: f["severity"]["risk"] for f in verified}
     found = []
     for result in doc["runs"][0]["results"]:
         if result.get("kind") != "fail":

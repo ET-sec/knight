@@ -654,3 +654,41 @@ def test_the_vendored_schema_carries_its_license():
             "works. However, this document itself may not be modified in any way") in flat
     assert "OASIS DISCLAIMS ALL WARRANTIES" in flat
     assert "The name \"OASIS\" is a trademark of OASIS" in flat
+
+
+# --- The Static Analysis Results Interchange Format (SARIF) document and knight ci hold the web lane alone, and refuse any other by name ---
+
+
+def relaned_after_build(monkeypatch, which):
+    """findings.collect with the lane of each finding `which` picks set to one no row can ever hold."""
+    collect = findings.collect
+
+    def relaned(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        for f in found:
+            if which(f):
+                f["lane"] = "no-such-lane"
+        return found
+
+    monkeypatch.setattr(findings, "collect", relaned)
+
+
+def test_sarif_refuses_an_engagement_that_holds_a_finding_of_another_lane(home, signed, monkeypatch):
+    verified_csp()
+    model = model_of(signed)
+    relaned_after_build(monkeypatch, lambda f: f["status"] == "candidate")
+    with pytest.raises(sarif().SarifError) as err:
+        sarif().document(model, scope.verify(*signed))
+    assert str(err.value) == "SARIF is made only for findings of lane 'web', and the engagement holds findings of lane 'no-such-lane'"
+
+
+def test_knight_ci_refuses_to_read_a_risk_from_a_verified_finding_of_another_lane(home, signed, monkeypatch):
+    ci = importlib.import_module("knight.ci")
+    verified_csp()
+    model = model_of(signed)
+    doc = sarif().document(model, scope.verify(*signed))
+    assert ci.highest(doc, ENGAGEMENT, model.head["seq"]) == "medium"
+    relaned_after_build(monkeypatch, lambda f: f["status"] == "verified")
+    with pytest.raises(ci.CiError) as err:
+        ci.highest(doc, ENGAGEMENT, model.head["seq"])
+    assert str(err.value) == "knight ci reads a ZAP risk only from findings of lane 'web', and a verified finding is of lane 'no-such-lane'"

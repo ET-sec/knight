@@ -105,6 +105,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from knight import loot, records, schema
+from knight.output import terminal
 from knight.gate import repo_root
 from knight.verify import web
 
@@ -179,7 +180,8 @@ class Lane:
     later call that may have reported the finding again. `replayable` is the
     lane's hook in `knight verify` (verifier.plan): why a candidate is not
     replayed, or None when it is; a row with no hook has None there, and
-    knight verify replays none of its findings.
+    knight verify replays none of its findings. `listing` gives the lines
+    `knight findings` prints for one finding.
 
     The report prints a finding through its row. `section4_intro` is the line
     that opens section 4 above the lane's verified findings, `section4` gives
@@ -202,6 +204,7 @@ class Lane:
     blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
     reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]]], int | None]
     replayable: Callable[[dict[str, Any]], str | None] | None
+    listing: Callable[[dict[str, Any]], list[str]]
     section4_intro: str
     section4: Callable[[_Chain, dict[str, Any], dict[str, list[dict[str, Any]]], str], list[Line]]
     section6: Callable[[_Chain, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str], tuple[list[Line], str | None]]
@@ -977,6 +980,23 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     }
 
 
+def _web_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one web finding: its id, status, ZAP risk and title, where ZAP saw it, and
+    the verdict and replay entry that moved it. Each field the target wrote is escaped for the terminal."""
+    t = terminal
+    loc, std, sev = f["location"], f["standards"], f["severity"]
+    cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"
+    owasp = " ".join(std["owasp_top10_2021"]) or "no OWASP 2021 category"
+    param = f" param {t(loc['param'])}" if loc["param"] else ""
+    seen = len(f["sources"])
+    lines = [f"{f['id']}  {f['status']:<9} {sev['risk']:<13} {sev['confidence']:<14} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}{param}  {cwe}  {owasp}  zap {std['zap_alert_ref']}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None and "chain_seq" in rep:
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, replay entry {rep['chain_seq']}: {t(ver['reason'] or '')}")
+    return lines
+
+
 def _web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Report section 4's lines for one verified web finding (report.web_section4)."""
     # Imported here: report.py imports this module, and it is loaded whenever a report prints.
@@ -1020,6 +1040,7 @@ LANES: dict[str, Lane] = {
         blocks=blocks,
         reported_after=reported_after,
         replayable=web.replayable,
+        listing=_web_listing,
         section4_intro="Only findings a second tool reproduced appear here.",
         section4=_web_section4,
         section6=_web_section6,

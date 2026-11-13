@@ -117,6 +117,10 @@ PERCENT = re.compile(r"%([0-9A-Fa-f]{2})?")
 URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/!$&'()*+,=:@%")
 
 
+# The one lane whose findings SARIF has a shape for: document refuses an engagement that holds a finding of any other.
+WEB_LANE = "web"
+
+
 class SarifError(Exception):
     """A SARIF document cannot be made from this model as asked."""
 
@@ -316,6 +320,10 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
         raise SarifError(str(exc)) from exc
+    # Rule ids, fingerprints and levels are made from a web finding's ZAP fields; no other lane has a SARIF shape yet.
+    other = sorted({repr(f.get("lane")) for f in found.values() if f.get("lane") != WEB_LANE})
+    if other:
+        raise SarifError(f"SARIF is made only for findings of lane {WEB_LANE!r}, and the engagement holds findings of lane {', '.join(other)}")
     rules: dict[str, dict[str, Any]] = {}
     out: list[dict[str, Any]] = []
     for fid in _ids(_section(model, 4).lines, "heading"):

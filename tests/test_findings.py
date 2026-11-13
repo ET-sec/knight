@@ -1466,7 +1466,7 @@ def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(
 
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
-LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "section4_intro", "section4", "section6",
+LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
               "section10", "replay_seqs")
 
 
@@ -1487,6 +1487,7 @@ def test_each_row_of_the_lane_table_has_every_part():
         for part in ("build", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
             assert callable(getattr(row, part)), (lane, part)
         assert callable(row.section10) and callable(row.replay_seqs), lane
+        assert callable(row.listing), lane
         assert isinstance(row.section4_intro, str) and row.section4_intro, lane
         # A lane knight verify does not replay has no hook.
         assert row.replayable is None or callable(row.replayable), lane
@@ -1712,3 +1713,36 @@ def test_a_rows_verify_hook_decides_its_lane_and_its_groups_make_the_rows_replay
     assert groups and all(f["location"]["path"] == "/" for g in groups for f in g.findings)
     for call in groups[0].calls(ENGAGEMENT, "v1"):
         assert (call["lane"], call["tool"], call["profile"]) == ("zz", "replay", "request")
+
+
+def test_knight_findings_prints_each_finding_through_its_lanes_row(home, monkeypatch, capsys):
+    listed = []
+
+    def listing(f):
+        listed.append(f["id"])
+        return [f"zz {f['id']}"]
+
+    stand_in(monkeypatch, listing=listing)
+    zz_scan()
+    found = findings.collect(ENGAGEMENT)
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert listed == [f["id"] for f in found] and found
+    assert capsys.readouterr().out == "".join(f"zz {f['id']}\n" for f in found)
+
+
+def test_knight_findings_refuses_a_finding_no_row_holds_and_prints_none(home, monkeypatch, capsys):
+    scan()
+    collect = findings.collect
+
+    def relaned(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        found[-1]["lane"] = "no-such-lane"
+        return found
+
+    monkeypatch.setattr(findings, "collect", relaned)
+    last = relaned(ENGAGEMENT)[-1]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 2
+    got = capsys.readouterr()
+    assert got.out == ""
+    assert got.err == f"refuse: finding {last['id']} is of lane 'no-such-lane', which the lane table does not hold, so Knight lists no finding of it\n"
