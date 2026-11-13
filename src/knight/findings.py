@@ -179,10 +179,16 @@ class Lane:
     later call that may have reported the finding again. `replayable` is the
     lane's hook in `knight verify` (verifier.plan): why a candidate is not
     replayed, or None when it is; a row with no hook has None there, and
-    knight verify replays none of its findings. `section4` gives the report's section 4 lines for one verified
-    finding, between its heading and the tester's notes, and `section6` the
-    section 6 lines for the lane's findings that are not in section 4, with
-    the SHA-256 of a criteria table when a line printed it.
+    knight verify replays none of its findings.
+
+    The report prints a finding through its row. `section4_intro` is the line
+    that opens section 4 above the lane's verified findings, `section4` gives
+    the section 4 lines for one verified finding, between its heading and
+    the tester's notes, and `section6` the section 6 lines for the lane's
+    findings that are not in section 4, with the SHA-256 of a criteria table
+    when a line printed it. `section10` gives the section 10 lines for one
+    candidate, and `replay_seqs` the chain entries of the replays a finding's
+    reproduce block rests on, which every claim on the finding cites.
     """
 
     name: str
@@ -196,8 +202,11 @@ class Lane:
     blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
     reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]]], int | None]
     replayable: Callable[[dict[str, Any]], str | None] | None
+    section4_intro: str
     section4: Callable[[_Chain, dict[str, Any], dict[str, list[dict[str, Any]]], str], list[Line]]
     section6: Callable[[_Chain, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str], tuple[list[Line], str | None]]
+    section10: Callable[[_Chain, dict[str, Any], str], list[Line]]
+    replay_seqs: Callable[[dict[str, Any], str], list[int]]
 
 
 def lane_row(lane: Any, where: str) -> Lane:
@@ -983,6 +992,20 @@ def _web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, lis
     return report.web_section6(chain, rows, life, renderer)
 
 
+def _web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's lines for one web candidate (report.web_section10)."""
+    from knight import report
+
+    return report.web_section10(chain, f, renderer)
+
+
+def _web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entries of the replays a web finding's reproduce block rests on (report.web_replay_seqs)."""
+    from knight import report
+
+    return report.web_replay_seqs(f, renderer)
+
+
 # The lane table: one row for each lane schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
 # checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum.
 LANES: dict[str, Lane] = {
@@ -997,7 +1020,10 @@ LANES: dict[str, Lane] = {
         blocks=blocks,
         reported_after=reported_after,
         replayable=web.replayable,
+        section4_intro="Only findings a second tool reproduced appear here.",
         section4=_web_section4,
         section6=_web_section6,
+        section10=_web_section10,
+        replay_seqs=_web_replay_seqs,
     ),
 }

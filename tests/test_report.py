@@ -1896,3 +1896,59 @@ def test_the_report_refuses_to_render_a_finding_of_a_lane_the_lane_table_does_no
     with pytest.raises(importlib.import_module("knight.report").ReportError) as err:
         rendered(signed)
     assert str(err.value) == f"the report is not rendered: {said} of lane 'ai', which the lane table does not hold"
+
+
+# --- Every lane shaped read of the report goes through the finding's row ---
+
+
+def test_section_10_and_the_claims_on_a_findings_replays_go_through_its_lanes_row(home, signed, monkeypatch):
+    import dataclasses
+
+    f, rep, _v = verified_csp()
+    before = rendered(signed)
+    row = findings.LANES["web"]
+    seen: dict[str, list] = {"10": [], "replays": []}
+
+    def ten(chain, finding, renderer):
+        seen["10"].append(finding["id"])
+        return row.section10(chain, finding, renderer)
+
+    def replays(finding, renderer):
+        seen["replays"].append(finding["id"])
+        return row.replay_seqs(finding, renderer)
+
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(row, section10=ten, replay_seqs=replays))
+    assert rendered(signed) == before
+    candidates = [g["id"] for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"]
+    assert seen["10"] == candidates and candidates
+    # Sections 1, 4, 6 and 10 claim the replay entries of the verified finding through its row.
+    assert f["id"] in seen["replays"] and set(seen["replays"]) == {g["id"] for g in findings.collect(ENGAGEMENT)}
+    (now,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert row.replay_seqs(now, importlib.import_module("knight.report").RENDERER) == [rep["seq"]]
+
+
+def test_the_line_that_opens_section_4_is_the_rows(home, signed, monkeypatch):
+    import dataclasses
+
+    verified_csp()
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(findings.LANES["web"], section4_intro="An opening line of this test"))
+    # Section 4 is Markdown, which escapes a closing full stop, so the lines are matched without one.
+    four = section(rendered(signed), 4)
+    assert "An opening line of this test" in four and "Only findings a second tool reproduced appear here" not in four
+
+
+def test_section_6_refuses_two_rows_that_print_different_criteria_tables(home, signed, monkeypatch):
+    from test_findings import stand_in
+
+    verified_csp()
+    before = rendered(signed)
+    report = importlib.import_module("knight.report")
+    web_table = verify_web.table().sha256
+    # A second row that prints web's own table changes nothing.
+    stand_in(monkeypatch, section6=lambda chain, rows, life, renderer: ([], web_table))
+    assert rendered(signed) == before
+    stand_in(monkeypatch, section6=lambda chain, rows, life, renderer: ([], "0" * 64))
+    with pytest.raises(report.ReportError) as err:
+        rendered(signed)
+    assert str(err.value) == ("the report is not rendered: lanes 'web' and 'zz' print criteria tables of different SHA-256 in section 6, "
+                              "and a report records one")

@@ -1466,7 +1466,8 @@ def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(
 
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
-LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "section4", "section6")
+LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "section4_intro", "section4", "section6",
+              "section10", "replay_seqs")
 
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
@@ -1485,6 +1486,8 @@ def test_each_row_of_the_lane_table_has_every_part():
         assert len(row.replay_call) == 3 and all(isinstance(n, str) for n in row.replay_call), lane
         for part in ("build", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
             assert callable(getattr(row, part)), (lane, part)
+        assert callable(row.section10) and callable(row.replay_seqs), lane
+        assert isinstance(row.section4_intro, str) and row.section4_intro, lane
         # A lane knight verify does not replay has no hook.
         assert row.replayable is None or callable(row.replayable), lane
     with pytest.raises(dataclasses.FrozenInstanceError):

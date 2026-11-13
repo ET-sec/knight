@@ -40,11 +40,15 @@ lint rehashes each. A finding with one replay entry renders as it did under
 `knight.report/1`, which `build` still renders for a report that names it:
 that version cites only the last replay entry of a verdict.
 
-Sections 4 and 6 print each finding through its lane's row of
+Sections 4, 6 and 10 print each finding through its lane's row of
 `findings.LANES`: section 4 gives the heading and the tester's notes, and the
-row the lines between them (`web_section4` for the web lane); section 6 asks
-each row for the lines of its findings (`web_section6`). What this docstring
-says a section 4 or 6 line holds is what the web row prints.
+row its opening line and the lines between them (`web_section4` for the web
+lane); section 6 asks each row for the lines of its findings (`web_section6`),
+and section 10 for the line of each candidate (`web_section10`). Every claim
+on a finding cites the replay entries its row names (`web_replay_seqs`).
+What this docstring says such a line holds is what the web row prints. A
+report whose rows print criteria tables of different SHA-256 in section 6
+is refused, since a report records one.
 
 Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
@@ -482,12 +486,26 @@ def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, 
     return [(e["chain_seq"], e.get("run_id"), e.get("evidence_sha256"), e.get("sends")) for e in rep["replays"]]
 
 
+def web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entries of the replays a web finding's reproduce block rests on (the web row of findings.LANES)."""
+    return [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
+
+
+def _row(f: dict[str, Any]) -> findings.Lane:
+    """The finding's lane row. `build` refuses a finding of a lane the table does not hold first (`_lanes_held`)."""
+    lane = f.get("lane")
+    row = findings.LANES.get(lane) if isinstance(lane, str) else None
+    if row is None:
+        raise ReportError(f"the report is not rendered: finding {f.get('id')} is of lane {f.get('lane')!r}, which the lane table does not hold")
+    return row
+
+
 def _finding_seqs(rows: list[dict[str, Any]], renderer: str) -> list[int]:
     seqs = []
     for f in rows:
         seqs += [s["chain_seq"] for s in f["sources"]]
         # A candidate the tester rejected has a verification block and no replay.
-        seqs += [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
+        seqs += _row(f).replay_seqs(f, renderer)
         if f.get("verification"):
             seqs.append(f["verification"]["chain_seq"])
     return seqs
@@ -576,8 +594,8 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
 
 
 def _lanes_held(found: list[dict[str, Any]]) -> None:
-    """Sections 4 and 6 print each finding through its lane's row of `findings.LANES`, so a finding of a lane the table
-    does not hold stops the report: rendering it would leave that finding out of both sections."""
+    """Sections 4, 6 and 10 print each finding through its lane's row of `findings.LANES`, so a finding of a lane the
+    table does not hold stops the report: rendering it would leave that finding out of them."""
     unheld: dict[str, int] = {}
     for f in found:
         if not isinstance(f.get("lane"), str) or f["lane"] not in findings.LANES:
@@ -590,12 +608,14 @@ def _lanes_held(found: list[dict[str, Any]]) -> None:
 def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], notes: Notes, renderer: str) -> Section:
     if not verified:
         return Section(4, "Findings", (_text(f"No finding was verified as of audit chain entry {chain.head['seq']}."),))
-    lines: list[Line] = [_text("Only findings a second tool reproduced appear here.")]
+    # Each row with a verified finding opens the section with its line, in the table's order, a line two rows share once.
+    lanes = {f["lane"] for f in verified}
+    lines: list[Line] = [_text(intro) for intro in dict.fromkeys(row.section4_intro for name, row in findings.LANES.items() if name in lanes)]
     said = notes.data.get("findings") or {}
     for f in verified:
         lines.append(Line("heading", ("Finding ", _v(f["id"], "id"), ": ", _v(f["title"], "text"))))
         # The finding's lane prints what it holds; the heading and the tester's notes are the same for every lane.
-        lines += findings.LANES[f["lane"]].section4(chain, f, life, renderer)
+        lines += _row(f).section4(chain, f, life, renderer)
         mine = said.get(f["id"])
         if mine:
             text = f"Why it matters: {mine['why']}\nHow to fix it: {mine['fix']}"
@@ -728,13 +748,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
 def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]], renderer: str) -> Section:
     lines: list[Line] = [_text("Results Knight produced that no person validated. These are not findings and carry no severity.")]
     for f in candidates:
-        said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
-                            _v(f["severity"]["risk"], "name"), f", {_plural(len(f['sources']), 'source', 'sources')}"]
-        if f.get("evidence_excerpt"):
-            said += [", excerpt ", _v(f["evidence_excerpt"], "excerpt")]
-        if f.get("attack"):
-            said += [", attack ", _v(f["attack"], "excerpt")]
-        lines.append(_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, ".", full_only=True))
+        lines += _row(f).section10(chain, f, renderer)
     for entry, data, body in calls:
         parts: list[Part] = ["Run ", _v(data.get("run_id"), "id"), ", record ", _v(data.get("record"), "name"), ": lane ", _v(data.get("lane"), "name"), ", tool ",
                              _v(data.get("tool"), "name"), ", profile ", _v(data.get("profile"), "name"), " on ", _v(data.get("target"), "host")]
@@ -821,6 +835,17 @@ def _covers(entry: str, target: str) -> bool:
         return False
 
 
+def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Section 10's line for one web candidate: where ZAP saw it, its ZAP risk and sources (the web row of findings.LANES)."""
+    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
+                        _v(f["severity"]["risk"], "name"), f", {_plural(len(f['sources']), 'source', 'sources')}"]
+    if f.get("evidence_excerpt"):
+        said += [", excerpt ", _v(f["evidence_excerpt"], "excerpt")]
+    if f.get("attack"):
+        said += [", attack ", _v(f["attack"], "excerpt")]
+    return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, ".", full_only=True)]
+
+
 def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[Section, str | None]:
     """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019);
     and the SHA-256 of the verifier's criteria table when a line printed it."""
@@ -834,11 +859,18 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
     by_lane: dict[str, list[dict[str, Any]]] = {lane: [] for lane in findings.LANES}
     for f in rows:
         by_lane[f["lane"]].append(f)
-    criteria: str | None = None
+    printed_by: dict[str, str] = {}
     for lane, row in findings.LANES.items():
         more, printed = row.section6(chain, by_lane[lane], life, renderer)
         lines += more
-        criteria = criteria or printed
+        if printed is not None:
+            printed_by[lane] = printed
+    # The report records one criteria table SHA-256, so rows that print different tables cannot share one report.
+    if len(set(printed_by.values())) > 1:
+        names = [repr(lane) for lane in printed_by]
+        raise ReportError(f"the report is not rendered: lanes {', '.join(names[:-1])} and {names[-1]} print criteria tables of different SHA-256 "
+                          "in section 6, and a report records one")
+    criteria = next(iter(printed_by.values()), None)
     return Section(6, "Attempts that did not produce a finding", tuple(lines)), criteria
 
 
