@@ -1879,3 +1879,20 @@ def test_sections_4_and_6_print_each_finding_through_its_lanes_row(home, signed,
     assert rendered(signed) == before
     others = [g["id"] for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"]]
     assert seen == {"4": [f["id"]], "6": [others]} and others
+
+
+@pytest.mark.parametrize("unheld, said", [(1, "1 finding is"), (2, "2 findings are")])
+def test_the_report_refuses_to_render_a_finding_of_a_lane_the_lane_table_does_not_hold(home, signed, monkeypatch, unheld, said):
+    verified_csp()
+    collect = findings.collect
+
+    def relaned(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        for f in found[:unheld]:
+            f["lane"] = "ai"
+        return found
+
+    monkeypatch.setattr(findings, "collect", relaned)
+    with pytest.raises(importlib.import_module("knight.report").ReportError) as err:
+        rendered(signed)
+    assert str(err.value) == f"the report is not rendered: {said} of lane 'ai', which the lane table does not hold"

@@ -385,6 +385,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         raise ReportError(str(exc)) from exc
     if read_at != head or failed_at != head:
         raise ReportError(f"the audit chain for {engagement!r} changed under the report at entry {head['seq']}")
+    _lanes_held(found)
     chain = _Chain(entries)
     scope_sha = decision.scope_sha256(verified_scope)
     scope_claim = Claim("scope", (), (scope_sha,))
@@ -572,6 +573,18 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
                            ", sent to ", _v(d.get("sent_to") or "this machine", "name"), "."))
     lines.append(_text("No knowledge base release (ATT&CK, ATLAS, CVE, KEV, EPSS) was pinned for this run; Knight does not pin one yet."))
     return Section(3, "Methodology", tuple(lines))
+
+
+def _lanes_held(found: list[dict[str, Any]]) -> None:
+    """Sections 4 and 6 print each finding through its lane's row of `findings.LANES`, so a finding of a lane the table
+    does not hold stops the report: rendering it would leave that finding out of both sections."""
+    unheld: dict[str, int] = {}
+    for f in found:
+        if not isinstance(f.get("lane"), str) or f["lane"] not in findings.LANES:
+            unheld[repr(f.get("lane"))] = unheld.get(repr(f.get("lane")), 0) + 1
+    if unheld:
+        said = "; ".join(f"{n} {'finding is' if n == 1 else 'findings are'} of lane {lane}, which the lane table does not hold" for lane, n in sorted(unheld.items()))
+        raise ReportError(f"the report is not rendered: {said}")
 
 
 def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], notes: Notes, renderer: str) -> Section:

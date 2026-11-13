@@ -196,6 +196,14 @@ class Lane:
     section6: Callable[[_Chain, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str], tuple[list[Line], str | None]]
 
 
+def lane_row(lane: Any, where: str) -> Lane:
+    """The row of `LANES` for `lane`; a lane the table does not hold fails closed, naming `where` it was met and the lane."""
+    row = LANES.get(lane) if isinstance(lane, str) else None
+    if row is None:
+        raise FindingError(f"{where} is of lane {lane!r}, which the lane table does not hold, so Knight lists no finding of it")
+    return row
+
+
 def owasp_top10_2021(cwe: int | None) -> list[str]:
     """The OWASP Top 10 2021 categories that list this CWE, in order; empty when none does."""
     return [cat for cat, cwes in OWASP_TOP10_2021.items() if cwe in cwes]
@@ -517,6 +525,10 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 results = body.get(row.field)
                 if results is None:
                     continue
+                # A record's results are built by the row of its call's lane, and only that row.
+                lane = (body.get("call") or {}).get("lane")
+                if lane_row(lane, f"record {data.get('record')}") is not row:
+                    raise FindingError(f"record {data.get('record')} is of lane {lane!r} and holds {row.field}, which only lane {row.name!r} reports")
                 for f in row.build(engagement, reader, entry, data, body, results):
                     source = f["sources"][0]
                     if f["id"] in found:
@@ -595,7 +607,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if f is None:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
-        held = LANES[f["lane"]].judged_again(reader, f, entry, replays, by_seq)
+        held = lane_row(f["lane"], f"finding {f['id']}").judged_again(reader, f, entry, replays, by_seq)
         row = rows.get((f["status"], kind))
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]

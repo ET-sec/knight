@@ -1519,3 +1519,32 @@ def test_collect_problems_and_the_verdict_reader_each_go_through_the_findings_la
     monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(row, problems=lambda doc: ["the web row's own rule"]))
     assert findings.problems(finding_2()) == ["the web row's own rule"]
     assert findings.problems(finding_1("verified")) == []
+
+
+def test_collect_refuses_a_record_of_a_lane_the_lane_table_does_not_hold(home):
+    # A ZAP record whose call names a lane no row is for: the web row would build it, so collect stops on the lane first.
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    res = run.Result("done", {**SCAN, "lane": "ai", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    name = last_call()["data"]["record"]
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == f"record {name} is of lane 'ai', which the lane table does not hold, so Knight lists no finding of it"
+
+
+def test_collect_refuses_a_record_whose_lane_is_another_rows_than_the_rows_whose_field_it_holds(home, monkeypatch):
+    # A second row, here a copy of the web row reading another field, still leaves ZAP's alerts to the web lane alone.
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    res = run.Result("done", {**SCAN, "lane": "ai", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    name = last_call()["data"]["record"]
+    monkeypatch.setitem(findings.LANES, "ai", dataclasses.replace(findings.LANES["web"], name="ai", field="answers"))
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == f"record {name} is of lane 'ai' and holds alerts, which only lane 'web' reports"
