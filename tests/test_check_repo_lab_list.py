@@ -1,8 +1,11 @@
-"""scripts/check_repo.py checks on the live tests' own setup: every module with a KNIGHT_LAB_TESTS marker is in the
-CI lab job's list and the list names no other, and the injection suite's scope has its window checked like the
+"""scripts/check_repo.py checks on the live tests' own setup: every module with a KNIGHT_LAB_TESTS marker is on
+exactly one lab job's list and no list names a module that is not live, the live step prints each module's seconds,
+and a step shared between lab jobs cannot drift; and the injection suite's scope has its window checked like the
 example scopes."""
 
+import copy
 import importlib.util
+import re
 import shlex
 import shutil
 import sys
@@ -18,6 +21,7 @@ import tracked  # noqa: E402
 
 CI = ".github/workflows/ci.yml"
 INJECTION_SCOPE = "tests/injection/data/scope.yaml"
+LAB_JOB = re.compile(r"^lab(-\d+)?$")
 
 
 def _module(root):
@@ -38,25 +42,66 @@ def _tests():
     return [n for n in tracked.files(REPO) if n.startswith("tests/") and n.rsplit("/", 1)[-1].startswith("test_") and n.endswith(".py")]
 
 
+def _live_step(steps):
+    return next(s for s in steps if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+
+
+def _lab_jobs(doc):
+    return {n: j for n, j in (doc.get("jobs") or {}).items() if isinstance(n, str) and LAB_JOB.match(n)}
+
+
+def _lab_modules(doc, job="lab"):
+    return [w for w in shlex.split(str(_live_step(doc["jobs"][job]["steps"])["run"])) if w.endswith(".py")]
+
+
+def _set_live_modules(job, modules):
+    _live_step(job["steps"])["run"] = "python -m pytest -q -rs " + " ".join(modules) + " --durations=15"
+
+
+def _add_lab_job(doc, name, modules, break_step=None):
+    """Add a second lab job `name` copied from `lab`, its live step running `modules`, with its own capture
+    artifact name; `break_step(job)` may then change one of its steps to test the drift guard."""
+    job = copy.deepcopy(doc["jobs"]["lab"])
+    _set_live_modules(job, modules)
+    for s in job["steps"]:
+        if "upload-artifact" in str(s.get("uses", "")):
+            s.setdefault("with", {})["name"] = f"capture-witness-{name}"
+    if break_step is not None:
+        break_step(job)
+    doc["jobs"][name] = job
+
+
 @pytest.fixture
 def lab_list(tmp_path):
-    """A tree with the real ci.yml and test modules; `run(edit)` rewrites the lab step's run line and checks."""
+    """A tree with the real ci.yml and test modules. `edit(doc)` rewrites the loaded ci.yml before the check;
+    `run(line_edit)` is the shorthand that rewrites the single lab job's live step run line."""
     mod = _module(tmp_path)
     _copy(tmp_path, [CI, *_tests()])
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
 
-    def run(edit=None):
-        if edit:
+    def run(line_edit=None):
+        if line_edit is not None:
             path = tmp_path / CI
-            text = path.read_text()
-            line = next(x for x in text.splitlines() if "python -m pytest -q -rs tests/test_lab.py" in x)
-            path.write_text(text.replace(line, edit(line)))
+            doc = yaml.safe_load(path.read_text())
+            step = _live_step(doc["jobs"]["lab"]["steps"])
+            step["run"] = line_edit(str(step["run"]))
+            path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        errors: list[str] = []
+        mod.check_lab_list(errors)
+        return errors
+
+    def edit(fn):
+        path = tmp_path / CI
+        doc = yaml.safe_load(path.read_text())
+        fn(doc)
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
         errors: list[str] = []
         mod.check_lab_list(errors)
         return errors
 
     run.root = tmp_path
+    run.edit = edit
     return run
 
 
@@ -66,13 +111,13 @@ def test_the_real_lab_list_passes():
     assert errors == []
 
 
-def test_a_live_module_left_off_the_lab_list_is_reported(lab_list):
-    errors = lab_list(lambda line: line.replace(" tests/test_zap.py", ""))
+def test_a_live_module_left_off_the_single_lab_list_is_reported(lab_list):
+    errors = lab_list(lambda run: run.replace(" tests/test_zap.py", ""))
     assert len(errors) == 1 and "tests/test_zap.py" in errors[0] and "KNIGHT_LAB_TESTS" in errors[0]
 
 
 def test_a_listed_module_that_is_gone_is_reported(lab_list):
-    errors = lab_list(lambda line: line + " tests/test_gone.py")
+    errors = lab_list(lambda run: run + " tests/test_gone.py")
     assert len(errors) == 1 and "tests/test_gone.py" in errors[0]
 
 
@@ -84,7 +129,68 @@ def test_a_lab_marker_under_another_name_is_still_found(lab_list):
     gitrepo.stage(lab_list.root, "tests/test_new_lab.py")
     errors = lab_list()
     assert len(errors) == 1 and "tests/test_new_lab.py" in errors[0]
-    assert lab_list(lambda line: line + " tests/test_new_lab.py") == []
+    assert lab_list(lambda run: run + " tests/test_new_lab.py") == []
+
+
+def test_a_live_module_on_no_lab_job_is_reported(lab_list):
+    # Two lab jobs partition the modules; one module is put on neither, so it would never run in CI.
+    def two_jobs(doc):
+        mods = _lab_modules(doc)
+        victim = "tests/test_graph.py"
+        assert victim in mods
+        on_lab_2 = ["tests/test_zap.py"]
+        _set_live_modules(doc["jobs"]["lab"], [m for m in mods if m != victim and m not in on_lab_2])
+        _add_lab_job(doc, "lab-2", on_lab_2)
+
+    errors = lab_list.edit(two_jobs)
+    assert len(errors) == 1 and errors[0].startswith("tests/test_graph.py:") and "no lab job" in errors[0]
+
+
+def test_a_live_module_listed_on_two_lab_jobs_is_reported(lab_list):
+    # lab keeps the full list; lab-2 also lists one of its modules, so that module is on two jobs.
+    def two_jobs(doc):
+        _add_lab_job(doc, "lab-2", ["tests/test_zap.py"])
+
+    errors = lab_list.edit(two_jobs)
+    assert len(errors) == 1 and errors[0].startswith("tests/test_zap.py:")
+    assert "lab" in errors[0] and "lab-2" in errors[0]
+
+
+def test_lab_3_is_read_like_lab_2(lab_list):
+    # A third lab job lab-3 is read like lab-2: a module only on lab-3 counts as covered, not missing.
+    def three_jobs(doc):
+        mods = _lab_modules(doc)
+        _set_live_modules(doc["jobs"]["lab"], [m for m in mods if m != "tests/test_zap.py"])
+        _add_lab_job(doc, "lab-3", ["tests/test_zap.py"])
+
+    assert lab_list.edit(three_jobs) == []
+
+
+def test_a_shared_step_that_differs_between_lab_jobs_is_reported(lab_list):
+    # The modules are partitioned cleanly, then a step shared by name between lab and lab-2 is changed in lab-2,
+    # which would let a capture flag reach one job and miss the other.
+    def drift(doc):
+        mods = _lab_modules(doc)
+        half = len(mods) // 2
+        _set_live_modules(doc["jobs"]["lab"], mods[:half])
+
+        def change_capture(job):
+            start = next(s for s in job["steps"] if str(s.get("name", "")).startswith("Start the capture witness"))
+            start["run"] = str(start["run"]).replace("-s 128", "-s 65535")
+
+        _add_lab_job(doc, "lab-2", mods[half:], break_step=change_capture)
+
+    errors = lab_list.edit(drift)
+    assert any("differs" in e and "lab-2" in e for e in errors), errors
+
+
+def test_the_live_step_prints_each_modules_seconds(lab_list):
+    # Without KNIGHT_SHARD_COUNT the live step prints no per-module seconds, so no minute budget can be read.
+    def drop_count(doc):
+        (_live_step(doc["jobs"]["lab"]["steps"])["env"] or {}).pop("KNIGHT_SHARD_COUNT", None)
+
+    errors = lab_list.edit(drop_count)
+    assert len(errors) == 1 and "KNIGHT_SHARD_COUNT" in errors[0] and "lab" in errors[0]
 
 
 def test_a_ci_file_git_does_not_track_is_reported(tmp_path):
@@ -102,11 +208,7 @@ def _edit_lab_steps(root, edit):
     path = root / CI
     doc = yaml.safe_load(path.read_text())
     edit(doc["jobs"]["lab"]["steps"])
-    path.write_text(yaml.safe_dump(doc))
-
-
-def _live_step(steps):
-    return next(s for s in steps if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
 
 
 def test_a_lab_job_with_no_live_test_step_is_reported(lab_list):
@@ -124,21 +226,26 @@ def test_a_lab_job_with_two_live_test_steps_is_reported(lab_list):
     assert lab_list() == [f'{CI}: the lab job needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 2']
 
 
-def test_the_lab_job_runs_the_capture_around_the_live_tests():
-    # Slice 1.8: the capture witness is a tcpdump the lab job starts on the runner host before the live tests and
+def test_each_lab_job_runs_the_capture_around_the_live_tests():
+    # Slice 1.8: the capture witness is a tcpdump each lab job starts on the runner host before its live tests and
     # stops after them, whatever their result. A capture deleted, or moved after the tests, would leave the witness
-    # tests with nothing to read, so the order and the flags the witness reader relies on are pinned here.
-    steps = yaml.safe_load((REPO / CI).read_text())["jobs"]["lab"]["steps"]
-    starts = [i for i, s in enumerate(steps) if str(s.get("name", "")).startswith("Start the capture witness")]
-    stops = [i for i, s in enumerate(steps) if str(s.get("name", "")).startswith("Stop the capture witness")]
-    assert len(starts) == 1 and len(stops) == 1, "the lab job needs one capture start step and one capture stop step"
-    live = steps.index(_live_step(steps))
-    assert starts[0] < live < stops[0], "the capture must start before the live tests and stop after them"
-    assert steps[stops[0]].get("if") == "always()", "the stop step must run whatever the live tests did"
-    start = str(steps[starts[0]]["run"])
-    for flag in ("-i any", "-s 128", "--nano", "-w"):
-        assert f" {flag} " in start, f"the capture start step does not run tcpdump with {flag}"
-    assert "tests/live/test_witness_live.py" in shlex.split(str(steps[live]["run"]))
+    # tests with nothing to read, so the order and the flags the witness reader relies on are pinned here, for every
+    # lab job (lab and any lab-N), so a new lab job cannot run the live tests without the witness around them.
+    doc = yaml.safe_load((REPO / CI).read_text())
+    jobs = _lab_jobs(doc)
+    assert "lab" in jobs
+    for name, job in jobs.items():
+        steps = job["steps"]
+        starts = [i for i, s in enumerate(steps) if str(s.get("name", "")).startswith("Start the capture witness")]
+        stops = [i for i, s in enumerate(steps) if str(s.get("name", "")).startswith("Stop the capture witness")]
+        assert len(starts) == 1 and len(stops) == 1, f"the {name} job needs one capture start step and one capture stop step"
+        live = steps.index(_live_step(steps))
+        assert starts[0] < live < stops[0], f"the {name} job's capture must start before the live tests and stop after them"
+        assert steps[stops[0]].get("if") == "always()", f"the {name} job's stop step must run whatever the live tests did"
+        start = str(steps[starts[0]]["run"])
+        for flag in ("-i any", "-s 128", "--nano", "-w"):
+            assert f" {flag} " in start, f"the {name} job's capture start step does not run tcpdump with {flag}"
+        assert any(s.get("name") == "Take the lab down" for s in steps), f"the {name} job needs a lab down step"
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "warning"])

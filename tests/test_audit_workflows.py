@@ -303,7 +303,7 @@ def test_a_live_module_the_lab_job_drops_is_reported(pr):
     def drop(doc):
         _lab_step(doc)["run"] = _lab_step(doc)["run"].replace(" tests/test_zap.py", "")
 
-    assert any(e.startswith("tests/test_zap.py: holds a KNIGHT_LAB_TESTS marker but the lab job's live test step")
+    assert any(e.startswith("tests/test_zap.py: holds a KNIGHT_LAB_TESTS marker but no lab job's live test step")
                for e in pr(drop)), pr(drop)
 
 

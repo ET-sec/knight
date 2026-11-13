@@ -1230,12 +1230,63 @@ def check_workflows(errors: list[str], tree: facts.Tree | None = None) -> None:
 
 
 CI = ".github/workflows/ci.yml"
+# A lab job runs the live tests: the required job `lab`, and, once the second lab job lands, `lab-2`, `lab-3` and so
+# on. check_lab_list reads every one of them, so a live module on lab-2's list is not reported as missing from lab.
+LAB_JOB = re.compile(r"lab(-[0-9]+)?")
+# The live step sets this so tests/shardcount.py prints each module's seconds, which the minute budget is read from.
+LAB_SHARD_COUNT = "KNIGHT_SHARD_COUNT"
+
+
+def _lab_live_steps(job: dict) -> list[dict]:
+    """The steps of a lab job whose env runs the live tests (KNIGHT_LAB_TESTS: "1")."""
+    return [s for s in job.get("steps") or [] if isinstance(s, dict) and (s.get("env") or {}).get(livemods.LAB) == "1"]
+
+
+def _lab_shared(step: dict) -> bool:
+    """A step compared across lab jobs: it has a name, it is not the live step, and it does not upload an artifact
+    (the capture upload names a per-job artifact, so it is allowed to differ between jobs)."""
+    if not isinstance(step, dict) or "name" not in step or (step.get("env") or {}).get(livemods.LAB) == "1":
+        return False
+    return "upload-artifact" not in str(step.get("uses", ""))
+
+
+def _check_lab_drift(errors: list[str], lab: dict, name: str, job: dict) -> None:
+    """Every named step the lab-N job `job` shares with `lab` is identical to it, so a change to a shared step (a
+    capture flag, the lab down profiles) cannot reach one lab job and miss another."""
+    root = {s["name"]: s for s in lab.get("steps") or [] if _lab_shared(s)}
+    for s in job.get("steps") or []:
+        if _lab_shared(s) and s["name"] in root and s != root[s["name"]]:
+            errors.append(f"{CI}: the {name} job's step {s['name']!r} differs from the lab job's step of the same"
+                          " name; a step two lab jobs share must be identical so a change reaches both")
+
+
+def _check_lab_capture(errors: list[str], name: str, job: dict) -> None:
+    """A lab job starts the capture witness before its live tests, stops it afterwards whatever they did, and takes
+    the lab down, so no lab job runs the live tests without the witness around them."""
+    steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+
+    def named(prefix: str) -> list[dict]:
+        return [s for s in steps if str(s.get("name", "")).startswith(prefix)]
+
+    if not named("Start the capture witness"):
+        errors.append(f"{CI}: the {name} job has no capture start step; a lab job starts the witness before its live tests")
+    stops = named("Stop the capture witness")
+    if not stops:
+        errors.append(f"{CI}: the {name} job has no capture stop step; a lab job stops the witness after its live tests")
+    elif not any(s.get("if") == "always()" for s in stops):
+        errors.append(f"{CI}: the {name} job's capture stop step must run with if: always() so it stops the witness whatever the live tests did")
+    if not named("Take the lab down"):
+        errors.append(f"{CI}: the {name} job has no lab down step; a lab job takes the lab down after its tests")
 
 
 def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """The CI lab job's live test step names every tracked test module with a KNIGHT_LAB_TESTS marker, and no other.
+    """Every tracked test module with a KNIGHT_LAB_TESTS marker is on exactly one lab job's live test step, no lab
+    list names a module that is not live, each live step prints its modules' seconds, and a step two lab jobs share
+    is identical in both.
 
-    A live module left off the list never runs in CI, so its tests would pass review without ever reaching the lab.
+    A live module on no lab job's list never runs in CI, so its tests would pass review without reaching a lab; a
+    module on two lab jobs runs twice; and a capture or lab down step that reached one lab job but not another would
+    leave that job's live tests unwitnessed.
     """
     source = tree or facts.Tree(ROOT)
     names = source.names()
@@ -1247,18 +1298,41 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
     except facts.FactError as exc:
         errors.append(str(exc))
         return
-    lab = (ci.get("jobs") or {}).get("lab") or {}
-    steps = [s for s in lab.get("steps") or [] if isinstance(s, dict) and (s.get("env") or {}).get(livemods.LAB) == "1"]
-    if len(steps) != 1:
-        errors.append(f"{CI}: the lab job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
+    jobs = {n: j for n, j in (ci.get("jobs") or {}).items()
+            if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)}
+    if not jobs:
+        errors.append(f"{CI}: no job named lab or lab-<n> runs the live tests")
         return
-    listed = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
+    before = len(errors)
+    listed_by_job: dict[str, set[str]] = {}
+    for name in sorted(jobs):
+        steps = _lab_live_steps(jobs[name])
+        if len(steps) != 1:
+            errors.append(f"{CI}: the {name} job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
+            continue
+        if (steps[0].get("env") or {}).get(LAB_SHARD_COUNT) != "1":
+            errors.append(f"{CI}: the {name} job's live test step must set {LAB_SHARD_COUNT}: \"1\" in its env so it prints each module's seconds")
+        listed_by_job[name] = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
+    if len(errors) > before:
+        return
     live = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")
             and livemods.live_markers(ast.parse(source.read(n), filename=n))}
-    for n in sorted(live - listed):
-        errors.append(f"{n}: holds a {livemods.LAB} marker but the lab job's live test step in {CI} does not run it; add it to that list")
-    for n in sorted(listed - live):
-        errors.append(f"{CI}: the lab job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
+    union = set().union(*listed_by_job.values()) if listed_by_job else set()
+    for n in sorted(live - union):
+        errors.append(f"{n}: holds a {livemods.LAB} marker but no lab job's live test step in {CI} runs it; add it to one lab job's list")
+    for n in sorted(live & union):
+        on = sorted(name for name, listed in listed_by_job.items() if n in listed)
+        if len(on) > 1:
+            errors.append(f"{n}: holds a {livemods.LAB} marker and is on more than one lab job's live test step in {CI}"
+                          f" ({' and '.join(on)}); a live module is on exactly one list")
+    for name in sorted(listed_by_job):
+        for n in sorted(listed_by_job[name] - live):
+            errors.append(f"{CI}: the {name} job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
+    root = jobs.get("lab")
+    for name in sorted(jobs):
+        _check_lab_capture(errors, name, jobs[name])
+        if name != "lab" and root is not None:
+            _check_lab_drift(errors, root, name, jobs[name])
 
 
 # Work stealing evens the workers out when a module runs long, and --durations=30 prints the slowest tests from the
