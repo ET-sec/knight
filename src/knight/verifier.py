@@ -141,7 +141,11 @@ def refusal(engagement: str) -> str | None:
 
 
 def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], list[tuple[dict[str, Any], str]]]:
-    """The requests to replay, one group per distinct request, and each candidate that is not replayed with the reason."""
+    """The requests to replay, one group per distinct request, and each candidate that is not replayed with the reason.
+
+    A lane that gives its row a `replayable` hook must give its findings the web location fields (scheme, host, port,
+    method and path, and the param `_append` also reads) that this grouping, `_append` and `Group` read, or route those
+    reads through its row first."""
     candidates = [f for f in findings.collect(engagement) if f["status"] == "candidate"]
     if only:
         ids = {f["id"] for f in candidates}

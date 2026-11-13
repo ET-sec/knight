@@ -9,7 +9,9 @@ the key and the head, and returns a `knight.metrics/1` document. `compute`
 is the thin reader in front of it: it reads `findings.collect`, as
 `report.sign` reads it for the report renderer it is given, and
 `graph.build` at the head it is given, and the `finding_rejected` entries up
-to it, and writes nothing to the chain. `render` gives the document's
+to it, and writes nothing to the chain. The key is a ZAP answer key, so
+`compute` refuses, naming the lane, an engagement that holds a finding of
+any lane but web. `render` gives the document's
 canonical bytes: JSON with sorted keys, a two-space indent and a trailing
 newline, holding whole numbers and text only.
 
@@ -41,7 +43,7 @@ from typing import Any
 
 import yaml
 
-from knight import findings, graph, records, report
+from knight import findings, graph, records, report, sarif
 from knight.naming import GraphError
 
 SCHEMA = "knight.metrics/1"
@@ -235,6 +237,12 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc
+    # The scorer reads a web finding's ZAP rule id and port against a ZAP answer key; a finding of any other lane has
+    # neither, so it is refused by lane here, before score reads any field of it (sarif.WEB_LANE, as knight ci does).
+    other = sorted({repr(f.get("lane")) for f in found if f.get("lane") != sarif.WEB_LANE})
+    if other:
+        raise MetricsError(f"the metrics of {engagement} score only findings of lane {sarif.WEB_LANE!r} against the ZAP answer key, "
+                           f"and the engagement holds findings of lane {', '.join(other)}")
     if head is None or built["chain_head"] != head:
         raise MetricsError(f"the findings and the graph of {engagement} were not read at one chain head")
     rejected = {e["data"]["finding"] for e in entries

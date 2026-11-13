@@ -359,3 +359,29 @@ def test_compute_reads_a_drop_a_later_scan_reported_again_as_the_renderer_it_is_
                        "candidate": sum(g["status"] not in ("verified", "dropped") for g in found)}
     if renderer == report.RENDERER:
         assert metrics.compute(ENGAGEMENT, key, at) == metrics.compute(ENGAGEMENT, key, at, renderer=renderer)
+
+
+# --- The metrics score a web finding against the ZAP answer key, and refuse a finding of any other lane by name ---
+
+
+def test_compute_refuses_a_finding_of_another_lane_by_name_before_it_reads_a_web_field(home, monkeypatch):  # noqa: F811 - a fixture
+    from test_findings import ENGAGEMENT, scan
+
+    scan()
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    key = metrics.load_key(_key_path())
+    assert metrics.compute(ENGAGEMENT, key, at)["findings"]["candidate"] > 0
+    collect = findings.collect
+
+    def relaned(*args, **kwargs):
+        # The last finding as a lane no row can ever hold would give it: none of the ZAP rule id and port a web finding has.
+        found = collect(*args, **kwargs)
+        found[-1]["lane"] = "no-such-lane"
+        del found[-1]["standards"]["zap_plugin_id"], found[-1]["location"]["port"]
+        return found
+
+    monkeypatch.setattr(findings, "collect", relaned)
+    with pytest.raises(metrics.MetricsError) as err:
+        metrics.compute(ENGAGEMENT, key, at)
+    assert str(err.value) == (f"the metrics of {ENGAGEMENT} score only findings of lane 'web' against the ZAP answer key, "
+                              "and the engagement holds findings of lane 'no-such-lane'")
