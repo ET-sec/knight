@@ -1209,19 +1209,26 @@ def test_ranks_five_to_seven_start_while_ranks_two_to_four_wait_for_host_a(monke
     no worker is ever held on A's slot."""
     kf.scheduler_slots(4)
     starts = stub(monkeypatch, Gated(gated=("a.lab.test",)))
-    batch = [call("a.lab.test", rank=n) for n in range(1, 5)] + [call(f"o{n}.lab.test", rank=n) for n in range(5, 13)]
+    # The rows go in out of rank order, so only the scheduler's rank can put rank 1 and ranks 5 to 7 first.
+    order = [9, 3, 12, 6, 1, 10, 4, 7, 2, 11, 5, 8]
+    batch = [call("a.lab.test" if n < 5 else f"o{n}.lab.test", rank=n) for n in order]
     with kf.running() as daemon:
-        admitted = submitted(signed, batch, workers=4, per_target=1)["admitted"]
+        # Eight workers, more than the four slots, so the slots are what holds the run to four at once.
+        ids = dict(zip(order, submitted(signed, batch, workers=8, per_target=1)["admitted"], strict=True))
+        ranked = [ids[n] for n in range(1, 13)]
         wait_for(lambda: daemon.commit.counts(ENG)["done"] == 8, what="ranks 5 to 12 while A is held")
         rows = by_id(stored())
-        assert [rows[i].state for i in admitted] == ["leased"] + ["queued"] * 3 + ["done"] * 8
-        assert [rows[i].lease_count for i in admitted[1:4]] == [0, 0, 0]
-        assert starts.in_flight() == [admitted[0]]
+        assert [rows[i].state for i in ranked] == ["leased"] + ["queued"] * 3 + ["done"] * 8
+        assert [rows[i].lease_count for i in ranked[1:4]] == [0, 0, 0]
+        assert starts.in_flight() == [ranked[0]]
         starts.open()
         wait_for(finished(daemon, 12), what="ranks 2 to 4 once A is free")
-    # Rank 1 and ranks 5, 6 and 7 start in the first tick, four workers at once; A's other calls wait to the end.
-    assert set(starts.ids()[:4]) == {admitted[0], admitted[4], admitted[5], admitted[6]}
-    assert starts.ids()[-3:] == admitted[1:4]
+    # Rank 1 and ranks 5, 6 and 7 are the scheduler's first tick, as the chain records it: the order the workers reach
+    # the stub in is the box's, not the scheduler's (flakes.md). A's other calls wait to the end.
+    dispatched = [e["data"] for e in audit.entries(ENG) if e["kind"] == commitsvc.SCHED and e["data"].get("op") == "dispatch"]
+    first = min(d["tick"] for d in dispatched)
+    assert {d["call_id"] for d in dispatched if d["tick"] == first} == {ranked[0], ranked[4], ranked[5], ranked[6]}
+    assert starts.ids()[-3:] == ranked[1:4]
     assert starts.peak <= 4
 
 
