@@ -6,6 +6,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 
 | If you have | Read |
 |-------------|------|
+| A first lab scan to run | The [quickstart](quickstart.md): install, sign the lab scope, install the anchor and the tools, then scan the bundled lab and read the results |
 | 5 minutes | [How Knight decides](how-knight-decides.md), then the policy gate rows of the [threat model](threat-model.md), where each row names the test that proves it |
 | 30 minutes | The [diagrams](diagrams/README.md) 01 to 04, [architecture](architecture.md) sections 1 to 4, then the [decision records](decisions/README.md) |
 | A lane in mind | The [tool page](tools/README.md) for that lane, then the [threat pages](threats/README.md) for the attacks it tests |
@@ -22,6 +23,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 
 | Document | Contents |
 |----------|----------|
+| [quickstart.md](quickstart.md) | From install to the first scan of the bundled lab: every command in order, the anchor's sudo step, the tools install, a dry run before the scan, a read of the results, and the forms a continuous integration job runs in place of three steps |
 | [roadmap.md](roadmap.md) | Milestones, exit tests, quality system, engagement kit |
 | [how-knight-decides.md](how-knight-decides.md) | Which decisions are code, formula, model or person; the priority formula |
 | [architecture.md](architecture.md) | Components, trust layers, scope and authorization, approvals, lanes, data, telemetry |

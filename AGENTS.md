@@ -73,7 +73,7 @@ A new live test runs under an engagement id of its own, from `livelab.engagement
 | `KNIGHT_LIVE_DNS=1` | Public resolvers on the internet (`tests/test_doh_live.py`) | The maintainer, by hand; never an agent |
 | `KNIGHT_REAL_ANCHOR_TESTS=1` | The real root-owned anchor, `/etc/knight/anchor.toml`, which the same CI step installs first with the runner's sudo (`tests/test_anchor_real.py`) | CI's `policy` job only; never on a workstation, and never an agent |
 
-CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` over the files listed in [.github/workflows/ci.yml](.github/workflows/ci.yml), then `tests/test_runsc.py` with `KNIGHT_RUNSC_TESTS=1`, then takes the lab down. A new `KNIGHT_LAB_TESTS` file goes on that list. A live session holds one lab lock ([tests/livelab.py](tests/livelab.py)), so two sessions take turns; every live test runs under an engagement id of its own, and the test that takes the lab down runs last.
+CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` over the files listed in [.github/workflows/ci.yml](.github/workflows/ci.yml), then `tests/test_runsc.py` with `KNIGHT_RUNSC_TESTS=1`, then the quickstart guide's commands as `scripts/quickstart.py --ci` prints them, then takes the lab down. A new `KNIGHT_LAB_TESTS` file goes on that list. A live session holds one lab lock ([tests/livelab.py](tests/livelab.py)), so two sessions take turns; every live test runs under an engagement id of its own, and the test that takes the lab down runs last.
 
 ## Commits and pull requests
 

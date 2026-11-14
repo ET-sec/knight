@@ -273,6 +273,7 @@ jobs:
           tests/test_broker.py
           tests/test_callback.py
           tests/test_check_images_arch.py
+          tests/test_check_quickstart.py
           tests/test_check_repo_authorization.py
           tests/test_check_repo_knightd.py
           tests/test_check_repo_parsers.py
@@ -357,7 +358,7 @@ jobs:
           [[ "$COLLECTED_UNIT_2" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-2 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_3" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-3 published no count of the tests it ran"; exit 1; }
           total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2 + COLLECTED_UNIT_3))
-          test "$total" -ge 11026 || { echo "the shards ran $total tests between them, fewer than the floor of 11026 in scripts/ci-floor.toml"; exit 1; }
+          test "$total" -ge 11220 || { echo "the shards ran $total tests between them, fewer than the floor of 11220 in scripts/ci-floor.toml"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -425,6 +426,14 @@ jobs:
           elapsed=$(( $(date +%s) - start ))
           echo "knight demo finished $elapsed seconds after the clock step"
           test "$elapsed" -le 900 || { echo "knight demo finished $elapsed seconds after the clock step, past the exit text's 900 seconds"; exit 1; }
+      # scripts/check_quickstart.py reads every command of the quickstart and quickstart-ci blocks of docs/quickstart.md
+      # and parses each knight command with this checkout's own parser, running none of them. It imports knight.cli,
+      # so it runs after the pip install of requirements-dev.txt, and after the knight demo step, so the demo's count
+      # from its clock step does not include it.
+      - name: Every command of the quickstart guide is one Knight's parser takes, with the lab its only target, and none runs
+        env:
+          PYTHONPATH: src
+        run: python scripts/check_quickstart.py
       # Semgrep pulls in packages the test environment should not carry, so it gets an environment of its own.
       - name: Install Semgrep in an environment of its own (version and hashes pinned)
         run: |
@@ -491,7 +500,8 @@ jobs:
       # The CI runner marker (src/knight/ci.py marker_path), written as root before anything installs: the one lock
       # hash knight tools install --accept-lock may consent to on this runner, read with knight tools lock-hash, the
       # hash the consent screen shows. The live tests below install through a stand-in marker of their own
-      # (tests/livelab.py installed_tools), so no step in this job runs knight tools install.
+      # (tests/livelab.py installed_tools). The one step in this job that runs knight tools install is the quickstart
+      # step after every live test, through the guide's CI form, --accept-lock with this hash.
       - name: Write the CI runner marker as root, holding this checkout's lock hash
         shell: bash
         env:
@@ -635,6 +645,38 @@ jobs:
           PYTHONPATH: src
           KNIGHT_RUNSC_TESTS: "1"
         run: python -m pytest -q -rs tests/test_runsc.py
+      # The commands of docs/quickstart.md as python scripts/quickstart.py --ci prints them, run under bash -euo
+      # pipefail from a fresh Knight home through the first lab scan, knight assets, knight graph, knight audit verify
+      # and knight lab down; the step fails on the first command that exits nonzero, and unless the scan printed done
+      # and knight audit verify printed an intact chain. It runs after every live test, since the anchor the guide
+      # installs stays on the runner and pins this Knight home. The guide's CI forms stand in for three of its steps:
+      # this job installs Knight's dependencies by hash and not Knight itself, so the knight command on the path is a
+      # two line launcher for python -m knight.cli, and the install's CI form puts src on PYTHONPATH for it; the anchor
+      # goes in with admin mode off; and --accept-lock consents to the lock hash the marker step above wrote. The step
+      # sets no KNIGHT_LAB_TESTS, so the live test step stays the job's one, and it reads no secret. It reads no event
+      # either: CI mode refuses a fork's change (src/knight/ci.py event_refusal), so on a fork's pull request
+      # --accept-lock refuses and this step fails the lab check; it is never skipped.
+      # This job needs no other, so the step runs scripts/check_quickstart.py first and fails on a guide it refuses
+      # before the script is written or run.
+      - name: The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src python scripts/check_quickstart.py
+          work="$(mktemp -d)"
+          export KNIGHT_HOME="$work/home"
+          mkdir "$work/bin"
+          printf '#!/bin/sh\nexec %s -m knight.cli "$@"\n' "$(command -v python)" > "$work/bin/knight"
+          chmod 0755 "$work/bin/knight"
+          export PATH="$work/bin:$PATH"
+          python scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"
+          cat "$work/quickstart.sh"
+          start=$(date +%s)
+          code=0
+          bash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?
+          echo "the quickstart script exited ${code} after $(( $(date +%s) - start )) seconds"
+          test "$code" -eq 0
+          grep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }
+          grep -Eq '^chain intact: [1-9][0-9]* entries$' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans

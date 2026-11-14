@@ -64,6 +64,8 @@ Read [how Knight decides](docs/how-knight-decides.md) for which choices are code
 
 ## Install
 
+The [quickstart guide](docs/quickstart.md) puts the steps of this section in order, from the install to a first scan of the bundled lab and a read of its results; the paragraphs below explain each one.
+
 Knight is not on the Python Package Index yet; it will be published there as `knightsec`, because `knight` is taken. From a clone, with Python 3.11<!--fact:python_min--> or later:
 
 ```sh
@@ -182,7 +184,7 @@ It refuses an output folder that is not empty, and it refuses to run on a machin
 
 ## Documents
 
-Start with the [documentation index](docs/README.md). The short path: [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md). For a governance, risk and compliance (GRC) review, read the [GRC overview](docs/grc.md): roles, the risk register, the control catalog and where the evidence for each control lives.
+Start with the [documentation index](docs/README.md). The short path: [quickstart](docs/quickstart.md), [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md). For a governance, risk and compliance (GRC) review, read the [GRC overview](docs/grc.md): roles, the risk register, the control catalog and where the evidence for each control lives.
 
 ## Responsible use
 
