@@ -280,6 +280,7 @@ jobs:
           tests/test_check_repo_supply.py
           tests/test_check_repo_workflow_audit.py
           tests/test_cli_sched.py
+          tests/test_conftest_umask.py
           tests/test_consult.py
           tests/test_container.py
           tests/test_deadman.py
