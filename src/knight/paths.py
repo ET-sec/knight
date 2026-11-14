@@ -39,13 +39,57 @@ SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 F_FULLFSYNC = 51
 
 
+class HomeError(anchor.AnchorError):
+    """KNIGHT_HOME names no folder Knight can use: a value that is not an absolute path. An AnchorError, so every
+    command that refuses an unsafe home already refuses this one in its own words."""
+
+
+# How much of a KNIGHT_HOME value a refusal echoes, so a very long value cannot flood the terminal.
+SHOWN = 80
+
+
+def default_home() -> Path:
+    """`.knight` in the user's home folder: the Knight home when KNIGHT_HOME is unset."""
+    return Path.home() / ".knight"
+
+
+def home_problem() -> str | None:
+    """Why KNIGHT_HOME names no folder Knight can use, or None: a value that is not an absolute path, an empty one
+    included. Such a home would depend on the folder a command runs in, and the gate runs OPA from a temporary
+    folder, where a relative path names nothing. It is never resolved against the working folder."""
+    named = os.environ.get("KNIGHT_HOME")
+    if named is None or os.path.isabs(named):
+        return None
+    shown = named if len(named) <= SHOWN else named[:SHOWN] + "..."
+    return (f"KNIGHT_HOME is {shown!r}, which is not an absolute path; Knight never reads its home against the folder a "
+            "command runs in, so set KNIGHT_HOME to an absolute path, or unset it for ~/.knight")
+
+
 def named_home() -> Path:
     """The folder the environment names as the Knight home, KNIGHT_HOME or `.knight` in the user's home folder, read without the anchor.
 
     Only `home`, which holds it to the anchor, and `knight anchor check` and `init`, which show it beside what the
-    anchor pins, read it; every folder Knight keeps state in comes from `home`.
+    anchor pins, read it; every folder Knight keeps state in comes from `home`. A KNIGHT_HOME that is not an absolute
+    path, an empty one included, raises HomeError (`home_problem`).
     """
-    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+    problem = home_problem()
+    if problem is not None:
+        raise HomeError(problem)
+    named = os.environ.get("KNIGHT_HOME")
+    return default_home() if named is None else Path(named)
+
+
+def home_fallback() -> Path | None:
+    """The folder a non-strict read uses because KNIGHT_HOME is not an absolute path and no anchor that can be trusted
+    pins one: `default_home`. None when the variable is usable, or when a trusted anchor pins the state folder.
+    The kill switch reports a halt made there as incomplete (cli.py `_halt`)."""
+    if home_problem() is None:
+        return None
+    try:
+        found = anchor.load()
+    except anchor.AnchorError:
+        return default_home()
+    return default_home() if found is None else None
 
 
 def home_env(home: Path) -> dict[str, str]:
@@ -62,16 +106,21 @@ def home(strict: bool = True) -> Path:
     anchor cannot be trusted, so a halt never waits on the anchor and never raises because of it. audit.py `halt` and
     its sweep ask that way, and so does daemons.py `config_path` for every caller, since the sweep shares it: each
     command that reads the docker settings (knight run, knight lab, image builds, the doctor rows) reads them from
-    the pinned folder and never raises here.
+    the pinned folder and never raises here. A KNIGHT_HOME that is not an absolute path raises HomeError when
+    strict; not strict, it gives the pinned folder of a trusted anchor, or `default_home` with none (`home_fallback`).
     """
-    named = named_home()
+    # Strict, a KNIGHT_HOME that is not absolute raises HomeError here. Not strict, it names no folder: the halt then
+    # takes the pinned folder from a trusted anchor, or default_home (home_fallback), and never raises.
+    named = named_home() if strict or home_problem() is None else None
     try:
         found = anchor.load()
     except anchor.AnchorError:
         if strict:
             raise
-        return named
-    if found is None or anchor.same_path(named, found.state):
+        return default_home() if named is None else named
+    if found is None:
+        return default_home() if named is None else named
+    if named is not None and anchor.same_path(named, found.state):
         return named
     if strict:
         raise anchor.AnchorError(f"the Knight home {named} is not the state folder the anchor pins: {found.path} pins {found.state}; "

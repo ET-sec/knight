@@ -1216,11 +1216,18 @@ def _authorize_callback(args: argparse.Namespace) -> int:
 
 
 def _halt(args: argparse.Namespace) -> int:
+    # A KNIGHT_HOME that is not an absolute path never stops the halt: with no anchor that can be trusted it halts in
+    # ~/.knight, and says that an engagement kept in another home is not halted yet.
+    fallback = paths.home_fallback()
     doc = audit.halt(args.engagement, args.reason, getpass.getuser())
     print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers")
-    if doc["incomplete"]:
+    incomplete = list(doc["incomplete"])
+    if fallback is not None:
+        incomplete.append(f"KNIGHT_HOME is not an absolute path, so this halt used {fallback}; an engagement kept in another "
+                          "Knight home is not halted until KNIGHT_HOME names that home as an absolute path and knight halt runs again")
+    if incomplete:
         # Exit 1 says Knight cannot vouch that everything stopped, or, when the halt file could not be written, that new calls are refused.
-        for why in doc["incomplete"]:
+        for why in incomplete:
             print(f"INCOMPLETE: {t(why)}", file=sys.stderr)
         if doc.get("halt_file") is False:
             print("New calls are NOT refused: the halt file could not be written. Free space where Knight keeps its halt files, then run knight halt again.", file=sys.stderr)
@@ -3792,6 +3799,13 @@ def main(argv: list[str] | None = None) -> int:
     # One passphrase source for the whole command, read once from its descriptor when it names one.
     records.passphrase_from(getattr(args, "passphrase_fd", None))
     try:
+        # A KNIGHT_HOME that is not an absolute path is refused here for every command but the kill switch, before any
+        # of them reads a setting or state through it (daemons.config_path included). The halt still halts: in the
+        # pinned folder of a trusted anchor, or in ~/.knight, which _halt reports (paths.py home_fallback).
+        if args.command != "halt":
+            problem = paths.home_problem()
+            if problem is not None:
+                raise paths.HomeError(problem)
         # knight demo refuses an anchored machine in its own fixed words before the edition check reads the home,
         # whose refusal there would name the pinned folder and tell the reader to point the Knight home at it.
         if args.command == "demo":
