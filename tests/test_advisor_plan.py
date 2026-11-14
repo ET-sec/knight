@@ -975,3 +975,75 @@ def test_checking_an_advised_plan_reads_its_reply_again_without_a_model_client(t
     check = f"from knight import cli\nassert cli.main(['plan', '--check', {str(path)!r}, '--pub', {str(keys[1])!r}]) == 0"
     # advisor.py parses the recorded reply again; nothing that could reach a model is loaded.
     assert model_clients_after(check) == "['knight.advisor']"
+
+
+# D2, option B (owner, 2026-11-14): a clean provider error at a status Anthropic bills nothing for counts no tokens
+# and no dollars; it still counts as a call. A 5xx may have run, and counts at its worst case. Before this change both
+# counted at the bound (the live run of 2026-11-14 counted $0.0311 and $0.0622 for two unbilled 400s).
+PRICED = {**SONNET, "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}
+
+
+@needs_opa
+def test_a_clean_unbilled_error_counts_nothing_but_the_call_itself(tmp_path, keys):
+    sweep()
+    error = {"type": "error", "error": {"type": "invalid_request_error", "message": "stand-in words"}, "request_id": "req_011CStandIn"}
+    doc = make(tmp_path, keys, Fake((400, error)), config=PRICED, environ=KEY, **ALLOW, limits={"model_calls_max": 1, "model_usd_max": 1})
+    rec = doc["recorded"]["advisor"]
+    assert (rec["status"], rec["usage"], rec["usd"]) == ("error", {"input_tokens": 0, "output_tokens": 0, "counted": "unbilled"}, "0.000000")
+    assert rec["warnings"] == [] and "(unbilled), $0.000000" in "\n".join(advisor.lines(rec))
+    (reply,) = [e for e in audit.read("lab-001") if e["kind"] == consult.REPLY]
+    assert (reply["data"]["counted"], reply["data"]["input_tokens"], reply["data"]["output_tokens"], reply["data"]["usd"]) == ("unbilled", 0, 0, "0.000000")
+    assert plan.check(doc, keys[1]) == []
+    # Every request sent counts toward model_calls_max, errors included.
+    fake = Fake()
+    later = make(tmp_path, keys, fake, config=PRICED, environ=KEY, **ALLOW, limits={"model_calls_max": 1, "model_usd_max": 1})
+    assert fake.calls == [] and later["recorded"]["advisor"]["reason"].startswith("model_calls_max 1 is used up")
+
+
+UNBILLED_400 = {"type": "error", "error": {"type": "invalid_request_error", "message": "stand-in words"}, "request_id": "req_011CStandIn"}
+
+
+@needs_opa
+@pytest.mark.parametrize("cap", ["model_usd_max", "tokens_max"])
+def test_a_later_plan_sees_an_unbilled_call_as_spending_nothing(tmp_path, keys, cap):
+    # A cap above one call's worst case and below two. Were the unbilled call
+    # counted at its worst case, the later plan would be refused; it calls.
+    sweep()
+    make(tmp_path, keys, Fake((400, UNBILLED_400)), config=PRICED, environ=KEY, **ALLOW, limits={"model_usd_max": 1})
+    (call,) = [e for e in audit.read("lab-001") if e["kind"] == consult.CALL]
+    worst = call["data"]["worst"]
+    limit = (float(worst["usd"]) * 1.5) if cap == "model_usd_max" else int((worst["input_tokens"] + worst["output_tokens"]) * 1.5)
+    fake = Fake((200, anthropic_reply('{"proposals": []}')))
+    later = make(tmp_path, keys, fake, config=PRICED, environ=KEY, **ALLOW, limits={cap: limit})
+    assert len(fake.calls) == 1 and later["recorded"]["advisor"]["status"] == "answered"
+
+
+@needs_opa
+def test_an_unbilled_call_still_counts_in_the_request_window(tmp_path, keys):
+    # Tests Low 3.
+    sweep()
+    make(tmp_path, keys, Fake((400, UNBILLED_400)), config=PRICED, environ=KEY, **ALLOW, limits={"model_usd_max": 1})
+    fake = Fake()
+    later = make(tmp_path, keys, fake, config=PRICED, environ=KEY, **ALLOW, limits={"model_requests_per_window": {"requests": 1, "window": "1h"}})
+    assert fake.calls == [] and later["recorded"]["advisor"]["reason"].startswith("model_requests_per_window 1 per 1h is used up")
+
+
+@needs_opa
+@pytest.mark.parametrize(
+    "failure",
+    [
+        (529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+        (400, b"<html>Bad Request</html>"),
+        (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "Output blocked by content filtering policy"}}),
+        providers.ProviderError("timeout", "the provider did not answer within 120 seconds"),
+    ],
+)
+def test_a_failure_that_may_have_run_counts_at_its_worst_case(tmp_path, keys, failure):
+    # A 5xx, a body that is not Anthropic's, a blocked output and a transport failure, each at consult level.
+    sweep()
+    doc = make(tmp_path, keys, Fake(failure), config=PRICED, environ=KEY, **ALLOW, limits={"model_usd_max": 1})
+    rec = doc["recorded"]["advisor"]
+    (call,) = [e for e in audit.read("lab-001") if e["kind"] == consult.CALL]
+    worst = call["data"]["worst"]
+    assert rec["usage"] == {"input_tokens": worst["input_tokens"], "output_tokens": worst["output_tokens"], "counted": "bound"}
+    assert rec["usd"] == worst["usd"] != "0.000000"

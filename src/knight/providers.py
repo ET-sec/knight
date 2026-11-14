@@ -88,6 +88,25 @@ ANTHROPIC_MODELS: Mapping[str, AnthropicShape] = MappingProxyType(
 # The one stop reason whose reply is read as an answer. `refusal` is a refusal; every other stop, `max_tokens` above
 # all, is a failed call in fixed words, so a reply cut off by its token cap is never read as a short plan.
 ANSWERED_STOP = "end_turn"
+# The statuses at which Anthropic refuses a request before any model work and bills nothing, each with the error type
+# its documentation gives for it. A reply at one of them counts no tokens and no dollars, but only with Anthropic's own
+# error body ({"type": "error", "error": {"type": ..., "message": ...}}) naming that same type. Any other status, a 5xx
+# above all, any other type, and any body that does not parse that way may have run, and is counted at its worst case.
+# This is an allow list: a status is added here only from the provider's documentation (owner's choice B for D2,
+# 2026-11-14).
+ANTHROPIC_UNBILLED: Mapping[int, str] = MappingProxyType(
+    {
+        400: "invalid_request_error",
+        401: "authentication_error",
+        403: "permission_error",
+        404: "not_found_error",
+        413: "request_too_large",
+        429: "rate_limit_error",
+    }
+)
+# A 400 that says the output was blocked comes after model work: Anthropic's output content filter answers with it once
+# the model has written. It is never unbilled.
+OUTPUT_BLOCKED = "output blocked"
 # A provider's error text is shown, cleaned and cut to this length.
 MESSAGE_MAX = 300
 
@@ -115,6 +134,10 @@ class Reply:
     output_tokens: int | None = None
     error: str | None = None
     notes: list[str] = field(default_factory=list)
+    # True only for an error the provider billed nothing for: a status in its unbilled allow list with the
+    # provider's own error body naming that status's error type, and not a blocked output (ANTHROPIC_UNBILLED).
+    # consult counts such a call at no tokens and no dollars.
+    unbilled: bool = False
 
 
 def _read(resp: Any, deadline: float, sock: socket.socket | None = None) -> bytes:
@@ -234,16 +257,24 @@ def _count(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _failed(status: int, raw: bytes) -> Reply:
+def _failed(status: int, raw: bytes, unbilled: Mapping[int, str] = MappingProxyType({})) -> Reply:
+    """An error reply, named by its status and the provider's error type and message. It is unbilled only when its
+    status is in `unbilled`, its body is the provider's own error shape with a text message, its error type is the one
+    `unbilled` gives for that status, and its message does not say the output was blocked."""
     doc = _json(raw)
     detail = ""
+    clean = False
     if isinstance(doc, dict):
         err = doc.get("error")
         if isinstance(err, dict):
             detail = ": ".join(_shown(err.get(k)) for k in ("type", "message") if err.get(k))
+            clean = doc.get("type") == "error" and isinstance(err.get("type"), str) and bool(err["type"]) and isinstance(err.get("message"), str)
         elif isinstance(err, str):
             detail = _shown(err)
-    return Reply(status="error", error=f"HTTP {status}" + (f": {detail}" if detail else ""))
+    if clean and isinstance(doc, dict):
+        err = doc["error"]
+        clean = err["type"] == unbilled.get(status) and OUTPUT_BLOCKED not in err["message"].lower()
+    return Reply(status="error", error=f"HTTP {status}" + (f": {detail}" if detail else ""), unbilled=clean and status in unbilled)
 
 
 # --- Ollama -----------------------------------------------------------------------
@@ -343,7 +374,7 @@ def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: i
     except ProviderError as exc:
         return Reply(status="error", error=f"{exc.kind}: {exc}")
     if status != 200:
-        return _failed(status, raw)
+        return _failed(status, raw, ANTHROPIC_UNBILLED)
     doc = _json(raw)
     if not isinstance(doc, dict) or not isinstance(doc.get("content"), list):
         return Reply(status="error", error="malformed: Anthropic's reply holds no content list")

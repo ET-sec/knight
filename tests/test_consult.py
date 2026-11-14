@@ -468,11 +468,94 @@ def test_the_refusal_the_live_api_returned_is_a_refusal_counted_from_its_usage_a
 
 @pytest.mark.parametrize(("model", "status", "kind", "message"), LIVE_ERRORS)
 def test_an_error_the_live_api_returned_is_named_as_it_came(model, status, kind, message):
-    fake = Recorder((status, {"type": "error", "error": {"type": kind, "message": message}}))
+    # The real body carries a request id at the top level (Anthropic's error documentation); a stand-in one here.
+    fake = Recorder((status, {"type": "error", "error": {"type": kind, "message": message}, "request_id": "req_011CStandIn"}))
     reply = providers.anthropic_messages(model, MESSAGES, 1024, 60, "sk-ant-api03-not-a-real-key", fake)
     assert (reply.status, reply.error) == ("error", f"HTTP {status}: {kind}: {message}")
     assert (reply.model, reply.input_tokens, reply.output_tokens, reply.text) == (None, None, None, None)
     assert "not-a-real-key" not in reply.error and len(fake.calls) == 1
+    # All three are statuses Anthropic bills nothing for, with its own error body (D2, option B).
+    assert reply.unbilled is True
+
+
+# D2, option B (owner, 2026-11-14): an error is unbilled only at a status on the allow list and with Anthropic's own
+# error body. Everything else may have run, and stays counted at its worst case.
+CLEAN = {"type": "error", "error": {"type": "invalid_request_error", "message": "stand-in words"}, "request_id": "req_011CStandIn"}
+
+
+def clean(status, message="stand-in words", **extra):
+    """Anthropic's own error body for `status`, with the error type its documentation gives and a request id."""
+    return {"type": "error", "error": {"type": providers.ANTHROPIC_UNBILLED[status], "message": message, **extra}, "request_id": "req_011CStandIn"}
+
+
+def test_the_unbilled_statuses_are_the_documented_refusals_and_nothing_else():
+    assert dict(providers.ANTHROPIC_UNBILLED) == {
+        400: "invalid_request_error",
+        401: "authentication_error",
+        403: "permission_error",
+        404: "not_found_error",
+        413: "request_too_large",
+        429: "rate_limit_error",
+    }
+
+
+@pytest.mark.parametrize("status", sorted(providers.ANTHROPIC_UNBILLED))
+def test_a_clean_error_at_an_unbilled_status_is_unbilled(status):
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((status, clean(status))))
+    assert (reply.status, reply.unbilled) == ("error", True)
+
+
+@pytest.mark.parametrize("body", [clean(400, extra="a field the API may add"), clean(400, message="")])
+def test_an_extra_field_or_an_empty_message_does_not_stop_a_clean_error_being_unbilled(body):
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((400, body)))
+    assert (reply.status, reply.unbilled) == ("error", True)
+
+
+@pytest.mark.parametrize("status, kind", [(401, "invalid_request_error"), (400, "authentication_error"), (429, "overloaded_error"), (404, "api_error")])
+def test_an_error_type_that_is_not_the_one_for_its_status_is_not_unbilled(status, kind):
+    body = {"type": "error", "error": {"type": kind, "message": "stand-in words"}}
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((status, body)))
+    assert (reply.status, reply.unbilled) == ("error", False)
+
+
+@pytest.mark.parametrize("message", ["Output blocked by content filtering policy", "output blocked by content filtering policy", "The output blocked: policy"])
+def test_a_400_that_says_the_output_was_blocked_came_after_model_work_and_is_not_unbilled(message):
+    # Anthropic's output content filter answers with this clean 400 once the model has
+    # written, so it may be billed and is counted at its worst case.
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((400, clean(400, message=message))))
+    assert (reply.status, reply.unbilled) == ("error", False)
+
+
+@pytest.mark.parametrize("status", [402, 405, 408, 409, 422, 500, 502, 503, 504, 529])
+def test_a_clean_error_at_any_other_status_is_not_unbilled(status):
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((status, CLEAN)))
+    assert (reply.status, reply.unbilled) == ("error", False)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"not json",
+        b"<html>Bad Request</html>",
+        {"error": {"type": "invalid_request_error", "message": "no outer type"}},
+        {"type": "message", "error": {"type": "invalid_request_error", "message": "wrong outer type"}},
+        {"type": "error", "error": "a string, not an object"},
+        {"type": "error", "error": {"type": "", "message": "empty type"}},
+        {"type": "error", "error": {"type": "invalid_request_error"}},
+        {"type": "error", "error": {"type": 400, "message": "type is not text"}},
+        {"type": "error", "error": {"type": "invalid_request_error", "message": None}},
+    ],
+)
+def test_an_error_whose_body_is_not_the_providers_own_is_not_unbilled_even_at_400(body):
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((400, body)))
+    assert (reply.status, reply.unbilled) == ("error", False)
+
+
+def test_an_exchange_that_failed_is_never_unbilled_and_ollama_errors_are_never_unbilled():
+    assert providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder(providers.ProviderError("timeout", "late"))).unbilled is False
+    reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 60, Recorder((400, CLEAN)))
+    assert (reply.status, reply.unbilled) == ("error", False)
 
 
 @pytest.mark.parametrize("kind",["timeout", "oversize", "redirect", "connection"])

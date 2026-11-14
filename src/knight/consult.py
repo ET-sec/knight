@@ -486,6 +486,10 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
 
     if reply.status == "not_called" or (reply.status == "error" and left <= 0):
         counted, tokens_in, tokens_out = "none", 0, 0
+    elif reply.status == "error" and reply.unbilled:
+        # The provider refused the request before any model work and billed nothing (providers.ANTHROPIC_UNBILLED).
+        # It still counts as one call toward model_calls_max: the reservation stays in the chain.
+        counted, tokens_in, tokens_out = "unbilled", 0, 0
     elif reply.input_tokens is not None and reply.output_tokens is not None:
         counted, tokens_in, tokens_out = "provider", reply.input_tokens, reply.output_tokens
     else:
