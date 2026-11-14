@@ -164,10 +164,41 @@ def validate_config(doc: Any) -> dict[str, Any]:
             raise ConsultError(f"[advisor] base_url and digest are for ollama; {provider} is reached only at its own API")
     prices = table.get("prices")
     if prices is not None:
-        if not isinstance(prices, dict) or set(prices) != PRICE_KEYS:
-            raise ConsultError(f"[advisor.prices] must hold exactly {sorted(PRICE_KEYS)}")
-        out["prices"] = {k: _price(prices[k], k) for k in sorted(PRICE_KEYS)}
+        priced = _prices_for(prices, model, provider in HOSTED)
+        if priced is not None:
+            out["prices"] = priced
     return out
+
+
+def _prices_for(prices: Any, model: str, hosted: bool = True) -> dict[str, str] | None:
+    """The prices of `model` from `[advisor.prices]`, a table keyed by exact model ID, in canonical form.
+
+    Prices are tied to the model they were copied for, so changing the model without its prices is refused by name,
+    never priced at another model's rates: a Claude Opus 5.5 call priced at Claude Haiku 5.5's rates is counted at
+    one fortieth of its bill, and model_usd_max then bounds nothing. The single pair
+    the table held before names no model and is refused with the form that replaces it. Every entry is checked, the
+    configured model's or not. A local model has no bill, so for a provider that is not hosted the table may hold no
+    entry for it, and None is returned: the hosted prices kept beside it are checked and left unused.
+    """
+    if not isinstance(prices, dict) or not prices:
+        raise ConsultError(f'[advisor.prices] must be a table of exact model IDs, each holding {sorted(PRICE_KEYS)}, such as [advisor.prices."{model}"]')
+    if set(prices) & PRICE_KEYS:
+        raise ConsultError(f"[advisor.prices] holds prices for no model; prices differ by model, so write them under the model they were copied for: "
+                           f'[advisor.prices."{model}"] with {sorted(PRICE_KEYS)}')
+    checked: dict[str, dict[str, str]] = {}
+    for named, pair in prices.items():
+        if not isinstance(named, str) or not MODEL_ID.fullmatch(named):
+            raise ConsultError(f"[advisor.prices] keys must be exact model IDs, not {named!r}")
+        if not isinstance(pair, dict) or set(pair) != PRICE_KEYS:
+            raise ConsultError(f'[advisor.prices."{named}"] must hold exactly {sorted(PRICE_KEYS)}; a model ID with dots or colons must be '
+                               'quoted, as [advisor.prices."<model ID>"], or TOML reads its dots as tables nested inside one another')
+        checked[named] = {k: _price(pair[k], k) for k in sorted(PRICE_KEYS)}
+    if model not in checked and not hosted:
+        return None
+    if model not in checked:
+        raise ConsultError(f"[advisor.prices] holds prices for {sorted(checked)} and none for {model!r}, the configured model; copy its prices from the "
+                           f'provider\'s price page into [advisor.prices."{model}"], or remove [advisor.prices] to count no spend')
+    return checked[model]
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:

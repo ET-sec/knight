@@ -230,10 +230,14 @@ Use it only after the local model works, with your own Anthropic API key, never 
    provider = "anthropic"
    model = "claude-sonnet-5"
    max_tokens = 1024
-   # [advisor.prices]
+   # [advisor.prices."claude-sonnet-5"]
    # input_usd_per_million_tokens = "<dollars>"
    # output_usd_per_million_tokens = "<dollars>"
    ```
+
+   Prices are keyed by the exact model ID they were copied for, and the configured model must have its own entry, or the configuration is refused by name. Prices written for one model are never used for another: a Claude Opus 5.5 call priced at Claude Haiku 5.5's rates would be counted at a fortieth of its bill, and `model_usd_max` would then bound nothing. The single `[advisor.prices]` pair of earlier versions names no model and is refused with the form above. A local model has no bill and needs no entry: prices kept for hosted models stay checked and are not used for it. Quote a model ID that holds dots or colons, as above, or Tom's Obvious, Minimal Language (TOML) reads its dots as nested tables.
+
+   **Upgrading:** a `knight.toml` written before prices were keyed by model, with `input_usd_per_million_tokens` and `output_usd_per_million_tokens` directly under `[advisor.prices]`, is refused when it is read, and `knight plan` stops until the pair is moved under `[advisor.prices."<model ID>"]` for the configured model, as in the block above. Check the figures against the provider's price page for that model as you move them.
 
 3. Put the key in the environment for the one command: `ANTHROPIC_API_KEY=... knight plan ...`. Knight reads it from there only, never writes it, and refuses a value that looks like a Claude.ai sign-in token.
 

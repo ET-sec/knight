@@ -764,7 +764,7 @@ def test_a_model_the_adapter_will_not_ask_reserves_nothing_sends_nothing_and_the
 @needs_opa
 def test_spend_is_counted_only_from_prices_in_knight_toml(tmp_path, keys):
     sweep()
-    prices = {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}
+    prices = {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}
     doc = make(tmp_path, keys, Fake((200, anthropic_reply('{"proposals": []}'))), config={**SONNET, "prices": prices}, environ=KEY, **ALLOW, limits={"model_usd_max": 1, "model_usd_warn": 0.005})
     rec = doc["recorded"]["advisor"]
     # 2400 in at $2 and 110 out at $10 per million tokens.
@@ -923,7 +923,7 @@ def test_the_estimate_of_a_hosted_advisor_prices_one_call_or_says_it_cannot(tmp_
     unpriced = estimate.summarize(doc, advisor_config=consult.validate_config({"advisor": SONNET}))
     assert unpriced["model"]["spend"].startswith("not estimated: [advisor.prices]")
     assert unpriced["budgets"][0]["verdict"] == "no prices in knight.toml, so knight plan would not call the advisor under this cap"
-    priced = estimate.summarize(doc, advisor_config=consult.validate_config({"advisor": {**SONNET, "prices": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}))
+    priced = estimate.summarize(doc, advisor_config=consult.validate_config({"advisor": {**SONNET, "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}}))
     assert priced["model"]["spend"].startswith("at most $") and priced["budgets"][0]["verdict"] == "one call fits even at its bound"
 
 

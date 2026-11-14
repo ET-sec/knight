@@ -117,14 +117,57 @@ def test_a_full_ollama_configuration_is_read_in_canonical_form():
         ({"provider": "ollama", "model": "gemma4:e4b", "timeout_seconds": 0}, "timeout_seconds must be"),
         ({"provider": "ollama", "model": "gemma4:e4b", "max_tokens": 100000}, "max_tokens must be"),
         ({"provider": "ollama", "model": "gemma4:e4b", "digest": "abc"}, "digest must be"),
-        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": 2.5, "output_usd_per_million_tokens": "10"}}, "quoted decimal"),
-        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": "2"}}, "must hold exactly"),
-        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": "-1", "output_usd_per_million_tokens": "1"}}, "zero or more"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": 2.5, "output_usd_per_million_tokens": "10"}}}, "quoted decimal"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2"}}}, "must hold exactly"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "-1", "output_usd_per_million_tokens": "1"}}}, "zero or more"),
+        # Row B15: prices are keyed by the exact model they were copied for.
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}, "holds prices for no model"),
+        ({"provider": "anthropic", "model": "claude-opus-5-5", "prices": {"claude-haiku-5-5": {"input_usd_per_million_tokens": "0.10", "output_usd_per_million_tokens": "0.50"}}}, r"none for 'claude-opus-5-5', the configured model"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {}}, "must be a table of exact model IDs"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude sonnet": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}, "keys must be exact model IDs"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}, "claude-opus-5-5": {"input_usd_per_million_tokens": "x", "output_usd_per_million_tokens": "20"}}}, "is not a number"),
+        # look-alike IDs, an extra or a missing key in any entry, a value that is
+        # not a table, and the case of a key are each refused.
+        ({"provider": "anthropic", "model": "claude-sonnet-5-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}, r"none for 'claude-sonnet-5-5'"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10", "cached_input_usd_per_million_tokens": "0.2"}}}, "must hold exactly"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}, "claude-opus-5-5": {"input_usd_per_million_tokens": "4"}}}, "must hold exactly"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": "2"}, "must be a table of exact model IDs"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": [1]}, "must be a table of exact model IDs"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"Claude-Sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}, r"none for 'claude-sonnet-5'"),
+        # A bare dotted key, [advisor.prices.qwen2.5], reaches here as nested tables; the refusal says to quote it.
+        ({"provider": "ollama", "model": "qwen2.5:7b", "prices": {"qwen2": {"5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}}}, "must be quoted"),
     ],
 )
 def test_unsafe_or_unclear_configurations_are_refused(fields, expected):
     with pytest.raises(consult.ConsultError, match=expected):
         consult.validate_config({"advisor": fields})
+
+
+def test_the_configured_model_is_priced_from_its_own_entry_and_never_from_another():
+    # Moving from Claude Haiku 5.5 to Claude Opus 5.5 with Haiku's prices left in
+    # place counted every Opus call at one fortieth of its bill. Each model is priced from its own entry.
+    table = {
+        "claude-haiku-5-5": {"input_usd_per_million_tokens": "0.10", "output_usd_per_million_tokens": "0.50"},
+        "claude-opus-5-5": {"input_usd_per_million_tokens": "4", "output_usd_per_million_tokens": "20"},
+    }
+    opus = cfg(provider="anthropic", model="claude-opus-5-5", prices=table)
+    haiku = cfg(provider="anthropic", model="claude-haiku-5-5", prices=table)
+    assert opus["prices"] == {"input_usd_per_million_tokens": "4", "output_usd_per_million_tokens": "20"}
+    assert haiku["prices"] == {"input_usd_per_million_tokens": "0.1", "output_usd_per_million_tokens": "0.5"}
+    assert consult.worst_case(opus, MESSAGES)["usd"] != consult.worst_case(haiku, MESSAGES)["usd"]
+    # No prices at all still means spend is not counted, and a dollar cap then refuses the hosted advisor.
+    assert "prices" not in cfg(provider="anthropic", model="claude-opus-5-5")
+
+
+def test_a_local_model_beside_hosted_prices_is_not_refused_and_counts_no_spend():
+    # A local model has no bill, so prices kept for hosted models do not stop it, and
+    # nothing is priced for it. The hosted entries are still checked.
+    table = {"claude-haiku-5-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}
+    local = cfg(provider="ollama", model="gemma4:e4b", prices=table)
+    assert "prices" not in local
+    with pytest.raises(consult.ConsultError, match="is not a number"):
+        cfg(provider="ollama", model="gemma4:e4b", prices={"claude-haiku-5-5": {"input_usd_per_million_tokens": "x", "output_usd_per_million_tokens": "1"}})
+
 
 
 def test_a_configuration_file_that_cannot_be_read_is_refused(tmp_path):
@@ -190,7 +233,7 @@ def worst(**over):
 
 
 def test_the_worst_case_counts_every_prompt_byte_as_a_token():
-    w = consult.worst_case(sonnet(prices={"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}), MESSAGES)
+    w = consult.worst_case(sonnet(prices={"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}}), MESSAGES)
     assert w == {"input_tokens": len("rules") + len("facts") + consult.FRAMING_TOKENS, "output_tokens": 1024, "usd": "0.010388", "seconds": 120}
     assert consult.worst_case(gemma(), MESSAGES)["usd"] is None
 
@@ -241,7 +284,7 @@ def test_a_request_window_counts_only_the_calls_inside_it():
 
 def test_a_dollar_cap_on_a_hosted_provider_needs_prices_and_holds_against_the_worst_case():
     assert "sets no prices" in consult.budget_problem({"model_usd_max": 5}, [], worst(), sonnet(), NOW)[0]
-    priced = sonnet(prices={"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"})
+    priced = sonnet(prices={"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}})
     assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="4.99"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 could be passed: $4.99 spent, and this call could cost up to $0.012", False)
     assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="5"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 is used up: the audit chain counts $5 spent on this engagement's advisor calls", True)
     assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="1"), worst(usd="0.012"), priced, NOW) == (None, False)

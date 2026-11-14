@@ -101,7 +101,9 @@ provider = "off"
 # Spend is counted only from prices you set here, in US dollars per million
 # tokens, because Knight ships none. A scope that caps spend with
 # limits.model_usd_max refuses a hosted advisor until these are set.
-# Read the provider's current price page and copy its figures as quoted decimals:
-# [advisor.prices]
+# Read the provider's current price page and copy its figures as quoted decimals,
+# under the exact model ID they are for. The configured model must have its own
+# entry; prices written for another model are never used for it.
+# [advisor.prices."<model ID>"]
 # input_usd_per_million_tokens = "<dollars>"
 # output_usd_per_million_tokens = "<dollars>"
