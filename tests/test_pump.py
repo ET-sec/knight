@@ -1212,7 +1212,7 @@ def test_ranks_five_to_seven_start_while_ranks_two_to_four_wait_for_host_a(monke
     batch = [call("a.lab.test", rank=n) for n in range(1, 5)] + [call(f"o{n}.lab.test", rank=n) for n in range(5, 13)]
     with kf.running() as daemon:
         admitted = submitted(signed, batch, workers=4, per_target=1)["admitted"]
-        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 8, seconds=10, what="ranks 5 to 12 while A is held")
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 8, what="ranks 5 to 12 while A is held")
         rows = by_id(stored())
         assert [rows[i].state for i in admitted] == ["leased"] + ["queued"] * 3 + ["done"] * 8
         assert [rows[i].lease_count for i in admitted[1:4]] == [0, 0, 0]
