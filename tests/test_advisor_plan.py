@@ -741,6 +741,27 @@ def test_a_provider_refusal_means_no_proposals_and_nothing_is_retried(tmp_path, 
 
 
 @needs_opa
+def test_a_model_the_adapter_will_not_ask_reserves_nothing_sends_nothing_and_the_plan_goes_on_with_the_rules(tmp_path, keys):
+    # The configuration check refuses such a model first. A configuration that reached consult without that check is
+    # refused there too, beside the policy and the key, before the worst case is reserved: the chain counts no call,
+    # so a later plan with a model the table holds may still call under model_calls_max 1.
+    sweep()
+    fake = Fake()
+    config = {**consult.validate_config({"advisor": SONNET}), "model": "claude-sonnet-4-6"}
+    scope_path = signed(tmp_path, keys, **ALLOW, limits={"model_calls_max": 1})
+    doc = consult.make_plan("lab-001", scope_path, keys[1], config=config, transport=fake, environ=KEY)
+    rec = doc["recorded"]["advisor"]
+    assert fake.calls == []
+    assert (rec["status"], rec["stopped_by"], rec["call_entry"], rec["usage"]) == ("not_called", "request", None, None)
+    assert rec["reason"].startswith("unsupported model: ") and "claude-sonnet-4-6" in rec["reason"]
+    assert [e["kind"] for e in audit.read("lab-001") if e["kind"] in (consult.CALL, consult.REPLY)] == []
+    assert advisor_candidates(doc) == [] and len(doc["candidates"]) == 2
+    assert plan.check(doc, keys[1]) == []
+    later = consult.make_plan("lab-001", scope_path, keys[1], config=consult.validate_config({"advisor": SONNET}), transport=Fake((200, anthropic_reply('{"proposals": []}'))), environ=KEY)
+    assert later["recorded"]["advisor"]["status"] == "answered"
+
+
+@needs_opa
 def test_spend_is_counted_only_from_prices_in_knight_toml(tmp_path, keys):
     sweep()
     prices = {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}
@@ -768,6 +789,11 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
     assert rec["reason"] == "model_calls_max 1 is used up: the audit chain records 1 advisor calls for this engagement"
     assert second["advisor"] == "off" and len(second["candidates"]) == 2
     assert [e["kind"] for e in audit.read("lab-001")].count("advisor_call") == 1
+    # The time shown is when this plan asked and found the total reached, never claimed as when it was reached
+    # (the live run of 2026-11-14 printed two different times for one total under the old words).
+    text = "\n".join(advisor.lines(rec))
+    assert f"when this plan asked, at {rec['budget_exhausted']}, the usage the audit chain counts had already reached this total" in text
+    assert "reached this total at" not in text
 
 
 @needs_opa

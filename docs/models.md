@@ -100,6 +100,8 @@ Concretely:
 
 The Anthropic adapter leaves server-side fallback off. Model choice is fixed for the whole engagement before it starts. A step refused by one model is not re-run on another model in the same engagement; it stays in "not tested and why".
 
+On an API account without Cyber Verification, a hosted model may refuse the advisor's own planning prompt. This was seen live on 2026-11-14, on an account without Cyber Verification (as of 2026-11-14): Claude Sonnet 5.5 (`claude-sonnet-5-5`) answered the prompt for the recorded lab engagement with `stop_reason: "refusal"` under the cyber category, while Claude Haiku 5.5 and Claude Sonnet 5 answered the same prompt bytes. Knight recorded `refused_by_provider`, counted the usage the reply reported (4,903 input tokens, none out), did not retry or send the request to another model, and planned with the rules.
+
 ## Using Knight from Claude Code or another agent client
 
 You can drive the Knight command line from an agent client such as Claude Code, Codex or any MCP-capable client. Two things follow:
@@ -235,7 +237,18 @@ Use it only after the local model works, with your own Anthropic API key, never 
 
 3. Put the key in the environment for the one command: `ANTHROPIC_API_KEY=... knight plan ...`. Knight reads it from there only, never writes it, and refuses a value that looks like a Claude.ai sign-in token.
 
-Knight calls `https://api.anthropic.com/v1/messages` with thinking off, `max_tokens` from the configuration, no fallback model and no retry. It never follows a redirect, never reads a proxy from the environment, and verifies TLS with the system's certificates. The timeout covers the whole exchange, from the name lookup to the last byte read, and nothing is sent once it has passed. A reply shorter than its stated length is an error, never a reply. The plan printout says plainly that typed data about the client's systems went to Anthropic.
+Knight asks only the Anthropic models it holds a request shape for (`ANTHROPIC_MODELS` in `src/knight/providers.py`), because the current models refuse settings the earlier ones took. Any other model ID is refused when the configuration is read, before any request:
+
+| Model ID | `thinking` sent | `output_config.effort` sent |
+|---|---|---|
+| `claude-sonnet-5` | `disabled` | none (the model's default) |
+| `claude-haiku-5-5` | `disabled` | none (the model's default, medium) |
+| `claude-sonnet-5-5` | `between_tools`, its form of thinking off | `low` |
+| `claude-opus-5-5` | none: thinking cannot be turned off on this model | `low` |
+
+On Claude Opus 5.5 the model's thinking counts toward `max_tokens` and is billed as output, so the worst case Knight reserves before the call (`max_tokens` out) still bounds it. A reply that stopped at `max_tokens`, or for any reason but `end_turn`, is a failed call and is never read as a plan; a refusal is recorded as one. The body never carries temperature, top_p, top_k, tools, tool_choice or an assistant prefill.
+
+Knight calls `https://api.anthropic.com/v1/messages` with `max_tokens` from the configuration, no fallback model and no retry. It never follows a redirect, never reads a proxy from the environment, and verifies TLS with the system's certificates. The timeout covers the whole exchange, from the name lookup to the last byte read, and nothing is sent once it has passed. A reply shorter than its stated length is an error, never a reply. The plan printout says plainly that typed data about the client's systems went to Anthropic.
 
 ### First live runs, 2026-10-16
 

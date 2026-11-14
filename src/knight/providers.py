@@ -13,8 +13,11 @@ SDK adapters would: the reply text, refusal detection and usage accounting.
   (off). Its OpenAI-compatible endpoint takes neither in the same form.
 - Anthropic is reached at `https://api.anthropic.com/v1/messages` with an API
   key from the environment and nothing else: no Claude.ai sign-in, no server
-  side fallback to another model, no retry. A reply with stop reason
-  `refusal` is a refusal, recorded with its category and never retried.
+  side fallback to another model, no retry. Each model is asked in the shape
+  ANTHROPIC_MODELS holds for it, and a model that table does not hold is
+  never asked. A reply with stop reason `refusal` is a refusal, recorded with
+  its category and never retried; a reply that stopped for any reason but
+  `end_turn`, a cut off one included, is an error and is never read.
 
 Every request goes through `send`: http or https only, no proxy (the
 environment's proxy settings are never read), no redirect followed, Transport
@@ -40,7 +43,9 @@ import ssl
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, Callable, NamedTuple
 from urllib.parse import urlsplit
 
 from knight import output, parse
@@ -52,6 +57,37 @@ CHUNK = 16 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
+
+
+class AnthropicShape(NamedTuple):
+    """How one Anthropic model is asked: the `thinking` field and `output_config.effort`, each left out when None."""
+
+    thinking: tuple[tuple[str, str], ...] | None
+    effort: str | None
+
+
+# Every Anthropic model the advisor may ask, by exact model ID, with the request shape that model accepts. A model
+# this table does not hold is refused by name before any request is sent: no shape is assumed for it, because one
+# shape sent to every model is what the live run of 2026-11-14 found broken (Claude Sonnet 5.5 and Claude Opus 5.5
+# answered `thinking: disabled` with HTTP 400). Checked against Anthropic's API reference and that run:
+# - claude-sonnet-5 and claude-haiku-5-5 accept thinking disabled at their default effort (medium for Haiku 5.5),
+#   and both answered so live; effort is left at that default.
+# - claude-sonnet-5-5 refuses disabled; `between_tools`, with no other field, is its thinking off, accepted at effort
+#   high or below.
+# - claude-opus-5-5 cannot turn thinking off at any effort, so `thinking` is left out and effort is set low. Its
+#   thinking counts toward max_tokens and is billed as output, so the worst case consult reserves (max_tokens out)
+#   still bounds it.
+ANTHROPIC_MODELS: Mapping[str, AnthropicShape] = MappingProxyType(
+    {
+        "claude-sonnet-5": AnthropicShape(thinking=(("type", "disabled"),), effort=None),
+        "claude-haiku-5-5": AnthropicShape(thinking=(("type", "disabled"),), effort=None),
+        "claude-sonnet-5-5": AnthropicShape(thinking=(("type", "between_tools"),), effort="low"),
+        "claude-opus-5-5": AnthropicShape(thinking=None, effort="low"),
+    }
+)
+# The one stop reason whose reply is read as an answer. `refusal` is a refusal; every other stop, `max_tokens` above
+# all, is a failed call in fixed words, so a reply cut off by its token cap is never read as a short plan.
+ANSWERED_STOP = "end_turn"
 # A provider's error text is shown, cleaned and cut to this length.
 MESSAGE_MAX = 300
 
@@ -272,18 +308,35 @@ def ollama_digest(base_url: str, model: str, timeout: float, transport: Send | N
 # --- Anthropic --------------------------------------------------------------------
 
 
+def unsupported(model: str) -> str:
+    """Why `model` is never asked: ANTHROPIC_MODELS does not hold it. One sentence for consult's check and the adapter's own."""
+    return f"unsupported model: Knight asks Anthropic only for {', '.join(sorted(ANTHROPIC_MODELS))}, each in the request shape that model accepts, so {_shown(model)} was not asked"
+
+
 def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: int, timeout: float, key: str, transport: Send | None = None) -> Reply:
-    """One call to Anthropic's Messages API, with thinking off and no fallback model."""
+    """One call to Anthropic's Messages API, in the shape ANTHROPIC_MODELS holds for `model`, with no fallback model.
+
+    A model the table does not hold, or a conversation whose last turn is not the user's (a prefill, which these
+    models refuse), is `not_called`: nothing is sent. The body never carries temperature, top_p, top_k, tools or
+    tool_choice.
+    """
+    shape = ANTHROPIC_MODELS.get(model)
+    if shape is None:
+        return Reply(status="not_called", error=unsupported(model))
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     turns = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"]
-    body = {
+    if not turns or turns[-1]["role"] != "user":
+        return Reply(status="not_called", error="malformed request: the last turn is not the user's, so nothing was sent")
+    body: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
         "system": system,
         "messages": turns,
-        # Thinking would spend output tokens the advisor's short answer does not need.
-        "thinking": {"type": "disabled"},
     }
+    if shape.thinking is not None:
+        body["thinking"] = dict(shape.thinking)
+    if shape.effort is not None:
+        body["output_config"] = {"effort": shape.effort}
     headers = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"}
     try:
         status, raw = (transport or send)("POST", ANTHROPIC_URL, headers, json.dumps(body).encode(), timeout)
@@ -307,5 +360,9 @@ def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: i
         details = doc.get("stop_details") if isinstance(doc.get("stop_details"), dict) else {}
         category = details.get("category")
         return Reply(status="refused", category=_shown(category) if category is not None else None, **common)
+    if doc.get("stop_reason") == "max_tokens":
+        return Reply(status="error", error="cut off: the reply reached max_tokens before it ended, so it was not read; raise max_tokens in [advisor] or choose a model that spends fewer tokens", **common)
+    if doc.get("stop_reason") != ANSWERED_STOP:
+        return Reply(status="error", error=f"unexpected stop: Anthropic's reply stopped for a reason the advisor does not read ({common['stop'] or 'none given'}), so it was not read", **common)
     text = "".join(b["text"] for b in doc["content"] if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
     return Reply(status="answered", text=text, **common)

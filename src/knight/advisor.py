@@ -704,7 +704,7 @@ def lines(record: Any) -> list[str]:
     if status == "not_called":
         out.append(f"{who}: not called ({record.get('stopped_by')}): {record.get('reason')}")
         if record.get("budget_exhausted"):
-            out.append(f"  the advisor is off for every later plan of this engagement: the usage the audit chain counts reached this total at {record['budget_exhausted']}; planning went on with the rules")
+            out.append(f"  the advisor is off for every later plan of this engagement: when this plan asked, at {record['budget_exhausted']}, the usage the audit chain counts had already reached this total; planning went on with the rules")
         elif record.get("stopped_by") == "budget":
             out.append("  this call was refused for this plan only; the budgets are checked again before each plan's call, and planning went on with the rules")
         return out

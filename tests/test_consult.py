@@ -293,15 +293,68 @@ def test_the_ollama_digest_is_read_from_its_model_list():
 # --- Anthropic --------------------------------------------------------------------
 
 
-def test_anthropic_is_asked_once_with_the_key_thinking_off_and_no_fallback():
-    fake = Recorder((200, anthropic_reply(json.dumps(ANSWER))))
-    reply = providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "sk-ant-api03-k", fake)
+# The whole body each model in providers.ANTHROPIC_MODELS is sent, pinned one by one. Claude Sonnet 5 and Claude
+# Haiku 5.5 answered thinking disabled live on 2026-11-14; Claude Sonnet 5.5 and Claude Opus 5.5 refused it with
+# HTTP 400 (LIVE_ERRORS below), so Sonnet 5.5 turns thinking off with between_tools, and Opus 5.5, which cannot
+# turn it off, leaves it out and sets effort low.
+BASE_BODY = {"max_tokens": 1024, "system": "rules", "messages": [{"role": "user", "content": "facts"}]}
+PINNED_BODIES = {
+    "claude-sonnet-5": {"thinking": {"type": "disabled"}},
+    "claude-haiku-5-5": {"thinking": {"type": "disabled"}},
+    "claude-sonnet-5-5": {"thinking": {"type": "between_tools"}, "output_config": {"effort": "low"}},
+    "claude-opus-5-5": {"output_config": {"effort": "low"}},
+}
+
+
+def test_every_model_the_table_holds_has_a_pinned_body():
+    assert set(PINNED_BODIES) == set(providers.ANTHROPIC_MODELS)
+
+
+@pytest.mark.parametrize("model", sorted(PINNED_BODIES))
+def test_anthropic_is_asked_once_with_the_key_in_the_shape_its_model_accepts(model):
+    fake = Recorder((200, anthropic_reply(json.dumps(ANSWER), model=model)))
+    reply = providers.anthropic_messages(model, MESSAGES, 1024, 60, "sk-ant-api03-k", fake)
     (sent,) = fake.calls
     assert sent["url"] == "https://api.anthropic.com/v1/messages"
     assert sent["headers"] == {"x-api-key": "sk-ant-api03-k", "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    assert sent["body"] == {"model": "claude-sonnet-5", "max_tokens": 1024, "system": "rules", "messages": [{"role": "user", "content": "facts"}], "thinking": {"type": "disabled"}}
-    assert "fallbacks" not in sent["body"] and "anthropic-beta" not in sent["headers"]
-    assert (reply.status, reply.model, reply.input_tokens, reply.output_tokens) == ("answered", "claude-sonnet-5", 2400, 110)
+    assert sent["body"] == {"model": model, **BASE_BODY, **PINNED_BODIES[model]}
+    # Nothing these models refuse, and no fallback: no sampling setting, no tools, no forced tool choice, no prefill.
+    assert not set(sent["body"]) & {"fallbacks", "temperature", "top_p", "top_k", "tools", "tool_choice"}
+    assert sent["body"]["messages"][-1]["role"] == "user" and "anthropic-beta" not in sent["headers"]
+    assert (reply.status, reply.model, reply.input_tokens, reply.output_tokens) == ("answered", model, 2400, 110)
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-5", "claude-fable-5-2", "claude-haiku-5-5-20261101", "CLAUDE-HAIKU-5-5"])
+def test_a_model_the_table_does_not_hold_is_refused_by_name_before_any_request(model):
+    fake = Recorder()
+    reply = providers.anthropic_messages(model, MESSAGES, 1024, 60, "k", fake)
+    assert fake.calls == []
+    assert reply.status == "not_called" and reply.error.startswith("unsupported model: ") and model in reply.error
+    with pytest.raises(consult.ConsultError, match="is not one Knight asks Anthropic for"):
+        cfg(provider="anthropic", model=model)
+
+
+def test_a_conversation_that_ends_on_an_assistant_turn_is_never_sent():
+    fake = Recorder()
+    prefill = [*MESSAGES, {"role": "assistant", "content": "{"}]
+    reply = providers.anthropic_messages("claude-haiku-5-5", prefill, 1024, 60, "k", fake)
+    assert fake.calls == [] and reply.status == "not_called" and reply.error.startswith("malformed request: ")
+
+
+def test_a_reply_cut_off_at_max_tokens_is_a_failed_call_and_is_never_read():
+    # Claude Opus 5.5 thinks before it answers, and its thinking counts toward max_tokens: a reply cut off there may
+    # hold the start of a JSON object, and is never read as a short plan.
+    doc = anthropic_reply('{"proposals": [', stop="max_tokens", model="claude-opus-5-5", usage={"input_tokens": 4900, "output_tokens": 1024})
+    reply = providers.anthropic_messages("claude-opus-5-5", MESSAGES, 1024, 60, "k", Recorder((200, doc)))
+    assert (reply.status, reply.text, reply.stop) == ("error", None, "max_tokens")
+    assert reply.error.startswith("cut off: the reply reached max_tokens") and "proposals" not in reply.error
+    assert (reply.input_tokens, reply.output_tokens) == (4900, 1024)
+
+
+@pytest.mark.parametrize("stop", ["pause_turn", "tool_use", "stop_sequence", None, "something_new"])
+def test_a_reply_that_stopped_for_any_other_reason_is_an_error(stop):
+    reply = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((200, anthropic_reply(json.dumps(ANSWER), stop=stop))))
+    assert (reply.status, reply.text) == ("error", None) and reply.error.startswith("unexpected stop: ")
 
 
 def test_an_anthropic_refusal_is_a_refusal_with_its_category():
@@ -323,7 +376,63 @@ def test_an_anthropic_error_names_its_type_and_never_the_key():
     assert reply.status == "error" and reply.error == "HTTP 529: overloaded_error: Overloaded" and "secret" not in reply.error
 
 
-@pytest.mark.parametrize("kind", ["timeout", "oversize", "redirect", "connection"])
+# Errors the live Messages API returned to knight plan on 2026-11-14 (notes/research/advisor-live-2026-11-14 in the
+# field guide). Knight keeps no raw body, so each body is rebuilt from the error type and message its audit chain
+# recorded, in the error shape the API documents. The first two answer the request this adapter sends today, with
+# thinking set to disabled, on Claude Sonnet 5.5 and Claude Opus 5.5; the third answers a key of the right shape that
+# is not a real key.
+LIVE_ERRORS = [
+    (
+        "claude-sonnet-5-5",
+        400,
+        "invalid_request_error",
+        'To turn thinking off on this model, send "thinking": {"type": "between_tools"} instead of {"type": "disabled"}. '
+        "The model does not think before responding. The short updates it writes between tool calls come back as thinking blocks.",
+    ),
+    (
+        "claude-opus-5-5",
+        400,
+        "invalid_request_error",
+        '"thinking.type.disabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.',
+    ),
+    ("claude-haiku-5-5", 401, "authentication_error", "invalid x-api-key"),
+]
+
+
+# The refusal Claude Sonnet 5.5 returned live on 2026-11-14 to the advisor's prompt for the recorded lab engagement,
+# in the request shape ANTHROPIC_MODELS holds for it. Rebuilt from what the audit chain recorded (model, stop
+# reason, category, usage); the message id is left out, the explanation was not recorded, and nothing here names
+# the account, the organization or the workspace.
+LIVE_REFUSAL = {
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [],
+    "stop_reason": "refusal",
+    "stop_sequence": None,
+    "stop_details": {"type": "refusal", "category": "cyber", "explanation": None},
+    "usage": {"input_tokens": 4903, "output_tokens": 0},
+}
+
+
+def test_the_refusal_the_live_api_returned_is_a_refusal_counted_from_its_usage_and_sent_once():
+    fake = Recorder((200, LIVE_REFUSAL))
+    reply = providers.anthropic_messages("claude-sonnet-5-5", MESSAGES, 1024, 60, "k", fake)
+    assert (reply.status, reply.category, reply.stop, reply.text, reply.error) == ("refused", "cyber", "refusal", None, None)
+    assert (reply.model, reply.input_tokens, reply.output_tokens) == ("claude-sonnet-5-5", 4903, 0)
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(("model", "status", "kind", "message"), LIVE_ERRORS)
+def test_an_error_the_live_api_returned_is_named_as_it_came(model, status, kind, message):
+    fake = Recorder((status, {"type": "error", "error": {"type": kind, "message": message}}))
+    reply = providers.anthropic_messages(model, MESSAGES, 1024, 60, "sk-ant-api03-not-a-real-key", fake)
+    assert (reply.status, reply.error) == ("error", f"HTTP {status}: {kind}: {message}")
+    assert (reply.model, reply.input_tokens, reply.output_tokens, reply.text) == (None, None, None, None)
+    assert "not-a-real-key" not in reply.error and len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("kind",["timeout", "oversize", "redirect", "connection"])
 def test_a_failed_exchange_is_an_error_reply(kind):
     fake = Recorder(providers.ProviderError(kind, "it failed"))
     assert providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "k", fake).error == f"{kind}: it failed"

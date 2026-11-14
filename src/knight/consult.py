@@ -143,6 +143,8 @@ def validate_config(doc: Any) -> dict[str, Any]:
         raise ConsultError("[advisor] model must be the exact model ID, such as gemma4:e4b or claude-sonnet-5")
     if model.endswith(("latest", ":")) or (provider == "ollama" and ":" not in model):
         raise ConsultError(f"[advisor] model {model!r} is a moving name; pin an exact tag or model ID (decision 0017, point 4)")
+    if provider == "anthropic" and model not in providers.ANTHROPIC_MODELS:
+        raise ConsultError(f"[advisor] model {model!r} is not one Knight asks Anthropic for; it asks only {sorted(providers.ANTHROPIC_MODELS)}, each in the request shape that model accepts (src/knight/providers.py ANTHROPIC_MODELS)")
     timeout = table.get("timeout_seconds", DEFAULT_TIMEOUT)
     if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT:
         raise ConsultError(f"[advisor] timeout_seconds must be a whole number from 1 to {MAX_TIMEOUT}")
@@ -398,6 +400,10 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     key, why = key_problem(config, environ)
     if why:
         return stop("key", why)
+    # A model the adapter has no request shape for is refused here, before anything is reserved, so the chain never
+    # counts a call that could not be sent. validate_config refuses it first; the adapter refuses it again last.
+    if config["provider"] == "anthropic" and config["model"] not in providers.ANTHROPIC_MODELS:
+        return stop("request", providers.unsupported(config["model"]))
     try:
         v = plan.advisor_view(recorded, root)
         prompt = advisor.messages(v)
@@ -466,6 +472,9 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     )
     if pinned is not None:
         record.update(stopped_by="pin", reason=pinned)
+    elif reply.status == "not_called":
+        # The adapter refused to send: a model its table does not hold, or a request it will not send.
+        record.update(stopped_by="request", reason=reply.error)
     elif reply.status == "error":
         record["reason"] = reply.error
     elif reply.status == "refused":
