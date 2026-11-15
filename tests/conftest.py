@@ -133,7 +133,40 @@ from pathlib import Path
 
 import pytest
 
-from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, passkey, providers, records
+import knight
+
+
+def _knight_from_this_tree() -> tuple[Path, Path, int, bool]:
+    """Refuse the session unless knight was imported from this tree's own src. With a shared virtual environment, an
+    editable install's .pth puts another checkout's src on sys.path, and a run that does not set `PYTHONPATH` to this
+    tree's src then tests that other tree and says nothing (pipeline-rules rule 66). It runs before anything else
+    here imports from knight, so a stale tree that lacks a module this file needs is named, not an ImportError.
+
+    Only a tree with a knight of its own (src/knight) is held to it: a copy of this file in a scratch folder with no
+    src, as tests/test_shardcount.py makes, tests whatever knight its `PYTHONPATH` names. CI and every runner here set
+    `PYTHONPATH` to the tree's src, and no job installs Knight itself, so nothing else imports knight from elsewhere.
+
+    It returns what it read: the knight it found, the src it held it to, the process it ran in, and whether it held."""
+    # Both sides resolved whole, so a src that is itself a symlink compares as the folder it names.
+    want = (Path(__file__).resolve().parent.parent / "src").resolve()
+    if knight.__file__ is None:
+        raise pytest.UsageError(f"knight imported as a namespace package from {list(knight.__path__)}, not from {want}")
+    got = Path(knight.__file__).resolve()
+    held = (want / "knight").is_dir()
+    if held and want not in got.parents:
+        raise pytest.UsageError(f"knight imported from {got}, not from this tree's {want}: set PYTHONPATH={want}")
+    return got, want, os.getpid(), held
+
+
+IMPORT_GUARD = _knight_from_this_tree()
+
+
+@pytest.fixture(scope="session")
+def knight_import_guard() -> tuple[Path, Path, int, bool]:
+    """What the import guard read when this process imported this file: in an xdist worker, the worker's own."""
+    return IMPORT_GUARD
+
+from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, passkey, providers, records  # noqa: E402,I001
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
