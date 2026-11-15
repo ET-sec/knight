@@ -98,7 +98,14 @@ What this module holds:
 - Its life (`Daemon.serve`): a SIGTERM, SIGHUP or SIGINT asks it to stop, and it exits 0 with its queue as it was;
   a second signal exits at once. With no unfinished call and no open connection for `IDLE_SECONDS` it exits 0; a
   connection accepted between two polls counts as open, and the queued calls of a held, halted or closed engagement
-  are unfinished, so while any are queued it does not exit idle. Once it is stopping the intake refuses a submission
+  are unfinished, so while a pass's queue read finds any queued it does not exit idle; nor while its queue read
+  fails, which never counts as idle. Reads that fail are said in run/knightd.log at most once every
+  `QUEUE_WARN_SECONDS`, as they start failing and while they go on, and the queue answering again at once after a
+  stretch of failures that was said, so reads that fail and answer in turn write at most two lines a minute and
+  count the starts and answers held back on them (`Daemon.log_read`). One window is left: a submission whose connection is accepted after the idle
+  pass reads the accepted count and before that pass sets the stop event is either admitted, its calls left queued
+  for the next knightd's restart, or refused `stopping`; it is never taken and lost. When it is admitted, knightd
+  still exits idle and its idle line says no call is unfinished. Once it is stopping the intake refuses a submission
   (`stopping`). The lock goes with it either way, and so do its sockets and its token file. Before that exit the pump takes no more
   calls and lets each running one finish and be recorded; every call it never took stays queued.
 - The stack dump (`_take_dump`): while `main` runs, SIGUSR1 has faulthandler write every thread's stack to standard
@@ -141,6 +148,9 @@ POLL_SECONDS: float = 0.25
 # events, in seconds.
 HEARTBEAT_SECONDS: float = 5
 HEARTBEAT_EVENT_SECONDS: float = 60
+# How often, in seconds at the least, the loop says in run/knightd.log that its queue reads fail, as they start
+# failing or while they go on, whatever answered between (`Daemon.log_read`).
+QUEUE_WARN_SECONDS: float = 60
 # How often, in seconds at the least, the loop exports the new entries of the audit chains of the engagements it read
 # to their event logs (eventlog.export_chain).
 EXPORT_SECONDS: float = 5
@@ -368,6 +378,15 @@ class Daemon:
         # When by time.monotonic the loop last wrote the heartbeat and last logged its health events; None before.
         self.beat_at: float | None = None
         self.logged_at: float | None = None
+        # While the queue reads fail, when by time.monotonic they began failing, None while they answer; whether a line
+        # has said this stretch of failures; and how long the last stretch lasted. When by time.monotonic a line last
+        # said the reads fail, None before, kept when they answer so it paces the next start too; and how many starts
+        # and answers were held back since the last line about the reads (`log_read`).
+        self.unread_since: float | None = None
+        self.unread_said = False
+        self.unread_for: float = 0
+        self.unread_said_at: float | None = None
+        self.unread_held = 0
         # When by time.monotonic the loop last exported the chains, None before; and the engagements read since.
         self.exported_at: float | None = None
         self.to_export: set[str] = set()
@@ -390,21 +409,64 @@ class Daemon:
         halt lifted before the pump looks at its engagement still needs knight continue. Then tell the scheduler
         which engagements are held (`Scheduler.set_held`), a continue's release included, and export the chains of
         the engagements read (`export`). Return whether the queue read answered, and keep what it read in
-        `unfinished`; a failed read is taken as no engagement."""
+        `unfinished`; a failed read is taken as no engagement. A failed read is logged as `log_read` paces it, so
+        reads that keep failing write a line a minute and not a line a pass."""
         self.control.poll()
         answered = True
         try:
             engagements = self.commit.unfinished_engagements()
         except (commitsvc.CommitError, queuestore.QueueError) as exc:
-            _warn(f"the queue could not be read to look for halted engagements: {exc}")
+            self.log_read(f"{exc}", time.monotonic())
             engagements = []
             answered = False
+        else:
+            self.log_read(None, time.monotonic())
         self.unfinished = list(engagements)
         for engagement in engagements:
             self.pump.held(engagement)
         self.pump.sync_held()
         self.export(time.monotonic())
         return answered
+
+    def log_read(self, failure: str | None, now: float) -> None:
+        """`now` by time.monotonic, and `failure` what the pass's queue read raised, or None when it answered. Write a
+        line to knightd's standard error, run/knightd.log, that says the reads fail, whether they start failing or go
+        on failing, only when QUEUE_WARN_SECONDS have passed since the last such line, whatever answered between; and
+        a line that says the queue answers again at once when its stretch of failures was said, and otherwise when
+        QUEUE_WARN_SECONDS have passed since the last line that said the reads fail. So the reads write at most two
+        lines a minute, however often they fail and answer in turn. Each start and answer held back is counted on the
+        next line; on any other pass write nothing."""
+        due = self.unread_said_at is None or now - self.unread_said_at >= QUEUE_WARN_SECONDS
+        if failure is None:
+            if self.unread_since is not None:
+                self.unread_for = now - self.unread_since
+                self.unread_since = None
+                if self.unread_said:
+                    self.unread_said = False
+                    print(f"knightd: the queue answers again, after {self.unread_for:.0f} seconds in which it could "
+                          "not be read", file=sys.stderr)
+                    return
+                self.unread_held += 1
+            if self.unread_held and due:
+                self.unread_said_at = now
+                print(f"knightd: the queue answers again, after {self.unread_for:.0f} seconds in which it could not "
+                      f"be read{_held_back(self.unread_held - 1)}", file=sys.stderr)
+                self.unread_held = 0
+            return
+        if self.unread_since is None:
+            self.unread_since = now
+            self.unread_held += 1
+        if not due:
+            return
+        self.unread_said_at = now
+        if not self.unread_said:
+            self.unread_said = True
+            _warn(f"the queue could not be read to look for halted engagements: {failure}"
+                  f"{_held_back(self.unread_held - 1)}")
+            self.unread_held = 0
+        else:
+            _warn(f"the queue still cannot be read, {now - self.unread_since:.0f} seconds after its reads began "
+                  f"failing: {failure}")
 
     def export(self, now: float) -> None:
         """`now` by time.monotonic: when EXPORT_SECONDS have passed since the last export, export the new entries
@@ -474,7 +536,14 @@ class Daemon:
     def serve(self) -> int:
         """Wait until a signal asks knightd to stop or it has been idle `IDLE_SECONDS`; return the exit status, 0. A
         connection accepted since the last poll counts as one open then, so a client served whole between two polls
-        starts the idle time again. Once idle, the stop event is set, so no submission is taken while it closes.
+        starts the idle time again. Once idle, the stop event is set, so no submission is taken while it closes. The
+        idle pass does not look at the accepted count or the queue again before it sets the event, so a submission
+        accepted in between is either admitted, its calls left queued for the next knightd's restart, or refused
+        `stopping`; it is never taken and lost, and when it is admitted knightd still exits idle with the idle line
+        saying no call is unfinished. A pass
+        reads the queue once, in its poll, and the idle check uses what that read kept (`unfinished`); a pass whose read
+        did not answer starts the idle time again too, so a queue that cannot be read never counts as idle, and the
+        loop runs on.
 
         After each poll it ticks the dead man's switch (deadman.py): active while an engagement has an unfinished
         row, and healthy only when that poll's queue read answered and the pump thread is alive, so a pass of a
@@ -489,7 +558,7 @@ class Daemon:
             self.beat(healthy, time.monotonic())
             accepted = self.accepted
             came, seen = accepted != seen, accepted
-            if self.connections or came or self.commit.unfinished_engagements():
+            if answered is not True or self.unfinished or self.connections or came:
                 idle_since = time.monotonic()
             elif time.monotonic() - idle_since >= IDLE_SECONDS:
                 self.stopping.set()
@@ -545,6 +614,14 @@ class Daemon:
 
 def _warn(why: str) -> None:
     print(f"knightd: warning: {t(why)}", file=sys.stderr)
+
+
+def _held_back(count: int) -> str:
+    """The end of a line about the queue reads that counts the starts and answers held back before it, or nothing
+    when none was (`Daemon.log_read`)."""
+    if not count:
+        return ""
+    return f"; its reads began failing or answered again {count} more times since the last line about them"
 
 
 def _switch_code(state: str) -> str:

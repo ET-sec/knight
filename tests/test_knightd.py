@@ -317,7 +317,7 @@ def test_a_connection_between_two_polls_keeps_knightd_from_idling_out(monkeypatc
         monkeypatch.setattr(knightd, "time", type("Clock", (), {"monotonic": staticmethod(lambda: clock[0])}))
         ticks: list[float] = []
 
-        def poll() -> None:
+        def poll() -> bool:
             ticks.append(clock[0])
             if len(ticks) == 1:
                 clock[0] = 12.0
@@ -331,6 +331,8 @@ def test_a_connection_between_two_polls_keeps_knightd_from_idling_out(monkeypatc
                 clock[0] = 21.0
             else:
                 daemon.stopping.set()
+            # The read answered, so only the accept keeps knightd from idling out; a read that did not would too.
+            return True
 
         monkeypatch.setattr(daemon, "poll", poll)
         assert daemon.serve() == 0
@@ -339,6 +341,149 @@ def test_a_connection_between_two_polls_keeps_knightd_from_idling_out(monkeypatc
     assert len(ticks) == 3
     err = capsys.readouterr().err
     assert "idle" not in err and "a signal asked it to stop" in err
+
+
+def test_a_connection_held_open_past_the_idle_time_keeps_knightd_up_until_it_closes(monkeypatch, capsys):
+    """The open connection half of serve's idle check. A client connects to the intake before the loop
+    starts and sends nothing, so no pass sees a new accept, only a connection still open. The clock is the test's: the
+    connection stays open across two passes, each past the idle time from the one before, and knightd stays. Then the
+    client closes, and knightd exits idle once the idle time has passed since the last pass that saw the connection,
+    and not a pass sooner. Hooks on the connection's thread mark when it opened and when it ended, so nothing waits on
+    a sleep, and a fifth pass stops the loop, so a loop that never idles out cannot hang the test.
+
+    Failed first with `self.connections` taken out of the idle check: knightd exited idle at the first pass, with the
+    connection open."""
+    clock = [0.0]
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 10)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.01)
+    daemon = knightd.start()
+    try:
+        opened, ended = threading.Event(), threading.Event()
+        serve_one = daemon.intake._serve
+
+        def watched(conn: Any) -> None:
+            opened.set()
+            try:
+                serve_one(conn)
+            finally:
+                ended.set()
+
+        monkeypatch.setattr(daemon.intake, "_serve", watched)
+        ticks: list[tuple[float, int, int]] = []
+        with kf.connected() as client:
+            assert opened.wait(600), "the intake never took the connection"
+            monkeypatch.setattr(knightd, "time", type("Clock", (), {"monotonic": staticmethod(lambda: clock[0])}))
+            real_poll = daemon.poll
+
+            def poll() -> bool:
+                answered = real_poll()
+                # The read answered, so only the open connection keeps knightd from idling out.
+                assert answered is True
+                if len(ticks) == 0:
+                    clock[0] = 12.0
+                elif len(ticks) == 1:
+                    clock[0] = 24.0
+                elif len(ticks) == 2:
+                    client.close()
+                    assert ended.wait(600), "the intake never saw the connection close"
+                    clock[0] = 33.9
+                elif len(ticks) == 3:
+                    clock[0] = 34.0
+                else:
+                    daemon.stopping.set()
+                ticks.append((clock[0], daemon.connections, daemon.accepted))
+                return answered
+
+            monkeypatch.setattr(daemon, "poll", poll)
+            assert daemon.serve() == 0
+    finally:
+        daemon.close()
+    # One accept, before the loop began; open across the first two passes, closed for the last two.
+    assert ticks == [(12.0, 1, 1), (24.0, 1, 1), (33.9, 0, 1), (34.0, 0, 1)]
+    err = capsys.readouterr().err
+    assert "knightd: idle for 10 seconds" in err and "a signal asked it to stop" not in err
+
+
+@pytest.mark.parametrize("checked", ["before", "after"])
+def test_a_submission_in_the_idle_exit_window_is_admitted_and_kept_queued_or_refused_stopping(
+        monkeypatch, capsys, tmp_path, checked):
+    """The idle exit window: a submission whose connection is accepted after the idle pass has read the accepted
+    count and before that pass sets the stop event. The pass looks at neither the count nor the queue again, so
+    knightd exits idle whatever the submission meets. Two hooks fix the order, with no clock: the stop event's set
+    lands the submission before it sets the event, and the intake's take waits until the test lets it on, so the
+    intake's `stopping` check runs before the set or after it. The engagement is paused first, as kf.died_holding
+    does, so the pump takes none of it.
+
+    Checked before the set, the submission is admitted and answered, the chain holds its admit entry, and its calls
+    stay queued past the exit, where the next knightd's restart finds them. Checked after the set, it is refused
+    `stopping` by name and nothing of it is stored. In neither order is it taken and then lost unanswered."""
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.3)
+    monkeypatch.setattr(knightd, "POLL_SECONDS", 0.05)
+    signed = kf.signed_scope(tmp_path)
+    answers: list[dict[str, Any]] = []
+    landed: list[tuple[int, int, bool]] = []
+    fired: list[bool] = []
+    with kf.running() as daemon:
+        paused = kf.ask({"verb": "pause", "token": kf.operator_token(), "engagement": kf.ENGAGEMENT}, kf.control_path())
+        assert paused["refused"] == []
+        request = kf.submit(signed, kf.calls(2), kf.operator_token(), workers=1)
+        entered, go = threading.Event(), threading.Event()
+        take = daemon.intake.take
+
+        def gated(kind: str, pid: int, asked: dict[str, Any]) -> dict[str, Any]:
+            entered.set()
+            go.wait(600)
+            return take(kind, pid, asked)
+
+        def client() -> None:
+            answers.append(kf.ask(request, timeout=600))
+
+        sender = threading.Thread(target=client, name="window-client")
+        set_stop = daemon.stopping.set
+
+        def land_then_set() -> None:
+            if fired:
+                # close sets the event again; only the idle pass's set lands the submission.
+                set_stop()
+                return
+            fired.append(True)
+            seen = daemon.accepted
+            sender.start()
+            assert entered.wait(600), "the submission never reached the intake's take"
+            if checked == "before":
+                go.set()
+                sender.join(600)
+                landed.append((seen, daemon.accepted, daemon.stopping.is_set()))
+                set_stop()
+            else:
+                set_stop()
+                go.set()
+                sender.join(600)
+                landed.append((seen, daemon.accepted, daemon.stopping.is_set()))
+
+        monkeypatch.setattr(daemon.intake, "take", gated)
+        monkeypatch.setattr(daemon.stopping, "set", land_then_set)
+        assert daemon.serve() == 0
+    # The connection was accepted after the idle pass read the count, and the event stood as the test placed it.
+    [(seen, accepted, stopped)] = landed
+    assert accepted == seen + 1 and stopped is (checked == "after")
+    assert "knightd: idle for 0.3 seconds" in capsys.readouterr().err
+    [found] = answers
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        rows = reader.rows(kf.ENGAGEMENT)
+    finally:
+        reader.close()
+    admits = [e["data"]["sub_id"] for e in audit.entries(kf.ENGAGEMENT)
+              if e["kind"] == commitsvc.SCHED and e["data"].get("op") == "admit"]
+    if checked == "before":
+        assert found["refused"] == [] and len(found["admitted"]) == 2
+        assert sorted(r.call_id for r in rows) == sorted(found["admitted"]) and {r.state for r in rows} == {"queued"}
+        assert admits == [found["sub_id"]]
+    else:
+        assert [r["reason_code"] for r in found["refused"]] == ["stopping"]
+        assert found["admitted"] == [] and found["sub_id"] is None
+        assert rows == [] and admits == []
 
 
 def test_knightd_warns_naming_both_paths_when_neither_tmutil_nor_the_attribute_excludes_them(monkeypatch, capsys, tmp_path):
@@ -715,22 +860,20 @@ def fast(monkeypatch, heartbeat: float = 0.02) -> None:
 
 
 def counted_polls(monkeypatch, daemon: knightd.Daemon, failing: threading.Event | None = None) -> dict[str, int]:
-    """Count the loop's polls, each once it has returned; while `failing` is set, the poll's own queue read raises
-    CommitError and the idle check's read still answers, so the loop runs on."""
+    """Count the loop's polls, each once it has returned. A pass reads the queue once, in its poll. While `failing`
+    is set every queue read raises CommitError; poll catches it and the pass counts as unanswered, so the loop runs
+    on and never idles out. A read anywhere else in serve that let the error out would end the loop."""
     polls = {"n": 0}
-    inside = threading.Event()
     real_poll, real_read = daemon.poll, daemon.commit.unfinished_engagements
 
     def poll() -> bool:
-        inside.set()
         try:
             return real_poll()
         finally:
-            inside.clear()
             polls["n"] += 1
 
     def read() -> list[str]:
-        if failing is not None and failing.is_set() and inside.is_set():
+        if failing is not None and failing.is_set():
             raise commitsvc.CommitError("the drill's queue cannot be read")
         return real_read()
 

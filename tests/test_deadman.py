@@ -124,8 +124,11 @@ def unfinished_row(engagement: str = "eng-a", call_id: str = "a" * 32) -> None:
 
 
 @contextlib.contextmanager
-def serving(daemon: knightd.Daemon) -> Iterator[list[int]]:
-    """Run `daemon.serve` on a thread of the test's until the block ends; the list gets serve's exit status."""
+def serving(daemon: knightd.Daemon, on_exit: threading.Event | None = None) -> Iterator[list[int]]:
+    """Run `daemon.serve` on a thread of the test's until the block ends; the list gets serve's exit status. When
+    `on_exit` is given it is set as the serve thread ends, whether serve returned or raised, so a test can wait on
+    the loop with no wall clock: set the same event from the loop's own progress too, wait on it, then read which
+    happened. The loop ending is the only way a wait on a failed-read signal can finish without that signal."""
     status: list[int] = []
     failed: list[BaseException] = []
 
@@ -134,6 +137,9 @@ def serving(daemon: knightd.Daemon) -> Iterator[list[int]]:
             status.append(daemon.serve())
         except BaseException as exc:  # noqa: BLE001 - handed to the test
             failed.append(exc)
+        finally:
+            if on_exit is not None:
+                on_exit.set()
 
     thread = threading.Thread(target=run, name="test-serve")
     thread.start()
@@ -664,30 +670,37 @@ def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
     unfinished_row()
     send = Sent()
     with started_with(send, monkeypatch) as daemon:
-        with serving(daemon):
+        # The fact under test: a failed queue read stops the pings and never stops the serve loop. The loop runs in
+        # a thread the OS schedules, so under heavy parallel load it can be starved for seconds; a wall-clock budget
+        # of passes made this flaky (flakes.md). Instead wait on the loop's own progress with no such budget. ran_on
+        # is set from inside the loop's own queue read, once the loop has gone on reading after its reads began
+        # failing. loop_woke is set by that same progress or, through serving's on_exit, when the serve thread ends.
+        # The two outcomes the test decides on are the loop running on (ran_on set) and the loop stopping (thread
+        # ended, ran_on still unset); a raised read reaches one or the other and cannot hang the loop. The 600 s on
+        # loop_woke is only a hang guard for a deadlock elsewhere in knightd (there is no pytest-timeout to end a hung
+        # test), not the fact under test: it is 20 times the old budget, so load cannot trip it, but a true hang
+        # still fails by name.
+        ran_on = threading.Event()
+        loop_woke = threading.Event()
+        with serving(daemon, on_exit=loop_woke):
             wait_for(lambda: len(send.sent) >= 1)
             assert daemon.watch.wait(5)
 
-            def unreadable() -> list[str]:
+            # Every queue read fails. A pass reads the queue once, in its poll, so the third failed read means the
+            # loop has run two whole passes on reads that failed.
+            real = daemon.commit.unfinished_engagements
+            reads = {"failed": 0}
+
+            def failing_read() -> list[str]:
+                reads["failed"] += 1
+                if reads["failed"] >= 3:  # the loop kept reading after its reads failed: it ran on
+                    ran_on.set()
+                    loop_woke.set()
                 raise commitsvc.CommitError("the drill's queue cannot be read")
 
-            # Only the poll's read fails; the idle check's read still answers, so the loop runs on.
-            reads = {"n": 0}
-            real = daemon.commit.unfinished_engagements
-            # The serve loop runs in a thread the operating system schedules; under heavy parallel load it can be
-            # starved for seconds, so the test waits on a signal the loop raises (ran_on, set once two failed-then-
-            # recovered reads have gone through) rather than on a wall-clock budget of passes (pipeline row 13). The
-            # cap is a hang guard, not the fact under test: the fact is that a failed read never stops the loop.
-            ran_on = threading.Event()
-
-            def alternate() -> list[str]:
-                reads["n"] += 1
-                if reads["n"] >= 4:
-                    ran_on.set()
-                return unreadable() if reads["n"] % 2 else real()
-
-            monkeypatch.setattr(daemon.commit, "unfinished_engagements", alternate)
-            assert ran_on.wait(30), "a failed poll read stopped the serve loop"
+            monkeypatch.setattr(daemon.commit, "unfinished_engagements", failing_read)
+            assert loop_woke.wait(600), "hang guard: the serve loop neither ran on nor ended in 600 s"
+            assert ran_on.is_set(), "a failed queue read stopped the serve loop"
             assert daemon.watch.wait(5)
             count = len(send.sent)
             time.sleep(0.6)
@@ -696,6 +709,183 @@ def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
             wait_for(lambda: len(send.sent) > count)
         assert daemon.watch.wait(5)
     assert "the drill's queue cannot be read" in capsys.readouterr().err
+
+
+# The idle check uses the pass's one queue read, and a read that did not answer is never idle.
+# Failed before the change: the idle check read the queue a second time, outside poll's guard, so a read that failed
+# there ended serve with the error. A pass now reads the queue once, in poll, and the idle check uses what that read
+# kept and whether it answered.
+
+HANG_GUARD = 600
+FAIL, BUSY, REAL = "fail", "busy", "real"
+
+
+class Loop(threading.Event):
+    """The serve loop as a test sees it, with no wall-clock budget: it stands in for the commit service's queue read,
+    which fails (FAIL), answers one engagement with unfinished rows (BUSY) or reads the real queue (REAL), and it is
+    the event `serving` sets as the serve thread ends. Each read, each ping of `Rung` and the thread's end notify one
+    condition, so a test waits on the loop's own signals; HANG_GUARD only catches a deadlock elsewhere in knightd,
+    since there is no pytest-timeout to end a hung test."""
+
+    def __init__(self, daemon: knightd.Daemon, mode: str, cond: threading.Condition | None = None) -> None:
+        super().__init__()
+        self.cond = cond if cond is not None else threading.Condition()
+        self.real = daemon.commit.unfinished_engagements
+        self.real_poll = daemon.poll
+        self.mode = mode
+        # When by time.monotonic each read was made, and the index of the first read of the current mode.
+        self.reads: list[float] = []
+        self.since = 0
+        self.ended_at: float | None = None
+        # Once `poll` stands in for the daemon's: the polls begun and returned, and for each read the two counts
+        # when it was made.
+        self.begun = 0
+        self.returned = 0
+        self.passes: list[tuple[int, int]] = []
+
+    def poll(self) -> bool:
+        with self.cond:
+            self.begun += 1
+        try:
+            return self.real_poll()
+        finally:
+            with self.cond:
+                self.returned += 1
+                self.cond.notify_all()
+
+    def read(self) -> list[str]:
+        with self.cond:
+            self.reads.append(time.monotonic())
+            self.passes.append((self.begun, self.returned))
+            mode = self.mode
+            self.cond.notify_all()
+        if mode == FAIL:
+            raise commitsvc.CommitError("the drill's queue cannot be read")
+        return ["eng-a"] if mode == BUSY else self.real()
+
+    def set(self) -> None:
+        with self.cond:
+            self.ended_at = time.monotonic()
+            super().set()
+            self.cond.notify_all()
+
+    def switch(self, mode: str) -> float | None:
+        """Read in `mode` from now on; return when the last read before it was made, or None."""
+        with self.cond:
+            last = self.reads[-1] if self.reads else None
+            self.mode, self.since = mode, len(self.reads)
+            return last
+
+    def made(self) -> list[float]:
+        """The times of the reads made in the current mode; call it holding the condition."""
+        return self.reads[self.since:]
+
+    def went_on_for(self, seconds: float) -> bool:
+        """Whether a read of this mode came after one made `seconds` or more past the first: the pass of that earlier
+        read finished its idle check without returning. Call it holding the condition."""
+        made = self.made()
+        return len(made) >= 3 and made[-2] - made[0] >= seconds
+
+    def until(self, done: Callable[[], bool], what: str) -> None:
+        with self.cond:
+            woke = self.cond.wait_for(lambda: done() or self.is_set(), HANG_GUARD)
+            assert woke, f"hang guard: the serve loop neither {what} nor ended in {HANG_GUARD} s"
+            assert done(), f"the serve loop ended before it {what}"
+
+
+class Rung(Sent):
+    """A sender that notifies the loop's condition after each ping it records."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cond = threading.Condition()
+
+    def __call__(self, url: str, body: bytes) -> None:
+        try:
+            super().__call__(url, body)
+        finally:
+            with self.cond:
+                self.cond.notify_all()
+
+
+def test_every_queue_read_failing_for_several_passes_neither_ends_nor_breaks_serve(fast, monkeypatch, capsys):
+    with kf.running() as daemon:
+        loop = Loop(daemon, FAIL)
+        monkeypatch.setattr(daemon.commit, "unfinished_engagements", loop.read)
+        monkeypatch.setattr(daemon, "poll", loop.poll)
+        with serving(daemon, on_exit=loop) as status:
+            loop.until(lambda: len(loop.made()) >= 6, "ran on through six failed reads")
+            assert daemon.connections == 0 and status == []
+            # A pass reads the queue once, in its poll: read n is made inside poll n, after n - 1 polls returned.
+            with loop.cond:
+                passes = list(loop.passes)
+            assert passes == [(n, n - 1) for n in range(1, len(passes) + 1)], passes
+        assert status == [0]
+    err = capsys.readouterr().err
+    assert "the drill's queue cannot be read" in err and "a signal asked it to stop" in err
+
+
+def test_queue_reads_failing_past_the_idle_time_never_count_as_idle(fast, monkeypatch, capsys):
+    """A failed read is kept as no engagement, so were it idle, a knightd whose reads fail would exit saying it has no
+    unfinished call while this one is queued."""
+    unfinished_row()
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.1)
+    with kf.running() as daemon:
+        loop = Loop(daemon, FAIL)
+        monkeypatch.setattr(daemon.commit, "unfinished_engagements", loop.read)
+        with serving(daemon, on_exit=loop) as status:
+            loop.until(lambda: loop.went_on_for(2 * knightd.IDLE_SECONDS), "ran on past twice the idle time")
+            assert status == []
+        assert status == [0]
+    err = capsys.readouterr().err
+    assert "idle for" not in err and "a signal asked it to stop" in err
+
+
+def test_queue_reads_that_answer_an_unfinished_engagement_past_the_idle_time_never_count_as_idle(
+        fast, monkeypatch, capsys):
+    """Every read answers, and each names an engagement with unfinished rows, so the idle check must see them and
+    never exit idle; only the stop at the end of the block ends serve. A mutant, `answered is not True
+    and self.unfinished`: an answered read's unfinished rows were dropped from the
+    idle check, and the one test that failed on it raced a signal against knightd's close."""
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.1)
+    with kf.running() as daemon:
+        loop = Loop(daemon, BUSY)
+        monkeypatch.setattr(daemon.commit, "unfinished_engagements", loop.read)
+        with serving(daemon, on_exit=loop) as status:
+            loop.until(lambda: loop.went_on_for(2 * knightd.IDLE_SECONDS), "ran on past twice the idle time")
+            assert status == [] and daemon.unfinished == ["eng-a"]
+        assert status == [0]
+    err = capsys.readouterr().err
+    assert "idle for" not in err and "a signal asked it to stop" in err
+
+
+def test_once_queue_reads_answer_again_the_pings_resume_and_a_truly_idle_knightd_exits_after_the_idle_time(
+        fast, monkeypatch, capsys):
+    monkeypatch.setattr(knightd, "IDLE_SECONDS", 0.3)
+    send = Rung()
+    with started_with(send, monkeypatch) as daemon:
+        assert daemon.watch.on
+        loop = Loop(daemon, BUSY, send.cond)
+        monkeypatch.setattr(daemon.commit, "unfinished_engagements", loop.read)
+        with serving(daemon, on_exit=loop) as status:
+            loop.until(lambda: len(send.sent) >= 1, "pinged")
+            loop.switch(FAIL)
+            loop.until(lambda: len(loop.made()) >= 1, "read its queue")
+            assert daemon.watch.wait(5)
+            count = len(send.sent)
+            loop.until(lambda: loop.went_on_for(2 * deadman.PING_SECONDS), "ran on through two ping periods")
+            assert daemon.watch.wait(5)
+            assert len(send.sent) == count, "a pass whose queue read failed sent a ping"
+            loop.switch(BUSY)
+            loop.until(lambda: len(send.sent) > count, "pinged again once its reads answered")
+            last_busy = loop.switch(REAL)
+            loop.until(loop.is_set, "exited idle")
+            assert status == [0]
+        assert daemon.watch.wait(5)
+    assert last_busy is not None and loop.ended_at is not None
+    assert loop.ended_at - last_busy >= knightd.IDLE_SECONDS
+    err = capsys.readouterr().err
+    assert "idle for 0.3 seconds" in err and "a signal asked it to stop" not in err
 
 
 def test_poll_returns_false_when_the_queue_cannot_be_read(monkeypatch, capsys):
@@ -711,6 +901,168 @@ def test_poll_returns_false_when_the_queue_cannot_be_read(monkeypatch, capsys):
         assert daemon.poll() is False
         assert daemon.unfinished == []
     assert "the drill's queue cannot be read" in capsys.readouterr().err
+
+
+class Clock:
+    """knightd's `time` as a test drives it: `monotonic` answers `now`, which only the test moves, and every other
+    name is the real module's. It stands in for knightd's own name alone, so no other module's clock moves."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+def test_a_queue_that_cannot_be_read_is_logged_as_it_fails_once_a_minute_while_it_fails_and_as_it_answers(
+        monkeypatch, capsys):
+    """Failed before its change: every pass whose queue read failed wrote a warning to knightd's standard error,
+    run/knightd.log, four lines a second with no end now that knightd stays up through the outage. Now it writes one
+    line when the reads start failing, at most one a minute while they go on failing, and one when they answer
+    again. The passes are driven by hand on an injected clock, a pass every POLL_SECONDS, with no sleep."""
+
+    def unreadable() -> list[str]:
+        raise queuestore.QueueError("the drill's queue cannot be read")
+
+    def lines() -> list[str]:
+        return [line for line in capsys.readouterr().err.splitlines() if "queue" in line]
+
+    clock = Clock(1000.0)
+    with kf.running() as daemon, monkeypatch.context() as patch:
+        patch.setattr(knightd, "time", clock)
+        real = daemon.commit.unfinished_engagements
+        capsys.readouterr()
+        assert daemon.poll() is True and lines() == []
+        patch.setattr(daemon.commit, "unfinished_engagements", unreadable)
+        logged: list[tuple[float, str]] = []
+        passes = 0
+        # 150 seconds of failed reads.
+        while clock.now < 1150.0:
+            assert daemon.poll() is False
+            passes += 1
+            logged += [(clock.now, line) for line in lines()]
+            clock.now += knightd.POLL_SECONDS
+        assert passes == 600
+        assert [now for now, _ in logged] == [1000.0, 1060.0, 1120.0], len(logged)
+        assert all("the drill's queue cannot be read" in line for _, line in logged)
+        assert logged[0][1] == ("knightd: warning: the queue could not be read to look for halted engagements: "
+                                "the drill's queue cannot be read")
+        assert "60 seconds" in logged[1][1] and "120 seconds" in logged[2][1]
+        # The reads answer again: one line, then none.
+        patch.setattr(daemon.commit, "unfinished_engagements", real)
+        assert daemon.poll() is True
+        assert lines() == ["knightd: the queue answers again, after 150 seconds in which it could not be read"]
+        clock.now += knightd.POLL_SECONDS
+        assert daemon.poll() is True and lines() == []
+        # A new outage, 80 seconds after the last line that said the reads fail, is said at once as a start, then
+        # not again inside the minute.
+        patch.setattr(daemon.commit, "unfinished_engagements", unreadable)
+        clock.now = 1200.0
+        assert daemon.poll() is False and lines() == [logged[0][1]]
+        clock.now = 1259.75
+        assert daemon.poll() is False and lines() == []
+        clock.now = 1260.0
+        assert daemon.poll() is False and lines() == [
+            "knightd: warning: the queue still cannot be read, 60 seconds after its reads began failing: "
+            "the drill's queue cannot be read"]
+    assert knightd.QUEUE_WARN_SECONDS == knightd.HEARTBEAT_EVENT_SECONDS == 60
+
+
+def test_a_queue_whose_reads_fail_on_alternate_passes_writes_two_lines_a_minute_and_counts_the_rest(
+        monkeypatch, capsys):
+    """Failed before its change: a pass that answered ended the outage and the next failed pass began a new one, said
+    at once, so a queue whose reads failed on alternate passes wrote a line on every pass, four a second into
+    run/knightd.log. Now a start is said only when QUEUE_WARN_SECONDS have passed since the last line that said the
+    reads fail, the answer that ends a said start is said at once, and every start and answer held back is counted on
+    the next line. Driven by hand on an injected clock, a pass every POLL_SECONDS, with no sleep."""
+
+    def lines() -> list[str]:
+        return [line for line in capsys.readouterr().err.splitlines() if "queue" in line]
+
+    clock = Clock(1000.0)
+    with kf.running() as daemon, monkeypatch.context() as patch:
+        patch.setattr(knightd, "time", clock)
+        real = daemon.commit.unfinished_engagements
+        reads = 0
+
+        def flaky() -> list[str]:
+            nonlocal reads
+            reads += 1
+            if reads % 2:
+                raise queuestore.QueueError("the drill's queue cannot be read")
+            return real()
+
+        capsys.readouterr()
+        patch.setattr(daemon.commit, "unfinished_engagements", flaky)
+        logged: list[tuple[float, str]] = []
+        # 300 seconds, 1200 passes, the reads failing and answering in turn.
+        while clock.now < 1300.0:
+            assert daemon.poll() is (reads % 2 == 0)
+            logged += [(clock.now, line) for line in lines()]
+            clock.now += knightd.POLL_SECONDS
+        assert reads == 1200
+        assert [now for now, _ in logged] == [1000.0, 1000.25, 1060.0, 1060.25, 1120.0, 1120.25, 1180.0, 1180.25,
+                                              1240.0, 1240.25], len(logged)
+        start = ("knightd: warning: the queue could not be read to look for halted engagements: "
+                 "the drill's queue cannot be read")
+        answer = "knightd: the queue answers again, after 0 seconds in which it could not be read"
+        held = "; its reads began failing or answered again 238 more times since the last line about them"
+        assert [line for _, line in logged] == [start, answer] + [start + held, answer] * 4
+        # The reads answer from now on: the starts and answers held back since 1240.25 are said once, when a minute
+        # has passed since the last start was said, and then nothing more is.
+        patch.setattr(daemon.commit, "unfinished_engagements", real)
+        logged = []
+        while clock.now < 1400.0:
+            assert daemon.poll() is True
+            logged += [(clock.now, line) for line in lines()]
+            clock.now += knightd.POLL_SECONDS
+        assert logged == [(1300.0, answer + held.replace("238", "237"))]
+
+
+def test_the_line_after_a_line_that_counts_held_back_answers_waits_the_full_minute(monkeypatch, capsys):
+    """A line that says the queue answers again and counts the starts and answers held back is a line about the
+    reads, so the next one, a start included, waits QUEUE_WARN_SECONDS from it and not from the start said before it.
+    A mutant without one line: the held answers line left the minute counted from the
+    earlier start, so a start one second after it was said at once. Driven by hand on an injected clock."""
+
+    def lines() -> list[str]:
+        return [line for line in capsys.readouterr().err.splitlines() if "queue" in line]
+
+    def unreadable() -> list[str]:
+        raise queuestore.QueueError("the drill's queue cannot be read")
+
+    clock = Clock(1000.0)
+    with kf.running() as daemon, monkeypatch.context() as patch:
+        patch.setattr(knightd, "time", clock)
+        real = daemon.commit.unfinished_engagements
+        capsys.readouterr()
+
+        def at(now: float, read: Callable[[], list[str]]) -> list[str]:
+            clock.now = now
+            patch.setattr(daemon.commit, "unfinished_engagements", read)
+            assert daemon.poll() is (read is real)
+            return lines()
+
+        start = ("knightd: warning: the queue could not be read to look for halted engagements: "
+                 "the drill's queue cannot be read")
+        # A start said at 1000 and its answer said at once; a second start and its answer inside the minute, both held.
+        assert at(1000.0, unreadable) == [start]
+        assert at(1000.25, real) == ["knightd: the queue answers again, after 0 seconds in which it could not be read"]
+        assert at(1000.5, unreadable) == []
+        assert at(1000.75, real) == []
+        # A minute after the start was said, the held answers are said and counted.
+        assert at(1059.75, real) == []
+        held = "; its reads began failing or answered again 1 more times since the last line about them"
+        assert at(1060.0, real) == [
+            "knightd: the queue answers again, after 0 seconds in which it could not be read" + held]
+        # A start a second later is held, though 61 seconds have passed since the start said at 1000; it is said,
+        # with nothing held before it to count, only once a minute has passed since the line at 1060.
+        assert at(1061.0, unreadable) == []
+        assert at(1119.75, unreadable) == []
+        assert at(1120.0, unreadable) == [start]
 
 
 def test_the_pump_thread_dying_stops_the_pings(fast, monkeypatch):
