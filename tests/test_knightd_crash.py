@@ -943,39 +943,149 @@ def test_a_crash_a_second_restart_leaves_unanswered_still_needs_the_signed_conti
 # --- SIGUSR1 writes every thread's stack to knightd's log -----------------------------
 
 # What faulthandler writes for each thread: a header, then one line a frame naming the file, the line and the function.
+# A collection running when the signal came adds one line under the current thread's header.
 DUMP_LINE = (r'(Current thread|Thread) 0x[0-9a-f]+( \[[^\]\n]*\])? \(most recent call first\):'
              r'|  File "[^"\n]+", line \d+ in [\w<>.]+'
              r'|  <no Python frame>'
+             r'|  Garbage-collecting'
              r'|  \.\.\.')
+HEADER = "(most recent call first):"
+# What Python 3.14's faulthandler writes when its walk meets a thread that is ending: `<freed thread state>` ends the
+# dump there, and `<invalid frame>`, `<freed frame>` or a frame with `???` for its file, line or function stand for one
+# it could not read. A dump can also stop after a thread's header with no mark at all, which SETTLE_SECONDS catches.
+# The thread that ends is the control socket's connection thread that answered the test's own status request just
+# before the signal (flakes.md row 26: a done child's first dump held only `<freed thread state>`, and the old wait sat
+# 30 seconds on that one signal). The same walk can kill knightd with SIGSEGV, which no resend recovers, so `quiet`
+# waits for that thread to end before every signal.
+CUT = re.compile(r"^\s*<(?!no Python frame>)[^>\n]*>$|^  File \?\?\?|, line \?\?\? in |\bin \?\?\?$", re.MULTILINE)
+# A thread's header with no frame line under it: the walk stopped there with no mark. Every line faulthandler writes
+# under a header is indented two spaces, `<no Python frame>` and `Garbage-collecting` included.
+BARE = re.compile(r"\(most recent call first\):\n(?!  )")
+# How long a dump with fewer headers than asked for and no mark must stay unchanged before it counts as ended.
+SETTLE_SECONDS = 1.0
+# How long a dump that holds every header asked for, or a `CUT` mark, must stay unchanged before it counts as ended:
+# the last header asked for can come before the walk has reached its last thread, which may still be cut, and a mark
+# can be followed by a SIGSEGV on the next thread.
+WHOLE_SETTLE_SECONDS = 0.2
+# How long a signal may bring no header at all before it is sent again: faulthandler drops a signal that reaches
+# another thread while a dump is still being written.
+NO_DUMP_SECONDS = 5.0
+# How long knightd's threads and output must stay as they are before a signal is sent.
+QUIET_SECONDS = 0.3
+
+
+def core_dumping(pid: int) -> bool:
+    """Whether the kernel is writing `pid`'s core now (`CoreDumping:` in /proc/<pid>/status, Linux 4.15 and later);
+    False where it cannot tell."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    return re.search(r"^CoreDumping:\s*1$", status, re.MULTILINE) is not None
+
+
+def died(child: subprocess.Popen[bytes], wrote: str) -> int | None:
+    """The child's exit status, or None while it runs. A SIGSEGV is its own named failure, never sent for again: a
+    product fault, counted in flakes.md as one. `wrote` is what the child wrote since the last signal, for the
+    message, since the dump that ended it may have been taken as ended before the process was reaped. While the kernel
+    hands a dying process's core to a collector (`core_pattern` a pipe, as apport's is), the process cannot be reaped
+    and `poll` says it runs, so a child the kernel marks `CoreDumping` is waited for first."""
+    code = child.poll()
+    if code is None and core_dumping(child.pid):
+        try:
+            code = child.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            code = None
+    if code == -signal.SIGSEGV:
+        pytest.fail(f"KNIGHTD SIGSEGV IN THE STACK DUMP: knightd died with SIGSEGV inside Python's all-threads "
+                    f"faulthandler dump ({sys.version.split()[0]}); docs/events.md 'The stack dump'. It wrote: "
+                    f"{wrote[-1500:]!r}", pytrace=False)
+    return code
+
+
+def quiet(child: subprocess.Popen[bytes], out: Path, wrote: str = "", sent: bool = False, seconds: float = 30) -> None:
+    """Wait until knightd's threads and its output have stayed as they are for `QUIET_SECONDS`, and, where the kernel
+    lists its threads by name (Linux on Python 3.14, which names them), no connection thread of a socket is alive: the
+    listener of the control socket is `knightd-control`, and a connection's thread is `knightd-control-connection`, cut
+    by the kernel to the same 15 characters. A dump sent while such a thread ends can be cut or kill knightd. `sent`
+    is whether a signal came before, and `wrote` what the child wrote since it, for a failure to show."""
+    tasks = Path(f"/proc/{child.pid}/task")
+    deadline = time.monotonic() + seconds
+    seen: tuple[object, ...] = ()
+    since = time.monotonic()
+    names: list[str] = []
+    while True:
+        code = died(child, wrote)
+        assert code is None, (f"knightd exited {code} {'after the last SIGUSR1' if sent else 'before SIGUSR1'}, "
+                              f"having written: {wrote[-1500:]!r}")
+        names = []
+        if tasks.is_dir():
+            for task in sorted(tasks.iterdir()):
+                try:
+                    names.append((task / "comm").read_text(encoding="utf-8", errors="replace").strip())
+                except OSError:
+                    names.append("(ended)")
+        now = time.monotonic()
+        state = (out.stat().st_size, tuple(names))
+        if state != seen:
+            seen, since = state, now
+        connected = names.count("knightd-control") > 1 or "knightd-intake-" in names
+        if not connected and now - since >= QUIET_SECONDS:
+            return
+        assert now < deadline, f"knightd's threads or output did not settle in {seconds} seconds: {names}"
+        time.sleep(0.02)
 
 
 def dumped(child: subprocess.Popen[bytes], out: Path, before: int, threads: int, seconds: float = 30) -> str:
-    """The text the child wrote to `out` past byte `before` once it holds `threads` thread headers. The child must
-    still run while it is waited for."""
-    found = ""
-
-    def complete() -> bool:
-        nonlocal found
-        assert child.poll() is None, f"knightd exited {child.returncode} on SIGUSR1"
+    """The text the child wrote to `out` past byte `before` once a dump there has ended: it holds `threads` thread
+    headers, or faulthandler marked it cut (`CUT`), and has not changed for `WHOLE_SETTLE_SECONDS`, or it holds at
+    least one header and has not changed for `SETTLE_SECONDS`. With no header after `NO_DUMP_SECONDS` it returns what
+    there is, for `dump` to send again. The child must still run while it is waited for; a failure says what it
+    wrote."""
+    start = time.monotonic()
+    deadline = start + seconds
+    size, since = -1, start
+    while True:
         found = out.read_bytes()[before:].decode("utf-8", errors="replace")
-        return found.count("(most recent call first):") >= threads and found.endswith("\n")
-
-    wait_for(complete, seconds, what=f"a stack dump of {threads} threads")
-    return found
+        code = died(child, found)
+        assert code is None, f"knightd exited {code} on SIGUSR1, having written: {found[-1500:]!r}"
+        now = time.monotonic()
+        if len(found) != size:
+            size, since = len(found), now
+        still = now - since
+        if found.endswith("\n") and ((still >= WHOLE_SETTLE_SECONDS
+                                      and (found.count(HEADER) >= threads or CUT.search(found)))
+                                     or (HEADER in found and still >= SETTLE_SECONDS)):
+            return found
+        if HEADER not in found and now - start >= NO_DUMP_SECONDS:
+            return found
+        assert now < deadline, (f"waited {seconds} seconds for a stack dump of {threads} threads; after the signal "
+                                f"knightd wrote {len(found)} bytes: {found[-1500:]!r}")
+        time.sleep(0.02)
 
 
 def dump(child: subprocess.Popen[bytes], out: Path, threads: int, named: tuple[str, ...]) -> str:
-    """Send the child SIGUSR1 until one dump names every function in `named`, and return that dump. The socket answers
-    a moment before the main thread reaches its loop, so a first dump may come before it does."""
-    deadline = time.monotonic() + 30
+    """Send the child SIGUSR1, each time once it is `quiet`, until one whole dump, with `threads` headers and no `CUT`
+    mark, names every function in `named`, and return that dump. The socket answers a moment before the main thread
+    reaches its loop, so a first dump may come before it does, and a dump cut short is sent for again."""
+    deadline = time.monotonic() + 60
+    signals = 0
+    text = ""
     while True:
+        quiet(child, out, text, signals > 0)
         before = out.stat().st_size
         os.kill(child.pid, signal.SIGUSR1)
+        signals += 1
         text = dumped(child, out, before, threads)
-        if all(f" in {name}\n" in text for name in named):
+        mark = CUT.search(text) or BARE.search(text)
+        if text.count(HEADER) >= threads and mark is None and all(f" in {name}\n" in text for name in named):
+            # A process the kernel was still dumping when the dump stopped growing dies here, by name.
+            code = died(child, text)
+            assert code is None, f"knightd exited {code} on SIGUSR1, having written: {text[-1500:]!r}"
             return text
-        assert time.monotonic() < deadline, f"no dump in 30 seconds named {named}: {text}"
-        time.sleep(0.1)
+        assert time.monotonic() < deadline, (
+            f"no whole dump of {threads} threads naming {named} after {signals} signals in 60 seconds; the last held "
+            f"{text.count(HEADER)} headers, mark {mark.group(0).strip() if mark else None!r}: {text[-1500:]!r}")
 
 
 def test_sigusr1_to_a_real_knightd_writes_every_thread_stack_and_it_keeps_running(signed, tmp_path):
@@ -991,8 +1101,8 @@ def test_sigusr1_to_a_real_knightd_writes_every_thread_stack_and_it_keeps_runnin
         assert ready(child, out)["pid"] == child.pid
         dump(child, out, 4, ("serve", "execute"))
         assert child.poll() is None and counted("leased") == 1
-    # The stop signals are as they were: a knightd that dumped its stacks still stops with status 0 on SIGTERM. The
-    # held call above never returns, so this one runs its calls at once.
+    # The stop signals are as they were: a knightd that dumped its stacks still stops with status 0 on SIGTERM. The held
+    # call above was leased when its knightd was killed, so this one starts with the engagement paused and runs none.
     done_log, done_out = tmp_path / "done.log", tmp_path / "done.out"
     with knightd_child("done", done_log, done_out) as child:
         ready(child, done_out)
