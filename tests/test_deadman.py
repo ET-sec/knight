@@ -158,6 +158,20 @@ def wait_for(done: Callable[[], bool], seconds: float = 10) -> None:
         time.sleep(0.01)
 
 
+# How long a test waits on the loop's own signals or on a send in flight before it calls the wait a hang: only a guard
+# for a deadlock elsewhere in knightd, since there is no pytest-timeout to end a hung test, never the fact under test.
+HANG_GUARD = 600
+
+
+def sends_done(daemon: knightd.Daemon) -> bool:
+    """Wait until the dead man's switch has no send in flight, and return True. The send runs on a thread the OS
+    schedules, so under heavy load a fixed 5 second join could end before it did with nothing wrong (flakes.md row 17:
+    a fixed `daemon.watch.wait(5)` failed in a whole suite at a 5 minute load of 25); HANG_GUARD only catches a send
+    that never ends."""
+    assert daemon.watch.wait(HANG_GUARD), f"hang guard: a dead man's switch send was still in flight after {HANG_GUARD} s"
+    return True
+
+
 @pytest.fixture
 def fast(monkeypatch):
     monkeypatch.setattr(knightd, "POLL_SECONDS", 0.02)
@@ -636,7 +650,7 @@ def test_knightd_pings_from_its_loop_while_a_call_is_unfinished(fast, monkeypatc
         assert daemon.watch.on and daemon.watch.state == "on"
         with serving(daemon):
             wait_for(lambda: len(send.sent) >= 3)
-        assert daemon.watch.wait(5)
+        assert sends_done(daemon)
     times = [at for at, _, _ in send.sent]
     gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
     assert all(g >= 0.2 - 0.02 for g in gaps), gaps
@@ -658,7 +672,7 @@ def test_the_ping_body_is_fixed_and_holds_no_name_id_or_count(fast, monkeypatch)
     with started_with(send, monkeypatch, f'{RECEIVER}end_url = "{END_URL}"\n') as daemon:
         with serving(daemon):
             wait_for(lambda: len(send.sent) >= 2)
-        assert daemon.watch.wait(5)
+        assert sends_done(daemon)
     assert deadman.ALIVE == b'{"event":"alive"}'
     for url, body in send.bodies():
         assert (url, body) == (URL, deadman.ALIVE)
@@ -684,7 +698,7 @@ def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
         loop_woke = threading.Event()
         with serving(daemon, on_exit=loop_woke):
             wait_for(lambda: len(send.sent) >= 1)
-            assert daemon.watch.wait(5)
+            assert sends_done(daemon)
 
             # Every queue read fails. A pass reads the queue once, in its poll, so the third failed read means the
             # loop has run two whole passes on reads that failed.
@@ -701,13 +715,13 @@ def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
             monkeypatch.setattr(daemon.commit, "unfinished_engagements", failing_read)
             assert loop_woke.wait(600), "hang guard: the serve loop neither ran on nor ended in 600 s"
             assert ran_on.is_set(), "a failed queue read stopped the serve loop"
-            assert daemon.watch.wait(5)
+            assert sends_done(daemon)
             count = len(send.sent)
             time.sleep(0.6)
             assert len(send.sent) == count
             monkeypatch.setattr(daemon.commit, "unfinished_engagements", real)
             wait_for(lambda: len(send.sent) > count)
-        assert daemon.watch.wait(5)
+        assert sends_done(daemon)
     assert "the drill's queue cannot be read" in capsys.readouterr().err
 
 
@@ -716,7 +730,6 @@ def test_a_failed_queue_read_stops_the_pings(fast, monkeypatch, capsys):
 # there ended serve with the error. A pass now reads the queue once, in poll, and the idle check uses what that read
 # kept and whether it answered.
 
-HANG_GUARD = 600
 FAIL, BUSY, REAL = "fail", "busy", "real"
 
 
@@ -871,17 +884,17 @@ def test_once_queue_reads_answer_again_the_pings_resume_and_a_truly_idle_knightd
             loop.until(lambda: len(send.sent) >= 1, "pinged")
             loop.switch(FAIL)
             loop.until(lambda: len(loop.made()) >= 1, "read its queue")
-            assert daemon.watch.wait(5)
+            assert sends_done(daemon)
             count = len(send.sent)
             loop.until(lambda: loop.went_on_for(2 * deadman.PING_SECONDS), "ran on through two ping periods")
-            assert daemon.watch.wait(5)
+            assert sends_done(daemon)
             assert len(send.sent) == count, "a pass whose queue read failed sent a ping"
             loop.switch(BUSY)
             loop.until(lambda: len(send.sent) > count, "pinged again once its reads answered")
             last_busy = loop.switch(REAL)
             loop.until(loop.is_set, "exited idle")
             assert status == [0]
-        assert daemon.watch.wait(5)
+        assert sends_done(daemon)
     assert last_busy is not None and loop.ended_at is not None
     assert loop.ended_at - last_busy >= knightd.IDLE_SECONDS
     err = capsys.readouterr().err
@@ -1074,14 +1087,14 @@ def test_the_pump_thread_dying_stops_the_pings(fast, monkeypatch):
             assert daemon.pump.alive
             daemon.pump.stop()
             assert not daemon.pump.alive
-            assert daemon.watch.wait(5)
+            assert sends_done(daemon)
             count = len(send.sent)
             time.sleep(0.8)
             assert len(send.sent) <= count + 1
             settled = len(send.sent)
             time.sleep(0.8)
             assert len(send.sent) == settled
-        assert daemon.watch.wait(5)
+        assert sends_done(daemon)
 
 
 def test_a_stop_with_calls_still_queued_sends_no_end_ping(fast, monkeypatch):
@@ -1096,7 +1109,7 @@ def test_a_stop_with_calls_still_queued_sends_no_end_ping(fast, monkeypatch):
     count = len(send.sent)
     daemon.watch.tick(False, True, 10_000.0)
     daemon.watch.tick(True, True, 20_000.0)
-    assert daemon.watch.wait(5) and len(send.sent) == count
+    assert sends_done(daemon) and len(send.sent) == count
 
 
 # --- knightd's own state, as knight status shows it (docs M1) ---------
@@ -1355,7 +1368,7 @@ def test_the_address_never_appears_in_knightd_output_or_status(fast, monkeypatch
     with started_with(send, monkeypatch, f'{RECEIVER}end_url = "{END_URL}"\n') as daemon:
         with serving(daemon):
             wait_for(lambda: len(send.sent) >= 2)
-        assert daemon.watch.wait(5)
+        assert sends_done(daemon)
         assert cli.main(["status"]) == 0
     captured = capsys.readouterr()
     assert "knightd: dead man's switch: on" in captured.err

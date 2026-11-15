@@ -379,12 +379,27 @@ def test_a_renewal_that_fails_once_recovers(home, monkeypatch):
 
 def test_the_renewer_keeps_renewing_after_a_failed_renewal(home, monkeypatch):
     # The renewer's thread ended after one renewal that raised, and the credential died silently at its expiry.
+    # A fixed 0.3 second sleep starved under load and saw fewer than two renewals (flakes.md, this test's row). The
+    # test now waits for the second renewal against a deadline, in its twin's shape (c756d36a), of 30 seconds, which
+    # costs nothing on a pass. The chain is read while the renewer appends to it, with no lock, so a read that meets
+    # an entry still being written (audit.read raises on a line that is not JSON) is only read again.
     c = credential.RunCredential("lab-001", {"r1"}, flaky(1), SCOPE)
     waits_of(c, monkeypatch)
     import time
 
+    def renewals() -> int:
+        try:
+            return kinds().count("credential_renew")
+        except audit.AuditError:
+            return 0
+
     with credential.Renewer(c, every=timedelta(seconds=0.05)) as r:
-        time.sleep(0.3)
+        deadline = time.monotonic() + 30
+        seen = renewals()
+        while seen < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            seen = renewals()
+        assert seen >= 2
         assert r._thread.is_alive()
     assert kinds().count("credential_renew") >= 2
     assert c.revoked_reason is None
