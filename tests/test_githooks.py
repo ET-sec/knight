@@ -818,6 +818,22 @@ def test_pre_push_blocks_when_the_scanner_fails_and_says_it_failed(repo, code, s
     assert repo.git(remote, "branch", "--list") == ""
 
 
+def test_pre_push_blocks_a_pushed_range_whose_commits_cannot_be_listed(pushes):
+    # The listing wall, before the scanner: the hook lists the commits a ref sends with `git rev-list`, and a range git
+    # cannot walk -- an ancestor's object missing from the clone -- blocks the push. Both scanners find no leak in a
+    # range git cannot read, so without this wall the push would pass.
+    held = pushes.on_remote("refs/heads/side")
+    child = pushes.commit(CLEAN)
+    common = pushes.repo.git(pushes.tree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    obj = Path(common) / "objects" / held[:2] / held[2:]
+    assert obj.exists(), obj
+    obj.unlink()
+    result = pushes.hook(f"refs/heads/side {child} refs/heads/side {held}\n")
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "git cannot list the commits" in result.stdout + result.stderr
+    assert LEAK not in result.stdout + result.stderr
+
+
 def test_the_policy_gate_runs_opa_when_a_catalog_file_is_staged_in_a_large_commit(repo):
     # Regression for the C1 fail-open in the old gate. The old gate read the staged files with
     # `git diff --cached --name-only | grep -qE '^(policy|catalog|examples/scope)/'`. On a commit large enough that the
