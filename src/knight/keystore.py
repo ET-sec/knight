@@ -37,9 +37,12 @@ the card's SHA-256, the suite and the custody kind. `writer_card` refuses a card
 `unwrapped` refuses a root whose derived public key does not, so a planted card or wrapped root is refused. A key is
 made once, under the chain's lock, and never for an engagement whose chain holds `engagement_closed`.
 
-While a root is unwrapped, core dumps are switched off for the rest of the process and the root's bytes live in a
-bytearray that is zeroed after use. Making a root switches them off first too, before the root exists and before a
-passphrase is read. A passphrase read from a descriptor is held in a bytearray zeroed once the command has unwrapped
+While a root is unwrapped, the process's core size limit is set to 0 for the rest of its life (RLIMIT_CORE, hard
+limit included) and the root's bytes live in a bytearray that is zeroed after use. The limit stops a core file the
+kernel writes itself; it does not stop a dump the kernel pipes to a collector, as a `core_pattern` that starts a
+program does, since the kernel does not apply a limit of 0 there (core(5)). The collector's own rules decide whether
+the dump is kept: Ubuntu's apport keeps the core of a packaged program, so a root can be left in /var/crash
+(LIMITATIONS.md). Making a root sets the limit to 0 first too, before the root exists and before a passphrase is read. A passphrase read from a descriptor is held in a bytearray zeroed once the command has unwrapped
 its key (`FdPassphrase.drop`). Python and the cryptography library make copies of key and passphrase bytes that cannot
 be zeroed, such as the `bytes` a passphrase source returns and the copy Argon2id derives from, so this narrows what a
 memory dump could hold; it does not promise a key or a passphrase is never copied.
@@ -111,7 +114,9 @@ def _zero(buffer: bytearray) -> None:
 
 
 def _no_core() -> None:
-    """Switch core dumps off for the rest of the process, hard limit included, so no dump can hold a root."""
+    """Set the core size limit to 0 for the rest of the process, hard limit included. It stops a core file the kernel
+    writes itself, not a dump the kernel pipes to a collector (core(5)), so a collector that keeps dumps can still hold
+    a root."""
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except (OSError, ValueError) as exc:
@@ -770,7 +775,7 @@ class Keys:
 
 @contextmanager
 def unwrapped(engagement: str, custody: Custody) -> Iterator[Keys]:
-    """The engagement's private key, unwrapped through `custody` for one read command, with core dumps off.
+    """The engagement's private key, unwrapped through `custody` for one read command, with the core size limit 0.
 
     The root is checked against the chain's `evidence_key` entry and zeroed when the block ends. Any failure raises
     KeystoreError naming the evidence key as unavailable.

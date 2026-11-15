@@ -975,7 +975,8 @@ def heartbeat() -> Check:
     if age > STALE_HEARTBEATS * knightd.HEARTBEAT_SECONDS:
         return Check("heartbeat", WARN, f"knightd (pid {holder}) last made a healthy pass {age}s ago; its loop, queue "
                                         f"read or pump thread may be stuck, and kill -USR1 {holder} writes every "
-                                        "thread's stack to run/knightd.log")
+                                        "thread's stack to run/knightd.log, though on Python 3.14 it can end knightd "
+                                        "(docs/events.md, The stack dump)")
     return Check("heartbeat", OK, f"knightd (pid {holder}) made a healthy pass {age}s ago")
 
 

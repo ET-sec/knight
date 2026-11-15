@@ -109,7 +109,9 @@ What this module holds:
   (`stopping`). The lock goes with it either way, and so do its sockets and its token file. Before that exit the pump takes no more
   calls and lets each running one finish and be recorded; every call it never took stays queued.
 - The stack dump (`_take_dump`): while `main` runs, SIGUSR1 has faulthandler write every thread's stack to standard
-  error, which is run/knightd.log, and knightd keeps running. Each frame names its file, line and function, and no
+  error, which is run/knightd.log, and knightd is meant to keep running; on Python 3.14 the dump can end it, and with
+  standard error closed nothing is registered and the signal's default ends it (docs/events.md). Each frame names its
+  file, line and function, and no
   value, so no argument or target is written. `main` gives the signal back as it found it when it returns.
 
 `main` checks the edition first, as `knight` does, then the home (strictly, against the anchor), then the run
@@ -158,7 +160,8 @@ PID_FILE = "knightd.pid"
 # A fixed list, taken from nothing the caller set: Docker Desktop's and Homebrew's folders, then the system's.
 SAFE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-# The signal that has knightd write every thread's stack to its standard error, run/knightd.log, and keep running.
+# The signal that has knightd write every thread's stack to its standard error, run/knightd.log; see docs/events.md for
+# when that can end knightd instead.
 DUMP_SIGNAL = signal.SIGUSR1
 # The exit status of a knightd a second signal ended before it could stop in order.
 EXIT_AT_ONCE = 1

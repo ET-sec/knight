@@ -1,9 +1,12 @@
 """LIMITATIONS.md states every residual the design accepts and every critical bypass still open (07 DOC-03, the truth slice)."""
 
+import faulthandler
 import importlib.util
+import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -3113,3 +3116,94 @@ def test_limitations_says_a_joust_ingest_raced_by_a_close_can_leave_one_sealed_f
     assert "still leaves the file sealed in the store" not in effect
     assert "X-ingest-close" in closed and "lease" in closed and "under the chain's lock" in closed, closed
     assert "`src/knight/records.py` is a boundary file" in closed, closed
+
+
+def _stack_dump_section() -> str:
+    events = (ROOT / "docs" / "events.md").read_text()
+    return events.split("## The stack dump", 1)[1].split("\n## ", 1)[0]
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=[.;])\s+(?=[A-Z`(])", " ".join(text.split()))
+
+
+def test_the_docs_say_a_stack_dump_can_end_knightd_on_python_3_14() -> None:
+    # On Python 3.14.4 the all-threads faulthandler dump knightd takes on SIGUSR1 died with SIGSEGV 1 time in 45 when a
+    # thread was ending as it was read (flakes.md row 26, product row). An operator must be told before sending it.
+    section = _stack_dump_section()
+    for phrase in ("Python 3.14", "`SIGSEGV`", "45", "3.14.4", "`<freed thread state>`", "3.12", "unproven",
+                   "`knight status`", "last resort"):
+        assert phrase in section, phrase
+    _gap, effect, closed_by = _row_with(_gap_rows(), "A `SIGUSR1` stack dump can end `knightd` on Python 3.14")
+    for phrase in ("`SIGSEGV`", "3.14.4", "unproven", "cut"):
+        assert phrase in effect, phrase
+    assert closed_by.startswith("Not yet scheduled")
+    # The advice lowers the risk and says it cannot remove it, and the doctor's stuck-heartbeat hint carries the risk.
+    assert "cannot remove it" in section and "kill -9" in section and "cannot remove it" in effect
+    assert "on Ubuntu with apport active, a `knightd` crash can leave a core holding the run's secrets" in " ".join(section.split())
+    doctor_source = " ".join((ROOT / "src" / "knight" / "doctor.py").read_text().split())
+    assert "on Python 3.14 it can end knightd" in doctor_source.replace('" "', "")
+    # Nowhere that describes the dump still promises knightd keeps running after it: every sentence about the signal
+    # or the stack dump that says it keeps running says it is only meant to.
+    today = (ROOT / "LIMITATIONS.md").read_text().split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    knightd_source = (ROOT / "src" / "knight" / "knightd.py").read_text()
+    for where, text in (("docs/events.md", section), ("LIMITATIONS.md What exists today", today),
+                        ("src/knight/knightd.py", knightd_source)):
+        for sentence in _sentences(text):
+            if ("USR1" in sentence or "stack" in sentence or "DUMP_SIGNAL" in sentence) and re.search(r"\bkeeps? running\b", sentence):
+                assert "meant to" in sentence, f"{where} still promises knightd keeps running: {sentence}"
+
+
+def test_the_docs_say_a_closed_standard_error_leaves_the_dump_signal_untaken(monkeypatch) -> None:
+    # A real knightd started with standard error closed registers no dump handler, so SIGUSR1's default ends it with no
+    # cleanup (2026-11-15, k-stackdump evidence stderr-closed-sigusr1.md).
+    section = _stack_dump_section()
+    for phrase in ("standard error", "closed", "`kill -USR1`", "no dump", "`operator.token`", "`knightd.pid`"):
+        assert phrase in section, phrase
+    today = (ROOT / "LIMITATIONS.md").read_text().split("## What exists today", 1)[1].split("## Known gaps", 1)[0]
+    assert "standard error closed" in today
+    _gap, covers, _closed = _row_with(_gap_rows(), "The stack dump covers `knightd` only")
+    assert "standard error closed" in covers and "ends it at once" in covers
+    # Held to the code: with standard error closed, _take_dump registers nothing, so the signal keeps its default.
+    # Change this test and the sentences above together if knightd ever registers its dump elsewhere (K-DUMP-TARGET).
+    from knight import knightd
+
+    closed = open(os.devnull, "w")
+    closed.close()
+    monkeypatch.setattr(sys, "stderr", closed)
+    try:
+        assert knightd._take_dump() is False
+    finally:
+        registered = faulthandler.unregister(knightd.DUMP_SIGNAL)
+    assert registered is False
+
+
+def test_the_docs_say_the_core_limit_does_not_stop_a_piped_dump() -> None:
+    # keystore._no_core sets RLIMIT_CORE 0, which the kernel does not apply to a dump piped to a collector (core(5)).
+    keystore_source = (ROOT / "src" / "knight" / "keystore.py").read_text()
+    from knight import keystore
+
+    assert "so no dump can hold a root" not in keystore_source
+    assert "does not stop a dump the kernel pipes" in " ".join((keystore.__doc__ or "").split())
+    assert "not a dump the kernel pipes to a collector" in " ".join((keystore._no_core.__doc__ or "").split())
+    assert "core dumps off" not in " ".join((keystore.unwrapped.__doc__ or "").split())
+    # Decision 0022 keeps item 13 as it was decided and takes the correction as a dated note (docs/decisions/README.md:
+    # a factual correction is a dated note, never an edit of history), listed in the index row.
+    decision = (ROOT / "docs" / "decisions" / "0022-evidence-sealed-per-engagement.md").read_text()
+    assert "13. **Keys in memory.** While a root is unwrapped, core dumps are switched off for the rest of the process" in decision, "item 13 is history: correct it by a dated note"
+    notes = decision.split("## Notes", 1)[1]
+    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-15:")]
+    for phrase in ("core(5)", "apport", "PR_SET_DUMPABLE", "does not apply a limit of 0"):
+        assert phrase in note, phrase
+    index = (ROOT / "docs" / "decisions" / "README.md").read_text()
+    (row,) = [line for line in index.splitlines() if line.startswith("| [0022]")]
+    assert "note of 2026-11-15" in row
+    _gap, effect, closed_by = _row_with(_gap_rows(), "A crash can leave a root in a core dump a collector keeps")
+    for phrase in ("core(5)", "apport", "/var/crash", "not run with a real `knightd`", "owner's setting"):
+        assert phrase in effect, phrase
+    assert closed_by.startswith("Proposed to the owner")
+    # Held to the code: the row says the guard is only proposed, so no Knight source sets PR_SET_DUMPABLE yet. When it
+    # lands, this row, the keystore docstrings and decision 0022 change with it.
+    assert not [p for p in (ROOT / "src" / "knight").rglob("*.py") if "PR_SET_DUMPABLE" in p.read_text()]
+    _gap, sealed, _closed = _row_with(_gap_rows(), "Sealed evidence opens on this Mac for whoever holds the key")
+    assert "core dumps are off" not in sealed and "core size limit is 0" in sealed
