@@ -463,27 +463,52 @@ def test_a_reason_that_only_reads_like_a_decoy_does_not_stop_the_lane(monkeypatc
     assert [r.status for r in results] == ["refused", "done"]
 
 
+def slots_that_say_queued(monkeypatch) -> threading.Event:
+    """Makes the dispatcher's target slots set the returned event when a call finds its slot taken and starts to wait
+    for it, so a test can stop a lane while that call is queued, not before it reaches the slot."""
+    queued = threading.Event()
+
+    class Slot(threading.Semaphore):
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            if super().acquire(blocking=False):
+                return True
+            if not blocking:
+                return False
+            queued.set()
+            return super().acquire(True, timeout)
+
+    monkeypatch.setattr(dispatch.threading, "Semaphore", Slot)
+    return queued
+
+
 def test_a_call_waiting_for_its_target_slot_does_not_start_after_its_lane_stops(monkeypatch, home):
-    gate_open = threading.Event()
-    started = []
+    # Events, not timers, which under load let the slot free before the stop. Either of r0 and r1 may take
+    # a.lab.test's slot first; the decoy stops the lane only once the other is queued for it, and the holder keeps the
+    # slot until the lane is swept, which stop_lane does after it marks the lane stopped.
+    queued, lane_swept = slots_that_say_queued(monkeypatch), threading.Event()
+    started: list[str] = []
+    seen_queued: list[bool] = []
+    waited: list[bool] = []
 
     def slow_then_decoy(c, *a, lane_stopped=None, **k):
         started.append(c["run_id"])
         if c["target"] == "lure.lab.test":
+            seen_queued.append(queued.wait(30))
             return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True)
-        gate_open.wait(2)
+        waited.append(lane_swept.wait(30))
         return run.Result("done", dict(c))
 
     monkeypatch.setattr(run, "execute", slow_then_decoy)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: lane_swept.set() or [])
     calls = [ranked("a.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2), ranked("lure.lab.test", 2, rank=3)]
-    timer = threading.Timer(0.3, gate_open.set)
-    timer.start()
     results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=3, per_target=1)
-    timer.cancel()
-    # r1 waited behind r0 for a.lab.test's slot; the decoy stopped the lane meanwhile, so r1 never started.
-    assert "r1" not in started
-    assert results[1].reasons[0].startswith("lane scout stopped")
+    # The call that waited for a.lab.test's slot while the decoy stopped the lane never started.
+    ran = [r for r in started if r in ("r0", "r1")]
+    assert len(ran) == 1, f"both calls on a.lab.test started: {started}"
+    waiter = 1 if ran == ["r0"] else 0
+    assert results[waiter].reasons[0].startswith("lane scout stopped")
+    assert seen_queued == [True], "no call ever waited for a.lab.test's slot"
+    assert waited == [True], "the slot's holder never saw the decoy's lane stop"
 
 
 def test_the_runner_hands_each_call_its_lane_stop_check(monkeypatch, home):
@@ -921,22 +946,41 @@ def test_a_dispatcher_refusal_of_an_osint_call_is_recorded_as_a_query(monkeypatc
 def test_a_lookup_waiting_for_its_source_slot_is_recorded_when_its_lane_stops(monkeypatch, home, halts):
     # The same refusal at the dispatcher's last check before a call runs: r1 waits behind r0 for crt.sh's slot, rdap
     # stops the lane meanwhile, and r1 is refused once the slot frees, with a query that says so.
-    gate_open = threading.Event()
+    # Events, not timers, as in the run lane's test above: rdap stops the lane only once a lookup is queued for crt.sh's
+    # slot, and the holder keeps the slot until the lane is swept. Either of r0 and r1 may take the slot first.
+    queued, lane_swept = slots_that_say_queued(monkeypatch), threading.Event()
+    started: list[str] = []
+    seen_queued: list[bool] = []
+    waited: list[bool] = []
 
     def slow_then_decoy(c, scope, **kw):
+        started.append(c["run_id"])
         if c["tool"] == "crtsh":
-            gate_open.wait(2)
+            waited.append(lane_swept.wait(30))
+        else:
+            seen_queued.append(queued.wait(30))
         return decoy_lookup(c, scope, **kw)
 
+    sweep = audit.stop_containers
+
+    def swept(engagement, lane=None):
+        try:
+            return sweep(engagement, lane)
+        finally:
+            lane_swept.set()
+
     monkeypatch.setattr(osint, "execute", slow_then_decoy)
+    monkeypatch.setattr(audit, "stop_containers", swept)
     calls = [lookup(0, rank=1), lookup(1, rank=2), lookup(2, tool="rdap", rank=3)]
-    timer = threading.Timer(0.3, gate_open.set)
-    timer.start()
     results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=3, per_target=1)
-    timer.cancel()
-    assert results[1].reasons[0].startswith("lane osint stopped")
-    q = [x for x in osint_queries() if x["run_id"] == "r1"]
+    ran = [r for r in started if r in ("r0", "r1")]
+    assert len(ran) == 1, f"both lookups on crt.sh started: {started}"
+    waiter = "r1" if ran == ["r0"] else "r0"
+    assert results[int(waiter[1:])].reasons[0].startswith("lane osint stopped")
+    q = [x for x in osint_queries() if x["run_id"] == waiter]
     assert len(q) == 1 and q[0]["lane_stopped"] is True and q[0]["sent"] is False
+    assert seen_queued == [True], "no lookup ever waited for crt.sh's slot"
+    assert waited == [True], "the slot's holder never saw rdap's lane stop"
 
 
 def test_a_dispatcher_refusal_never_records_a_subject_the_scope_does_not_list(monkeypatch, home):
