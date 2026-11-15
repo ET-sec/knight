@@ -544,3 +544,227 @@ def test_commit_msg_lets_through_a_flag_with_a_double_hyphen_and_a_colon(repo):
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
     assert repo.commits(repo.linked) == before + 1
     assert repo.git(repo.linked, "log", "-1", "--format=%B").strip() == message.strip()
+
+
+# pre-push scans what each push sends: git hands the hook one line per ref it updates, the local ref and commit, the
+# remote ref and the commit the remote holds there, and the hook scans the commits each line adds. Before, it scanned
+# the commits on local branches that no remote held, whatever the push sent, so a commit pushed from a detached head,
+# by bare hash or as a tag went out unscanned. Each push below runs through gitleaks where it is installed and through
+# a stand-in everywhere, so CI, which has no gitleaks, runs every shape too.
+LEAK = "public-rule-271828182845"  # A fake value only the test repository's public rule matches.
+CLEAN = "nothing to report\n"
+LEAK_BLOCKED = "pre-push: BLOCKED, secret or personal data in unpushed history"
+SCANNER_BLOCKED = "pre-push: BLOCKED, the secret scanner failed"
+NO_REFS = "pre-push: git named no refs to push"
+STAND_IN = r"""#!/bin/sh
+# Stands in for gitleaks: reads the commits git log names with the hook's log options, split on spaces as gitleaks
+# splits them, and finds the public rule's pattern. As gitleaks does, it finds no leak in a range git cannot read.
+code=1 opts= prev= src=
+for a in "$@"; do
+  [ "$prev" = --exit-code ] && code=$a
+  case $a in --log-opts=*) opts=${a#--log-opts=} ;; esac
+  prev=$a src=$a
+done
+git -C "$src" log -p -U0 $opts 2>/dev/null | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
+exit 0
+"""
+SCANNERS = [pytest.param("gitleaks", marks=pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")), "stand-in"]
+# How a commit leaves: from the branch, from a detached head, by bare hash to a new or an existing remote ref, as a tag.
+SHAPES = ["branch", "detached-head", "bare-hash-new-ref", "bare-hash-existing-ref", "annotated-tag", "lightweight-tag"]
+
+
+class Pushes:
+    """Pushes from the linked worktree to a bare origin that already holds side's first commit."""
+
+    def __init__(self, repo: Repository):
+        self.repo = repo
+        self.tree = repo.linked
+        self.remote = repo.remote()
+        first = self.run("side")
+        assert first.returncode == 0, first.stdout + first.stderr
+
+    def run(self, *specs: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "push", "-q", "origin", *specs], cwd=self.tree, env=self.repo.env, capture_output=True, text=True, check=False)
+
+    def commit(self, text: str, where: Path | None = None) -> str:
+        """Commits one new file holding `text` where HEAD is, through the commit-msg hook under test; returns the commit."""
+        where = where or self.tree
+        n = self.repo.commits(where)
+        put(where, f"notes-{n}.txt", text)
+        self.repo.git(where, "add", f"notes-{n}.txt")
+        self.repo.git(where, "commit", "-q", "-m", f"notes {n}")
+        return self.repo.git(where, "rev-parse", "HEAD").strip()
+
+    def detach(self) -> None:
+        self.repo.git(self.tree, "checkout", "-q", "--detach")
+
+    def refs(self) -> str:
+        return self.repo.git(self.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+
+    def on_remote(self, ref: str) -> str | None:
+        """The commit the remote holds at `ref`, or None when it holds no such ref."""
+        done = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"], cwd=self.remote, env=self.repo.env, capture_output=True, text=True, check=False)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    def elsewhere(self) -> Path:
+        """A clone of origin with no hooks, for commits that reach the remote from another machine or from before the hook."""
+        path = self.repo.base / "other clone"
+        self.repo.git(self.repo.base, "clone", "-q", "-b", "side", str(self.remote), str(path))
+        return path
+
+    def hook(self, stdin: str) -> subprocess.CompletedProcess:
+        """Runs this checkout's pre-push in the linked worktree as git does, with `stdin` as the lines git hands it."""
+        return subprocess.run([str(HOOKS / "pre-push"), "origin", str(self.remote)], cwd=self.tree, env=self.repo.env, input=stdin, capture_output=True, text=True, check=False)
+
+
+@pytest.fixture(params=SCANNERS)
+def pushes(repo, request):
+    if request.param == "stand-in":
+        bin_dir = repo.base / "stand-in"
+        bin_dir.mkdir()
+        put(bin_dir, "gitleaks", STAND_IN).chmod(0o755)
+        repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    return Pushes(repo)
+
+
+def send(pushes: Pushes, shape: str, text: str) -> tuple[subprocess.CompletedProcess, str, str]:
+    """Commits `text` and pushes that commit in `shape`; returns the push, the remote ref it names and the commit."""
+    if shape == "branch":
+        commit = pushes.commit(text)
+        return pushes.run("side"), "refs/heads/side", commit
+    pushes.detach()
+    commit = pushes.commit(text)
+    if shape == "detached-head":
+        return pushes.run("HEAD:refs/heads/detached"), "refs/heads/detached", commit
+    # Back on side, the commit is on no local branch and away from HEAD.
+    pushes.repo.git(pushes.tree, "checkout", "-q", "side")
+    if shape == "bare-hash-new-ref":
+        return pushes.run(f"{commit}:refs/heads/by-hash"), "refs/heads/by-hash", commit
+    if shape == "bare-hash-existing-ref":
+        return pushes.run(f"{commit}:refs/heads/side"), "refs/heads/side", commit
+    if shape == "annotated-tag":
+        pushes.repo.git(pushes.tree, "tag", "-a", "-m", "release", "v1", commit)
+    else:
+        pushes.repo.git(pushes.tree, "tag", "v1", commit)
+    return pushes.run("refs/tags/v1"), "refs/tags/v1", commit
+
+
+def assert_blocked(pushed: subprocess.CompletedProcess, reason: str) -> None:
+    out = pushed.stdout + pushed.stderr
+    assert pushed.returncode != 0, out
+    assert reason in out, out
+    # The scanner runs with --redact and the hook never prints what it found.
+    assert LEAK not in out
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_pre_push_blocks_a_leak_in_every_shape_a_commit_is_pushed(pushes, shape):
+    # The branch shape was blocked before too. Every other shape went through, and the leak reached the remote.
+    before = pushes.refs()
+    pushed, _, _ = send(pushes, shape, LEAK)
+    assert_blocked(pushed, LEAK_BLOCKED)
+    assert pushes.refs() == before
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_pre_push_lets_a_clean_commit_through_in_every_shape(pushes, shape):
+    # Passed before too: the per-ref scan must not block what holds no leak.
+    pushed, ref, commit = send(pushes, shape, CLEAN)
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    assert pushes.on_remote(ref) == commit
+
+
+def test_pre_push_lets_a_delete_through_while_a_leak_waits_on_an_unpushed_local_branch(pushes):
+    # A delete sends no commits. Before, the hook scanned every local branch whatever the push sent, and blocked it.
+    assert pushes.run("side:refs/heads/doomed").returncode == 0
+    pushes.commit(LEAK)
+    deleted = pushes.run(":refs/heads/doomed")
+    assert deleted.returncode == 0, deleted.stdout + deleted.stderr
+    assert pushes.on_remote("refs/heads/doomed") is None
+
+
+@pytest.mark.parametrize("target", ["refs/heads/side", "refs/heads/fresh"], ids=["update", "new-ref"])
+def test_pre_push_does_not_flag_again_a_leak_the_remote_already_holds(pushes, target):
+    # Passed before too. An update scans from the commit the remote holds at the ref, and a new ref leaves out what the
+    # fetched remote-tracking refs hold, so the leak under the clean commit is not scanned again.
+    other = pushes.elsewhere()
+    pushes.commit(LEAK, where=other)
+    pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/side")
+    pushes.repo.git(pushes.tree, "fetch", "-q", "origin")
+    pushes.repo.git(pushes.tree, "checkout", "-q", "--detach", "origin/side")
+    commit = pushes.commit(CLEAN)
+    pushed = pushes.run(f"HEAD:{target}")
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    assert pushes.on_remote(target) == commit
+
+
+@pytest.mark.parametrize("leaks", [True, False], ids=["leak", "clean"])
+def test_pre_push_scans_a_forced_update_over_a_remote_commit_this_clone_has_never_seen(pushes, leaks):
+    # The remote's commit at side came from elsewhere and was never fetched, so the hook cannot start the range there:
+    # it scans the pushed commit less what the remote-tracking refs hold. Before, a leak from a detached head went out.
+    other = pushes.elsewhere()
+    theirs = pushes.commit(CLEAN, where=other)
+    pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/side")
+    pushes.detach()
+    ours = pushes.commit(LEAK if leaks else CLEAN)
+    pushed = pushes.run("+HEAD:refs/heads/side")
+    if leaks:
+        assert_blocked(pushed, LEAK_BLOCKED)
+        assert pushes.on_remote("refs/heads/side") == theirs
+    else:
+        assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+        assert pushes.on_remote("refs/heads/side") == ours
+
+
+@pytest.mark.parametrize("leak_first", [False, True], ids=["clean-first", "leak-first"])
+def test_pre_push_blocks_a_push_of_two_refs_when_one_of_them_leaks(pushes, leak_first):
+    # Before, the clean branch was scanned and the leak, on no branch, went out with it.
+    pushes.commit(CLEAN)
+    pushes.detach()
+    leak = pushes.commit(LEAK)
+    pushes.repo.git(pushes.tree, "checkout", "-q", "side")
+    specs = ["side", f"{leak}:refs/heads/leaky"]
+    before = pushes.refs()
+    pushed = pushes.run(*(reversed(specs) if leak_first else specs))
+    assert_blocked(pushed, LEAK_BLOCKED)
+    assert pushes.refs() == before
+
+
+def test_pre_push_with_no_refs_to_push_scans_every_local_branch_and_says_so(pushes):
+    # git runs pre-push with no lines when every ref is up to date. Nothing leaves then, and the hook runs the scan it
+    # ran before, over the unpushed commits on local branches, and says it did. Before, it said nothing.
+    first = pushes.repo.git(pushes.tree, "rev-parse", "HEAD").strip()
+    quiet = pushes.run("side")
+    assert quiet.returncode == 0, quiet.stdout + quiet.stderr
+    assert NO_REFS in quiet.stdout + quiet.stderr
+    pushes.commit(LEAK)
+    caught = pushes.run(f"{first}:refs/heads/side")
+    assert_blocked(caught, LEAK_BLOCKED)
+    assert NO_REFS in caught.stdout + caught.stderr
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f"refs/heads/side {'1' * 40} refs/heads/side {'0' * 40}\n", "refs/heads/side\n"],
+    ids=["commit-not-held", "short-line"],
+)
+def test_pre_push_blocks_a_line_it_cannot_scan(pushes, line):
+    # Before, the hook read no lines and passed both.
+    result = pushes.hook(line)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "pre-push: BLOCKED" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("code", "says"), [(1, ""), (2, ""), (0, "ERR [git] fatal: bad object")], ids=["exit-1", "exit-2", "error-with-exit-0"])
+def test_pre_push_blocks_when_the_scanner_fails_and_says_it_failed(repo, code, says):
+    # gitleaks exits 1 on an error of its own, and it reports a range git cannot read as an error and exits 0. Before,
+    # the hook called every failure a leak, and let the last through.
+    bin_dir = repo.base / "failing scanner"
+    bin_dir.mkdir()
+    put(bin_dir, "gitleaks", f"#!/bin/sh\necho {shlex.quote(says)} >&2\nexit {code}\n").chmod(0o755)
+    repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    remote = repo.remote()
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    pushed = repo.push(repo.linked, "side")
+    assert_blocked(pushed, SCANNER_BLOCKED)
+    assert repo.git(remote, "branch", "--list") == ""

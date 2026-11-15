@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Last check before anything leaves the machine: scans every unpushed commit.
+# Last check before anything leaves the machine: scans every commit a push sends.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 # shellcheck source=.githooks/lib.sh
@@ -9,5 +9,58 @@ CONFIG="$ROOT/.gitleaks.toml"
 # As in pre-commit: only a config that is not there leaves the public rules in place.
 LOCAL_CONFIG="$(private_file .gitleaks.local.toml)" || [ $? -eq 1 ] || { echo "pre-push: BLOCKED, private file lookup failed for .gitleaks.local.toml"; exit 1; }
 if [ -n "$LOCAL_CONFIG" ]; then CONFIG="$LOCAL_CONFIG"; fi
-gitleaks git --redact --no-banner --config "$CONFIG" --log-opts="--branches --not --remotes" "$ROOT" >/dev/null 2>&1 || {
-  echo "pre-push: BLOCKED, secret or personal data in unpushed history; rewrite the commit before pushing"; exit 1; }
+command -v gitleaks >/dev/null || { echo "pre-push: BLOCKED, the secret scanner failed: gitleaks is not installed"; exit 1; }
+
+# gitleaks exits 1 on an error of its own, so a leak gets a code of its own. It also reports a range git cannot read
+# as an error and exits 0, so git lists each range first, and any error gitleaks prints blocks the push.
+LEAK=3
+
+# scan WHERE REVISION...: scans the commits git rev-list REVISION... names, given as hashes and options with no spaces.
+scan() {
+  local where="$1" out rc=0
+  shift
+  git rev-list "$@" -- >/dev/null 2>&1 </dev/null || {
+    echo "pre-push: BLOCKED, the secret scanner failed: git cannot list the commits $where"; exit 1; }
+  out="$(gitleaks git --redact --no-banner --log-level error --exit-code "$LEAK" --config "$CONFIG" --log-opts="$*" "$ROOT" 2>&1 </dev/null)" || rc=$?
+  if [ "$rc" -eq "$LEAK" ]; then
+    echo "pre-push: BLOCKED, secret or personal data in unpushed history; rewrite the commit before pushing"
+    echo "pre-push: the leak is in the commits $where"
+    exit 1
+  fi
+  # The output is never printed: with --log-level error it holds only errors, but a finding stays on this machine.
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    echo "pre-push: BLOCKED, the secret scanner failed (exit $rc) on the commits $where; nothing was pushed"; exit 1
+  fi
+}
+
+zero() { case "$1" in *[!0]*) return 1 ;; *) return 0 ;; esac; }
+
+# git hands the hook one line per ref the push updates: local ref, local hash, remote ref, remote hash.
+lines=""
+[ -t 0 ] || lines="$(cat)"
+count=0
+[ -z "$lines" ] || while read -r local_ref local_hash remote_ref remote_hash rest; do
+  count=$((count + 1))
+  if [ -z "$remote_hash" ] || [ -n "$rest" ] || [[ ! "$local_hash$remote_hash" =~ ^[0-9a-f]+$ ]]; then
+    echo "pre-push: BLOCKED, git handed the hook a line it cannot read"; exit 1
+  fi
+  # A delete sends no commits.
+  if zero "$local_hash"; then continue; fi
+  where="$local_ref pushes to $remote_ref"
+  commit="$(git rev-parse -q --verify "$local_hash^{commit}" </dev/null)" || {
+    echo "pre-push: BLOCKED, $where an object that is not a commit this clone holds, which the hook cannot scan"; exit 1; }
+  if ! zero "$remote_hash" && base="$(git rev-parse -q --verify "$remote_hash^{commit}" </dev/null)"; then
+    # An update: the commits after the one the remote holds at that ref.
+    scan "$where" "$commit" --not "$base"
+  else
+    # A new ref, or a forced update over a commit this clone has never seen: everything no remote-tracking ref holds.
+    scan "$where" "$commit" --not --remotes
+  fi
+done <<<"$lines"
+
+# git runs the hook with no lines when every ref is up to date, so nothing leaves. The hook then runs the scan it ran
+# before it read the lines, and says so, so a call with no lines is never weaker than that scan and never silent.
+if [ "$count" -eq 0 ]; then
+  echo "pre-push: git named no refs to push; scanned the unpushed commits on every local branch instead"
+  scan "on local branches" --branches --not --remotes
+fi
