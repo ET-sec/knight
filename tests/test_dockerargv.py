@@ -77,8 +77,11 @@ def test_the_broker_runs_with_the_tools_hardening_and_no_core_or_swap(monkeypatc
     words, tool_words = dockerargv.args(cmd)[1:], dockerargv.args(tool)[1:]
     mine, theirs = _flags(words), _flags(tool_words)
     # Every hardening flag the tool runs with, the same way.
-    for flag in ("--rm", "--log-driver", "--cap-drop", "--security-opt", "--read-only", "--cpus", "--network"):
+    for flag in ("--log-driver", "--cap-drop", "--security-opt", "--read-only", "--cpus", "--network"):
         assert mine[flag] == theirs[flag], flag
+    # The broker is removed by Docker as it exits; the tool runs without --rm, so Knight can read Docker's
+    # record of a memory kill in it before Knight removes it.
+    assert mine["--rm"] == [""] and "--rm" not in theirs
     assert mine["--tmpfs"] == ["/tmp:rw,noexec,nosuid,size=1m"]
     # Its own user, small limits, no core dump, and no swap beyond its memory.
     assert mine["--user"] == ["65533:65533"] and theirs["--user"] == ["65534:65534"]

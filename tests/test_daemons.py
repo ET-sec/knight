@@ -136,6 +136,11 @@ class FakeDaemon:
         if dockerargv.args(cmd)[0] == "info":
             # Each call asks its daemon who it is, through the same bounded reader a tool container uses.
             return Container(cmd, INFO, False)
+        if dockerargv.args(cmd)[0] in ("inspect", "rm"):
+            # Each tool container that returned has its State read and is then removed; every one of them exited 0.
+            answered = dockerinfo.after_run(list(cmd))
+            assert answered is not None, cmd
+            return Container(cmd, answered.stdout.getvalue(), False)
         if "-sL" in cmd:
             return Container(cmd, ADDRESS, False)
         if "/opt/knight/fetch.py" in cmd:
@@ -236,13 +241,15 @@ def test_docker_host_and_docker_context_never_reach_a_docker_command(verified, m
 @needs_opa
 def test_every_container_knight_starts_keeps_no_log(verified, monkeypatch, real_identity, real_stop_containers, real_drop_all):
     # Failed before its fix: every tool, name lookup, fetcher and guard container kept a Docker log of its
-    # output under the daemon's data root. Each docker run in the full drive now has --log-driver none after --rm.
+    # output under the daemon's data root. Each docker run in the full drive now has --log-driver none after its
+    # leading flags: -d --rm for a guard, and nothing for a tool, whose container Knight removes itself once it has
+    # read its State.
     fake = drive(monkeypatch, verified)
     runs = [dockerargv.args(cmd) for cmd, _ in fake.calls if dockerargv.sub(cmd) == "run"]
     assert any("-d" in args for args in runs) and any("-d" not in args for args in runs)
     for args in runs:
-        rm = args.index("--rm")
-        assert args[rm + 1:rm + 3] == ["--log-driver", "none"], args
+        driver = args.index("--log-driver")
+        assert args[driver + 1] == "none" and args[:driver] in (["run"], ["run", "-d", "--rm"], ["run", "-i", "--rm"]), args
 
 
 # --- the lanes daemon, from the operator's knight.toml ------------------------------------

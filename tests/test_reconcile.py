@@ -10,9 +10,11 @@ with the dead child's containers `place`d on the parent's fake daemon. Each test
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import shutil
+import subprocess
 import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,8 +22,11 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
+import dockerargv
+import dockercli
+import dockerinfo
 import fakebackend
-from knight import audit, cli, commit, daemons, decision, failure, records, run, scope
+from knight import audit, cli, commit, container, daemons, decision, failure, guard, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -545,4 +550,105 @@ def test_crash_point_6_death_inside_reconcile_after_the_kill_is_finished_by_the_
     calls = [e for e in _entries() if e["kind"] == "call"]
     assert len(calls) == 1 and calls[0]["data"]["status"] == "abandoned" and "unstopped" not in calls[0]["data"]
     assert calls[0]["data"]["containers_removed"] == [] and calls[0]["data"]["start_entry"] == start["seq"]
+    assert audit.open_starts(_entries()) == [] and _leases() == []
+
+
+# --- A tool's container runs without --rm, so a crash between its wait and its removal leaves it exited ---------
+# Docker.run reads the container's State and only then removes it (docker rm -f in a finally), so a Knight process
+# that dies between the two leaves the container exited, with its call's labels, and its guard still running. The
+# crash half failed before F3's reader (41de7c08: the container ran with --rm and nothing ran after its wait); the
+# sweep and reconcile halves pin what clears it, so a later change cannot assume a halt's sweep does.
+
+NMAP = profile.load("scout", "nmap")
+# nmap's profile with no `output` key: the unwrapped path, whose docker run takes no control stream on its stdin.
+UNWRAPPED = profile.Profile({key: value for key, value in NMAP.data.items() if key != "output"})
+
+
+def _crashes_after_the_wait(monkeypatch, log, prof, argv, spec, commit_step=None):
+    """Docker.run on the test daemon in a process that dies once the tool's docker run has returned, at the State read
+    before the removal, so nothing Docker.run does after it runs. Each docker command it sends is a line of `log`, and
+    it holds the call's lease, as run.execute does. It runs in a forked child, so its patches never reach the test."""
+
+    def popen(cmd, **kwargs):
+        if Path(str(cmd[0])).name != "docker":
+            return dockercli.REAL_POPEN(cmd, **kwargs)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(list(cmd)) + "\n")
+        if dockerargv.sub(cmd) == "inspect":
+            # The process is killed here, after the wait: its finally never runs.
+            os._exit(23)
+        return dockerinfo.Process(list(cmd), b"<nmaprun/>", b"", 0, False, stdin=kwargs.get("stdin"))
+
+    from knight import reconcile
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: dockercli.DOCKER if name == "docker" else dockercli.REAL_WHICH(name, *a, **k))
+    monkeypatch.setattr(guard, "start", lambda *a, **k: a[2])
+    monkeypatch.setattr(guard, "stop", lambda name, *, daemon: None)
+    # The guard's own address, read at the commit with a docker inspect of its own (main's guard.source_address), is
+    # answered here, so the only docker inspect this process sends is the tool's State read it dies at.
+    monkeypatch.setattr(guard, "source_address", lambda name, network, toward, **_: fakebackend.SOURCE_ADDRESSES[6 if ":" in toward else 4])
+    with reconcile.lease(ENGAGEMENT, spec.call_id):
+        container.Docker(daemons.lanes()).run(prof, argv, "knight-nmap:test", spec, name="knight-crash", timeout=7, commit=commit_step)
+
+
+@pytest.mark.parametrize("phase", ["lookup", "tool"])
+def test_a_crash_between_the_wait_and_the_remove_leaves_an_exited_container_reconcile_removes_and_a_sweep_does_not(
+    phase, monkeypatch, capsys, tmp_path, real_sweep, real_drop_all,
+):
+    # lookup: a name lookup's container, before the call's commit, so no start names the call and reconcile's orphan
+    # pass removes it. tool: the tool's container, after the commit, so the start is open and reconcile's first pass
+    # abandons the call and removes it. Both remove by the call's label (Backend.kill_call: docker ps -a, docker rm -f).
+    call_id = secrets.token_hex(16)
+    lookup = phase == "lookup"
+    spec = container.Isolation(
+        "knight-lab", "r1", ENGAGEMENT, "scout", allowed=guard.EMBEDDED_RESOLVER if lookup else ADDRESS,
+        guard_image="knight-guard:test", mode=container.RESOLVE if lookup else container.GUARDED, call_id=call_id,
+        attempt=1, deadline=datetime.now(UTC) + timedelta(minutes=4),
+    )
+    if lookup:
+        prof, argv, step = NMAP, NMAP.resolve_argv("juice-shop.lab.test"), None
+    else:
+        prof, argv, step = UNWRAPPED, ["nmap", "-sT", "--top-ports", "100", ADDRESS], (lambda **_: _start(call_id) and None)
+    log = tmp_path / "sent.jsonl"
+    _dies(lambda: _crashes_after_the_wait(monkeypatch, log, prof, argv, spec, step), 23)
+
+    # The process sent the container's docker run and the State read it died at, and no docker rm -f; the run carried
+    # no --rm, so the daemon keeps the container, exited, with the labels of the call.
+    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [dockerargv.sub(cmd) for cmd in sent] == ["run", "inspect"]
+    assert "--rm" not in dockerargv.args(sent[0])
+    labels = dict(value.split("=", 1) for flag, value in zip(sent[0], sent[0][1:], strict=False) if flag == "--label")
+    assert labels["knight.call"] == call_id and labels["knight.engagement"] == ENGAGEMENT
+    assert [w["data"]["call_id"] for w in audit.open_starts(_entries())] == ([call_id] if phase == "tool" else [])
+    assert _leases() == [call_id]
+
+    # The daemon as the dead process left it: the exited container, and its guard, removed after it, still running.
+    engine = dockercli.Engine(DAEMON["host"], DAEMON["id"])
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    keys = {key.removeprefix("knight."): value for key, value in labels.items()}
+    left = engine.leave(**keys)
+    guard_id = engine.start(**keys, role="guard")
+
+    # A halt's sweep: its docker kill lists running containers only and its removal created ones only, so the guard is
+    # killed and the exited container stays.
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    (row,) = audit.sweep(ENGAGEMENT, twice=True)
+    assert row["reached"] is True and row["killed"] == [guard_id] and engine.killed == [guard_id]
+    assert list(engine.exited) == [left] and engine.removed == []
+    assert not any(left in cmd for cmd in docker.argvs)
+
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    assert engine.exited == {} and engine.running == {} and engine.removed == [left]
+    swept = [dockerargv.args(cmd) for cmd in docker.argvs]
+    assert ["ps", "-a", "--format", dockercli.CALL_FORMAT, "--filter", f"label=knight.call={call_id}"] in swept
+    assert ["rm", "-f", "--", left] in swept
+    last = _entries()[-1]
+    if phase == "lookup":
+        daemon = {"name": DAEMON["name"], "host": DAEMON["host"]}
+        assert last["kind"] == "orphan_killed" and last["data"]["calls"] == [{"daemon": daemon, "call_id": call_id, "containers": [left]}]
+    else:
+        assert last["kind"] == "call" and last["data"]["status"] == "abandoned" and "unstopped" not in last["data"]
+        assert last["data"]["containers_removed"] == [left]
     assert audit.open_starts(_entries()) == [] and _leases() == []

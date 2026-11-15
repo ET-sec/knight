@@ -67,7 +67,10 @@ def answer(docker, monkeypatch, headers, returncode=0, before=None, log=None):
         said = headers(int(ordinal)) if callable(headers) else headers
         out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": said, "body_b64": "", "body_truncated": False,
                                    "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in range(1, int(sends) + 1))
-        return subprocess.CompletedProcess(cmd, returncode(int(ordinal)) if callable(returncode) else returncode, out, b"")
+        code = returncode(int(ordinal)) if callable(returncode) else returncode
+        # The State the docker fixture's inspect then reads for this container names the same exit.
+        docker.exits[cmd[cmd.index("--name") + 1]] = code
+        return subprocess.CompletedProcess(cmd, code, out, b"")
 
     monkeypatch.setattr(run.subprocess, "run", fake)
     return sent

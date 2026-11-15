@@ -1694,14 +1694,39 @@ def _execute(
         # says so, so none of them closes the start (audit.open_starts) and the next halt dials the daemon.
         after = {"unstopped": True, "cleanup": outcome.cleanup} if outcome.cleanup else {}
         after.update(reported)
+        # Docker's record of a memory kill in the fetcher's container (container.MemoryRecord), judged here, before
+        # _record writes any query, so each reply's query of a fetch that was not clean is written failed with the
+        # reason and class run.execute gives a tool: a halt, a crash or a close before the query below leaves none done.
+        memory, code = outcome.memory, outcome.proc.returncode if outcome.proc is not None else None
+        unread = memory is None or memory.oom_killed is None
+        judged: tuple[str, str, str] | None = None
+        if memory is not None and memory.oom_killed:
+            said = "tool exited with 137: killed by its memory limit (Docker recorded it)" if code == 137 else f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"
+            judged = (said, failure.TOOL, said)
+        elif unread:
+            judged = ("cannot read whether the memory limit killed a process", failure.INFRA_TRANSIENT,
+                      f"cannot read whether the memory limit killed a process: {memory.why if memory is not None else 'the backend gave no record'}")
         with observe.stage("collect"):
-            recorded = _record(call, verified_scope, outcome.proc, result, call_id=call_id, **after)
+            recorded = _record(call, verified_scope, outcome.proc, result, judged=judged[:2] if judged is not None else None, call_id=call_id, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
+    # When its memory record named a kill or could not be read, _record wrote those queries failed, so none reads done.
     killed = lane_stopped() if lane_stopped else None
     if audit.halted(call["engagement"]) or killed:
         result.status, result.failure_class = "halted", failure.DECOY if killed else failure.POLICY
         result.reasons = [f"{killed}; this call's container was killed" if killed else "the engagement was halted while the fetch ran; its container was killed"]
+        return result
+    # Then the memory record, as run.execute judges a tool's: a fetcher whose child the memory limit killed can still
+    # exit 0 with well-formed replies, so a recorded kill fails the lookup whatever it exited, as the tool's (the class
+    # of a 137), and a record Knight cannot read fails it as Docker's. The replies' queries are already in the chain,
+    # failed by the judgment above, with the hashes of what came back; one more query says why, no fact is kept and
+    # no redirect is followed. docker run's own exits (run.DOCKER_EXITS) with no record and no reply keep the failure
+    # _record gave them, as run.execute keeps Docker's own error.
+    if judged is not None and ((memory is not None and memory.oom_killed) or recorded is not None or code not in run.DOCKER_EXITS):
+        reason, cls, said = judged
+        result.reasons, result.failure_class = [reason], cls
+        _query(call, call_id=call_id, status="failed", reasons=[said], failure_class=cls, **after)
+        result.status, result.queries = "failed", result.queries + 1
         return result
     if recorded is None:
         return result
@@ -1725,11 +1750,14 @@ def _execute(
     return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result, parser, call_id=call_id, **after)
 
 
-def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
+def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, judged: tuple[str, str] | None = None, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
     """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back.
 
-    `after` is written into every query recorded here: the lookup's `call_id`, `unstopped` and `cleanup` for a
-    fetch whose guard's removal was not confirmed, and a brokered lookup's broker counts (broker_counts).
+    `judged` is the reason and the failure class _execute read from the fetcher's memory record, when it named a kill
+    or could not be read: each reply's query is then written failed with that reason first and that class, and keeps
+    its hash and its kept raw body as a clean fetch's does. `after` is written into every query recorded here: the
+    lookup's `call_id`, `unstopped` and `cleanup` for a fetch whose guard's removal was not confirmed, and a brokered
+    lookup's broker counts (broker_counts).
     """
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
@@ -1771,6 +1799,9 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         classed = {"failure_class": failure.OPERATOR} if setup is not None else {}
         if setup is None and status == "failed" and not coded and _transient(call["tool"], env["status"]):
             classed = {"failure_class": failure.INFRA_TRANSIENT}
+        if judged is not None:
+            # A fetch that was not clean: no reply's query reads done, and the reply's own reason follows the record's.
+            status, reasons, classed = "failed", [judged[0], *reasons], {"failure_class": judged[1]}
         entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
                        request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **coded, **classed, **after)
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}

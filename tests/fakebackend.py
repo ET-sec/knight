@@ -493,6 +493,12 @@ class FakeBackend:
         self.remove_fails: str | None = None
         self.rm_fails: str | None = None
         self.kill_call_fails: str | None = None
+        # Docker's record of a memory kill in each tool container that returned, as Docker.run reads it before the
+        # container's removal: a clean one unless a test says otherwise for a run. A docker run that exited 125 has none,
+        # as on a real daemon that refused the create: no container exists, and docker inspect finds no such object.
+        self.memory: Callable[[Run, int], container.MemoryRecord] = lambda run, code: (
+            container.MemoryRecord(None, "docker inspect exited with 1") if code == 125 else container.MemoryRecord(False)
+        )
         # Why the read of a guard's own address fails, as guard.source_address words it, or None for SOURCE_ADDRESSES.
         self.source_unread: str | None = None
         # What a call's broker says at its close, and why one fails to start (raised as broker.start raises it), or None.
@@ -706,6 +712,8 @@ class FakeBackend:
             exc.broker = report
             raise
         outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
+        if proc is not None:
+            outcome.memory = self.memory(run, proc.returncode)
         return outcome
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
@@ -736,7 +744,8 @@ class FakeBackend:
     def labelled(self, engagement: str) -> daemons.Labelled:
         """The containers of the engagement still on the daemon, created or running, each with its call, as Docker's ps -a lists them.
 
-        Every container Knight starts runs with --rm, so one that exited or was killed is gone, as a removed one is.
+        Every container Knight starts is gone once it exits: a guard and a broker run with --rm, and Docker.run removes a
+        tool's container itself once it has read its State. So one that exited or was killed is gone, as a removed one is.
         """
         self._answering()
         with self._lock:

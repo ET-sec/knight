@@ -30,6 +30,36 @@ ROOTFUL = ["name=seccomp,profile=builtin", "name=cgroupns"]
 ROOTLESS = [*ROOTFUL, "name=rootless"]
 
 
+def state(code: int | None, oom: bool = False, runtime: str = "runc") -> bytes:
+    """What `docker inspect --format {{json .State}}` prints for an exited container: its exit code and whether
+    Docker recorded an out-of-memory kill in it. A runsc container's State is in the same shape, with timestamps of
+    its own, so a reader of it cannot tell the runtime and must not need to."""
+    gvisor = runtime == "runsc"
+    return json.dumps({
+        "Status": "exited", "Running": False, "Paused": False, "Restarting": False, "OOMKilled": oom, "Dead": False,
+        "Pid": 0, "ExitCode": code, "Error": "",
+        "StartedAt": "2026-11-14T15:00:01.25" + ("9" if gvisor else "1") + "Z", "FinishedAt": "2026-11-14T15:00:03.5Z",
+    }, separators=(",", ":")).encode()
+
+
+def after_run(cmd: list[str], code: int = 0) -> Process | None:
+    """The reply to a docker inspect of a tool container's State or a docker rm -f of it, the two commands Docker.run
+    sends once its tool returns: a clean record of exit `code`, and a removal. None for any other command."""
+    args = dockerargv.args(cmd)
+    if args[:4] == ["inspect", "--format", "{{json .State}}", "--"] and len(args) == 5:
+        return Process(list(cmd), state(code), b"", 0, False)
+    if args[:3] == ["rm", "-f", "--"] and len(args) == 4:
+        return Process(list(cmd), args[3].encode() + b"\n", b"", 0, False)
+    return None
+
+
+def popen(cmd: Any, **kwargs: Any) -> Any:
+    """subprocess.Popen that answers the State read and the removal after a tool container (after_run), for a test that
+    fakes the container itself, and runs any other command for real."""
+    answered = after_run(list(cmd)) if Path(str(cmd[0])).name == "docker" else None
+    return answered if answered is not None else REAL_POPEN(cmd, **kwargs)
+
+
 def reply(engine_id: Any = ENGINE_ID, options: list[str] | None = None, **more: Any) -> bytes:
     """A `docker info --format {{json .}}` reply, the fields Knight reads and one it does not."""
     doc = {"ServerVersion": "28.5.1", "SecurityOptions": ROOTFUL if options is None else options, **more}
@@ -88,10 +118,18 @@ class Info:
         self.err, self.code, self.hang = err, code, hang
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
         self.processes: list[Process] = []
+        # The State read and the removal that follow each tool container (after_run), kept apart from `calls`; the
+        # State they give is a clean one of exit `state_exit`.
+        self.after: list[list[str]] = []
+        self.state_exit = 0
 
     def __call__(self, cmd: Any, **kwargs: Any) -> Any:
         if Path(str(cmd[0])).name != "docker":
             return REAL_POPEN(cmd, **kwargs)
+        answered = after_run(list(cmd), self.state_exit)
+        if answered is not None:
+            self.after.append(list(cmd))
+            return answered
         if dockerargv.sub(cmd) != "info":
             pytest.fail(f"the docker info fake answers docker info, not {list(cmd)!r}")
         self.calls.append((list(cmd), kwargs.get("env")))

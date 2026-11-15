@@ -109,6 +109,14 @@ def verified(tmp_path):
     return scope.verify(path, public), private, public, path
 
 
+def daemon_state(code):
+    """What a real daemon's docker inspect of a container's State gives, as (exit code, stdout), once its docker run
+    exited `code`. docker run's own 125 most often means the daemon refused the create (an image missing on that
+    daemon, a name taken, a guard's network that is gone), so no container exists and the inspect fails with No such
+    object. Any other exit leaves a clean State of that exit."""
+    if code == 125:
+        return 1, b""
+    return 0, dockerinfo.state(code)
 # The address FakeDocker gives a guard on knight-egress, apart from the one it gives on knight-lab.
 EGRESS_SOURCE = {4: "172.19.0.250", 6: "fd00:db8:1::250"}
 
@@ -136,6 +144,15 @@ class FakeDocker:
         self.address = address
         self.returncode = returncode
         self.stdout = stdout
+        # The exit docker run gave each container, by its name, for the State docker inspect reads before its removal.
+        self.exits = {}
+        # What docker inspect answers for a container's State, from its name and that exit: (exit code, stdout), as a
+        # real daemon answers it (daemon_state).
+        self.state = lambda name, code: daemon_state(code)
+        # docker run's own stderr for the tool's run, which the fake otherwise leaves empty.
+        self.stderr = b""
+        # Each docker inspect and docker rm the reader ran, as (subcommand and arguments, host), apart from `calls`.
+        self.after = []
         # The guard's address on each network, as docker container inspect prints {{json .NetworkSettings.Networks}}:
         # one address per network, so a read of the wrong network's address is seen.
         self.networks = {"knight-lab": {"IPAddress": fakebackend.SOURCE_ADDRESSES[4], "GlobalIPv6Address": fakebackend.SOURCE_ADDRESSES[6]},
@@ -157,7 +174,23 @@ class FakeDocker:
             pytest.fail(f"the fake docker answers run and kill, not {cmd!r}")
         argv, reply = fakebackend.docker_reply(cmd, self.built, self.answer)
         self.argvs.append(argv)
+        self.exits[cmd[cmd.index("--name") + 1]] = reply.returncode
+        if self.stderr and "-sL" not in argv:
+            reply = subprocess.CompletedProcess(reply.args, reply.returncode, reply.stdout, self.stderr)
         return reply
+
+    def popen(self, cmd, **kwargs):
+        """subprocess.Popen for the docker inspect and docker rm that follow a container; anything else not docker runs for real."""
+        if cmd[0] != "/usr/bin/docker":
+            return dockerinfo.REAL_POPEN(cmd, **kwargs)
+        sub, args = dockerargv.sub(cmd), dockerargv.args(cmd)
+        self.after.append((args, cmd[2]))
+        if sub == "inspect":
+            code, out = self.state(args[-1], self.exits.get(args[-1]))
+            return dockerinfo.Process(list(cmd), out, b"Error: No such object\n" if code else b"", code, False)
+        if sub == "rm":
+            return dockerinfo.Process(list(cmd), args[-1].encode() + b"\n", b"", 0, False)
+        pytest.fail(f"the fake docker answers docker inspect and docker rm through Popen, not {cmd!r}")
 
     def answer(self, argv):
         """The exit code and stdout of the tool run with `argv`."""
@@ -182,6 +215,7 @@ def docker(monkeypatch):
     fake.guard_events = []
     monkeypatch.setattr(shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
+    monkeypatch.setattr(run.subprocess, "Popen", fake.popen)
 
     def start(address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, *, resolve=False, **_):
         fake.guard_events.append(("start", name))
@@ -934,9 +968,9 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     assert tool_cmd[tool_cmd.index("--cpus") + 1] == "1"
     # Failed before its fix: Docker keeps no log of the name lookup or the tool, so their output lives
     # only in the folders records.py writes under $KNIGHT_HOME.
+    # Neither has --rm: Knight reads each container's State and then removes it itself.
     for cmd in (resolve_cmd, tool_cmd):
-        rm = cmd.index("--rm")
-        assert cmd[rm + 1:rm + 3] == ["--log-driver", "none"], cmd
+        assert dockerargv.args(cmd)[:3] == ["run", "--log-driver", "none"] and "--rm" not in cmd, cmd
     assert docker.guards[0][:2] == ("172.18.0.2", "knight-lab")
     assert tool_cmd[tool_cmd.index("--network") + 1] == f"container:{docker.guards[0][2]}"
     assert docker.guards[-1][0] == "stopped"
@@ -1402,6 +1436,8 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
         raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
 
     monkeypatch.setattr(run.subprocess, "run", fake)
+    # The State read and the removal after each container reach Popen, not the fake above.
+    monkeypatch.setattr(run.subprocess, "Popen", dockerinfo.Info())
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
     assert "killed" in result.reasons[0]
@@ -2480,6 +2516,9 @@ def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home,
     docker.returncode = code
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and _failure(result) == kind
+    # failed before its fix for 125: docker run's own exit keeps its reason when, as a real daemon
+    # does after a refused create, docker inspect finds no container to read.
+    assert result.reasons[0].startswith(f"tool exited with {code}")
 
 
 @needs_opa
@@ -2858,6 +2897,12 @@ def _tool_exit_arm(verified, monkeypatch, home, request):
     return run.execute(dict(SCAN), verified[0], verified[2])
 
 
+def _memory_unreadable_arm(verified, monkeypatch, home, request):
+    # As test_a_record_knight_cannot_read_fails_the_call_closed: the daemon's State of the tool container is not JSON.
+    _record(request.getfixturevalue("docker"), shape=(0, b"not json"))
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
 def _sandbox_violation_arm(verified, monkeypatch, home, request):
     # The probes that reach this arm for real run only on macOS (the sandbox tests above), so the sandbox's own refusal
     # is raised in their place and the case runs on every host.
@@ -2925,6 +2970,7 @@ REFUSAL_ARMS = {
     "class-refused": (None, "isolation vm unavailable: ", False, _class_refused_arm),
     "run-failed": (None, "`docker` is not on PATH", False, _run_failed_arm),
     "output-cap": (None, "output larger than ", False, _output_cap_arm),
+    "memory-unreadable": (None, "cannot read whether the memory limit killed a process", True, _memory_unreadable_arm),
     "tool-exit": (None, "tool exited with 1", False, _tool_exit_arm),
     "sandbox-violation": (None, "the parser tried something its sandbox denies; nothing it returned is used", False, _sandbox_violation_arm),
     "sandbox-error": (None, "the parse failed in its sandbox: ", False, _sandbox_error_arm),
@@ -2933,7 +2979,7 @@ REFUSAL_ARMS = {
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
-OPA_ARMS = ("class-refused", "run-failed", "output-cap", "tool-exit", "loot-refused", "replayed-otherwise")
+OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "replayed-otherwise")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -4546,8 +4592,16 @@ def _run_parity(verified, docker, monkeypatch, call: dict) -> None:
         return fake(cmd, **kwargs)
 
     monkeypatch.setattr(run.subprocess, "run", answer)
-    # The halt reads its docker ps through the bounded reader, which reaches Popen.
-    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(answer))
+    # The halt reads its docker ps through the bounded reader, which reaches Popen. The State read and the removal after
+    # each container go to the docker fixture's own Popen, which keeps them apart from the docker commands pinned here.
+    halted = dockercli.popen_from(answer)
+
+    def popen(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) in ("inspect", "rm"):
+            return docker.popen(cmd, **kwargs)
+        return halted(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
     # p3 halts while its tool's guard starts, after its name lookup's guard came and went.
     guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "p3" and not got.get("resolve") and audit.halt("lab-001", "drill", "tester"))
     monkeypatch.setattr(run.guard, "start", guards.start)
@@ -4619,12 +4673,15 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
             if isolation.mode == container.RESOLVE:
                 # A name lookup commits nothing; the tool's run carries the call's commit, asked after the stop check.
                 assert commit is None
-                return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""), guarded=True, seconds=0.0)
+                return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""), guarded=True, seconds=0.0,
+                                         memory=container.MemoryRecord(False))
             assert commit is not None and commit() is None
             # A wrapped tool's output reaches the harness framed by the in-image wrapper.
             code, out = fakebackend.wrapper_output(container.member_caps(prof.output_manifest, isolation.max_output or container.MAX_OUTPUT), 0, NMAP_XML, b"") if container.wrapped(prof, isolation) else (0, NMAP_XML)
             # A framed call hands its consumer the stream, as Docker.run's capture does.
-            return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0)
+            # Docker.run reads the container's State before removing it: a clean record.
+            return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0,
+                                     memory=container.MemoryRecord(False))
 
         def kill(self, engagement, lane=None):
             return []
@@ -6758,7 +6815,9 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
             # nmap runs under the in-image wrapper, which frames what it wrote.
             code, out = fakebackend.wrapper_output(prof.output_manifest, 0, NMAP_XML.replace(b"172.18.0.2", b"203.0.113.7"), b"")
             # A framed call hands its consumer the stream, as Docker.run's capture does.
-            return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0)
+            # Docker.run reads the container's State before removing it: a clean record.
+            return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0,
+                                     memory=container.MemoryRecord(False))
 
         def kill(self, engagement, lane=None):
             return []
@@ -8983,3 +9042,283 @@ def test_an_empty_input_member_no_control_header_can_carry_never_starts_the_tool
     assert result.reasons == [f"the input members cannot go to the in-image wrapper: inputs: input wordlist is 0 bytes, outside 1..{wire.MAX_INPUT}"]
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert fake.runs == [] and fake.events == []
+
+
+# --- Docker's record of a memory kill decides the call ---------------------------------------
+# Each test below failed before its fix, except where it says it is a pin. The tool container ran with --rm, so its
+# State went with it and Knight read only the exit: a tool whose child the kernel killed for its memory limit while
+# the tool itself exited 0 (case B) or 3 (case C) was recorded done or as an ordinary exit, its output parsed.
+
+
+def _record(docker, oom=False, shape=None):
+    """Have the fake daemon answer the tool container's docker inspect with `shape` (exit code, stdout) when given, else
+    a State of the run's own exit with OOMKilled `oom`; the name lookup's container keeps a clean record."""
+
+    def state(name, code):
+        if name.endswith("-resolve"):
+            return 0, dockerinfo.state(code)
+        return shape if shape is not None else (0, dockerinfo.state(code, oom=oom))
+
+    docker.state = state
+
+
+def _unparsed(monkeypatch):
+    """Fail the test if anything the tool wrote reaches a parser."""
+
+    def never(entry, raw, *a, **k):
+        pytest.fail("a call Docker recorded a memory kill in had its output parsed")
+
+    monkeypatch.setattr(run.sandbox, "parse", never)
+
+
+def _call_entry():
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+
+
+@needs_opa
+@pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
+@pytest.mark.parametrize("code", [0, 3], ids=["case-b", "case-c"])
+def test_a_memory_kill_docker_recorded_fails_the_call_whatever_the_tool_exited(verified, home, docker, monkeypatch, framed, code):
+    # Case B: a child the kernel killed for its memory limit while the tool exited 0, its output well formed. Case C:
+    # the tool exited 3. Each fails with today's 137 memory class and a reason that keeps the exit's truth.
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = code
+    _record(docker, oom=True)
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    # Nothing it wrote is a finding or a fact, and its call entry reads failed.
+    assert result.assets is None
+    with pytest.raises(run.RunError, match="no records of finished calls"):
+        run.assets("lab-001", "r1")
+    entry = _call_entry()
+    assert entry["status"] == "failed" and entry["reasons"] == result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert "members" not in record and record["exit_code"] == code
+
+
+@needs_opa
+@pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
+def test_a_137_docker_recorded_as_a_memory_kill_says_so(verified, home, docker, monkeypatch, framed):
+    # Case A: the tool itself was killed for its memory limit, and the reason names Docker's record.
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = 137
+    _record(docker, oom=True)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == ["tool exited with 137: killed by its memory limit (Docker recorded it)"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+
+
+@needs_opa
+@pytest.mark.parametrize(("framed", "said"), [
+    (True, " (killed by a signal the in-image wrapper did not send: usually its memory limit)"),
+    (False, " (killed: usually its memory limit, or output over the cap)"),
+], ids=["framed", "unwrapped"])
+def test_a_137_docker_recorded_no_memory_kill_in_keeps_todays_hint_word_for_word(verified, home, docker, monkeypatch, framed, said):
+    # A pin: with the record read and false, the 137 path is today's, word for word.
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = 137
+    _record(docker, oom=False)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [f"tool exited with 137{said}"]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+
+
+@needs_opa
+@pytest.mark.parametrize("shape", [
+    (1, b""),
+    (0, b"not json"),
+    (0, b'{"Status":"exited","ExitCode":0}'),
+    (0, dockerinfo.state(3)),
+], ids=["inspect-fails", "not-json", "field-missing", "exit-mismatch"])
+def test_a_record_knight_cannot_read_fails_the_call_closed(verified, home, docker, monkeypatch, shape):
+    # Knight cannot say whether the memory limit killed a process, so the call fails as Docker's, and nothing the tool
+    # wrote is parsed or linked. A framed call that wrote no stderr keeps no evidence; what an unwrapped call and any
+    # stderr keep is pinned in the test below.
+    _record(docker, shape=shape)
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == ["cannot read whether the memory limit killed a process"]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert result.assets is None and result.evidence_sha256 is None
+    with pytest.raises(run.RunError, match="no records of finished calls"):
+        run.assets("lab-001", "r1")
+    record = json.loads(sealed.text(result.record))
+    assert "members" not in record and "stderr_sha256" not in record
+    assert _call_entry()["status"] == "failed"
+
+
+@needs_opa
+@pytest.mark.parametrize("code", [0, 1, 137])
+@pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
+@pytest.mark.parametrize("shape", ["inspect-fails", "not-json", "field-missing", "exit-mismatch", "no-record"])
+def test_a_record_knight_cannot_read_keeps_what_the_tool_wrote_as_evidence_and_parses_none_of_it(verified, home, docker, monkeypatch, framed, shape, code):
+    # F3.6: failed first. The early return for a record Knight cannot read stored nothing the tool wrote, so its output
+    # was lost where any other failed call's is kept. Now it is stored as a failed call's is: an unwrapped call's
+    # stdout is the call's evidence, a framed call's members are not linked, and stderr is kept beside either. The
+    # verdict, reason, failure class and sealed why are unchanged, and none of it reaches a parser. The
+    # early return takes every exit but docker run's own, so the tool's output is kept whatever it exited, 137
+    # (a likely memory kill whose record could not be read) and 1 included, and when the backend gave no record at all.
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = code
+    docker.stderr = b"nmap: a line the tool wrote on stderr\n"
+    if shape == "no-record":
+        real_memory = run.container.Docker._memory
+        # The name lookup's container keeps its real, clean record; the tool's container gives none.
+        monkeypatch.setattr(run.container.Docker, "_memory", lambda self, name, ran: real_memory(self, name, ran) if name.endswith("-resolve") else None)
+        why = "the backend gave no record"
+    else:
+        state, why = {
+            "inspect-fails": ((1, b""), "docker inspect exited with 1"),
+            "not-json": ((0, b"not json"), "docker inspect did not print JSON"),
+            "field-missing": ((0, b'{"Status":"exited","ExitCode":0}'), "the State names no OOMKilled true or false"),
+            "exit-mismatch": ((0, dockerinfo.state(code + 3)), f"the State's exit code is not the {code} docker run gave"),
+        }[shape]
+        _record(docker, shape=state)
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert result.reasons == ["cannot read whether the memory limit killed a process"]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    body = sealed.body(result.record)
+    assert body["detail"] == [f"cannot read whether the memory limit killed a process: {why}"]
+    # Nothing it wrote is a finding or a fact, and no member took its keyed name.
+    assert result.assets is None and "members" not in body
+    with pytest.raises(run.RunError, match="no records of finished calls"):
+        run.assets("lab-001", "r1")
+    entry = _call_entry()
+    assert entry["status"] == "failed" and entry["reasons"] == result.reasons
+    if framed:
+        assert result.evidence_sha256 is None and body["evidence_sha256"] is None
+    else:
+        assert result.evidence_sha256 == hashlib.sha256(NMAP_XML).hexdigest()
+        assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == NMAP_XML
+        assert body["evidence_sha256"] == entry["evidence_sha256"] == result.evidence_sha256
+    assert body["stderr_sha256"] == hashlib.sha256(docker.stderr).hexdigest()
+    assert sealed.evidence_bytes("lab-001", body["stderr_sha256"]) == docker.stderr
+
+
+@needs_opa
+@pytest.mark.parametrize("runtime", ["runc", "runsc"])
+def test_a_clean_record_from_either_runtime_leaves_the_call_as_it_was(verified, home, docker, monkeypatch, runtime):
+    # A clean record (OOMKilled false, ExitCode 0) passes whatever runtime wrote it: the reader refuses only a record it
+    # cannot read, never a runtime.
+    docker.state = lambda name, code: (0, dockerinfo.state(code, runtime="runc" if name.endswith("-resolve") else runtime))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    # The tool container's State was read and the container removed, on the call's own daemon.
+    tool = docker.calls[-1][docker.calls[-1].index("--name") + 1]
+    assert (["inspect", "--format", "{{json .State}}", "--", tool], conftest.TEST_DAEMON.host) in docker.after
+    assert (["rm", "-f", "--", tool], conftest.TEST_DAEMON.host) in docker.after
+
+
+# --- a name lookup that ran out of memory
+# ---------------------------------------------------------------------------- Each test below failed before its
+# fix. run.resolve read only the lookup's exit and output, so a lab name lookup whose container Docker recorded a
+# memory kill in, or whose record Knight could not read, still gave the address the tool then started against.
+
+
+@needs_opa
+@pytest.mark.parametrize(("shape", "reason"), [
+    ((0, dockerinfo.state(0, oom=True)), "the name lookup exited 0; the daemon recorded an out-of-memory kill in its container, so no address is taken from it"),
+    ((0, b"not json"), "cannot read whether the memory limit killed a process in the name lookup's container: docker inspect did not print JSON"),
+    ((1, b""), "cannot read whether the memory limit killed a process in the name lookup's container: docker inspect exited with 1"),
+], ids=["case-b", "not-json", "inspect-fails"])
+def test_a_name_lookup_whose_memory_record_names_a_kill_or_cannot_be_read_gives_no_address(verified, home, docker, shape, reason):
+    # nmap's list scan exits 0 and prints the lab address, so before the fix the call took it and ran its tool.
+    docker.state = lambda name, code: shape if name.endswith("-resolve") else (0, dockerinfo.state(code))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == [reason]
+    assert result.failure_class == failure.INFRA_TRANSIENT
+    assert "resolved_address" not in result.call
+    assert "resolved_address" not in json.loads(sealed.text(result.record))["call"]
+    # Only the lookup's container ran, and it was still removed; no tool started.
+    (lookup,) = [c for c in docker.calls if dockerargv.sub(c) == "run"]
+    name = lookup[lookup.index("--name") + 1]
+    assert name.endswith("-resolve")
+    assert (["rm", "-f", "--", name], conftest.TEST_DAEMON.host) in docker.after
+
+
+# A start that failed after the create (a guard's network that went away, a runtime error): the daemon keeps the
+# container with a State of its own, whose exit code is never the 125 docker run gave.
+START_FAILED = json.dumps(
+    {**json.loads(dockerinfo.state(128)), "Error": "cannot join network of a non running container", "StartedAt": "0001-01-01T00:00:00Z"},
+    separators=(",", ":"),
+).encode()
+
+
+@needs_opa
+@pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
+@pytest.mark.parametrize(("shape", "why"), [
+    ((1, b""), "docker inspect exited with 1"),
+    ((0, START_FAILED), "the State's exit code is not the 125 docker run gave"),
+], ids=["create-refused", "start-failed"])
+def test_docker_runs_own_failure_keeps_its_reason_and_stderr_when_its_record_cannot_be_read(verified, home, docker, monkeypatch, framed, shape, why):
+    # docker run exits 125 when the daemon refuses the create or the start, so the tool never ran. The State is then
+    # missing or the daemon's own, which reads as unreadable, and before the fix the call took the fail-closed reason
+    # and dropped docker's stderr, the one place its own error was kept.
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = 125
+    docker.stderr = b"docker: Error response from daemon: No such image: example.test/nmap:missing\n"
+    _record(docker, shape=shape)
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 125
+    assert result.reasons == ["tool exited with 125"]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    body = sealed.body(result.record)
+    assert body["stderr_sha256"] == hashlib.sha256(docker.stderr).hexdigest()
+    # Why the record could not be read stays beside it, in the sealed record.
+    assert body["detail"] == [f"cannot read whether the memory limit killed a process: {why}"]
+    assert "members" not in body and result.assets is None
+
+
+# --- F3.5: the condition of the accepted deviation ------------------------------------------------
+# A pin, passing before and after F3.5. docker run's own exits (125, 126 and 127) keep
+# their reason when the record cannot be read, on one condition: such a call can never end done, whatever the State
+# record says. Each exit is tried with a clean record, a recorded kill and a record Knight cannot read.
+
+
+@needs_opa
+@pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
+@pytest.mark.parametrize("record", ["clean", "kill", "unreadable"])
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_docker_runs_own_exit_never_ends_a_call_done_whatever_its_record_says(verified, home, docker, monkeypatch, framed, record, code):
+    assert code in run.DOCKER_EXITS
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = code
+    docker.stderr = b"docker: Error response from daemon: example failure\n"
+    _record(docker, oom=record == "kill", shape=(1, b"") if record == "unreadable" else None)
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    body = sealed.body(result.record)
+    if record == "kill":
+        # A recorded kill is the tool's exit, as case C's is.
+        assert result.reasons == [f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"]
+        assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    else:
+        # The one place an unread record does not change the reason: a clean record and an unreadable one give the
+        # same reason and class, Docker's, and only the sealed record's detail says the record could not be read.
+        assert result.reasons == [f"tool exited with {code}"]
+        assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+        assert body.get("detail") == (["cannot read whether the memory limit killed a process: docker inspect exited with 1"] if record == "unreadable" else None)
+    # Nothing it wrote is a finding or a fact, no member took its keyed name, and its call entry reads failed.
+    assert result.assets is None and "members" not in body
+    assert body["stderr_sha256"] == hashlib.sha256(docker.stderr).hexdigest()
+    with pytest.raises(run.RunError, match="no records of finished calls"):
+        run.assets("lab-001", "r1")
+    entry = _call_entry()
+    assert entry["status"] == "failed" and entry["reasons"] == result.reasons

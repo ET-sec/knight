@@ -168,6 +168,7 @@ jobs:
           tests/live/test_crash_points_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_isolation_live.py
+          tests/live/test_memory_record_live.py
           tests/live/test_witness_live.py
           tests/property/test_decide_properties.py
           tests/test_advisor.py
@@ -816,6 +817,7 @@ jobs:
           tests/test_tools.py
           tests/test_zap.py
           tests/live/test_crash_points_live.py
+          tests/live/test_memory_record_live.py
           --durations=15
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.

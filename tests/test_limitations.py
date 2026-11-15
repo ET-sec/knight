@@ -2984,10 +2984,14 @@ def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_a
     # The reason an unwrapped tool's exit 4 gets is the number alone, as the row quotes it, and exit 4 is no docker exit.
     assert run._exit_hint(4, None, {}, None, {}) == ("", "tool_exit")
     assert 4 not in run.DOCKER_EXITS
-    assert 'result.reasons = [f"tool exited with {proc.returncode}{hint}"]' in (ROOT / "src" / "knight" / "run.py").read_text()
+    # The reason moved into _exit_reason, which also names a memory kill Docker recorded; with no such
+    # record an exit 4 still reads as the number alone.
+    assert run._exit_reason(4, None, {}, None, {}, oom=False) == ("tool exited with 4", "tool_exit")
+    assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert "result.reasons = [reason]" in (ROOT / "src" / "knight" / "run.py").read_text()
     # Section 7 gives a failed call its failure word and its class, tool for every exit that is no docker exit, and
     # never its reason, so exit 2, 3 and 4 read alike there.
-    assert "result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert "result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not oom else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
     assert """: failure ",\n                           _v(key[4], "name"), "; ", *_class(d), "."))""" in (ROOT / "src" / "knight" / "report.py").read_text()
     assert "Exit 2 is an argument out of range, 3 a scan error, and 4 a scan that reached nothing." in " ".join(str(wrapper.__doc__).split())
     assert "ZAP baseline" in gap and "number" in gap

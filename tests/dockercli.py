@@ -10,8 +10,9 @@ process's own when none was given, as the real command line would.
 
 Each socket is an Engine that is up or down. An engine answers `info` with
 its id, `ps -q` with the ids of its running containers that match every
-label filter (with `-a` its created ones too, and `status=created` keeps
-those alone; with daemons.labelled's `--format`, each id with its call id),
+label filter (with `-a` its created and exited ones too, and a `status=`
+filter keeps those of that state alone; with daemons.labelled's `--format`,
+each id with its call id),
 `kill`, `exec` and `rm -f` by id, and `context inspect` from
 the contexts the test names. A command that reaches a socket no engine listens
 on, or an engine that is down, gets the docker command line's own failure.
@@ -63,6 +64,9 @@ class Engine:
         self.running: dict[str, dict[str, str]] = {}
         # Containers made by docker run or docker create and not yet started: docker ps lists them only with -a.
         self.created: dict[str, dict[str, str]] = {}
+        # Containers whose first process ended and that nothing removed: docker ps lists them only with -a, a docker
+        # kill names them as not running, and docker rm -f removes them.
+        self.exited: dict[str, dict[str, str]] = {}
         self.killed: list[str] = []
         self.removed: list[str] = []
         # Containers docker rm -f leaves in place, each with the error it ends with (exit 1), or None when it exits 0
@@ -81,6 +85,16 @@ class Engine:
         cid = f"{next(_ids):012x}"
         self.created[cid] = {f"knight.{k}": v for k, v in labels.items()}
         return cid
+
+    def leave(self, **labels: str) -> str:
+        """A container in the exited state, labelled as `start` labels one, as a tool's leaves when nothing removes it."""
+        cid = f"{next(_ids):012x}"
+        self.exited[cid] = {f"knight.{k}": v for k, v in labels.items()}
+        return cid
+
+    def state(self, cid: str) -> str:
+        """The state docker ps filters a container by: created, exited or running."""
+        return "created" if cid in self.created else "exited" if cid in self.exited else "running"
 
 
 class Process:
@@ -178,9 +192,9 @@ class DockerCLI:
             filters = [rest[i + 1] for i, a in enumerate(rest) if a == "--filter"]
             wanted = [f.removeprefix("label=") for f in filters if not f.startswith("status=")]
             states = [f.removeprefix("status=") for f in filters if f.startswith("status=")]
-            pool = {**engine.running, **engine.created} if "-a" in rest else dict(engine.running)
+            pool = {**engine.running, **engine.created, **engine.exited} if "-a" in rest else dict(engine.running)
             if states:
-                pool = {cid: labels for cid, labels in pool.items() if ("created" if cid in engine.created else "running") in states}
+                pool = {cid: labels for cid, labels in pool.items() if engine.state(cid) in states}
             # A container matches when it carries every label the filters name, as docker ps reads repeated filters.
             found = [cid for cid, labels in pool.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
             if "--format" in rest:
@@ -204,11 +218,11 @@ class DockerCLI:
             return 0, "", ""
         if sub == "rm" and rest[:1] == ["-f"]:
             named = [a for a in rest[1:] if a != "--"]
-            missing = [cid for cid in named if cid not in engine.created and cid not in engine.running]
+            missing = [cid for cid in named if cid not in engine.created and cid not in engine.running and cid not in engine.exited]
             for cid in named:
                 if cid in engine.rm_stuck:
                     continue
-                if engine.created.pop(cid, None) is not None or engine.running.pop(cid, None) is not None:
+                if any(pool.pop(cid, None) is not None for pool in (engine.created, engine.running, engine.exited)):
                     engine.removed.append(cid)
             stuck = [err for cid in named if (err := engine.rm_stuck.get(cid)) is not None]
             if missing or stuck:

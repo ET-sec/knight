@@ -42,6 +42,7 @@ from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 from opabin import needs_opa
 
 import childenv
+import dockerargv
 import dockerinfo
 import fakebackend
 import gitrepo
@@ -947,6 +948,8 @@ def verified(signed, **osint_changes):
 def box(monkeypatch):
     fake = Fetcher([])
     monkeypatch.setattr(osint.container, "_container", fake.container)
+    # The fetcher container's State read and its removal, which follow the faked container through Popen.
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.popen)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
     monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: fake.guards.append((address, network, lane)) or fake.guard_ports.append(port) or name)
     monkeypatch.setattr(osint.guard, "stop", lambda name, **_: fake.guards.append(("stopped", name)))
@@ -1013,13 +1016,14 @@ def test_crtsh_lookup_end_to_end(signed, box):
 @needs_opa
 def test_the_fetcher_runs_with_no_container_log(signed, box):
     # Failed before its fix: Docker's log driver kept the fetcher's reply under its data root, a copy of
-    # the evidence outside $KNIGHT_HOME. The fetcher's container starts with --log-driver none right after --rm.
+    # the evidence outside $KNIGHT_HOME. The fetcher's container starts with --log-driver none right after run; it has
+    # no --rm, as Knight reads its State and then removes it itself.
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     result = go(box, call(), verified(signed))
     assert result.status == "done", result.reasons
     cmd = box.cmds[0]
-    rm = cmd.index("--rm")
-    assert cmd[rm + 1:rm + 3] == ["--log-driver", "none"], cmd
+    driver = cmd.index("--log-driver")
+    assert cmd[driver - 1:driver + 2] == ["run", "--log-driver", "none"] and "--rm" not in cmd, cmd
 
 
 @needs_opa
@@ -4338,6 +4342,334 @@ def test_an_osint_lane_stopped_while_the_fetch_runs_reads_as_halted(signed, box)
     result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.cmds else None)
     assert result.status == "halted" and result.reasons == [f"{LANE_STOP}; this call's container was killed"]
     assert result.record is None and entries(osint.FACTS) == [] and entries(osint.QUERY)[0]["sent"] is True
+
+
+# --- The fetcher's container and Docker's record of a memory kill in it ---------------------------
+# Knight reads the fetcher container's State before it removes it (container.memory_record). Before F3.4 the lookup
+# never asked the record, so a fetcher whose child the memory limit killed kept its facts.
+
+UNREAD = "cannot read whether the memory limit killed a process"
+
+
+def fetcher_state(monkeypatch, box, exit_code: int, out: bytes, inspect_exit: int = 0) -> None:
+    """The fetcher exits `exit_code` with box.outputs' next reply, and the State read of its container prints `out`
+    and exits `inspect_exit`; its removal is answered as dockerinfo.popen answers it."""
+
+    def fetch(cmd, name, timeout, **_):
+        box.cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, exit_code, box.outputs.pop(0), b"")
+
+    def popen(cmd, **kwargs):
+        if Path(str(cmd[0])).name == "docker" and dockerargv.args(list(cmd))[:3] == ["inspect", "--format", "{{json .State}}"]:
+            return dockerinfo.Process(list(cmd), out, b"", inspect_exit, False)
+        return dockerinfo.popen(cmd, **kwargs)
+
+    monkeypatch.setattr(osint.container, "_container", fetch)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+
+def assert_failed_with_no_facts(result, reason: str, cls: str, said: str) -> None:
+    """The lookup failed with `reason` and class `cls` and kept nothing: the reply's query is on the chain with the
+    hash of what came back, failed with that reason and class (F3.7), and one more query of the lookup says why
+    (`said`)."""
+    assert result.status == "failed" and result.reasons == [reason] and result.failure_class == cls, (result.status, result.reasons, result.failure_class)
+    assert result.record is None and result.facts == 0 and result.candidates == 0 and entries(osint.FACTS) == []
+    assert osint.summary("lab-001")["candidates"] == []
+    asked, why = entries(osint.QUERY)
+    assert asked["sent"] is True and asked["http_status"] == 200 and asked["response_sha256"] == hashlib.sha256(fixture("crtsh_example.json")).hexdigest()
+    assert (asked["status"], asked["reasons"], asked.get("failure_class")) == ("failed", [reason], cls)
+    assert why["status"] == "failed" and why["reasons"] == [said] and why["failure_class"] == cls and why["call_id"] == asked["call_id"]
+    assert result.queries == 2
+
+
+@needs_opa
+@pytest.mark.parametrize("exit_code", [0, 3, 137], ids=["case-b", "case-c", "case-a"])
+def test_a_fetcher_docker_recorded_a_memory_kill_in_fails_and_keeps_no_facts_whatever_it_exited(signed, box, monkeypatch, exit_code):
+    # Failed before F3.4: with exit 0 the well-formed reply was parsed and its three facts kept, and the lookup read
+    # done. The reason and the class are run.execute's for a tool Docker recorded a memory kill in (run._exit_reason).
+    fetcher_state(monkeypatch, box, exit_code, dockerinfo.state(exit_code, oom=True))
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    reason, failed = run._exit_reason(exit_code, None, {}, None, {}, oom=True)
+    assert failed == "tool_exit" and ("Docker recorded it" in reason if exit_code == 137 else f"exited {exit_code};" in reason)
+    assert_failed_with_no_facts(result, reason, failure.TOOL, reason)
+
+
+@needs_opa
+@pytest.mark.parametrize(("out", "inspect_exit", "why"), [
+    (b"", 1, "docker inspect exited with 1"),
+    (b"not json", 0, "docker inspect did not print JSON"),
+    (json.dumps({"Status": "exited", "ExitCode": 0}).encode(), 0, "the State names no OOMKilled true or false"),
+    (dockerinfo.state(5), 0, "the State's exit code is not the 0 docker run gave"),
+], ids=["inspect-fails", "not-json", "field-missing", "exit-mismatch"])
+def test_a_fetcher_whose_memory_record_cannot_be_read_fails_closed_and_keeps_no_facts(signed, box, monkeypatch, out, inspect_exit, why):
+    # Failed before F3.4: the lookup never asked the record, so it read done with its facts kept. It fails as
+    # run.execute fails a tool whose record it cannot read: the same fixed reason, class infra_transient (docker).
+    fetcher_state(monkeypatch, box, 0, out, inspect_exit)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert_failed_with_no_facts(result, UNREAD, failure.INFRA_TRANSIENT, f"{UNREAD}: {why}")
+
+
+@needs_opa
+def test_a_fetcher_docker_ran_with_no_record_to_read_keeps_no_facts_from_its_replies(signed, box, monkeypatch):
+    # docker run's own exit with no record to read: replies, however well formed, are never kept as facts. Failed
+    # before F3.4, when a 125 with replies kept its facts.
+    fetcher_state(monkeypatch, box, 125, b"", inspect_exit=1)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert_failed_with_no_facts(result, UNREAD, failure.INFRA_TRANSIENT, f"{UNREAD}: docker inspect exited with 1")
+
+
+@needs_opa
+def test_a_docker_run_failure_with_no_record_and_no_reply_keeps_its_own_reason(signed, box, monkeypatch):
+    # A pin, passing before and after F3.4: a refused create leaves no container, so the State read fails, and the
+    # lookup keeps the failure its empty reply gives, as run.execute keeps docker run's own error (DOCKER_EXITS).
+    fetcher_state(monkeypatch, box, 125, b"", inspect_exit=1)
+    box.outputs = [b""]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.reasons == ["the fetcher exited with 125 and asked nothing"] and result.failure_class == failure.TOOL
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "failed" and q["reasons"] == ["the fetcher exited with 125 and asked nothing"] and entries(osint.FACTS) == []
+
+
+@needs_opa
+def test_a_halt_while_a_fetch_docker_recorded_a_memory_kill_in_ran_still_reads_halted(signed, box, monkeypatch, idle_daemons):
+    # A pin, passing before and after F3.4: the halt is judged first, as run.execute judges it, so the lookup reads
+    # halted with the reply's one query and no query of the record.
+    fetcher_state(monkeypatch, box, 137, dockerinfo.state(137, oom=True))
+    body = fixture("crtsh_example.json")
+    box.outputs = [crtsh_reply(body)]
+    fetch = osint.container._container
+
+    def halted_mid_fetch(cmd, name, timeout, **kw):
+        audit.halt("lab-001", "drill", "tester")
+        return fetch(cmd, name, timeout, **kw)
+
+    monkeypatch.setattr(osint.container, "_container", halted_mid_fetch)
+    result = go(box, call(), verified(signed))
+    assert result.status == "halted" and result.reasons == ["the engagement was halted while the fetch ran; its container was killed"]
+    assert result.record is None and entries(osint.FACTS) == []
+    (q,) = entries(osint.QUERY)
+    assert result.queries == 1 and q["sent"] is True and q["response_sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@needs_opa
+def test_an_rdap_fetch_docker_recorded_a_memory_kill_in_follows_no_redirect(signed, box, monkeypatch):
+    # Failed before F3.4: the first hop's redirect was followed and the second hop's facts kept.
+    fetcher_state(monkeypatch, box, 0, dockerinfo.state(0, oom=True))
+    box.outputs = [
+        envelope("ip 198.51.100.0/24", b"", status=302, location="https://rdap.db.ripe.net/ip/198.51.100.0/24"),
+        envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json")),
+    ]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "failed" and result.failure_class == failure.TOOL and len(box.cmds) == 1
+    assert entries(osint.FACTS) == [] and [q["status"] for q in entries(osint.QUERY)] == ["failed", "failed"]
+
+
+@needs_opa
+@pytest.mark.parametrize("runtime", ["runc", "runsc"])
+def test_a_clean_fetch_keeps_its_facts_and_its_query_entry_unchanged(signed, box, monkeypatch, runtime):
+    # A pin, passing before and after F3.4: a record of no memory kill, in either runtime's shape, leaves the lookup as
+    # it was: the same facts, and one query entry of the same fields and values.
+    fetcher_state(monkeypatch, box, 0, dockerinfo.state(0, runtime=runtime))
+    body = fixture("crtsh_example.json")
+    box.outputs = [crtsh_reply(body)]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done" and result.reasons == [] and result.failure_class is None, result.reasons
+    assert (result.queries, result.facts, result.candidates, result.people) == (1, 3, 3, 2)
+    assert [c["value"] for c in osint.summary("lab-001")["candidates"]] == ["example.com", "mail.example.com", "www.example.com"]
+    (q,) = entries(osint.QUERY)
+    assert {k: v for k, v in q.items() if k not in ("call_id", "daemon", "start_entry")} == {
+        "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "destination": "crt.sh",
+        "destination_address": PUBLIC, "question": "certificates for %.example.com", "sent": True, "status": "done", "http_status": 200,
+        "started": "2026-10-16T00:00:00.000000Z", "request_bytes": 120, "response_bytes": len(body), "response_sha256": hashlib.sha256(body).hexdigest(),
+        "reasons": [],
+    }
+    assert set(q) - {"run_id", "source", "subject_kind", "subject", "destination", "destination_address", "question", "sent", "status", "http_status",
+                     "started", "request_bytes", "response_bytes", "response_sha256", "reasons"} == {"call_id", "daemon", "start_entry"}
+    (facts,) = entries(osint.FACTS)
+    assert facts["evidence_sha256"] == facts["record_sha256"] and result.record is not None
+
+
+@needs_opa
+@pytest.mark.parametrize(("record", "reply"), [
+    ("clean", False), ("kill", False), ("unreadable", False), ("kill", True), ("unreadable", True),
+], ids=["clean-no-reply", "kill-no-reply", "unreadable-no-reply", "kill-reply", "unreadable-reply"])
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_fetch_docker_run_ended_in_its_own_exit_never_keeps_a_fact_whatever_its_record_says(signed, box, monkeypatch, record, reply, code):
+    """A pin, passing before and after F3.5, of the condition of F3.4's accepted deviation: docker run's own exits keep
+    the reason _record gives an empty reply when the record cannot be read, as they do with a clean one, and such a
+    lookup never ends done or keeps a fact.
+
+    Known and not pinned: the three clean-record-with-reply shapes, a fetch whose docker run ended 125, 126 or 127
+    with a clean record and a well-formed reply. Such a lookup is kept, with its facts, as every osint fetch with a
+    clean record and a well-formed reply is kept today, whatever the fetcher exited, since _record reads no exit once
+    a reply came back. Whether that wider rule changes is the owner's call (LIMITATIONS.md).
+    """
+    assert code in run.DOCKER_EXITS
+    out, inspect_exit = {"clean": (dockerinfo.state(code), 0), "kill": (dockerinfo.state(code, oom=True), 0), "unreadable": (b"", 1)}[record]
+    fetcher_state(monkeypatch, box, code, out, inspect_exit)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json")) if reply else b""]
+    result = go(box, call(), verified(signed))
+    if record == "kill":
+        reason, cls = f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container", failure.TOOL
+    elif reply:
+        reason, cls = UNREAD, failure.INFRA_TRANSIENT
+    else:
+        # The one place an unread record does not change the reason: it is the clean record's.
+        reason, cls = f"the fetcher exited with {code} and asked nothing", failure.TOOL
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [reason], cls)
+    assert result.record is None and result.facts == 0 and result.candidates == 0 and entries(osint.FACTS) == []
+    assert osint.summary("lab-001")["candidates"] == []
+    # The lookup's last query says why it failed; a reply's own query keeps what came back.
+    assert entries(osint.QUERY)[-1]["status"] == "failed"
+
+
+# --- No query of a fetch Docker recorded a memory kill in, or whose record cannot be read, reads done ---
+# Before F3.7 _record wrote each HTTP 200 reply's query done before the record was judged, and only one more query
+# named the kill or the unread record. Three paths left that done query as the lookup's only record: the halt or lane
+# stop branch, a crash before the query naming the record, and an engagement close landing before it.
+
+MEMORY_RECORDS = {"kill": (dockerinfo.state(0, oom=True), 0), "unreadable": (b"not json", 0)}
+
+
+class DiedBeforeTheRecordsQuery(Exception):
+    """Stands in for the lookup's process dying once the replies' queries are written."""
+
+
+def judged(record: str) -> tuple[str, str]:
+    """The reason and the class each reply query of a fetch with `record` carries: run.execute's for a tool."""
+    if record == "kill":
+        return run._exit_reason(0, None, {}, None, {}, oom=True)[0], failure.TOOL
+    return UNREAD, failure.INFRA_TRANSIENT
+
+
+def records_query(data: dict[str, object]) -> bool:
+    """Whether a query the lookup writes is the one naming the record: failed, of no question."""
+    return data.get("question") is None and data.get("status") == "failed"
+
+
+def assert_no_query_reads_done(record: str, body: bytes, raw: bool = True) -> None:
+    """No query of the lookup reads done; the reply's query names the record's reason and class and keeps the hash
+    and the size of what came back, keep_raw kept the body (read back when `raw`), and no fact was kept."""
+    reason, cls = judged(record)
+    queries = entries(osint.QUERY)
+    assert queries and "done" not in [q["status"] for q in queries], [q["status"] for q in queries]
+    asked = queries[0]
+    assert (asked["question"], asked["status"], asked["reasons"], asked.get("failure_class")) == ("certificates for %.example.com", "failed", [reason], cls)
+    digest = hashlib.sha256(body).hexdigest()
+    assert asked["sent"] is True and asked["http_status"] == 200 and asked["response_sha256"] == digest and asked["response_bytes"] == len(body)
+    assert not raw or osint.read_raw("lab-001", digest) == body
+    assert entries(osint.FACTS) == [] and osint.summary("lab-001")["candidates"] == []
+    # The query reconcile settles the lookup from (reconcile._outcome, the last naming its start) is not done either.
+    last = reconcile._outcome(audit.read("lab-001"), asked["start_entry"])
+    assert last is not None and last["data"]["status"] != "done"
+
+
+@needs_opa
+@pytest.mark.parametrize("record", sorted(MEMORY_RECORDS))
+@pytest.mark.parametrize("stop", ["halt", "lane-stop"])
+def test_a_halt_or_lane_stop_after_a_memory_killed_or_unreadable_fetch_leaves_no_query_done(signed, box, monkeypatch, idle_daemons, record, stop):
+    # Failed before F3.7: the halt or lane stop branch returned before the query naming the record, so the reply's
+    # query, written done, was the lookup's only record.
+    out, inspect_exit = MEMORY_RECORDS[record]
+    fetcher_state(monkeypatch, box, 0, out, inspect_exit)
+    body = fixture("crtsh_example.json")
+    box.outputs = [crtsh_reply(body)]
+    stops = {}
+    if stop == "halt":
+        fetch = osint.container._container
+
+        def halted_mid_fetch(cmd, name, timeout, **kw):
+            audit.halt("lab-001", "drill", "tester")
+            return fetch(cmd, name, timeout, **kw)
+
+        monkeypatch.setattr(osint.container, "_container", halted_mid_fetch)
+    else:
+        stops["lane_stopped"] = lambda: LANE_STOP if box.cmds else None
+    result = go(box, call(), verified(signed, keep_raw=True), **stops)
+    assert result.status == "halted" and result.queries == 1 and result.record is None and result.facts == 0
+    assert_no_query_reads_done(record, body)
+
+
+@needs_opa
+@pytest.mark.parametrize("record", sorted(MEMORY_RECORDS))
+def test_a_crash_before_the_query_naming_the_record_leaves_no_query_done(signed, box, monkeypatch, record):
+    # Failed before F3.7: a crash after the reply's query and before the one naming the record left the done query as
+    # the start's last, so reconcile would settle the lookup from it.
+    out, inspect_exit = MEMORY_RECORDS[record]
+    fetcher_state(monkeypatch, box, 0, out, inspect_exit)
+    body = fixture("crtsh_example.json")
+    box.outputs = [crtsh_reply(body)]
+    write = osint._query
+
+    def dies_first(c, **data):
+        if records_query(data):
+            raise DiedBeforeTheRecordsQuery
+        return write(c, **data)
+
+    monkeypatch.setattr(osint, "_query", dies_first)
+    with pytest.raises(DiedBeforeTheRecordsQuery):
+        go(box, call(), verified(signed, keep_raw=True))
+    assert len(entries(osint.QUERY)) == 1
+    assert_no_query_reads_done(record, body)
+
+
+@needs_opa
+@pytest.mark.parametrize("record", sorted(MEMORY_RECORDS))
+def test_an_engagement_close_before_the_query_naming_the_record_leaves_no_query_done(signed, box, monkeypatch, record):
+    # Failed before F3.7: a close that landed after the reply's done query made audit.not_closed refuse the query
+    # naming the record, so the done query stayed the lookup's only record.
+    out, inspect_exit = MEMORY_RECORDS[record]
+    fetcher_state(monkeypatch, box, 0, out, inspect_exit)
+    body = fixture("crtsh_example.json")
+    box.outputs = [crtsh_reply(body)]
+    write = osint._query
+    kept: list[bytes] = []
+
+    def closed_first(c, **data):
+        if records_query(data):
+            # A closed engagement opens no evidence, so the raw body is read back just before the close lands.
+            kept.append(osint.read_raw("lab-001", hashlib.sha256(body).hexdigest()))
+            audit.append("lab-001", audit.CLOSED, {"engagement": "lab-001"})
+        return write(c, **data)
+
+    monkeypatch.setattr(osint, "_query", closed_first)
+    with pytest.raises(audit.AuditError, match="was closed at audit chain entry"):
+        go(box, call(), verified(signed, keep_raw=True))
+    assert len(entries(osint.QUERY)) == 1 and entries(audit.CLOSED) and kept == [body]
+    assert_no_query_reads_done(record, body, raw=False)
+
+
+@needs_opa
+@pytest.mark.parametrize("http", [200, 404])
+def test_a_clean_fetch_keeps_its_queries_hashes_and_raw_bodies_as_they_were(signed, box, monkeypatch, http):
+    # A pin, passing before and after F3.7: a clean record leaves every query field, every hash the facts record names
+    # and every raw body keep_raw kept exactly as at 06e974dd.
+    fetcher_state(monkeypatch, box, 0, dockerinfo.state(0))
+    body = fixture("crtsh_example.json") if http == 200 else b"not found"
+    box.outputs = [envelope("certificates for %.example.com", body, status=http)]
+    result = go(box, call(), verified(signed, keep_raw=True))
+    digest = hashlib.sha256(body).hexdigest()
+    (q,) = entries(osint.QUERY)
+    assert {k: v for k, v in q.items() if k not in ("call_id", "daemon", "start_entry")} == {
+        "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "destination": "crt.sh",
+        "destination_address": PUBLIC, "question": "certificates for %.example.com", "sent": True, "status": "done" if http == 200 else "failed",
+        "http_status": http, "started": "2026-10-16T00:00:00.000000Z", "request_bytes": 120, "response_bytes": len(body), "response_sha256": digest,
+        "reasons": [] if http == 200 else ["HTTP 404"],
+    }
+    assert osint.read_raw("lab-001", digest) == body
+    assert len(list((osint.engagement_dir("lab-001") / "raw").iterdir())) == 1
+    if http == 200:
+        assert (result.status, result.facts, result.queries) == ("done", 3, 1)
+        (rec,) = osint.records("lab-001")
+        seq = next(e["seq"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY)
+        assert {json.dumps(p, sort_keys=True) for f in rec["facts"] for p in f["provenance"]["queries"]} == {
+            json.dumps({"question": "certificates for %.example.com", "response_sha256": digest, "audit_seq": seq}, sort_keys=True)}
+    else:
+        assert (result.status, result.facts, result.queries, result.reasons) == ("failed", 0, 1, ["certificates for %.example.com: HTTP 404"])
+        assert entries(osint.FACTS) == []
 
 
 @needs_opa

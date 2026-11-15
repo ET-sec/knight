@@ -129,6 +129,12 @@ def backend(request, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     def popen(cmd, **kwargs):
+        # The State read before the container's removal, and the removal: the fake's log has neither, so neither is
+        # logged here. The capture above exits 0, and the record says so.
+        if dockerargv.sub(cmd) == "inspect":
+            return dockerinfo.Process(list(cmd), dockerinfo.state(0), b"", 0, False)
+        if dockerargv.sub(cmd) == "rm":
+            return dockerinfo.Process(list(cmd), NAME.encode() + b"\n", b"", 0, False)
         # The one docker ps a kill the daemon did not confirm is checked with: the container is still listed.
         assert dockerargv.sub(cmd) == "ps" and "kill" in broken, cmd
         return dockerinfo.Process(list(cmd), b"0123456789ab\n", b"", 0, False)
@@ -510,7 +516,8 @@ def test_docker_captures_at_most_the_calls_own_output_cap(monkeypatch, cap, kept
     box, _ = other_daemon(monkeypatch)
     handed = []
     real = daemons.bounded
-    monkeypatch.setattr(daemons, "bounded", lambda cmd, timeout, limits, over, env, **kw: handed.append(limits) or real(cmd, timeout, limits, over, env, **kw))
+    # Only the tool's docker run: the State read and the removal after it have limits of their own.
+    monkeypatch.setattr(daemons, "bounded", lambda cmd, timeout, limits, over, env, **kw: (dockerargv.sub(cmd) == "run" and handed.append(limits)) or real(cmd, timeout, limits, over, env, **kw))
     box.run(UNWRAPPED, ARGV, "knight-nmap:test", replace(GUARDED, max_output=cap), name=NAME, timeout=7)
     assert handed == [(kept, container.MAX_STDERR)]
 
@@ -1121,12 +1128,19 @@ def test_both_backends_name_each_lab_subnets_gateway(backend, monkeypatch):
         box.lab_gateways()
 
 
-def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False, kill: str = "ok", listed: bytes | None = b""):
+def other_daemon(
+    monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False, kill: str = "ok", listed: bytes | None = b"", state: bytes | None = None, inspect: str = "ok",
+    rm: str = "ok", code: int = 0, raises: BaseException | None = None,
+):
     """container.Docker on a daemon that is not the lanes daemon, with guard.start and guard.stop logging the daemon each was given.
 
     `kill` is how the daemon answers the kill by name: "ok" (exit 0), "hang" (past its time limit), "refused" (exit 1)
     or "oserror" (the docker command line cannot run). `listed` is what a docker ps for that name then prints, None
-    for a docker ps that hangs too.
+    for a docker ps that hangs too. `code` is the exit the tool's docker run gives, and `raises`, when set, is raised
+    by its docker run in place of a reply. `state` is what docker inspect prints for the container's State, a clean
+    record of `code` when None; `inspect` is how that inspect ends: "ok", "refused" (exit 1), "hang", "oserror" or
+    "interrupt" (KeyboardInterrupt). `rm` is how docker rm ends: "ok", "refused" (exit 1) or "gone" (exit 1, no such
+    container).
     """
     log = []
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
@@ -1137,9 +1151,26 @@ def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False, ki
         if dockerargv.sub(cmd) == "ps":
             log.append(("ps", cmd[:3], dockerargv.args(cmd)))
             return dockerinfo.Process(list(cmd), listed or b"", b"", 0, listed is None)
+        if dockerargv.sub(cmd) == "inspect":
+            log.append(("inspect", cmd[:3], dockerargv.args(cmd)))
+            if inspect == "oserror":
+                raise PermissionError(13, "Permission denied")
+            if inspect == "interrupt":
+                raise KeyboardInterrupt
+            if inspect == "refused":
+                return dockerinfo.Process(list(cmd), b"", b"Error: No such object: knight-contract\n", 1, False)
+            return dockerinfo.Process(list(cmd), dockerinfo.state(code) if state is None else state, b"", 0, inspect == "hang")
+        if dockerargv.sub(cmd) == "rm":
+            log.append(("rm", cmd[:3], dockerargv.args(cmd)))
+            if rm == "ok":
+                return dockerinfo.Process(list(cmd), b"knight-contract\n", b"", 0, False)
+            said = b"Error response from daemon: No such container: knight-contract\n" if rm == "gone" else b"Error response from daemon: cannot remove container\n"
+            return dockerinfo.Process(list(cmd), b"", said, 1, False)
         log.append(("run", cmd[:3]))
+        if raises is not None:
+            raise raises
         # A wrapped tool's docker run asks for a stdin pipe, which its feed writes.
-        return dockerinfo.Process(list(cmd), out, b"", 0, hang, stdin=kwargs.get("stdin"))
+        return dockerinfo.Process(list(cmd), out, b"", code, hang, stdin=kwargs.get("stdin"))
 
     def run(cmd, **kwargs):
         if kwargs.get("timeout") is None:
@@ -1173,7 +1204,9 @@ def test_every_command_of_a_run_goes_to_the_daemon_its_backend_was_built_on(monk
     else:
         assert len(box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7).proc.stdout) == 11
     host = ["/usr/bin/docker", "--host", OTHER.host]
-    assert log == [("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]), ("remove", f"{NAME}-guard", OTHER.host)]
+    # The container's removal follows on that daemon too, after the read of its State when the tool returned.
+    after = [RM] if why == "timeout" else [INSPECT, RM]
+    assert log == [("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]), *after, ("remove", f"{NAME}-guard", OTHER.host)]
 
 
 def test_a_guard_that_cannot_be_removed_after_a_finished_tool_keeps_its_output(monkeypatch):
@@ -1221,7 +1254,7 @@ def test_a_timeout_kill_the_daemon_does_not_confirm_says_the_tool_may_still_run(
     host = ["/usr/bin/docker", "--host", OTHER.host]
     assert log == [
         ("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]),
-        ("ps", host, ["ps", "-q", "--filter", f"name=^/?{NAME}$"]), ("remove", f"{NAME}-guard", OTHER.host),
+        ("ps", host, ["ps", "-q", "--filter", f"name=^/?{NAME}$"]), RM, ("remove", f"{NAME}-guard", OTHER.host),
     ]
 
 
@@ -1232,6 +1265,134 @@ def test_a_timeout_kill_that_fails_because_the_container_is_gone_counts_as_kille
     with pytest.raises(container.RunError, match=r"^tool did not finish in 7 seconds and was killed$") as raised:
         box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
     assert not isinstance(raised.value, container.UnstoppedError)
+
+
+# --- Docker's record of a memory kill, read before the container is removed ---------------------
+# Each test below failed before its fix. The container ran with --rm, so Docker removed it, and its State with it,
+# the moment it exited: nothing could read whether the daemon saw an out-of-memory kill in it, and a tool whose child
+# the kernel killed for memory while it exited 0 read as a clean success.
+
+HOST = ["/usr/bin/docker", "--host", OTHER.host]
+INSPECT = ("inspect", HOST, ["inspect", "--format", "{{json .State}}", "--", NAME])
+RM = ("rm", HOST, ["rm", "-f", "--", NAME])
+
+
+def test_a_tool_container_is_no_longer_started_with_rm():
+    cmd = container.container_argv(UNWRAPPED, ARGV, "container:g", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=OTHER)
+    assert "--rm" not in cmd
+    # The log driver still follows run, which scripts/check_repo.py holds every docker run to.
+    assert dockerargv.args(cmd)[:3] == ["run", "--log-driver", "none"]
+
+
+def test_a_finished_tool_has_its_state_read_and_then_its_container_removed_on_its_own_daemon(monkeypatch):
+    box, log = other_daemon(monkeypatch)
+    outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert log == [("start", f"{NAME}-guard", OTHER.host), ("run", HOST), INSPECT, RM, ("remove", f"{NAME}-guard", OTHER.host)]
+    assert outcome.memory == container.MemoryRecord(False)
+    assert outcome.proc.returncode == 0 and not outcome.unstopped and outcome.cleanup is None
+
+
+@pytest.mark.parametrize(("code", "oom"), [(137, True), (0, True), (3, True), (137, False)], ids=["case-a", "case-b", "case-c", "137-clean"])
+def test_the_record_says_what_docker_recorded_beside_the_exit_the_run_gave(monkeypatch, code, oom):
+    box, log = other_daemon(monkeypatch, code=code, state=dockerinfo.state(code, oom=oom))
+    outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert outcome.proc.returncode == code and outcome.memory == container.MemoryRecord(oom)
+    assert log[2:4] == [INSPECT, RM]
+
+
+@pytest.mark.parametrize(("inspect", "state", "why"), [
+    ("refused", None, "docker inspect exited with 1"),
+    ("hang", None, "docker inspect did not finish in {seconds} seconds"),
+    ("oserror", None, "docker inspect could not run: [Errno 13] Permission denied"),
+    ("ok", b"not json", "docker inspect did not print JSON"),
+    ("ok", b"[]", "docker inspect did not print a State object"),
+    ("ok", b'{"Status":"exited","ExitCode":0}', "the State names no OOMKilled true or false"),
+    ("ok", b'{"Status":"exited","OOMKilled":"false","ExitCode":0}', "the State names no OOMKilled true or false"),
+    # The State's own value is never quoted: the daemon's words do not reach a record (knight-re's daemon is not trusted).
+    ("ok", dockerinfo.state(3), "the State's exit code is not the 0 docker run gave"),
+    ("ok", b'{"Status":"exited","OOMKilled":false,"ExitCode":false}', "the State's exit code is not the 0 docker run gave"),
+    ("ok", b'{"Status":"exited","OOMKilled":false}', "the State's exit code is not the 0 docker run gave"),
+    # A State past the cap: read here from the module, so the parameters hold no name the module may lack.
+    ("ok", "over-cap", "docker inspect wrote more than {cap} bytes"),
+], ids=["inspect-fails", "inspect-hangs", "no-command-line", "not-json", "not-an-object", "field-missing", "field-not-bool", "exit-mismatch",
+        "exit-not-int", "exit-missing", "over-cap"])
+def test_a_record_knight_cannot_read_is_unreadable_and_the_container_is_still_removed(monkeypatch, inspect, state, why):
+    seconds, cap = getattr(container, "INSPECT_SECONDS", None), getattr(container, "MAX_STATE", 0)
+    # Far past the cap, so a reader that kept more than MAX_STATE + 1 bytes would never cut it.
+    box, log = other_daemon(monkeypatch, inspect=inspect, state=b" " * (cap * 4) if state == "over-cap" else state)
+    # The inspect's own time limit and size limits, and the process it ran, as the bounded reader was handed them.
+    bounds, procs = [], []
+    real_bounded, fake_popen = daemons.bounded, subprocess.Popen
+
+    def bounded(cmd, timeout, limits, over, env, **kw):
+        if dockerargv.sub(cmd) == "inspect":
+            bounds.append((timeout, limits))
+        return real_bounded(cmd, timeout, limits, over, env, **kw)
+
+    def popen(cmd, **kwargs):
+        proc = fake_popen(cmd, **kwargs)
+        if dockerargv.sub(cmd) == "inspect":
+            procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert log[-3:] == [INSPECT, RM, ("remove", f"{NAME}-guard", OTHER.host)]
+    assert outcome.memory == container.MemoryRecord(None, why.format(seconds=seconds, cap=cap))
+    assert not outcome.unstopped
+    # A pin: the inspect has a short time limit of its own, never the tool's 7 seconds, and reads at
+    # most one byte past MAX_STATE, so a daemon that stalls or answers at length never holds the call.
+    assert bounds == [(container.INSPECT_SECONDS, (container.MAX_STATE + 1, container.MAX_STATE))]
+    if inspect == "hang":
+        (proc,) = procs
+        assert proc.waited == container.INSPECT_SECONDS and proc.killed
+    if state == "over-cap":
+        # The reader cut the reply at its cap: the inspect was killed, not read to its end.
+        (proc,) = procs
+        assert proc.killed
+
+
+def test_a_runsc_shaped_clean_record_reads_as_a_runc_one():
+    # The reader judges the record and never the runtime: a clean gVisor container is never refused for being one.
+    done = subprocess.CompletedProcess([], 0, b"", b"")
+    for runtime in ("runc", "runsc"):
+        reply = subprocess.CompletedProcess([], 0, dockerinfo.state(0, runtime=runtime), b"")
+        assert container.memory_record(reply, done.returncode) == container.MemoryRecord(False)
+
+
+@pytest.mark.parametrize("path", ["timeout", "kill-unconfirmed", "keyboard-interrupt", "system-exit", "run-oserror", "inspect-interrupt"])
+def test_the_container_is_removed_on_every_path_out_of_its_run(monkeypatch, path):
+    # docker rm -f runs in a finally around the capture and the inspect, so a tool killed at its timeout, a run that
+    # raised, and Knight itself interrupted all leave no container behind once the daemon confirms the removal.
+    raises = {"keyboard-interrupt": KeyboardInterrupt(), "system-exit": SystemExit(3), "run-oserror": PermissionError(13, "Permission denied")}.get(path)
+    box, log = other_daemon(
+        monkeypatch, hang=path in ("timeout", "kill-unconfirmed"), kill="hang" if path == "kill-unconfirmed" else "ok", listed=b"0123456789ab\n",
+        raises=raises, inspect="interrupt" if path == "inspect-interrupt" else "ok",
+    )
+    expected = {
+        "timeout": container.RunError, "kill-unconfirmed": container.UnstoppedError, "keyboard-interrupt": KeyboardInterrupt, "system-exit": SystemExit,
+        "run-oserror": PermissionError, "inspect-interrupt": KeyboardInterrupt,
+    }[path]
+    with pytest.raises(expected):
+        box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    # Only a capture that returned has its State read; every path removes the container, and then the guard.
+    assert (INSPECT in log) is (path == "inspect-interrupt")
+    assert log[-2:] == [RM, ("remove", f"{NAME}-guard", OTHER.host)]
+
+
+@pytest.mark.parametrize(("rm", "left"), [("refused", True), ("gone", False)])
+def test_a_removal_the_daemon_does_not_confirm_marks_the_call_unstopped(monkeypatch, rm, left):
+    # A container whose removal failed may still stand with the call's labels on it; the call is marked unstopped, as
+    # for a guard, so the chain keeps its start open until knight reconcile removes it. One already gone is removed.
+    box, log = other_daemon(monkeypatch, rm=rm)
+    outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    # The removal was sent, after the State read, so the "gone" case is answered by the daemon's own
+    # No such container and not by a removal that never ran.
+    assert log[2:4] == [INSPECT, RM]
+    assert outcome.memory == container.MemoryRecord(False) and outcome.proc.returncode == 0
+    assert outcome.unstopped is left
+    assert outcome.cleanup == (f"container {NAME} may not have been removed: Error response from daemon: cannot remove container" if left else None)
 
 
 def test_both_backends_say_a_hung_tool_whose_kill_is_not_confirmed_may_still_run(backend):
@@ -1467,6 +1628,10 @@ def refused_removal(monkeypatch, listed: bytes) -> list[list[str]]:
         return subprocess.CompletedProcess(cmd, 1, "", f"{REFUSED_RM}\n")
 
     def popen(cmd, **kwargs):
+        # The tool container's State read and removal, which this guard test does not count.
+        answered = dockerinfo.after_run(list(cmd))
+        if answered is not None:
+            return answered
         sent.append(dockerargv.args(cmd))
         if dockerargv.sub(cmd) != "ps":
             pytest.fail(f"only the docker ps that checks the removal goes through Popen here, not {cmd!r}")
@@ -1734,7 +1899,12 @@ def fed(monkeypatch, out: bytes):
     """daemons.bounded as Docker.run reaches it: each call kept with its feed, which runs at once with the process ended."""
     calls = []
 
+    real = daemons.bounded
+
     def bounded(cmd, timeout, limits, over, env, **kw):
+        if dockerargv.sub(cmd) != "run":
+            # The State read and the removal after the tool reach the daemon fake as they would.
+            return real(cmd, timeout, limits, over, env, **kw)
         sent = None
         if "feed" in kw:
             pipe, ended = io.BytesIO(), threading.Event()
@@ -2391,3 +2561,26 @@ def test_a_key_whose_write_fails_is_zeroed_all_the_same():
     pipe = os.fdopen(w, "wb")
     daemons._fed(container.key_feed(key), pipe, threading.Event())
     assert pipe.closed and key.key == bytearray(len(CANARY))
+
+
+def test_both_left_names_the_tool_container_and_the_guard_and_keeps_the_guard_as_its_cause():
+    container_left = container.RunError("container knight-tool-1 may not have been removed: busy")
+    guard_left = container.RunError("the guard knight-guard-1 may still stand")
+    both = container.both_left(container_left, guard_left)
+    assert isinstance(both, container.RunError)
+    assert str(both) == f"{container_left}; {guard_left}"
+    assert both.__cause__ is guard_left
+    assert container.both_left(None, guard_left) is guard_left
+    assert container.both_left(container_left, None) is container_left
+    assert container.both_left(None, None) is None
+
+
+def test_a_tool_container_removal_the_daemon_cannot_answer_says_why_it_may_stand(monkeypatch):
+    def unreachable(daemon, *argv):
+        raise daemons.DaemonError("the daemon at unix:///knight-test/other.sock did not answer")
+
+    monkeypatch.setattr(container.daemons, "failure", unreachable)
+    left = container.Docker(OTHER)._discard("knight-tool-1")
+    assert isinstance(left, container.RunError)
+    assert str(left) == ("container knight-tool-1 may not have been removed:"
+                         " the daemon at unix:///knight-test/other.sock did not answer")

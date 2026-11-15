@@ -75,6 +75,24 @@ container stopped when nobody confirmed it, and the chain keeps a committed
 call's start open until the next halt reaches its daemon or knight reconcile
 confirms the kill and writes a `slot_release`.
 
+A container container_argv builds (a tool's, a lab name lookup's, an osint
+fetcher's) runs without --rm, because Docker's record of whether the
+memory limit killed a process in it (State.OOMKilled) lasts only until the
+container is removed, and the exit code alone does not tell: a tool whose
+child was killed for memory can still exit 0. Once its docker run returns,
+Docker.run reads that State with one docker inspect on the call's daemon,
+bounded in time and size, into the outcome's `memory` (MemoryRecord), and
+then removes the container with docker rm -f in a `finally`, on every path
+out of the run: a timeout, a read that failed and an interrupt included. A
+removal the daemon does not confirm marks the call unstopped, as a guard's
+does. What acts on the record is the caller's. run.py fails a tool call
+whose record names a memory kill, whatever the tool exited, and fails
+closed one whose record it cannot read unless docker run's own exit (125
+to 127) says the daemon failed first; it takes no address from a name
+lookup whose record names a kill or, after an exit 0, cannot be read.
+osint.py fails a lookup whose record names a memory kill or cannot be
+read, and keeps no facts from it (LIMITATIONS.md).
+
 A call handed a credential broker (broker.py) runs it between its
 guard and its tool: once the guard is up, the last stop asked, the commit
 written and the timeout cut, the broker starts in the guard's network and
@@ -162,6 +180,10 @@ NETWORK_SECONDS = 10
 NO_NETWORK = "No such network|network {} not found"
 # How long the kill of one container by name may take: a timeout kill or a kill for output over the cap.
 KILL_SECONDS = 10
+# docker inspect of a tool container's State once it has exited: how long the daemon has to answer, and the most of its
+# reply Knight reads. A State is a few hundred bytes; a reply past the cap is not believed.
+INSPECT_SECONDS = 5
+MAX_STATE = 64 * 1024
 
 # Where the in-image wrapper (wrapper/) sits in an image that carries it: the entrypoint of a wrapped call.
 WRAPPER = "/usr/local/bin/knight-wrapper"
@@ -377,8 +399,9 @@ class Outcome:
     """What came of one run: the tool's output, or why it stopped before the tool started.
 
     `guarded` says the guard came up, so the record can name the egress it allowed. `seconds` runs from the
-    tool's start to the guard's removal. `unstopped` says the call's guard may not have been removed: for a stopped
-    call `stopped` then names it, and for a tool that finished `cleanup` says why, beside the output in `proc`.
+    tool's start to the guard's removal. `unstopped` says the call's guard, or its tool's container, may not have been
+    removed: for a stopped call `stopped` then names it, and for a tool that finished `cleanup` says why, beside the
+    output in `proc`. `memory` is Docker's record of a memory kill in the tool's container.
     """
 
     proc: subprocess.CompletedProcess[bytes] | None = None
@@ -391,6 +414,49 @@ class Outcome:
     closed: bool = False
     # What the call's broker said it did, once it was closed; None for a call handed no broker or stopped before it.
     broker: brokers.Report | None = None
+    # Docker's record of whether the memory limit killed a process in the tool's container, read once the tool exited
+    # and before its removal; None for a call whose tool never returned. The caller fails a call it is not sure of.
+    memory: MemoryRecord | None = None
+
+
+@dataclass(frozen=True)
+class MemoryRecord:
+    """Whether Docker recorded an out-of-memory kill in a tool's container: its State.OOMKilled once the tool exited.
+
+    `oom_killed` is True or False as the daemon recorded it, or None when Knight cannot read it, and then `why` says
+    why in Knight's own words, never the daemon's. A process the kernel killed for the memory limit sets it whichever
+    process it was, so a tool that exits 0 after its child was killed for memory carries True: the exit alone does not
+    tell.
+    """
+
+    oom_killed: bool | None
+    why: str | None = None
+
+
+def memory_record(proc: subprocess.CompletedProcess[bytes], code: int) -> MemoryRecord:
+    """The record `docker inspect --format {{json .State}}` gave in `proc`, for a tool whose docker run exited `code`.
+
+    Unreadable when the inspect failed, wrote past MAX_STATE, printed anything but a JSON object, names no OOMKilled
+    true or false, or names an exit code other than the one docker run gave, since then the State may not be this
+    run's. The runtime is never asked: a runsc container's clean State reads as a runc one's.
+    """
+    if len(proc.stdout) > MAX_STATE:
+        return MemoryRecord(None, f"docker inspect wrote more than {MAX_STATE} bytes")
+    if proc.returncode != 0:
+        return MemoryRecord(None, f"docker inspect exited with {proc.returncode}")
+    try:
+        state = json.loads(proc.stdout)
+    except ValueError:
+        return MemoryRecord(None, "docker inspect did not print JSON")
+    if not isinstance(state, dict):
+        return MemoryRecord(None, "docker inspect did not print a State object")
+    oom = state.get("OOMKilled")
+    if not isinstance(oom, bool):
+        return MemoryRecord(None, "the State names no OOMKilled true or false")
+    exit_code = state.get("ExitCode")
+    if type(exit_code) is not int or exit_code != code:
+        return MemoryRecord(None, f"the State's exit code is not the {code} docker run gave")
+    return MemoryRecord(oom)
 
 
 def _wall() -> datetime:
@@ -697,8 +763,10 @@ def container_argv(
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
     # --log-driver none: Docker keeps no copy of the tool's output under its data root, so the output lives only in
     # the folders records.py writes under $KNIGHT_HOME (06-build-review).
+    # No --rm: Docker's State of the container, which alone records whether the memory limit killed a process in it,
+    # lasts only until the container is removed, so Docker.run reads it and then removes the container itself.
     cmd = daemon.argv(
-        "run", "--rm", "--log-driver", "none", "--name", name,
+        "run", "--log-driver", "none", "--name", name,
         "--label", f"knight.run={run_id}",
         "--label", f"knight.engagement={engagement}",
         "--label", f"knight.lane={lane}",
@@ -820,6 +888,21 @@ def broker_left(report: brokers.Report | None, name: str, left: Exception | None
     if left is None:
         return RunError(still)
     both = RunError(f"{left}; {still}")
+    both.__cause__ = left
+    return both
+
+
+def both_left(container_left: Exception | None, left: Exception | None) -> Exception | None:
+    """`left`, why the guard may still stand, with the tool's container added when its removal was not confirmed.
+
+    The container carries the call's labels, so the call is marked unstopped for it as for its guard, and knight
+    reconcile's sweep by those labels removes it.
+    """
+    if container_left is None:
+        return left
+    if left is None:
+        return container_left
+    both = RunError(f"{container_left}; {left}")
     both.__cause__ = left
     return both
 
@@ -999,6 +1082,37 @@ class Docker:
             return f"{why}, and {exc}"
         return f"{why}, and docker ps still lists it" if listed or listed.more else None
 
+    def _memory(self, name: str, code: int) -> MemoryRecord:
+        """Docker's record of a memory kill in the exited tool container `name`, read on the call's own daemon.
+
+        Bounded in time and size, so a daemon that stalls or answers at length never holds the call; a read that
+        fails in any way is unreadable, which the caller fails closed. An interrupt is never swallowed.
+        """
+        try:
+            proc = daemons.bounded(
+                self.daemon.argv("inspect", "--format", "{{json .State}}", "--", name), INSPECT_SECONDS, (MAX_STATE + 1, MAX_STATE), lambda p: p.kill(),
+                self.daemon.env(),
+            )
+        except subprocess.TimeoutExpired:
+            return MemoryRecord(None, f"docker inspect did not finish in {INSPECT_SECONDS} seconds")
+        except (OSError, daemons.DaemonError) as exc:
+            return MemoryRecord(None, f"docker inspect could not run: {exc}")
+        return memory_record(proc, code)
+
+    def _discard(self, name: str) -> Exception | None:
+        """Remove the tool container `name` with docker rm -f: None once the daemon confirms it gone, else why it may stand.
+
+        A container already gone counts as removed. One that may still stand carries the call's labels, so the call is
+        marked unstopped and knight reconcile removes it.
+        """
+        try:
+            why = daemons.failure(self.daemon, "rm", "-f", "--", name)
+        except daemons.DaemonError as exc:
+            why = str(exc)
+        if why is None or "No such container" in why:
+            return None
+        return RunError(f"container {name} may not have been removed: {why}")
+
     def _source(self, guard_name: str, isolation: Isolation, step: Callable[[float], float] | None) -> dict[str, str | None]:
         """What the commit is handed as its source: the guard's address as its daemon reports it, or None and fixed
         words why it could not be read. The read's limit is guard.SOURCE_SECONDS or half of what `step`, the call's
@@ -1099,6 +1213,8 @@ class Docker:
         failed: Exception | None = None
         handle: brokers.Handle | None = None
         report: brokers.Report | None = None
+        memory: MemoryRecord | None = None
+        discarded: Exception | None = None
         started = time.monotonic()
         try:
             # Starting the guard can take a while; a halt or a stop in that time still stops the tool.
@@ -1163,13 +1279,19 @@ class Docker:
                     feed = key_feed(credential)
                 started = time.monotonic()
                 try:
-                    # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in
-                    # its start stage unless this is a name lookup's container, which runs before the call commits.
-                    with observe.stage("start") if isolation.mode != RESOLVE else contextlib.nullcontext(), observe.in_flight("docker run"):
-                        proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed, consume=consume)
+                    try:
+                        # A call bound to this thread (observe.bind, knightd's pump) is named with its docker run in flight, in
+                        # its start stage unless this is a name lookup's container, which runs before the call commits.
+                        with observe.stage("start") if isolation.mode != RESOLVE else contextlib.nullcontext(), observe.in_flight("docker run"):
+                            proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed, consume=consume)
+                    finally:
+                        if ran:
+                            ran()
+                    # Read before the removal below, which takes the record with the container.
+                    memory = self._memory(name, proc.returncode)
                 finally:
-                    if ran:
-                        ran()
+                    # Every path out of the run removes the container, a timeout, a failed read and an interrupt included.
+                    discarded = self._discard(name)
         except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, which may add that the guard still stands
             failed = exc
         finally:
@@ -1181,7 +1303,7 @@ class Docker:
                         report = handle.close()
             finally:
                 left = self._remove(guard_name) if guarded else None
-        left = broker_left(report, name, left)
+        left = broker_left(report, name, both_left(discarded, left))
         broker_unstarted(failed, left)
         try:
             outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))
@@ -1189,7 +1311,7 @@ class Docker:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             raise
-        outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
+        outcome.closed, outcome.guarded, outcome.broker, outcome.memory = closed, guarded, report, memory
         return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:

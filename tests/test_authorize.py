@@ -2896,6 +2896,8 @@ def lab(tmp_path, monkeypatch):
     fake = FakeDocker()
     monkeypatch.setattr(shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
+    # Each tool container's State read and its removal, which follow its docker run.
+    monkeypatch.setattr(run.subprocess, "Popen", fake.popen)
     monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: name)
     monkeypatch.setattr(run.guard, "stop", lambda name, **_: None)
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")

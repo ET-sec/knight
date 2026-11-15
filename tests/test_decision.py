@@ -10,6 +10,7 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
+import dockerinfo
 import fakebackend
 import planfile
 import sealed
@@ -80,6 +81,8 @@ def docker(monkeypatch):
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
     monkeypatch.setattr(run.subprocess, "run", fake)
+    # Each tool container's State read and its removal, which follow its docker run: every run above exits 0.
+    monkeypatch.setattr(run.subprocess, "Popen", dockerinfo.popen)
     monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: name)
     monkeypatch.setattr(run.guard, "stop", lambda name, **_: None)
     # The guard's own address, which the daemon would give before the commit, without a docker inspect: the fixed one

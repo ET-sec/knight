@@ -485,6 +485,25 @@ def _status_error(end: frames.End | None, code: int) -> frames.FrameError:
     return frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {code}")
 
 
+def _exit_reason(
+    code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int], *, oom: bool = False,
+) -> tuple[str, str]:
+    """Why a call whose tool exited non-zero, or whose container Docker recorded a memory kill in, failed, and the failure the record gives it.
+
+    `oom` is Docker's record (container.MemoryRecord) read true: a 137 then reads as the memory limit's kill with the
+    record named, and any other exit, 0 included, keeps the exit's truth beside the record. Either is the tool's exit,
+    as today's 137 is, so reports and retries treat them alike. With no such record, a framed call's stream that
+    verified to an end whose status is the exit names the kill the wrapper sent, if any (WRAPPER_KILLS); a 137 with no
+    kill is a kill the wrapper did not send. An unwrapped call has no frame to ask.
+    """
+    if oom:
+        if code == 137:
+            return "tool exited with 137: killed by its memory limit (Docker recorded it)", "tool_exit"
+        return f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container", "tool_exit"
+    hint, failed = _exit_hint(code, capture, cut_caps, cut_by, declared)
+    return f"tool exited with {code}{hint}", failed
+
+
 def _exit_hint(code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int]) -> tuple[str, str]:
     """What a non-zero exit's reason adds after the code, and the failure the record gives it.
 
@@ -1102,6 +1121,8 @@ def resolve(
     unless `name` says otherwise, and both it and its guard carry them as labels. A stop raises RunError with its
     reason, or container.UnstoppedError with `ran` False when the guard may not have been removed. A lookup that finished while its guard's removal was not confirmed raises container.UnstoppedError
     with `ran` True, so the call fails and no tool starts. A lookup that ran and found no address raises NotResolvedError.
+    One whose container Docker recorded a memory kill in, or that exited 0 with a record Knight cannot read, raises
+    RunError, so no address is taken from it.
     `budget` is the call's budget before its commit (commit.Deadline): the lookup waits for the smaller of its own
     LOOKUP_SECONDS and what is left, its guard's start too, and commit.BudgetSpent is raised once nothing is left.
     With a budget its guard drops all traffic and exits GUARD_GRACE_SECONDS after the latest the lookup can end, never
@@ -1140,6 +1161,16 @@ def resolve(
         # start beside a guard Knight could not confirm gone.
         raise container.UnstoppedError(outcome.cleanup)
     proc = outcome.proc
+    # Docker's record of a memory kill in the lookup's container (container.MemoryRecord), read as a tool's is: a list
+    # scan that a memory kill cut short can still exit 0 with part of its output, so no address is taken from a run the
+    # record names a kill in, or from one that exited 0 while its record cannot be read. A lookup that exited non-zero
+    # finds no address below whatever its record says.
+    memory, code = outcome.memory, proc.returncode if proc is not None else None
+    if memory is not None and memory.oom_killed:
+        raise RunError(f"the name lookup exited {code}; the daemon recorded an out-of-memory kill in its container, so no address is taken from it")
+    if code == 0 and (memory is None or memory.oom_killed is None):
+        why = memory.why if memory is not None else "the backend gave no record"
+        raise RunError(f"cannot read whether the memory limit killed a process in the name lookup's container: {why}")
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if family == 6 and found:
         found = lab_ipv6(found, box.lab_subnets())
@@ -2107,11 +2138,39 @@ def _execute(
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
+    extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
+    memory = outcome.memory
+    unread = None
+    if memory is None or memory.oom_killed is None:
+        unread = f"cannot read whether the memory limit killed a process: {memory.why if memory is not None else 'the backend gave no record'}"
+    if unread is not None and (proc is None or proc.returncode not in DOCKER_EXITS):
+        # Docker's record of a memory kill in the tool's container could not be read (container.MemoryRecord), so
+        # Knight cannot say whether a process the tool ran was killed for memory while the tool went on: the call fails
+        # closed as Docker's, and nothing the tool wrote is parsed. An unwrapped call's stdout is stored as its evidence
+        # and any stderr beside it, as on the failed path below. A framed call's members are never linked, so they are
+        # removed as any failed framed call's are (FramedCapture.discard) and only its stderr is kept. Why goes in the
+        # sealed record.
+        result = Result("failed", call, reasons=["cannot read whether the memory limit killed a process"], argv=argv, exit_code=proc.returncode,
+                        failure_class=failure.INFRA_TRANSIENT)
+        result.detail = [unread]
+        if capture is None:
+            result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
+        if proc.stderr:
+            extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
+        extra["failure"] = "docker"
+        result.record = write_record(result, extra)
+        return result
+    # docker run's own exits (DOCKER_EXITS) with no record to read: the daemon refused the create, so no container
+    # exists, or failed the start and wrote a State of its own. The call is classed by that exit below, as Docker's,
+    # with docker's stderr kept and nothing parsed, and why the record could not be read goes beside it.
+    # Docker recorded that the memory limit killed a process in the container: the call fails whatever the tool exited,
+    # and below nothing of its stream is linked and nothing it wrote is parsed.
+    oom = memory is not None and memory.oom_killed is True
     # A tool that declares `output` writes its members in frames: the capture read and verified each as it arrived and
     # sealed it under a temporary name, and none is linked or parsed until the call is classed here: a violation fails
     # the call as the tool's with nothing linked. A framed tool that exited non-zero, was killed or never started under
-    # docker run is classed by that exit below, and nothing of its stream is linked.
-    extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
+    # docker run is classed by that exit below, and nothing of its stream is linked; so is one Docker recorded a memory
+    # kill in. Which of the two ways the tool wrote is named above, before the memory record is judged.
     if capture is not None and sent and proc.returncode == wire.INPUT_REFUSED and capture.seen == 0:
         # The wrapper found an input member that is not the one the harness checked and pinned, and wrote no frame: the
         # tool never started. The call fails as the tool's, as a broken manifest does, and is never counted.
@@ -2122,7 +2181,7 @@ def _execute(
             extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
         result.record = write_record(result, extra)
         return result
-    if capture is not None and proc.returncode == 0:
+    if capture is not None and proc.returncode == 0 and not oom:
         broke = capture.error
         if broke is None and capture.fault is not None:
             raise capture.fault
@@ -2139,24 +2198,27 @@ def _execute(
             extra["failure"] = "output_manifest"
             result.record = write_record(result, extra)
             return result
-    result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
+    result = Result("done" if proc.returncode == 0 and not oom else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
     output = proc.stdout if capture is None else capture.first or b""
     if capture is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
-    elif proc.returncode == 0:
+    elif proc.returncode == 0 and not oom:
         # Every frame verified and the final frame matched the exit: only now does any member take its keyed name.
         extra["members"] = capture.link()
         result.evidence_sha256 = extra["members"][0]["sha256"]
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
-    if proc.returncode != 0:
+    if proc.returncode != 0 or oom:
         # A framed call's kill frame says why the in-image wrapper killed the tool: past a member cap, which names that
         # cap and what cut it, or at its deadline, after a lost heartbeat, a forwarded SIGTERM or a stdout still held.
-        hint, extra["failure"] = _exit_hint(proc.returncode, capture, cut_caps, cut_by, declared)
-        result.reasons = [f"tool exited with {proc.returncode}{hint}"]
+        # Docker's record of a memory kill comes first, and is the tool's exit as today's 137 is.
+        reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, oom=oom)
+        result.reasons = [reason]
         # docker run's own exits are the daemon failing, never the tool.
-        result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL
+        result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not oom else failure.TOOL
+        if unread is not None:
+            result.detail = [unread]
     elif prof.data.get("parser"):
         try:
             entry = parsers.get(prof.data["parser"])

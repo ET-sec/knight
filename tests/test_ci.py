@@ -1116,8 +1116,10 @@ def test_one_run_writes_a_fail_an_inconclusive_and_a_refused_result_that_validat
 
     def fake(cmd, **kwargs):
         if cmd[0] == "/usr/bin/docker" and "-sL" in cmd and docker.resolve_guards and docker.resolve_guards[-1][3] == "scout":
-            # The scout lane's lookup answers a cloud metadata address, which the run loop refuses.
+            # The scout lane's lookup answers a cloud metadata address, which the run loop refuses. Its container's State,
+            # read before its removal, records that clean exit 0, so the refusal is the address's.
             docker.calls.append(cmd)
+            docker.exits[cmd[cmd.index("--name") + 1]] = 0
             return run.subprocess.CompletedProcess(cmd, 0, b'<address addr="169.254.169.254" addrtype="ipv4"/>', b"")
         done = inner(cmd, **kwargs)
         if cmd[0] == "/usr/bin/docker" and "knight-replay:test" in cmd:
