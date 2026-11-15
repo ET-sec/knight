@@ -381,6 +381,43 @@ def test_a_requirements_file_with_an_unhashed_line_is_not_a_pin(tmp_path):
         (".github/workflows/ci.yml", 12, "reads scripts/not-there.txt, which git does not track, so nothing can check its hashes")]
 
 
+# Each spelling pip 26.3's option parser reads as another requirements file, a constraints file or an editable install
+# on an option line of a requirements file: short, joined, long with a space or =, and a long name cut short.
+NESTED_LINES = ("--require-hashes -r more.txt", "--require-hashes -rmore.txt", "--require-hashes --requirement more.txt",
+                "--require-hashes --requirement=more.txt", "--require-hashes --requirem=more.txt",
+                "--no-binary :all: -c constraints.txt", "--require-hashes --constraint=constraints.txt",
+                "--pre --cons constraints.txt", "--require-hashes -e ./src", "--require-hashes --editable=./src",
+                "--require-hashes --edit ./src", "--index-url https://example.com/simple --requirement=more.txt")
+
+
+@pytest.mark.parametrize("line", NESTED_LINES)
+def test_a_requirements_file_with_an_option_line_that_reads_another_file_or_an_editable_install_is_not_a_pin(
+        tmp_path, line):
+    # The reader passed over every option line but one that
+    # starts with -e, so --require-hashes -r more.txt passed while pip installs what more.txt pins. Failed before its
+    # fix: no problem.
+    root = gitrepo.init(tmp_path / "repo")
+    requirements(root, "scripts/requirements.txt", HASHED + f"{line}\n")
+    requirements(root, "scripts/more.txt", "zizmor==1.17.0\n")
+    workflow(root, "pip install --require-hashes -r scripts/requirements.txt")
+    assert problems(root) == [
+        (".github/workflows/ci.yml", 8, f"reads scripts/requirements.txt, whose line 3 ({line}) reads another"
+                                        " requirements file, a constraints file or an editable install, so nothing can"
+                                        " check its hashes")]
+
+
+def test_a_comment_line_ends_a_continuation_in_a_requirements_file_as_pip_reads_it(tmp_path):
+    # pip ends a continued line at a comment line, even one that
+    # ends in a backslash, so it installs the requirement after it. The reader joined that requirement to the comment
+    # and dropped it, so its missing hash went unseen. Failed before its fix: no problem.
+    root = gitrepo.init(tmp_path / "repo")
+    requirements(root, "scripts/requirements.txt",
+                 "pyyaml==6.0.3 \\\n    --hash=sha256:" + "a" * 64 + " \\\n# pinned by hand, see below \\\nzizmor==1.17.0\n")
+    workflow(root, "pip install --require-hashes -r scripts/requirements.txt")
+    assert problems(root) == [
+        (".github/workflows/ci.yml", 8, "reads scripts/requirements.txt, whose line 4 (zizmor==1.17.0) has no --hash=sha256:")]
+
+
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []

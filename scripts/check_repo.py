@@ -6,39 +6,173 @@ any check fails. Run locally with: python scripts/check_repo.py
 After `npm run diagrams`, record what was rendered with:
 python scripts/check_repo.py --record-renders
 """
-from __future__ import annotations
-
-import argparse
-import ast
-import importlib.util
-import datetime as dt
-import fnmatch
-import hashlib
-import html
-import json
-import math
-import re
-import shlex
-import subprocess
+import os
 import sys
-import tempfile
-import tomllib
-import unicodedata
-from collections.abc import Iterator
-from pathlib import Path, PurePosixPath
 
-import yaml
+# The checker imports only from an exact list.
+# Python puts the folder of the script it runs first on sys.path, python -m puts the current folder there, and the gates
+# and the unit tests put src there, so a module tracked in scripts/, in src/ or in the repository root under a name
+# anything asks for would run inside the checker before check_shadowing or check_src_layout could refuse it, even a name
+# that exists nowhere else on this platform, such as msvcrt, which subprocess asks for on Linux too. Run as a program,
+# by its file or with python -m, this file takes those three folders and the current folder off sys.path before it
+# imports anything else (kept_on_path), then puts GuestList first on sys.meta_path. GuestList serves the scripts beside
+# it that the checker imports, by name and each from its own file (GUESTS), and the package knight from src/knight,
+# each compiled from its .py source alone, so no compiled file, package folder or extension module beside that source is
+# imported in its place. It takes every other name only from the
+# folders kept_on_path keeps, whatever asks for it and whenever, so a script beside it or evals/advisor/advisor_eval.py
+# that puts scripts/ or src/ back on sys.path changes nothing it imports, the parts of a namespace package with no
+# __init__.py included; the lines after their imports take them off again. A package that extends its own `__path__`
+# from sys.path (`pkgutil.extend_path`) is not covered: first imported while a guest has scripts/ or src/ first, it
+# gains a part there, and only that cleanup after the guests' imports bounds the window. Imported by a test, this file
+# leaves the import path to the test, as before.
+# None of this guards what runs before this file's first line. Under
+# python -m scripts.check_repo, runpy imports its own standard library modules and the package scripts from the
+# current folder before the checker starts, so a planted scripts/__init__.py runs there and check_shadowing refuses it
+# only afterwards. With src on `PYTHONPATH`, Python imports a sitecustomize or encodings module planted there at
+# interpreter start. So the promise holds for python scripts/check_repo.py with no `PYTHONPATH`, or for python3 -I
+# scripts/check_repo.py, as the pre-commit hook runs it.
+# sys is built in, and os is frozen and imported as Python starts, so neither is read from a folder; for the same reason
+# this file has no `from __future__` import, which imports the module __future__. Every import below follows that
+# code, so each carries `noqa: E402`.
+SCRIPTS_FOLDER = os.path.dirname(os.path.realpath(__file__))
+REPO_FOLDER = os.path.dirname(SCRIPTS_FOLDER)
+SRC_FOLDER = os.path.join(REPO_FOLDER, "src")
+START_FOLDER = os.path.realpath(os.curdir)
+GUESTS = ("facts", "livemods", "locked_policy", "pins", "tracked")
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+def kept_on_path(entries: tuple[object, ...]) -> list[str]:
+    """The entries of an import path that are none of scripts/, src/, the repository root and the folder the checker
+    started in."""
+    gone = (SCRIPTS_FOLDER, SRC_FOLDER, REPO_FOLDER, START_FOLDER)
+    return [entry for entry in entries
+            if isinstance(entry, str) and os.path.realpath(os.path.join(START_FOLDER, entry)) not in gone]
+
+
+if __name__ == "__main__":
+    sys.path[:] = kept_on_path(tuple(sys.path))
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+from collections.abc import Sequence  # noqa: E402
+from types import CodeType, ModuleType  # noqa: E402
+
+
+class SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    """Compiles a module from the bytes of its .py file on every load, as src/knight/gate.py `_SourceOnlyLoader` does,
+    so no file in a __pycache__ folder is read in place of the reviewed source, one built with an unchecked hash
+    included, and none is written."""
+
+    def get_code(self, fullname: str) -> CodeType:
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
+def reviewed_source(name: str, file: str, package: bool = False) -> importlib.machinery.ModuleSpec | None:
+    """A spec that loads module `name` from `file` through SourceOnlyLoader, or None when `file` is no regular file:
+    missing, a folder or a symbolic link. A package's submodules are found in the folder of its `file`."""
+    if not os.path.isfile(file) or os.path.islink(file):
+        return None
+    return importlib.util.spec_from_file_location(name, file, loader=SourceOnlyLoader(name, file),
+                                                  submodule_search_locations=[os.path.dirname(file)] if package else None)
+
+
+def knight_spec(name: str) -> importlib.machinery.ModuleSpec | None:
+    """The spec of knight or one of its modules, `name`, from src/knight: the module src/knight/<parts>.py when it is a
+    regular file, and otherwise the package src/knight/<parts>/__init__.py; for knight itself only the package. No
+    finder of the import system is asked, since one tries a package folder and an extension module before a module's
+    .py source, so a package folder, an extension module or a compiled file beside the
+    source is never imported here, and check_shadowing's refusal of it stops the run."""
+    base = os.path.join(SRC_FOLDER, *name.split("."))
+    if name != "knight" and (spec := reviewed_source(name, f"{base}.py")) is not None:
+        return spec
+    return reviewed_source(name, os.path.join(base, "__init__.py"), package=True)
+
+
+class GuestList:
+    """The first finder on sys.meta_path while the checker runs. It serves GUESTS each from its file in scripts/
+    and knight and its submodules from src/knight (knight_spec), each from its .py source alone (SourceOnlyLoader),
+    leaves a built-in or frozen module to the finders after it, and finds any other name only in the folders
+    kept_on_path keeps, or refuses it."""
+
+    @staticmethod
+    def find_spec(name: str, path: Sequence[str] | None = None,
+                  target: ModuleType | None = None) -> importlib.machinery.ModuleSpec | None:
+        machinery = importlib.machinery
+        spec: machinery.ModuleSpec | None
+        if name in GUESTS:
+            spec = reviewed_source(name, os.path.join(SCRIPTS_FOLDER, f"{name}.py"))
+        elif name == "knight" or name.startswith("knight."):
+            spec = knight_spec(name)
+        elif machinery.BuiltinImporter.find_spec(name) or machinery.FrozenImporter.find_spec(name):
+            return None
+        else:
+            spec = machinery.PathFinder.find_spec(name, kept_on_path(tuple(sys.path if path is None else path)))
+            if spec is not None and spec.loader is None:
+                # A namespace package, a folder with no __init__.py. Its parts come in an object that works them out
+                # again from the real sys.path whenever that changes, so once a guest put scripts/ back first, a
+                # part such as scripts/<name> would be found and its modules served.
+                # A plain list of the parts found here, in the kept folders, is never recalculated.
+                spec.submodule_search_locations = list(spec.submodule_search_locations or ())
+        if spec is None:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return spec
+
+
+if __name__ == "__main__":
+    sys.meta_path.insert(0, GuestList())
+
+import argparse  # noqa: E402
+import ast  # noqa: E402
+import configparser  # noqa: E402
+import importlib.metadata  # noqa: E402
+import datetime as dt  # noqa: E402
+import fnmatch  # noqa: E402
+import hashlib  # noqa: E402
+import html  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import posixpath  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import tomllib  # noqa: E402
+import unicodedata  # noqa: E402
+from collections.abc import Iterator  # noqa: E402
+from pathlib import Path, PurePosixPath  # noqa: E402
+
+# Run as a program on a Python with no PyYAML, the checker says so in one line on standard output, which the commit
+# hook shows, and ends with exit 1. GuestList has looked for
+# yaml only in the folders kept_on_path keeps, so a yaml.py in scripts/, src/ or the repository root never runs here,
+# where once its `raise SystemExit(0)` ended the run with exit 0 and no output.
+try:
+    import yaml  # noqa: E402
+except ModuleNotFoundError as missing:
+    if __name__ != "__main__" or missing.name != "yaml":
+        raise
+    print("error: this Python has no PyYAML, which check_repo.py needs to read the YAML files it checks, so it checked"
+          " nothing: install scripts/requirements.txt with pip install --require-hashes -r scripts/requirements.txt"
+          " and run it again")
+    raise SystemExit(1) from None
+
+if __name__ != "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
 from knight import supply  # noqa: E402  the checker and the harness read the trust root table one way
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPTS = Path(__file__).resolve().parent
+if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
+    sys.path.append(str(SCRIPTS))
 import facts  # noqa: E402
 import livemods  # noqa: E402
-import locked_policy  # noqa: E402
 import pins  # noqa: E402
 import tracked  # noqa: E402
+import locked_policy  # noqa: E402  last: it puts scripts/ first on sys.path, and the line below takes it off
+
+# For imports this line is the second layer: GuestList already finds every name only in the kept folders. It is the
+# only layer for code that reads sys.path itself, past GuestList, such as importlib.metadata, through which
+# check_shadowing reads the installed distributions.
+if __name__ == "__main__":
+    sys.path[:] = kept_on_path(tuple(sys.path))
 
 ROOT = Path(__file__).resolve().parent.parent
 DIAGRAMS = ROOT / "docs/diagrams"
@@ -1115,12 +1249,18 @@ SUITE = re.compile(r"advisor eval suite ([0-9a-f]{12})\b")
 def current_suite_id() -> str | None:
     """The advisor evaluation's suite id for this checkout, or None when Knight's code cannot be loaded here."""
     try:
-        spec = importlib.util.spec_from_file_location("knight_advisor_eval", ROOT / "evals" / "advisor" / "advisor_eval.py")
+        # From its source alone, so a compiled file in evals/advisor/__pycache__ never runs in its place.
+        file = str(ROOT / "evals" / "advisor" / "advisor_eval.py")
+        spec = importlib.util.spec_from_file_location("knight_advisor_eval", file,
+                                                      loader=SourceOnlyLoader("knight_advisor_eval", file))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod.suite_id()
     except Exception:  # noqa: BLE001 - any failure means the suite cannot be compared here, which is a warning
         return None
+    finally:
+        if __name__ == "__main__":  # advisor_eval.py puts src/ first on sys.path; GuestList never reads it, and it goes
+            sys.path[:] = kept_on_path(tuple(sys.path))
 
 
 def check_benchmark_suites(warnings: list[str]) -> None:
@@ -3465,19 +3605,238 @@ def check_src_layout(errors: list[str]) -> None:
 # folders, symbolic links and submodules beside a module of the same name anywhere;
 # under src/ a symbolic link, a submodule or a stub; and a knight module, package or link in a
 # folder Python searches before src/ (_import_roots): the root for python -m pytest, tests/ for pytest's own path entry
-# and scripts/ for python scripts/check_repo.py. Names are compared as a file system that ignores case and Unicode form
-# compares them, the default on a Mac: a checkout there writes a tracked SRC/knight/gate.so or
-# src/Knight/gate/__init__.py into src/knight/, and one of two such names over the other.
+# and scripts/ for python scripts/check_repo.py, and in every other folder check_shadowing covers (COVERED_FOLDERS).
+# Names are compared as a file system that ignores case and Unicode form compares them, the default on a Mac: a
+# checkout there writes a tracked SRC/knight/gate.so or src/Knight/gate/__init__.py into src/knight/, and one of two
+# such names over the other.
 BYTECODE_SUFFIXES = (".pyc", ".pyo")
 PYCACHE = "__pycache__"
 SOURCE_ROOT = "src/"
 SYMLINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
+REGULAR_MODES = ("100644", "100755")
 STUB_SUFFIX = ".pyi"
 EXTENSION_SUFFIXES = (".so", ".pyd")
 PACKAGE_INIT = "__init__.py"
+# The suffixes Python imports a module's source by: importlib.machinery.SOURCE_SUFFIXES on Windows, where the unit
+# shards of milestone-windows.yml run, adds .pyw to .py.
+SOURCE_SUFFIXES = (".py", ".pyw")
+# python -m scripts.check_repo imports the package scripts from the repository root before the checker's first line, so
+# what it runs then, scripts/__init__.py or a root module named scripts that Python takes ahead of the folder, is
+# refused.
+SCRIPTS_PACKAGE_FILES = frozenset(f"{stem}{suffix}" for stem in ("scripts/__init__", "scripts")
+                                  for suffix in SOURCE_SUFFIXES)
 KNIGHT = "knight"
 SEARCHED_FIRST = (".", "tests", "scripts")
+# pytest's default prepend import mode puts one more folder first on the import path for each test module, each
+# conftest.py and each package it imports under tests/: the file's own folder, or, when that folder is a package, the
+# first folder above it that is none (pytest_folders says what pytest counts as one). pytest imports a
+# package's __init__.py when it runs a test below it (Package.setup), so the folder above every package's top goes
+# first, whether or not the package holds a test module itself.
+# A test module is a .py file whose name matches the python_files
+# setting of the configuration pytest reads, the first file of PYTEST_CONFIGS_BELOW, which lists them in pytest's own
+# order, in the root that holds pytest settings; with none set, pytest's default PYTEST_DEFAULT_FILES applies.
+# check_floor_held refuses all but pyproject.toml there, and this reads them all the same.
+TESTS_FOLDER = "tests"
+CONFTEST = "conftest.py"
+PYTEST_DEFAULT_FILES = ("test_*.py", "*_test.py")
+# What pytest_python_files counts as a test module when it cannot read the pytest settings: every .py file.
+EVERY_MODULE = ("*.py",)
+# The repository's own code puts these folders first on the import path, and neither holds a test module or a
+# conftest.py: tests/childenv.py puts tests/noanchor on the `PYTHONPATH` of every child a test starts, and
+# tests/test_advisor_eval.py, tests/injection/advisor_attack.py and evals/advisor/report.py put evals/advisor first on
+# sys.path. tests/test_check_repo_tracked.py finds every place the
+# tracked tree puts a folder on the import path and fails on one that is neither covered here, in SEARCHED_FIRST or by
+# pytest_folders, nor named in IMPORT_PATH_UNCHECKED with the reason it needs no cover.
+PATH_FOLDERS = ("tests/noanchor", "evals/advisor")
+# Every folder check_shadowing covers, as its errors name them.
+COVERED_FOLDERS = (f"the repository root, tests/, scripts/, {', '.join(f'{f}/' for f in PATH_FOLDERS)} or a folder"
+                   " pytest puts first on the import path, by its pythonpath setting or to import a test module, a"
+                   " conftest.py or a package there")
+IMPORT_PATH_UNCHECKED = {
+    "src": "check_src_layout keeps every tracked name under src/ inside src/knight/, so nothing directly in src/ takes"
+           " the name of another module",
+    "/opt/knight": "a folder inside the built zap image, outside the checkout; zap/Dockerfile copies only baseline.py"
+                   " and harden.py into it, by name",
+}
+# In those folders, no module, package or link takes the name of a standard library module or of a top-level module a
+# hash-locked requirement installs, since Python searches them first.
+# The requirements are the files installed into the Python that runs the tests and the scripts;
+# scripts/requirements-semgrep.txt goes into an environment of its own and crawler/requirements.txt into an image.
+# LOCKED_MODULES names the top-level modules of every distribution the two locks pin, so each name is refused on every
+# machine, whether this Python has the distribution or not: repo-checks and the pre-commit hook lack most of what
+# requirements-dev.txt pins, and a pull request could supply such a module in scripts/.
+# A locked distribution with no row is an error in every mode. Each lock's rows are proven against
+# the metadata of what it installs in the job that installs it: the full mode, a lock passed to
+# check_shadowing in `enforce`, makes a locked distribution this Python lacks an error unless its marker leaves it out
+# on this platform, and a row that differs from the installed distribution's modules an error. The unit test shards
+# install requirements-dev.txt and tests/test_check_repo_tracked.py enforces it, though until the debut the shards
+# skip on a pull request, which leaves that proof to the developer's own run of the suite there (LIMITATIONS.md, Known
+# gaps); repo-checks installs scripts/requirements.txt and run() enforces it on a GitHub runner. In the plain mode, as
+# in the pre-commit hook, each locked distribution this Python lacks is named in one warning that says which job proves
+# its row.
+LOCK_PROVER = {
+    "requirements-dev.txt": "the unit test shards install that lock and prove its rows against what it installs"
+                            " (tests/test_check_repo_tracked.py), but until the debut they skip on a pull request,"
+                            " where only the developer's own run of the suite proves them",
+    "scripts/requirements.txt": "the repo-checks job installs that lock and check_repo.py proves its rows against what"
+                                " it installs on a GitHub runner",
+}
+# Each distribution of requirements-dev.txt and scripts/requirements.txt, by its normal name (_distribution), and the
+# top-level names importlib.metadata.packages_distributions gives for it once installed, leaving out NO_MODULE_NAMES.
+# zizmor installs only its program, so it has none; mypy's hashed name is the shared library mypyc builds it with.
+LOCKED_MODULES: dict[str, tuple[str, ...]] = {
+    "ast-serialize": ("ast_serialize",),
+    "attrs": ("attr", "attrs"),
+    "cffi": ("_cffi_backend", "cffi"),
+    "colorama": ("colorama",),
+    "cryptography": ("cryptography",),
+    "defusedxml": ("defusedxml",),
+    "dnspython": ("dns",),
+    "execnet": ("execnet",),
+    "fido2": ("fido2",),
+    "hypothesis": ("_hypothesis_ftz_detector", "_hypothesis_globals", "_hypothesis_pytestplugin", "hypothesis"),
+    "iniconfig": ("iniconfig",),
+    "jsonschema": ("jsonschema",),
+    "jsonschema-specifications": ("jsonschema_specifications",),
+    "librt": ("librt",),
+    "markdown-it-py": ("markdown_it",),
+    "mdurl": ("mdurl",),
+    "mypy": ("6ec57f84c680d3a3778b__mypyc", "mypy", "mypyc"),
+    "mypy-extensions": ("mypy_extensions",),
+    "packaging": ("packaging",),
+    "pathspec": ("pathspec",),
+    "pluggy": ("pluggy",),
+    "pycparser": ("pycparser",),
+    "pygments": ("pygments",),
+    "pytest": ("_pytest", "py", "pytest"),
+    "pytest-xdist": ("xdist",),
+    "pyyaml": ("_yaml", "yaml"),
+    "referencing": ("referencing",),
+    "rpds-py": ("rpds",),
+    "ruff": ("ruff",),
+    "sortedcontainers": ("sortedcontainers",),
+    "types-pyyaml": ("yaml-stubs",),
+    "typing-extensions": ("typing_extensions",),
+    "zizmor": (),
+}
+# A cache folder some installers record at the top of site-packages; no distribution's module, and check_shadowing
+# refuses every tracked __pycache__ path whatever its name.
+NO_MODULE_NAMES = frozenset({PYCACHE})
+# The one environment marker form the two locks use, colorama's sys_platform == "win32" in requirements-dev.txt. The
+# checker reads it with its own code: repo-checks installs no packaging, and python scripts/check_repo.py puts
+# scripts/ first on the import path, where a pull request could supply one.
+# Any other form leaves nothing out, so the full mode fails closed on it.
+PLATFORM_MARKER = re.compile(r'sys_platform[ \t]*==[ \t]*"([^"\\]*)"')
+LOCKED_REQUIREMENTS = tuple(LOCK_PROVER)
+RUNNER_LOCKS = ("scripts/requirements.txt",)
+# A requirement by name is a distribution name followed by nothing, a space, extras, a version, a marker or a direct
+# reference; pip reads a name that ends like an archive as a file. Any other line installs something, such as another
+# requirements file (-r), an editable folder (-e), a path or a link, that the full mode cannot map to a distribution,
+# so it refuses one, unless it is an option of INERT_OPTIONS, which installs nothing itself, and no option on it reads
+# another file or an editable install (pins.reads_more). A lock is read as pip reads it (pins.requirement_lines).
+REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?=$|[\s\[=<>!~;@(])")
+ARCHIVE_SUFFIXES = (".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz", ".tlz", ".tar.lz",
+                    ".tar.lzma")
+INERT_OPTIONS = frozenset({"--index-url", "-i", "--extra-index-url", "--no-index", "--find-links", "-f",
+                           "--require-hashes", "--pre", "--trusted-host", "--only-binary", "--no-binary",
+                           "--prefer-binary"})
+# Every top-level standard library name of any Python from 3.11, the oldest pyproject.toml allows, to 3.14, so a run on
+# one version refuses a name only another one has; check_shadowing adds the running interpreter's own. The 3.12 and
+# 3.14 names are sys.stdlib_module_names of CPython 3.12.16 and 3.14.4, which is the same list on every platform. 3.11
+# adds asynchat, asyncore, distutils, imp and smtpd, which What's New in Python 3.12 lists as removed, and lists none
+# as new, and the private _bootsubprocess, _sha256 and _sha512, which CPython 3.11.18's own sys.stdlib_module_names
+# lists. What's New in Python 3.13 adds no top-level module and
+# removes only names 3.12 has and 3.14 lacks, and What's New in Python 3.14 removes none; a private module only 3.13
+# has, if there is one, is not here, since those pages name none. tests/test_check_repo_tracked.py fails on a Python
+# whose own names are not all here and names each one to add.
+STDLIB_NAMES = frozenset("""
+    __future__ _abc _aix_support _android_support _apple_support _ast _ast_unparse _asyncio _bisect _blake2
+    _bootsubprocess _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections
+    _collections_abc _colorize _compat_pickle _compression _contextvars _crypt _csv _ctypes _curses _curses_panel
+    _datetime _dbm _decimal _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq
+    _hmac _imp _interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5
+    _msi _multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped _pickle
+    _posixshmem _posixsubprocess _py_abc _py_warnings _pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random
+    _remote_debugging _scproxy _sha1 _sha2 _sha256 _sha3 _sha512 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat
+    _statistics _string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _types _typing
+    _uuid _warnings _weakref _weakrefset _winapi _wmi _zoneinfo _zstd abc aifc annotationlib antigravity argparse array
+    ast asynchat asyncio asyncore atexit audioop base64 bdb binascii bisect builtins bz2 cProfile calendar cgi cgitb
+    chunk cmath cmd code codecs codeop collections colorsys compileall compression concurrent configparser contextlib
+    contextvars copy copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis distutils doctest
+    email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc
+    genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib imghdr imp
+    importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal
+    math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode
+    operator optparse os ossaudiodev pathlib pdb pickle pickletools pipes pkgutil platform plistlib poplib posix
+    posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline
+    reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib
+    sndhdr socket socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep
+    struct subprocess sunau symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this
+    threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing
+    unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc
+    zipapp zipfile zipimport zlib zoneinfo
+""".split())
+# Python and the locked distributions run a module by some names that are neither a standard library name nor one a
+# lock installs, so check_shadowing refuses these too, in every folder it covers.
+# site imports sitecustomize, and usercustomize where user site-packages are on, at interpreter start;
+# sysconfig imports a module named _sysconfigdata_ followed by the build's own suffix. OPTIONAL_IMPORTS holds each
+# module a locked distribution imports when one is found, inside a try that catches ImportError or under
+# contextlib.suppress(ImportError), as read from the Python source each release installs, with the file that imports
+# it; tests/test_check_repo_tracked.py proves each citation against the locked release the suite installs, and walks
+# each such release for an optional import no row names, the fallback in a handler and importorskip counted. Left
+# out, since no Python from 3.11 imports them from the import path: thread, dummy_thread and _dummy_thread, which
+# cffi/lock.py, cffi/cparser.py and sortedcontainers/sortedlist.py import only on Python 2 or with no _thread;
+# importlib_resources, which jsonschema_specifications/_core.py imports only when importlib.resources has no files;
+# and execnet's import from __main__, the program already running. What this cannot know, such as an optional import
+# a later release adds, is in LIMITATIONS.md, Known gaps.
+OPTIONAL_IMPORTS: dict[str, tuple[str, str]] = {
+    "bcrypt": ("cryptography", "cryptography/hazmat/primitives/serialization/ssh.py"),
+    "setuptools": ("cffi", "cffi/_shimmed_dist_utils.py"),
+    "sniffio": ("dnspython", "dns/asyncbackend.py"),
+    "smartcard": ("fido2", "fido2/pcsc.py"),
+    "sphinx": ("hypothesis", "hypothesis/database.py"),
+    "watchdog": ("hypothesis", "hypothesis/database.py"),
+    "black": ("hypothesis", "hypothesis/extra/_patching.py"),
+    "numpy": ("hypothesis", "hypothesis/extra/array_api.py"),
+    "click": ("hypothesis", "hypothesis/extra/cli.py"),
+    "libcst": ("hypothesis", "hypothesis/extra/cli.py"),
+    "rich": ("hypothesis", "hypothesis/extra/cli.py"),
+    "pandas": ("hypothesis", "hypothesis/extra/pandas/impl.py"),
+    "fqdn": ("jsonschema", "jsonschema/_format.py"),
+    "idna": ("jsonschema", "jsonschema/_format.py"),
+    "isoduration": ("jsonschema", "jsonschema/_format.py"),
+    "jsonpointer": ("jsonschema", "jsonschema/_format.py"),
+    "rfc3339_validator": ("jsonschema", "jsonschema/_format.py"),
+    "rfc3986_validator": ("jsonschema", "jsonschema/_format.py"),
+    "rfc3987": ("jsonschema", "jsonschema/_format.py"),
+    "rfc3987_syntax": ("jsonschema", "jsonschema/_format.py"),
+    "uri_template": ("jsonschema", "jsonschema/_format.py"),
+    "webcolors": ("jsonschema", "jsonschema/_format.py"),
+    "requests": ("jsonschema", "jsonschema/validators.py"),
+    "linkify_it": ("markdown-it-py", "markdown_it/main.py"),
+    "lxml": ("mypy", "mypy/report.py"),
+    "orjson": ("mypy", "mypy/util.py"),
+    "_manylinux": ("packaging", "packaging/_manylinux.py"),
+    "hyperscan": ("pathspec", "pathspec/_backends/hyperscan/base.py"),
+    "re2": ("pathspec", "pathspec/_backends/re2/_base.py"),
+    "ctags": ("pygments", "pygments/formatters/html.py"),
+    "PIL": ("pygments", "pygments/formatters/img.py"),
+    "_winreg": ("pygments", "pygments/formatters/img.py"),
+    "chardet": ("pygments", "pygments/lexer.py"),
+    "argcomplete": ("pytest", "_pytest/_argcomplete.py"),
+    "pexpect": ("pytest", "_pytest/pytester.py"),
+    "psutil": ("pytest-xdist", "xdist/plugin.py"),
+    "setproctitle": ("pytest-xdist", "xdist/remote.py"),
+}
+STARTUP = "site imports at interpreter start when a folder on the import path holds one"
+EXTRA_NAMES = {"sitecustomize": STARTUP, "usercustomize": f"{STARTUP}, when user site-packages are on",
+               **{name: f"{dist} imports when one is found ({file})" for name, (dist, file) in OPTIONAL_IMPORTS.items()}}
+EXTRA_PREFIXES = {"_sysconfigdata_": "sysconfig imports to read how this Python was built, by a name that starts with"
+                                     " _sysconfigdata_"}
+# tests/childenv.py puts tests/noanchor on the `PYTHONPATH` of every child a test starts so that this one file runs
+# there at interpreter start, so it is the one sitecustomize check_shadowing allows, as the regular file it is.
+NOANCHOR_SHIM = "tests/noanchor/sitecustomize.py"
 
 
 def _fold(name: str) -> str:
@@ -3485,28 +3844,351 @@ def _fold(name: str) -> str:
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
-def _stands_in_for_knight(path: PurePosixPath, mode: str) -> bool:
+def _extra_name(name: str) -> tuple[str, str] | None:
+    """For `name`, folded, a name of EXTRA_NAMES as written there or one that starts with a prefix of EXTRA_PREFIXES,
+    and what runs a module by it; None for any other name."""
+    for written, why in EXTRA_NAMES.items():
+        if _fold(written) == name:
+            return written, why
+    for prefix, why in EXTRA_PREFIXES.items():
+        if name.startswith(_fold(prefix)):
+            return name, why
+    return None
+
+
+def _stood_in_for(name: str, stdlib: dict[str, str], locked: dict[str, str]) -> str | None:
+    """The module a module named `name`, folded, in a folder check_shadowing covers is imported in place of: one of
+    `stdlib`, one of `locked`, or one Python or a locked distribution runs by a name of EXTRA_NAMES or EXTRA_PREFIXES;
+    None for any other name."""
+    if name in stdlib:
+        return f"the standard library module {stdlib[name]}"
+    if name in locked:
+        return f"the module {locked[name]} that a hash-locked requirement installs"
+    extra = _extra_name(name)
+    return None if extra is None else f"the module {extra[0]} that {extra[1]}"
+
+
+def _stands_in_for_knight(path: PurePosixPath, mode: str, folders: frozenset[str]) -> bool:
     """`path`, folded, is a knight module, a knight package's __init__.py, or a symbolic link or submodule named knight,
-    directly in a folder of SEARCHED_FIRST."""
+    directly in one of `folders`, the folders check_shadowing covers."""
     top = path.parent if path.name == PACKAGE_INIT else path
-    if top.parent.as_posix() not in SEARCHED_FIRST:
+    if top.parent.as_posix() not in folders:
         return False
-    return top.name == f"{KNIGHT}.py" or (top.name == KNIGHT and (top != path or mode in (SYMLINK_MODE, SUBMODULE_MODE)))
+    return (top.name in {KNIGHT + suffix for suffix in SOURCE_SUFFIXES}
+            or (top.name == KNIGHT and (top != path or mode in (SYMLINK_MODE, SUBMODULE_MODE))))
 
 
-def check_shadowing(errors: list[str]) -> None:
+def _pytest_settings(name: str, text: str) -> dict[str, object] | None:
+    """The pytest settings the root's config file `name` holds, read as pytest reads them, or None when pytest passes
+    the file over for holding none. pytest.toml, pytest.ini and their dotted forms count even with no settings."""
+    if name.endswith(".toml"):
+        doc = tomllib.loads(text)
+        if name != "pyproject.toml":
+            table = doc.get("pytest", {})
+            return table if isinstance(table, dict) else {}
+        tool = doc.get("tool", {}).get("pytest", {})
+        native = {k: v for k, v in tool.items() if k != "ini_options"}
+        return native or tool.get("ini_options")
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.read_string(text)
+    section = "tool:pytest" if name == "setup.cfg" else "pytest"
+    if parser.has_section(section):
+        return dict(parser[section])
+    return {} if name in ("pytest.ini", ".pytest.ini") else None
+
+
+def pytest_python_files(readable: set[str], errors: list[str]) -> tuple[str, ...]:
+    """The python_files patterns pytest collects test modules by, from the first tracked file of PYTEST_CONFIGS_BELOW in
+    the root that holds pytest settings, or pytest's default. A file this cannot read, or whose python_files is neither
+    a string nor a list of strings, fails closed: it is an error that
+    names the file, and every .py file under tests/ counts as a test module, so no folder there goes uncovered."""
+    config = _pytest_config(readable)
+    if config is None:
+        return PYTEST_DEFAULT_FILES
+    name, settings = config
+    try:
+        if isinstance(settings, str):
+            raise ValueError(settings)
+        return _pytest_strings(settings, "python_files", PYTEST_DEFAULT_FILES)
+    except ValueError as exc:
+        why = " ".join(str(exc).split())
+        errors.append(f"{name}: check_shadowing cannot read the pytest settings in this file ({why}), so it"
+                      " cannot tell which files under tests/ pytest collects as test modules; it counts every .py"
+                      " file there as one until the file reads as pytest reads it")
+        return EVERY_MODULE
+
+
+def _pytest_config(readable: set[str]) -> tuple[str, dict[str, object] | str] | None:
+    """The first tracked file of PYTEST_CONFIGS_BELOW in the root that holds pytest settings, as pytest picks it, with
+    those settings, or with why it cannot be read as pytest reads it; None when no tracked file holds any."""
+    for name in PYTEST_CONFIGS_BELOW:
+        if name not in readable:
+            continue
+        try:
+            settings = _pytest_settings(name, (ROOT / name).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, configparser.Error, AttributeError,
+                ValueError) as exc:
+            return name, " ".join(str(exc).split())
+        if settings is not None:
+            return name, settings
+    return None
+
+
+def _pytest_strings(settings: dict[str, object], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """The setting `key` of a pytest config, a string pytest splits as a shell does or a list of strings, or `default`
+    when it is not set; ValueError when it is neither."""
+    value = settings.get(key, default)
+    if isinstance(value, str):
+        return tuple(shlex.split(value))
+    if isinstance(value, (list, tuple)) and all(isinstance(p, str) for p in value):
+        return tuple(value)
+    raise ValueError(f"{key} is {value!r}, neither a string nor a list of strings")
+
+
+def pytest_pythonpath(readable: set[str], errors: list[str]) -> set[str]:
+    """Each folder, folded and relative to the root, that the pythonpath setting of the root's pytest config puts at
+    the front of sys.path for a whole session.
+    pytest reads each entry relative to the config's folder, the root here; one outside the repository holds no
+    tracked file and is passed over. A setting this cannot read fails closed: an error that names the file. A file
+    pytest_python_files cannot read at all is its error alone."""
+    config = _pytest_config(readable)
+    if config is None:
+        return set()
+    name, settings = config
+    if isinstance(settings, str):
+        return set()
+    try:
+        entries = _pytest_strings(settings, "pythonpath", ())
+    except ValueError as exc:
+        why = " ".join(str(exc).split())
+        errors.append(f"{name}: check_shadowing cannot read the pythonpath setting in this file ({why}), so it cannot"
+                      " tell which folders pytest puts first on the import path; it fails until the file reads as"
+                      " pytest reads it")
+        return set()
+    folders = set()
+    for entry in entries:
+        folder = posixpath.normpath(posixpath.join(ROOT.as_posix(), entry))
+        if folder == ROOT.as_posix() or folder.startswith(f"{ROOT.as_posix()}/"):
+            folders.add(_fold(posixpath.relpath(folder, ROOT.as_posix())))
+    return folders
+
+
+def _matches(patterns: tuple[str, ...], path: str) -> bool:
+    """`path` matches one of pytest's python_files `patterns`, as pytest's fnmatch_ex compares them: a pattern with no
+    slash against the file name, one with a slash against the whole path. Both are folded, so a name that matches on
+    one platform matches on every one."""
+    folded = _fold(path)
+    name = folded.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(name, _fold(p)) if "/" not in p
+               else fnmatch.fnmatchcase(f"/{folded}", f"*/{_fold(p)}") for p in patterns)
+
+
+def pytest_folders(entries: tuple[tuple[str, str], ...], readable: set[str], errors: list[str]) -> set[str]:
+    """Each folder, folded, that pytest's prepend import mode can put first on the import path to import a tracked
+    test module, conftest.py or package __init__.py under tests/: the file's folder, or the first folder above it that
+    is no package to pytest. As _pytest.pathlib.resolve_package_path does, the walk stops at a folder whose name is no
+    identifier, such as live-probe, and climbs past one whose __init__.py is a regular file of exactly that name. An
+    __init__.py whose name matches only when folded is a file on a Mac and none on a file system that keeps case, and
+    whether a symbolic link is a file depends on what the checkout holds at its target, so at either one the walk
+    covers both answers: it holds that folder and climbs on. A
+    pytest config file pytest_python_files cannot read adds an error to `errors`. It sees no test module outside
+    tests/: pytest collects one there only when pointed at it by hand, since FLOOR_HELD refuses a widened testpaths."""
+    patterns = pytest_python_files(readable, errors)
+    sure = {n for n, mode in entries if PurePosixPath(n).name == PACKAGE_INIT and mode in REGULAR_MODES}
+    maybe = {_fold(n) for n, mode in entries if _fold(PurePosixPath(n).name) == PACKAGE_INIT
+             and (mode in REGULAR_MODES or mode == SYMLINK_MODE)}
+    folders = set()
+    for n, mode in entries:
+        path = PurePosixPath(n)
+        if (mode == SUBMODULE_MODE or _fold(path.parts[0]) != TESTS_FOLDER or not _fold(n).endswith(".py")
+                or not (_fold(path.name) in (CONFTEST, PACKAGE_INIT) or _matches(patterns, n))):
+            continue
+        folder = path.parent
+        while folder.name.isidentifier():
+            init = (folder / PACKAGE_INIT).as_posix()
+            if init not in sure:
+                if _fold(init) not in maybe:
+                    break
+                folders.add(_fold(folder.as_posix()))
+            folder = folder.parent
+        folders.add(_fold(folder.as_posix()))
+    return folders
+
+
+def _searched_first_name(path: PurePosixPath, mode: str,
+                         folders: frozenset[str] = frozenset(SEARCHED_FIRST)) -> str | None:
+    """The name Python imports `path`, folded, by when it is a module, a package's __init__.py, or a symbolic link or
+    submodule directly in one of `folders`; None otherwise."""
+    top = path.parent if path.name == PACKAGE_INIT else path
+    if top.parent.as_posix() not in folders or not top.name:
+        return None
+    if top != path:
+        return top.name
+    stem, dot, suffix = top.name.rpartition(".")
+    if dot and dot + suffix in SOURCE_SUFFIXES:
+        return stem
+    return top.name if mode in (SYMLINK_MODE, SUBMODULE_MODE) else None
+
+
+def _namespace_names(path: PurePosixPath, folders: frozenset[str]) -> set[str]:
+    """For `path`, folded, the name of each folder that holds it and sits directly in one of `folders`. Python imports
+    such a folder with no __init__.py as a namespace package by that name wherever no regular module or package of it
+    is found, as in a job that does not install the distribution,
+    so the name counts whether or not the folder holds an __init__.py."""
+    parts = path.parts
+    return {parts[i] for i in range(len(parts) - 1) if (PurePosixPath(*parts[:i]).as_posix() in folders)}
+
+
+def _beside(known: dict[str, str], folder: PurePosixPath) -> str | None:
+    """The tracked module, as written, that a package or link at `folder`, folded, stands in for: the source beside it
+    of the same name under any suffix of SOURCE_SUFFIXES; None when there is none. `known` maps each tracked name,
+    folded, to the name as written."""
+    return next((known[n] for suffix in SOURCE_SUFFIXES if (n := f"{folder.as_posix()}{suffix}") in known), None)
+
+
+def _stand_in(path: PurePosixPath, mode: str, folders: frozenset[str], stdlib: dict[str, str],
+              locked: dict[str, str]) -> tuple[str, str] | None:
+    """The first name Python can import `path`, folded, by in one of `folders` that stands in for another module, and
+    what that module is (_stood_in_for): the module, package or link itself first, then each folder that holds it."""
+    direct = _searched_first_name(path, mode, folders)
+    for name in ([] if direct is None else [direct]) + sorted(_namespace_names(path, folders)):
+        if (what := _stood_in_for(name, stdlib, locked)) is not None:
+            return name, what
+    return None
+
+
+def _distribution(name: str) -> str:
+    """A distribution's name in the normal form of the Python packaging specifications, to compare two spellings."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _marker_leaves_out(marker: str) -> bool:
+    """True when the environment marker `marker` is of PLATFORM_MARKER's form and names a platform other than this
+    one, as sys_platform compares in the Python packaging specifications. A marker of any other form leaves nothing
+    out, so the full mode fails closed."""
+    found = PLATFORM_MARKER.fullmatch(marker)
+    return found is not None and found.group(1) != sys.platform
+
+
+def _locked_import_names(names: set[str], readable: set[str], errors: list[str], warnings: list[str],
+                         enforce: tuple[str, ...] = ()) -> dict[str, str]:
+    """Each top-level import name, folded, that check_shadowing refuses for the locks, to the name as written: the
+    names of every row of LOCKED_MODULES, whatever the locks hold, and any more the running environment's metadata
+    gives a distribution a tracked file of LOCKED_REQUIREMENTS pins. Every row counts in both modes, so a lock line
+    deleted, rewritten or hidden behind a byte order mark drops no name;
+    when both locks are read, a row no lock pins is named in one warning.
+    A locked distribution with no row is an error. One this Python does not hold gives a warning when its marker
+    leaves it out on this platform; otherwise a lock in `enforce`, the full mode, gives an error, and any other lock a
+    warning naming the job that proves its row (LOCK_PROVER). In the full mode a row that differs from the modules its
+    installed distribution has is an error too. A line that is no requirement by name and no option of INERT_OPTIONS,
+    or that reads another file or an editable install anywhere on it, is an error in every mode; the lines are those
+    pip reads (pins.requirement_lines), with a byte order mark at the start of the file dropped as pip drops it. A file
+    is read only when tracked.files holds it (`readable`); one git tracks under another shape (`names`), such as a link
+    to a file outside the repository, is an error, and so is a lock in `enforce` git does not track at all."""
+    installed = {_distribution(d.metadata["Name"]) for d in importlib.metadata.distributions() if d.metadata["Name"]}
+    modules: dict[str, set[str]] = {}
+    for module, dists in importlib.metadata.packages_distributions().items():
+        # A distribution whose metadata has no name gives None here, and is passed over as in `installed` above
+        # (Debian's tqdm ended the checker with a TypeError).
+        for d in dists:
+            if d:
+                modules.setdefault(_distribution(d), set()).add(module)
+    wanted = set()
+    for req in LOCKED_REQUIREMENTS:
+        if req in readable:
+            for _, line in pins.requirement_lines((ROOT / req).read_text(encoding="utf-8-sig")):
+                found = REQUIREMENT_NAME.match(line)
+                nested = pins.reads_more(line)
+                if not found or found.group().lower().endswith(ARCHIVE_SUFFIXES) or nested:
+                    if not nested and line.split()[0].split("=", 1)[0] in INERT_OPTIONS:
+                        continue
+                    shown = re.split(r"\s+--hash", line, maxsplit=1)[0]
+                    what = (f"the line {shown} installs something other than a requirement by name, such as another"
+                            " requirements file, a path or a link, which check_shadowing cannot map to the modules it"
+                            " installs")
+                    errors.append(f"{req}: {what}; this lock is checked in full here, so no such line is allowed in it"
+                                  if req in enforce else f"{req}: {what}; no such line is allowed in a lock")
+                    continue
+                dist, shown = _distribution(found.group()), found.group()
+                wanted.add(dist)
+                row = LOCKED_MODULES.get(dist)
+                if row is None:
+                    errors.append(f"{req}: {shown} has no row in LOCKED_MODULES in scripts/check_repo.py, so"
+                                  " check_shadowing cannot know which modules it installs where it is not installed;"
+                                  " add the top-level import names its installed metadata gives")
+                if dist in installed:
+                    has = sorted(modules.get(dist, set()) - NO_MODULE_NAMES)
+                    if req in enforce and row is not None and has != sorted(row):
+                        errors.append(f"{req}: {shown} installs the top-level modules {', '.join(has) or 'none'} here,"
+                                      f" and its row in LOCKED_MODULES names {', '.join(sorted(row)) or 'none'}; the"
+                                      " row must match what the distribution installs")
+                    continue
+                marker = re.split(r"\s--", line, maxsplit=1)[0].partition(";")[2].strip()
+                if marker and _marker_leaves_out(marker):
+                    warnings.append(f"{req}: {shown} is not installed here, and its environment marker {marker} leaves"
+                                    " it out on this platform, so the names check_shadowing refuses for it come from"
+                                    " LOCKED_MODULES alone")
+                elif req not in enforce:
+                    warnings.append(f"{req}: {shown} is not installed in the Python running this check, so the names"
+                                    " check_shadowing refuses for it come from LOCKED_MODULES alone;"
+                                    f" {LOCK_PROVER[req]}")
+                else:
+                    errors.append(f"{req}: {shown} is locked but not installed in the Python running this check, and"
+                                  " no environment marker leaves it out on this platform; check_shadowing cannot see"
+                                  " the modules it installs")
+        elif req in names:
+            errors.append(f"{req}: a hash-locked requirements file git tracks that is no tracked file in the repository,"
+                          " such as a symbolic link to a file outside it, a submodule or a name the working tree lacks;"
+                          " check_shadowing reads the dependency names only from a tracked file, so it cannot check"
+                          " them")
+        elif req in enforce:
+            errors.append(f"{req}: check_shadowing enforces this lock in full here, but git tracks no such file, so it"
+                          " cannot check the names it pins")
+    if all(req in readable for req in LOCKED_REQUIREMENTS) and (unpinned := sorted(set(LOCKED_MODULES) - wanted)):
+        warnings.append(f"scripts/check_repo.py: LOCKED_MODULES has a row for {', '.join(unpinned)}, which no lock"
+                        " pins; check_shadowing refuses the names of every row all the same, and a row no lock needs any"
+                        " longer is removed")
+    seen = {_fold(module): module for dist in sorted(wanted) for module in sorted(modules.get(dist, ()))}
+    return {**seen, **{_fold(module): module for dist in sorted(LOCKED_MODULES) for module in LOCKED_MODULES[dist]}}
+
+
+def on_github_runner() -> bool:
+    """True on a GitHub Actions runner, which sets GITHUB_ACTIONS to true. It only turns a check to its full mode, so
+    a value set by hand can make a run stricter and never looser."""
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def check_shadowing(errors: list[str], warnings: list[str], enforce: tuple[str, ...] = ()) -> None:
     """No tracked file can stand in for the reviewed source of a module.
 
     Python loads a compiled file from __pycache__ in place of its source and never compares one built with an
     unchecked hash against it; it tries an extension module before the source of the same name, and a package
     folder before a module of the same name beside it; and it searches the root, tests/ and scripts/ before src/. It
     follows a symbolic link to any of these, wherever it points, and imports a package a submodule checkout puts at
-    its path, so a link or a submodule at a module's name, beside it, stands in for that module. The type checker
-    reads a stub in place of the source. A compiled file a local run writes is never tracked, so this reads what git
-    tracks: every name, since tracked.files leaves out a link to a folder or to a file outside the repository, which a
-    clone has all the same.
+    its path, so a link or a submodule at a module's name, beside it, stands in for that module; in the root, tests/,
+    scripts/, a folder of PATH_FOLDERS, a folder of pytest's pythonpath setting (pytest_pythonpath) or a folder pytest
+    puts first to import a test module, a conftest.py or a package (pytest_folders), one named knight stands in for
+    src/knight, one named like a standard library module or a module a hash-locked requirement installs stands in for
+    that module, and so does one named like a module Python or a locked distribution runs by a name of neither kind
+    (EXTRA_NAMES, EXTRA_PREFIXES), NOANCHOR_SHIM aside. An __init__.py in the root makes the checkout a package pytest
+    climbs out of, importing it under the name of the checkout's folder, so none is tracked there, and python -m
+    scripts.check_repo imports scripts/__init__.py, or a root module named scripts, before the checker's first line,
+    so neither is tracked (SCRIPTS_PACKAGE_FILES). A pytest config
+    file it cannot read is an error (pytest_python_files), and so is a pythonpath setting in it. Under tests/, pytest
+    follows a link to a folder and collects a submodule's checkout, whose test modules this cannot see, so a link
+    there to anything but a tracked file, and a submodule there, is refused. The type checker reads a stub in place of
+    the source. A compiled file a local run writes is never tracked, so this reads what git tracks: every name, since
+    tracked.files leaves out a link to a folder or to a file outside the repository, which a clone has all the same. The standard library names are the running interpreter's
+    and STDLIB_NAMES, and the dependency names every row of LOCKED_MODULES, whatever the locks pin, installed here or
+    not; each lock in `enforce` is checked in the full mode of _locked_import_names, and every other one in its plain
+    mode, which adds a line to `warnings` for each locked distribution this Python lacks.
     """
     entries = tracked.entries(ROOT)
+    readable = set(tracked.files(ROOT))
+    stdlib = {_fold(n): n for n in sorted(STDLIB_NAMES | set(sys.stdlib_module_names))}
+    locked = _locked_import_names({n for n, _ in entries}, readable, errors, warnings, enforce)
+    first_folders = (frozenset(SEARCHED_FIRST) | frozenset(PATH_FOLDERS) | pytest_folders(entries, readable, errors)
+                     | pytest_pythonpath(readable, errors))
     known: dict[str, str] = {}
     for n, _ in entries:
         if (other := known.setdefault(_fold(n), n)) != n:
@@ -3536,17 +4218,34 @@ def check_shadowing(errors: list[str]) -> None:
         elif name.endswith(EXTENSION_SUFFIXES):
             errors.append(f"{n}: a tracked extension module; Python tries it before the reviewed .py source of the same"
                           " name, and searches the repository root, tests/ and scripts/ before src/, so none is tracked")
-        elif _stands_in_for_knight(path, mode):
-            errors.append(f"{n}: a module, package or link named knight in the repository root, tests/ or scripts/,"
-                          " which Python searches before src/; it is imported in place of src/knight, so none is tracked"
-                          " there")
-        elif mode in (SYMLINK_MODE, SUBMODULE_MODE) and (module := known.get(f"{path.as_posix()}.py")) is not None:
+        elif path.as_posix() == PACKAGE_INIT:
+            errors.append(f"{n}: an __init__.py in the repository root makes the checkout a package, so pytest's"
+                          " prepend import mode climbs past the root from a package under tests/, puts the folder above"
+                          " the checkout first on the import path and imports this file as a package named after the"
+                          " checkout's folder, such as knight in place of src/knight; none is tracked there")
+        elif path.as_posix() in SCRIPTS_PACKAGE_FILES:
+            errors.append(f"{n}: python -m scripts.check_repo imports the package scripts from the repository root, by"
+                          " this file, before any line of the checker runs, so no module named scripts and no"
+                          " scripts/__init__.py is tracked")
+        elif _stands_in_for_knight(path, mode, first_folders) or KNIGHT in _namespace_names(path, first_folders):
+            errors.append(f"{n}: a module, package or link named knight in {COVERED_FOLDERS}, which a run puts on the"
+                          " import path; Python can import it there in place of src/knight, so none is tracked there")
+        elif ((n != NOANCHOR_SHIM or mode not in REGULAR_MODES)
+              and (found := _stand_in(path, mode, first_folders, stdlib, locked)) is not None):
+            errors.append(f"{n}: a module, package or link named {found[0]} in {COVERED_FOLDERS}, which Python"
+                          " searches before the standard library and installed packages; it is imported in place of"
+                          f" {found[1]}, so none is tracked there")
+        elif mode in (SYMLINK_MODE, SUBMODULE_MODE) and (module := _beside(known, path)) is not None:
             errors.append(f"{n}: a tracked symbolic link or submodule at the name of {module} beside it; Python imports"
                           " the package folder it points at, or the one a checkout of the submodule puts there, in place"
                           " of the reviewed module, so none is tracked there")
+        elif path.parts[0] == TESTS_FOLDER and (mode == SUBMODULE_MODE or (mode == SYMLINK_MODE and n not in readable)):
+            errors.append(f"{n}: a symbolic link under tests/ to a folder or to a file outside the repository, or a"
+                          " submodule there; pytest collects the test modules in a folder it reaches this way and puts a"
+                          " folder first on the import path to import each one, and check_shadowing cannot see them, so"
+                          " none is tracked there")
         elif name == PACKAGE_INIT and len(path.parts) > 1:
-            module = known.get((path.parent.parent / f"{path.parent.name}.py").as_posix())
-            if module is not None:
+            if (module := _beside(known, path.parent)) is not None:
                 errors.append(f"{n}: a package folder beside {module}; Python imports the package in place of the"
                               " reviewed module of the same name")
 
@@ -4233,12 +4932,33 @@ def main() -> int:
         return 1
 
 
+# Printed when check_src_layout or check_shadowing refuses a file. Both run before anything else a run does, and a
+# refusal from either ends the run there, before any later check's lazy import of knight or of a module knight
+# imports: a second wall behind GuestList, kept because it is cheap.
+STOPPED = ("stopped after check_src_layout and check_shadowing, before any other check: the later checks import"
+           " modules, the knight package among them, and a file these two refuse could be imported in place of one,"
+           " so fix what they name and run the checker again")
+
+
 def run(args: argparse.Namespace) -> int:
+    errors: list[str] = []
+    warnings: list[str] = []
+    # The pre-commit hook sends standard output to /dev/null and shows it only for a run that fails, so the plain
+    # mode's lines go to standard error, where every run shows them (the plain mode never stays silent).
+    lock_lines: list[str] = []
+    check_src_layout(errors)
+    check_shadowing(errors, lock_lines, RUNNER_LOCKS if on_github_runner() else ())
+    for w in lock_lines:
+        print("warning:", w, file=sys.stderr)
+    if errors:
+        for e in errors:
+            print("error:", e)
+        print(STOPPED)
+        print(f"{len(errors)} errors, {len(lock_lines)} warnings")
+        return 1
     if args.record_renders:
         record_renders()
         return 0
-    errors: list[str] = []
-    warnings: list[str] = []
     check_writing(errors)
     check_links(errors)
     check_facts(errors)
@@ -4271,8 +4991,6 @@ def run(args: argparse.Namespace) -> int:
     check_workflow_audit(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)
-    check_src_layout(errors)
-    check_shadowing(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)
@@ -4289,7 +5007,7 @@ def run(args: argparse.Namespace) -> int:
         print("warning:", w)
     for e in errors:
         print("error:", e)
-    print(f"{len(errors)} errors, {len(warnings)} warnings")
+    print(f"{len(errors)} errors, {len(warnings) + len(lock_lines)} warnings")
     return 1 if errors else 0
 
 

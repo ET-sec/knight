@@ -17,7 +17,9 @@ What it reads, with no list to keep up to date:
 - the setup actions in SETUP_ACTIONS, which need a fixed `version`
 - every `pip install` in a workflow `run:` and in a Dockerfile `RUN` (pip_installs): it needs
   --require-hashes -r FILE, and every requirement line in FILE needs a --hash=sha256:. A Dockerfile's FILE
-  is the destination of a COPY in the same file, read from the tracked file that COPY takes
+  is the destination of a COPY in the same file, read from the tracked file that COPY takes. The requirements
+  file is read as pip reads it, and no line in it may read another requirements file, a constraints file or an
+  editable install
 - every package an `apk add` in a Dockerfile `RUN` installs (apk_pins): its exact revision, and the Alpine
   branch whose package index serves it, read from the tag of the stage's base image
 
@@ -42,6 +44,7 @@ import posixpath
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -224,6 +227,61 @@ def _instructions(text: str):
         buf = ""
     if buf:
         yield start, buf
+
+
+# pip's pattern for a comment in a requirements file, COMMENT_RE in pip/_internal/req/req_file.py.
+REQUIREMENT_COMMENT = re.compile(r"(^|\s+)#.*$")
+# The long options pip reads in a requirements file as another requirements file, a constraints file or an editable
+# install. Its option parser takes any start of a long name that fits one option alone, such as --requirem or --cons.
+NESTED_OPTIONS = ("--requirement", "--constraint", "--editable")
+NESTED = "reads another requirements file, a constraints file or an editable install, so nothing can check its hashes"
+
+
+def requirement_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield (line number, line) of a requirements file as pip 26.3's preprocess joins and strips them, short of filling
+    in `${NAME}` variables: a line that ends in a backslash runs on into the next with the backslash dropped and no space
+    added, a comment line ends that run even when it ends in a backslash itself, and comments and empty lines go. A
+    Dockerfile reads a comment line inside a continued line the other way, so _instructions stays its own."""
+    joined: list[tuple[int, str]] = []
+    run: list[str] = []
+    start = 0
+    for n, line in enumerate(text.splitlines(), 1):
+        comment = REQUIREMENT_COMMENT.match(line) is not None
+        if line.endswith("\\") and not comment:
+            start = start if run else n
+            run.append(line.strip("\\"))
+            continue
+        line = " " + line if comment else line
+        joined.append((start, "".join(run) + line) if run else (n, line))
+        run = []
+    if run:
+        joined.append((start, "".join(run)))
+    for n, line in joined:
+        line = REQUIREMENT_COMMENT.sub("", line).strip()
+        if line:
+            yield n, line
+
+
+def reads_more(line: str) -> bool:
+    """True when the options of a line from requirement_lines, the words from the first that starts with - on, as
+    pip's break_args_options splits them, hold -r, -c or -e, alone or with its value joined on, or a start of one of
+    NESTED_OPTIONS, with = or a space before its value. pip then installs what another file pins or an editable
+    folder, whatever comes first on the line. Options that shlex cannot split, which pip refuses, count too, so a
+    reader fails closed on them."""
+    words = line.split(" ")
+    first = next((i for i, w in enumerate(words) if w.startswith("-")), len(words))
+    try:
+        options = shlex.split(" ".join(words[first:]))
+    except ValueError:
+        return True
+    for option in options:
+        name = option.split("=", 1)[0]
+        if name.startswith("--"):
+            if len(name) > 2 and any(o.startswith(name) for o in NESTED_OPTIONS):
+                return True
+        elif name.startswith("-") and option[1:2] in ("r", "c", "e"):
+            return True
+    return False
 
 
 def is_build_file(name: str) -> bool:
@@ -551,15 +609,18 @@ def _requirement_files(args: list[str]) -> list[str]:
     return out
 
 
-def _unhashed(path: Path) -> tuple[int, str] | None:
-    """The first requirement line of a requirements file with no --hash=sha256:, as (line number, requirement)."""
-    for n, line in _instructions(path.read_text(encoding="utf-8")):
-        line = re.sub(r"(^|\s)#.*$", "", line).strip()
-        # Options such as --index-url are not requirements; an editable install is one, and it cannot carry a hash.
-        if not line or (line.startswith("-") and not line.startswith(("-e", "--editable"))):
+def _unhashed(path: Path) -> tuple[int, str, str] | None:
+    """The first line of a requirements file whose install nothing checks by hash, as (line number, what it shows, why):
+    a requirement with no --hash=sha256:, or a line that reads another requirements file, a constraints file or an
+    editable install (reads_more), which cannot carry a hash. The file is read as pip reads it (requirement_lines)."""
+    for n, line in requirement_lines(path.read_text(encoding="utf-8")):
+        if reads_more(line):
+            return n, line, NESTED
+        # Options such as --index-url are not requirements.
+        if line.startswith("-"):
             continue
         if "--hash=sha256:" not in line:
-            return n, line.split()[0] if not line.startswith("-") else line
+            return n, line.split()[0], "has no --hash=sha256:"
     return None
 
 
@@ -584,7 +645,7 @@ def _pip_install(src: Source, rel: str, line: int, command: str, args: list[str]
             return found
         bad = _unhashed(src.path(where))
         if bad:
-            found.problem = f"reads {req}, whose line {bad[0]} ({bad[1]}) has no --hash=sha256:"
+            found.problem = f"reads {req}, whose line {bad[0]} ({bad[1]}) {bad[2]}"
             return found
     return found
 

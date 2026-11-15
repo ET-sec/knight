@@ -28,7 +28,7 @@ The first line is the install CI uses. It installs Knight's dependencies and pyt
 
 The hooks:
 
-- `pre-commit` runs gitleaks on the staged change, with the maintainer's private rules when `.gitleaks.local.toml` exists; then `scripts/check_repo.py` through `python3`, so commit with the virtual environment active; then the policy tests when `policy/`, `catalog/` or `examples/scope/` changes.
+- `pre-commit` runs gitleaks on the staged change, with the maintainer's private rules when `.gitleaks.local.toml` exists; then `scripts/check_repo.py` through `python3 -I`, which reads no `PYTHONPATH`, so commit with the virtual environment active; then the policy tests when `policy/`, `catalog/` or `examples/scope/` changes.
 - `commit-msg` refuses an author, committer or co-author missing from the approved identity list, when one is set up. With or without a list, it also refuses a commit message that uses a dash as punctuation: space hyphen hyphen space, an en dash or an em dash, or a hyphen pair that a wrapped line leaves at the end or start of a line. It reads every line above the exact scissors line git writes for a verbose commit, comment lines included, and none below it. A message that quotes a command holding the spaced hyphen pair, such as git checkout with the pair before a path, is refused by design: name the command in words or leave the pair out.
 - `pre-push` scans the changes in every commit a push sends for secrets and personal data, whether it goes from a branch, a detached head, a bare hash or a tag: for each ref, the commits after the one the remote holds there, or, for a new ref, the commits no remote-tracking ref holds. A leak, or a scanner that fails to run, blocks the push.
 

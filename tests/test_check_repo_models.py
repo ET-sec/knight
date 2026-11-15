@@ -281,3 +281,35 @@ def test_the_shipped_file_names_the_suite_it_was_measured_on():
     lines = gemma["benchmark"] if isinstance(gemma["benchmark"], list) else [gemma["benchmark"]]
     # The first measurement stays as it was taken, on the suite before rule set web-1 changed the prompt.
     assert lines[0].startswith("advisor eval suite a1c0d5fd742d, promptfoo 0.124.1, 2026-10-15: 6 of 7 cases passed")
+
+
+# --- the suite id the warning compares is the advisor evaluation's own ------------------------
+
+
+def test_current_suite_id_is_the_advisor_evaluations_own_suite_id(tmp_path, monkeypatch):
+    # check_benchmark_suites compares each benchmark's suite with current_suite_id(); every other test stands in for
+    # it, so a current_suite_id that returned None, or the id of another file, warned of nothing and no test failed.
+    import re
+    import subprocess
+    import sys
+
+    import childenv
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec = importlib.util.spec_from_file_location("check_repo_suite_id", REPO / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    found = mod.current_suite_id()
+    # The evaluation's own suite_id, from a separate interpreter, so nothing this process loaded stands in for it.
+    own = subprocess.run(
+        [sys.executable, "-c",
+         "import importlib.util, sys\n"
+         "spec = importlib.util.spec_from_file_location('advisor_eval_own', sys.argv[1])\n"
+         "mod = importlib.util.module_from_spec(spec)\n"
+         "spec.loader.exec_module(mod)\n"
+         "print(mod.suite_id())",
+         str(REPO / "evals" / "advisor" / "advisor_eval.py")],
+        cwd=REPO, env=childenv.child_env(tmp_path / "home"), capture_output=True, text=True, timeout=120, check=False)
+    assert own.returncode == 0, own.stderr
+    assert re.fullmatch(r"[0-9a-f]{12}", found or ""), found
+    assert found == own.stdout.strip()
