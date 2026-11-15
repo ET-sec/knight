@@ -204,6 +204,54 @@ class Repository:
         assert "gitleaks git --staged" in script
         return subprocess.run(["bash", "-c", script], cwd=where, env=self.env, capture_output=True, text=True, check=False)
 
+    def policy_gate(self, where: Path) -> tuple[subprocess.CompletedProcess, Path]:
+        """Runs the pre-commit policy gate (everything after the repo checker to the end of the hook), with a stub
+        `opa` first on PATH that records each call and exits 0; returns the result and the stub's log.
+
+        The gate decides from git's own pathspec match whether a policy, catalog or example scope file is staged and
+        runs the policy tests when one is. The hook's setup lines (set -euo pipefail and ROOT) are kept so the gate
+        runs as in the hook; the gitleaks scan and the repo checker before it are left out, so the test turns on the
+        gate alone. The log is empty when the gate skipped opa.
+        """
+        lines = (HOOKS / "pre-commit").read_text().splitlines(keepends=True)
+        setup_end = next(i for i, line in enumerate(lines) if line.startswith("ROOT="))
+        gate_start = next(i for i, line in enumerate(lines) if "check_repo.py" in line) + 1
+        script = "".join(lines[: setup_end + 1]) + "".join(lines[gate_start:])
+        assert "opa test" in script, script
+        bin_dir = self.base / "opa-bin"
+        bin_dir.mkdir(exist_ok=True)
+        log = self.base / "opa.log"
+        log.write_text("")
+        stub = bin_dir / "opa"
+        stub.write_text(f"#!/bin/sh\nprintf '%s ' \"$@\" >> {shlex.quote(str(log))}\nprintf '\\n' >> {shlex.quote(str(log))}\n")
+        stub.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}{os.pathsep}{self.env['PATH']}"}
+        return subprocess.run(["bash", "-c", script], cwd=where, env=env, capture_output=True, text=True, check=False), log
+
+    def commit_through_pre_commit(self, where: Path, *commit_args: str) -> tuple[subprocess.CompletedProcess, Path]:
+        """Runs a real `git commit` with the FULL pre-commit hook active, with a stub gitleaks, check_repo and opa
+        (each exits 0; opa records its calls), and returns the result and the opa log.
+
+        This drives the policy gate over the TEMPORARY index git builds for `git commit -a` or a pathspec commit, where
+        `git diff --cached` reads GIT_INDEX_FILE rather than the repository's own index.
+        """
+        pc = (self.base / "hooks") / "pre-commit"
+        if not pc.exists():
+            pc.symlink_to(HOOKS / "pre-commit")
+        put(where, "scripts/check_repo.py", "import sys\nsys.exit(0)\n")
+        bin_dir = self.base / "pc-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "gitleaks").write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / "gitleaks").chmod(0o755)
+        log = self.base / "opa-commit.log"
+        log.write_text("")
+        opa = bin_dir / "opa"
+        opa.write_text(f"#!/bin/sh\nprintf '%s ' \"$@\" >> {shlex.quote(str(log))}\nprintf '\\n' >> {shlex.quote(str(log))}\n")
+        opa.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}{os.pathsep}{self.env['PATH']}"}
+        result = subprocess.run(["git", "commit", *commit_args], cwd=where, env=env, capture_output=True, text=True, check=False)
+        return result, log
+
     def remote(self) -> Path:
         """A new bare repository beside the checkouts, added as origin, for pushes through the pre-push hook under test."""
         path = self.base / "remote.git"
@@ -768,3 +816,117 @@ def test_pre_push_blocks_when_the_scanner_fails_and_says_it_failed(repo, code, s
     pushed = repo.push(repo.linked, "side")
     assert_blocked(pushed, SCANNER_BLOCKED)
     assert repo.git(remote, "branch", "--list") == ""
+
+
+def test_the_policy_gate_runs_opa_when_a_catalog_file_is_staged_in_a_large_commit(repo):
+    # Regression for the C1 fail-open in the old gate. The old gate read the staged files with
+    # `git diff --cached --name-only | grep -qE '^(policy|catalog|examples/scope)/'`. On a commit large enough that the
+    # names ran past the pipe buffer, grep -q matched an early catalog/ name and closed the pipe, git was killed by
+    # SIGPIPE, and under set -euo pipefail the gate read "no policy file staged" and skipped opa. The new gate uses
+    # git's pathspec match, which has no pipe, so opa runs here whatever the commit's size; this fails on the old hook
+    # and passes on the new.
+    where = repo.main
+    put(where, "catalog/a.yaml", "name: a\n")
+    long = "x" * 180
+    for i in range(3000):
+        put(where, f"docs/{long}_{i}.md", "")
+    repo.git(where, "add", "catalog", "docs")
+    names = repo.git(where, "diff", "--cached", "--name-only")
+    # The staged names run past the 64 KiB pipe buffer, with catalog/a.yaml early in the sorted list.
+    assert len(names.encode()) > 64 * 1024
+    assert names.splitlines()[0].startswith("catalog/")
+    result, opa_log = repo.policy_gate(where)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert opa_log.read_text() != "", (
+        "the policy gate skipped opa on a large commit that staged catalog/a.yaml: the staged-name pipe fail-open"
+    )
+
+
+def test_the_policy_gate_blocks_the_commit_when_the_staged_files_cannot_be_checked(repo):
+    # The other half of the fix: a listing that fails must block the commit, never read as "nothing staged". A git
+    # that fails on `diff` (but still answers `rev-parse`, so ROOT resolves) makes the gate's check fail; the commit
+    # must stop with a message, and opa must not run.
+    where = repo.main
+    put(where, "catalog/a.yaml", "name: a\n")
+    repo.git(where, "add", "catalog/a.yaml")
+    repo.failing_git("diff")
+    result, opa_log = repo.policy_gate(where)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "could not check the staged policy files" in result.stdout + result.stderr
+    assert opa_log.read_text() == "", "opa ran even though the staged-file check failed"
+
+
+@pytest.mark.parametrize("path", ["policy/p.rego", "catalog/a.yaml", "examples/scope/s.yaml"])
+def test_the_policy_gate_runs_opa_for_a_file_staged_in_each_policy_directory(repo, path):
+    # Each of the three pathspec entries is covered, so a typo or a dropped entry that would skip opa for one of them
+    # fails here.
+    where = repo.main
+    put(where, path, "x\n")
+    repo.git(where, "add", path.split("/", 1)[0])
+    result, opa_log = repo.policy_gate(where)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert opa_log.read_text() != "", f"opa did not run for a staged {path}"
+
+
+def test_the_policy_gate_skips_opa_when_no_policy_file_is_staged(repo):
+    # The negative case: a commit that touches none of policy, catalog or examples/scope does not run the policy tests.
+    where = repo.main
+    put(where, "docs/note.md", "hello\n")
+    repo.git(where, "add", "docs/note.md")
+    result, opa_log = repo.policy_gate(where)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert opa_log.read_text() == "", "opa ran when no policy, catalog or example scope file was staged"
+
+
+def test_the_policy_gate_runs_opa_for_a_staged_catalog_file_with_a_quoted_name(repo):
+    # Under the default core.quotePath, git diff --cached --name-only prints a non-ASCII name quoted (with a leading
+    # double quote), so the old name-list gate's `^catalog/` missed it and skipped opa. git's pathspec match does not.
+    # Fails on the old hook, passes on the new.
+    where = repo.main
+    put(where, "catalog/é.yaml", "x\n")
+    repo.git(where, "add", "catalog")
+    result, opa_log = repo.policy_gate(where)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert opa_log.read_text() != "", "opa did not run for a staged catalog file with a non-ASCII name"
+
+
+def test_the_policy_gate_runs_opa_when_a_diff_driver_would_erase_a_staged_policy_change(repo):
+    # A diff driver with a textconv can convert two different blobs to the same text, so a porcelain
+    # `git diff --quiet` would read a real staged change as "no change" and skip opa. --no-textconv in the gate keeps
+    # that from happening. Commit a .rego under such a driver, then modify and stage it: with the driver both sides
+    # convert to the same text, so only --no-textconv sees the change.
+    where = repo.main
+    put(where, ".gitattributes", "*.rego diff=erase\n")
+    repo.git(where, "config", "diff.erase.textconv", "sh -c 'echo same'")
+    put(where, "policy/p.rego", "package a\n")
+    repo.git(where, "add", ".gitattributes", "policy/p.rego")
+    repo.git(where, "commit", "-q", "-m", "base policy")
+    put(where, "policy/p.rego", "package b\n")
+    repo.git(where, "add", "policy/p.rego")
+    # Sanity: with the textconv driver the two blobs read as the same text, so a plain --quiet would skip.
+    erased = subprocess.run(
+        ["git", "-C", str(where), "diff", "--cached", "--quiet", "--", "policy"], env=repo.env, capture_output=True
+    )
+    assert erased.returncode == 0, "the textconv driver did not erase the change; the test cannot prove the fix"
+    result, opa_log = repo.policy_gate(where)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert opa_log.read_text() != "", "opa did not run: a textconv diff driver let a staged policy change read as no change"
+
+
+@pytest.mark.parametrize(
+    "commit_args",
+    [["-a", "-q", "-m", "change"], ["-q", "-m", "change", "--", "policy/p.rego"]],
+    ids=["commit-a", "commit-pathspec"],
+)
+def test_the_policy_gate_runs_opa_over_the_temporary_index_of_a_partial_commit(repo, commit_args):
+    # `git commit -a` and `git commit -- <path>` build a temporary index and set GIT_INDEX_FILE for the hooks. The
+    # gate's `git -C "$ROOT" diff --cached` must read that index, not the repository's own, or it skips the policy
+    # tests on the commonest ways to commit. A tracked policy file is modified and committed each way; opa must run.
+    where = repo.main
+    put(where, "policy/p.rego", "package a\n")
+    repo.git(where, "add", "policy/p.rego")
+    repo.git(where, "commit", "-q", "-m", "base policy")
+    put(where, "policy/p.rego", "package b\n")
+    result, opa_log = repo.commit_through_pre_commit(where, *commit_args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert opa_log.read_text() != "", "opa did not run over the temporary index of the commit"

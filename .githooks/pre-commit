@@ -21,6 +21,16 @@ gitleaks git --staged --redact --no-banner --config "$CONFIG" "$ROOT" >/dev/null
 # Isolated (-I): an import path the shell exports, such as src, would let site import a tracked
 # src/sitecustomize.py before the checker's first line, where the checker cannot refuse it in time.
 python3 -I "$ROOT/scripts/check_repo.py" >/dev/null || { python3 -I "$ROOT/scripts/check_repo.py" | grep -E "^error"; exit 1; }
-if git diff --cached --name-only | grep -qE '^(policy|catalog|examples/scope)/'; then
-  opa test "$ROOT/policy" "$ROOT/catalog" "$ROOT/examples/scope" >/dev/null || { echo "pre-commit: policy tests fail"; exit 1; }
-fi
+# Run the policy tests when a staged change touches policy, catalog or examples/scope. git's own pathspec match
+# decides it, so there is no name list piped to grep (a matching grep that closes the pipe can leave git killed by
+# SIGPIPE, which pipefail reads as "nothing staged"; a here string that needs a temp file can fail the same way) and
+# a quoted path cannot slip past a name match. --no-textconv and --no-ext-diff keep a diff driver from erasing a
+# staged change so the gate would read "no change". git diff --quiet exits 0 for no change, 1 for a change, other
+# for an error, so a listing that fails blocks the commit instead of passing as nothing staged.
+policy_staged=0
+git -C "$ROOT" diff --cached --quiet --no-textconv --no-ext-diff -- policy catalog examples/scope || policy_staged=$?
+case "$policy_staged" in
+  0) ;;
+  1) opa test "$ROOT/policy" "$ROOT/catalog" "$ROOT/examples/scope" >/dev/null || { echo "pre-commit: policy tests fail"; exit 1; } ;;
+  *) echo "pre-commit: BLOCKED, could not check the staged policy files (git diff exited $policy_staged)"; exit 1 ;;
+esac

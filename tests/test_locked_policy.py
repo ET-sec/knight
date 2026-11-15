@@ -1303,7 +1303,12 @@ def test_the_folders_read_are_the_folders_opa_test_loads_in_ci_and_the_hook(lock
         assert tuple(words[:cut]) == locked.TESTED, run
     hook = (REPO / ".githooks/pre-commit").read_text(encoding="utf-8")
     assert " ".join(f'"$ROOT/{f}"' for f in locked.TESTED) in hook
-    assert f"^({'|'.join(locked.TESTED)})/" in hook
+    # The gate reads the staged change with git's own pathspec: the words after the pathspec separator are the same
+    # folders, in order, and nothing else there (up to the first shell operator).
+    toks = next(line.split() for line in hook.splitlines() if "diff --cached" in line)
+    after = toks[toks.index("--") + 1:]
+    cut = next((i for i, w in enumerate(after) if w and w[0] in "|&><;"), len(after))
+    assert tuple(after[:cut]) == locked.TESTED, hook
 
 
 # --- the runtime view: the locked tests run with the files the gate loads and an empty environment ---------------
