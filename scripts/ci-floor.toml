@@ -6,4 +6,4 @@
 # about 1 percent off, and changes the number here and the floor line of the policy step in .github/workflows/ci.yml,
 # then runs `python scripts/facts.py --check`. A single pull request leaves both floor lines alone; the floor is a
 # minimum, so it is raised only when several changes are merged together, and a floor that lags new tests in between is fine.
-collected = 11898
+collected = 12316
