@@ -8,5 +8,5 @@
   "scout/nmap": "280025cc5dadccf7787b541f010b5d6e97ea14bd988bd849a5af0dbd1f5c75b8",
   "web/replay/request": "0efe05dafc75010de4e98f5674f07567cc50eb0a6e1e26340da3b1ae164f9c38",
   "web/scrapling/fetch": "580f93ece4654eb597d7fe8d13f50958d6407af455de7ab0667667f52b15c979",
-  "web/zap/baseline": "b10cfc873b16b78cce720f79dd809e32a455f539f962b263c8f7c844e9099a91"
+  "web/zap/baseline": "c10f088aaee25bc8b0ced443176fb737612fde11599f003a6cd4c2230d0e75c4"
 }

@@ -4,13 +4,24 @@ the finding record and its schema, `knight findings`, the gate, and a live basel
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import sealed
@@ -386,6 +397,556 @@ def test_the_wrapper_never_calls_the_active_scanner_and_caps_the_rate():
     assert load_wrapper().MAX_RATE == 10
 
 
+# --- the wrapper: a scan that reached nothing exits 4 -------------------------------------
+
+
+class Answers:
+    """A loopback server for the wrapper's own GET. It keeps each request's bytes and the Server Name Indication (SNI)
+    it was sent, and answers with `reply`: bytes to write back, None to say nothing until the client hangs up, or
+    "reset" to end the connection with a TCP reset. With `tls`, a folder, it speaks TLS with a self-signed
+    certificate it makes there. With `delay`, it waits that many seconds before it answers."""
+
+    def __init__(self, reply, tls=None, delay=0.0):
+        self.requests: list[bytes] = []
+        self.sni: list[str | None] = []
+        context = self._tls(tls) if tls is not None else None
+        outer = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                self.request.settimeout(10)
+                raw = b""
+                try:
+                    while (line := self.rfile.readline(65537)) not in (b"", b"\r\n", b"\n"):
+                        raw += line
+                    outer.requests.append(raw + line)
+                    if reply == "reset":
+                        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        self.request.close()
+                    elif reply is None:
+                        self.rfile.read()
+                    else:
+                        time.sleep(delay)
+                        self.wfile.write(reply)
+                except OSError:
+                    pass
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                return (context.wrap_socket(sock, server_side=True) if context is not None else sock), addr
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def _tls(self, folder: Path) -> ssl.SSLContext:
+        import datetime as dt
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        folder.mkdir()
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "self-signed.example")])
+        now = dt.datetime.now(dt.UTC)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1)).sign(key, hashes.SHA256()))
+        (folder / "cert.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        (folder / "key.pem").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+        context.sni_callback = lambda sock, server_name, ctx: self.sni.append(server_name)
+        return context
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def answers():
+    made: list[Answers] = []
+
+    def make(reply, tls=None, delay=0.0) -> Answers:
+        t = Answers(reply, tls, delay)
+        made.append(t)
+        return t
+
+    yield make
+    for t in made:
+        t.close()
+
+
+def refused_port() -> int:
+    """A loopback port nothing listens on."""
+    with socketserver.TCPServer(("127.0.0.1", 0), socketserver.BaseRequestHandler) as s:
+        return s.server_address[1]
+
+
+OK_REPLY = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+# ZAP 2.17.0's history as core/messages gave it, copied from the one line a message E0 recorded on 2026-11-15 for seven live
+# targets in one `--network none` container (case-A.stderr to case-G.stderr): A answers 200 everywhere, B 404,
+# C 500, D a 301 to /home, E a 302 to another host, F is an https origin with a self-signed certificate, and G answers
+# the first request with a 200 and then nothing. Every reply the target sent is type 2, TYPE_SPIDER; the seed entry
+# ZAP never sends is type 0, TYPE_TEMPORARY; and the replies ZAP made up after its 20 second read timeouts are
+# type 19, TYPE_SPIDER_TEMPORARY, with a non-zero timestamp. Each body is its first 200 characters, as E0 kept it.
+MEASURED = {
+    "A": [
+        {"id":"4","type":"2","rtt":"74","timestamp":"1794727632367","request_line":"GET http://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:12 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"5","type":"0","rtt":"0","timestamp":"0","request_line":"GET http://127.0.0.1:8000 HTTP/1.1","response_header":"HTTP/1.0 0\r\n\r\n","body":""},
+        {"id":"6","type":"2","rtt":"5","timestamp":"1794727632463","request_line":"GET http://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:12 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"9","type":"2","rtt":"6","timestamp":"1794727632562","request_line":"GET http://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:12 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"10","type":"2","rtt":"3","timestamp":"1794727632663","request_line":"GET http://127.0.0.1:8000/a HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:12 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"11","type":"2","rtt":"4","timestamp":"1794727632763","request_line":"GET http://127.0.0.1:8000/b HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:12 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+    ],
+    "B": [
+        {"id":"4","type":"2","rtt":"26","timestamp":"1794727648599","request_line":"GET http://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:28 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+        {"id":"5","type":"0","rtt":"0","timestamp":"0","request_line":"GET http://127.0.0.1:8000 HTTP/1.1","response_header":"HTTP/1.0 0\r\n\r\n","body":""},
+        {"id":"6","type":"2","rtt":"118","timestamp":"1794727648507","request_line":"GET http://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:28 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+        {"id":"7","type":"2","rtt":"6","timestamp":"1794727648700","request_line":"GET http://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:28 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+    ],
+    "C": [
+        {"id":"4","type":"2","rtt":"111","timestamp":"1794727663299","request_line":"GET http://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.0 500 Internal Server Error\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:43 GMT\r\nContent-Type: text/html\r\nContent-Length: 25\r\n\r\n","body":"<html>server error</html>"},
+        {"id":"5","type":"0","rtt":"0","timestamp":"0","request_line":"GET http://127.0.0.1:8000 HTTP/1.1","response_header":"HTTP/1.0 0\r\n\r\n","body":""},
+        {"id":"6","type":"2","rtt":"20","timestamp":"1794727663390","request_line":"GET http://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.0 500 Internal Server Error\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:43 GMT\r\nContent-Type: text/html\r\nContent-Length: 25\r\n\r\n","body":"<html>server error</html>"},
+        {"id":"7","type":"2","rtt":"5","timestamp":"1794727663489","request_line":"GET http://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.0 500 Internal Server Error\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:27:43 GMT\r\nContent-Type: text/html\r\nContent-Length: 25\r\n\r\n","body":"<html>server error</html>"},
+    ],
+    "D": [
+        {"id":"4","type":"2","rtt":"75","timestamp":"1794727682963","request_line":"GET http://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:03 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+        {"id":"5","type":"0","rtt":"0","timestamp":"0","request_line":"GET http://127.0.0.1:8000 HTTP/1.1","response_header":"HTTP/1.0 0\r\n\r\n","body":""},
+        {"id":"6","type":"2","rtt":"10","timestamp":"1794727683058","request_line":"GET http://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.0 301 Moved Permanently\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:03 GMT\r\nLocation: /home\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n","body":""},
+        {"id":"8","type":"2","rtt":"6","timestamp":"1794727683158","request_line":"GET http://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:03 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+        {"id":"9","type":"2","rtt":"4","timestamp":"1794727683258","request_line":"GET http://127.0.0.1:8000/home HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:03 GMT\r\nContent-Type: text/html\r\nContent-Length: 30\r\n\r\n","body":"<html><body>home</body></html>"},
+    ],
+    "E": [
+        {"id":"4","type":"2","rtt":"76","timestamp":"1794727698779","request_line":"GET http://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+        {"id":"5","type":"0","rtt":"0","timestamp":"0","request_line":"GET http://127.0.0.1:8000 HTTP/1.1","response_header":"HTTP/1.0 0\r\n\r\n","body":""},
+        {"id":"6","type":"2","rtt":"5","timestamp":"1794727698870","request_line":"GET http://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.0 302 Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:18 GMT\r\nLocation: http://elsewhere.invalid/\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n","body":""},
+        {"id":"7","type":"2","rtt":"6","timestamp":"1794727698970","request_line":"GET http://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 22\r\n\r\n","body":"<html>not found</html>"},
+    ],
+    "F": [
+        {"id":"4","type":"2","rtt":"243","timestamp":"1794727714914","request_line":"GET https://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:35 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"5","type":"0","rtt":"0","timestamp":"0","request_line":"GET https://127.0.0.1:8000 HTTP/1.1","response_header":"HTTP/1.0 0\r\n\r\n","body":""},
+        {"id":"6","type":"2","rtt":"155","timestamp":"1794727715004","request_line":"GET https://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:35 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"9","type":"2","rtt":"50","timestamp":"1794727715194","request_line":"GET https://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:35 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"10","type":"2","rtt":"17","timestamp":"1794727715292","request_line":"GET https://127.0.0.1:8000/a HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:35 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+        {"id":"11","type":"2","rtt":"33","timestamp":"1794727715393","request_line":"GET https://127.0.0.1:8000/b HTTP/1.1","response_header":"HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.11.2\r\nDate: Sun, 15 Nov 2026 07:28:35 GMT\r\nContent-Type: text/html\r\nContent-Length: 68\r\n\r\n","body":"<html><body>open <a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>"},
+    ],
+    "G": [
+        {"id":"4","type":"19","rtt":"20099","timestamp":"1794727815084","request_line":"GET http://127.0.0.1:8000/robots.txt HTTP/1.1","response_header":"HTTP/1.1 400 ZAP IO Error\r\ncontent-type: text/plain; charset=UTF-8\r\ncontent-length: 4133\r\n\r\n","body":"org.zaproxy.addon.network.common.ZapSocketTimeoutException: Read timed out\n\nStack Trace:\norg.zaproxy.addon.network.common.ZapSocketTimeoutException: Read timed out\n\tat java.base/sun.nio.ch.NioSocketIm"},
+        {"id":"5","type":"19","rtt":"20021","timestamp":"1794727815180","request_line":"GET http://127.0.0.1:8000/ HTTP/1.1","response_header":"HTTP/1.1 400 ZAP IO Error\r\ncontent-type: text/plain; charset=UTF-8\r\ncontent-length: 4133\r\n\r\n","body":"org.zaproxy.addon.network.common.ZapSocketTimeoutException: Read timed out\n\nStack Trace:\norg.zaproxy.addon.network.common.ZapSocketTimeoutException: Read timed out\n\tat java.base/sun.nio.ch.NioSocketIm"},
+        {"id":"6","type":"19","rtt":"20022","timestamp":"1794727835197","request_line":"GET http://127.0.0.1:8000/sitemap.xml HTTP/1.1","response_header":"HTTP/1.1 400 ZAP IO Error\r\ncontent-type: text/plain; charset=UTF-8\r\ncontent-length: 4133\r\n\r\n","body":"org.zaproxy.addon.network.common.ZapSocketTimeoutException: Read timed out\n\nStack Trace:\norg.zaproxy.addon.network.common.ZapSocketTimeoutException: Read timed out\n\tat java.base/sun.nio.ch.NioSocketIm"},
+    ],
+}
+
+
+def api_message(m):
+    """A MEASURED entry with the fields core/messages gives a message; E0 kept the request's first line alone."""
+    return {"note": "", "rtt": m["rtt"], "cookieParams": "", "requestBody": "", "id": m["id"], "type": m["type"], "timestamp": m["timestamp"], "tags": [],
+            "requestHeader": m["request_line"] + "\r\n\r\n", "responseHeader": m["response_header"], "responseBody": m["body"]}
+
+
+def history(case):
+    return [api_message(m) for m in MEASURED[case]]
+
+
+def sent(path="/", status="HTTP/1.1 200 OK", **changes):
+    """One reply the target sent, shaped as E0 measured them: type 2, TYPE_SPIDER, with a timestamp."""
+    m = {**MEASURED["A"][0], "request_line": f"GET http://127.0.0.1:8000{path} HTTP/1.1", "response_header": f"{status}\r\nContent-Length: 2\r\n\r\n", "body": "ok"}
+    return {**api_message(m), **changes}
+
+
+def stub_zap(w, history, spider=None, views=None, capped=False):
+    """ZAP's API with the history given: every other call answers as a scan that went well, but for those `views`
+    answers in its place. core/messages pages from 1, as ZAP 2.17.0's does, and start=0 gives the first message too
+    (E0 measured both). With `capped`, each page's answer goes as JSON bytes through the wrapper's own Zap.call, so
+    its cap on an answer's size applies as it does to ZAP's."""
+
+    class Stub(w.Zap):
+        def __init__(self) -> None:
+            super().__init__(1, "k")
+            self.calls: list[tuple[str, str, dict]] = []
+
+        def call(self, kind, component, name, timeout=30, **params):
+            self.calls.append((component, name, params))
+            if (component, name) == ("core", "messages"):
+                first = max(int(params["start"]), 1) - 1
+                page = {"messages": history[first:first + int(params["count"])]}
+                if not capped:
+                    return page
+                body = json.dumps(page).encode()
+                opener = SimpleNamespace(open=lambda req, timeout: io.BytesIO(body))
+                with mock.patch.object(urllib.request, "build_opener", lambda *handlers: opener):
+                    return super().call(kind, component, name, timeout, **params)
+            return {
+                ("network", "getRateLimitRules"): {"getRateLimitRules": [{"matchString": "juice-shop.lab.test", "requestsPerSecond": 5, "enabled": True}]},
+                ("spider", "scan"): spider or {"scan": "0"},
+                ("spider", "status"): {"status": "100"},
+                ("pscan", "recordsToScan"): {"recordsToScan": "0"},
+                ("core", "numberOfMessages"): {"numberOfMessages": str(len(history))},
+                ("core", "jsonreport"): raw(report()),
+                **(views or {}),
+            }.get((component, name), {"Result": "OK"})
+
+    return Stub()
+
+
+def run_wrapper(w, monkeypatch, tmp_path, port, history, scheme="http", **stub):
+    """The wrapper's main with a stub ZAP and no Java: it returns the exit code, the stub and each ZAP command started."""
+    zap = stub_zap(w, history, **stub)
+    started: list[list[str]] = []
+
+    class Proc:
+        returncode = None
+
+        def __init__(self, cmd, **_) -> None:
+            started.append(cmd)
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(w, "Zap", lambda port, key: zap)
+    monkeypatch.setattr(w, "subprocess", SimpleNamespace(Popen=Proc, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(w, "tempfile", SimpleNamespace(mkdtemp=lambda prefix, dir: tempfile.mkdtemp(prefix=prefix, dir=tmp_path)))
+    rc = w.main(["--address", "127.0.0.1", "--host", "juice-shop.lab.test", "--port", str(port), "--scheme", scheme,
+                 "--spider-minutes", "1", "--max-depth", "3", "--rate", "5"])
+    return rc, zap, started
+
+
+def summary(err: str) -> dict:
+    (line,) = [json.loads(x) for x in err.splitlines() if x.startswith('{"kind": "zap_baseline_summary"')]
+    return line
+
+
+def counts(positive=0, never_sent=0, made_up_after_failure=0, made_up=0, unknown=0, oversized=0):
+    return {"positive": positive, "never_sent": never_sent, "made_up_after_failure": made_up_after_failure, "made_up": made_up, "unknown": unknown,
+            "oversized": oversized}
+
+
+def held(got: dict) -> dict:
+    return {k: got["history"][k] for k in counts()}
+
+
+@pytest.mark.parametrize("case, positive", [("A", 5), ("B", 3), ("C", 3), ("D", 4), ("E", 3), ("F", 5)])
+def test_each_measured_live_history_is_a_clean_scan_with_its_counts(answers, monkeypatch, tmp_path, capsysbinary, case, positive):
+    # E1 at 020a268f failed closed on the never-sent seed entry these all hold, so every live scan exited 4.
+    w = load_wrapper()
+    scheme = "https" if case == "F" else "http"
+    t = answers(OK_REPLY, tls=tmp_path / "tls" if case == "F" else None)
+    rc, zap, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history(case), scheme=scheme)
+    out, err = capsysbinary.readouterr()
+    assert rc == 0 and json.loads(out)["@programName"] == "ZAP" and len(started) == 1, err.decode()[-2000:]
+    got = summary(err.decode())
+    assert got["history"]["read"] == len(MEASURED[case]) and held(got) == counts(positive=positive, never_sent=1)
+    assert got["history"]["unknown_entries"] == []
+    # The origin's own messages are what is read, never the whole history.
+    assert {c[2]["baseurl"] for c in zap.calls if c[:2] == ("core", "messages")} == {f"{scheme}://juice-shop.lab.test:{t.port}"}
+
+
+def test_a_target_that_answered_once_and_then_went_silent_exits_4_though_the_own_get_got_200(answers, monkeypatch, tmp_path, capsysbinary):
+    # Case G: the wrapper's GET got its 200, and every reply ZAP holds is one it made up after a read timeout.
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    origin = f"http://juice-shop.lab.test:{t.port}"
+    rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("G"))
+    out, err = capsysbinary.readouterr()
+    text = err.decode()
+    assert rc == 4 and out == b"" and len(started) == 1
+    assert f"zap baseline: {origin} (127.0.0.1:{t.port}): ZAP's history holds no reply the target sent" in text
+    assert "reached nothing; no report" in text
+    got = summary(text)
+    assert got["own_request"]["status_line"] == "HTTP/1.1 200 OK"
+    assert got["history"]["read"] == 3 and held(got) == counts(made_up_after_failure=3)
+
+
+def test_a_history_of_never_sent_entries_alone_exits_4(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    never = api_message(MEASURED["A"][1])
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [never, {**never, "id": "7"}])
+    out, err = capsysbinary.readouterr()
+    assert rc == 4 and out == b"" and "reached nothing; no report" in err.decode()
+    assert held(summary(err.decode())) == counts(never_sent=2)
+
+
+def test_an_empty_history_exits_4(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [])
+    out, err = capsysbinary.readouterr()
+    assert rc == 4 and out == b"" and summary(err.decode())["history"]["read"] == 0
+
+
+def test_a_history_of_made_up_replies_alone_exits_4(answers, monkeypatch, tmp_path, capsysbinary):
+    # Each pinned phrase, on the type a sent reply has, and the closed port's measured reply, type 19.
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    made = [sent("/a", "HTTP/1.1 400 ZAP IO Error"), sent("/b", "HTTP/1.1 502 ZAP Error"), sent("/c", "HTTP/1.1 502 ZAP SSL Error")]
+    closed = {**sent("/", "HTTP/1.1 400 ZAP IO Error"), "type": "19", "rtt": "28",
+              "responseBody": "org.apache.hc.client5.http.HttpHostConnectException: Connect to http://127.0.0.1:9 failed: Connection refused"}
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [*made, closed])
+    out, err = capsysbinary.readouterr()
+    assert rc == 4 and out == b"" and "reached nothing; no report" in err.decode()
+    assert held(summary(err.decode())) == counts(made_up=3, made_up_after_failure=1)
+
+
+def test_one_positive_reply_among_unknowns_is_a_clean_scan_with_each_unknown_counted_and_named(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    odd = [
+        sent("/scanner", type="3"),
+        sent("/no-time", timestamp="0"),
+        sent("/low", "HTTP/1.1 99 Low"),
+        sent("/high", "HTTP/1.1 600 High"),
+        sent("/ssh", "SSH-2.0-OpenSSH_9.6"),
+        sent("/none", responseHeader=None),
+        sent("/text", type="x"),
+    ]
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [*odd[:3], sent("/real", "HTTP/1.1 404 Not Found"), *odd[3:]])
+    out, err = capsysbinary.readouterr()
+    assert rc == 0 and json.loads(out)["@programName"] == "ZAP"
+    got = summary(err.decode())
+    assert held(got) == counts(positive=1, unknown=7)
+    assert got["history"]["unknown_entries"] == [
+        {"type": "3", "status_line": "HTTP/1.1 200 OK"},
+        {"type": "2", "status_line": "HTTP/1.1 200 OK"},
+        {"type": "2", "status_line": "HTTP/1.1 99 Low"},
+        {"type": "2", "status_line": "HTTP/1.1 600 High"},
+        {"type": "2", "status_line": "SSH-2.0-OpenSSH_9.6"},
+        {"type": "2", "status_line": ""},
+        {"type": "x", "status_line": "HTTP/1.1 200 OK"},
+    ]
+
+
+def test_the_unknown_entries_named_are_bounded_and_every_one_is_counted(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent("/"), *[sent(f"/{n}", "HTTP/1.1 200 " + "x" * 500, type="3") for n in range(40)]])
+    _, err = capsysbinary.readouterr()
+    got = summary(err.decode())
+    assert rc == 0 and held(got) == counts(positive=1, unknown=40)
+    assert len(got["history"]["unknown_entries"]) == w.MAX_UNKNOWN < 40
+    assert all(len(e["status_line"]) <= 120 for e in got["history"]["unknown_entries"])
+
+
+@pytest.mark.parametrize(
+    "message, kind",
+    [
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/1.1 100 Continue\r\n\r\n"}, "positive"),
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/1.1 599 Odd\r\n\r\n"}, "positive"),
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/2 204\r\n\r\n"}, "positive"),
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/1.1 099 Low\r\n\r\n"}, "unknown"),
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/1.1 600 High\r\n\r\n"}, "unknown"),
+        ({"type": "2", "timestamp": "0", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+        ({"type": "2", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+        ({"type": "2", "timestamp": "-5", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+        ({"type": "1", "timestamp": "1", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+        ({"type": "3", "timestamp": "1", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+        ({"timestamp": "1", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+        ({"type": "0", "timestamp": "0", "responseHeader": "HTTP/1.0 0\r\n\r\n"}, "never_sent"),
+        ({"type": "19", "timestamp": "1", "responseHeader": "HTTP/1.1 400 ZAP IO Error\r\n\r\n"}, "made_up_after_failure"),
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/1.1 400 ZAP IO Error\r\n\r\n"}, "made_up"),
+        ({"type": "3", "timestamp": "1", "responseHeader": "HTTP/1.1 502 ZAP Error\r\n\r\n"}, "made_up"),
+        ({"type": "2", "timestamp": "1", "responseHeader": "HTTP/1.1 502 ZAP SSL Error\r\n\r\n"}, "made_up"),
+        ("not a message", "unknown"),
+    ],
+)
+def test_each_history_entry_is_judged_by_its_type_status_line_and_timestamp(message, kind):
+    assert load_wrapper().judge(message) == kind
+
+
+def test_the_history_types_are_pinned_with_the_jar_and_class_they_come_from():
+    # E0 read these from zap-2.17.0.jar's HistoryReference.class on 2026-11-15 (case-consts.stdout): TYPE_TEMPORARY 0,
+    # TYPE_SPIDER 2, TYPE_SCANNER 3, TYPE_SPIDER_TEMPORARY 19. The baseline drives the spider alone. The live test
+    # test_the_history_types_the_baseline_judges_by_are_the_constants_of_the_jar_the_image_ships reads them from the
+    # image's own jar.
+    w = load_wrapper()
+    assert w.SENT_TYPES == {"TYPE_SPIDER": 2}
+    assert (w.TYPE_TEMPORARY, w.TYPE_SPIDER_TEMPORARY) == (0, 19)
+    text = (ROOT / "zap" / "baseline.py").read_text()
+    assert "zap-2.17.0.jar" in text and "org/parosproxy/paros/model/HistoryReference.class" in text
+
+
+def test_the_phrases_zap_makes_up_are_pinned_with_the_jar_and_class_each_comes_from():
+    w = load_wrapper()
+    assert w.MADE_UP == ("HTTP/1.1 400 ZAP IO Error", "ZAP Error", "ZAP SSL Error")
+    text = (ROOT / "zap" / "baseline.py").read_text()
+    for where in ("spider-release-0.20.0.zap", "org/zaproxy/addon/spider/SpiderTask.class", "zap-2.17.0.jar", "org/zaproxy/zap/spider/SpiderTask.class",
+                  "org/parosproxy/paros/core/proxy/ProxyThread.class", "network-beta-0.33.0.zap", "HttpSenderHandler.class"):
+        assert where in text, where
+
+
+def test_a_history_of_23_messages_is_read_from_start_1_and_counted_once_each(answers, monkeypatch, tmp_path, capsysbinary):
+    # core/messages pages from 1: paging from 0 would read the 10th and 20th messages twice.
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent(f"/{n}", id=str(n)) for n in range(23)])
+    _, err = capsysbinary.readouterr()
+    pages = [c[2] for c in zap.calls if c[:2] == ("core", "messages")]
+    got = summary(err.decode())
+    assert rc == 0 and got["history"]["read"] == 23 and held(got) == counts(positive=23)
+    assert [(int(p["start"]), int(p["count"])) for p in pages] == [(1, 10), (11, 10), (21, 10)]
+
+
+def test_the_origins_messages_are_read_in_pages_and_at_most_500(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent(f"/{n}") for n in range(700)])
+    _, err = capsysbinary.readouterr()
+    pages = [c[2] for c in zap.calls if c[:2] == ("core", "messages")]
+    assert rc == 0 and summary(err.decode())["history"]["read"] == 500
+    assert sum(int(p["count"]) for p in pages) == 500 and all(int(p["count"]) <= w.MESSAGE_PAGE < 500 for p in pages)
+    assert [int(p["start"]) for p in pages] == list(range(1, 501, w.MESSAGE_PAGE))
+
+
+def test_a_history_page_over_the_answer_cap_is_read_again_one_message_at_a_time_and_never_fails_the_scan(answers, monkeypatch, tmp_path, capsysbinary):
+    # Each message comes with its bodies, so ten large replies can pass the cap on one answer that no report reaches.
+    # At a small cap: ten replies over it together and under it alone, then one reply over it alone, which is counted
+    # as oversized and read no further, then a reply and the seed entry.
+    w = load_wrapper()
+    monkeypatch.setattr(w, "MAX_REPORT", 20_000)
+    t = answers(OK_REPLY)
+    big = [sent(f"/{n}", id=str(n), responseBody="x" * 3_000) for n in range(10)]
+    rest = [sent("/huge", responseBody="y" * 30_000), sent("/after"), api_message(MEASURED["A"][1])]
+    rc, zap, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [*big, *rest], capped=True)
+    out, err = capsysbinary.readouterr()
+    assert rc == 0 and json.loads(out)["@programName"] == "ZAP", err.decode()[-2000:]
+    got = summary(err.decode())
+    assert got["history"]["read"] == 13 and held(got) == counts(positive=11, never_sent=1, oversized=1)
+    pages = [(int(c[2]["start"]), int(c[2]["count"])) for c in zap.calls if c[:2] == ("core", "messages")]
+    assert pages == [(1, 10), *[(n, 1) for n in range(1, 11)], (11, 10), *[(n, 1) for n in range(11, 15)]]
+
+
+def test_a_history_whose_one_reply_is_over_the_answer_cap_alone_exits_4_with_it_counted(answers, monkeypatch, tmp_path, capsysbinary):
+    # An oversized entry is never judged, so it is never the positive reply a clean scan needs.
+    w = load_wrapper()
+    monkeypatch.setattr(w, "MAX_REPORT", 20_000)
+    t = answers(OK_REPLY)
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, [sent("/huge", responseBody="y" * 30_000)], capped=True)
+    out, err = capsysbinary.readouterr()
+    assert rc == 4 and out == b"" and "oversized 1" in err.decode() and "reached nothing; no report" in err.decode()
+    assert held(summary(err.decode())) == counts(oversized=1)
+
+
+def test_the_wrapper_sends_one_get_of_its_own_to_the_address_and_port_alone_and_names_it(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    origin = f"http://juice-shop.lab.test:{t.port}"
+    dialed = []
+    real = socket.create_connection
+    monkeypatch.setattr(socket, "create_connection", lambda where, *rest, **kw: dialed.append(where) or real(where, *rest, **kw))
+    rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("A"))
+    out, err = capsysbinary.readouterr()
+    assert rc == 0 and json.loads(out)["@programName"] == "ZAP" and len(started) == 1
+    # One request, to the approved address and port, with the origin's own Host header; the name is never looked up.
+    assert dialed == [("127.0.0.1", t.port)]
+    assert t.requests == [f"GET / HTTP/1.1\r\nHost: juice-shop.lab.test:{t.port}\r\nUser-Agent: knight-zap (authorized security test)\r\nConnection: close\r\n\r\n".encode()]
+    assert summary(err.decode())["own_request"] == {"method": "GET", "url": f"{origin}/", "to": f"127.0.0.1:{t.port}", "status_line": "HTTP/1.1 200 OK"}
+
+
+@pytest.mark.parametrize("status", [b"HTTP/1.1 200 OK", b"HTTP/1.1 404 Not Found", b"HTTP/1.0 500 Internal Server Error", b"HTTP/1.1 301 Moved Permanently", b"HTTP/1.1 302 Found"])
+def test_any_status_line_counts_as_reached(answers, monkeypatch, tmp_path, capsysbinary, status):
+    w = load_wrapper()
+    t = answers(status + b"\r\nContent-Length: 0\r\n\r\n")
+    rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("B"))
+    _, err = capsysbinary.readouterr()
+    assert rc == 0 and len(started) == 1
+    assert summary(err.decode())["own_request"]["status_line"] == status.decode()
+
+
+def test_the_own_get_waits_for_a_status_line_at_least_as_long_as_zaps_own_read_timeout(answers, monkeypatch, tmp_path, capsysbinary):
+    # ZAP's own requests wait 20 seconds for a read (E0 case G measured an rtt of about 20 s before its made-up reply),
+    # so a target ZAP would reach is never called unreached by the wrapper's own GET.
+    w = load_wrapper()
+    assert w.REACH_SECONDS >= 20
+    # At a tenth of the real times: a status line after 12 seconds, as from an application waking from a cold start.
+    monkeypatch.setattr(w, "REACH_SECONDS", w.REACH_SECONDS / 10)
+    t = answers(OK_REPLY, delay=1.2)
+    rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("A"))
+    _, err = capsysbinary.readouterr()
+    assert rc == 0 and len(started) == 1, err.decode()[-2000:]
+    assert summary(err.decode())["own_request"]["status_line"] == "HTTP/1.1 200 OK"
+
+
+@pytest.mark.parametrize("how", ["refused", "silent", "not_http", "closed", "reset"])
+def test_a_target_that_sends_no_http_response_exits_4_before_zap_starts_whatever_the_history_holds(answers, monkeypatch, tmp_path, capsysbinary, how):
+    w = load_wrapper()
+    monkeypatch.setattr(w, "REACH_SECONDS", 0.5, raising=False)
+    replies = {"silent": None, "not_http": b"SSH-2.0-OpenSSH_9.6\r\n", "closed": b"", "reset": "reset"}
+    port = refused_port() if how == "refused" else answers(replies[how]).port
+    origin = f"http://juice-shop.lab.test:{port}"
+    began = time.monotonic()
+    rc, zap, started = run_wrapper(w, monkeypatch, tmp_path, port, history("A"))
+    out, err = capsysbinary.readouterr()
+    assert rc == 4 and out == b"" and time.monotonic() - began < 5
+    # ZAP never starts, so its spider never runs.
+    assert started == [] and zap.calls == []
+    text = err.decode()
+    assert f"zap baseline: {origin} (127.0.0.1:{port}) sent no HTTP response: the scan reached nothing, so there is no report" in text
+    own = summary(text)["own_request"]
+    assert own["method"] == "GET" and own["url"] == f"{origin}/" and own["to"] == f"127.0.0.1:{port}"
+    assert "status_line" not in own and own["no_response"]
+
+
+def test_an_https_origin_is_reached_through_tls_with_its_name_as_sni_and_no_certificate_check(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    # The certificate is self-signed for another name: certificate trust is not the scan's job.
+    t = answers(OK_REPLY, tls=tmp_path / "tls")
+    origin = f"https://juice-shop.lab.test:{t.port}"
+    rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("F"), scheme="https")
+    _, err = capsysbinary.readouterr()
+    assert rc == 0 and len(started) == 1
+    assert t.sni == ["juice-shop.lab.test"]
+    assert t.requests[0].startswith(f"GET / HTTP/1.1\r\nHost: juice-shop.lab.test:{t.port}\r\n".encode())
+    assert summary(err.decode())["own_request"] == {"method": "GET", "url": f"{origin}/", "to": f"127.0.0.1:{t.port}", "status_line": "HTTP/1.1 200 OK"}
+
+
+def test_the_host_header_is_the_origins_name_with_the_port_only_when_it_is_not_the_schemes_default():
+    w = load_wrapper()
+    assert w.host_header(wargs(w)) == "juice-shop.lab.test:3000"
+    assert w.host_header(wargs(w, port="80")) == "juice-shop.lab.test"
+    assert w.host_header(wargs(w, port="443", scheme="https")) == "juice-shop.lab.test"
+    assert w.host_header(wargs(w, port="80", scheme="https")) == "juice-shop.lab.test:80"
+    assert w.host_header(wargs(w, host="fd00::5", address="fd00::5")) == "[fd00::5]:3000"
+    assert w.host_header(wargs(w, host="fd00::5", address="fd00::5", port="80")) == "[fd00::5]"
+
+
+def test_a_scan_error_still_exits_3_and_names_the_wrappers_own_request(answers, monkeypatch, tmp_path, capsysbinary):
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, _, _ = run_wrapper(w, monkeypatch, tmp_path, t.port, history("A"), spider={"Result": "refused"})
+    _, err = capsysbinary.readouterr()
+    assert rc == 3 and "ZAP answered spider/scan" in err.decode()
+    assert summary(err.decode())["own_request"]["status_line"] == "HTTP/1.1 200 OK"
+
+
+@pytest.mark.parametrize("status, error", [(["100"], "AttributeError"), ({"status": None}, "TypeError")])
+def test_an_answer_from_zap_of_a_shape_the_wrapper_does_not_expect_still_exits_3_and_names_the_wrappers_own_request(
+        answers, monkeypatch, tmp_path, capsysbinary, status, error):
+    # The wrapper's own GET has reached the target by then, so every exit after it names that request.
+    w = load_wrapper()
+    t = answers(OK_REPLY)
+    rc, _, started = run_wrapper(w, monkeypatch, tmp_path, t.port, history("A"), views={("spider", "status"): status})
+    out, err = capsysbinary.readouterr()
+    text = err.decode()
+    assert rc == 3 and out == b"" and len(started) == 1
+    assert f"zap baseline: an answer the wrapper did not expect ({error}" in text
+    assert summary(text)["own_request"] == {"method": "GET", "url": f"http://juice-shop.lab.test:{t.port}/", "to": f"127.0.0.1:{t.port}",
+                                            "status_line": "HTTP/1.1 200 OK"}
+
+
 # --- the gate, the run loop and the findings --------------------------------------------
 
 
@@ -733,6 +1294,13 @@ def test_the_built_zap_image_passes_its_own_check_and_holds_no_importer():
     assert probe.stdout.strip() == "['java', 'python3', 'python3.11'] [] [] False None 11"
 
 
+# The image as Knight runs it, with no network: the live tests below start it this way.
+HARDENED_RUN = (
+    "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
+)
+
+
 @live
 def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
     # The target serves an OpenAPI definition and a WSDL whose operations PUT, POST and DELETE, on this port and
@@ -741,8 +1309,7 @@ def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
 
     tag = images.ensure("zap", daemon=daemons.lanes())
     probe = livelab.docker(
-        "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
+        *HARDENED_RUN,
         "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_hostile_target.py",
         timeout=900,
     )
@@ -751,6 +1318,77 @@ def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
     seen = result["requests"]
     assert seen and {r["path"] for r in seen} >= {"/", "/openapi.json", "/service.wsdl"}
     assert {(r["port"], r["method"]) for r in seen} <= {(8000, "GET"), (8000, "HEAD")}, seen
+
+
+@live
+def test_the_history_types_the_baseline_judges_by_are_the_constants_of_the_jar_the_image_ships():
+    # zap/baseline.py keeps its own copies of HistoryReference's numbers, so a ZAP release that numbered them anew
+    # would turn every real reply unknown, or a made-up one positive, with every unit test still passing. This reads
+    # them from the image's own jar, with no network, and holds the wrapper's copies to them.
+    from knight import images
+
+    w = load_wrapper()
+    tag = images.ensure("zap", daemon=daemons.lanes())
+    probe = livelab.docker(
+        *HARDENED_RUN,
+        "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_history_types.py", w.ZAP_JAR,
+        timeout=300,
+    )
+    assert probe.returncode == 0, probe.stderr[-2000:]
+    jar = json.loads(probe.stdout)
+    # The reader must have found the class's int constants at all, so a misread field table fails with what it read.
+    assert {"TYPE_SPIDER", "TYPE_TEMPORARY", "TYPE_SPIDER_TEMPORARY"} <= set(jar), jar
+    assert jar["TYPE_SPIDER"] == w.SENT_TYPES["TYPE_SPIDER"]
+    assert {name: jar[name] for name in w.SENT_TYPES} == w.SENT_TYPES
+    assert (jar["TYPE_TEMPORARY"], jar["TYPE_SPIDER_TEMPORARY"]) == (w.TYPE_TEMPORARY, w.TYPE_SPIDER_TEMPORARY)
+
+
+# The baseline's arguments for the origin on the container's own loopback, port 8000.
+LOOPBACK_ORIGIN = ("--address", "127.0.0.1", "--host", "127.0.0.1", "--port", "8000", "--scheme", "http",
+                   "--spider-minutes", "1", "--max-depth", "1", "--rate", "10")
+# Run inside the image by its own python3: an HTTP listener on the loopback port 8000 that answers every GET with a
+# page, then the image's entrypoint as its own process with the arguments passed on, its report on stdout and its
+# summary on stderr.
+OPEN_LISTENER = (
+    "import http.server, subprocess, sys, threading\n"
+    "class Page(http.server.BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        self.send_response(200)\n"
+    "        self.send_header('Content-Type', 'text/html')\n"
+    "        self.end_headers()\n"
+    "        self.wfile.write(b'<html><body>open</body></html>')\n"
+    "    def log_message(self, *args):\n"
+    "        pass\n"
+    "server = http.server.ThreadingHTTPServer(('127.0.0.1', 8000), Page)\n"
+    "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+    "sys.exit(subprocess.run(['/opt/knight/baseline.py', *sys.argv[1:]]).returncode)\n"
+)
+
+
+@live
+def test_the_baseline_image_exits_4_on_a_closed_port_and_reports_with_its_counts_on_an_open_one():
+    # Nothing listens on the container's own loopback port 8000, so the scan reaches nothing: exit 4, with the reason
+    # and no report, and ZAP never starts. With a listener there, the same arguments give exit 0 and a report, and the
+    # summary counts the replies the target sent and the one seed entry ZAP stores and never sends. Main at 41de7c08
+    # gave exit 0 and a report on the closed port.
+    from knight import images
+
+    tag = images.ensure("zap", daemon=daemons.lanes())
+    closed = livelab.docker(*HARDENED_RUN, tag, *LOOPBACK_ORIGIN, timeout=900)
+    assert closed.returncode == 4, (closed.returncode, closed.stdout[-500:], closed.stderr[-2000:])
+    assert closed.stdout == ""
+    reason, line = closed.stderr.strip().splitlines()[-2:]
+    assert reason == "zap baseline: http://127.0.0.1:8000 (127.0.0.1:8000) sent no HTTP response: the scan reached nothing, so there is no report"
+    assert json.loads(line) == {"kind": "zap_baseline_summary", "own_request": {
+        "method": "GET", "url": "http://127.0.0.1:8000/", "to": "127.0.0.1:8000", "no_response": "the connection was refused"}}
+
+    opened = livelab.docker(*HARDENED_RUN, "--entrypoint", "/usr/bin/python3", tag, "-B", "-c", OPEN_LISTENER, *LOOPBACK_ORIGIN, timeout=900)
+    assert opened.returncode == 0, (opened.returncode, opened.stderr[-3000:])
+    doc = json.loads(opened.stdout)
+    assert doc["@programName"] == "ZAP" and [site["@name"] for site in doc["site"]] == ["http://127.0.0.1:8000"]
+    done = json.loads(opened.stderr.strip().splitlines()[-1])
+    assert done["own_request"]["status_line"].startswith("HTTP/1.0 200"), done
+    assert done["history"]["positive"] > 0 and done["history"]["never_sent"] == 1, done
 
 
 # --- one port: the profile, the gate, the run loop and the guard --------------------------
@@ -1014,3 +1652,30 @@ def test_the_records_reader_counts_done_calls_as_the_graph_does(verified, home, 
     assert len(findings.collect("lab-001")) == 15
     with pytest.raises(records.RecordError, match="statuses must name"):
         records.open("lab-001").vouched_records(statuses=("refused",))
+
+
+# The add-ons SENT_TYPES was measured under (E0 live, 2026-11-15, on zap-2.17.0 with these kept): the history types a
+# baseline scan stores come from what the image keeps, so a kept add-on that stores real replies under another type
+# would turn a reached target into "reached nothing".
+SENT_TYPES_MEASURED_UNDER = frozenset({"callhome", "commonlib", "database", "formhandler", "network", "params", "pscan",
+                                       "pscanrules", "reports", "retire", "spider"})
+# The add-ons known to store replies under history types the baseline does not count as sent: the Asynchronous
+# JavaScript and XML (AJAX) spider and the client spider (TYPE_SPIDER_AJAX, TYPE_CLIENT_SPIDER and their temporary
+# types), browser automation, the fuzzer, the requester, the parameter digger and scripts.
+NEW_HISTORY_TYPES = ("spiderAjax", "client", "selenium", "fuzz", "requester", "paramdigger", "scripts")
+
+
+def test_sent_types_were_measured_under_exactly_the_add_ons_the_baseline_image_keeps():
+    """SENT_TYPES is TYPE_SPIDER alone because the wrapper drives the traditional spider and nothing else stores a reply.
+    The proxy is never used, so TYPE_PROXIED and TYPE_PROXY_CONNECT do not arise either. Any add-on added to the kept set
+    fails this test, so SENT_TYPES is looked at again before the image keeps it."""
+    harden, wrapper = load_harden(), load_wrapper()
+    kept = frozenset(harden.ALLOWED_ADDONS)
+    added = sorted(kept - SENT_TYPES_MEASURED_UNDER)
+    assert kept == SENT_TYPES_MEASURED_UNDER, (
+        f"the baseline image now keeps {added or 'fewer'} beside the add-ons SENT_TYPES was measured under: look at "
+        f"zap/baseline.py SENT_TYPES again, since {', '.join(NEW_HISTORY_TYPES)} are known to store real replies under "
+        "other history types, and a reached target would read as reached nothing")
+    assert not set(NEW_HISTORY_TYPES) & kept
+    assert wrapper.SENT_TYPES == {"TYPE_SPIDER": 2}
+    assert "TYPE_PROXIED" not in wrapper.SENT_TYPES and "TYPE_PROXY_CONNECT" not in wrapper.SENT_TYPES

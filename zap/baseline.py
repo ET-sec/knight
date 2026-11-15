@@ -11,22 +11,37 @@ The scan is ZAP's spider plus its passive scanner. The spider never submits
 a form with POST, the image holds no active scan rules, and this script
 never calls the active scanner. Requests are held to the scope's rate by a
 ZAP rate limit rule; if ZAP will not take the rule, nothing is scanned.
+Before ZAP starts, the wrapper sends one GET / of its own, outside ZAP's rate
+rule, and it reaches the target even when ZAP will not take the rule.
+
+A scan that reached nothing exits 4, with no report, and two positive signals
+decide it. Before ZAP starts, the wrapper sends one GET of its own to the
+approved address and port, and the target must answer it with an HTTP status
+line, whatever its status. At the end, ZAP's history for the origin must hold
+at least one reply the spider sent and the target answered, judged by its
+history type. ZAP also stores a seed entry it never sends and a reply it makes
+up itself for every request that failed, so the count of its messages proves
+nothing. Every other entry is counted by kind in the summary and fails nothing.
 
 Output: ZAP's traditional JSON report on stdout and nothing else. A one-line
-JSON summary (spider progress, URLs seen, passive scan backlog) goes to
-stderr, which Knight stores as evidence too. ZAP's own log goes to a file in
-/tmp and only its last lines reach stderr, and only when the scan fails.
+JSON summary (the wrapper's own request and its answer, spider progress, the
+history entries by kind, passive scan backlog) goes to stderr, which Knight
+stores as evidence too. ZAP's own log goes to a file in /tmp and only its
+last lines reach stderr, and only when the scan fails. Exit 2 is an argument
+out of range, 3 a scan error, and 4 a scan that reached nothing.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -47,10 +62,51 @@ PASSIVE_SECONDS = 300  # the passive scanner's backlog after the spider stops
 MAX_REPORT = 16 * 1024 * 1024
 SKIP_RULES = (10116,)  # passive rules that describe ZAP itself
 HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+# The wrapper's own GET: the connection, the handshake and the status line, all within it. It is above ZAP's own
+# connection timeout, 20 seconds for a read (E0 case G measured an rtt of about 20 s before ZAP's made-up reply), so a
+# target slow to answer that ZAP would reach is not called unreached here.
+REACH_SECONDS = 25
+MAX_STATUS_LINE = 1024
+# The wrapper's own GET counts as answered when the reply begins with an HTTP/1.x status line, whatever its status.
+OWN_STATUS = re.compile(rb"HTTP/1\.[0-9] [0-9]{3}(?=[ \r\n]|$)")
+MESSAGE_PAGE = 10  # messages a page of core/messages, kept small since each one carries its body
+MAX_MESSAGES = 500
+MAX_UNKNOWN = 20  # unknown history entries the summary names by type and status line; every one is counted
+# The reply phrases ZAP writes itself for a request it could not send, found by a search of every .jar and .zap file
+# in the image built from ZAP 2.17.0 (knight-zap:1bf9cd0f9679f17c, 2026-11-15). The baseline drives the spider and
+# never ZAP's proxy, so only the first reaches its history today; all three are pinned, so none passes as the target's.
+MADE_UP = (
+    # The spider's SpiderTask: spider-release-0.20.0.zap!org/zaproxy/addon/spider/SpiderTask.class and
+    # zap-2.17.0.jar!org/zaproxy/zap/spider/SpiderTask.class.
+    "HTTP/1.1 400 ZAP IO Error",
+    # The proxy path: zap-2.17.0.jar!org/parosproxy/paros/core/proxy/ProxyThread.class and
+    # network-beta-0.33.0.zap!org/zaproxy/addon/network/internal/server/http/handlers/HttpSenderHandler.class.
+    "ZAP Error",
+    # The proxy path: zap-2.17.0.jar!org/parosproxy/paros/core/proxy/ProxyThread.class.
+    "ZAP SSL Error",
+)
+# History types, the constants of zap-2.17.0.jar!org/parosproxy/paros/model/HistoryReference.class, read from the jar
+# on 2026-11-15. Live scans of seven targets stored every reply a target sent as TYPE_SPIDER, the seed entry ZAP never
+# sends as TYPE_TEMPORARY, and the replies ZAP made up after a read timeout as TYPE_SPIDER_TEMPORARY, with a timestamp.
+TYPE_TEMPORARY = 0
+TYPE_SPIDER_TEMPORARY = 19
+# The types of a request ZAP sent for this scan. The baseline drives the spider alone, so only the spider's counts.
+SENT_TYPES = {"TYPE_SPIDER": 2}
+STORED_STATUS = re.compile(r"HTTP/[0-9](?:\.[0-9])? ([0-9]{3})(?: .*)?")
+KINDS = ("positive", "never_sent", "made_up_after_failure", "made_up", "unknown", "oversized")
+OVERSIZED = object()  # an entry whose answer alone, read by itself, is larger than MAX_REPORT, so it is never judged
 
 
 class ScanError(Exception):
     """The scan cannot go on; the message says why."""
+
+
+class Unreached(ScanError):
+    """The scan reached nothing, so there is no report; the message says why. The wrapper exits 4."""
+
+
+class TooLarge(ScanError):
+    """ZAP's answer is larger than MAX_REPORT."""
 
 
 def args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -94,8 +150,185 @@ def default_port(a: argparse.Namespace) -> bool:
     return a.port == (443 if a.scheme == "https" else 80)
 
 
+def host_header(a: argparse.Namespace) -> str:
+    """The origin's own Host header: its name as the URL writes it, with the port only when it is not the scheme's default."""
+    return url_host(a) + ("" if default_port(a) else f":{a.port}")
+
+
 def origin(a: argparse.Namespace) -> str:
-    return f"{a.scheme}://{url_host(a)}" + ("" if default_port(a) else f":{a.port}")
+    return f"{a.scheme}://{host_header(a)}"
+
+
+def address_port(a: argparse.Namespace) -> str:
+    """The approved address and port, the one place the scan may reach."""
+    return f"[{a.address}]:{a.port}" if ":" in a.address else f"{a.address}:{a.port}"
+
+
+def unreached(a: argparse.Namespace) -> str:
+    return f"{origin(a)} ({address_port(a)}) sent no HTTP response: the scan reached nothing, so there is no report"
+
+
+def tls_context() -> ssl.SSLContext:
+    """Transport Layer Security (TLS) with no certificate check, as ZAP's own requests: certificate trust is not the scan's job."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def time_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def first_line(sock: socket.socket, deadline: float) -> bytes:
+    """The reply's first line, read until a line end, MAX_STATUS_LINE bytes, the end of the connection or the deadline."""
+    data = b""
+    while b"\n" not in data and len(data) < MAX_STATUS_LINE:
+        sock.settimeout(time_left(deadline))
+        chunk = sock.recv(MAX_STATUS_LINE - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data.split(b"\n", 1)[0]
+
+
+def no_reply(exc: BaseException) -> str:
+    if isinstance(exc, ConnectionRefusedError):
+        return "the connection was refused"
+    if isinstance(exc, TimeoutError):
+        return f"no reply within {REACH_SECONDS} seconds"
+    if isinstance(exc, ConnectionResetError):
+        return "the connection was reset"
+    if isinstance(exc, ssl.SSLError):
+        return f"the TLS handshake failed: {exc.reason or exc}"[:200]
+    return f"{type(exc).__name__}: {exc}"[:200]
+
+
+def reach(a: argparse.Namespace) -> dict[str, str]:
+    """The first positive check, before ZAP starts: one GET / of the wrapper's own, through http.client, to --address
+    on --port alone, with the origin's own Host header. For https it speaks TLS to the address with the origin's name
+    as Server Name Indication (SNI). The name is never looked up, so the request leaves for the approved address,
+    through the same egress guard as every request ZAP sends. The answer names the request and either the status line
+    the target sent or why none came; the summary carries it as the call's evidence."""
+    own = {"method": "GET", "url": origin(a) + "/", "to": address_port(a)}
+    deadline = time.monotonic() + REACH_SECONDS
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((a.address, a.port), timeout=REACH_SECONDS)
+        if a.scheme == "https":
+            sock.settimeout(time_left(deadline))
+            sock = tls_context().wrap_socket(sock, server_hostname=a.host.lower().strip("[]"))
+        conn = http.client.HTTPConnection(a.address, a.port, timeout=REACH_SECONDS)
+        conn.sock = sock
+        conn.putrequest("GET", "/", skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", host_header(a))
+        conn.putheader("User-Agent", USER_AGENT)
+        conn.putheader("Connection", "close")
+        conn.endheaders()
+        # The status line is read here, not by http.client, so a reply whose headers http.client would refuse still counts.
+        line = first_line(sock, deadline)
+    except (OSError, http.client.HTTPException) as exc:
+        own["no_response"] = no_reply(exc)
+        return own
+    finally:
+        if sock is not None:
+            sock.close()
+    if not OWN_STATUS.match(line):
+        own["no_response"] = "the reply does not begin with an HTTP status line" if line else "the connection closed with no reply"
+        return own
+    own["status_line"] = line.rstrip(b"\r").decode("ascii", "replace")[:200]
+    return own
+
+
+def stored_status(message: object) -> str:
+    head = message.get("responseHeader") if isinstance(message, dict) else None
+    return head.split("\n", 1)[0].rstrip("\r") if isinstance(head, str) else ""
+
+
+def history_type(message: object) -> int | None:
+    kind = message.get("type") if isinstance(message, dict) else None
+    return int(kind) if isinstance(kind, str) and re.fullmatch(r"[0-9]{1,9}", kind) else None
+
+
+def judge(message: object) -> str:
+    """One entry of ZAP's history for the origin, by kind. It is "positive", a reply the target sent, only when its type
+    is in SENT_TYPES, its status line carries a code from 100 to 599 and none of the phrases in MADE_UP, and its
+    timestamp is not zero. Otherwise it is "never_sent" (TYPE_TEMPORARY), "made_up_after_failure"
+    (TYPE_SPIDER_TEMPORARY), "made_up" (a phrase in MADE_UP, on any other type) or "unknown"."""
+    kind = history_type(message)
+    line = stored_status(message)
+    if kind == TYPE_TEMPORARY:
+        return "never_sent"
+    if kind == TYPE_SPIDER_TEMPORARY:
+        return "made_up_after_failure"
+    if any(phrase in line for phrase in MADE_UP):
+        return "made_up"
+    status = STORED_STATUS.fullmatch(line)
+    stamp = message.get("timestamp") if isinstance(message, dict) else None
+    sent_at = isinstance(stamp, str) and re.fullmatch(r"[0-9]{1,20}", stamp) is not None and int(stamp) > 0
+    if kind in SENT_TYPES.values() and status is not None and 100 <= int(status.group(1)) <= 599 and sent_at:
+        return "positive"
+    return "unknown"
+
+
+def messages(a: argparse.Namespace, zap: Zap, start: int, count: int) -> list[object]:
+    answer = zap.view("core", "messages", baseurl=origin(a), start=start, count=count)
+    page = answer.get("messages") if isinstance(answer, dict) else None
+    if not isinstance(page, list):
+        raise ScanError("ZAP's list of the origin's messages is not a list")
+    return page[:count]
+
+
+def window(a: argparse.Namespace, zap: Zap, start: int, count: int) -> list[object]:
+    """A page of the origin's messages. Each message comes with its bodies, so a page can be larger than MAX_REPORT
+    with no report near it; that page is read again one message at a time, and a message larger than MAX_REPORT by
+    itself stands as OVERSIZED, so the size of what the target sent never fails the scan."""
+    try:
+        return messages(a, zap, start, count)
+    except TooLarge:
+        pass
+    page: list[object] = []
+    for at in range(start, start + count):
+        try:
+            one = messages(a, zap, at, 1)
+        except TooLarge:
+            one = [OVERSIZED]
+        if not one:
+            break
+        page.extend(one)
+    return page
+
+
+def replies(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:
+    """The second positive check, at the end: the origin's messages, read a page at a time from 1, since ZAP's
+    core/messages counts from 1, and at most MAX_MESSAGES of them, must hold at least one positive reply. Every
+    other entry is counted by its kind, and an unknown one is named by its type and status line, so a shape ZAP has
+    not shown before is a number in the summary and fails nothing. An entry too large to read by itself is counted as
+    oversized and never judged."""
+    held: dict[str, object] = {"read": 0, **{k: 0 for k in KINDS}, "unknown_entries": []}
+    summary["history"] = held
+    read = 0
+    unknown: list[dict[str, str]] = []
+    while read < MAX_MESSAGES:
+        count = min(MESSAGE_PAGE, MAX_MESSAGES - read)
+        page = window(a, zap, 1 + read, count)
+        for message in page:
+            kind = "oversized" if message is OVERSIZED else judge(message)
+            held[kind] = int(str(held[kind])) + 1
+            if kind == "unknown" and len(unknown) < MAX_UNKNOWN:
+                given = message.get("type") if isinstance(message, dict) else None
+                unknown.append({"type": str(given)[:20], "status_line": stored_status(message)[:120]})
+            read += 1
+        held.update(read=read, unknown_entries=unknown)
+        if len(page) < count:
+            break
+    if held["positive"] == 0:
+        named = ", ".join(f"{k} {held[k]}" for k in KINDS[1:])
+        raise Unreached(f"{origin(a)} ({address_port(a)}): ZAP's history holds no reply the target sent ({read} read: {named}): "
+                        "the scan reached nothing; no report")
 
 
 def scope_regex(a: argparse.Namespace) -> str:
@@ -137,7 +370,7 @@ class Zap:
         with opener.open(req, timeout=timeout) as resp:
             body = resp.read(MAX_REPORT + 1)
         if len(body) > MAX_REPORT:
-            raise ScanError("ZAP's answer is larger than the report cap")
+            raise TooLarge("ZAP's answer is larger than the report cap")
         return body if kind == "other" else json.loads(body)
 
     def action(self, component: str, name: str, **params: object) -> object:
@@ -167,7 +400,8 @@ def wait_up(zap: Zap, proc: subprocess.Popen) -> None:
     raise ScanError(f"ZAP's API did not answer in {START_SECONDS} seconds")
 
 
-def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
+def scan(a: argparse.Namespace, zap: Zap, summary: dict[str, object]) -> None:
+    """The scan, with what it learns written into `summary` as it goes, so a scan that fails still says how far it got."""
     url = origin(a) + "/"
     # Protected mode: ZAP refuses anything that could harm a URL outside the context, and the context is this origin.
     zap.action("core", "setMode", mode="protect")
@@ -201,6 +435,7 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     stopped = progress < 100
     if stopped:
         zap.action("spider", "stop", scanId=scan_id)
+    summary.update(spider_progress=progress, spider_stopped_at_limit=stopped, rate=rate)
     deadline = time.monotonic() + PASSIVE_SECONDS
     left = -1
     while time.monotonic() < deadline:
@@ -208,10 +443,16 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
         if left == 0:
             break
         time.sleep(2)
-    seen = zap.view("core", "numberOfMessages", baseurl=origin(a)).get("numberOfMessages", "0")
-    if not str(seen).isdigit() or int(seen) == 0:
-        raise ScanError(f"{origin(a)} never answered; nothing to report")
-    return {"kind": "zap_baseline_summary", "spider_progress": progress, "spider_stopped_at_limit": stopped, "messages": int(seen), "passive_backlog": left, "rate": rate}
+    summary["passive_backlog"] = left
+    replies(a, zap, summary)
+
+
+def failed(exc: BaseException, summary: dict[str, object], log_path: str) -> None:
+    print(f"zap baseline: {str(exc)[:500]}", file=sys.stderr)
+    print(json.dumps(summary), file=sys.stderr)
+    with open(log_path, "rb") as fh:
+        fh.seek(max(0, os.path.getsize(log_path) - 2048))
+        sys.stderr.write(fh.read().decode("utf-8", "replace"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -221,6 +462,14 @@ def main(argv: list[str] | None = None) -> int:
     except ScanError as exc:
         print(exc, file=sys.stderr)
         return 2
+    # The first positive check comes before ZAP: a target that sends no HTTP response to the wrapper's own GET ends
+    # the run here, and ZAP never starts.
+    own = reach(a)
+    summary: dict[str, object] = {"kind": "zap_baseline_summary", "own_request": own}
+    if "status_line" not in own:
+        print(f"zap baseline: {unreached(a)}", file=sys.stderr)
+        print(json.dumps(summary), file=sys.stderr)
+        return 4
     work = tempfile.mkdtemp(prefix="zap-", dir="/tmp")
     home = os.path.join(work, "home")
     log_path = os.path.join(work, "zap.out")
@@ -240,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             wait_up(zap, proc)
-            summary = scan(a, zap)
+            scan(a, zap, summary)
             report = zap.call("other", "core", "jsonreport", timeout=120)
             doc = json.loads(report)
             if not isinstance(doc, dict) or doc.get("@programName") != "ZAP":
@@ -249,11 +498,14 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
             print(json.dumps(summary), file=sys.stderr)
             return 0
+        except Unreached as exc:
+            failed(exc, summary, log_path)
+            return 4
         except (ScanError, OSError, ValueError) as exc:
-            print(f"zap baseline: {str(exc)[:500]}", file=sys.stderr)
-            with open(log_path, "rb") as fh:
-                fh.seek(max(0, os.path.getsize(log_path) - 2048))
-                sys.stderr.write(fh.read().decode("utf-8", "replace"))
+            failed(exc, summary, log_path)
+            return 3
+        except Exception as exc:  # noqa: BLE001 - the own GET has reached the target, so every exit names it
+            failed(ScanError(f"an answer the wrapper did not expect ({type(exc).__name__}: {exc})"), summary, log_path)
             return 3
         finally:
             try:

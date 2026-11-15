@@ -2962,6 +2962,86 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
         assert phrase in note, phrase
 
 
+def _zap_module(monkeypatch, name: str):
+    """One of the ZAP image's two scripts, loaded with no bytecode written, since zap/ is hashed whole into the image."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    spec = importlib.util.spec_from_file_location(f"zap_{name}_for_limitations", ROOT / "zap" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_and_what_counts_as_reached(monkeypatch) -> None:
+    """A ZAP baseline scan that reached nothing exits 4, and Knight records it as a failed call whose
+    reason is the number alone, `tool exited with 4`, so one row says what exit 4 means. It names what counts as
+    reached, the wrapper's own GET answered and at least one reply ZAP's history marks as sent, whatever the status,
+    and says every other history entry is counted and named in the summary and fails nothing."""
+    from knight import run
+
+    gap, effect, closed = _row_with(_gap_rows(), "reaches nothing fails with exit 4")
+    wrapper = _zap_module(monkeypatch, "baseline")
+    # The reason an unwrapped tool's exit 4 gets is the number alone, as the row quotes it, and exit 4 is no docker exit.
+    assert run._exit_hint(4, None, {}, None, {}) == ("", "tool_exit")
+    assert 4 not in run.DOCKER_EXITS
+    assert 'result.reasons = [f"tool exited with {proc.returncode}{hint}"]' in (ROOT / "src" / "knight" / "run.py").read_text()
+    # Section 7 gives a failed call its failure word and its class, tool for every exit that is no docker exit, and
+    # never its reason, so exit 2, 3 and 4 read alike there.
+    assert "result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert """: failure ",\n                           _v(key[4], "name"), "; ", *_class(d), "."))""" in (ROOT / "src" / "knight" / "report.py").read_text()
+    assert "Exit 2 is an argument out of range, 3 a scan error, and 4 a scan that reached nothing." in " ".join(str(wrapper.__doc__).split())
+    assert "ZAP baseline" in gap and "number" in gap
+    for phrase in ("`tool exited with 4`", "failed call", "section 7", "exit 4 means the scan reached nothing, so there is no report",
+                   "exit 3 a scan error", "summary on standard error", "both", "`GET /`", "`Host`", "Server Name Indication (SNI)",
+                   "no certificate check", "ZAP never starts", "marks as sent", "history type `TYPE_SPIDER`", "100 to 599",
+                   "Any HTTP status counts as reached, 404, 500, 301 and 302 included", "counted and named", "never fails the scan",
+                   "goes silent", "run record", "chain entry", "failure tool_exit", "cannot tell", "a non-zero timestamp",
+                   "from its first entry", f"at most {wrapper.MAX_MESSAGES} entries", "the summary's `read`",
+                   f"Up to {wrapper.MAX_UNKNOWN} unknown entries", "the rest are counted"):
+        assert phrase in effect, phrase
+    assert (wrapper.MAX_MESSAGES, wrapper.MAX_UNKNOWN) == (500, 20)
+    # The sent types, the phrases ZAP makes up and the kinds the summary counts are the wrapper's own.
+    assert list(wrapper.SENT_TYPES) == ["TYPE_SPIDER"]
+    for made_up in wrapper.MADE_UP:
+        assert f"`{made_up}`" in effect, made_up
+    for kind in wrapper.KINDS[1:]:
+        assert f"`{kind}`" in effect, kind
+    # Any status counts for the wrapper's own GET and for a reply ZAP sent alike.
+    for code in (200, 301, 302, 404, 500):
+        assert wrapper.OWN_STATUS.match(f"HTTP/1.1 {code} Any".encode()), code
+        assert wrapper.judge({"type": "2", "timestamp": "1", "responseHeader": f"HTTP/1.1 {code} Any\r\n\r\n"}) == "positive", code
+    for entry, kind in (({"type": "0", "timestamp": "0", "responseHeader": "HTTP/1.0 0"}, "never_sent"),
+                        ({"type": "19", "timestamp": "1", "responseHeader": "HTTP/1.1 400 ZAP IO Error\r\n\r\n"}, "made_up_after_failure"),
+                        ({"type": "15", "timestamp": "1", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown"),
+                        ({"type": "2", "timestamp": "0", "responseHeader": "HTTP/1.1 200 OK\r\n\r\n"}, "unknown")):
+        assert wrapper.judge(entry) == kind, entry
+    # The closing change is named by what it does, never by a plan label a reader of the page cannot look up.
+    assert "F3" not in closed and "after the change that gives a killed tool's exit its own reason lands" in closed
+    assert "words" in closed and "exit 4" in closed
+
+
+def test_known_gaps_says_the_zap_image_add_on_check_passes_on_its_exit_code_alone_until_pull_request_219(monkeypatch, capsys) -> None:
+    """Z-empty-scan part 1: on main the build step that runs `harden.py check` passes on the command's exit
+    code alone and the check prints nothing when it passes, so it would pass if harden.py's entry point ever did nothing.
+    No such regression has happened: the check exits 1 on any problem. Pull request #219's build fix makes the step need
+    a positive line; when the step changes, this test fails and the row is closed."""
+    gap, effect, closed = _row_with(_gap_rows(), "passes on its exit code alone")
+    runs = [line for line in (ROOT / "zap" / "Dockerfile").read_text().splitlines() if line.startswith("RUN ")]
+    assert runs == ['RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip"]',
+                    'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check"]'], "the check step changed: say what it needs now, or close the row"
+    harden = _zap_module(monkeypatch, "harden")
+    monkeypatch.setattr(harden, "check", lambda: [])
+    assert harden.main(["harden.py", "check"]) == 0
+    assert capsys.readouterr() == ("", ""), "a passing check prints a line now: say so in the row, or close it"
+    monkeypatch.setattr(harden, "check", lambda: ["add-on spider-release-0.20.0.zap does not match its pinned SHA-256"])
+    assert harden.main(["harden.py", "check"]) == 1
+    assert "#219" in gap and "ZAP image" in gap
+    for phrase in ("`harden.py check`", "`zap/Dockerfile`", "exit code", "prints nothing", "did nothing", "has not happened",
+                   "add-on pins", "exits 1", "`tests/test_zap.py`"):
+        assert phrase in effect, phrase
+    assert "#219" in closed and "positive line" in closed
+
+
 def test_decisions_0016_notes_the_falco_family() -> None:
     """Decision 0016 carries a dated note of 2026-11-11 that the suite loads fifteen families,
     `falco` added, that its measurement reads a line built in the test with the parser alone, what a violation is, and

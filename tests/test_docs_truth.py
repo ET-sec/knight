@@ -292,3 +292,74 @@ def test_the_tool_pages_say_run_py_refuses_each_refused_field():
         assert found, f"no paragraph of docs/tools names {name} and its record field {field}"
         for page, text in found:
             assert clause in text, f"docs/tools/{page}: the paragraph on {name} does not say run.py refuses {field}"
+
+
+def test_the_zap_pages_say_a_baseline_that_reaches_nothing_fails_with_exit_4_and_what_counts_as_reached():
+    """docs/tools/web.md and zap/README.md say a baseline scan that reaches nothing fails with exit 4,
+    which Knight records with the reason `tool exited with 4`, that reached needs the wrapper's own GET answered and one
+    reply ZAP's history marks as sent, whatever its status, and that every other history entry is counted and named and
+    fails nothing. The words are held to the wrapper's own: its exit codes, its sent type and its kinds."""
+    wrapper = (ROOT / "zap" / "baseline.py").read_text()
+    assert 'SENT_TYPES = {"TYPE_SPIDER": 2}' in wrapper
+    assert 'KINDS = ("positive", "never_sent", "made_up_after_failure", "made_up", "unknown", "oversized")' in wrapper
+    assert "\nMAX_MESSAGES = 500\n" in wrapper and "\nMAX_UNKNOWN = 20  #" in wrapper
+    assert "Exit 2 is an argument out of range, 3 a scan error, and 4 a scan that reached nothing." in " ".join(wrapper.split())
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    zap = web.split("### ZAP", 1)[1].split("**What it records.**", 1)[0]
+    readme = (ROOT / "zap" / "README.md").read_text()
+    # The summary no longer counts messages, and a target that answers once and then nothing fails too.
+    assert "messages seen" not in zap and "A target that never answers fails the call." not in zap
+    # Read with its line breaks as spaces, since zap/README.md wraps its lines.
+    for page, text in (("docs/tools/web.md", " ".join(zap.split())), ("zap/README.md", " ".join(readme.split()))):
+        for phrase in ("reaches nothing fails with exit 4", "no report", "`tool exited with 4`", "failed call", "`GET /`",
+                       "HTTP status line", "marks as sent", "history type `TYPE_SPIDER`", "100 to 599",
+                       "Any status counts, 404, 500, 301 and 302 included", "counted and named", "never fails the scan",
+                       "Exit 3 is a scan error", "LIMITATIONS.md#known-gaps", "run record", "chain entry",
+                       "`failure tool_exit; class tool`", "cannot tell", "a non-zero timestamp", "from its first entry",
+                       "at most 500 entries", "the summary's `read`", "Up to 20 unknown entries", "the rest are counted"):
+            assert phrase in text, f"{page}: {phrase}"
+        for kind in ("never_sent", "made_up_after_failure", "made_up", "unknown", "oversized"):
+            assert f"`{kind}`" in text, f"{page}: {kind}"
+        assert "counted and never judged" in text, page
+    assert "ZAP never starts" in zap and "Server Name Indication (SNI)" in zap and "no certificate check" in zap
+    assert "the wrapper's own request and its answer" in zap and "the origin's history entries by kind" in zap
+
+
+def test_the_zap_rate_rule_pages_say_the_wrappers_own_get_is_sent_outside_it_and_before_zap_starts():
+    """Before ZAP starts, the baseline wrapper sends one `GET /` of its own, which ZAP's
+    rate rule cannot hold and which reaches the target even when ZAP will not take the rule. Every page that says the
+    rule holds ZAP's requests, or that nothing is scanned without it, says so too."""
+    wrapper = (ROOT / "zap" / "baseline.py").read_text()
+    # The own GET runs before ZAP starts, and scan() sets the rate rule on the running ZAP after it.
+    main = wrapper.split("\ndef main(", 1)[1]
+    assert main.index("own = reach(a)") < main.index("subprocess.Popen(cmd") < main.index("scan(a, zap, summary)")
+    assert "nothing was scanned" in wrapper.split("\ndef scan(", 1)[1].split("\ndef ", 1)[0]
+    safety = (ROOT / "docs" / "SAFETY.md").read_text()
+    row = next(line for line in safety.splitlines() if line.startswith("| `zap.baseline` |"))
+    capped = next(line for line in safety.splitlines() if line.startswith("- **Capped.**"))
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    rate = next(line for line in web.splitlines() if line.startswith("- A ZAP rate limit rule holds requests"))
+    docstring = " ".join(str(wrapper.split('"""', 2)[1]).split())
+    for where, text in (("docs/SAFETY.md zap.baseline row", row), ("docs/SAFETY.md Capped", capped),
+                        ("docs/tools/web.md rate rule", rate), ("zap/baseline.py docstring", docstring)):
+        for phrase in ("Before ZAP starts", "one `GET /` of its own" if where != "zap/baseline.py docstring" else "one GET / of its own",
+                       "outside ZAP's rate rule", "even when ZAP will not take the rule"):
+            assert phrase in text, f"{where}: {phrase}"
+
+
+def test_the_zap_readme_says_a_new_release_reads_the_history_types_and_the_made_up_phrases_again():
+    """zap/baseline.py judges ZAP's history by numbers and phrases copied from one ZAP
+    release, so zap/README.md's steps for a new release say to read them again from the new jar and add-ons and
+    update each copy and the file and class its comment names. Every name the step gives is one the wrapper sets."""
+    wrapper = (ROOT / "zap" / "baseline.py").read_text()
+    readme = (ROOT / "zap" / "README.md").read_text()
+    step = " ".join(readme.split("To move to a new ZAP release:", 1)[1].split("\n\n", 1)[0].split())
+    for name in ("TYPE_TEMPORARY", "TYPE_SPIDER_TEMPORARY", "SENT_TYPES", "MADE_UP"):
+        assert f"\n{name} = " in wrapper, name
+        assert f"`{name}`" in step, name
+    for phrase in ("read the constants of `HistoryReference` again from the new jar", "search the new jar and add-ons",
+                   "the phrases ZAP makes up", "the file and class each comment names",
+                   "test_the_history_types_the_baseline_judges_by_are_the_constants_of_the_jar_the_image_ships"):
+        assert phrase in step, phrase
+    tests = (ROOT / "tests" / "test_zap.py").read_text()
+    assert "def test_the_history_types_the_baseline_judges_by_are_the_constants_of_the_jar_the_image_ships(" in tests

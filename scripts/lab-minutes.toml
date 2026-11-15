@@ -42,5 +42,7 @@ install_seconds = 195
 "tests/test_dispatch.py" = 22.305
 "tests/test_plan.py" = 116.626
 "tests/test_tools.py" = 14.123
-"tests/test_zap.py" = 55.381
+# A PROJECTION, not a CI measurement: 55.381 s measured on run 43456971983 plus 45 s projected for the live test of
+# the baseline image on a closed and an open port (43.18 s measured locally); replaced after lab-2's first run.
+"tests/test_zap.py" = 100.381
 "tests/live/test_crash_points_live.py" = 103.213
