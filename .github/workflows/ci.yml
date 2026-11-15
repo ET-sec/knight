@@ -327,8 +327,9 @@ jobs:
   # floor of tests in scripts/ci-floor.toml between them (scripts/facts.py gate_errors holds this step and the if).
   # On a pull request, where every shard skips until the debut, the first step instead fails unless each shard's
   # result is exactly skipped, so a shard that ran and failed still fails it; the steps after it run on every event.
-  # After adding tests, change the floor number in scripts/ci-floor.toml and on this step's floor line, then run
-  # `python scripts/facts.py --check`; the step it prints on a mismatch is the reference.
+  # The train's last commit changes the floor number in scripts/ci-floor.toml and on this step's floor line from its
+  # folded suite, then runs `python scripts/facts.py --check` (pipeline rule 60); a single pull request leaves both
+  # alone. The step `--check` prints on a mismatch is the reference.
   policy:
     needs: [unit-1, unit-2, unit-3]
     if: always()

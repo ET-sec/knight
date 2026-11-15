@@ -536,8 +536,9 @@ GATE_EVENT_VARIABLE = "EVENT_NAME"
 GATE_PULL_REQUEST = "pull_request"
 GATE_PULL_REQUEST_NOTE = ("On a pull request every unit test shard is skipped: the unit tests run in the daily run on"
                           " main and on the developer's machine")
-# The floor lives in its own file, read by name, and the gate step's floor line must carry the same number; after adding
-# tests both change together, and the check prints the step it expects as the reference.
+# The floor lives in its own file, read by name, and the gate step's floor line must carry the same number; the last
+# commit of a merge changes both together from the whole suite's count (a single pull request leaves them alone), and
+# the check prints the step it expects as the reference.
 FLOOR_FILE = "scripts/ci-floor.toml"
 # The names the jobs policy needs may take. result_variable maps unit-1, unit_1 and Unit-1 to one variable, so only
 # these names keep one variable per shard, and the gate step reads each shard's result.
