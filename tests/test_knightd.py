@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
+import faulthandler
 import json
 import os
 import pwd
@@ -228,7 +229,7 @@ def unfinished_row() -> None:
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
-def test_a_signal_stops_knightd_with_0_and_keeps_its_queue(monkeypatch, signum):
+def test_a_signal_stops_knightd_with_0_and_keeps_its_queue(monkeypatch, capsys, tmp_path, signum):
     """A queued row keeps knightd from idling, so only the signal ends it. The test's own handler stands in for
     pytest's while knightd runs, so a signal that came after knightd had put it back would land there."""
     unfinished_row()
@@ -237,19 +238,32 @@ def test_a_signal_stops_knightd_with_0_and_keeps_its_queue(monkeypatch, signum):
     exits: list[int] = []
     monkeypatch.setattr(knightd, "_exit_now", exits.append)
     late: list[int] = []
-    pid_file = paths.home() / "run" / "knightd.pid"
     sent: list[int] = []
+    # The signal goes on an event, not after a fixed wait: serve() beats once a poll, before that poll's idle check, so
+    # by the third beat two idle checks have run past IDLE_SECONDS and a knightd that idles out never gets there. A
+    # fixed 0.5 s raced the loop: under load a knightd that idled out could still be signalled first, or one that
+    # did not could find the signal after knightd put the handler back (flakes.md).
+    beats: list[float] = []
+    third = threading.Event()
+    real_beat = knightd.Daemon.beat
+
+    def beat(self: knightd.Daemon, healthy: bool, now: float) -> None:
+        beats.append(now)
+        if len(beats) >= 3:
+            third.set()
+        real_beat(self, healthy, now)
+
+    monkeypatch.setattr(knightd.Daemon, "beat", beat)
+    # Set once knightd.main returns, so a knightd that idled out fails at once, not after the sender's 30 s.
+    over = threading.Event()
 
     def send() -> None:
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if pid_file.exists() and pid_file.read_text():
-                # Well past the idle time, so a knightd that idled out would already have returned.
-                time.sleep(0.5)
+        deadline = time.monotonic() + 30
+        while not over.is_set() and time.monotonic() < deadline:
+            if third.wait(0.05):
                 sent.append(signum)
                 os.kill(os.getpid(), signum)
                 return
-            time.sleep(0.01)
 
     def mine(n: int, _frame: object) -> None:
         late.append(n)
@@ -257,12 +271,26 @@ def test_a_signal_stops_knightd_with_0_and_keeps_its_queue(monkeypatch, signum):
     previous = signal.signal(signum, mine)
     try:
         sender = threading.Thread(target=send, name="signal-sender")
+        # A knightd that never stops would hang the run, and an outer timeout's SIGTERM meets knightd's own handler,
+        # so a bound ends the process after 120 s. It writes every thread's stack to stacks.txt in this test's tmp_path
+        # (under --basetemp), which outlives the process: pytest's capture would drop anything sent to fd 2.
+        stacks = (tmp_path / "stacks.txt").open("w")
         sender.start()
         try:
+            print(f"{signum!r}: any stacks below mean the 120 s bound fired while knightd.main ran", file=stacks, flush=True)
+            faulthandler.dump_traceback_later(120, exit=True, file=stacks)
             assert knightd.main([]) == 0
         finally:
+            faulthandler.cancel_dump_traceback_later()
+            stacks.close()
+            over.set()
             sender.join(30)
-        assert sent == [signum] and exits == [] and late == []
+        assert sent == [signum], f"knightd ended after {len(beats)} beats without the signal: it idled out"
+        assert exits == [] and late == []
+        # The signal could land while a knightd that ignored the queue was closing after it idled out, so the way out
+        # is read from what knightd said, not only from when the signal came.
+        err = capsys.readouterr().err
+        assert "a signal asked it to stop" in err and "idle for" not in err, err
         assert signal.getsignal(signum) is mine
     finally:
         signal.signal(signum, previous)

@@ -487,10 +487,11 @@ def test_a_renewal_that_raises_out_of_the_renewer_revokes(home, monkeypatch):
         raise RuntimeError("unexpected")
 
     monkeypatch.setattr(c, "renew", boom)
-    import time
 
     with credential.Renewer(c, every=timedelta(seconds=0.02)) as r:
-        time.sleep(0.2)
+        # A join with a deadline, not a fixed 0.2 s: under load the renewer's thread may not have reached its first
+        # tick and revoked in 0.2 s (flakes.md), as the timer row c756d36a fixed.
+        r._thread.join(30)
         assert not r._thread.is_alive()
     assert "unexpected" in c.revoked_reason
 
