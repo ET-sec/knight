@@ -812,6 +812,59 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
     return allowed, refused, unchecked
 
 
+def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:
+    """The lines beneath a call's status when its daemon did not confirm its containers were removed: the record's
+    `cleanup` text, cleaned through t(), then the two commands that clear what may still run. A call that finished
+    otherwise says nothing of it on the terminal, though section 9 of its report does. A batch hands back osint.Result
+    for a lookup, which carries no `cleanup`, so a lookup gets no line here."""
+    cleanup = getattr(result, "cleanup", None)
+    if not cleanup:
+        return []
+    engagement = shlex.quote(str(result.call.get("engagement", "")))
+    return [f"the call finished, but its daemon did not confirm its containers were removed: {t(cleanup)}",
+            f"a container of this call may still run; once this command has ended, knight reconcile {t(engagement)} removes "
+            f"it, or knight halt {t(engagement)} --reason 'a call may still run' stops the engagement and kills it"]
+
+
+def _earlier_left_lines(result: run.Result | osint.Result, chains: dict[str, list[dict[str, Any]] | None] | None = None) -> list[str]:
+    """One line for each earlier call on this call's daemon whose start is still open because its daemon did not
+    confirm its containers were removed (`unstopped`), named by its chain entry. It is information only: it refuses
+    nothing and changes no status, exit or record. It reads the verified chain (audit.entries), and a chain that does
+    not verify gives no line, so a finished call is never turned into a traceback by the line beneath it.
+
+    The call's own entry is the one that names its record; a call recorded with no daemon (refused before it asked
+    one) gets no line, and a call still running has no `call` entry yet, so it is never named."""
+    if not isinstance(result, run.Result) or result.record is None:
+        return []
+    engagement = str(result.call.get("engagement", ""))
+    # A batch passes one dict for all its rows, so each engagement's chain is read and verified once per batch, not once
+    # per row. None stands for a chain that did not verify.
+    chains = {} if chains is None else chains
+    if engagement not in chains:
+        try:
+            chains[engagement] = audit.entries(engagement)
+        except (OSError, ValueError, audit.AuditError):
+            chains[engagement] = None
+    entries = chains[engagement]
+    if entries is None:
+        return []
+    calls = [e for e in entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
+    mine = next((e for e in reversed(calls) if e["data"].get("record") == result.record.name), None)
+    if mine is None:
+        return []
+    daemon, seq = mine["data"].get("daemon"), mine["seq"]
+    if not isinstance(daemon, dict) or not isinstance(daemon.get("id"), str):
+        return []
+    still_open = {e.get("seq") for e in audit.open_starts(entries)}
+    quoted = shlex.quote(engagement)
+    return [f"an earlier call at audit chain entry {e['seq']} left a container on this call's daemon whose removal was not confirmed; "
+            f"knight reconcile {t(quoted)} removes it once no process holds that call, or knight halt {t(quoted)} --reason 'a call may still run' kills it"
+            for e in calls
+            if e["seq"] < seq and e["data"].get("unstopped") is True and type(e["data"].get("start_entry")) is int
+            and e["data"]["start_entry"] in still_open
+            and isinstance(e["data"].get("daemon"), dict) and e["data"]["daemon"].get("id") == daemon["id"]]
+
+
 def _run(args: argparse.Namespace) -> int:
     if getattr(args, "detach", False):
         return _detach(args)
@@ -847,8 +900,11 @@ def _run(args: argparse.Namespace) -> int:
             # A replay call reads its finding through a reader unlocked here, before the first call: the run never asks.
             reader=run.replay_reader(calls, str(verified.get("engagement", ""))),
         )
+        chains: dict[str, list[dict[str, Any]] | None] = {}
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
+            for line in [*_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
+                print(f"       {line}")
         counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
         infra = sum(r.status == "refused" and r.failure_class in failure.INFRASTRUCTURE for r in results)
@@ -887,6 +943,8 @@ def _run(args: argparse.Namespace) -> int:
     print(result.status)
     for reason in result.reasons:
         print(f"  - {t(reason)}")
+    for line in [*_cleanup_lines(result), *_earlier_left_lines(result)]:
+        print(f"  - {line}")
     if result.evidence_sha256:
         print(f"evidence: {result.evidence_sha256}")
     if result.assets is not None:

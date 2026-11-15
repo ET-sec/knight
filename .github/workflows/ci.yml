@@ -323,6 +323,7 @@ jobs:
           tests/test_tool_attach_edges.py
           tests/test_tools.py
           tests/test_trust.py
+          tests/test_unstopped_line.py
           tests/test_verify.py
           tests/test_witness.py
           tests/test_workflow_guard.py

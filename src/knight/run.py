@@ -335,6 +335,9 @@ class Result:
     # Set only when the caller's `held` callback said stop before the call's first chain write (execute): nothing
     # recorded the call, and the dispatcher hands it back to the caller not run.
     held_back: bool = False
+    # Why the call's daemon did not confirm its containers were removed, as the record's `cleanup` says it, for the
+    # terminal to print beneath the status (write_record sets it). The record and the chain entry carry it already.
+    cleanup: str | None = None
 
 
 def knight_home() -> Path:
@@ -646,6 +649,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **extra,
     }
     path, record_sha256 = records.write_run_record(result.call["engagement"], result.call["run_id"], record_name(stamp, result.call["tool"], result.status), (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    result.cleanup = extra.get("cleanup") or None
     try:
         _record_call(result, extra, path, record_sha256)
     except audit.AuditError as exc:
