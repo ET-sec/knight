@@ -583,6 +583,38 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     assert "stale" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("tier, warned", [("sanitized", 1), ("both", 1), ("full", 0)])
+def test_render_warns_on_stderr_when_it_writes_the_sanitized_tier(home, tmp_path, signed, capsys, tier, warned):
+    """Until row X-sanitized-tier closes, the sanitized tier can still print target values that lint does not catch,
+    so the render command says so on standard error, once, whenever it writes that tier, and never for the full tier.
+    Standard output and the files it writes hold no part of the warning."""
+    verified_csp()
+    path, pub = signed
+    out = tmp_path / "out"
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--tier", tier, "-o", str(out)]) == 0
+    shown = capsys.readouterr()
+    assert shown.err.splitlines().count(cli.SANITIZED_WARNING) == warned
+    assert shown.err.count("do not forward") == warned
+    assert "do not forward" not in shown.out and "LIMITATIONS" not in shown.out
+    written = sorted(out.iterdir())
+    assert len(written) == (2 if tier == "both" else 1)
+    assert [line.startswith("wrote the ") for line in shown.out.splitlines()] == [True] * len(written)
+    assert all(b"do not forward" not in p.read_bytes() for p in written)
+
+
+def test_the_sanitized_warning_names_the_known_gaps_row_that_says_so():
+    (name,) = re.findall(r'the LIMITATIONS row "([^"]+)"', cli.SANITIZED_WARNING)
+    gaps = (ROOT / "LIMITATIONS.md").read_text().split("## Known gaps", 1)[1].split("\n## ", 1)[0]
+    (row,) = [line for line in gaps.splitlines() if line.startswith(f"| {name} |")]
+    for phrase in ("`knight report lint` does not catch", "query values", "parameter names", "excerpts and attacks",
+                   "owner names", "run record", "OSINT record", "the owner name the operator writes in the signed scope",
+                   "must not be forwarded outside the engagement", "row X-sanitized-tier"):
+        assert phrase in row, phrase
+    # The line itself names the same two kinds the row added last: the OSINT records and the owner the scope attests.
+    assert "OSINT records" in cli.SANITIZED_WARNING and "the owner name attested in the signed scope" in cli.SANITIZED_WARNING
+    assert row.rstrip(" |").rsplit(" | ", 1)[1].startswith("Row X-sanitized-tier")
+
+
 def test_the_report_states_its_head_and_that_it_is_not_anchored(home, signed):
     first = scan()
     scan("z2")
@@ -1121,6 +1153,47 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
         assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--signed"]) == 0
 
 
+def test_sign_warns_on_stderr_once_that_the_sanitized_tier_it_signs_is_not_yet_safe_to_forward(home, tmp_path, keys, signed, capsys):
+    """Until row X-sanitized-tier closes, knight report sign says what render says, once on standard error, since it
+    always signs a sanitized tier (--sanitized is required). Standard output, the tiers and both signature files hold
+    no part of the warning."""
+    path, pub = signed
+    verified_csp()
+    full, clean = render_both(path, pub, tmp_path / "out")
+    capsys.readouterr()
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    shown = capsys.readouterr()
+    assert shown.err.splitlines().count(cli.SANITIZED_WARNING) == 1
+    assert shown.err.count("do not forward") == 1
+    assert "do not forward" not in shown.out and "LIMITATIONS" not in shown.out
+    assert shown.out.splitlines()[-1].startswith("both tiers signed with the key file; ")
+    assert all(b"do not forward" not in p.read_bytes() for p in (full, clean, sig_of(full), sig_of(clean)))
+
+
+def test_the_sign_warning_moves_no_signed_byte(home, tmp_path, keys, signed, capsys, monkeypatch):
+    """The command signs exactly what report.sign signs when called as the command called it before the warning: the
+    same statement, entry data and signature file bytes, with the clock held so the two signs share one time."""
+    path, pub = signed
+    verified_csp()
+    full, clean = render_both(path, pub, tmp_path / "out")
+    alone = tmp_path / "alone"
+    alone.mkdir(mode=0o700)
+    pair = []
+    for tier in (full, clean):
+        copy = alone / tier.name
+        copy.write_bytes(tier.read_bytes())
+        copy.chmod(0o600)
+        pair.append(copy)
+    monkeypatch.setattr(audit, "_now", lambda: "2026-11-15T09:00:00.000000Z")
+    report = importlib.import_module("knight.report")
+    report.sign(ENGAGEMENT, pair[0], pair[1], notes=NOTES, scope=path, key=keys[0], pub=pub, passkey_signer=None, show=lambda line: None)
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    direct, command = signatures()
+    assert command["data"] == direct["data"]
+    assert sig_of(full).read_bytes() == sig_of(pair[0]).read_bytes() and sig_of(clean).read_bytes() == sig_of(pair[1]).read_bytes()
+    assert json.loads(sig_of(clean).read_text())["statement"] == command["data"]["statement"]
+
+
 def test_the_tripwire_refuses_a_path_under_a_folder_it_watches(tmp_path):
     # Pipeline rule 32: tests/realknight.py refuses an operation on a watched path before it happens, lets every other
     # path through, and stands aside once its block ends. The real roots it watches are the anchor's and the real homes'.
@@ -1476,15 +1549,19 @@ def test_sign_refuses_a_report_that_does_not_lint(home, tmp_path, keys, signed, 
     edited.write_bytes(full.read_bytes() + b"\n- an added line\n")
     capsys.readouterr()
     assert cli.main(sign_args(path, keys, edited, clean)) == 2
-    assert "does not lint" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "does not lint" in err and cli.SANITIZED_WARNING not in err
     # The tiers given the wrong way round are refused too.
     assert cli.main(sign_args(path, keys, clean, full)) == 2
-    assert "is a sanitized report" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "is a sanitized report" in err and cli.SANITIZED_WARNING not in err
     # Two tiers pinned at different heads are not one report.
     scan("z2")
     later, _clean = render_both(path, pub, tmp_path / "later")
+    capsys.readouterr()
     assert cli.main(sign_args(path, keys, later, clean)) == 2
-    assert "pinned at different" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "pinned at different" in err and cli.SANITIZED_WARNING not in err
     assert signatures() == [] and not any(p.name.endswith(".sig.json") for p in tmp_path.rglob("*"))
 
 

@@ -2607,6 +2607,14 @@ def _findings_reject_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Printed on standard error once each time render writes the sanitized tier and each time sign signs one, until row
+# X-sanitized-tier closes. It goes to no file and to no line of standard output, so no golden and no signed byte changes.
+SANITIZED_WARNING = ("knight: the sanitized tier is known to print some target values (web query values, parameter names, "
+                     "excerpts, registry owner names, the owner name attested in the signed scope, paths from run records, "
+                     "values from OSINT records); do not forward it until the LIMITATIONS row "
+                     "\"The sanitized tier still prints some target values\" is closed")
+
+
 def _report_render(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     notes_file = report.load_notes(Path(args.notes))
@@ -2620,6 +2628,8 @@ def _report_render(args: argparse.Namespace) -> int:
         shown = Path(args.out) / kept.name if args.out else kept
         print(f"wrote the {tier} report at audit chain entry {model.head['seq']} to {t(shown)}, SHA-256 {entry['data']['sha256']}; "
               f"recorded as audit chain entry {entry['seq']}")
+        if tier == "sanitized":
+            print(SANITIZED_WARNING, file=sys.stderr)
     return 0
 
 
@@ -2736,6 +2746,8 @@ def _report_sign(args: argparse.Namespace) -> int:
     print(f"both tiers signed with {by}; recorded as audit chain entry {entry['seq']}; wrote {', '.join(t(p) for p in written)}")
     if signer.get("counter_warning"):
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    # --sanitized is required, so every sign signs a sanitized tier and says so after the signature is recorded.
+    print(SANITIZED_WARNING, file=sys.stderr)
     return 0
 
 

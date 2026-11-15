@@ -68,6 +68,8 @@ A handle's digits are the ones `loot.handle` gives under the engagement's own ke
 
 The sanitized tier is a smaller copy for wider sharing, and the owner decides who receives it. Its free text is replaced where it matches a value the model holds, on a line or among the target side values the chain holds up to the head (each call's target and resolved address, each proof's entry and name, each OSINT query's subject, each lane stop's target and the scope's entries), and then wherever it reads as an address or a dotted host name. A path or other value Knight never parsed out of the target's output, and that has no host's shape, stays as written; lint rule 7 below checks for the values the model holds and for any address or host name left as text. M3 has no per item client approval of what the sanitized tier keeps.
 
+**Not yet safe to forward.** The sanitized tier is known to print some target values that lint does not catch, so a sanitized report must not be forwarded outside the engagement until row X-sanitized-tier closes; see the LIMITATIONS row "The sanitized tier still prints some target values" ([LIMITATIONS.md](../LIMITATIONS.md)). `knight report render` says so on standard error each time it writes the sanitized tier, and `knight report sign` each time it signs one.
+
 Tests: `test_the_sanitized_tier_holds_no_host_address_path_or_session_value`, `test_a_loot_handle_becomes_its_kind_only`, `test_one_host_gets_one_handle_per_engagement_and_another_in_the_next`, `test_both_tiers_share_claim_ids`.
 
 ## What each section holds
