@@ -65,8 +65,10 @@ A tool's guard drops all traffic and exits GUARD_GRACE_SECONDS
 
 `entry_data` builds the entry: the fields a start always held (`run_id`,
 `lane`, `tool`, `plan`, `daemon`), the call's `target` and the `address`
-its guard opened, the hard `deadline`, a `claim` for a planned call and a
-`spend` for an approved one. Every reader reads both shapes for ever (decision.claims,
+its guard opened, the hard `deadline`, a `claim` for a planned call, a
+`spend` for an approved one, and the `source` its backend handed the
+commit: the address the guard gives the tool, or null with a fixed reason
+(container.Commit). Every reader reads both shapes for ever (decision.claims,
 approval.spends), so an older chain keeps its meaning.
 """
 
@@ -329,6 +331,7 @@ def entry_data(
     deadline: datetime | None = None,
     anchor_admin: bool = False,
     anchor_sha256: str | None = None,
+    source: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
@@ -338,7 +341,9 @@ def entry_data(
     `deadline` is the call's hard deadline (`hard_deadline`), recorded in UTC as its containers' label carries it.
     `anchor_admin` is true when the root-owned anchor's admin mode was on as the call was checked (decision B10), and
     only then is it recorded, so each call that ran under the waiver says so and every other entry keeps its shape.
-    `anchor_sha256` then names the exact anchor the waiver came from.
+    `anchor_sha256` then names the exact anchor the waiver came from. `source`, when the backend handed one, is
+    recorded as `{address, reason}`: the address the call's guard gives the tool as its daemon reports it, or null and
+    the fixed words that say why there is none (container.Commit); a call handed none keeps the entry's older shape.
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -359,4 +364,6 @@ def entry_data(
     if anchor_admin:
         data["anchor_admin"] = True
         data["anchor_sha256"] = anchor_sha256
+    if source is not None:
+        data["source"] = {"address": source.get("address"), "reason": source.get("reason")}
     return data

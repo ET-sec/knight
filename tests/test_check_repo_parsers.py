@@ -7,7 +7,8 @@ registered tool parser, when a profile names a parser that is not a registered o
 its lane's kind: osint for profiles/osint/, tool for every other lane, and when a tool
 parser's record field is in neither or both of run.ROUTED_FIELDS and run.REFUSED_FIELDS,
 or either table names a field no tool parser has, and when a profile names a tool parser
-whose record field is not in run.ROUTED_FIELDS.
+whose record field is not in run.ROUTED_FIELDS. A profile in any lane naming a sensor
+parser fails in the words profile.validate uses.
 """
 
 import dataclasses
@@ -169,6 +170,15 @@ def test_a_profile_naming_a_parser_of_the_other_kind_fails(tree):
         "profiles/osint/planted.yaml: parser 'nmap_xml_v1' is not a registered osint parser",
         "profiles/scout/planted.yaml: parser 'crtsh_json_v1' is not a registered tool parser",
     ]
+
+
+# Failed before its fix: falco_json_v1 had kind tool, so a tracked
+# profile outside profiles/osint/ could name it, and one under it was refused in other words than profile.validate's.
+def test_a_tracked_profile_naming_the_sensor_parser_fails_in_any_lane(tree):
+    profiles = {f"profiles/{lane}/planted.yaml": "tool: planted\nparser: falco_json_v1\n" for lane in ("osint", "scout", "web")}
+    mod = tree(CORPUS | profiles)
+    said = "its parser is a sensor parser, which reads a sensor's output, and no tool profile may name one"
+    assert check(mod) == [f"profiles/{lane}/planted.yaml: {said}" for lane in ("osint", "scout", "web")]
 
 
 # Each test below failed before its fix: check_parsers read no parser from the catalog's osint maps.

@@ -15,17 +15,18 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # Each test below failed before its fix.
 
 
-def test_the_registry_names_the_seven_tool_parsers_and_their_record_fields():
+def test_the_registry_names_the_tool_parsers_and_their_record_fields():
     from knight import parsers
 
-    fields = {name: parsers.REGISTRY[name].record_field for name in _named("tool")}
+    fields = {name: parsers.REGISTRY[name].record_field for name in _named("tool") + _named("sensor")}
     assert fields == {
         "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
+        "falco_json_v1": "alerts_seen",
     }
     entries = parsers.REGISTRY.items()
-    assert all(e.kind in ("tool", "osint") and e.name == n for n, e in entries)
+    assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
     assert parsers.REGISTRY["nmap_xml_v1"].family == "banners" and parsers.REGISTRY["scrapling_crawl_v1"].family == "pages"
     assert parsers.REGISTRY["nmap_xml_v1"].function is parse.nmap_xml_v1
 
@@ -150,6 +151,8 @@ OUTPUTS = {
     "zap_websocket_v1": [
         p.read_bytes() for p in sorted((FIXTURES / "websocket").glob("*.json"))
     ],
+    # Every Falco fixture: lab-scan.jsonl leaves both addresses None on its last line, hostile.jsonl the rule and the output.
+    "falco_json_v1": [p.read_bytes() for p in sorted((FIXTURES / "falco").glob("*.jsonl"))],
 }
 
 
@@ -158,7 +161,7 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
     # call (map risk 2), so every nullable field is seen both empty and set, and every other field is never None.
     from knight import parsers
 
-    assert sorted(OUTPUTS) == sorted(name for name, entry in parsers.REGISTRY.items() if entry.kind == "tool")
+    assert sorted(OUTPUTS) == sorted(name for name, entry in parsers.REGISTRY.items() if entry.kind in ("tool", "sensor"))
     for name, outputs in OUTPUTS.items():
         records = [r for data in outputs for r in parsers.parse(name, data)]
         assert records, name
@@ -171,6 +174,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
+        "falco_json_v1": "alerts_seen",
     }
 
 
@@ -201,9 +205,25 @@ def test_the_registry_names_the_five_osint_parsers_with_kind_osint():
         assert (entry.name, entry.kind, entry.record_field) == (name, "osint", "facts")
         assert entry.function is getattr(osint_parse, name)
     assert _named("osint") == sorted(OSINT_NAMES)
-    # The tool parsers are still exactly the ones parse.py names, and its own tables hold no OSINT name.
-    assert _named("tool") == sorted(parse.PARSERS)
+    # The tool and sensor parsers are still exactly the ones parse.py names, and its own tables hold no OSINT name.
+    assert sorted(_named("tool") + _named("sensor")) == sorted(parse.PARSERS)
     assert not set(OSINT_NAMES) & (set(parse.PARSERS) | set(parse.RECORD_FIELD))
+
+
+def test_the_falco_parser_is_registered_with_kind_sensor_and_the_joust_still_runs_it():
+    # Failed before its fix: falco_json_v1 had kind tool, beside the
+    # parsers that read a tool's output. It reads a sensor's, and only `knight joust ingest` runs it.
+    from knight import joust, parsers, sandbox
+
+    entry = parsers.get(joust.PARSER)
+    assert (entry.name, entry.kind, entry.family) == ("falco_json_v1", "sensor", "falco")
+    assert _named("sensor") == ["falco_json_v1"]
+    assert {entry.kind for entry in parsers.REGISTRY.values()} == {"tool", "osint", "sensor"}
+    # The Joust's path: parsers.get, then sandbox.parse, which reads it through parsers.parse where no backend exists
+    # and in a child that imports it by its module and name where one does.
+    data = (FIXTURES / "falco" / "lab-scan.jsonl").read_bytes()
+    assert sandbox.spec(entry) == "knight.parse:falco_json_v1"
+    assert sandbox.parse(entry, data) == parsers.parse(joust.PARSER, data) == parse.falco_json_v1(data) != []
 
 
 def test_a_tool_parse_call_refuses_an_osint_name():
@@ -219,10 +239,23 @@ def test_a_tool_parse_call_refuses_an_osint_name():
             parse.parse(name, b"")
 
 
+def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_kind():
+    # The refusal names the parser's kind since the sensor kind was added, and
+    # no test called parsers.facts with a parser that reads bytes.
+    from knight import osint_parse, parsers
+
+    red = osint_parse.Redactor(KEY, "redact")
+    names = [(name, kind) for kind in ("tool", "sensor") for name in _named(kind)]
+    assert ("nmap_xml_v1", "tool") in names and ("falco_json_v1", "sensor") in names
+    for name, kind in names:
+        with pytest.raises(parse.ParseError, match=f"^{name} is a {kind} parser; parse reads it$"):
+            parsers.facts(name, {"question": b""}, "example.com", "domain", [], red)
+
+
 # --- Each parser's injection corpus family ----------------------
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then playwright_har_v1,
-# then zap_websocket_v1.
+# then zap_websocket_v1, then falco_json_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -238,6 +271,7 @@ FAMILIES = {
     "shodan_host_v1": "hosts",
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
+    "falco_json_v1": "falco",
 }
 
 
@@ -309,13 +343,17 @@ def test_no_profile_names_a_fixture_only_parser():
 # as assets. scripts/check_repo.py check_parsers holds the same rule, but only where Knight imports, so this test holds
 # it as a unit test too.
 def test_every_record_field_is_routed_or_refused():
-    from knight import run
+    from knight import parsers, run
 
-    fields = set(parse.RECORD_FIELD.values())
+    # A sensor parser's records go to joust, never to a branch of run.py, so only tool parsers' fields are held here,
+    # as check_parsers holds them; a sensor parser's field is in neither table.
+    fields = {f for name, f in parse.RECORD_FIELD.items() if parsers.REGISTRY[name].kind == "tool"}
+    sensed = {f for name, f in parse.RECORD_FIELD.items() if parsers.REGISTRY[name].kind == "sensor"}
     routed, refused = run.ROUTED_FIELDS, run.REFUSED_FIELDS
     assert len(set(routed)) == len(routed) and len(set(refused)) == len(refused)
     assert not set(routed) & set(refused)
     assert set(routed) | set(refused) == fields
+    assert sensed == {"alerts_seen"} and not sensed & (set(routed) | set(refused))
     # The two fields no profile feeds yet stay refused until M3b part 7 (exchanges) and part 10 (frames) route them.
     assert set(refused) == {"exchanges", "frames"}
 

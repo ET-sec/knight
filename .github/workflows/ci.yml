@@ -274,6 +274,7 @@ jobs:
           tests/test_callback.py
           tests/test_check_images_arch.py
           tests/test_check_quickstart.py
+          tests/test_check_repo_attack.py
           tests/test_check_repo_authorization.py
           tests/test_check_repo_knightd.py
           tests/test_check_repo_parsers.py
@@ -294,6 +295,10 @@ jobs:
           tests/test_graph.py
           tests/test_guard.py
           tests/test_home.py
+          tests/test_joust_blind.py
+          tests/test_joust_cli.py
+          tests/test_joust_match.py
+          tests/test_joust_parse.py
           tests/test_knightd.py
           tests/test_knightd_approval.py
           tests/test_knightd_crash.py

@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ import dockerinfo
 import fakebackend
 from knight import authorize, binding, container, daemons, frames, guard, images, observe, profile, wire
 from knight import broker as kbroker
+from knight import commit as kcommit
 from test_observe import inflight_writes
 
 REAL_RUN = subprocess.run
@@ -48,10 +50,13 @@ NAME = "knight-contract"
 
 class Switch:
     """What a contract test can make go wrong on either backend. Called, it hangs the tool; `kill_unconfirmed` makes the
-    kill at the timeout time out with the container still listed, and `remove_fails(why)` makes the guard's removal fail."""
+    kill at the timeout time out with the container still listed, `remove_fails(why)` makes the guard's removal fail,
+    and `source_unread(why)` makes the read of the guard's own address fail with `why`. `source_limits()` lists the
+    time limit each read of a guard's own address was given."""
 
-    def __init__(self, hang, kill_unconfirmed, remove_fails):
-        self._hang, self.kill_unconfirmed, self.remove_fails = hang, kill_unconfirmed, remove_fails
+    def __init__(self, hang, kill_unconfirmed, remove_fails, source_unread, source_limits):
+        self._hang, self.kill_unconfirmed, self.remove_fails, self.source_unread = hang, kill_unconfirmed, remove_fails, source_unread
+        self.source_limits = source_limits
 
     def __call__(self):
         self._hang()
@@ -77,8 +82,11 @@ def backend(request, monkeypatch):
         def remove_fails(why):
             fake.remove_fails = why
 
-        return fake, fake.events, Switch(hang_fake, kill_unconfirmed, remove_fails)
-    log, hung, broken = [], [], {}
+        def source_unread(why):
+            fake.source_unread = why
+
+        return fake, fake.events, Switch(hang_fake, kill_unconfirmed, remove_fails, source_unread, lambda: [s for r in fake.runs for s in r.source_limits])
+    log, hung, broken, limits = [], [], {}, []
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     # The guard's name is guard.start's third argument, whatever keywords it grows.
     monkeypatch.setattr(guard, "start", lambda *a, **k: log.append(("start", a[2])) or a[2])
@@ -89,6 +97,21 @@ def backend(request, monkeypatch):
             raise guard.GuardError(f"egress guard {name} may not have been removed: {broken['remove']}")
 
     monkeypatch.setattr(guard, "stop", stop)
+
+    def source(name, network, toward, *, daemon, seconds=guard.SOURCE_SECONDS):
+        # The guard's own address on the call's network, as its daemon reports it (guard.source_address), or why not.
+        # Asked of this call's guard on this call's network; an IPv4 address carried in IPv6 is of family 4, as the
+        # guard opens it. Docker._source turns any Exception into a null address, which would swallow an
+        # assert here, so a wrong guard or network fails the test outright.
+        if network != GUARDED.network or name != f"{NAME}-guard":
+            pytest.fail(f"guard.source_address was asked of {name!r} on {network!r}")
+        limits.append(seconds)
+        if "source" in broken:
+            raise broken["source"] if isinstance(broken["source"], Exception) else guard.GuardError(broken["source"])
+        opened = ipaddress.ip_address(toward)
+        return fakebackend.SOURCE_ADDRESSES[4 if opened.version == 4 or getattr(opened, "ipv4_mapped", None) else 6]
+
+    monkeypatch.setattr(guard, "source_address", source, raising=False)
 
     def capture(cmd, name, timeout, **_):
         log.append(("start", name))
@@ -113,7 +136,8 @@ def backend(request, monkeypatch):
     monkeypatch.setattr(container, "_capture", capture)
     monkeypatch.setattr(container.subprocess, "run", kill)
     monkeypatch.setattr(subprocess, "Popen", popen)
-    switch = Switch(lambda: hung.append(True), lambda: broken.update(kill=True), lambda why: broken.update(remove=why))
+    switch = Switch(lambda: hung.append(True), lambda: broken.update(kill=True), lambda why: broken.update(remove=why), lambda why: broken.update(source=why),
+                    lambda: list(limits))
     return container.Docker(daemons.lanes()), log, switch
 
 
@@ -155,7 +179,7 @@ def test_the_fake_and_docker_call_commit_between_the_second_stop_check_and_the_t
         log.append(("asked", guard_up))
         return "drill stop" if case == "stopped" and guard_up else None
 
-    def commit():
+    def commit(**_):
         log.append(("commit",))
         return "the chain refused the commit" if case == "refuses" else None
 
@@ -190,7 +214,7 @@ def test_both_backends_ask_the_stop_once_more_after_the_commit(backend, stop_aft
         log.append(("asked", guard_up))
         return "drill stop" if stop_after and commits else None
 
-    def commit():
+    def commit(**_):
         log.append(("commit",))
         commits.append(True)
         return None
@@ -204,6 +228,104 @@ def test_both_backends_ask_the_stop_once_more_after_the_commit(backend, stop_aft
     else:
         assert log == full
         assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
+
+
+# --- The commit is handed the source address its guard gives the tool -----------------
+# The tests below failed before their fix: neither backend handed `commit` anything.
+
+
+@pytest.mark.parametrize("unread", [None, "the guard's own address could not be read: docker inspect exited with 1"])
+def test_both_backends_hand_the_commit_the_guards_source_address(backend, unread):
+    # The tool runs in its guard's network namespace, so every packet it sends carries the guard's address, which the
+    # commit records for the Joust to match a sensor's alert by. An address its daemon does not give is handed as None
+    # with the guard's fixed reason, and the call goes on as it would: a missing source never stops a call.
+    box, log, switch = backend
+    if unread is not None:
+        switch.source_unread(unread)
+    handed = []
+
+    def commit(**kw):
+        handed.append(kw)
+        log.append(("commit",))
+        return None
+
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda guard_up: None, commit=commit)
+    assert handed == [{"source": {"address": None if unread else fakebackend.SOURCE_ADDRESSES[4], "reason": unread}}]
+    assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
+    assert log[-3:] == [("commit",), ("start", NAME), ("remove", f"{NAME}-guard")]
+
+
+def test_both_backends_hand_the_commit_the_guards_address_in_the_family_it_opened(backend):
+    box, _, _ = backend
+    handed = []
+    six = replace(GUARDED, allowed="fd00:db8::2")
+    box.run(PROF, ["nmap", "-6", "-sT", "fd00:db8::2"], "knight-nmap:test", six, name=NAME, commit=lambda **kw: handed.append(kw))
+    assert handed == [{"source": {"address": fakebackend.SOURCE_ADDRESSES[6], "reason": None}}]
+
+
+def test_both_backends_cut_the_read_of_the_guards_address_by_the_calls_budget(backend):
+    # The read runs before the commit, so it spends the call's budget before its commit like every
+    # docker command of the guard's start. Its limit is SOURCE_SECONDS or half of what the budget
+    # leaves, whichever is less, so a read that hangs leaves the commit the other half.
+    box, _, switch = backend
+    asked, handed = [], []
+
+    def step(own):
+        asked.append(own)
+        return min(own, 3.0)
+
+    box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, step=step, commit=lambda **kw: handed.append(kw))
+    assert math.inf in asked and switch.source_limits() == [1.5]
+    assert handed == [{"source": {"address": fakebackend.SOURCE_ADDRESSES[4], "reason": None}}]
+
+
+def test_both_backends_hand_a_null_source_once_the_budget_is_spent_and_go_on(backend):
+    # A budget spent at the read leaves the address null with fixed words; the commit, handed it, decides the call.
+    box, log, switch = backend
+    assert guard.SOURCE_SECONDS != guard.START_SECONDS
+    handed = []
+
+    def step(own):
+        if own == math.inf:
+            raise kcommit.BudgetSpent(kcommit.budget_spent(kcommit.CALL_BUDGET_SECONDS))
+        return own
+
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, step=step, commit=lambda **kw: handed.append(kw))
+    assert handed == [{"source": {"address": None, "reason": container.SOURCE_SPENT}}]
+    assert container.SOURCE_SPENT == "the guard's own address could not be read: the call's budget before its commit was spent"
+    assert switch.source_limits() == [] and outcome.proc.returncode == 0
+
+
+@pytest.mark.parametrize("backend", ["docker"], indirect=True)
+@pytest.mark.parametrize("raised", [daemons.DaemonError("KNIGHTSOURCECANARY"), OSError("KNIGHTSOURCECANARY"), ValueError("KNIGHTSOURCECANARY")])
+def test_docker_hands_a_null_source_in_fixed_words_for_any_failure_of_the_read(backend, raised):
+    # Any failure of the read, whatever raised it, is a null address with fixed words: none of its text is kept, and
+    # the call goes on.
+    box, _, switch = backend
+    switch.source_unread(raised)
+    handed = []
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, commit=lambda **kw: handed.append(kw))
+    assert handed == [{"source": {"address": None, "reason": container.SOURCE_FAILED}}]
+    assert container.SOURCE_FAILED.startswith(f"{guard.SOURCE_UNREAD}: ") and "KNIGHTSOURCECANARY" not in container.SOURCE_FAILED
+    assert outcome.proc.returncode == 0
+
+
+def test_both_backends_hand_the_commit_the_guards_ipv4_address_for_an_ipv4_address_carried_in_ipv6(backend):
+    box, _, _ = backend
+    handed = []
+    mapped = replace(GUARDED, allowed="::ffff:172.18.0.2")
+    box.run(PROF, ARGV, "knight-nmap:test", mapped, name=NAME, commit=lambda **kw: handed.append(kw))
+    assert handed == [{"source": {"address": fakebackend.SOURCE_ADDRESSES[4], "reason": None}}]
+
+
+def test_both_backends_hand_a_none_specs_commit_no_source_and_say_why(backend, monkeypatch):
+    # A none spec has no network and no guard, so its tool sends nothing and has no source address to record.
+    box, _, _ = backend
+    recorded(box, monkeypatch)
+    handed = []
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", none_spec(), name=NAME, commit=lambda **kw: handed.append(kw))
+    assert handed == [{"source": {"address": None, "reason": container.NO_SOURCE}}]
+    assert outcome.proc.returncode == 0 and not outcome.guarded
 
 
 # --- The tool's timeout is cut once the commit is written ---------------------
@@ -229,7 +351,7 @@ def test_both_backends_cut_the_tool_timeout_to_what_is_left_after_the_commit(bac
 
         monkeypatch.setattr(container, "_capture", capture)
 
-    def commit():
+    def commit(**_):
         log.append(("commit",))
         now[0] = deadline - timedelta(seconds=left_after_commit)
         return None
@@ -539,7 +661,7 @@ def test_both_backends_run_a_none_spec_with_no_guard(backend, monkeypatch, case)
         log.append(("asked", guard_up))
         return "drill stop" if case == "stopped" and guard_up else None
 
-    def commit():
+    def commit(**_):
         log.append(("commit",))
         return "the chain refused the commit" if case == "refuses" else None
 
@@ -1860,7 +1982,7 @@ def test_the_fake_backend_keeps_dockers_broker_order(backend, monkeypatch):
     launch = a_launch()
     outcome = box.run(
         PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), ran=lambda: log.append(("ran",)),
-        commit=lambda: log.append(("commit",)), broker=launch,
+        commit=lambda **_: log.append(("commit",)), broker=launch,
     )
     assert log == [
         ("asked", False), ("start", GUARD_NAME), ("asked", True), ("commit",), ("asked", True), ("start", BROKER_NAME), ("asked", True),

@@ -3,6 +3,7 @@
 import dataclasses
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,25 @@ def test_an_osint_profile_naming_a_tool_parser_or_a_typo_fails_validate():
     # Every osint profile in the tree names a registered osint parser.
     for path in sorted((ROOT / "profiles" / "osint").glob("*.yaml")):
         assert profile.load("osint", path.stem).data["parser"] in parsers.REGISTRY
+
+
+# --- no profile names a sensor parser ------
+# The test below failed before its fix: falco_json_v1 was registered with kind tool, so every profile outside the osint
+# lane could name it and send a tool's output into a run record field, and an osint profile was refused in other words.
+
+
+def test_a_profile_naming_the_sensor_parser_is_refused_in_any_lane():
+    refusal = "^its parser is a sensor parser, which reads a sensor's output, and no tool profile may name one$"
+    lanes = set()
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(path.read_text())
+        if "parser" not in data:
+            continue
+        lanes.add(data["lane"])
+        profile.validate(data, data["lane"], data["tool"])
+        with pytest.raises(profile.ProfileError, match=refusal):
+            profile.validate(dict(data, parser="falco_json_v1"), data["lane"], data["tool"])
+    assert lanes == {"osint", "scout", "web"}
 
 
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
@@ -758,3 +778,77 @@ def test_a_capability_is_refused_on_a_profile_handed_a_key(delivery):
             profile.validate({**base, "capabilities": caps}, "osint", "rdap")
     # A profile handed no key keeps whatever capability rule it had.
     profile.validate({**_brokered(), "capabilities": ["CHOWN"]}, "osint", "rdap")
+
+
+# The ten shipped profiles, by the names tests/fixtures/binding/exec_sha256.json pins: lane/tool or lane/tool/profile.
+SHIPPED = sorted(json.loads((ROOT / "tests" / "fixtures" / "binding" / "exec_sha256.json").read_text()))
+ATTACK_ID = r"T[0-9]{4}(\.[0-9]{3})?"
+
+
+def test_a_profile_exposes_its_attack_ids_in_file_order(tmp_path):
+    assert profile.load("scout", "nmap").attack == ("T1046", "T1595.001")
+    assert profile.load("web", "zap", catalog_profile="baseline").attack == ("T1595.002", "T1594")
+    # A profile with no attack key still loads, with no ids: the repo checker, never the loader, requires them.
+    data = {k: v for k, v in profile.load("scout", "nmap").data.items() if k != "attack"}
+    folder = tmp_path / "profiles" / "scout"
+    folder.mkdir(parents=True)
+    (folder / "nmap.yaml").write_text(yaml.safe_dump(data))
+    assert profile.load("scout", "nmap", root=tmp_path).attack == ()
+
+
+@pytest.mark.parametrize("name", SHIPPED)
+def test_every_shipped_profile_loads_with_a_valid_attack_id_list(name):
+    lane, tool, *rest = name.split("/")
+    ids = profile.load(lane, tool, catalog_profile=rest[0] if rest else None).attack
+    assert type(ids) is tuple and 1 <= len(ids) <= 16, ids
+    assert all(isinstance(i, str) and re.fullmatch(ATTACK_ID, i) for i in ids), ids
+    assert len(set(ids)) == len(ids), ids
+
+
+# validate holds a present `attack` list to the repo check's pattern and cap, so
+# what Profile.attack hands to every call entry, run record and verdict is bounded. The refusal quotes nothing it read.
+ATTACK_REFUSAL = "attack must be a list of 1 to 16 MITRE ATT&CK technique ids, each such as T1046 or T1595.002, none named twice"
+NMAP_DATA = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        ["T1046\x1b[2J" + "A" * 1_000_000],
+        ["T1046", 7],
+        [f"T{1000 + n}" for n in range(17)],
+        ["T1046", "T1595.001", "T1046"],
+        [],
+        None,
+        "T1046",
+        {"T1046": 1},
+        ["t1046"],
+        ["T1046\n"],
+        ["T1046.1"],
+        ["TA0043"],
+        ["T1046", True],
+    ],
+    ids=["long-escape", "non-string", "seventeen", "repeat", "empty", "null", "a-string", "a-mapping", "lower-case",
+         "newline", "short-sub", "tactic", "bool"],
+)
+def test_validate_refuses_an_attack_list_out_of_shape(tmp_path, attack):
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate({**NMAP_DATA, "attack": attack}, "scout", "nmap")
+    assert str(refused.value) == ATTACK_REFUSAL
+    # load refuses the same file, so no call entry is ever written from it.
+    folder = tmp_path / "profiles" / "scout"
+    folder.mkdir(parents=True)
+    (folder / "nmap.yaml").write_text(yaml.safe_dump({**NMAP_DATA, "attack": attack}), encoding="utf-8")
+    with pytest.raises(profile.ProfileError, match=r"^attack must be a list of 1 to 16 "):
+        profile.load("scout", "nmap", root=tmp_path)
+
+
+def test_validate_takes_an_attack_list_up_to_its_cap_and_a_profile_with_none():
+    assert profile.MAX_ATTACK_IDS == 16 and profile.ATTACK_ID.pattern == ATTACK_ID
+    full = [f"T{1000 + n}" for n in range(profile.MAX_ATTACK_IDS - 1)] + ["T1595.002"]
+    profile.validate({**NMAP_DATA, "attack": full}, "scout", "nmap")
+    assert profile.Profile({**NMAP_DATA, "attack": full}).attack == tuple(full)
+    profile.validate({**NMAP_DATA, "attack": ["T1046"]}, "scout", "nmap")
+    absent = {k: v for k, v in NMAP_DATA.items() if k != "attack"}
+    profile.validate(absent, "scout", "nmap")
+    assert profile.Profile(absent).attack == ()

@@ -718,6 +718,50 @@ def test_the_report_commands_render_the_installed_bundle_to_the_goldens_byte_for
         assert made.read_bytes() == (GOLDENS / GOLDEN_TIERS[tier]).read_bytes(), f"knight report render's {tier} tier differs from its golden"
 
 
+# The 68-entry demo bundle and its two report goldens as main made them, copied byte for byte into
+# tests/fixtures/demo-v1/, recorded before call entries carried source_address and attack_ids; it holds no Joust
+# entry, so an older verdict's shape is read in test_an_older_verdict_from_before_the_unattributed_count_existed_is_still_read
+# (tests/test_joust_match.py). scripts/make_demo.py never writes them. The SHA-256 of the bundle's manifest, which lists the SHA-256 of every other bundle file, and of each
+# golden hold the copy frozen.
+FROZEN = ROOT / "tests" / "fixtures" / "demo-v1"
+FROZEN_SHA256 = {"bundle/manifest.json": "abb23ae4adac762043dc096f46cd9616f9a12fa6defb4aa31d640b4f49aef597",
+                 GOLDEN_TIERS["full"]: "178dc06de27963f972fbf5f46abf73ca002967471c4aa19952197e452beeb88f",
+                 GOLDEN_TIERS["sanitized"]: "64eb22d734fc5c9cc0a915a121ac47fe0b48068c24428dc740f2d3286e8fdbb1"}
+
+
+def test_the_frozen_old_shape_demo_chain_verifies_and_renders_both_tiers_to_the_goldens_main_made(home, tmp_path):  # noqa: F811 - a fixture
+    from test_report import render_sign_lint
+
+    # A chain recorded before this shape is still read at head: it installs, verifies whole to the head its manifest
+    # names, and knight report render, sign and lint give the bytes main's goldens hold, in both tiers.
+    for rel, digest in FROZEN_SHA256.items():
+        assert demo_build.sha256(FROZEN / rel) == digest, rel
+    bundle = FROZEN / "bundle"
+    doc = json.loads((bundle / demo_build.MANIFEST).read_bytes())
+    demo_build.install(bundle, home)
+    chain = audit.chain_path(demo_build.ENGAGEMENT)
+    assert audit.verify(chain) == doc["entries"] == 68
+    last = audit.verified_entries(chain.read_text(encoding="utf-8"))[-1]
+    assert {"seq": last["seq"], "hash": last["hash"]} == doc["head"]
+    private, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, pub)
+    path = tmp_path / "scope.yaml"
+    shutil.copyfile(bundle / demo.SCOPE, path)
+    scope.sign(path, private)
+    full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=bundle / demo.NOTES)
+    for tier, made in (("full", full), ("sanitized", clean)):
+        assert made.read_bytes() == (FROZEN / GOLDEN_TIERS[tier]).read_bytes(), f"the frozen chain's {tier} tier differs from main's golden"
+
+
+def test_the_frozen_demo_folder_says_no_script_writes_it_and_its_bundle_readme_describes_the_original():
+    # The bundle's README, copied byte for byte and held by the manifest's hash, says the
+    # folder is rebuilt by scripts/make_demo.py and checked by rebuilding, which holds for demo/ alone. A README beside
+    # the bundle, outside its hash, says what this copy is.
+    text = " ".join((FROZEN / "README.md").read_text(encoding="utf-8").split())
+    for part in ("byte copy of the demo bundle", "No script writes it", "describes the original bundle, not this copy", "Never re-record"):
+        assert part in text, part
+
+
 def test_the_demo_metrics_equal_their_golden(home, tmp_path, capsys):  # noqa: F811 - a fixture
     out = tmp_path / "demo-out"
     code, _said, err = _knight_demo(out, capsys)

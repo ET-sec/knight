@@ -2937,7 +2937,8 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 14, corpus
+    # Fourteen when this note was written; the note of 2026-11-11 adds `falco`, the fifteenth.
+    assert len(corpus) == 15, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -2956,3 +2957,159 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
         "`tests/injection/families.py`",
     ):
         assert phrase in note, phrase
+
+
+def test_decisions_0016_notes_the_falco_family() -> None:
+    """Decision 0016 carries a dated note of 2026-11-11 that the suite loads fifteen families,
+    `falco` added, that its measurement reads a line built in the test with the parser alone, what a violation is, and
+    the three stand-ins it must report."""
+    from knight import parsers
+
+    record = ROOT / "docs" / "decisions" / "0016-injection-suite.md"
+    notes = record.read_text().split("## Notes", 1)[1]
+    [note] = [
+        line for line in notes.splitlines() if line.startswith("- Note, 2026-11-11:")
+    ]
+    corpus = sorted(
+        p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
+    )
+    assert len(corpus) == 15 and "falco" in corpus, corpus
+    assert parsers.REGISTRY["falco_json_v1"].family == "falco"
+    for phrase in (
+        "adds a fifteenth family",
+        "read fifteen",
+        "`falco` (`tests/injection/corpus/falco.yaml`) feeds `falco_json_v1`",
+        "`knight joust ingest`",
+        "`falco_alerts` in `tests/injection/test_injection.py`",
+        "reads it with the parser alone",
+        "no sensor, file read or Joust code",
+        "`test_falco_files_that_break_their_shape_are_refused`",
+        "control or override character",
+        "its one canonical spelling",
+        "keeps the alert's `output_fields`",
+        "keeps a raw tag",
+        "the measurement must report each",
+    ):
+        assert phrase in note, phrase
+
+
+def test_limitations_says_the_sensors_clock_and_knights_must_agree() -> None:
+    """No command and no scope key sets a clock tolerance for the
+    Joust, so a Known gaps row says the sensor's clock and Knight's must agree, that an alert stamped outside a step's
+    window is not matched to it, and that a signed `joust.skew_seconds` is later work."""
+    gap, effect, closed = _row_with(_gap_rows(), "clock and Knight's must agree")
+    for phrase in ("`knight joust ingest`", "no command and no scope key sets one", "`skew_seconds` as 0",
+                   "an alert stamped outside a step's window is not matched to it", "`invisible`", "`alerted`"):
+        assert phrase in effect, phrase
+    assert "`joust.skew_seconds`" in closed and "later" in closed.lower()
+
+
+def test_limitations_says_the_first_threshold_a_joust_file_is_pulled_under_sticks() -> None:
+    """A file already pulled judges no step again whatever the scope, so a Known gaps row says
+    the first threshold a file is pulled under sticks, in both directions, and that the fix waits on a design
+    decision."""
+    gap, effect, closed = _row_with(_gap_rows(), "first threshold a Joust file is pulled under sticks")
+    for phrase in ("`knight joust ingest`", "ALREADY_PULLED", "whatever scope it is pulled under",
+                   "`joust.alert_priority`", "`logged_silent`", "`alerted`", "writes a `joust_pull` entry and no verdict",
+                   "no later pull lowers", "the threshold and the hash of the signed scope"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "design decision" in closed and "signed thresholds" in closed, closed
+
+
+def test_limitations_says_a_shared_joust_match_is_marked_in_one_verdict_only() -> None:
+    """A file pulled between two overlapping steps' outcomes marks the shared match only in the
+    second step's verdict, since the first step's verdict from that file stands, so a Known gaps row says so."""
+    gap, effect, closed = _row_with(_gap_rows(), "shared Joust match is marked in one verdict only")
+    for phrase in ("`shared`", "between the two calls' outcomes", "counts it in `shared` as 0",
+                   "judges only the second call", "ALREADY_PULLED", "more than one call at once against one target",
+                   "the same bytes pulled twice"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "superseding verdict" in closed and "`shared`" in closed, closed
+
+
+def test_limitations_says_a_mistaken_joust_pull_cannot_be_withdrawn() -> None:
+    """never-lowers and ALREADY_PULLED together mean a pull of the wrong host's file or under the
+    wrong scope cannot be taken back, so a Known gaps row says so and names a signed operator entry as a design of its
+    own."""
+    gap, effect, closed = _row_with(_gap_rows(), "mistaken Joust pull cannot be withdrawn")
+    for phrase in ("wrong host's file", "wrong scope", "`joust_pull` entry", "never lowers", "ALREADY_PULLED",
+                   "by its entry number", "`knight joust show`", "still lists"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "signed operator entry" in closed and "design of its own" in closed, closed
+
+
+def test_limitations_says_a_hosts_own_traffic_can_show_another_target_watched() -> None:
+    """`_watched` takes an alert on a step's address from any source, so a file from a
+    host whose sensor alerts on its own connections to another lab host shows that host watched, and a step on it with
+    no match can be written `invisible` though no sensor on it saw the guard's traffic. A Known gaps row says so."""
+    gap, effect, closed = _row_with(_gap_rows(), "own traffic to another target can show that target watched")
+    for phrase in ("`knight joust ingest`", "from any source", "at or before its start", "at or after its outcome",
+                   "`invisible`", "never lowers", "the guard's traffic"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "another judged step's address" in closed and "known source address" in closed, closed
+
+
+def test_limitations_says_the_run_path_takes_a_parser_with_no_kind_check_of_its_own() -> None:
+    """`src/knight/run.py` takes a profile's parser from the registry by name alone, and
+    `profile.validate` is the one check of its kind at run time, so a Known gaps row says so."""
+    gap, effect, closed = _row_with(_gap_rows(), "parser's registry entry with no kind check of its own")
+    for phrase in ("`src/knight/run.py`", "`src/knight/parsers.py`", "by name alone", "`profile.validate`",
+                   "`profile.load`", "`falco_json_v1`", "the one check", "a sensor parser would read a tool's output"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "`src/knight/run.py`" in closed and "boundary file" in closed, closed
+
+
+def test_limitations_says_the_order_of_two_joust_pulls_can_leave_an_invisible_step_without_its_note() -> None:
+    """A file of alerts with no usable address pulled before the step holds a
+    verdict writes nothing for it, and a watching file pulled after writes a plain `invisible`, so a Known gaps row says
+    the order of two pulls changes the note, that pulling the first file again adds it, and what a later row flags."""
+    gap, effect, closed = _row_with(_gap_rows(), "order of two Joust pulls can leave an `invisible` step")
+    for phrase in ("no usable address", "writes nothing for that step", "`joust_pull` entry", "`unattributed` 0",
+                   "`knight joust show`", "a plain `invisible`", "Pulling it again", "superseding `invisible`",
+                   "only its note differs"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "`knight joust show`" in closed and "older pull entry" in closed, closed
+
+
+def test_limitations_says_an_invisible_verdicts_counts_may_come_from_an_older_pull() -> None:
+    """`_kept_aside` keeps the louder of each count from the step's newest
+    `invisible`, so a verdict can carry a count the file of the pull it names does not hold; a Known gaps row says so,
+    that it is by design, and that `supersedes` leads back to the pull that counted it."""
+    gap, effect, closed = _row_with(_gap_rows(), "verdict's counts may come from an older pull")
+    for phrase in ("`unattributed`", "`one_address`", "`_kept_aside`", "the file of that pull does not hold",
+                   "by design", "`supersedes`"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "across pulls" in closed, closed
+
+
+def test_limitations_says_two_alerts_around_a_step_do_not_prove_the_sensor_ran_through_it() -> None:
+    """Two alerts on a step's address, one before and one after, show a sensor that alerted
+    twice, not one that ran in between, so a stopped sensor that came back can leave a step `invisible`; a Known gaps
+    row says so and that a sensor canary, if the owner rules for one, closes it."""
+    gap, effect, closed = _row_with(_gap_rows(), "Two alerts around a step do not prove")
+    for phrase in ("`knight joust ingest`", "at or before its start", "at or after its outcome",
+                   "do not show it was running in between", "stopped during the step", "`invisible`",
+                   "never lowers"):
+        assert phrase in effect, phrase
+    assert "later row" in closed and "canary" in closed, closed
+
+
+def test_limitations_says_a_joust_ingest_raced_by_a_close_can_leave_one_sealed_file_that_no_entry_names() -> None:
+    """The #200 survivor decisions and its read of 13ffaad4: ingest refuses a closed engagement before
+    the seal; a close between the seal and the append leaves nothing, since close removes the store whole; a close inside
+    the seal's own two steps puts the store back with one file nobody can open; any other refused append leaves one in an
+    open engagement; nothing reports either, and row X-ingest-close is the design that closes it."""
+    gap, effect, closed = _row_with(_gap_rows(), "ingest raced by a close")
+    for phrase in ("`knight joust ingest` refuses a closed engagement", "before it reads and seals", "leaves nothing",
+                   "between the seal and the pull's append leaves nothing", "removes the store whole",
+                   "inside the seal's own two steps", "`records.store_stream` checks the closed marker",
+                   "puts the purged store back", "a key the close has destroyed", "nobody can open it",
+                   "under the chain's lock", "`joust_pull`", "`engagement_closed` and nothing of the ingest",
+                   "running the close again removes the file", "ingest holds none", "`knight callback record`",
+                   "in an open engagement", "Nothing lists the store", "`knight audit verify` reads the chain alone",
+                   "no `knight doctor` row lists an engagement's evidence folder",
+                   "can make that removal fail", "reports its sealed store row as not purged"):
+        assert phrase in effect, phrase
+    assert "still leaves the file sealed in the store" not in effect
+    assert "X-ingest-close" in closed and "lease" in closed and "under the chain's lock" in closed, closed
+    assert "`src/knight/records.py` is a boundary file" in closed, closed

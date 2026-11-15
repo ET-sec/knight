@@ -5,8 +5,9 @@ spec check (container.check_isolation, so a spec Docker refuses is refused
 here in the same words), the runtime check of a gvisor spec on the fake
 daemon's own identity (container.check_runtime), the stop check, the guard (its limit asked of the
 call's budget, `step`, as guard.start asks it), the stop check again,
-the window check, the call's `commit`, the stop check once more after a
-commit that went through, the window check again with the tool's timeout cut
+the window check, the call's `commit`, handed the source address the
+guard's daemon reports for it (SOURCE_ADDRESSES, or None with
+`source_unread`), its read's limit asked of the call's budget, the stop check once more after a commit that went through, the window check again with the tool's timeout cut
 to what is left, the tool, `ran`, and the guard's removal in a
 `finally`, whatever came of the tool. A `none` spec takes the same order with
 no guard: no start, no budget asked for one and no removal, as Docker runs
@@ -78,6 +79,7 @@ import hashlib
 import io
 import ipaddress
 import itertools
+import math
 import os
 import secrets
 import shutil
@@ -93,9 +95,12 @@ from typing import Any
 import pytest
 
 from knight import broker as kbroker
+from knight import commit as kcommit
 from knight import container, daemons, frames, guard, images, lab, paths, profile, supply, wire
 
 REAL_WHICH = shutil.which
+# The address the fake daemon reports for every guard on its network, by family, as guard.source_address reads it.
+SOURCE_ADDRESSES = {4: "172.18.0.250", 6: "fd00:db8::250"}
 
 
 @dataclass
@@ -123,6 +128,8 @@ class Run:
     asked: list[bool] = field(default_factory=list)
     # What the call's budget allowed the guard's start, as guard.start asks it for its docker run (`step`).
     guard_limits: list[float] = field(default_factory=list)
+    # What the call's budget allowed the read of its guard's own address, as Docker._source asks it (`step`).
+    source_limits: list[float] = field(default_factory=list)
     guard_box: Box | None = None
     tool_box: Box | None = None
     # A wrapped call's control header, as container.control_header builds it, and what its stdin carried meanwhile.
@@ -486,6 +493,8 @@ class FakeBackend:
         self.remove_fails: str | None = None
         self.rm_fails: str | None = None
         self.kill_call_fails: str | None = None
+        # Why the read of a guard's own address fails, as guard.source_address words it, or None for SOURCE_ADDRESSES.
+        self.source_unread: str | None = None
         # What a call's broker says at its close, and why one fails to start (raised as broker.start raises it), or None.
         self.broker_report = kbroker.Report(requests=0, refused={}, complete=True, unstopped=False)
         self.broker_fails: str | None = None
@@ -564,7 +573,7 @@ class FakeBackend:
         ran: Callable[[], None] | None = None,
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
-        commit: Callable[[], str | None] | None = None,
+        commit: container.Commit | None = None,
         step: Callable[[float], float] | None = None,
         broker: kbroker.Launch | None = None,
         consume: daemons.Consumer | None = None,
@@ -592,7 +601,7 @@ class FakeBackend:
         ran: Callable[[], None] | None,
         deadline: datetime | None,
         clock: Callable[[], datetime] | None,
-        commit: Callable[[], str | None] | None,
+        commit: container.Commit | None,
         step: Callable[[float], float] | None,
         launch: kbroker.Launch | None,
         consume: daemons.Consumer | None,
@@ -643,8 +652,9 @@ class FakeBackend:
                 # As Docker.run: the window end is checked once the guard is up, so a call out of time commits nothing.
                 why, closed = "the engagement window ended before the tool started", True
             if not why and commit is not None:
-                # As Docker.run: the call's commit, after the stop check, then the stop asked once more before the tool.
-                why = commit()
+                # As Docker.run: the call's commit, after the stop check and handed its source address, then the stop
+                # asked once more before the tool.
+                why = commit(source=self._source(isolation, run, step) if guarded else {"address": None, "reason": container.NO_SOURCE})
                 if not why:
                     why = ask(True)
             if not why:
@@ -783,6 +793,21 @@ class FakeBackend:
             self.boxes.append(box)
             self.events.append(("start", name))
         return box
+
+    def _source(self, isolation: container.Isolation, run: Run, step: Callable[[float], float] | None) -> dict[str, str | None]:
+        """What Docker.run hands the commit for a guarded call: the guard's address in the family it opened, or None and why.
+
+        As Docker._source, the read's limit is guard.SOURCE_SECONDS or half of what the call's budget leaves, whichever
+        is less, and a budget spent there gives container.SOURCE_SPENT."""
+        if step is not None:
+            try:
+                run.source_limits.append(min(guard.SOURCE_SECONDS, step(math.inf) / 2))
+            except kcommit.BudgetSpent:
+                return {"address": None, "reason": container.SOURCE_SPENT}
+        if self.source_unread is not None:
+            return {"address": None, "reason": self.source_unread}
+        ip = ipaddress.ip_address(isolation.allowed or "")
+        return {"address": SOURCE_ADDRESSES[4 if ip.version == 4 or getattr(ip, "ipv4_mapped", None) else 6], "reason": None}
 
     def _remove(self, box: Box) -> guard.GuardError | None:
         # As guard.stop raises for a removal it could not confirm; the guard then stands, labelled, for a halt to find.

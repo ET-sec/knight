@@ -10,7 +10,10 @@ load-time import back would be circular. The OSINT parsers in osint_parse.py
 are in the table with kind osint and the record field facts. They take a reply, a subject and a redactor where a tool
 parser takes bytes alone, so parse and run_parser refuse their names, and
 osint.py calls them through facts, with the parser the catalog's osint map
-names for the source.
+names for the source. A sensor parser, of kind sensor, takes bytes as a tool
+parser does but reads a sensor's output, never a tool's: falco_json_v1, which
+`knight joust ingest` runs through sandbox.parse. No profile may name one, so
+its records never reach a run record field.
 
 Every record a tool parser returns is checked against its declared fields
 before anything else reads it: each key is declared, each declared key is
@@ -56,6 +59,7 @@ from typing import Any, Literal
 from knight import osint_parse
 from knight.parse import (
     CONTROL,
+    FALCO_MAX_TAGS,
     HAR_QUERY_NAME,
     HAR_QUERY_NAMES,
     HAR_STARTED,
@@ -224,6 +228,19 @@ FIELDS: dict[str, dict[str, Field]] = {
         "confidence": _text(nullable=True),
         "evidence": _text(nullable=True),
         "basis": _basis("record"),
+    },
+    # One record per alert line; parse._falco_alert builds it. An address that does not parse is None.
+    "falco_json_v1": {
+        "line": INT,
+        "time": _text(),
+        "rule": _text(nullable=True),
+        "priority": _text(),
+        "priority_rank": INT,
+        "source_ip": _text(nullable=True),
+        "dest_ip": _text(nullable=True),
+        "tags": Field("list", FALCO_MAX_TAGS, items=_text()),
+        "output": _text(nullable=True),
+        "basis": _basis("time", "priority"),
     },
 }
 
@@ -435,8 +452,9 @@ MAX_FACTS = osint_parse.MAX_NAMES + 100
 @dataclass(frozen=True)
 class Parser:
     name: str
-    kind: Literal["tool", "osint"]
-    # A tool parser takes the output's bytes; an OSINT parser takes a reply, a subject and a redactor (osint_parse.py).
+    kind: Literal["tool", "osint", "sensor"]
+    # A tool or sensor parser takes the output's bytes; an OSINT parser takes a reply, a subject and a redactor
+    # (osint_parse.py).
     function: Callable[..., Any]
     record_field: str
     family: str | None
@@ -460,6 +478,7 @@ _FAMILIES = {
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
     "shodan_host_v1": "hosts",
+    "falco_json_v1": "falco",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of
@@ -472,8 +491,17 @@ _OSINT = (
     osint_parse.shodan_host_v1,
 )
 
+# The parsers in parse.py that read a sensor's output, never a tool's: kind sensor. `knight joust ingest` reads a Falco
+# output file with falco_json_v1. No profile in any lane may name one: a tool profile that did would send a tool's
+# output, which a target can shape, through a parser built for a sensor's alerts and into a run record field.
+SENSORS = ("falco_json_v1",)
+# profile.validate refuses a profile naming a sensor parser in these words, and scripts/check_repo.py a tracked one.
+# They quote nothing from the profile.
+SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, and no tool profile may name one"
+
 REGISTRY: dict[str, Parser] = {
-    name: Parser(name, "tool", function, RECORD_FIELD[name], _FAMILIES.get(name), FIELDS[name]) for name, function in PARSERS.items()
+    name: Parser(name, "sensor" if name in SENSORS else "tool", function, RECORD_FIELD[name], _FAMILIES.get(name), FIELDS[name])
+    for name, function in PARSERS.items()
 }
 for _osint in _OSINT:
     _name = _osint.__name__
@@ -492,22 +520,23 @@ def get(name: str) -> Parser:
 
 
 def _tool(name: str) -> Parser:
-    """The entry for the tool parser `name`, or ParseError for an unknown name or an OSINT parser's."""
+    """The entry for the parser `name` that takes bytes, a tool's or a sensor's, or ParseError for an unknown name or an
+    OSINT parser's."""
     entry = get(name)
-    if entry.kind != "tool":
+    if entry.kind not in ("tool", "sensor"):
         raise ParseError(f"{name} is an OSINT parser; osint.py reads it")
     return entry
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:
-    """The records the named tool parser reads from `data`, each checked against its declared fields (FieldError)."""
+    """The records the named tool or sensor parser reads from `data`, each checked against its declared fields (FieldError)."""
     records = run_parser(name, data)
     check_records(name, records)
     return records
 
 
 def run_parser(name: str, data: bytes) -> list[dict[str, Any]]:
-    """The records the named tool parser reads from `data`, unchecked: check_records is the caller's next step."""
+    """The records the named tool or sensor parser reads from `data`, unchecked: check_records is the caller's next step."""
     records: list[dict[str, Any]] = _tool(name).function(data)
     return records
 
@@ -522,11 +551,11 @@ def facts(
     under: list[str] | None = None,
 ) -> dict[str, Any]:
     """The facts and counts the named OSINT parser reads from a lookup's replies, `answered` mapping each question to
-    its reply body; ParseError for an unknown name or a tool parser's. mail_posture_v1 reads every answer; each other
-    parser reads the first body, and with none there is nothing to read."""
+    its reply body; ParseError for an unknown name or a tool or sensor parser's. mail_posture_v1 reads every answer;
+    each other parser reads the first body, and with none there is nothing to read."""
     entry = get(name)
     if entry.kind != "osint":
-        raise ParseError(f"{name} is a tool parser; parse reads it")
+        raise ParseError(f"{name} is a {entry.kind} parser; parse reads it")
     if name == "mail_posture_v1":
         result: dict[str, Any] = entry.function(answered, subject, selectors, red)
         return result

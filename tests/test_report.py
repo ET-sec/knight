@@ -385,13 +385,55 @@ def three_and_after():
     return {"finding": f, "replays": reps, "verdict": v, "again": again, "later": later, "ftp": ftp, "tried": tried, "stuck": stuck}
 
 
+# The keys added to the call entry later, which older call entries never held.
+NEW_CALL_KEYS = ("attack_ids", "source_address")
+
+
+def main_call_entries(monkeypatch) -> None:
+    """Every `call` entry the test writes, and every run record, takes the older shape, with no
+    attack_ids or source_address key, so a knight.report/1 compatibility pin renders a chain written the old
+    way. The run loop's call entry composer, run._record_call, and the run record writer, records.write_run_record, are
+    wrapped for this test alone; nothing under src/ knows of them. The record keeps the bytes run.write_record gives,
+    less the two null keys, and the chain names its hash. These tests write their calls' records directly, so no
+    call_started entry, and no source, is in their chains."""
+    real, append, write = run._record_call, audit.append, records.write_run_record
+
+    def old_record(engagement, run_id, name, raw):
+        body = json.loads(raw)
+        assert all(body[k] is None for k in NEW_CALL_KEYS), "a record of the old shape holds no attack_ids and no source address"
+        return write(engagement, run_id, name, (json.dumps({k: v for k, v in body.items() if k not in NEW_CALL_KEYS}, indent=2, sort_keys=True) + "\n").encode())
+
+    monkeypatch.setattr(records, "write_run_record", old_record)
+
+    def old_shape(engagement, kind, data, **kw):
+        return append(engagement, kind, {k: v for k, v in data.items() if k not in NEW_CALL_KEYS} if kind == "call" else data, **kw)
+
+    def record_call(result, extra, path, record_sha256):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(audit, "append", old_shape)
+            real(result, extra, path, record_sha256)
+
+    monkeypatch.setattr(run, "_record_call", record_call)
+
+
+def call_entries() -> list[dict]:
+    return [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+
+
+def started_entries() -> list[dict]:
+    return [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+
+
 def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, keys, signed, monkeypatch):
     # The renderer rises to knight.report/2 and knight.report/1 stays readable, so a
     # report rendered before the rise renders again as it was, still lints and still lints as signed. The chain holds a
     # verdict on three replay calls, a later verdict on three more and an inconclusive verdict whose third call failed;
     # knight.report/1 cites the last replay call of each, as main did.
     held_clock(monkeypatch)
+    main_call_entries(monkeypatch)
     c = three_and_after()
+    assert call_entries() and not any(k in d for d in call_entries() for k in NEW_CALL_KEYS)
+    assert not started_entries()
     seqs = [r["seq"] for r in c["replays"]]
     report = importlib.import_module("knight.report")
     path, pub = signed
@@ -454,7 +496,10 @@ def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeyp
     # fixtures are both tiers knight.report/1 renders for this chain under the held clock, the bytes an older Knight
     # rendered.
     held_clock(monkeypatch)
+    main_call_entries(monkeypatch)
     f, rep, v = verified_csp()
+    assert call_entries() and not any(k in d for d in call_entries() for k in NEW_CALL_KEYS)
+    assert not started_entries()
     report = importlib.import_module("knight.report")
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/1")
     golden("report-1-one-entry-full.md", report.render(old, "full"))
@@ -465,6 +510,38 @@ def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeyp
     assert b"Replay 1 of" not in full and b"Replay 1 of" not in clean
     at_main = [(GOLDEN / f"report-1-one-entry-{tier}.md").read_bytes() for tier in report.TIERS]
     assert [steady(full), steady(clean)] == [steady(raw) for raw in at_main]
+
+
+def test_a_chain_whose_call_entries_carry_attack_ids_still_renders_as_report_1(home, keys, signed, monkeypatch):
+    # Every `call` entry carries its profile's ATT&CK ids. The two pins above hold main's bytes for a
+    # chain written the old way; this one, with no golden, holds that a chain written the new way still builds under
+    # knight.report/1, renders both tiers, writes, and lints clean, unsigned and signed.
+    from knight import profile
+
+    held_clock(monkeypatch)
+    real = run._record_call
+    # The test helpers write each call entry through the run loop's composer with no profile bound, so the profile's
+    # ids are handed in here as run._execute hands them in.
+    monkeypatch.setattr(run, "_record_call", lambda result, extra, path, sha: real(
+        result, {**extra, "attack_ids": list(profile.load(result.call["lane"], result.call["tool"], catalog_profile=result.call["profile"]).attack)}, path, sha))
+    three_and_after()
+    ids = {(d["tool"], tuple(d["attack_ids"])) for d in call_entries()}
+    assert ids == {("zap", ("T1595.002", "T1594")), ("replay", ("T1595.002",))}
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    notes = report.load_notes(NOTES)
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
+    kept = {}
+    for model, tier in ((old, "full"), (report.sanitize(old, ENGAGEMENT), "sanitized")):
+        raw = report.render(model, tier)
+        assert b"Renderer\\: `knight.report/1`" in raw, tier
+        kept[tier], entry = report.write(model, tier, raw)
+        assert entry["data"]["renderer"] == "knight.report/1"
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], tier
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=path, key=keys[0], pub=pub)
+    assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
 
 
 def replay_sends(finding, fixture, lines, run_id, ordinal):

@@ -1,0 +1,24 @@
+# The tester's notes for the demo report (tests/demo_build.py renders and lints with them). The tester is fictional,
+# and the prose names no host, address, path or value that no claim in the report holds.
+tester:
+  name: Demo Tester, a fictional person
+  organization: The Knight demo, a recorded lab engagement
+  qualifications: None; this tester is fictional and stands in for the person who signs a real report
+  independence: The demo has no client; it tests the bundled lab, which ships with Knight
+summary: >
+  This is a recorded demo. The engagement is a replay of recorded lab tool output on a fake container
+  backend: one web application in the lab was scanned with nmap, naabu and a passive baseline, and both
+  the missing content security policy header and the cross-domain misconfiguration were replayed and
+  verified. No tool ran while this report was made. The demo's evidence key is made from a public seed,
+  so anyone can open the sealed demo evidence: the sealing shows the format and keeps nothing
+  confidential.
+findings:
+  F-0e6e1e0e138feb62a11c7b8b:
+    why: Without a content security policy a browser has no second line of defense against injected script.
+    fix: Send a Content-Security-Policy header that allows only the application's own scripts.
+    severity:
+      level: medium
+      reason: The lab application holds no real data, so the tester keeps the scanner's medium.
+not_tested:
+  - area: Anything outside the bundled lab
+    reason: The demo replays one recorded engagement of the bundled lab and reaches no other system.

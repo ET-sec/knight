@@ -165,10 +165,10 @@ def _knight_named(function, qualname):
 
 def test_the_spec_is_built_from_the_registry_entry_and_refuses_a_local_function(sandbox):
     assert sandbox.spec(parsers.get("nmap_xml_v1")) == "knight.parse:nmap_xml_v1"
-    # The child reads tool output alone; osint.py calls the open source intelligence (OSINT) parsers in Knight's own
-    # process.
+    # The child reads tool output and the Joust's sensor output alone; osint.py calls the open source intelligence
+    # (OSINT) parsers in Knight's own process.
     for name, entry in parsers.REGISTRY.items():
-        if entry.kind == "tool":
+        if entry.kind in ("tool", "sensor"):
             assert sandbox.spec(entry) == f"knight.parse:{name}"
         else:
             # A new kind, or an OSINT parser moved out of osint_parse, fails here instead of passing unseen.
@@ -875,8 +875,8 @@ def _hostile():
     """Hostile output for each parser from the injection corpus: every banner value in each tool's text fields.
 
     nmap gets the banner corpus's synthesized documents and its raw ones, the crawler the page corpus's seeds, and
-    naabu, ZAP, the replay tool, the HAR and the WebSocket capture each banner value where a target's text lands in
-    their output. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
+    naabu, ZAP, the replay tool, the HTTP Archive (HAR), the WebSocket capture and Falco each banner value where a target's text lands
+    in their output. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
     parse must match. One more value is text past ASCII (BEYOND_ASCII), which each parser keeps, so the answer's
     escapes are read back.
     """
@@ -930,6 +930,11 @@ def _hostile():
         "replay_v1": replay_docs,
         "playwright_har_v1": har_docs,
         "zap_websocket_v1": ws_docs,
+        "falco_json_v1": [
+            json.dumps({"time": "2026-11-09T10:00:00.123456789Z", "priority": "Warning", "rule": value, "output": value, "tags": [value],
+                        "output_fields": {"fd.cip": value, "fd.sip": approved}}).encode() + b"\n"
+            for value in fields
+        ],
     }
 
 
@@ -937,7 +942,7 @@ def _samples():
     """Each parser's recorded tool output in tests/fixtures, its hostile output, and one input each parser refuses."""
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "playwright_har_v1": "har/*.har",
-             "zap_websocket_v1": "websocket/*.json"}
+             "zap_websocket_v1": "websocket/*.json", "falco_json_v1": "falco/*.jsonl"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}
@@ -946,7 +951,7 @@ def _samples():
 
 
 @darwin
-def test_the_seven_parsers_confined_return_what_they_return_in_process(confined, monkeypatch):
+def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, monkeypatch):
     children = _children(monkeypatch, confined)
     parses = 0
     for name, inputs in _samples().items():

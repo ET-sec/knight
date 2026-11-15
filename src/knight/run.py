@@ -133,8 +133,10 @@ Order matters, and every step fails closed:
    no longer holds, a busy address slot (`infra_transient`) and a spent
    call budget (`infra_transient`). The entry holds the call id, run,
    lane, tool, daemon, target and address, the call's hard deadline
-   (`deadline`), the plan claim for a planned call and the approval spend
-   for an approved one. Then write the ledger, whose failure still refuses
+   (`deadline`), the plan claim for a planned call, the approval spend
+   for an approved one, and `source`, the address the call's guard gives
+   the tool as its daemon reports it, or null with a fixed reason
+   (container.Commit). Then write the ledger, whose failure still refuses
    with the commit standing. The stops are asked once more after the
    commit, outside the lock; a stop then keeps the tool from starting, and
    the call's outcome names the commit and closes it. A commit refused
@@ -146,7 +148,13 @@ Order matters, and every step fails closed:
    call's record and its `call` entry name the start, so a halt finds the
    daemon even if this process dies.
 7. Seal the output and the run record to the engagement's key, each named in
-   the chain by its plaintext SHA-256 (records.py). Refusals are
+   the chain by its plaintext SHA-256 (records.py). The call entry and the
+   run record carry `attack_ids`, the profile's ATT&CK technique ids, and
+   `source_address`, the address the commit recorded, each null for a call
+   refused before it was known. The source address is also null for a
+   call that committed when its guard's address could not be read; the
+   commit's `call_started` entry then holds why in `source.reason`, in
+   fixed words. Refusals are
    recorded too, with the gate's reasons. Every refused, failed or halted
    call's chain entry names its failure class (failure.py, decision 0039),
    so a Docker daemon that does not answer, a gate that cannot answer or
@@ -225,6 +233,8 @@ GATED_CLASSES = {"exploit", "capture"}
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
+# Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
+WRAPPER_REFUSED = "the in-image wrapper refused an input member before the tool started"
 # Why the in-image wrapper killed a tool, as its kill frame names it (frames.KILLS, format version 4): what the reason
 # says, and the failure the record gives. A kill at a member cap is output over its cap and a kill at the wrapper's
 # deadline is Knight's timeout, whichever clock ran out first; the rest are the tool's exit, with the kill named. A
@@ -628,6 +638,11 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "daemon": None,
         # The chain entry of the call's commit, written once its guard is up and before its tool, or None for a call refused before that.
         "start_entry": None,
+        # The address the call's guard gave the tool, and the profile's ATT&CK ids, or None for a call refused before
+        # each is known; the call's chain entry holds the same two keys (_record_call). The address is None too for a
+        # committed call whose guard's address could not be read, and its call_started entry's `source.reason` says why.
+        "source_address": None,
+        "attack_ids": None,
         **extra,
     }
     path, record_sha256 = records.write_run_record(result.call["engagement"], result.call["run_id"], record_name(stamp, result.call["tool"], result.status), (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
@@ -720,6 +735,7 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "profile": result.call.get("profile"),
             "target": result.call["target"],
             "resolved_address": result.call.get("resolved_address"),
+            "source_address": extra.get("source_address"),
             "args_sha256": result.call.get("args_sha256"),
             "reasons": result.reasons,
             "evidence_sha256": result.evidence_sha256,
@@ -735,6 +751,7 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "approval_basis": extra.get("approval_basis"),
             "daemon": extra.get("daemon"),
             "start_entry": extra.get("start_entry"),
+            "attack_ids": extra.get("attack_ids"),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
             # Only a replay carries the finding it resends and the hash of the request built for it (findings.request).
@@ -1398,6 +1415,9 @@ def _execute(
     if egress_port is not None:
         call["egress_port"] = egress_port
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
+    # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
+    # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
+    extra["attack_ids"] = list(prof.attack)
     if dry_run:
         return Result("dry_run", call, argv=template)
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
@@ -1897,9 +1917,10 @@ def _execute(
         # The class of the refusal the commit returned, once it has.
         commit_refused: list[str] = []
 
-        def commit_call() -> str | None:
+        def commit_call(source: dict[str, str | None] | None = None) -> str | None:
             # The call's one chain entry, its claim, spend and start (commit.py), called by box.run once the tool's guard
             # is up and the stop asked again, just before the tool. It returns why the call may not start, or None.
+            # `source` is the address the guard gives the tool, or null with why (container.Commit), recorded as handed.
             # The caller's hold is asked here, before the passkey settings and the start, the call's first writes, and
             # last under the chain's lock once the commit's check has passed (`checked`).
             if holding():
@@ -1950,7 +1971,7 @@ def _execute(
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
-                                                anchor_sha256=pinned.sha256 if pinned is not None else None))
+                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source))
                 return None
 
             try:
@@ -1962,6 +1983,9 @@ def _execute(
                 commit_refused.append(classed[0] if classed else failure.of_error(exc, failure.POLICY))
                 return str(exc)
             extra["start_entry"] = started["seq"]
+            # The call entry and the run record carry the source address of a call that committed; any other has null, as
+            # has a committed call whose guard's address could not be read, whose start entry's `source.reason` says why.
+            extra["source_address"] = source.get("address") if source is not None else None
             if ref is not None:
                 extra["plan"] = data["plan"]
             if spend is not None:
@@ -2087,7 +2111,7 @@ def _execute(
     if capture is not None and sent and proc.returncode == wire.INPUT_REFUSED and capture.seen == 0:
         # The wrapper found an input member that is not the one the harness checked and pinned, and wrote no frame: the
         # tool never started. The call fails as the tool's, as a broken manifest does, and is never counted.
-        result = Result("failed", call, reasons=["the in-image wrapper refused an input member before the tool started"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+        result = Result("failed", call, reasons=[WRAPPER_REFUSED], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         result.reason_code = OUTPUT_MANIFEST
         extra["failure"] = "output_manifest"
         if proc.stderr:

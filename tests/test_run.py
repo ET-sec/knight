@@ -109,6 +109,10 @@ def verified(tmp_path):
     return scope.verify(path, public), private, public, path
 
 
+# The address FakeDocker gives a guard on knight-egress, apart from the one it gives on knight-lab.
+EGRESS_SOURCE = {4: "172.19.0.250", 6: "fd00:db8:1::250"}
+
+
 class FakeDocker:
     """Answers the resolve list scan, the tool run and the kill at a timeout without Docker, and fails on anything else.
 
@@ -119,6 +123,10 @@ class FakeDocker:
     they travel in the control header, whose profile and argv the `docker` fixture keeps in `built`
     (fakebackend.control_headers). The fake answers that argv and frames the answer as the wrapper does
     (fakebackend.docker_reply). `argvs` keeps the tool argv each docker run answered, in order.
+
+    It also answers the one docker container inspect of a guard that guard.source_address runs once the guard is up,
+    with `networks` and `source_code`, and keeps each such command in `sources`, apart from `calls`, so a test that
+    reads `calls` still sees the tool runs and kills alone.
     """
 
     def __init__(self, address=b'<address addr="172.18.0.2" addrtype="ipv4"/>', returncode=0, stdout=NMAP_XML):
@@ -128,10 +136,19 @@ class FakeDocker:
         self.address = address
         self.returncode = returncode
         self.stdout = stdout
+        # The guard's address on each network, as docker container inspect prints {{json .NetworkSettings.Networks}}:
+        # one address per network, so a read of the wrong network's address is seen.
+        self.networks = {"knight-lab": {"IPAddress": fakebackend.SOURCE_ADDRESSES[4], "GlobalIPv6Address": fakebackend.SOURCE_ADDRESSES[6]},
+                         "knight-egress": {"IPAddress": EGRESS_SOURCE[4], "GlobalIPv6Address": EGRESS_SOURCE[6]}}
+        self.source_code = 0
+        self.sources = []
 
     def __call__(self, cmd, **kwargs):
         if cmd[0] != "/usr/bin/docker":
             return REAL_RUN(cmd, **kwargs)  # the gate's own opa call
+        if dockerargv.args(cmd)[:5] == ["inspect", "--type", "container", "--format", "{{json .NetworkSettings.Networks}}"]:
+            self.sources.append(cmd)
+            return subprocess.CompletedProcess(cmd, self.source_code, json.dumps(self.networks) if self.source_code == 0 else "", "Error: No such container")
         self.calls.append(cmd)
         sub = dockerargv.sub(cmd)
         if sub == "kill":
@@ -1196,6 +1213,8 @@ def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_pa
     assert result.status == "done", result.reasons
     assert docker.guards[0][:2] == ("10.20.0.5", "knight-egress")
     assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5", "port": None}
+    # The guard's source address is its address on knight-egress, the network the call ran on.
+    assert audit.read("lab-001")[-1]["data"]["source_address"] == json.loads(sealed.text(result.record))["source_address"] == EGRESS_SOURCE[4]
 
 
 @needs_opa
@@ -2033,6 +2052,147 @@ def test_every_outcome_lands_in_the_audit_chain(verified, home, docker):
 
 
 @needs_opa
+def test_every_finished_call_entry_carries_the_profiles_attack_ids(verified, home, docker):
+    # The Joust (M4) names the technique each step tried by the ATT&CK ids of the profile that ran it.
+    for call in (dict(SCAN), dict(SCAN, tool="naabu")):
+        assert run.execute(call, verified[0], verified[2]).status == "done"
+    done = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert [(d["tool"], d["status"]) for d in done] == [("nmap", "done"), ("naabu", "done")]
+    assert done[0]["attack_ids"] == ["T1046", "T1595.001"]
+    assert done[1]["attack_ids"] == list(profile.load("scout", "naabu").attack) == ["T1046"]
+
+
+def test_a_call_refused_before_its_profile_loads_carries_null_attack_ids(verified, home, docker):
+    # dnsx has no profile file, so the refusal knows no technique and says so with null, never with an empty list.
+    result = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    assert result.status == "refused" and "no usable profile" in result.reasons[0]
+    entry = audit.read("lab-001")[-1]
+    assert entry["kind"] == "call" and "attack_ids" in entry["data"] and entry["data"]["attack_ids"] is None
+    assert json.loads(sealed.text(result.record)).get("attack_ids") is None
+
+
+@needs_opa
+def test_the_run_record_and_the_chain_entry_carry_the_same_attack_ids(verified, home, docker):
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record = json.loads(sealed.text(result.record))
+    entry = audit.read("lab-001")[-1]
+    assert entry["kind"] == "call" and entry["data"]["record"] == result.record.name
+    assert record["attack_ids"] == entry["data"]["attack_ids"] == list(profile.load("scout", "nmap").attack)
+    # A call refused before its profile is read names no ATT&CK ids and no source address, and its
+    # record holds both keys as null, as its chain entry does, so a reader never has to tell a missing key from null.
+    refused = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    assert refused.status == "refused", refused.reasons
+    record = json.loads(sealed.text(refused.record))
+    entry = audit.read("lab-001")[-1]
+    assert entry["kind"] == "call" and entry["data"]["record"] == refused.record.name
+    assert (record["attack_ids"], record["source_address"]) == (entry["data"]["attack_ids"], entry["data"]["source_address"]) == (None, None)
+
+
+# --- Every call entry records the source address its guard gave the tool -------------
+# Each test below failed before its fix: no entry and no record carried a source address.
+
+
+@needs_opa
+def test_a_committed_call_entry_carries_the_guards_source_address(verified, home, docker):
+    # The Joust (M4) matches a sensor's alert to a step by the source address the tool's packets carried: the address
+    # of the guard whose network namespace the tool ran in, read from its daemon once the guard is up and before the
+    # commit, which records it; the call entry and the run record carry it too.
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    entries = audit.read("lab-001")
+    started = [e for e in entries if e["kind"] == audit.CALL_STARTED]
+    call = entries[-1]
+    assert call["kind"] == "call" and call["data"]["start_entry"] == started[-1]["seq"]
+    assert started[-1]["data"]["source"] == {"address": fakebackend.SOURCE_ADDRESSES[4], "reason": None}
+    # The fake daemon gives the guard another address on knight-egress, so this is its address on knight-lab alone.
+    assert call["data"]["source_address"] == docker.networks["knight-lab"]["IPAddress"] == fakebackend.SOURCE_ADDRESSES[4] != EGRESS_SOURCE[4]
+    assert json.loads(sealed.text(result.record))["source_address"] == fakebackend.SOURCE_ADDRESSES[4]
+    # One read, of this call's tool guard, on its daemon, after the guard came up.
+    ((address, network, guard_name), _) = docker.guards
+    (cmd,) = docker.sources
+    assert (address, network) == ("172.18.0.2", "knight-lab") and dockerargv.args(cmd)[-1] == guard_name
+
+
+def test_a_call_refused_before_its_commit_carries_null(verified, home, docker):
+    # dnsx has no profile file, so the call is refused before any guard or commit: no source address exists for it.
+    result = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    assert result.status == "refused"
+    entries = audit.read("lab-001")
+    assert not [e for e in entries if e["kind"] == audit.CALL_STARTED] and docker.sources == []
+    assert entries[-1]["kind"] == "call" and "source_address" in entries[-1]["data"] and entries[-1]["data"]["source_address"] is None
+    record = json.loads(sealed.text(result.record))
+    assert "source_address" not in record or record["source_address"] is None
+
+
+@needs_opa
+def test_a_commit_that_refuses_once_handed_the_source_records_no_start_and_no_source(verified, home, docker, idle_daemons, monkeypatch):
+    # The guard is up and its address read, and the commit, handed it, refuses, here for a halt
+    # that landed during the read, after the stop check. The address was read for a call that never started, so it is
+    # recorded nowhere: no start entry, a null source address in the call entry and in the run record.
+    real = docker.__call__
+
+    def halting(cmd, **kwargs):
+        answer = real(cmd, **kwargs)
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) == "inspect":
+            audit.halt("lab-001", "drill", "tester")
+        return answer
+
+    monkeypatch.setattr(run.subprocess, "run", halting)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", result.reasons
+    assert len(docker.sources) == 1 and _tools_run(docker) == []
+    entries = audit.read("lab-001")
+    assert [e for e in entries if e["kind"] == audit.CALL_STARTED] == []
+    call = [e for e in entries if e["kind"] == "call"][-1]
+    assert "source_address" in call["data"] and call["data"]["source_address"] is None and call["data"].get("start_entry") is None
+    record = json.loads(sealed.text(result.record))
+    assert record.get("source_address") is None and fakebackend.SOURCE_ADDRESSES[4] not in json.dumps(record) + audit.read_text("lab-001")
+
+
+@needs_opa
+def test_a_source_address_that_cannot_be_read_is_null_with_its_reason_and_the_call_still_runs(verified, home, docker):
+    # A daemon that will not say the guard's address never stops a call: the commit records null and the guard's
+    # fixed reason, and nothing the daemon said.
+    docker.source_code = 1
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    entries = audit.read("lab-001")
+    started = [e for e in entries if e["kind"] == audit.CALL_STARTED][-1]
+    assert started["data"]["source"] == {"address": None, "reason": f"{guard.SOURCE_UNREAD}: docker inspect exited with 1"}
+    assert entries[-1]["data"]["source_address"] is None
+    assert "No such container" not in json.dumps(entries) and json.loads(sealed.text(result.record))["source_address"] is None
+
+
+@needs_opa
+def test_a_read_of_the_source_that_hangs_leaves_the_commit_budget_and_the_call_runs(verified, home, docker, monkeypatch):
+    # The read of the guard's address waited for all the budget left, so a docker inspect that hung
+    # with 3 seconds left spent it, and the commit refused a call whose address was only unread. The read now waits for
+    # half of what is left at most, and the commit decides with the rest.
+    from knight import commit
+
+    clock = [0.0]
+    monkeypatch.setattr(commit, "_monotonic", lambda: clock[0], raising=False)
+    start, real = run.guard.start, docker.__call__
+    monkeypatch.setattr(run.guard, "start", lambda *a, **k: (not k.get("resolve") and clock.__setitem__(0, 177.0)) or start(*a, **k))
+    waited = []
+
+    def hanging(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) == "inspect" and "{{json .NetworkSettings.Networks}}" in cmd:
+            waited.append(kwargs["timeout"])
+            clock[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", hanging)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", (result.status, result.reasons)
+    assert waited == [1.5]
+    started = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED][-1]
+    assert started["data"]["source"] == {"address": None, "reason": f"{guard.SOURCE_UNREAD}: docker inspect did not answer in time or could not run"}
+
+
+@needs_opa
 def test_a_halt_file_refuses_new_calls(verified, home, docker, idle_daemons):
     from knight import audit
 
@@ -2050,7 +2210,8 @@ def test_a_halt_during_the_tool_marks_the_call_halted(verified, home, docker, id
     real = docker.__call__
 
     def halting(cmd, **kwargs):
-        if cmd[0] == "/usr/bin/docker" and "-sL" not in cmd:
+        # The tool's own docker run: neither the lab lookup nor the read of its guard's address before the commit.
+        if cmd[0] == "/usr/bin/docker" and "-sL" not in cmd and dockerargv.sub(cmd) != "inspect":
             audit.halt("lab-001", "drill", "tester")
         return real(cmd, **kwargs)
 
@@ -4397,6 +4558,8 @@ def _run_parity(verified, docker, monkeypatch, call: dict) -> None:
         "results": [{"status": r.status, "reasons": r.reasons, "argv": r.argv, "evidence_sha256": r.evidence_sha256, "exit_code": r.exit_code, "record": r.record.name} for r in results],
         "records": [sealed.text(r.record) for r in results],
         "docker": docker.calls,
+        # The docker inspect of each tool guard's own address, which FakeDocker keeps apart from `calls`.
+        "sources": docker.sources,
         "guards": guards.events,
         "chain": audit.chain_path("lab-001").read_text(),
     })
@@ -4750,7 +4913,7 @@ def test_the_lab_lookup_is_the_first_container_and_the_commit_comes_after_the_gu
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["deadline"]), data
     assert data == {
         "call_id": call_id, "run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON, "target": "juice-shop.lab.test", "address": "172.18.0.2",
-        "deadline": data["deadline"],
+        "deadline": data["deadline"], "source": {"address": fakebackend.SOURCE_ADDRESSES[4], "reason": None},
     }
 
 

@@ -118,6 +118,13 @@ BROKER_SUBJECT_SLOT = "{subject}"
 # control stream. A profile whose tool is handed a key either way adds no capability: `SETUID` or `SETGID` would let the
 # tool become the broker's user, whose sockets alone its guard lets out.
 CREDENTIAL_DELIVERIES = ("stdin",)
+# A MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) technique id, T and four digits, or a
+# sub-technique id with a dot and three more (T1046, T1595.002), and the most a profile's `attack` list may name.
+# Profile.attack hands the list to every `call` entry, run record and Joust verdict, so validate bounds it here.
+# scripts/check_repo.py check_attack_ids keeps the same two values, since its job installs none of the packages this
+# module's imports need, and tests/test_check_repo_attack.py holds the two equal.
+ATTACK_ID = re.compile(r"T[0-9]{4}(\.[0-9]{3})?")
+MAX_ATTACK_IDS = 16
 
 
 class ProfileError(Exception):
@@ -142,6 +149,16 @@ class Profile:
     @property
     def tool_class(self) -> str:
         return self.data["class"]
+
+    @property
+    def attack(self) -> tuple[str, ...]:
+        """The MITRE ATT&CK technique ids the profile's `attack` list names, in file order, or none when it names none.
+
+        validate refuses a list out of shape and takes a profile with none; scripts/check_repo.py check_attack_ids
+        requires a valid one on every tracked profile.
+        """
+        found = self.data.get("attack")
+        return tuple(found) if isinstance(found, list) else ()
 
     @property
     def broker(self) -> dict[str, Any] | None:
@@ -420,8 +437,13 @@ def validate(data: Any, lane: str, tool: str) -> None:
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
     # A misspelled parser would fail only once the tool had run against the target, so load refuses it. A profile in
     # the osint lane names a parser of kind osint, from osint_parse.py, and a profile in any other lane one of kind tool.
+    # A sensor parser reads a sensor's output, never a tool's, so a profile in any lane naming one is refused first, in
+    # the words scripts/check_repo.py uses for a tracked profile.
     if "parser" in data:
         parser, kind = data["parser"], "osint" if lane == "osint" else "tool"
+        entry = parsers.REGISTRY.get(parser) if isinstance(parser, str) else None
+        if entry is not None and entry.kind == "sensor":
+            raise ProfileError(parsers.SENSOR_REFUSAL)
         if not (
             isinstance(parser, str)
             and parser in parsers.REGISTRY
@@ -430,6 +452,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"parser {parser!r} is not a registered {kind} parser")
     if "output" in data:
         _validate_output(data["output"], "parser" in data, f"{lane}/{tool}")
+    if "attack" in data:
+        _validate_attack(data["attack"])
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
@@ -461,6 +485,20 @@ def validate(data: Any, lane: str, tool: str) -> None:
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+
+
+def _validate_attack(ids: Any) -> None:
+    """`attack`: a list of 1 to MAX_ATTACK_IDS strings, each a full match of ATTACK_ID, none twice.
+
+    The refusal is fixed words and quotes nothing from the list, which may hold any text.
+    """
+    if not (
+        isinstance(ids, list)
+        and 1 <= len(ids) <= MAX_ATTACK_IDS
+        and all(isinstance(i, str) and ATTACK_ID.fullmatch(i) for i in ids)
+        and len(set(ids)) == len(ids)
+    ):
+        raise ProfileError(f"attack must be a list of 1 to {MAX_ATTACK_IDS} MITRE ATT&CK technique ids, each such as T1046 or T1595.002, none named twice")
 
 
 def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:

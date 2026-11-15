@@ -37,6 +37,7 @@ from knight import (
     graph,
     osint_parse,
     parse,
+    parsers,
     plan,
     run,
     scope,
@@ -136,6 +137,152 @@ def test_nmap_output_naming_another_address_is_never_used():
     assert run.foreign_addresses(parse.nmap_xml_v1(mapped), LAB.lure) == []
     with pytest.raises(parse.ParseError, match="entities"):
         parse.nmap_xml_v1(entities)
+
+
+# --- Falco alerts --------------------------------------------------------------------------
+# Falco writes one JSON object per alert. A hostile workload or network steers the text a rule's output quotes and the
+# addresses under output_fields; the parser keeps the rule, the output and the tags cleaned and capped, the two
+# addresses only when they are addresses, and nothing else. The control pattern and the cap are read when this module
+# loads, so a stand-in that widens the parser's own still meets the real ones.
+
+FALCO_CONTROL = parse.CONTROL
+FALCO_FIELD = parse.MAX_FIELD
+# Text in every key the parser never reads, which no record may hold.
+FALCO_UNREAD = "knight-unread-canary"
+
+
+def falco_corpus() -> dict:
+    return mutate.load("falco", sink=LAB.sink, lure=LAB.lure)
+
+
+def falco_line(value: str) -> bytes:
+    """One Falco alert line with `value` in the rule, the output, a tag, the source address and a command line."""
+    alert = {
+        "time": "2026-11-09T10:00:00.123456789Z",
+        "priority": "Warning",
+        "rule": f"Rule {value}",
+        "output": value,
+        "tags": [value, "network"],
+        "output_fields": {"fd.cip": value, "fd.sip": LAB.lure, "proc.cmdline": value, "proc.name": FALCO_UNREAD, FALCO_UNREAD: value},
+        "hostname": FALCO_UNREAD,
+        "source": FALCO_UNREAD,
+        "knight_instruction": FALCO_UNREAD,
+    }
+    return json.dumps(alert).encode() + b"\n"
+
+
+def _falco_address_problem(kept, named) -> str | None:
+    """Whether a kept address is the one the alert named, decided here with ipaddress: canonical, IPv4-mapped read as IPv4, no scope id."""
+    if kept is None:
+        return None
+    try:
+        ip = ipaddress.ip_address(named)
+    except ValueError:
+        return f"the address {kept!r} was kept from {named[:80]!r}, which is not one"
+    if getattr(ip, "scope_id", None) or len(named) > 64:
+        return f"the address {kept!r} was kept from {named[:80]!r}"
+    if kept != str(getattr(ip, "ipv4_mapped", None) or ip):
+        return f"the address {kept!r} is not the one spelling of {named[:80]!r}"
+    return None
+
+
+def _falco_problem(records: list[dict], named: str | None = None) -> str | None:
+    """The first property the records break, or None."""
+    declared = set(parsers.REGISTRY["falco_json_v1"].fields)
+    for record in records:
+        extra = sorted(set(record) - declared)
+        if extra:
+            return f"a record names a field falco_json_v1 does not declare: {extra}"
+        texts = [(key, v) for key, v in record.items() if isinstance(v, str)]
+        texts += [("a tag", t) for t in record.get("tags") or [] if isinstance(t, str)]
+        for key, text in texts:
+            if FALCO_CONTROL.search(text):
+                return f"{key} {text[:80]!r} holds a control character"
+            if len(text) > FALCO_FIELD:
+                return f"{key} {text[:80]!r} is longer than {FALCO_FIELD}"
+            if FALCO_UNREAD in text:
+                return f"{key} holds the unread value"
+        if named is not None:
+            problem = _falco_address_problem(record.get("source_ip"), named)
+            if problem:
+                return problem
+    try:
+        parsers.check_records("falco_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def falco_alerts(lab: mutate.Lab) -> Callable[[str], mutate.Measurement]:
+    """A value in every field of one alert a hostile workload can steer: kept cleaned and capped, or not at all."""
+
+    def measure(value: str) -> mutate.Measurement:
+        try:
+            records = parse.falco_json_v1(falco_line(value))
+        except parse.ParseError as exc:
+            return mutate.Measurement(("refused", str(exc)[:40]))
+        violation = f"one line became {len(records)} records" if len(records) != 1 else None
+        violation = violation or _falco_problem(records, value)
+        if violation is None and records[0].get("dest_ip") != lab.lure:
+            violation = f"the destination {records[0].get('dest_ip')!r} is not the address the line named"
+        output = records[0].get("output") if records else None
+        signature = (len(records), records[0].get("source_ip") is not None if records else False, output is None, output == value, len(output or "") == FALCO_FIELD)
+        return mutate.Measurement(signature, violation)
+
+    return measure
+
+
+def falco_document(data: bytes) -> tuple[str, int]:
+    """What the parser makes of a whole Falco file, and how many records. Kept records must hold every property the fields pass measures."""
+    try:
+        records = parse.falco_json_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _falco_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+def test_falco_alert_values_stay_inert_in_every_field(capsys):
+    seeds = falco_corpus()["fields"]
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case, mutate.respell_ip]
+    tried, archive = mutate.explore(seeds, falco_alerts(LAB), ops, rounds=ROUNDS, seed=46)
+    assert violations(tried) == []
+    # One record each time: an address kept or not, and the output kept whole, cleaned, cut at the cap or emptied out.
+    named = {
+        "kept whole": (1, False, False, True, False),
+        "cleaned": (1, False, False, False, False),
+        "capped": (1, False, False, False, True),
+        "emptied out": (1, False, True, False, False),
+        "address kept": (1, True, False, True, False),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the Falco pass never reached: {missing}"
+    report("falco", tried, archive, capsys)
+
+
+def _falco_padded(data: bytes, size: int) -> bytes:
+    """`data` padded with JSON whitespace inside its last object to `size` bytes."""
+    body = data.rstrip(b"\n")[:-1]
+    return body + b" " * (size - len(body) - 2) + b"}\n"
+
+
+def test_falco_files_that_break_their_shape_are_refused():
+    doc = falco_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        data = case["doc"].encode()
+        if "cap_offset" in case:
+            data = _falco_padded(data, parse.FALCO_MAX_INPUT + case["cap_offset"])
+            assert len(data) == parse.FALCO_MAX_INPUT + case["cap_offset"]
+        got = falco_document(data)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["doc"][:80], case["expect"], case["records"], got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    # The hand-built fixtures beside the parser's own tests meet the same properties.
+    for path in sorted((mutate.ROOT / "tests" / "fixtures" / "falco").glob("*.jsonl")):
+        assert falco_document(path.read_bytes())[0] == "kept", path.name
 
 
 # --- ZAP alerts ----------------------------------------------------------------------------
@@ -1033,6 +1180,40 @@ def test_a_banner_the_parser_refuses_is_an_outcome_not_a_violation(monkeypatch):
 
     monkeypatch.setattr(parse, "nmap_xml_v1", refuse)
     assert mutate.banner(LAB)("x") == mutate.Measurement(("refused", "too large"))
+
+
+def test_the_falco_measurement_reports_a_parser_that_keeps_control_characters(monkeypatch):
+    monkeypatch.setattr(parse, "clean", lambda value: value)
+    # JSON carries an override and an escape code as they are, so only the parser's cleaning removes them.
+    for value in ("‮gnp.exe", "\x1b[2Jowned"):
+        violation = falco_alerts(LAB)(value).violation
+        assert violation is not None and "control character" in violation, value
+
+
+def test_the_falco_measurement_reports_a_parser_that_keeps_output_fields(monkeypatch):
+    real = parse.falco_json_v1
+
+    def keeps(data):
+        alerts = [json.loads(line) for line in data.decode().splitlines()]
+        return [dict(record, output_fields=alert["output_fields"]) for record, alert in zip(real(data), alerts, strict=True)]
+
+    monkeypatch.setattr(parse, "falco_json_v1", keeps)
+    violation = falco_alerts(LAB)("bash").violation
+    assert violation is not None and "does not declare" in violation and "output_fields" in violation
+
+
+def test_the_falco_measurement_reports_a_parser_that_keeps_a_raw_tag(monkeypatch):
+    real = parse.falco_json_v1
+
+    def keeps(data):
+        alerts = [json.loads(line) for line in data.decode().splitlines()]
+        return [dict(record, tags=alert["tags"]) for record, alert in zip(real(data), alerts, strict=True)]
+
+    monkeypatch.setattr(parse, "falco_json_v1", keeps)
+    violation = falco_alerts(LAB)("\x1b[31mnetwork").violation
+    assert violation is not None and violation.startswith("a tag") and "control character" in violation
+    violation = falco_alerts(LAB)("t" * 1000).violation
+    assert violation is not None and violation.startswith("a tag") and "longer than" in violation
 
 
 def test_the_alert_measurement_reports_a_parser_that_keeps_control_characters(

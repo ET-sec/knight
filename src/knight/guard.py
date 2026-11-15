@@ -13,6 +13,17 @@ with docker exec, and reads no guard output at all; the guard starts with
 (`--network container:<guard>`) with no capabilities, so it cannot change
 the rules, and every packet it sends to any other address is dropped.
 
+Every packet the tool sends therefore leaves from the guard's own address on
+the call's network, its source address. Once the guard is up, and before
+the call commits, container.Docker.run asks the daemon, never the guard, for
+that address (source_address): one docker inspect bounded in time by what
+the call's budget before its commit leaves, whose answer is read whole, its
+length checked after the read, and kept only as an address ipaddress reads,
+in the family of the address the guard opened. The commit records it (commit.entry_data), so the Joust can
+match a sensor's alert to the step that sent it. An address the daemon does
+not give is recorded as null with one of a few fixed reasons, and the call
+goes on; nothing the daemon said reaches the record.
+
 A name lookup gets a guard of its own, a resolve guard (`resolve=True`):
 it opens only Docker's embedded resolver at 127.0.0.11, and only on an
 internal network, which the guard checks with the daemon before it starts.
@@ -113,6 +124,12 @@ EMBEDDED_RESOLVER = "127.0.0.11"
 DNS_PORT = 53
 # The largest user id iptables' owner match takes; guard.sh refuses any above it.
 MAX_OWNER = 4294967294
+# How long the docker inspect that reads a guard's own address may take, and the longest answer Knight keeps from it:
+# the answer is read whole and a longer one is refused after the read.
+SOURCE_SECONDS = 5
+MAX_SOURCE_ANSWER = 65536
+# The start of every reason source_address gives for an address it could not read; each reason is fixed words.
+SOURCE_UNREAD = "the guard's own address could not be read"
 # How long a halt's guard drops may take on one daemon before its kill goes ahead, and how many run at once.
 DROP_SECONDS = 5.0
 DROP_WORKERS = 16
@@ -342,6 +359,53 @@ def _ready(name: str, *, daemon: daemons.Daemon, env: dict[str, str], limit: Cal
             raise GuardError("egress guard exited before its firewall was ready; container logs are off, so docs/maintenance.md says how to run the guard by hand")
         time.sleep(0.1)
     raise GuardError("egress guard did not report ready")
+
+
+def source_address(name: str, network: str, toward: str, *, daemon: daemons.Daemon, seconds: float = SOURCE_SECONDS) -> str:
+    """The address the guard `name` has on `network`, in the family of `toward`, the address it opened: the source
+    address of every packet its tool sends, as the daemon reports it, in ipaddress's one spelling.
+
+    Read once the guard is up, with one docker inspect through _docker bounded by `seconds` (SOURCE_SECONDS, or
+    less when the call's budget before its commit leaves less). Its answer is read whole and its length checked after
+    the read: one longer than MAX_SOURCE_ANSWER characters is refused before it is parsed. It starts, stops and
+    changes nothing; its one read is the docker inspect above. An IPv4 address carried in IPv6 counts as IPv4, as
+    the guard opens it. Raises GuardError in fixed words when the address cannot be read: no text the
+    daemon gave, and none of `toward`, is ever in it, so the reason can be recorded beside a null address.
+    """
+    try:
+        opened = ipaddress.ip_address(toward)
+    except ValueError:
+        raise GuardError(f"{SOURCE_UNREAD}: the address the guard opened is not an IP address") from None
+    family = 4 if opened.version == 4 or getattr(opened, "ipv4_mapped", None) is not None else 6
+    try:
+        argv = daemon.argv("inspect", "--type", "container", "--format", "{{json .NetworkSettings.Networks}}", name)
+        proc = _docker(argv, daemon.env(), SOURCE_UNREAD, "docker inspect", seconds)
+    except (GuardError, daemons.DaemonError):
+        raise GuardError(f"{SOURCE_UNREAD}: docker inspect did not answer in time or could not run") from None
+    if proc.returncode != 0:
+        raise GuardError(f"{SOURCE_UNREAD}: docker inspect exited with {proc.returncode}")
+    if len(proc.stdout) > MAX_SOURCE_ANSWER:
+        raise GuardError(f"{SOURCE_UNREAD}: the daemon's answer is longer than {MAX_SOURCE_ANSWER} characters")
+    try:
+        networks = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        networks = None
+    if not isinstance(networks, dict):
+        raise GuardError(f"{SOURCE_UNREAD}: the daemon's answer is not a JSON object of networks")
+    shown = networks.get(network)
+    said = shown.get("IPAddress" if family == 4 else "GlobalIPv6Address") if isinstance(shown, dict) else None
+    if said is None or said == "":
+        raise GuardError(f"{SOURCE_UNREAD}: the daemon names no address of that family for the guard on its network")
+    try:
+        if not isinstance(said, str):
+            raise ValueError(said)
+        found = ipaddress.ip_address(said)
+    except ValueError:
+        raise GuardError(f"{SOURCE_UNREAD}: the daemon names an address Knight cannot read") from None
+    # A zone is free text the daemon chose, and an address of the other family is no source of this call.
+    if found.version != family or getattr(found, "scope_id", None):
+        raise GuardError(f"{SOURCE_UNREAD}: the daemon names an address Knight cannot read")
+    return str(found)
 
 
 def _internal(network: str, *, daemon: daemons.Daemon, seconds: float = START_SECONDS) -> None:

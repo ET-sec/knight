@@ -18,6 +18,7 @@ hold, and run.py parses through it, so every record is checked against them.
 from __future__ import annotations
 
 import base64
+import calendar
 import hashlib
 import ipaddress
 import json
@@ -1149,6 +1150,124 @@ def zap_websocket_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- Falco alerts (milestone M4): what a host sensor said it saw during a run -------------------------------------
+
+# A Falco file is the size of one run's alerts. Its cap is a quarter of MAX_INPUT so the parser child's answer stays
+# under half its wire cap (sandbox.MAX_WIRE): a short line grows about four times as a record, and escaped text three.
+FALCO_MAX_INPUT = 4 * 1024 * 1024
+# Falco's priorities, most severe first, as syslog numbers its levels: a rank is the place in this table.
+FALCO_PRIORITIES = ("Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Informational", "Debug")
+FALCO_RANK = {name: rank for rank, name in enumerate(FALCO_PRIORITIES)}
+FALCO_MAX_TAGS = 8  # tags kept per alert, after cleaning
+FALCO_MAX_ADDRESS = 64  # characters of an address read; no spelling of an IP address is longer
+# The two output_fields keys read as addresses, by the record key each fills. No other output_fields key is read.
+FALCO_ADDRESS_KEYS = {"source_ip": "fd.cip", "dest_ip": "fd.sip"}
+FALCO_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?Z")
+
+
+def _falco_time(value: Any, where: str) -> str:
+    """A UTC time as Falco writes it, to nanoseconds, in the form audit._now writes: cut to microseconds."""
+    match = FALCO_TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ParseError(f"{where}: time is not a UTC time")
+    year, month, day, hour, minute, second = (int(part) for part in match.groups()[:6])
+    if year < 1 or not 1 <= month <= 12 or not 1 <= day <= calendar.monthrange(year, month)[1] or hour > 23 or minute > 59 or second > 59:
+        raise ParseError(f"{where}: time is not a UTC time")
+    fraction = (match.group(7) or "").ljust(9, "0")[:6]
+    return f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}.{fraction}Z"
+
+
+def _falco_address(value: Any, key: str, where: str) -> str | None:
+    """An address under output_fields in its one spelling, or None when it is missing or does not parse as one.
+
+    Text that is not an address is never kept, so a path, a name or an address with a zone leaves the field None.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ParseError(f"{where}: output_fields {key} is not text")
+    if len(value) > FALCO_MAX_ADDRESS:
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if getattr(ip, "scope_id", None):
+        return None
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+def _falco_alert(alert: Any, n: int) -> dict[str, Any]:
+    where = f"Falco output line {n}"
+    if not isinstance(alert, dict):
+        raise ParseError(f"{where} is not an object")
+    time = _falco_time(alert.get("time"), where)
+    priority = alert.get("priority")
+    if not isinstance(priority, str) or priority not in FALCO_RANK:
+        raise ParseError(f"{where}: priority is not a Falco priority name")
+    rule = alert.get("rule")
+    if not isinstance(rule, str):
+        raise ParseError(f"{where}: rule is not text")
+    said = alert.get("output")
+    if said is not None and not isinstance(said, str):
+        raise ParseError(f"{where}: output is not text")
+    tags = alert.get("tags")
+    if tags is None:
+        tags = []
+    if not isinstance(tags, list):
+        raise ParseError(f"{where}: tags is not a list")
+    if not all(isinstance(tag, str) for tag in tags):
+        raise ParseError(f"{where}: a tag is not text")
+    kept: list[str] = []
+    for tag in tags:
+        if len(kept) == FALCO_MAX_TAGS:
+            break
+        text = clean(tag)
+        if text is not None:
+            kept.append(text)
+    fields = alert.get("output_fields")
+    if fields is None:
+        fields = {}
+    if not isinstance(fields, dict):
+        raise ParseError(f"{where}: output_fields is not an object")
+    record: dict[str, Any] = {"line": n, "time": time, "rule": clean(rule), "priority": priority, "priority_rank": FALCO_RANK[priority]}
+    for name, key in FALCO_ADDRESS_KEYS.items():
+        record[name] = _falco_address(fields.get(key), key, where)
+    record.update(tags=kept, output=clean(said), basis={"time": "observed", "priority": "observed"})
+    return record
+
+
+def falco_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """Falco's JSON output, one alert per line: the time, the priority, the rule, the output, the tags and two addresses.
+
+    Every alert field is hostile text: a rule's output quotes process names, paths and command lines the traffic can
+    shape. The priority must be a name in FALCO_PRIORITIES, spelled as Falco spells it. The rule, the output and up
+    to FALCO_MAX_TAGS tags are cleaned and capped. Of output_fields only the two keys FALCO_ADDRESS_KEYS names are
+    read, and an address is kept only when it parses as one. Every other key, Falco's or planted, is never read.
+    Lines are split on a line feed alone, as Falco writes them, since a JSON string may hold other line breaks. A
+    blank line, a line that is not an object, and a file past FALCO_MAX_INPUT bytes or the registry's record cap are
+    refused whole; nothing is cut. A refusal names the line and a key, never a value.
+    """
+    if len(data) > FALCO_MAX_INPUT:
+        raise ParseError(f"Falco output is larger than {FALCO_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError("Falco output starts with a byte order mark")
+    lines = utf8(data, "Falco output").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    # Imported here because knight.parsers imports this module to build its table.
+    from knight import parsers
+
+    if len(lines) > parsers.MAX_RECORDS:
+        raise ParseError(f"Falco output holds more than {parsers.MAX_RECORDS} lines")
+    records = []
+    for n, raw in enumerate(lines, 1):
+        if not raw.strip():
+            raise ParseError(f"Falco output line {n} is blank")
+        records.append(_falco_alert(loads(raw, f"Falco output line {n}"), n))
+    return records
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -1157,11 +1276,13 @@ PARSERS = {
     "replay_v1": replay_v1,
     "playwright_har_v1": playwright_har_v1,
     "zap_websocket_v1": zap_websocket_v1,
+    "falco_json_v1": falco_json_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, exchanges
 # hold what a browser sent and received while it loaded a page, and frames hold the messages of a WebSocket capture
-# and the alerts raised on them.
+# and the alerts raised on them. No profile names falco_json_v1, so its records, the alerts a sensor saw, reach no
+# run record field; the Joust reads them.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -1170,6 +1291,7 @@ RECORD_FIELD = {
     "replay_v1": "responses",
     "playwright_har_v1": "exchanges",
     "zap_websocket_v1": "frames",
+    "falco_json_v1": "alerts_seen",
 }
 
 

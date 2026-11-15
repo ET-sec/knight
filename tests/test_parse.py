@@ -666,6 +666,17 @@ def test_a_constant_json_does_not_have_is_a_parse_error(constant):
     assert parse.loads('{"a": 1e400}', "x")["a"] == float("inf")
 
 
+def test_a_falco_address_over_the_cap_is_rejected_before_it_is_parsed(monkeypatch):
+    # FALCO_MAX_ADDRESS caps an output_fields address before ipaddress.ip_address sees it: a hostile Falco file's
+    # field runs up to the file cap, and ip_address's IPv6 path splits a long value on ":" into a list as large as
+    # the input before it rejects it. A value one over the cap returns None, and ip_address is never asked to parse it.
+    seen = []
+    monkeypatch.setattr(parse.ipaddress, "ip_address", lambda value: seen.append(value))
+    over = "9" * (parse.FALCO_MAX_ADDRESS + 1)
+    assert parse._falco_address(over, "fd.cip", "where") is None
+    assert seen == []
+
+
 # --- The HAR parser, read on fixtures ----------------------------------------------------------------------------
 # Each test below failed before its fix: knight.parse had no playwright_har_v1. Every fixture under tests/fixtures/har/ is
 # recorded-style: built by hand in the shape Playwright writes (HAR 1.2, bodies embedded), not recorded from a browser.

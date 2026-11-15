@@ -1869,3 +1869,106 @@ def container_isolation():
     from knight import container
 
     return container.Isolation("knight-lab", "r1", "lab-001", "osint", allowed="192.0.2.7", port=443, guard_image="knight-guard:test")
+
+
+# --- The guard's own address, read from its daemon for the call's commit ---------------
+# Each test below failed before its fix: guard.py had no source_address.
+
+# What docker container inspect prints for {{json .NetworkSettings.Networks}}, trimmed to the keys Knight reads.
+NETWORKS = {
+    "knight-lab": {"IPAddress": "172.18.0.5", "GlobalIPv6Address": "FD00:DB8:0:0::5", "Gateway": "172.18.0.1"},
+    "knight-egress": {"IPAddress": "172.19.0.9", "GlobalIPv6Address": ""},
+}
+# Planted in every daemon answer and error below; never seen in what source_address raises.
+SOURCE_CANARY = "KNIGHTSOURCECANARY"
+
+
+class Inspect:
+    """Answers the one docker command source_address runs, and keeps it with the time limit it was given."""
+
+    def __init__(self, code=0, stdout=None, stderr="", raises=None):
+        self.code, self.stdout, self.stderr, self.raises = code, json.dumps(NETWORKS) if stdout is None else stdout, stderr, raises
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append((cmd, kwargs))
+        if self.raises is not None:
+            raise self.raises
+        return subprocess.CompletedProcess(cmd, self.code, self.stdout, self.stderr)
+
+
+def inspecting(monkeypatch, **kw) -> Inspect:
+    f = Inspect(**kw)
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(guard.subprocess, "run", f)
+    return f
+
+
+@pytest.mark.parametrize(("network", "toward", "found"), [
+    ("knight-lab", "172.18.0.2", "172.18.0.5"),
+    ("knight-lab", "fd00:db8::2", "fd00:db8::5"),
+    ("knight-egress", "198.51.100.7", "172.19.0.9"),
+    # An IPv4 address carried in IPv6 is the IPv4 address the guard opened, so the guard's IPv4 address is its source.
+    ("knight-lab", "::ffff:172.18.0.2", "172.18.0.5"),
+])
+def test_a_guards_source_address_is_read_from_its_daemon_with_one_bounded_inspect(monkeypatch, network, toward, found):
+    # The tool runs in its guard's network namespace, so the guard's address on the call's network, in the family of
+    # the address it opened, is the source every packet of the call carries. Knight asks the daemon, never the guard,
+    # with one docker command bounded by SOURCE_SECONDS, and keeps the address in its one spelling.
+    f = inspecting(monkeypatch)
+    assert guard.source_address("knight-c1-1-guard", network, toward, daemon=daemons.lanes()) == found
+    ((cmd, kwargs),) = f.calls
+    assert dockerargv.args(cmd) == ["inspect", "--type", "container", "--format", "{{json .NetworkSettings.Networks}}", "knight-c1-1-guard"]
+    assert dockerargv.split(cmd)[0][1:] == ["--host", daemons.lanes().host]
+    assert kwargs["timeout"] == guard.SOURCE_SECONDS and 0 < guard.SOURCE_SECONDS <= guard.READY_SECONDS
+
+
+@pytest.mark.parametrize(("kw", "network", "toward", "why"), [
+    ({"code": 1, "stderr": f"Error: No such container: {SOURCE_CANARY}"}, "knight-lab", "172.18.0.2", "docker inspect exited with 1"),
+    ({"raises": subprocess.TimeoutExpired(["docker"], 5)}, "knight-lab", "172.18.0.2", "docker inspect did not answer in time or could not run"),
+    ({"raises": OSError(f"no such file: {SOURCE_CANARY}")}, "knight-lab", "172.18.0.2", "docker inspect did not answer in time or could not run"),
+    ({"stdout": f"not json {SOURCE_CANARY}"}, "knight-lab", "172.18.0.2", "the daemon's answer is not a JSON object of networks"),
+    ({"stdout": json.dumps([SOURCE_CANARY])}, "knight-lab", "172.18.0.2", "the daemon's answer is not a JSON object of networks"),
+    ({"stdout": "[" * 30000 + "]" * 30000}, "knight-lab", "172.18.0.2", "the daemon's answer is not a JSON object of networks"),
+    ({"stdout": "LONG"}, "knight-lab", "172.18.0.2", "the daemon's answer is longer than LONG characters"),
+    ({}, "knight-other", "172.18.0.2", "the daemon names no address of that family for the guard on its network"),
+    ({}, "knight-egress", "2001:db8::7", "the daemon names no address of that family for the guard on its network"),
+    ({"stdout": json.dumps({"knight-lab": SOURCE_CANARY})}, "knight-lab", "172.18.0.2", "the daemon names no address of that family for the guard on its network"),
+    ({"stdout": json.dumps({"knight-lab": {"IPAddress": SOURCE_CANARY}})}, "knight-lab", "172.18.0.2", "the daemon names an address Knight cannot read"),
+    ({"stdout": json.dumps({"knight-lab": {"IPAddress": 172}})}, "knight-lab", "172.18.0.2", "the daemon names an address Knight cannot read"),
+    ({"stdout": json.dumps({"knight-lab": {"IPAddress": " 172.18.0.5"}})}, "knight-lab", "172.18.0.2", "the daemon names an address Knight cannot read"),
+    # A zone is free text a daemon chose, so an address carrying one is never kept.
+    ({"stdout": json.dumps({"knight-lab": {"GlobalIPv6Address": f"fd00:db8::5%{SOURCE_CANARY}"}})}, "knight-lab", "fd00:db8::2", "the daemon names an address Knight cannot read"),
+    # The family the guard opened decides which address is the source; one of the other family is never taken for it.
+    ({"stdout": json.dumps({"knight-lab": {"IPAddress": "fd00:db8::5"}})}, "knight-lab", "172.18.0.2", "the daemon names an address Knight cannot read"),
+    ({}, "knight-lab", f"not an address {SOURCE_CANARY}", "the address the guard opened is not an IP address"),
+])
+def test_a_source_address_that_cannot_be_read_is_a_guard_error_in_fixed_words(monkeypatch, kw, network, toward, why):
+    # The commit records why the address is missing, and the chain outlives the shred of the evidence, so nothing the
+    # daemon said, and no text the caller passed, ever reaches the reason: each is one of a few fixed sentences.
+    if kw.get("stdout") == "LONG":
+        # An answer past the cap, of any shape, is refused before it is parsed; it is read whole first.
+        kw = {"stdout": json.dumps({"knight-lab": {"IPAddress": SOURCE_CANARY + "x" * guard.MAX_SOURCE_ANSWER}})}
+        why = why.replace("LONG", str(guard.MAX_SOURCE_ANSWER))
+    inspecting(monkeypatch, **kw)
+    with pytest.raises(guard.GuardError) as exc:
+        guard.source_address("knight-c1-1-guard", network, toward, daemon=daemons.lanes())
+    assert str(exc.value) == f"{guard.SOURCE_UNREAD}: {why}"
+    # Nothing the daemon said rides along as a cause or a context either.
+    assert SOURCE_CANARY not in str(exc.value) and exc.value.__cause__ is None and (exc.value.__context__ is None or exc.value.__suppress_context__)
+
+
+def test_a_source_address_read_takes_the_time_limit_its_caller_gives(monkeypatch):
+    # The read runs before the commit, so Docker.run cuts its limit by the call's budget before the
+    # commit and hands what is left here; with none given it is SOURCE_SECONDS.
+    f = inspecting(monkeypatch)
+    assert guard.source_address("knight-c1-1-guard", "knight-lab", "172.18.0.2", daemon=daemons.lanes(), seconds=1.5) == "172.18.0.5"
+    ((_, kwargs),) = f.calls
+    assert kwargs["timeout"] == 1.5
+
+
+def test_a_source_address_read_with_no_docker_command_line_is_a_guard_error_in_fixed_words(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: None)
+    with pytest.raises(guard.GuardError) as exc:
+        guard.source_address("knight-c1-1-guard", "knight-lab", "172.18.0.2", daemon=daemons.lanes())
+    assert str(exc.value) == f"{guard.SOURCE_UNREAD}: docker inspect did not answer in time or could not run"

@@ -82,6 +82,9 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.subprocess, "run", fake)
     monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: name)
     monkeypatch.setattr(run.guard, "stop", lambda name, **_: None)
+    # The guard's own address, which the daemon would give before the commit, without a docker inspect: the fixed one
+    # the fake backend gives, in the family of the address the guard opened.
+    monkeypatch.setattr(run.guard, "source_address", lambda name, network, toward, **_: fakebackend.SOURCE_ADDRESSES[6 if ":" in toward else 4])
     monkeypatch.setattr(run, "network_for", lambda target, box: "knight-lab")
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
     monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))

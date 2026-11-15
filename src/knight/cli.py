@@ -14,7 +14,9 @@ against the chain with `knight report lint`, signing both tiers as the
 tester of record with `knight report sign`, ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
-audit verify`, `show`, `decisions` and `attempts`, reading the scheduler's records of one call with `knight sched
+audit verify`, `show`, `decisions` and `attempts`, judging each finished call against a host sensor's alerts with
+`knight joust ingest`, which reads a Falco output file and records a pull entry and a verdict for each call the pull can judge, and listing the newest
+verdicts with `knight joust show`, reading the scheduler's records of one call with `knight sched
 explain` and `replay`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`, with the sealed
 application programming interface (API)
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import functools
 import hashlib
 import io
@@ -61,7 +64,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, keystore, knightd, lab, notes, observe, opa, osint, parse, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -2362,6 +2365,184 @@ def _audit_attempts(args: argparse.Namespace) -> int:
     return 0
 
 
+JOUST_MISSING = "there is no Falco file at the path given"
+JOUST_NOT_REGULAR = "the Falco file is not a regular file; a symbolic link, a directory or a pipe is refused"
+JOUST_CHANGED = "the Falco file changed while it was read; copy it or stop the sensor and ingest again"
+
+
+def _joust_read(path: Path) -> bytes:
+    """The Falco file's bytes, read as run.check_input_members reads an input member: opened without following a
+    symbolic link, its type and size read from the open descriptor, and at most the parser's cap plus one byte read.
+    A file changed while it was read, and is refused (JOUST_CHANGED), when the bytes read differ in length from the
+    first size, or when the descriptor's size, modification time or change time, read again once the read ends,
+    differs from the first. So a change during the read is caught when it moves the descriptor's size or either
+    timestamp: a rewrite in place to the same length, or a cut and refill to it, is refused as a sensor still appending
+    is, even when the writer puts the old modification time back, since no caller can set the change time. A change
+    that lands inside one tick of the filesystem's clock moves neither timestamp, and no stat can see it."""
+    cap = parse.FALCO_MAX_INPUT
+    try:
+        # Nonblocking, so a pipe planted in the file's place is refused below instead of hanging the open.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise joust.JoustError(JOUST_MISSING) from None
+    except OSError as exc:
+        # O_NOFOLLOW refuses a symbolic link with ELOOP.
+        raise joust.JoustError(JOUST_NOT_REGULAR if exc.errno == errno.ELOOP else "the Falco file could not be opened") from None
+    handle = None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise joust.JoustError(JOUST_NOT_REGULAR)
+        if info.st_size > cap:
+            raise joust.JoustError(f"the Falco file is larger than {cap} bytes")
+        handle = os.fdopen(fd, "rb")
+    finally:
+        # Until the file object owns the descriptor, every way out closes it here.
+        if handle is None:
+            os.close(fd)
+    with handle:
+        data = handle.read(min(info.st_size, cap) + 1)
+        # The length alone misses a rewrite to the same length, so the still open
+        # descriptor's size and two timestamps are compared with the first ones too. A writer can put the modification
+        # time back (utime, touch -r); the change time moves on every write and every utime, and no caller can set it.
+        after = os.fstat(handle.fileno())
+    if len(data) > cap:
+        raise joust.JoustError(f"the Falco file grew past {cap} bytes while it was read")
+    if len(data) != info.st_size or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+        # A sensor still writing the file, or a rotation that cut it, between the size read and the end of the read: the
+        # bytes are not one file's, and the parser would refuse a half line as if the sensor wrote it so, or judge it.
+        raise joust.JoustError(JOUST_CHANGED)
+    return data
+
+
+def _joust_ingest(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise joust.JoustError("the scope is for another engagement")
+    # The threshold decides what counts as detected, so only the signed scope gives it.
+    threshold = joust.alert_priority(verified)
+    # A closed engagement takes nothing more, so it is refused here with the chain that does not verify, before the read
+    # and the seal, and no sealed file is left that no entry names. The pull's own append
+    # checks again under the chain's lock, for a close that lands after this.
+    shut = audit.closed_entry(_verified_chain(args.engagement))
+    if shut is not None:
+        raise joust.JoustError(audit.closed_refusal(args.engagement, shut))
+    data = _joust_read(Path(args.falco))
+    try:
+        alerts = sandbox.parse(parsers.get(joust.PARSER), data)
+    except sandbox.SandboxViolation:
+        raise joust.JoustError("the Falco parser tried something its sandbox denies; nothing it returned is used") from None
+    except parsers.FieldError:
+        raise joust.JoustError("the Falco parser returned a record its declared fields do not allow") from None
+    except parse.ParseError as exc:
+        # The parser refuses in fixed words that name a line and a key, never a value from the file.
+        raise joust.JoustError(f"the Falco file was refused: {exc}") from None
+    except sandbox.SandboxError:
+        raise joust.JoustError("the Falco file could not be parsed in the parser sandbox") from None
+    # A file with no alert covers no span, so it is refused before anything is sealed, and so is an alert whose time or
+    # priority the matcher cannot read, so no sealed file is left that no entry names.
+    joust.span(alerts)
+    joust.prepare(alerts)
+    # Sealed before any verdict names it, so every verdict's file hash names evidence the engagement keeps.
+    digest = run.store_evidence(args.engagement, data)
+    # The pull's own entry names the signed scope the threshold came from, so a verdict can be traced to it.
+    written, unjudged, pulled = joust.ingest(args.engagement, alerts, threshold, digest, decision.scope_sha256(verified))
+    counts = {status: sum(1 for e in written if e["data"]["status"] == status) for status in joust.STATUSES}
+    print(f"{len(written)} verdicts written from {len(alerts)} alerts, threshold {t(threshold)}, file sha256 {t(digest)}, pull entry {t(pulled['seq'])}")
+    print("  " + "  ".join(f"{status} {counts[status]}" for status in joust.STATUSES))
+    # A step this file did not cover keeps its older verdict when it has one; one with none is still waiting for a pull.
+    held = {e["data"]["call_entry"] for e in joust.newest(_verified_chain(args.engagement))}
+    outside = [row for row in unjudged if row["reason"] == joust.NOT_COVERED]
+    standing = sum(1 for row in outside if row["call_entry"] in held)
+    # A pull never lowers a step's verdict, so a step it would have lowered keeps the older one.
+    kept = sum(1 for row in unjudged if row["reason"] == joust.WOULD_LOWER)
+    # A step this file judged before keeps the verdict it gave, so ingesting a file again writes no second one.
+    already = sum(1 for row in unjudged if row["reason"] == joust.ALREADY_PULLED)
+    # A pull with no alert from a source address the engagement's calls used judges no step; its file is still sealed
+    # and named by its pull entry, so nothing was refused.
+    unknown = sum(1 for row in unjudged if row["reason"] == joust.NO_KNOWN_SOURCE)
+    # A step with no match whose address no alert of the file names as destination on both sides of its window:
+    # nothing showed a sensor watching it, so no verdict is written.
+    unwatched = sum(1 for row in unjudged if row["reason"] == joust.NOT_WATCHED)
+    # A step whose verdict from this file equals its newest keeps that one, so the same alerts in other bytes add no
+    # entry.
+    same = sum(1 for row in unjudged if row["reason"] == joust.NO_CHANGE)
+    # A step with an older verdict this Knight cannot read gets no verdict over it. Show lists a step that holds a
+    # verdict under that verdict, not under a reason, so ingest names the reason here.
+    unreadable = sum(1 for row in unjudged if row["reason"] == joust.UNREADABLE_OLDER)
+    if pulled["data"]["known_source_alerts"] == 0:
+        print(f"  not judged, since {joust.NO_KNOWN_SOURCE}: {unknown}")
+    if unwatched:
+        print(f"  not judged, since {joust.NOT_WATCHED}: {unwatched}")
+    if pulled["data"]["future_alerts"]:
+        print(f"  alerts dated after this pull's own time, which extend no span: {pulled['data']['future_alerts']}")
+    if already:
+        print(f"  already judged from this file, so their verdicts from it stand: {already}")
+    if standing:
+        print(f"  outside this file's span, so their older verdicts stand: {standing}")
+    if len(outside) > standing:
+        print(f"  outside this file's span, with no verdict yet: {len(outside) - standing}")
+    if kept:
+        print(f"  kept an older verdict this pull would have lowered: {kept}")
+    if same:
+        print(f"  unchanged, since {joust.NO_CHANGE}: {same}")
+    if unreadable:
+        print(f"  not judged, since {joust.UNREADABLE_OLDER}: {unreadable}")
+    rest = len(unjudged) - len(outside) - kept - already - unknown - unwatched - same - unreadable
+    if rest > 0:
+        print(f"  not judged: {rest} (knight joust show {t(args.engagement)})")
+    return 0
+
+
+def _joust_show(args: argparse.Namespace) -> int:
+    entries = _verified_chain(args.engagement)
+    shown, unjudged = joust.newest(entries), joust.not_judged(entries)
+    # Each verdict's pull entry, for the count of its alerts dated after the pull, which no verdict copies.
+    pulls = {e["seq"]: e["data"] for e in entries if e.get("kind") == joust.PULL and isinstance(e.get("data"), dict)}
+    if args.json:
+        print(json.dumps({"verdicts": shown, "not_judged": unjudged}, indent=2, sort_keys=True))
+        return 0
+    print(f"verdicts: {len(shown)} (the newest of each step)")
+    for e in shown:
+        d = e["data"]
+        pull = d.get("pull") if isinstance(d.get("pull"), dict) else {}
+        future = pulls.get(pull.get("entry"), {}).get("future_alerts") if type(pull.get("entry")) is int else None
+        later = f", {t(future)} dated after the pull" if type(future) is int else ""
+        window = d.get("window") if isinstance(d.get("window"), dict) else {}
+        ids = ", ".join(t(i) for i in d.get("attack_ids") or []) or "none"
+        # Alerts in the step's window that name no usable address match no step; the status line says when there were
+        # any, so a step such an alert fired during never reads as plainly invisible.
+        loose = d.get("unattributed") if isinstance(d.get("unattributed"), dict) else {}
+        count, among = loose.get("count"), t(loose.get("highest_priority") or "none")
+        note = f"; alerts in its window that name no usable address: {t(count)}, highest {among}" if type(count) is int and count > 0 else ""
+        # So do alerts that name the step's address with another source, or its source with another destination.
+        # A verdict written before the field existed holds no such count, and nothing is printed for it.
+        other = d.get("one_address") if isinstance(d.get("one_address"), dict) else None
+        both = ""
+        if other is not None:
+            mixed, loudest = other.get("count"), t(other.get("highest_priority") or "none")
+            both = f", one address {t(mixed)} (highest {loudest})"
+            if type(mixed) is int and mixed > 0:
+                note += f"; alerts in its window that name its address with another source, or its source with another destination: {t(mixed)}, highest {loudest}"
+        # A matched alert another step of the same pull matched too, as when two calls ran at once against one target
+        # from one source address, counts for both; the status line says so, so neither reads as a detection of its own.
+        shared = d.get("shared")
+        if type(shared) is int and shared > 0:
+            note = f"; matched alerts another step also matched: {t(shared)}{note}"
+        print(f"{d.get('call_entry')!s:>4}  {t(d.get('status')):<13} {t(d.get('target'))} {t(d.get('address'))} from {t(d.get('source_address'))}"
+              f"  call {t(d.get('call_id'))} run {t(d.get('run_id'))}{note}")
+        print(f"{'':>6}highest {t(d.get('highest_priority') or 'none')}, {t(d.get('matched'))} matched, shared {t(shared)}, unattributed {t(count)} (highest {among}){both},"
+              f" threshold {t(d.get('threshold'))}, fidelity {t(d.get('fidelity'))}, ATT&CK {ids}")
+        print(f"{'':>6}window {t(window.get('start'))} to {t(window.get('end'))}, skew {t(window.get('skew_seconds'))} s;"
+              f" pull entry {t(pull.get('entry'))} {t(str(pull.get('file_sha256'))[:12])} at {t(pull.get('time'))}, {t(pull.get('alerts_read'))} alerts{later};"
+              f" entry {e['seq']}, supersedes {t(d.get('supersedes') if d.get('supersedes') is not None else 'none')}")
+    print(f"not judged: {len(unjudged)}")
+    for row in unjudged:
+        print(f"  call entry {t(row.get('call_entry'))} start entry {t(row.get('start_entry'))}  call {t(row.get('call_id'))} run {t(row.get('run_id'))}"
+              f" {t(row.get('target'))}: {t(row.get('reason'))}")
+    return 0
+
+
 def _pages(args: argparse.Namespace) -> int:
     rows = run.pages(args.engagement, args.run_id)
     if args.json:
@@ -3521,6 +3702,29 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     rep.set_defaults(func=_audit_repair)
 
+    joust_cmd = sub.add_parser("joust", help="judge each finished call against what a host sensor saw, and list the verdicts; starts no tool")
+    joust_sub = joust_cmd.add_subparsers(dest="action", required=True)
+    jin = joust_sub.add_parser("ingest", help="verify the scope, read one Falco output file, seal it, record a pull entry and one verdict per finished call "
+                               "it matched an alert to, or whose address an alert of the file names as destination at or before its start and another at or after "
+                               "its outcome, none dated after the pull: "
+                               "alerted, logged_silent or invisible against the scope's signed joust.alert_priority; "
+                               "a pull never lowers a call's older verdict, a file already pulled judges no call again, "
+                               "and a file in which no alert names a source address the engagement's calls used judges no call; "
+                               "whatever a file's coverage or known sources, a call already invisible gets a superseding invisible "
+                               "that counts its alerts with no usable address; "
+                               "a verdict equal to a call's newest is not written; "
+                               "the scope is verified as a run verifies it, so passkey bookkeeping may be written before a refusal; "
+                               "allowed while the engagement is halted or after its window, since it starts no tool and sends nothing")
+    jin.add_argument("engagement")
+    jin.add_argument("--falco", required=True, help="the Falco JSON output file, one alert per line; a symbolic link is refused")
+    jin.add_argument("--scope", required=True)
+    jin.add_argument("--pub", required=True, help="the operator's public key")
+    jin.set_defaults(func=_joust_ingest)
+    jsh = joust_sub.add_parser("show", help="list the newest verdict of each call and the calls not judged, with why")
+    jsh.add_argument("engagement")
+    jsh.add_argument("--json", action="store_true", help="print the verdict entries and the calls not judged")
+    jsh.set_defaults(func=_joust_show)
+
     sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes no record, though explain leaves queue.db-shm and an empty queue.db-wal beside queue.db when they are not there")
     sched_sub = sched_cmd.add_subparsers(dest="action", required=True)
     sx = sched_sub.add_parser("explain", help="list every scheduler entry about the call in plain words: its submission's admit, each deferral the scheduler wrote with its reason, any pause, and each time the call was given a slot, with its class, rule and runner-up; its start is the call's own call_started entry")
@@ -3827,7 +4031,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
         return ci.ERROR if args.command == "ci" else 2

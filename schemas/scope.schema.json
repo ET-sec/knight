@@ -220,6 +220,15 @@
           }
         },
         "osint": { "$ref": "#/$defs/osint" },
+        "joust": {
+          "description": "The Joust (milestone M4): how knight joust ingest judges each step against a host sensor's alerts. alert_priority is the Falco priority at or above which a matched alert makes a step alerted; a matched alert below it makes the step logged_silent. Signed with the rest of the scope; without it, knight joust ingest refuses and never guesses a threshold.",
+          "type": "object",
+          "required": ["alert_priority"],
+          "additionalProperties": false,
+          "properties": {
+            "alert_priority": { "enum": ["Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Informational", "Debug"] }
+          }
+        },
         "resolved": {
           "description": "Every A and AAAA address of each excluded and decoy name. The gate and the harness refuse these addresses as well as the names. Nothing in Knight writes this field yet: list the addresses before you sign.",
           "type": "object",

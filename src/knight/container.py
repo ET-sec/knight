@@ -12,7 +12,11 @@ flags, and removes the guard in a `finally`, whatever came of the run. A
 commit that refuses ends the call there, stopped, with no tool started, and
 so does a stop the last ask finds. The commit is asked after a stop check
 and never around one, because the check can write to the chain, which
-inside the commit's lock would wait for ever.
+inside the commit's lock would wait for ever. The commit is handed the
+source address the guard gives the tool, which its daemon reports
+(guard.source_address), or None with a fixed reason when the address cannot
+be read or the call has no network; the commit records it, and an address
+that cannot be read never stops a call.
 
 The work goes through a Backend, which offers images made ready (built or
 found), the lab network's subnets, who its daemon is, a run under an
@@ -128,6 +132,7 @@ import contextlib
 import io
 import ipaddress
 import json
+import math
 import re
 import secrets
 import subprocess
@@ -139,6 +144,7 @@ from datetime import UTC, datetime
 from typing import IO, Any, Protocol
 
 from knight import broker as brokers
+from knight import commit as commits
 from knight import daemons, frames, guard, images, lab, observe, parse, profile, wire
 
 MAX_OUTPUT = 64 * 1024 * 1024
@@ -403,6 +409,20 @@ def capped(timeout: int, deadline: datetime | None, now: datetime) -> int | None
 
 # Asked with False before the guard starts and with True once it is up; returns why the call must not go on, or None.
 Stopped = Callable[[bool], str | None]
+# Why the read of a guard's own address gave none: the call's budget before its commit was spent at the read, or the
+# read failed in a way guard.source_address does not word itself. Fixed words, so no text of the failure is kept.
+SOURCE_SPENT = f"{guard.SOURCE_UNREAD}: the call's budget before its commit was spent"
+SOURCE_FAILED = f"{guard.SOURCE_UNREAD}: the read failed on Knight's side"
+# Why a call with no network, a `none` spec's, has no source address to hand its commit.
+NO_SOURCE = "the call runs with no network, so no guard gives it a source address"
+
+
+class Commit(Protocol):
+    """The caller's commit (run.py): handed `source`, the address the call's guard gives the tool as its daemon reports
+    it, `{"address": <address>, "reason": None}`, or `{"address": None, "reason": <fixed words>}` when there is none to
+    read; returns None once the commit is written, or why the call may not start."""
+
+    def __call__(self, *, source: dict[str, str | None]) -> str | None: ...
 
 
 class Backend(Protocol):
@@ -479,7 +499,7 @@ class Backend(Protocol):
         ran: Callable[[], None] | None = None,
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
-        commit: Callable[[], str | None] | None = None,
+        commit: Commit | None = None,
         step: Callable[[float], float] | None = None,
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
@@ -510,11 +530,12 @@ class Backend(Protocol):
         one, the tool never starts and the outcome is stopped with `closed` set. `commit`, when given, is called once the guard is up,
         the stop asked again and the window found open, just before the tool starts, and never after a stop: it
         writes the call's commit (run.py) and returns None, or why the call may not start, which stops it as a stop
-        does, its guard removed. After a commit that returns None the stop is asked once more, and a stop then
-        keeps the tool from starting as any stop does. `step`, the call's budget before its commit (commit.Deadline.step),
-        cuts each docker command of the guard's start to what is left of it, and raises commit.BudgetSpent once
-        nothing is, the guard removed. `consume`, when given, is handed the tool's stdout as it arrives (daemons.bounded),
-        under the same cap, and the outcome's stdout is then empty; what it raises is raised as the run's failure.
+        does, its guard removed. It is handed `source` as Commit says, the guard's address read just before it.
+        After a commit that returns None the stop is asked once more, and a stop then keeps the tool from starting
+        as any stop does. `step`, the call's budget before its commit (commit.Deadline.step), cuts each docker command
+        of the guard's start to what is left of it, and raises commit.BudgetSpent once nothing is, the guard removed.
+        `consume`, when given, is handed the tool's stdout as it arrives (daemons.bounded), under the same cap, and
+        the outcome's stdout is then empty; what it raises is raised as the run's failure.
 
         `broker`, a broker.Launch the caller built, starts the call's credential broker (broker.py) in the guard's
         network once the timeout is cut, after the last stop asked and just before the tool, on this backend's daemon.
@@ -978,6 +999,23 @@ class Docker:
             return f"{why}, and {exc}"
         return f"{why}, and docker ps still lists it" if listed or listed.more else None
 
+    def _source(self, guard_name: str, isolation: Isolation, step: Callable[[float], float] | None) -> dict[str, str | None]:
+        """What the commit is handed as its source: the guard's address as its daemon reports it, or None and fixed
+        words why it could not be read. The read's limit is guard.SOURCE_SECONDS or half of what `step`, the call's
+        budget before its commit, leaves, whichever is less: a read that hangs leaves the commit the other half, so an
+        unread address never spends the budget the call commits with. A spent budget gives SOURCE_SPENT, the guard's own
+        fixed reason is kept, and any other failure of the read gives SOURCE_FAILED. A read that fails never stops the
+        call; the commit, handed it, decides."""
+        try:
+            seconds = min(guard.SOURCE_SECONDS, step(math.inf) / 2) if step is not None else guard.SOURCE_SECONDS
+            return {"address": guard.source_address(guard_name, isolation.network, isolation.allowed or "", daemon=self.daemon, seconds=seconds), "reason": None}
+        except commits.BudgetSpent:
+            return {"address": None, "reason": SOURCE_SPENT}
+        except guard.GuardError as exc:
+            return {"address": None, "reason": str(exc)}
+        except Exception:  # noqa: BLE001 - any other failure of the read is a null address in fixed words, never the call's end
+            return {"address": None, "reason": SOURCE_FAILED}
+
     def _remove(self, guard_name: str) -> Exception | None:
         """Remove a call's guard: None once guard.stop confirms it is gone, else the error that says it may still stand."""
         try:
@@ -999,7 +1037,7 @@ class Docker:
         ran: Callable[[], None] | None = None,
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
-        commit: Callable[[], str | None] | None = None,
+        commit: Commit | None = None,
         step: Callable[[float], float] | None = None,
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
@@ -1028,7 +1066,7 @@ class Docker:
         ran: Callable[[], None] | None,
         deadline: datetime | None,
         clock: Callable[[], datetime] | None,
-        commit: Callable[[], str | None] | None,
+        commit: Commit | None,
         step: Callable[[float], float] | None,
         launch: brokers.Launch | None,
         consume: daemons.Consumer | None,
@@ -1069,8 +1107,9 @@ class Docker:
                 # The window end is checked after the guard start, so a call whose time ran out meanwhile commits nothing.
                 why, closed = "the engagement window ended before the tool started", True
             if not why and commit is not None:
-                # The call's commit, after the stop check: nothing it spends is written for a call stopped here.
-                why = commit()
+                # The call's commit, after the stop check: nothing it spends is written for a call stopped here. It is
+                # handed the source address the guard gives the tool, read now the guard is up; a none spec has none.
+                why = commit(source=self._source(guard_name, isolation, step) if guarded else {"address": None, "reason": NO_SOURCE})
                 if not why and stopped:
                     # Asked once more now the commit is written, outside the chain's lock, so a halt or a stop that
                     # landed while the commit was written still keeps the tool from starting; the call's outcome then

@@ -464,6 +464,40 @@ def check_profiles(errors: list[str]) -> None:
                 errors.append(f"catalog: {at} adds {cap}, which is not in {name}'s capabilities_allowed")
 
 
+# A MITRE ATT&CK technique id, T and four digits, or a sub-technique id with a dot and three more, as the shipped
+# profiles spell them (T1046, T1595.002). Profile.attack hands the list to every `call` entry as attack_ids. Both values
+# are src/knight/profile.py's, which validate checks a present list with; the repo-checks job installs none of the packages
+# that module's imports need, so they are written again here, and tests/test_check_repo_attack.py holds the two equal.
+ATTACK_ID = re.compile(r"T[0-9]{4}(\.[0-9]{3})?")
+MAX_ATTACK_IDS = 16
+
+
+def check_attack_ids(errors: list[str]) -> None:
+    """Every tracked profile names the technique ids its tool tries under `attack`: a list of 1 to MAX_ATTACK_IDS
+    strings, each an ATTACK_ID, none twice. One error per profile, naming the file.
+
+    The profile loader refuses a list out of this shape but takes a profile with none (src/knight/profile.py
+    validate), so this check is what requires one on each shipped profile.
+    """
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        at = f.relative_to(ROOT).as_posix()
+        data = yaml.safe_load(f.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "attack" not in data:
+            errors.append(f"profiles: {at} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack")
+            continue
+        ids = data["attack"]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ATTACK_IDS:
+            errors.append(f"profiles: {at} attack must be a list of 1 to {MAX_ATTACK_IDS} technique ids")
+            continue
+        bad = [i for i in ids if not (isinstance(i, str) and ATTACK_ID.fullmatch(i))]
+        if bad:
+            errors.append(f"profiles: {at} attack holds {bad[0]!r}, which is not a technique id such as T1046 or T1595.002")
+            continue
+        twice = next((i for n, i in enumerate(ids) if i in ids[:n]), None)
+        if twice is not None:
+            errors.append(f"profiles: {at} attack names {twice} twice")
+
+
 def _key_places(node: object, at: str = "") -> Iterator[tuple[str, str]]:
     """(key, dotted path) for every mapping key, at any depth of `node`, that names one of KEY_PLACES in any case."""
     if isinstance(node, dict):
@@ -526,10 +560,10 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
 def check_parsers(errors: list[str]) -> None:
     """Every registered parser names a corpus family whose file under tests/injection/corpus/ is tracked;
     findings.ALERT_PARSERS and loot.FIELDS name only registered tool parsers; every profile names a
-    registered parser of its lane's kind; each osint source's catalog parser is a registered osint parser, the one
-    its profile names; and every tool parser's record field is in exactly one of run.ROUTED_FIELDS and
-    run.REFUSED_FIELDS, which name no field that no tool parser has; and no profile names a tool parser whose record
-    field is not in run.ROUTED_FIELDS."""
+    registered parser of its lane's kind, and none a sensor parser; each osint source's catalog parser is a
+    registered osint parser, the one its profile names; and every tool parser's record field is in exactly one
+    of run.ROUTED_FIELDS and run.REFUSED_FIELDS, which name no field that no tool parser has; and no profile
+    names a tool parser whose record field is not in run.ROUTED_FIELDS."""
     # The registry imports the parsers, which need Knight's runtime. The repo-checks job installs only
     # scripts/requirements.txt, so there this check stops, and tests/test_check_repo_parsers.py runs it on this tree.
     try:
@@ -555,13 +589,17 @@ def check_parsers(errors: list[str]) -> None:
         if not tool_parser(name):
             errors.append(f"src/knight/loot.py: FIELDS names {name}, which is not a registered tool parser")
     # The same rule profile.validate holds a profile to at load: a profile under profiles/osint/ names a parser of kind
-    # osint, and a profile in any other lane one of kind tool.
+    # osint, and a profile in any other lane one of kind tool. A profile in any lane naming a sensor parser is refused
+    # in the words profile.validate uses.
     shipped: list[tuple[str, str]] = []
     for f in under(ROOT / "profiles", "*/*.yaml"):
         data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict) or "parser" not in data:
             continue
         p, kind = data["parser"], "osint" if f.parent.name == "osint" else "tool"
+        if isinstance(p, str) and p in parsers.REGISTRY and parsers.REGISTRY[p].kind == "sensor":
+            errors.append(f"{f.relative_to(ROOT).as_posix()}: {parsers.SENSOR_REFUSAL}")
+            continue
         if not (
             isinstance(p, str)
             and p in parsers.REGISTRY
@@ -3913,6 +3951,85 @@ def check_knightd_writers(errors: list[str]) -> None:
         errors.append(f"{name}:{line}: {why}")
 
 
+# The modules that plan or advise (milestone M4, spec risk 4; gap audit GA-271). A Joust verdict says which steps a
+# host sensor saw, and a Joust pull entry which sensor file judged them; a planner or an advisor that read either could
+# put first the steps no detector saw, and so train evasion against a copy of a victim's defenses. decision.py is read
+# by every plan check, and lists both kinds in NO_FACT, the one place a planning path may name them, so neither makes a
+# plan stale.
+PLANNING_MODULES = ("src/knight/plan.py", "src/knight/advisor.py", "src/knight/consult.py", "src/knight/estimate.py",
+                    "src/knight/notes.py", "src/knight/graph.py", "src/knight/naming.py")
+PLANNING_RULES = "src/knight/rules/*.py"
+NO_FACT_MODULE = "src/knight/decision.py"
+JOUST_MODULE = "knight.joust"
+JOUST_VERDICT = "joust_verdict"
+JOUST_PULL = "joust_pull"
+# Each kind the Joust writes, and the word its finding names it by.
+JOUST_KINDS = {JOUST_VERDICT: "verdict", JOUST_PULL: "pull"}
+
+
+def _imports_of(node: ast.Import | ast.ImportFrom, own: str) -> list[str]:
+    """The full dotted names an import statement binds, a relative one read from the package of `own`."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    base = node.module or ""
+    if node.level:
+        package = own.removeprefix("src/").removesuffix(".py").replace("/", ".").rsplit(".", 1)[0].split(".")
+        base = ".".join([*package[: len(package) - (node.level - 1)], *([base] if base else [])])
+    return [f"{base}.{alias.name}" for alias in node.names]
+
+
+def _joust(dotted: str | None) -> bool:
+    return dotted is not None and (dotted == JOUST_MODULE or dotted.startswith(f"{JOUST_MODULE}."))
+
+
+def _no_fact_items(tree: ast.Module) -> set[int]:
+    """The ids of the constants that are items of the module-level NO_FACT tuple."""
+    held: set[int] = set()
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if [t.id for t in targets if isinstance(t, ast.Name)] == ["NO_FACT"] and len(targets) == 1 and isinstance(node.value, ast.Tuple):
+            held |= {id(item) for item in node.value.elts if isinstance(item, ast.Constant)}
+    return held
+
+
+def check_joust_blind(errors: list[str]) -> None:
+    """No planning module reads a Joust verdict: none imports knight.joust, reaches it through an imported name, or
+    names it in a string, and none holds the verdict kind `joust_verdict` or the pull kind `joust_pull` in any string,
+    a docstring included.
+
+    The planning modules are PLANNING_MODULES and every tracked module under src/knight/rules. decision.py is held to
+    the same rule, except that each kind may be an item of its module-level NO_FACT tuple. tests/test_joust_blind.py
+    holds the outcome: a plan and the advisor's view are the same with and without pulls and verdicts in the chain.
+    """
+    blind = ("{what} in a planning module; nothing that plans or advises may read a Joust verdict, so the Joust cannot "
+             "rank which steps went unseen (M4 spec risk 4)")
+    outside = ("holds the {word} kind {kind!r} outside the NO_FACT tuple; decision.NO_FACT is the one place a "
+               "planning path names it, so a {word} never makes a plan stale")
+    names = tracked.files(ROOT)
+    found: list[tuple[str, int, str]] = []
+    for name in [*PLANNING_MODULES, NO_FACT_MODULE, *tracked.match(names, PLANNING_RULES)]:
+        if name not in names:
+            errors.append(f"{name}: missing or not tracked; check_joust_blind holds it blind to the Joust")
+            continue
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        imported = _imported_names(tree, name)
+        allowed = _no_fact_items(tree) if name == NO_FACT_MODULE else set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                found += [(name, node.lineno, blind.format(what=f"imports {full}")) for full in _imports_of(node, name) if _joust(full)]
+            elif isinstance(node, ast.Attribute) and _joust(_dotted(node, imported)):
+                found.append((name, node.lineno, blind.format(what=f"reaches {JOUST_MODULE}")))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if _joust(node.value):
+                    found.append((name, node.lineno, blind.format(what=f"names {JOUST_MODULE} in a string")))
+                for kind, word in JOUST_KINDS.items():
+                    if kind in node.value and id(node) not in allowed:
+                        found.append((name, node.lineno, outside.format(word=word, kind=kind) if name == NO_FACT_MODULE
+                                      else blind.format(what=f"holds the {word} kind {kind!r}")))
+    for name, line, why in sorted(set(found)):
+        errors.append(f"{name}:{line}: {why}")
+
+
 # The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
 SECURITY_MODULES = (
     "src/knight/records.py",
@@ -4127,6 +4244,7 @@ def run(args: argparse.Namespace) -> int:
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
     check_profiles(errors)
+    check_attack_ids(errors)
     check_key_delivery(errors)
     check_parsers(errors)
     check_verification(errors)
@@ -4164,6 +4282,7 @@ def run(args: argparse.Namespace) -> int:
     check_home_reads(errors)
     check_anchor_enforce(errors)
     check_knightd_writers(errors)
+    check_joust_blind(errors)
     check_quality_gates(errors)
     check_pins(errors)
     for w in warnings:
