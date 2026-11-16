@@ -259,6 +259,10 @@ ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 # engagement's evidence, so its `call` entry keeps a fixed reason and the code (`reason_code`), and the full text goes
 # only into the sealed run record (`detail`).
 PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_addresses", "foreign_origins"
+# A call that raised out of its lane (dispatch.py `raised`): the exception's text can quote what a tool, a target or a
+# source wrote, so the chain keeps fixed words and the exception's type name, and the text, cleaned and capped, goes
+# only into the sealed run record. Set in dispatch.py, which tests/test_run.py's reason code walk reads too.
+LANE_RAISED = "lane_raised"
 # A tool parser's record field that no branch of execute's parse routes: Knight's own gap, so the call fails as the
 # harness's, with this fixed reason and code and nothing from the output (execute, the branch chain after the parse).
 UNROUTED_FIELD = "unrouted_field"
@@ -280,7 +284,7 @@ OUTPUT_MANIFEST = "output_manifest"
 # its broken-manifest arm writes one: for that call the listing prints the code and does not point at the detail the
 # record holds, a known gap until the input refusal has a code of its own. The other codes print themselves.
 # tests/test_run.py reads every arm that sets a code and holds this set to them.
-DETAIL_CODES = frozenset({PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS})
+DETAIL_CODES = frozenset({PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS, LANE_RAISED})
 # Why a call the caller's `held` callback stopped before its commit did not run (execute). Never written anywhere: the
 # dispatcher hands the call back to its caller (dispatch.HeldBack).
 HELD_BEFORE_COMMIT = "not run: the caller held the batch before this call's commit"

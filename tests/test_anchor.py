@@ -1731,7 +1731,8 @@ def test_a_lookup_knight_run_starts_needs_the_anchor_too(tmp_path, monkeypatch, 
     monkeypatch.setattr(anchor, "require", then_gone)
     (result,) = dispatch.execute_many([dict(LOOKUP)], verified, owner[1], workers=1)
     assert ran == [LOOKUP] and result.status == "refused" and result.failure_class == "infra_fatal"
-    assert any(f"no anchor at {anchor.anchor_path()}" in why for why in result.reasons)
+    # Row X8: the dispatcher names an exception that escaped by its type alone, never its text.
+    assert result.reasons == ["the call raised AnchorError out of its lane"]
 
 
 @pytest.mark.parametrize("admin", [True, False])

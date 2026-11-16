@@ -780,7 +780,10 @@ def envelopes(stdout: bytes) -> list[dict[str, Any]]:
             env[k] = v if type(v) is int and v >= 0 else 0
         env["started"] = doc.get("started") if isinstance(doc.get("started"), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", doc["started"]) else None
         env["error"] = parse.clean(doc["error"]) if isinstance(doc.get("error"), str) else None
-        env["location"] = doc.get("location") if isinstance(doc.get("location"), str) and len(doc["location"]) <= 2048 else None
+        # A redirect's Location is kept as the registry sent it, so _redirect_base picks the base from the host the
+        # registry named, never from a copy the clean changed or cut; one past 2048 characters is dropped whole. Its one
+        # reader, _execute, quotes it only through _quoted_location, and nothing writes it into the chain or a record.
+        env["location"] = doc["location"] if isinstance(doc.get("location"), str) and len(doc["location"]) <= 2048 else None
         body = doc.get("body_b64")
         try:
             env["body"] = base64.b64decode(body, validate=True) if isinstance(body, str) else None
@@ -1746,7 +1749,7 @@ def _execute(
     if call["tool"] == "rdap" and first["status"] in REDIRECTS and redirects > 0:
         nxt = _redirect_base(first["location"])
         if nxt is None:
-            result.status, result.reasons, result.failure_class = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"], failure.TOOL
+            result.status, result.reasons, result.failure_class = "failed", [f"the registry redirected to {_quoted_location(first['location'])}, which no bundled bootstrap file names"], failure.TOOL
             return result
         again = {k: call[k] for k in CALL_FIELDS}
         # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops and asks
@@ -1930,12 +1933,45 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     return result
 
 
+# A redirect's Location as _redirect_base reads it: printable ASCII alone, with no space.
+READABLE_LOCATION = re.compile(r"[\x21-\x7e]+")
+
+
 def _redirect_base(location: str | None) -> str | None:
-    """The bundled registry base for a redirect's host, so the next call is built and gated like the first."""
-    if not location:
+    """The bundled registry base for a redirect's host, so the next call is built and gated like the first.
+
+    `location` is the Location as the registry sent it (envelopes), and it is read only when every character of it is
+    printable ASCII (READABLE_LOCATION). urlsplit cleans a URL of its own accord: it strips leading control characters
+    and spaces, removes a tab, a carriage return and a line feed anywhere, and its hostname folds case past ASCII, so the
+    Kelvin sign reads as k. With that check, a character parse.clean would strip, a pad its cut would drop, and a
+    character urlsplit removes or folds can never make a host read as a bundled one. None when the Location holds any
+    other character, names no bundled host, or is one urlsplit cannot read, whose ValueError would quote the registry's
+    own text out of the lane. Either way _execute fails the lookup as a redirect no bundled bootstrap file names: the
+    result's reasons name the Location as _quoted_location gives it, while the chain's osint_query entry gives only the
+    reply's HTTP status as its reason."""
+    if not location or not READABLE_LOCATION.fullmatch(location):
         return None
-    host = urllib.parse.urlsplit(location).hostname
+    try:
+        host = urllib.parse.urlsplit(location).hostname
+    except ValueError:
+        return None
     return next((b for b in sorted(rdap_bases()) if urllib.parse.urlsplit(b).hostname == host), None)
+
+
+# How a failed redirect's reason names a Location it will not quote.
+UNREAD_LOCATION = "a Location too long to quote or holding characters Knight does not read"
+
+
+def _quoted_location(location: str | None) -> str:
+    """A failed redirect's Location as its reason names it: through parse.clean, and quoted only when the clean leaves
+    it whole and it is printable ASCII alone (READABLE_LOCATION), so the quote is what the registry sent. A cleaned, cut
+    or case folded copy can read as a bundled host the Location as sent does not name, and quoting it would say a
+    bundled host is one no bootstrap file names; such a Location is UNREAD_LOCATION. "nowhere" when the clean leaves
+    nothing."""
+    said = parse.clean(location)
+    if said is None:
+        return "nowhere"
+    return said if said == location and READABLE_LOCATION.fullmatch(said) else UNREAD_LOCATION
 
 
 # --- source API keys ---------------------------------------------------------------

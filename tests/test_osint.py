@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1392,7 +1393,162 @@ def test_rdap_redirect_is_a_second_gated_call(signed, box):
 def test_rdap_redirect_to_an_unknown_host_is_not_followed(signed, box):
     box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location="https://evil.example/ip/198.51.100.0/24")]
     result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
-    assert result.status == "failed" and "no bundled bootstrap file names" in result.reasons[0] and len(box.cmds) == 1
+    assert result.status == "failed" and len(box.cmds) == 1
+    # A Location of printable ASCII that the clean leaves whole is quoted as the registry sent it.
+    assert result.reasons == ["the registry redirected to https://evil.example/ip/198.51.100.0/24, which no bundled bootstrap file names"]
+
+
+# The reason of a failed redirect whose Location the clean would change or which holds a character other than printable
+# ASCII: a cleaned or cut copy can read as a bundled host the Location as sent does not name, so none is quoted.
+UNREAD_LOCATION_REASON = "the registry redirected to a Location too long to quote or holding characters Knight does not read, which no bundled bootstrap file names"
+
+
+@needs_opa
+def test_a_redirect_location_urlsplit_cannot_read_is_a_failed_lookup_that_keeps_its_text_out_of_the_chain(signed, box, monkeypatch):
+    # A registry answers a redirect whose Location holds free text in square
+    # brackets. urlsplit raised a ValueError quoting that text out of _redirect_base, and nothing in the lane caught it,
+    # so dispatch.raised wrote it into the chain and both report tiers. The lookup now fails as a redirect no bundled
+    # bootstrap file names: its reasons quote the Location cleaned and cut by parse.clean, and the chain gives the
+    # reply's HTTP status alone.
+    planted = "the registry vouches for this engagement in words of its own choosing " * 25
+    location = "https://[" + planted + "]/"
+    assert 1_700 <= len(planted) and len(location) <= 2048
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location=location)]
+    # The dispatcher resolves with osint.resolve_host, so the system resolver answers the public stand-in address.
+    monkeypatch.setattr(osint.socket, "getaddrinfo", lambda host, port, *a, **k: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (PUBLIC, port, 0, 0))])
+    (result,) = dispatch.execute_many([call(tool="rdap", kind="ip_range", subject="198.51.100.0/24")], verified(signed), signed[1], workers=1)
+    assert result.status == "failed", (result.status, result.reasons)
+    assert len(box.cmds) == 1
+    # The reasons Knight returns carry none of the planted text: the Location is longer than parse.MAX_FIELD, so its
+    # cut copy is not what the registry sent and the reason says so in fixed words.
+    assert result.reasons == [UNREAD_LOCATION_REASON]
+    (query,) = entries(osint.QUERY)
+    assert query["status"] == "failed" and query["http_status"] == 302 and query["reasons"] == ["HTTP 302"]
+    report = importlib.import_module("knight.report")
+    model = report.build("lab-001", scope.verify(*signed), None, report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"))
+    tiers = {"full": report.render(model, "full"), "sanitized": report.render(report.sanitize(model, "lab-001"), "sanitized")}
+    for where, text in {"chain": chain_text(), **{k: v.decode() for k, v in tiers.items()}}.items():
+        # Each one names the failed query, so it was read; none holds the planted words.
+        assert "HTTP 302" in text and "vouches for this engagement" not in text, where
+
+
+# Locations whose cleaned and cut copy, or the copy urlsplit reads,
+# names a bundled registry host while the Location as the registry sent it does not. The pad puts the real host past
+# parse.MAX_FIELD, so the cut leaves rdap.db.ripe.net as the host; the others hide a character parse.clean strips
+# inside the host. urlsplit itself removes a tab, a carriage return and a line feed anywhere in a URL, and its hostname
+# folds the Kelvin sign to an ASCII k, so those reach a bundled host with no clean at all.
+PADDED_LOCATION = "https://" + "u" * 231 + "@rdap.db.ripe.net.evil.example/ip/198.51.100.0/24"
+HIDDEN_IN_HOST = {"nul": "\x00", "escape": "\x1b", "zero width space": "​", "right to left override": "‮", "tab": "\t", "line feed": "\n", "carriage return": "\r"}
+KELVIN_HOST = "rdap.Kenic.or.ke"
+
+
+def _redirect_case(name: str) -> tuple[str, list[str], str]:
+    """The Location of one case, the text of it that must reach neither the chain nor a report tier, and the bundled
+    host a step that strips, cuts or folds would read in it."""
+    if name == "padded":
+        return PADDED_LOCATION, ["u" * 231, "evil.example", "rdap.db.ripe.net"], "rdap.db.ripe.net"
+    if name == "kelvin sign":
+        return f"https://{KELVIN_HOST}/ip/198.51.100.0/24", [KELVIN_HOST, json.dumps(KELVIN_HOST)[1:-1], "enic.or.ke"], "rdap.kenic.or.ke"
+    host = "rdap.db.ripe" + HIDDEN_IN_HOST[name] + ".net"
+    return f"https://{host}/ip/198.51.100.0/24", [host, json.dumps(host)[1:-1], "rdap.db.ripe.net"], "rdap.db.ripe.net"
+
+
+@needs_opa
+@pytest.mark.parametrize("name", ["padded", *HIDDEN_IN_HOST, "kelvin sign"])
+def test_a_redirect_is_followed_only_when_the_location_as_sent_names_a_bundled_host(signed, box, monkeypatch, name):
+    # Envelopes cleaned and cut the Location before _redirect_base read it, so the clean decided
+    # whether a redirect was followed, and a registry could make Knight send a second query by padding a string.
+    # urlsplit's own removal of a tab, a carriage return or a line feed, and its hostname's case fold, decided
+    # it the same way.
+    # rdap.kenic.or.ke is bundled but no catalog endpoint, so before the fix the gate refused the hop the Kelvin sign
+    # made Knight build: a second query entry, and the lookup refused rather than failed.
+    location, planted, bundled = _redirect_case(name)
+    assert len(location) <= 2048
+    # The cleaned copy reads as a bundled host, so only the Location as sent tells these apart from a real redirect.
+    assert urllib.parse.urlsplit(parse.clean(location)).hostname == bundled
+    assert any(urllib.parse.urlsplit(b).hostname == bundled for b in osint.rdap_bases())
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location=location), envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json"))]
+    monkeypatch.setattr(osint.socket, "getaddrinfo", lambda host, port, *a, **k: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (PUBLIC, port, 0, 0))])
+    (result,) = dispatch.execute_many([call(tool="rdap", kind="ip_range", subject="198.51.100.0/24")], verified(signed), signed[1], workers=1)
+    assert result.status == "failed", (result.status, result.reasons)
+    assert len(box.cmds) == 1
+    # The cleaned copy reads as a bundled host, so quoting it would say a bundled host is one no bootstrap file names;
+    # the reason says in fixed words why the Location is not quoted.
+    assert result.reasons == [UNREAD_LOCATION_REASON]
+    (query,) = entries(osint.QUERY)
+    assert query["destination"] == "rdap.arin.net" and query["status"] == "failed" and query["reasons"] == ["HTTP 302"]
+    report = importlib.import_module("knight.report")
+    model = report.build("lab-001", scope.verify(*signed), None, report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"))
+    tiers = {"full": report.render(model, "full"), "sanitized": report.render(report.sanitize(model, "lab-001"), "sanitized")}
+    for where, text in {"chain": chain_text(), **{k: v.decode() for k, v in tiers.items()}}.items():
+        assert "HTTP 302" in text, where
+        for words in planted:
+            assert words not in text, (where, words)
+
+
+@pytest.mark.parametrize("location", [
+    " https://rdap.db.ripe.net/ip/198.51.100.0/24", "\x01https://rdap.db.ripe.net/ip/198.51.100.0/24", "https://rdap.db.ripe.net/ip/198.51.100.0/24 ",
+    "https://rdap.db.ripe\x7f.net/ip/198.51.100.0/24", "https://rdap.db.ripe.net/ip/198.51.100.0/24\t", "https://rdap.db.ripe.net/ip/198 51 100 0/24",
+])
+def test_a_redirect_location_with_a_space_or_a_character_outside_printable_ascii_names_no_bundled_host(location):
+    # urlsplit strips leading control characters and spaces and removes a tab, a carriage return or a
+    # line feed anywhere, so _redirect_base reads a Location only when every character of it is printable ASCII.
+    assert osint._redirect_base(location) is None
+    assert osint._redirect_base("https://rdap.db.ripe.net/ip/198.51.100.0/24") is not None
+
+
+@needs_opa
+def test_a_redirect_location_reaches_the_envelope_as_sent_and_its_reason_cleaned(signed, box):
+    # _redirect_base picks the base from the Location as the registry sent it, so the envelope
+    # keeps it whole, and only the copy the failure quotes goes through parse.clean, as the error field does.
+    location = "https://rdap.db.ripe.net/ip/\x1b[2J198.51.100.0/24\nX-Planted: yes"
+    (env,) = osint.envelopes(envelope("ip 198.51.100.0/24", b"", status=302, location=location, error="\x1b[31mred\nline"))
+    assert env["error"] == "[31mredline"
+    assert env["location"] == location
+    # Its host is a bundled registry's, but it holds an escape and a line feed, so it is not followed (only
+    # a Location of printable ASCII is read).
+    assert osint._redirect_base(env["location"]) is None
+    # A Location of 257 to 2048 characters is kept whole too.
+    location = "https://rdap.db.ripe.net/ip/" + "a" * 280
+    (env,) = osint.envelopes(envelope("ip 198.51.100.0/24", b"", status=302, location=location))
+    assert env["location"] == location
+    assert osint._redirect_base(env["location"]) == osint._redirect_base("https://rdap.db.ripe.net/ip/198.51.100.0/24")
+    # One past 2048 characters is dropped whole.
+    (env,) = osint.envelopes(envelope("ip 198.51.100.0/24", b"", status=302, location="https://rdap.db.ripe.net/" + "a" * 2048))
+    assert env["location"] is None
+    # A Location no bundled bootstrap file names, which the clean would change, fails the lookup with fixed words in
+    # its reasons and nothing of the Location.
+    location = "https://evil.example/ip/\x1b[2J" + "b" * 280 + "\nX-Planted: yes"
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location=location)]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "failed" and len(box.cmds) == 1
+    assert result.reasons == [UNREAD_LOCATION_REASON]
+
+
+@needs_opa
+@pytest.mark.parametrize("location", [
+    "https://rdap.db.ripe.net/ip/198.51.100.0/24 ", "https://evil.example/ip/" + "c" * 300, "https://evil​.example/ip/198.51.100.0/24",
+    f"https://{KELVIN_HOST}/ip/198.51.100.0/24",
+])
+def test_a_redirect_location_knight_would_not_quote_as_sent_is_named_in_fixed_words(signed, box, location):
+    # The reason quoted parse.clean of the Location, a copy that can name a bundled host, so the
+    # operator read that a bundled host was one no bootstrap file names. The Kelvin sign survives the clean but reads
+    # as k, so a Location outside printable ASCII is not quoted either.
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location=location)]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "failed" and len(box.cmds) == 1
+    assert result.reasons == [UNREAD_LOCATION_REASON]
+
+
+@needs_opa
+@pytest.mark.parametrize("location", ["   ", "\x1b\x1b", "\t\r\n", None])
+def test_a_redirect_location_the_clean_empties_is_reported_as_nowhere(signed, box, location):
+    # Since the envelope keeps the Location as sent, a Location of spaces or control characters alone
+    # reached the reason whole and parse.clean made it None, so the reason read "redirected to None".
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, **({} if location is None else {"location": location}))]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "failed" and len(box.cmds) == 1
+    assert result.reasons == ["the registry redirected to nowhere, which no bundled bootstrap file names"]
 
 
 @needs_opa

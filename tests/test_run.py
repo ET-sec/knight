@@ -21,6 +21,7 @@ import time
 import warnings
 from datetime import timedelta
 from pathlib import Path
+from types import ModuleType
 
 import dns.message
 import dns.rcode
@@ -42,7 +43,7 @@ from test_binding import read_from, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
 from test_observe import inflight_writes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2740,10 +2741,11 @@ def test_a_field_in_routed_fields_with_no_branch_leaves_no_loot_object(verified,
 # with a reason code, though the unrouted arm and the wrapper's input refusal write none.
 
 
-def _reason_code_arms() -> list[tuple[str, bool]]:
-    """Each place run.py sets a call's reason_code, read from its source: the code, and whether the same block of
-    statements writes result.detail. A call entry takes its code from run.Result, which only run.py sets."""
-    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+def _reason_code_arms(module: ModuleType = run) -> list[tuple[str, bool]]:
+    """Each place `module` sets a call's reason_code, read from its source: the code, and whether the same block of
+    statements writes result.detail. A call entry takes its code from run.Result, which run.py sets, and dispatch.py
+    for a call that raised out of its lane (row X8), as `run.NAME`; _all_reason_code_arms reads both."""
+    tree = ast.parse(Path(str(module.__file__)).read_text(encoding="utf-8"))
     # A keyword argument or a setattr call would set a code where the walk below does not look.
     assert not [k for k in ast.walk(tree) if isinstance(k, ast.keyword) and k.arg == "reason_code"]
     assert not [ast.unparse(c) for c in ast.walk(tree) if isinstance(c, ast.Call)
@@ -2769,23 +2771,36 @@ def _reason_code_arms() -> list[tuple[str, bool]]:
             written = {target.attr for target, _ in pairs if isinstance(target, ast.Attribute)}
             for target, value in pairs:
                 if isinstance(target, ast.Attribute) and target.attr == "reason_code":
-                    # A code is a named constant beside the others, so this walk and the listing read the same value.
-                    assert isinstance(value, ast.Name) and isinstance(getattr(run, value.id, None), str), ast.unparse(value)
-                    arms.append((getattr(run, value.id), "detail" in written))
+                    # A code is a named constant beside the others in run.py, so this walk and the listing read the
+                    # same value: a bare name there, and `run.NAME` in any other module.
+                    if module is run:
+                        const = value.id if isinstance(value, ast.Name) else None
+                    else:
+                        const = value.attr if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name) and value.value.id == "run" else None
+                    assert const is not None and isinstance(getattr(run, const, None), str), ast.unparse(value)
+                    arms.append((getattr(run, const), "detail" in written))
                     read.append(target)
     # A tuple target given a call's result, an annotated or augmented assignment and the like store a code the walk
     # never weighs; set it as `target = NAME`, alone or in a tuple of names, so the walk reads it.
     missed = [n.lineno for n in stores if not any(n is r for r in read)]
-    assert not missed, f"src/knight/run.py stores a reason_code the walk does not read, at lines {missed}"
+    assert not missed, f"{module.__file__} stores a reason_code the walk does not read, at lines {missed}"
     assert len(arms) == len(stores), arms
     return arms
 
 
+def _all_reason_code_arms() -> list[tuple[str, bool]]:
+    """Every place a call's reason_code is set: run.py's arms and dispatch.py's, where a call that raised out of its lane
+    takes run.LANE_RAISED (row X8)."""
+    return _reason_code_arms(run) + _reason_code_arms(dispatch)
+
+
 def test_a_code_points_at_a_sealed_detail_only_when_every_arm_that_sets_it_writes_one():
-    arms = _reason_code_arms()
+    arms = _all_reason_code_arms()
     codes = {code for code, _ in arms}
     # Both are set in a tuple assignment, one beside a detail and one without, so the walk reads either shape.
     assert run.UNROUTED_FIELD in codes and run.PARSER_REFUSED in codes, arms
+    # Row X8: the dispatcher sets its own code, read from dispatch.py, beside the detail it writes.
+    assert _reason_code_arms(dispatch) == [(run.LANE_RAISED, True)]
     # A code whose arm writes no detail cannot join the set, and a code whose every arm writes one must.
     assert run.DETAIL_CODES == {code for code in codes if all(wrote for c, wrote in arms if c == code)}, arms
 
@@ -2799,7 +2814,7 @@ def test_every_reason_code_either_points_at_its_sealed_detail_or_prints_itself(h
         assert cli.main(["audit", "attempts", "lab-001"]) == 0
         return capsys.readouterr().out
 
-    for code in sorted({code for code, _ in _reason_code_arms()}):
+    for code in sorted({code for code, _ in _all_reason_code_arms()}):
         out = listed(code)
         if code in run.DETAIL_CODES:
             assert "detail in the sealed run record r.json" in out and "reason code" not in out, out
@@ -3068,9 +3083,11 @@ def test_the_refusal_arm_cases_reach_every_exit_that_fails_a_call():
         assert len(hits) == 1, (fixed, hits)
         left.remove(hits[0])
     assert len(left) == exits.count(None), (left, exits)
-    # The reason code walk agrees with the cases: each code it reads is the code of one case.
-    assert sorted(code for code, _ in _reason_code_arms()) == sorted(case[0] for case in REFUSAL_ARMS.values() if case[0] is not None)
-    assert run.DETAIL_CODES | {run.UNROUTED_FIELD} <= {case[0] for case in REFUSAL_ARMS.values()}
+    # The reason code walk of run.py agrees with the cases: each code it reads is the code of one case. dispatch.py's
+    # LANE_RAISED is no exit of execute (the call is refused outside it), so it has no case here; tests/test_dispatch.py
+    # test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_cleaned_in_its_sealed_record is its case.
+    assert sorted(code for code, _ in _reason_code_arms(run)) == sorted(case[0] for case in REFUSAL_ARMS.values() if case[0] is not None)
+    assert (run.DETAIL_CODES - {run.LANE_RAISED}) | {run.UNROUTED_FIELD} <= {case[0] for case in REFUSAL_ARMS.values()}
 
 
 @pytest.mark.parametrize("arm", REFUSAL_ARMS)

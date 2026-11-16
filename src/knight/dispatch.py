@@ -66,6 +66,11 @@ included. A single `knight osint run` has no run credential, as a single
 A call that raises out of its lane is refused, and when it names an
 engagement and a run id it is recorded as a refused `call` or
 `osint_query` entry of class `infra_fatal`, which no run credential counts.
+Its reason is fixed words and the exception's type name, never the
+exception's text, which can quote what a tool, a target or a source wrote;
+a `call` keeps that text, cleaned and capped, in its sealed run record
+alone, under reason code `lane_raised`. A sweep that raises and a worker
+that dies are named the same way.
 
 Before any call, the run asks for the root-owned anchor (anchor.require,
 decision B2), so on a host with none it raises and nothing is recorded.
@@ -149,7 +154,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, osint, run, records
+from knight import anchor, audit, authorize, credential, failure, osint, parse, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -179,6 +184,24 @@ def _key(call: dict[str, Any]) -> str:
 def _lookup(call: dict[str, Any]) -> dict[str, Any]:
     """An osint call as its lane takes it. The rank is the dispatcher's to read, and the lane refuses any field not its own."""
     return {k: v for k, v in call.items() if k != "rank"}
+
+
+# What the fixed reasons below say for an exception whose type name is not held to a name's form.
+UNNAMED = "an exception"
+
+
+def _type_name(exc: BaseException) -> str:
+    """The exception's type name when it is a plain str with a name's form (osint.EXCEPTION_NAME, as the osint parse
+    child's fault), else UNNAMED: a class may be named with any text, and the name goes into the chain. A str subclass
+    could format as other text than the content the pattern read, and a metaclass can give a name that is no str or
+    raise when it is read, so only a plain str is returned and reading the name never raises."""
+    try:
+        name = type(exc).__name__
+        if type(name) is str and osint.EXCEPTION_NAME.fullmatch(name):
+            return name
+    except Exception:  # noqa: BLE001 - a name that cannot be read is written as UNNAMED
+        pass
+    return UNNAMED
 
 
 class Results(list):
@@ -297,20 +320,33 @@ def execute_many(
         return run.Result("refused", dict(call), reasons=[why], failure_class=failure.of(marks))
 
     def raised(call: dict[str, Any], exc: Exception) -> run.Result | osint.Result:
-        """A call that raised out of its lane: refused, and recorded as infra_fatal (infra_transient for a chain lock wait) when it names an engagement and a run id."""
-        why = f"{type(exc).__name__}: {exc}"
+        """A call that raised out of its lane: refused, and recorded as infra_fatal (infra_transient for a chain lock wait) when it names an engagement and a run id.
+
+        The reason is fixed words and the exception's type name, Knight's or Python's own word, since its text can
+        quote what a tool, a target or a source wrote and the chain outlives the engagement's evidence. A call keeps
+        the text, cleaned and capped (parse.clean), in its sealed run record alone, under run.LANE_RAISED; a lookup,
+        whose refusal has no sealed record, keeps only the fixed reason. A type name without a name's form
+        (_type_name) is written as UNNAMED, in the reason and the detail alike. An exception whose text cannot be read
+        (its __str__ raises) leaves the type name alone as the detail, so the worker lives."""
+        name = _type_name(exc)
+        why = f"the call raised {name} out of its lane"
         # A chain lock that stayed held carries infra_transient; anything else is infra_fatal.
         cls = failure.of_error(exc, failure.INFRA_FATAL)
+        result = run.Result("refused", dict(call), reasons=[why], failure_class=cls)
+        if call.get("lane") != osint.LANE:
+            try:
+                detail = parse.clean(f"{name}: {exc}") or name
+            except Exception:  # noqa: BLE001 - a text that cannot be read is no reason to kill the worker
+                detail = name
+            result.detail, result.reason_code = [detail], run.LANE_RAISED
         if isinstance(call.get("engagement"), str) and isinstance(call.get("run_id"), str):
             try:
                 if call.get("lane") == osint.LANE:
                     return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls)
-                result = run.Result("refused", dict(call), reasons=[why], failure_class=cls)
                 result.record = run.write_record(result, {"plan": None})
-                return result
             except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
                 pass
-        return run.Result("refused", dict(call), reasons=[why], failure_class=cls)
+        return result
 
     def one(call: dict[str, Any], call_id: str | None) -> run.Result | osint.Result:
         # An id is passed on only when the caller gave one, so a run without call_ids calls each lane as it always did.
@@ -407,7 +443,8 @@ def execute_many(
             # daemon that was down never reads as a lane with nothing running.
             kill_error = "; ".join(getattr(killed, "errors", [])) or None
         except Exception as exc:  # noqa: BLE001 - the lane stays stopped whether or not the kill worked
-            killed, kill_error = [], f"{type(exc).__name__}: {exc}"
+            # Fixed words and the type name, as `raised` writes: the entry is in the chain, and the text is not Knight's.
+            killed, kill_error = [], f"the container sweep raised {_type_name(exc)}"
         # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
         audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "kill_error": kill_error})
 
@@ -442,7 +479,9 @@ def execute_many(
         try:
             pull()
         except Exception as exc:  # noqa: BLE001 - fail closed: every worker stops and the rest are refused
-            why = f"{type(exc).__name__}: {exc}"
+            # Fixed words and the type name, as `raised` writes: the reason reaches every call left unanswered and the
+            # caller's on_died, and the text is not Knight's.
+            why = f"a worker raised {_type_name(exc)}"
             with guard:
                 died.append(why)
             if on_died is not None:

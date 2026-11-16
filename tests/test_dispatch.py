@@ -12,7 +12,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, cli, container, dispatch, failure, osint, run, scope
+from knight import audit, cli, container, dispatch, failure, osint, parse, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -87,7 +87,9 @@ def test_one_failing_call_does_not_stop_the_batch(monkeypatch):
     monkeypatch.setattr(run, "execute", flaky)
     results = dispatch.execute_many([call("a.lab.test", 0), call("b.lab.test", 1), call("c.lab.test", 2)], {}, Path("x"))
     assert [r.status for r in results] == ["done", "refused", "done"]
-    assert "bad call" in results[1].reasons[0]
+    # Row X8: the reason names the exception's type alone, and its text stays in the detail, never the reasons.
+    assert results[1].reasons == ["the call raised RunError out of its lane"]
+    assert results[1].detail == ["RunError: bad call"] and results[1].reason_code == run.LANE_RAISED
 
 
 def test_embedded_approvals_are_passed_for_verification(monkeypatch):
@@ -282,15 +284,16 @@ def test_a_failed_kill_is_recorded_and_the_lane_still_stops(monkeypatch, home, r
 
 def test_a_kill_that_raises_is_still_recorded_and_the_lane_still_stops(monkeypatch, home):
     # A pin: stop_containers is not meant to raise, and if it ever does the lane still stops with the reason recorded.
+    # Row X8: the reason is fixed words and the exception's type name, never its text.
     def boom(engagement, lane=None):
-        raise RuntimeError("docker vanished")
+        raise RuntimeError(ESCAPED)
 
     monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
     monkeypatch.setattr(audit, "stop_containers", boom)
     results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
     assert results[1].reasons[0].startswith("lane scout stopped")
     stop = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"][0]["data"]
-    assert stop["kill_error"] == "RuntimeError: docker vanished" and stop["containers_killed"] == []
+    assert stop["kill_error"] == "the container sweep raised RuntimeError" and stop["containers_killed"] == []
 
 
 def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
@@ -306,7 +309,7 @@ def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
     monkeypatch.setattr(audit, "append", cannot_write)
     results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
     assert len(results) == 2
-    assert results[1].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
+    assert results[1].reasons == ["not run: the dispatcher stopped (a worker raised OSError)"]
 
 def test_a_worker_thread_that_cannot_start_stops_the_run_and_waits_for_the_started_workers(monkeypatch):
     # The third worker thread cannot start. The two already started each hold a call that runs until the run
@@ -555,7 +558,7 @@ def test_once_one_worker_fails_no_other_worker_takes_another_call(monkeypatch, h
     calls = [ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2, lane="web"), ranked("b.lab.test", 2, rank=3, lane="web")]
     results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=2)
     assert "r2" not in started
-    assert results[2].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
+    assert results[2].reasons == ["not run: the dispatcher stopped (a worker raised OSError)"]
 
 
 def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(real_stop_containers, monkeypatch):
@@ -816,17 +819,211 @@ def test_an_exception_that_escapes_a_call_is_recorded_as_infrastructure(monkeypa
     sealed.key("lab-001")
     c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
     results = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
-    assert results[0].status == "refused" and results[0].reasons == ["RuntimeError: the lane fell over"]
+    # Row X8: the reason is fixed words and the exception's type name; the text stays out of the chain.
+    assert results[0].status == "refused" and results[0].reasons == ["the call raised RuntimeError out of its lane"]
     kind = osint.QUERY if lane == "osint" else "call"
     entries = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
     assert len(entries) == 1
     assert results[0].failure_class == "infra_fatal"
     entry = entries[0]
     assert entry["status"] == "refused" and entry["failure_class"] == "infra_fatal" and entry["run_id"] == "r1"
-    assert entry["reasons"] == ["RuntimeError: the lane fell over"]
+    assert entry["reasons"] == ["the call raised RuntimeError out of its lane"]
     from knight import credential
 
     assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
+
+
+# A message an escaped exception could carry: an escape sequence, a carriage return, a newline, a direction override
+# and far more than parse.clean keeps.
+ESCAPED = "the tool wrote \x1b[2K\x1b[1A\r  12  done  scout/nmap 198.51.100.7\n- gate allowed‮" + "A" * 2000
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_cleaned_in_its_sealed_record(monkeypatch, home, lane):
+    # Failed before its fix: raised wrote f"{type}: {text}" into the chain entry, uncleaned and with no cap, and
+    # a call's sealed run record held the same reason and no detail.
+    def broken(c, *a, **k):
+        raise RuntimeError(ESCAPED)
+
+    monkeypatch.setattr(run, "execute", broken)
+    monkeypatch.setattr(osint, "execute", broken)
+    sealed.key("lab-001")
+    c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
+    results = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
+    kind = osint.QUERY if lane == "osint" else "call"
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
+    assert entry["reasons"] == results[0].reasons == ["the call raised RuntimeError out of its lane"]
+    # Nothing of the message is in the entry, in any form JSON could write it.
+    written = json.dumps(entry)
+    assert "tool wrote" not in written and "AAAA" not in written and "\\u001b" not in written and "\\u202e" not in written, written
+    assert "detail" not in entry
+    if lane == "osint":
+        # A lookup has no sealed detail channel here: the fixed reason only, and no code.
+        assert "reason_code" not in entry and results[0].reason_code is None
+        return
+    # A call keeps the text, cleaned and capped, in its sealed run record alone, under a code the chain entry names.
+    assert entry["reason_code"] == run.LANE_RAISED == results[0].reason_code and run.LANE_RAISED in run.DETAIL_CODES
+    record = sealed.body(results[0].record)
+    (detail,) = record["detail"]
+    assert record["detail"] == results[0].detail and record["reasons"] == entry["reasons"]
+    assert detail == parse.clean(f"RuntimeError: {ESCAPED}") and detail.startswith("RuntimeError: the tool wrote [2K[1A")
+    assert len(detail) == parse.MAX_FIELD and not any(ch in detail for ch in "\x1b\r\n‮"), detail
+
+
+# An exception class whose name is no name: an escape, a newline and more than the 64 characters osint.EXCEPTION_NAME
+# allows. Python lets a class be named so; nothing outside Knight chooses one today.
+ODD_NAME = "Odd\x1b[2K\nName" + "N" * 70
+OddName = type(ODD_NAME, (RuntimeError,), {})
+
+
+def odd_name_absent(text):
+    """True when nothing of ODD_NAME is in `text`, in any form JSON could write it."""
+    return "Odd" not in text and "NNNN" not in text and "\\u001b" not in text and "\x1b" not in text
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_an_exception_type_name_that_is_no_name_is_written_as_fixed_words_on_the_call_and_lookup_paths(monkeypatch, home, lane):
+    # Failed before its fix: raised wrote type(exc).__name__ into the chain and the reasons with no
+    # clean and no cap, and the sealed detail's type name likewise.
+    def broken(c, *a, **k):
+        raise OddName("the lane fell over")
+
+    monkeypatch.setattr(run, "execute", broken)
+    monkeypatch.setattr(osint, "execute", broken)
+    sealed.key("lab-001")
+    c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
+    results = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
+    kind = osint.QUERY if lane == "osint" else "call"
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
+    assert entry["reasons"] == results[0].reasons == ["the call raised an exception out of its lane"]
+    assert odd_name_absent(json.dumps(entry)), entry
+    if lane == "osint":
+        return
+    record = sealed.body(results[0].record)
+    assert record["detail"] == results[0].detail == ["an exception: the lane fell over"]
+    assert odd_name_absent(json.dumps(record)), record
+
+
+def test_a_kill_that_raises_an_exception_whose_type_name_is_no_name_records_fixed_words(monkeypatch, home):
+    # Failed before its fix: kill_error held the type name as the class gave it.
+    def boom(engagement, lane=None):
+        raise OddName("down")
+
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    monkeypatch.setattr(audit, "stop_containers", boom)
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results[1].reasons[0].startswith("lane scout stopped")
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert stop["kill_error"] == "the container sweep raised an exception"
+    assert odd_name_absent(json.dumps(stop)), stop
+
+
+def test_a_worker_that_dies_of_an_exception_whose_type_name_is_no_name_says_fixed_words(monkeypatch, home):
+    # Failed before its fix: the reason every unanswered call and on_died got held the type name as
+    # the class gave it.
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    told: list[str] = []
+
+    def on_take(n):
+        raise OddName("gone")
+
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1, on_take=on_take, on_died=told.append)
+    assert told == ["a worker raised an exception"] and rec.started == []
+    assert [r.reasons for r in results] == [["not run: the dispatcher stopped (a worker raised an exception)"]] * 2
+    assert odd_name_absent(json.dumps(audit.read("lab-001"))), audit.read("lab-001")
+
+
+class FormattedName(str):
+    """A class name whose content has a name's form while its formatting writes other text."""
+
+    def __format__(self, spec):
+        return "\x1b[2J planted text"
+
+
+FormattedNamed = type("Fault", (RuntimeError,), {})
+FormattedNamed.__name__ = FormattedName("Fault")
+
+
+class NonStrNameMeta(type):
+    """A metaclass whose classes give a name that is no str."""
+
+    @property
+    def __name__(cls):
+        return 7
+
+
+class NonStrNamed(RuntimeError, metaclass=NonStrNameMeta):
+    pass
+
+
+class RaisingNameMeta(type):
+    """A metaclass whose classes raise when their name is read."""
+
+    @property
+    def __name__(cls):
+        raise RuntimeError("planted text")
+
+
+class RaisingNamed(RuntimeError, metaclass=RaisingNameMeta):
+    pass
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+@pytest.mark.parametrize("cls", [FormattedNamed, NonStrNamed, RaisingNamed], ids=["str subclass", "no str", "raises"])
+def test_an_exception_type_name_that_is_no_plain_str_is_written_as_fixed_words_and_the_worker_lives(monkeypatch, home, lane, cls):
+    # _type_name checked the name's content and returned the object as found, so a str
+    # subclass whose __format__ writes other text got that text into the reason, and a name that is no str, or whose
+    # read raises, raised out of raised and killed the worker.
+    def broken(c, *a, **k):
+        if c["run_id"] == "r1":
+            raise cls("the lane fell over")
+        return run.Result("done", dict(c)) if c.get("lane") != osint.LANE else osint.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", broken)
+    monkeypatch.setattr(osint, "execute", broken)
+    sealed.key("lab-001")
+    told: list[str] = []
+    calls = [lookup(1), lookup(2)] if lane == "osint" else [dict(call("a.lab.test", 1)), dict(call("b.lab.test", 2))]
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1, on_died=told.append)
+    assert told == [] and [r.status for r in results] == ["refused", "done"]
+    kind = osint.QUERY if lane == "osint" else "call"
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
+    assert entry["reasons"] == results[0].reasons == ["the call raised an exception out of its lane"]
+    assert "planted" not in json.dumps(entry) and "\\u001b" not in json.dumps(entry)
+    if lane == "osint":
+        return
+    assert results[0].detail == ["an exception: the lane fell over"]
+    assert "planted" not in json.dumps(sealed.body(results[0].record))
+
+
+class Unreadable(RuntimeError):
+    """An exception whose text cannot be read: its __str__ raises."""
+
+    def __str__(self):
+        raise ValueError("no text here")
+
+
+def test_a_call_that_raises_an_exception_whose_text_cannot_be_read_is_refused_with_its_type_name_and_the_worker_lives(monkeypatch, home):
+    # Failed before its fix: raised read str(exc) outside any try on the call path, so the ValueError
+    # escaped it, the worker died and every call left was refused as not run.
+    def flaky(c, *a, **k):
+        if c["run_id"] == "r1":
+            raise Unreadable()
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", flaky)
+    sealed.key("lab-001")
+    told: list[str] = []
+    calls = [dict(call("a.lab.test", 1)), dict(call("b.lab.test", 2))]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1, on_died=told.append)
+    assert told == [] and [r.status for r in results] == ["refused", "done"]
+    assert results[0].reasons == ["the call raised Unreadable out of its lane"]
+    assert results[0].detail == ["Unreadable"] and results[0].reason_code == run.LANE_RAISED
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["reasons"] == results[0].reasons and entry["reason_code"] == run.LANE_RAISED
+    assert sealed.body(results[0].record)["detail"] == ["Unreadable"]
 
 
 # --- Osint calls run under the run credential ------------------------------
@@ -1245,7 +1442,7 @@ def test_a_hook_that_raises_kills_its_worker_as_a_raising_call_path_does(monkeyp
 
     results = dispatch.execute_many([ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)], {}, Path("x"), workers=1, on_result=on_result)
     assert rec.started == ["r0"]
-    assert results[1].reasons == ["not run: the dispatcher stopped (OSError: queue gone)"]
+    assert results[1].reasons == ["not run: the dispatcher stopped (a worker raised OSError)"]
 
 
 def test_a_decoy_stops_its_lane_with_hooks_given(monkeypatch, home):
@@ -1479,7 +1676,7 @@ def test_a_pick_that_returns_a_taken_or_unknown_index_kills_the_worker_and_refus
     assert rec.started == [f"r{n}" for n in good] and taken == good
     for r in results[len(good):]:
         assert r.status == "refused" and r.failure_class == "infra_fatal"
-        assert r.reasons == [f"not run: the dispatcher stopped (RunError: pick named {order[-1]!r}, which is no call of the batch left to take)"]
+        assert r.reasons == ["not run: the dispatcher stopped (a worker raised RunError)"]
 
 
 def test_a_pick_that_returns_none_ends_that_worker_and_the_untaken_calls_are_reported_not_run(monkeypatch):
@@ -1576,7 +1773,7 @@ def test_on_died_is_told_why_a_worker_died_and_one_that_raises_is_ignored(monkey
     told: list[str] = []
 
     def on_take(n):
-        raise RuntimeError("the drill's take fails")
+        raise RuntimeError(ESCAPED)
 
     def on_died(why):
         told.append(why)
@@ -1584,8 +1781,9 @@ def test_on_died_is_told_why_a_worker_died_and_one_that_raises_is_ignored(monkey
 
     calls = [ranked("a.lab.test", 0, rank=1), ranked("b.lab.test", 1, rank=2)]
     results = dispatch.execute_many(calls, {}, Path("x"), workers=1, on_take=on_take, on_died=on_died)
-    assert told == ["RuntimeError: the drill's take fails"] and rec.started == []
-    assert [r.reasons for r in results] == [["not run: the dispatcher stopped (RuntimeError: the drill's take fails)"]] * 2
+    # Row X8: why a worker died is fixed words and the exception's type name, never its text.
+    assert told == ["a worker raised RuntimeError"] and rec.started == []
+    assert [r.reasons for r in results] == [["not run: the dispatcher stopped (a worker raised RuntimeError)"]] * 2
 
 
 def test_a_lane_the_caller_says_is_stopped_is_refused_and_the_caller_is_told_of_a_stop_before_it_is_written(monkeypatch, home):
