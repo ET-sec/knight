@@ -31,7 +31,7 @@ Data protection roles under applicable law (for example controller and processor
 | Loot | Credentials, tokens, keys found during testing | The engagement's sealed loot store under the Knight home (see the notice in section 3). Secrets that Knight's detectors recognize in Zed Attack Proxy (ZAP) alerts and crawl pages are replaced in records and findings by a handle or a placeholder that names only their kind; other tools' output and secrets of other shapes are kept as found (see Knight's LIMITATIONS.md). A vault is planned |
 | Audit records | Every gate decision, approval and call | Hash-chained audit log |
 | Reports | Full and sanitized reports | [location] |
-| Model call records | Which model saw which typed fields | Run records |
+| Model call records | Which model was asked, where, and the hashes of what it was shown | The audit chain keeps the hashes (`advisor_call`, `advisor_reply`); the model's raw reply is in the sealed plan when it is at most 65,536 characters; no file keeps the prompt text |
 
 Knight proves access to sensitive data by metadata, counts and hashes, and exfiltration tests use synthetic canary records. It still may record personal data incidentally in tool output and captures.
 
@@ -60,8 +60,8 @@ The sanitized report carries no passwords, password hashes, keys, tokens or pers
 ## 5. Model providers
 
 - **Model policy:** [local_only / allowlist of provider, model, region and retention mode]. This becomes `model_policy` in the scope file (planned).
-- Only typed, redacted fields reach a hosted model. Raw target text does not.
-- The run records which model saw which evidence hash.
+- Only typed fields reach an AI model provider outside the tester's machine, and only when the signed scope allows that provider; a model on the tester's own machine needs no scope line. The fields: a numbered stand-in for each target with its tier, the client's own ranking from the scope; port and service details; counts from crawled web apps; and the jobs already done on each target, as lane, tool and typed inputs. Some of those fields are text a target sent: the service, product and version strings, and the technologies a web app's response headers name, as header and value, set apart as untrusted text. Knight writes no host name, address or URL of yours into what it sends: each target is a numbered stand-in. The product, version and header strings are your systems' own words. Knight removes control characters and cuts each at 256 characters, and does not read what they say: if one of them contains a host name, an address or a secret, it is sent as written. Page content, loot and evidence are never sent.
+- The audit chain records each model call: `advisor_call`, written before the call, holds the model, the endpoint and the hashes of the prompt and of the facts shown, and `advisor_reply` holds the usage and the hash of the reply. The raw reply is kept in the sealed plan only when it is at most 65,536 characters; a longer one leaves only its hash and length. No file keeps the prompt text; `knight plan --check` rebuilds it from the plan's recorded inputs.
 - Provider retention for the account used: [retention].
 
 ## 6. Retention
@@ -84,6 +84,7 @@ If either party receives notice of a dispute, investigation or legal process tha
 ## 8. Destruction
 
 - Method: `knight engagement close`, signed by the Tester, destroys the engagement's key and then deletes its sealed evidence and loot, and prints what it could not reach. The audit chain is kept, as the record of what was tested and who approved it. Backups, snapshots and exports close lists are deleted by [method].
+- What close cannot reach, which it lists on every close: Time Machine backups made before the store was excluded from them, local snapshots of the disk, agent client transcripts that quoted tool output, findings or loot, anything exported by hand, and the engagement's event log in the Knight home. Close also leaves in place the rendered reports, the daemon's log, the scheduler journal, the approvals ledger, the key file when the engagement's key was kept under one, and any plan written before Knight sealed plans. Each of these is deleted by [method].
 - Copies outside Knight (reports, notes, exports): [method].
 - Certificate of destruction delivered to [recipient] within [period] of destruction.
 

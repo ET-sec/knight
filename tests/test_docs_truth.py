@@ -474,3 +474,74 @@ def test_the_guard_says_which_missing_matches_stop_it_with_exit_4_and_which_unde
     for item in ("as a kernel without the connmark, conntrack or owner match does",
                  "the `iptables` or `ip6tables` line printed just before it names the missing match"):
         assert item in section, item
+def _section(text, start, end):
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+# The advisor's view carries a target's own strings, cleaned and
+# cut but never read, so a host name inside one is sent as written (tests/test_advisor.py plants one and expects it).
+NOT_READ_SENTENCE = ("Knight writes no host name, address or URL of yours into what it sends: each target is a numbered "
+                     "stand-in. The product, version and header strings are your systems' own words. Knight removes "
+                     "control characters and cuts each at 256 characters, and does not read what they say: if one of them "
+                     "contains a host name, an address or a secret, it is sent as written. Page content, loot and evidence "
+                     "are never sent.")
+NEVER_SENT_ABSOLUTE = "Host names, addresses, URLs, page content, loot and evidence are never sent."
+
+
+def test_the_data_handling_template_says_which_target_text_reaches_a_hosted_model_and_where_the_call_is_recorded():
+    """Data method DM5: the advisor's view sends the service, product and version strings and the header technologies a
+    target wrote, cleaned and capped (advisor.py, `untrusted_text`), and the audit chain, not a run record, keeps the
+    model call's hashes (consult.py, `advisor_call` and `advisor_reply`)."""
+    data = (ROOT / "templates" / "data-handling.md").read_text()
+    models = _section(data, "## 5. Model providers", "## 6.")
+    assert "Raw target text does not." not in models
+    assert "The run records which model saw which evidence hash." not in models
+    for item in ("service, product and version strings", "header", "tier", "jobs already done", "outside the tester's machine",
+                 "`advisor_call`", "`advisor_reply`", "audit chain", "sealed plan", "65,536 characters", "hash and length",
+                 NOT_READ_SENTENCE):
+        assert item in models, item
+    assert NEVER_SENT_ABSOLUTE not in data
+    collects = _section(data, "## 2. What Knight collects", "## 3.")
+    row = next(line for line in collects.splitlines() if line.startswith("| Model call records |"))
+    assert "Run records" not in row and "audit chain" in row and "sealed plan" in row, row
+
+
+def test_the_data_handling_template_says_what_close_cannot_reach_and_what_it_leaves():
+    """Data method DM5: section 8 names every item of close.UNREACHED and the files close leaves in place."""
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from knight import close
+
+    data = (ROOT / "templates" / "data-handling.md").read_text()
+    destruction = _section(data, "## 8. Destruction", "## 9.")
+    # One phrase for each line close prints; a new line there fails here until the template says it too.
+    assert len(close.UNREACHED) == 5
+    for item in ("Time Machine backups", "local snapshots", "agent client transcripts", "exported by hand", "event log"):
+        assert item in destruction, item
+    for item in ("rendered reports", "the daemon's log", "scheduler journal", "approvals ledger", "key file",
+                 "written before slice 2.2"):
+        assert item in destruction, item
+
+
+def test_the_data_policy_page_says_what_close_leaves_and_sets_no_default_retention():
+    """Data method DM5: docs/data-handling.md, for a client's security lead, names the six classes, says retention is
+    set per engagement with no default yet, prints no proposed period, and names what close cannot reach."""
+    page = (ROOT / "docs" / "data-handling.md").read_text()
+    for cls in ("A. Your content", "B. The proof record", "C. Your deliverables", "D. Operations files", "E. Keys",
+                "F. What leaves the machine"):
+        assert f"| {cls} |" in page, cls
+    retention = _section(page, "## Retention", "## Known limits")
+    assert "set per engagement" in retention and "No default period exists yet" in retention
+    assert "deletes nothing by age" in retention
+    assert not re.search(r"\b\d+ (?:days|years)\b", page), "no retention period is printed until the owner sets one"
+    leaves = _section(page, "### What close leaves", "## Retention")
+    for item in ("Reports and exports", "the daemon's log", "event log", "scheduler journal", "approvals ledger", "key file",
+                 "Backups or disk snapshots", "Chat transcripts", "copied out by hand"):
+        assert item in leaves, item
+    model_row = next(line for line in page.splitlines() if line.startswith("| An AI model provider outside the tester's machine |"))
+    assert "tier" in model_row and "jobs already done" in model_row, model_row
+    assert "No host names, addresses, URLs" not in model_row, model_row
+    assert NOT_READ_SENTENCE in page and NEVER_SENT_ABSOLUTE not in page
+    assert "65,536 characters" in page and "hash and length" in page
+    index = (ROOT / "docs" / "README.md").read_text()
+    assert "| [data-handling.md](data-handling.md) |" in index

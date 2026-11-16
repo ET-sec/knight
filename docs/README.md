@@ -39,6 +39,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
 | [standards.md](standards.md) | Standards Knight supports and claims it never makes |
+| [data-handling.md](data-handling.md) | For a client's security lead: what Knight keeps in six classes, how each is protected and how long it lives, what leaves the tester's machine, what close leaves, and the gaps marked "Not yet" |
 | [grc.md](grc.md) | Governance, risk register and control catalog for a governance, risk and compliance (GRC) reviewer, with each control's status and evidence |
 | [models.md](models.md) | Choosing a model per role; provider policies and refusals |
 | [tools/](tools/README.md) | One page per lane: tools, paid alternatives, risk class, swapping |
