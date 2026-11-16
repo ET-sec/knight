@@ -11,16 +11,18 @@ shell script handed to the gate through opa.argv, the one place the gate
 takes its command from; PATH is never read.
 """
 
+import json
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
+from fakedns import World
 from opabin import needs_opa
 
-from knight import audit, credential, gate, opa, run, scope
+from knight import audit, cli, control, credential, dispatch, gate, opa, run, scope
 from test_check_repo_catalog import CLOUD_RANGE_IDS
-from test_run import SCAN, home, verified  # noqa: F401 - fixtures
+from test_run import SCAN, docker, home, listed_documentation_range, listed_v6_range, off_lab_scope, quiet_host, scanned_at, signed_off_lab, verified  # noqa: F401 - fixtures
 
 REPO = Path(__file__).resolve().parents[1]
 CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
@@ -340,3 +342,621 @@ def test_the_gate_refuses_each_cloud_range_tool_for_its_status_alone_in_lane_emu
     # policy/gate.rego lane_may_use_tool holds only for a runnable tool, so the lane refusal comes from the status too.
     assert set(decision.reasons) == {f'tool "{name}" has status "proposed", which the gate refuses',
                                      f'lane "emulate" may not use "{name}"'}
+
+
+# Fail-open D3: when the gate gave no answer for a call to a scope's flagged decoy, the call was refused with stop_lane
+# False, so the chain read decoy=False, no lane was held, and the lane's next calls ran. gate.ask now matches the call
+# against the scope's decoys itself on every return that is not the policy's answer (_decoy_hold). Each test below
+# failed before its fix, except the controls, each marked as one: a call or scope that reaches no decoy, or a gate
+# that answers, which passed before the fix and pins what it leaves as it was.
+DECOY = "203.0.113.66"
+OTHER = "203.0.113.9"
+DECOY_WORDS = [f'target "{DECOY}" is flagged as a decoy, lane stops']
+UNMATCHED = "the call names a target Knight could not match against the scope's decoys, so its lane stops"
+DOWN = "x; the gate could not answer its fixed health question either, so Knight's own gate is down and this refusal is not counted"
+HOST = "host.example.test"
+
+
+def no_answer(monkeypatch, healthy=True):
+    """gate._evaluate gives no answer ("x") for every question, and the health question is stood in for as asked."""
+    def evaluate(command, root, call, verified_scope, catalog=None):
+        raise gate._NoAnswer("x")
+
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/nonexistent/opa", *a])
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+    monkeypatch.setattr(gate, "healthy", lambda command, root: healthy)
+
+
+def decoy_scope(decoys=(DECOY,), excluded=(), resolved=None):
+    return {"flagged_decoys": list(decoys), "excluded": list(excluded), **({"resolved": resolved} if resolved is not None else {})}
+
+
+@pytest.mark.parametrize(("call", "scope", "words"), [
+    (dict(CALL, target=DECOY), decoy_scope(), DECOY_WORDS),
+    (dict(CALL, target=DECOY), decoy_scope(["203.0.113.64/30"]), DECOY_WORDS),
+    (dict(CALL, target=DECOY + "."), decoy_scope(), [f'target "{DECOY}." is flagged as a decoy, lane stops']),
+    (dict(CALL, target="::FFFF:" + DECOY), decoy_scope(), [f'target "::FFFF:{DECOY}" is flagged as a decoy, lane stops']),
+    (dict(CALL, target="2001:DB8:0::66"), decoy_scope(["2001:db8::66"]), ['target "2001:DB8:0::66" is flagged as a decoy, lane stops']),
+    (dict(CALL, target="Decoy.Example.Test."), decoy_scope(["decoy.example.test"]), ['target "Decoy.Example.Test." is flagged as a decoy, lane stops']),
+    (dict(CALL, target=DECOY), decoy_scope(["decoy.example.test"], resolved={"Decoy.Example.Test": [DECOY]}), DECOY_WORDS),
+    (dict(CALL, target=HOST, resolved_address=DECOY), decoy_scope(),
+     [f'resolved address "{DECOY}" of "{HOST}" is flagged as a decoy, lane stops']),
+    (dict(CALL, target=ISATAP), decoy_scope(["10.20.0.17"]),
+     [f'target "{ISATAP}" carries the IPv4 address "10.20.0.17", which is flagged as a decoy, lane stops']),
+    (dict(CALL, target=HOST, resolved_address=NAT64.upper()), decoy_scope(["10.20.0.40"]),
+     [f'resolved address "{NAT64}" of "{HOST}" may carry the IPv4 address "10.20.0.40", which is flagged as a decoy, lane stops']),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "Decoy.Example.Test"}, decoy_scope(["decoy.example.test."]),
+     ['subject "Decoy.Example.Test" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    ({"lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": "203.0.113.64/28"}, decoy_scope(),
+     ['subject "203.0.113.64/28" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.test", "destination": "crt.example.test",
+      "destination_address": DECOY}, decoy_scope(),
+     [f'destination address "{DECOY}" of "crt.example.test" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    # A destination address in upper case with a trailing
+    # dot that carries a decoy, which only the gate's spelling of it hands the carried match; a target and a resolved
+    # address that both reach a decoy, whose two words come sorted; an ip_range subject over two decoy entries, which
+    # gives its words once; and a resolved address in upper case with a trailing dot, matched by the gate's spelling.
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.test", "destination": "crt.example.test",
+      "destination_address": ISATAP.upper() + "."}, decoy_scope(["10.20.0.17"]),
+     [f'destination address "{ISATAP}" of "crt.example.test" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    (dict(CALL, target="Decoy.Example.Test", resolved_address=DECOY), decoy_scope(["decoy.example.test", DECOY]),
+     [f'resolved address "{DECOY}" of "Decoy.Example.Test" is flagged as a decoy, lane stops',
+      'target "Decoy.Example.Test" is flagged as a decoy, lane stops']),
+    ({"lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": "203.0.113.64/28"}, decoy_scope([DECOY, "203.0.113.67"]),
+     ['subject "203.0.113.64/28" is flagged as a decoy in the scope, so the OSINT lane stops']),
+    (dict(CALL, target=HOST, resolved_address="2001:DB8::66."), decoy_scope(["2001:db8::66"]),
+     [f'resolved address "2001:db8::66" of "{HOST}" is flagged as a decoy, lane stops']),
+    # An address target with a trailing dot inside a
+    # range entry, which only the gate's spelling of the target reads as an address; and an ISATAP target with a trailing
+    # dot, which only the gate's spelling of it hands the carried match.
+    (dict(CALL, target=DECOY + "."), decoy_scope(["203.0.113.64/30"]), [f'target "{DECOY}." is flagged as a decoy, lane stops']),
+    (dict(CALL, target=ISATAP + "."), decoy_scope(["10.20.0.17"]),
+     [f'target "{ISATAP}." carries the IPv4 address "10.20.0.17", which is flagged as a decoy, lane stops']),
+])
+def test_a_decoy_call_the_gate_gives_no_answer_about_stops_its_lane_in_the_gates_own_words(monkeypatch, call, scope, words):
+    no_answer(monkeypatch)
+    decision = gate.ask(call, scope)
+    assert (decision.allow, decision.stop_lane, decision.reasons, decision.failure_class) == (False, True, words, None)
+    assert decision == gate.Decision(False, words, stop_lane=True, no_answer="x")
+
+
+def test_a_decoy_call_stops_its_lane_with_the_gate_down_for_every_question(monkeypatch):
+    # The down sentence goes in no_answer, and the reasons are the gate's own decoy words, with no failure class.
+    no_answer(monkeypatch, healthy=False)
+    decision = gate.ask(dict(CALL, target=DECOY), decoy_scope())
+    assert (decision.stop_lane, decision.reasons, decision.failure_class) == (True, DECOY_WORDS, None)
+    assert decision == gate.Decision(False, DECOY_WORDS, stop_lane=True, no_answer=DOWN)
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+@pytest.mark.parametrize(("call", "scope"), [
+    (dict(CALL, target=DECOY), decoy_scope([])),
+    (dict(CALL, target=DECOY), {}),
+    (dict(CALL, target=DECOY), decoy_scope([5, None, ["203.0.113.66"]])),
+    (dict(CALL, target=OTHER), decoy_scope()),
+    (dict(CALL, target="203.0.113.77"), decoy_scope(excluded=["203.0.113.77"])),
+    (dict(CALL, target="64:ff9b::cb00:7142"), decoy_scope()),
+    (dict(CALL, target=HOST, resolved_address=OTHER), decoy_scope(["decoy.example.test"], resolved={"decoy.example.test": [DECOY]})),
+    ({"lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": "198.51.100.0/24"}, decoy_scope([DECOY, "decoy.example.test"])),
+    # A subject the gate never matches against the decoys, an organization or a code organization in the
+    # OSINT lane and a top-level subject key outside it, may be any text, so its letters are no reason to stop a lane.
+    # Failed before the fix: a subject that is not ASCII was a match Knight could not make, so its lane stopped.
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "organization", "subject": "Ex\u00e4mple Gruppe"}, decoy_scope()),
+    ({"lane": "osint", "tool": "github", "subject_kind": "code_org", "subject": "\u00e9xample"}, decoy_scope()),
+    (dict(CALL, target=OTHER, subject="\u00e9xample"), decoy_scope()),
+    # The gate drops one trailing dot, so this target and this subject spell no decoy, answered or not
+    # (test_the_gate_and_knights_own_match_read_a_target_with_two_trailing_dots_alike). Failed before the fix, which
+    # matched them by a spelling with every trailing dot dropped.
+    (dict(CALL, target=DECOY + ".."), decoy_scope()),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "decoy.example.test.."}, decoy_scope(["decoy.example.test"])),
+])
+def test_a_call_that_is_no_decoy_keeps_todays_no_answer_refusal(monkeypatch, call, scope, healthy):
+    # A control: no decoy, an excluded address that is no decoy, and a scope with no decoy text: refused as today, no
+    # lane stop. It reads no_answer through getattr, so it runs on fb2c64b8 too, whose Decision has no such field.
+    no_answer(monkeypatch, healthy=healthy)
+    decision = gate.ask(call, scope)
+    if healthy:
+        assert decision == gate.Decision(False, ["x"])
+    else:
+        assert decision == gate.Decision(False, [DOWN], failure_class="infra_transient")
+    assert getattr(decision, "no_answer", None) is None
+
+
+def test_a_scope_with_no_decoy_text_never_reaches_the_matcher(monkeypatch):
+    # A control: a scope that flags no decoy is never matched, before the fix and after it.
+    from knight import authorize
+
+    def boom(*a, **k):
+        raise AssertionError("matched with no decoy to match")
+
+    monkeypatch.setattr(authorize, "_tripwire", boom)
+    no_answer(monkeypatch)
+    for flagged in (decoy_scope([]), decoy_scope([5])):
+        assert gate.ask(dict(CALL, target=DECOY), flagged) == gate.Decision(False, ["x"])
+
+
+@pytest.mark.parametrize(("call", "kind"), [
+    (dict(CALL, target="fe80::1%eth0"), "AddressError"),
+    ({"lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": "not-a-range"}, "ValueError"),
+    # A target or subject that is not ASCII, which the gate refuses whatever it names. Failed before
+    # the fix: Python's lower() of U+0130 matched no decoy, so the lane went on.
+    (dict(CALL, target="ju\u0130ce.example.test"), "ValueError"),
+    ({"lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": "ju\u0130ce.example.test"}, "ValueError"),
+])
+def test_a_decoy_match_that_cannot_be_made_fails_closed(monkeypatch, call, kind):
+    no_answer(monkeypatch)
+    decision = gate.ask(call, decoy_scope())
+    assert (decision.stop_lane, decision.reasons) == (True, [UNMATCHED])
+    assert decision == gate.Decision(False, [UNMATCHED], stop_lane=True, no_answer=f"x; {kind}")
+
+
+def test_a_matcher_that_raises_stops_the_lane(monkeypatch):
+    from knight import authorize
+
+    def broken(*a, **k):
+        raise RuntimeError("the matcher broke")
+
+    monkeypatch.setattr(authorize, "_tripwire", broken)
+    no_answer(monkeypatch, healthy=False)
+    decision = gate.ask(dict(CALL, target=OTHER), decoy_scope())
+    assert (decision.stop_lane, decision.reasons, decision.failure_class) == (True, [UNMATCHED], None)
+    # The exception's type comes before the down sentence, so no_answer still ends with it (gate.down).
+    assert decision == gate.Decision(False, [UNMATCHED], stop_lane=True, no_answer="x; RuntimeError" + DOWN.removeprefix("x"))
+    assert gate.down(decision.no_answer)
+
+
+def test_the_colon_and_untracked_refusals_stop_a_decoy_calls_lane(tmp_path, monkeypatch):
+    # Both refuse every call before OPA is asked, and the chain read decoy=False of a decoy call refused by them.
+    monkeypatch.setattr(opa, "argv", lambda *a: pytest.fail("OPA asked"))
+    colon = tmp_path / "a:b"
+    colon.mkdir()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for root, start in ((colon, "gate error: the gate root"), (plain, "gate error: cannot")):
+        decision = gate.ask(dict(CALL, target=DECOY), decoy_scope(), root)
+        assert decision.stop_lane and decision.reasons == DECOY_WORDS and decision.failure_class is None
+        assert decision.no_answer.startswith(start)
+        other = gate.ask(dict(CALL, target=OTHER), decoy_scope(), root)
+        assert other == gate.Decision(False, [decision.no_answer]) and other.no_answer is None
+
+
+def _scout_calls():
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+
+
+def only_the_call_unanswered(monkeypatch, healthy=True):
+    """The real gate answers the health question (or, with healthy False, nothing at all); the call gets no answer."""
+    real = gate._evaluate
+
+    def evaluate(command, root, call, verified_scope, catalog=None):
+        if call is not gate.HEALTH_CALL or not healthy:
+            raise gate._NoAnswer("x")
+        return real(command, root, call, verified_scope, catalog)
+
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+
+
+@needs_opa
+@pytest.mark.parametrize(("healthy", "why"), [(True, "x"), (False, DOWN)])
+def test_run_execute_stops_the_lane_at_a_decoy_the_gate_gives_no_answer_about(home, docker, quiet_host, listed_documentation_range, monkeypatch, healthy, why):  # noqa: F811 - fixtures
+    only_the_call_unanswered(monkeypatch, healthy)
+    result = run.execute(dict(SCAN, target=DECOY), off_lab_scope(decoys=[DECOY]), Path("unused.pub"), prover=World().prover())
+    assert (result.status, result.stop_lane, result.failure_class, result.reasons) == ("refused", True, "decoy", DECOY_WORDS)
+    (entry,) = _scout_calls()
+    assert entry["decoy"] is True and entry["failure_class"] == "decoy" and entry["gate_no_answer"] == why
+    assert set(control.chain_lanes(audit.read("lab-001"))) == {"scout"}
+    assert docker.calls == []
+
+
+@needs_opa
+@pytest.mark.parametrize(("target", "excluded"), [(OTHER, ()), ("203.0.113.77", ("203.0.113.77",))])
+def test_run_execute_keeps_todays_refusal_for_a_call_that_is_no_decoy(home, docker, quiet_host, listed_documentation_range, monkeypatch, target, excluded):  # noqa: F811 - fixtures
+    # A control: a call that reaches no decoy keeps today's refusal and stops no lane.
+    only_the_call_unanswered(monkeypatch)
+    s = off_lab_scope(excluded=excluded, decoys=[DECOY])
+    result = run.execute(dict(SCAN, target=target), s, Path("unused.pub"), prover=World().prover())
+    assert (result.status, result.stop_lane, result.failure_class, result.reasons) == ("refused", False, "target_caused", ["x"])
+    (entry,) = _scout_calls()
+    assert entry["decoy"] is False and "gate_no_answer" not in entry
+    assert control.chain_lanes(audit.read("lab-001")) == {}
+
+
+@needs_opa
+def test_run_refuse_gate_passes_a_classed_decoy_stop_on(verified, home, docker, monkeypatch):  # noqa: F811 - fixtures
+    # The second wall: a gate decision that carries a failure class and a lane stop dropped the stop.
+    verdict = gate.Decision(False, DECOY_WORDS, stop_lane=True, failure_class="infra_transient", no_answer=DOWN)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: verdict)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert (result.status, result.stop_lane, result.failure_class) == ("refused", True, "decoy")
+    (entry,) = _scout_calls()
+    assert entry["decoy"] is True and entry["gate_no_answer"] == DOWN
+
+
+# The parity table (the plan read's condition 5): each row goes once through the answered gate (real OPA) and once
+# through the no-answer path (the call's own evaluation gives no answer, the health question is the real one). The
+# class, the lane stop, the chain's decoy value and the lane hold are the same in both, and a decoy's reasons read
+# alike, except a target Knight cannot match (the dotted capital I row), whose no-answer reason is the fixed UNMATCHED
+# reason and whose gate_no_answer names the exception. Each decoy row failed before the fix: the no-answer path gave stop_lane False, class target_caused, decoy
+# False and no hold. The rows "a non-decoy" and "excluded but not a decoy" are controls that passed before it.
+SIX = "2001:db8::66"
+# An ISATAP address in 2001:db8::/48 whose interface id carries 203.0.113.66 (cb00:7142).
+CARRIER = "2001:db8:0:a00::5efe:cb00:7142"
+NAMED = "decoy.example.test"
+LOOKALIKE = "ju\u0130ce.example.test"
+PARITY = {
+    "exact IPv4 decoy": (DECOY, {"decoys": [DECOY]}),
+    "exact IPv6 decoy": (SIX, {"decoys": [SIX]}),
+    "a range entry": (DECOY, {"decoys": ["203.0.113.64/30"]}),
+    # The gate reads this target as an address once it drops the trailing dot, so the range holds it.
+    "a range entry and an address target with a trailing dot": (DECOY + ".", {"decoys": ["203.0.113.64/30"]}),
+    "a name in other case with a trailing dot": ("Decoy.Example.Test.", {"decoys": [NAMED]}),
+    "a decoy carried in an IPv6 target": (CARRIER, {"decoys": [DECOY]}),
+    "a resolved decoy address": (DECOY, {"decoys": [NAMED], "resolved": {NAMED: [DECOY]}}),
+    "a non-decoy": (OTHER, {"decoys": [DECOY]}),
+    "excluded but not a decoy": ("203.0.113.77", {"decoys": [DECOY], "excluded": ["203.0.113.77"]}),
+    # OPA's lower() maps the dotted capital I (U+0130) to a plain i, so the answered gate reads this
+    # spelling as the decoy, while Python's lower() gives i and a combining dot, which matched nothing. A target that is
+    # not ASCII, which the gate refuses whatever it names, is now a match Knight cannot make, so its lane stops with
+    # the fixed reason. Failed before the fix: no lane stop with no answer.
+    "a decoy name spelled with a dotted capital I": (LOOKALIKE, {"decoys": ["juice.example.test"]}),
+}
+STOPS = {row for row in PARITY if row not in ("a non-decoy", "excluded but not a decoy")}
+
+
+def parity_scope(fields: dict) -> dict:
+    s = off_lab_scope("2001:db8::/48", NAMED, excluded=fields.get("excluded", ()), decoys=fields["decoys"])
+    # Family 6 open, so an IPv6 target's answered refusal holds the decoy words alone.
+    s["address_families"] = [4, 6]
+    if "resolved" in fields:
+        s["resolved"] = fields["resolved"]
+    return s
+
+
+def lane_outcome(target: str, fields: dict, extra: dict | None = None) -> dict:
+    """What a lane and the chain learn from one run.execute of a scan of `target`, carrying any `extra` fields."""
+    result = run.execute(dict(SCAN, target=target, **(extra or {})), parity_scope(fields), Path("unused.pub"), prover=World().prover())
+    (entry,) = _scout_calls()
+    return {"status": result.status, "stop_lane": result.stop_lane, "class": result.failure_class, "reasons": result.reasons,
+            "decoy": entry["decoy"], "gate_no_answer": entry.get("gate_no_answer"), "held": set(control.chain_lanes(audit.read("lab-001")))}
+
+
+@needs_opa
+@pytest.mark.parametrize("row", list(PARITY))
+def test_a_decoy_stops_its_lane_alike_whether_or_not_the_gate_answers(home, docker, quiet_host, listed_v6_range, tmp_path, monkeypatch, row):  # noqa: F811 - fixtures
+    target, fields = PARITY[row]
+    scanned_at(docker, target)
+    answered = lane_outcome(target, fields)
+    # A fresh Knight home, so the second run reads a chain of its own.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "unanswered"))
+    only_the_call_unanswered(monkeypatch)
+    unanswered = lane_outcome(target, fields)
+    stops = row in STOPS
+    for seen in (answered, unanswered):
+        assert (seen["stop_lane"], seen["decoy"], seen["held"]) == (stops, stops, {"scout"} if stops else set()), (row, seen)
+    assert answered["gate_no_answer"] is None
+    if row == "a decoy name spelled with a dotted capital I":
+        assert answered["class"] == unanswered["class"] == "decoy" and unanswered["reasons"] == [UNMATCHED]
+        assert f'target "{LOOKALIKE}" is flagged as a decoy, lane stops' in answered["reasons"]
+        assert unanswered["gate_no_answer"] == "x; ValueError" and docker.argvs == []
+    elif stops:
+        assert answered["class"] == unanswered["class"] == "decoy"
+        assert answered["reasons"] == unanswered["reasons"]
+        assert unanswered["gate_no_answer"] == "x"
+        assert docker.argvs == []
+    elif row == "excluded but not a decoy":
+        assert answered["class"] == unanswered["class"] == "target_caused" and unanswered["reasons"] == ["x"]
+    else:
+        # The gate lets a non-decoy through, and with no answer it keeps today's refusal, which stops no lane.
+        assert answered["status"] == "done" and (unanswered["class"], unanswered["reasons"]) == ("target_caused", ["x"])
+    assert unanswered["gate_no_answer"] is None or stops
+
+
+@needs_opa
+@pytest.mark.parametrize("extra", [
+    {"destination_address": DECOY},
+    {"subject": NAMED, "subject_kind": "domain"},
+], ids=["destination_address a decoy", "subject a decoy domain"])
+def test_a_call_outside_the_osint_lane_is_not_stopped_by_osint_fields_naming_a_decoy(home, docker, quiet_host, listed_v6_range, tmp_path, monkeypatch, extra):  # noqa: F811 - fixtures
+    # The mutation round's survivor at 7e39b251 (gate.py, the return ending the match for a call outside the OSINT
+    # lane): the gate reads the subject and the destination address only in the OSINT lane, so a scan with a clean
+    # target that merely carries one naming a flagged decoy stops no lane, answered or not. With that return deleted,
+    # the match read them too and stopped the lane with no answer.
+    fields = {"decoys": [DECOY, NAMED]}
+    scanned_at(docker, OTHER)
+    answered = lane_outcome(OTHER, fields, extra)
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "unanswered"))
+    only_the_call_unanswered(monkeypatch)
+    unanswered = lane_outcome(OTHER, fields, extra)
+    for seen in (answered, unanswered):
+        assert (seen["stop_lane"], seen["decoy"], seen["held"]) == (False, False, set()), seen
+    assert answered["status"] == "done" and answered["gate_no_answer"] is None
+    # No decoy hold with no answer: today's refusal, counted as the target's.
+    assert (unanswered["status"], unanswered["class"], unanswered["reasons"]) == ("refused", "target_caused", ["x"])
+    assert unanswered["gate_no_answer"] is None
+
+
+@needs_opa
+@pytest.mark.parametrize(("address", "decoys"), [(DECOY, [DECOY]), (CARRIER, [DECOY]), (SIX, ["2001:db8::/120"]), (OTHER, [DECOY])])
+def test_the_gate_and_knights_own_match_read_a_resolved_address_alike(listed_v6_range, monkeypatch, address, decoys):  # noqa: F811 - fixtures
+    # The second ask carries the address a name resolved to; run.execute's screen meets the answers first, so this row
+    # of the table is asked of gate.ask itself, with the scope the run loop hands it. The decoy rows failed before the
+    # fix; the OTHER row is a control that passed before it.
+    # A call for an IPv6 answer names its family, as run.execute's does.
+    call = dict(SCAN, target="app.example.test", resolved_address=address, **({"address_family": 6} if ":" in address else {}))
+    prover = World().prover()
+    s = prover.attach_address(prover.attach(parity_scope({"decoys": decoys}), call["target"]), address, call["target"])
+    answered = gate.ask(call, s)
+    only_the_call_unanswered(monkeypatch)
+    unanswered = gate.ask(call, s)
+    decoy = address != OTHER
+    assert answered.stop_lane == unanswered.stop_lane == decoy
+    assert answered.allow is not decoy
+    if decoy:
+        assert unanswered.reasons == answered.reasons and unanswered.reasons
+        assert (unanswered.failure_class, unanswered.no_answer) == (None, "x")
+    else:
+        assert unanswered == gate.Decision(False, ["x"])
+
+
+@needs_opa
+def test_the_gate_and_knights_own_match_give_both_words_for_a_decoy_name_resolved_to_a_decoy(listed_v6_range, monkeypatch):  # noqa: F811 - fixtures
+    # A call whose target and resolved address both reach a decoy gets the answered gate's two decoy
+    # reasons with no answer too, in the same order. A row a mutant of the match would fail; it failed on fb2c64b8,
+    # where the call with no answer stopped no lane.
+    call = dict(SCAN, target=NAMED, resolved_address=DECOY)
+    prover = World().prover()
+    s = prover.attach_address(prover.attach(parity_scope({"decoys": [NAMED, DECOY]}), NAMED), DECOY, NAMED)
+    answered = gate.ask(call, s)
+    only_the_call_unanswered(monkeypatch)
+    unanswered = gate.ask(call, s)
+    words = [f'resolved address "{DECOY}" of "{NAMED}" is flagged as a decoy, lane stops', f'target "{NAMED}" is flagged as a decoy, lane stops']
+    assert answered.stop_lane and unanswered.stop_lane and not answered.allow
+    assert [r for r in answered.reasons if r in words] == unanswered.reasons == words
+    assert (unanswered.failure_class, unanswered.no_answer) == (None, "x")
+
+
+@needs_opa
+@pytest.mark.parametrize(("call", "decoys"), [
+    (dict(SCAN, target=DECOY + ".."), [DECOY]),
+    (dict(SCAN, target="Decoy.Example.Test.."), [NAMED]),
+    ({"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "hostname", "subject": NAMED + ".."}, [NAMED]),
+])
+def test_the_gate_and_knights_own_match_read_a_target_with_two_trailing_dots_alike(monkeypatch, call, decoys):
+    # The gate's canonical drops one trailing dot, so a target or subject with two names no decoy, and
+    # the answered gate stops no lane for it. Knight's own match dropped every trailing dot, so with no answer it stopped
+    # the lane. Failed before the fix.
+    s = off_lab_scope(decoys=decoys)
+    answered = gate.ask(call, s)
+    only_the_call_unanswered(monkeypatch)
+    unanswered = gate.ask(call, s)
+    assert not answered.allow and not answered.stop_lane
+    assert unanswered == gate.Decision(False, ["x"])
+
+
+# The gate's osint_subject_in reads an ip_range subject and each decoy entry through net_of and
+# net.cidr_intersects, which read an IPv4-mapped address or range as IPv4. Knight's own match skipped any pair of
+# different families, so a mapped decoy entry, or a mapped subject against an IPv4 decoy, stopped the OSINT lane only
+# when the gate answered. The two mapped rows failed before the fix; the last two are controls that passed before it.
+@needs_opa
+@pytest.mark.parametrize(("subject", "decoys", "stops"), [
+    ("203.0.113.0/24", ["::ffff:" + DECOY], True),
+    ("::ffff:203.0.113.64/122", [DECOY], True),
+    ("203.0.113.0/24", [DECOY], True),
+    ("198.51.100.0/24", ["::ffff:" + DECOY], False),
+    # Decoy entries the gate spells before it reads them. A mutant of the match that read the entry
+    # unspelled skipped the one with a trailing dot; the one in upper case holds the IPv6 spelling to the answered gate.
+    ("203.0.113.0/24", [DECOY + "."], True),
+    ("2001:db8::/120", ["2001:DB8::66"], True),
+])
+def test_the_gate_and_knights_own_match_read_an_ip_range_subject_alike(monkeypatch, subject, decoys, stops):
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "rdap", "subject_kind": "ip_range", "subject": subject}
+    s = off_lab_scope(decoys=decoys)
+    answered = gate.ask(call, s)
+    only_the_call_unanswered(monkeypatch)
+    unanswered = gate.ask(call, s)
+    assert answered.stop_lane == unanswered.stop_lane == stops
+    words = f'subject "{subject}" is flagged as a decoy in the scope, so the OSINT lane stops'
+    if stops:
+        assert words in answered.reasons and unanswered.reasons == [words]
+        assert (unanswered.failure_class, unanswered.no_answer) == (None, "x")
+    else:
+        assert unanswered == gate.Decision(False, ["x"])
+
+
+def unanswered_for(monkeypatch, refuse, why="x"):
+    """gate._evaluate gives no answer for each call `refuse` picks, at most once; every other question is the real one."""
+    real = gate._evaluate
+    raised = []
+
+    def evaluate(command, root, call, verified_scope, catalog=None):
+        if call is not gate.HEALTH_CALL and not raised and refuse(call):
+            raised.append(call.get("target"))
+            raise gate._NoAnswer(why)
+        return real(command, root, call, verified_scope, catalog)
+
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+    return raised
+
+
+def dispatched(calls, decoys=(DECOY,)):
+    told = []
+    results = dispatch.execute_many(calls, off_lab_scope(decoys=list(decoys)), Path("unused.pub"), workers=1, prover=World().prover(),
+                                    on_lane_stop=lambda lane, why: told.append(lane))
+    return results, told
+
+
+@needs_opa
+def test_a_lane_whose_decoy_call_got_no_answer_runs_nothing_more(home, docker, quiet_host, listed_documentation_range, monkeypatch):  # noqa: F811 - fixtures
+    # D3's dispatch run: one lane, one worker, in rank order. The first decoy ask got no answer, the lane went on, and
+    # call 1 ran to done (a guard for 203.0.113.9 and one tool run) before call 2 stopped it.
+    raised = unanswered_for(monkeypatch, lambda call: call.get("target") == DECOY)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    scanned_at(docker, OTHER)
+    targets = [DECOY, OTHER, DECOY, OTHER]
+    results, told = dispatched([dict(SCAN, target=t, run_id=f"d{n}", rank=n + 1) for n, t in enumerate(targets)])
+    assert raised == [DECOY]
+    assert (results[0].status, results[0].stop_lane, results[0].failure_class, results[0].reasons) == ("refused", True, "decoy", DECOY_WORDS)
+    stopped = f"lane scout stopped: call 0 reached a flagged decoy ({DECOY})"
+    assert [(r.status, r.reasons) for r in results[1:]] == [("refused", [stopped])] * 3
+    assert told == ["scout"] and [e["data"]["call"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"] == [0]
+    assert [g for g in docker.guards if g[0] == OTHER] == [] and docker.argvs == []
+    assert _scout_calls()[0]["gate_no_answer"] == "x" and _scout_calls()[0]["decoy"] is True
+
+
+@needs_opa
+def test_a_wide_decoy_call_the_gate_gives_no_answer_about_stops_its_lane(home, docker, quiet_host, listed_documentation_range, monkeypatch):  # noqa: F811 - fixtures
+    # D3-steer: a decoy call with very many extra top-level keys ran OPA past its limit, so the gate gave no answer for
+    # that call alone and its lane went on. The no answer is a stub here, never a timing: the call is the wide one.
+    why = "the gate did not answer within 10 seconds"
+    raised = unanswered_for(monkeypatch, lambda call: "k0" in call, why)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    scanned_at(docker, OTHER)
+    wide = {**dict(SCAN, target=DECOY, run_id="d0", rank=1), **{f"k{i}": i for i in range(2000)}}
+    results, told = dispatched([wide, dict(SCAN, target=OTHER, run_id="d1", rank=2)])
+    assert raised == [DECOY]
+    assert (results[0].status, results[0].stop_lane, results[0].failure_class, results[0].reasons) == ("refused", True, "decoy", DECOY_WORDS)
+    assert (results[1].status, results[1].reasons) == ("refused", [f"lane scout stopped: call 0 reached a flagged decoy ({DECOY})"])
+    entry = _scout_calls()[0]
+    assert entry["decoy"] is True and entry["gate_no_answer"] == why
+    assert told == ["scout"] and set(control.chain_lanes(audit.read("lab-001"))) == {"scout"}
+    assert docker.guards == [] and docker.argvs == []
+
+
+# Three failures left gate.ask as an exception, so _decoy_hold never ran: opa.argv raising OpaError when
+# the binary changed while it was checked, the call's own question raising OSError (a fork, a temporary folder or a write
+# that failed), and the health question raising OSError after the call got no answer. Dispatch then refused the decoy
+# call as infra_fatal with no lane stop, and the lane's next call ran. Each decoy case failed before the fix; each call
+# that is no decoy is a control that passed before it, since the exception still leaves ask as it did.
+ASK_ERRORS = {
+    "argv": "gate error: OpaError",
+    "evaluate": "gate error: OSError",
+    "health": "x; gate error: OSError",
+}
+
+
+def ask_raises(monkeypatch, failing):
+    """gate.ask meets an exception at the step `failing` names; with "health", the call itself gets no answer first."""
+    def argv(*a):
+        if failing == "argv":
+            raise opa.OpaError("the binary changed while it was checked; run the command again")
+        return ["/nonexistent/opa", *a]
+
+    def evaluate(command, root, call, verified_scope, catalog=None):
+        if failing == "health" and call is not gate.HEALTH_CALL:
+            raise gate._NoAnswer("x")
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(opa, "argv", argv)
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+
+
+@pytest.mark.parametrize("failing", list(ASK_ERRORS))
+def test_a_decoy_call_whose_gate_ask_raises_stops_its_lane(monkeypatch, failing):
+    ask_raises(monkeypatch, failing)
+    decision = gate.ask(dict(CALL, target=DECOY), decoy_scope())
+    why = ASK_ERRORS[failing] + DOWN.removeprefix("x")
+    assert decision == gate.Decision(False, DECOY_WORDS, stop_lane=True, no_answer=why)
+    assert gate.down(decision.no_answer)
+
+
+@pytest.mark.parametrize("failing", list(ASK_ERRORS))
+@pytest.mark.parametrize("scope", [decoy_scope(), decoy_scope([])])
+def test_a_call_that_is_no_decoy_still_raises_out_of_a_gate_ask_that_raises(monkeypatch, failing, scope):
+    # A control: a call that reaches no decoy, and every call under a scope that flags none, raises as before.
+    ask_raises(monkeypatch, failing)
+    with pytest.raises(opa.OpaError if failing == "argv" else OSError):
+        gate.ask(dict(CALL, target=OTHER if scope["flagged_decoys"] else DECOY), scope)
+
+
+@needs_opa
+@pytest.mark.parametrize("failing", ["evaluate", "health"])
+def test_a_lane_whose_decoy_call_meets_a_gate_error_runs_nothing_more(home, docker, quiet_host, listed_documentation_range, monkeypatch, failing):  # noqa: F811 - fixtures
+    # The dispatch run of D3 with the gate's own subprocess.run raising OSError once: for the first decoy call's own
+    # question, or for the health question asked after that call got no answer. Every other question is the real one.
+    real_run = gate.subprocess.run
+    raised = []
+
+    def flaky(argv, *a, **k):
+        if argv[1:2] != ["eval"]:
+            return real_run(argv, *a, **k)  # the fake docker's calls
+        asked = json.loads(Path(argv[argv.index("-i") + 1]).read_text())
+        health = asked == gate.HEALTH_CALL
+        if not raised and (health if failing == "health" else asked.get("target") == DECOY):
+            raised.append(asked.get("target"))
+            raise OSError(11, "Resource temporarily unavailable")
+        return real_run(argv, *a, **k)
+
+    if failing == "health":
+        unanswered_for(monkeypatch, lambda call: call.get("target") == DECOY)
+    monkeypatch.setattr(gate.subprocess, "run", flaky)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    scanned_at(docker, OTHER)
+    targets = [DECOY, OTHER, DECOY, OTHER]
+    results, told = dispatched([dict(SCAN, target=t, run_id=f"d{n}", rank=n + 1) for n, t in enumerate(targets)])
+    assert raised == ["health.lab.test" if failing == "health" else DECOY]
+    assert (results[0].status, results[0].stop_lane, results[0].failure_class, results[0].reasons) == ("refused", True, "decoy", DECOY_WORDS)
+    stopped = f"lane scout stopped: call 0 reached a flagged decoy ({DECOY})"
+    assert [(r.status, r.reasons) for r in results[1:]] == [("refused", [stopped])] * 3
+    assert told == ["scout"] and [e["data"]["call"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"] == [0]
+    assert [g for g in docker.guards if g[0] == OTHER] == [] and docker.argvs == []
+    first = _scout_calls()[0]
+    assert first["decoy"] is True and gate.down(first["gate_no_answer"])
+
+
+# The operator's line for a decoy call refused while the gate was down: printed by the command, never in the reasons.
+OPERATOR_DOWN = "the gate could not answer its fixed health question, so Knight's own gate is down"
+
+
+@needs_opa
+@pytest.mark.parametrize("gate_state", ["answered", "no answer", "down"])
+def test_knight_gate_check_prints_a_decoy_refusal_whether_or_not_the_gate_answers(tmp_path, listed_documentation_range, monkeypatch, capsys, gate_state):  # noqa: F811 - fixtures
+    # `knight gate check` printed "the gate could not answer" and the bare no-answer reason for a decoy call, or a
+    # plain refusal with no decoy words; it prints the answered gate's refusal now. On a gate that is
+    # down it went quiet about the gate, so the operator read a working gate; it prints the down line beneath the
+    # decoy words now, and the reasons stay the gate's. The "no answer" case failed before the first fix and the "down"
+    # case before that one; the "answered" case is a control that passed before both.
+    _, _, public, path = signed_off_lab(tmp_path, decoys=[DECOY])
+    if gate_state != "answered":
+        only_the_call_unanswered(monkeypatch, healthy=gate_state == "no answer")
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(dict(SCAN, target=DECOY)))
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(public), "--call", str(call)]) == 2
+    down = f"{OPERATOR_DOWN}\n" if gate_state == "down" else ""
+    assert capsys.readouterr().out == f"refuse\n  - {DECOY_WORDS[0]}\n{down}"
+
+
+@needs_opa
+@pytest.mark.parametrize("first", [DECOY, LOOKALIKE])
+def test_a_batch_whose_decoy_call_meets_a_down_gate_still_says_the_gate_is_down(tmp_path, home, docker, quiet_host, listed_documentation_range, monkeypatch, capsys, first):  # noqa: F811 - fixtures
+    # The gate is down for every question and a lane opens with a decoy call.
+    # The decoy call took class decoy and its lane's next call was refused as lane_stopped, so the count of calls
+    # refused as infrastructure never printed and nothing on the terminal said the gate was down. Failed before the fix.
+    # The count covers a call Knight could not match against the decoys too, a target that is not ASCII
+    # here, so its line no longer says each such call reached a flagged decoy. Both cases failed before that fix.
+    _, _, public, path = signed_off_lab(tmp_path, decoys=[DECOY])
+    only_the_call_unanswered(monkeypatch, healthy=False)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    calls = tmp_path / "calls.json"
+    calls.write_text(json.dumps([dict(SCAN, target=first, run_id="d0", rank=1), dict(SCAN, target=OTHER, run_id="d1", rank=2)]))
+    assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--calls", str(calls), "--workers", "1"]) == 2
+    out = capsys.readouterr().out
+    assert f"1 of the refused calls were stopped as a decoy, or as a call Knight could not match against the decoys, while {OPERATOR_DOWN}\n" in out
+    assert "reached a flagged decoy while" not in out
+    assert "refused as infrastructure" not in out and out.count(OPERATOR_DOWN) == 1
+    entry = _scout_calls()[0]
+    assert (entry["failure_class"], entry["decoy"], entry["reasons"]) == ("decoy", True, DECOY_WORDS if first == DECOY else [UNMATCHED])
+    assert gate.down(entry["gate_no_answer"]) and docker.argvs == []
+
+
+@needs_opa
+@pytest.mark.parametrize("healthy", [True, False])
+def test_knight_run_of_one_decoy_call_says_when_the_gate_is_down(tmp_path, home, docker, quiet_host, listed_documentation_range, monkeypatch, capsys, healthy):  # noqa: F811 - fixtures
+    # A single knight run printed the decoy words alone on a gate that was down. Failed before the fix.
+    _, _, public, path = signed_off_lab(tmp_path, decoys=[DECOY])
+    only_the_call_unanswered(monkeypatch, healthy=healthy)
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(dict(SCAN, target=DECOY)))
+    assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(call)]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith(f"refused\n  - {DECOY_WORDS[0]}\n")
+    assert (OPERATOR_DOWN in out) is not healthy

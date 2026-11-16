@@ -312,6 +312,9 @@ class Result:
     # A fixed code for why the lookup failed, as run.Result's: set only for a parse the bound refused, to which bound
     # fired (BOUND_CPU_OR_TIME, BOUND_MEMORY, BOUND_UNSET or BOUND_SHORT_ANSWER).
     reason_code: str | None = None
+    # As run.Result's: the gate's no_answer on a decoy refusal made without the policy's answer, for the operator's
+    # terminal and knight ci alone (gate.down). Never put in the reasons.
+    gate_no_answer: str | None = None
 
 
 # --- where things live ----------------------------------------------------------
@@ -1276,6 +1279,10 @@ def _execute(
     # their shape.
     reported: dict[str, Any] = {}
 
+    # Only a decoy refusal the gate gave no answer about says why its decision is absent (gate.Decision.no_answer);
+    # refuse_gate sets it, so every other query keeps its shape.
+    absent: dict[str, str] = {}
+
     def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, code: str | None = None, max_age: int | None = None, **marks: bool) -> Result:
         # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
         # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
@@ -1284,16 +1291,20 @@ def _execute(
         # `max_age`, the key max age a key_too_old refusal was held to, as its key_max_age_days, as a start names it.
         coded = {"reason_code": code} if code is not None else {}
         held_to = {"key_max_age_days": max_age} if max_age is not None else {}
-        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **held_to, **reported, failure_class=cls)
+        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **held_to, **absent, **reported, failure_class=cls)
         result.status, result.reasons, result.queries = status, reasons, 1
         result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
         result.failure_class = cls
+        result.gate_no_answer = absent.get("gate_no_answer")
         return result
 
     def refuse_gate(verdict: gate.Decision) -> Result:
-        # As run.execute reads the gate: a gate that could not answer at all is infrastructure, never its refusal.
+        # As run.execute reads the gate: a gate that could not answer at all is infrastructure, never its refusal, and
+        # a lane stop is never dropped, whatever class the decision carries.
+        if verdict.no_answer:
+            absent["gate_no_answer"] = verdict.no_answer
         if verdict.failure_class:
-            return refuse(verdict.reasons, cls=verdict.failure_class)
+            return refuse(verdict.reasons, cls=failure.DECOY if verdict.stop_lane else verdict.failure_class, stop_lane=verdict.stop_lane)
         cls = failure.DECOY if verdict.stop_lane else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
         return refuse(verdict.reasons, cls=cls, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
 

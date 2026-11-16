@@ -1754,6 +1754,25 @@ def test_run_calls_dry_run_asks_the_gate_with_the_halt_and_the_profiles_class(ve
     assert "  gate, before the name lookup: refuse\n" in out and "approval" not in out
 
 
+@pytest.mark.parametrize("down", [False, True])
+def test_run_calls_dry_run_says_when_the_gate_was_down_at_a_decoy_call(verified, home, docker, monkeypatch, capsys, down):
+    # A decoy call the gate gave no answer about is refused as a decoy, with no failure class, so the
+    # dry run printed "refuse" and the decoy words alone on a gate that was down. The down line follows them now, and
+    # only then. The down case failed before the fix. The False case pins that no down line is printed for a gate that
+    # is up; it fails on fb2c64b8 only because its stub needs Decision.no_answer, which that commit lacks.
+    from knight import gate
+
+    words = 'target "juice-shop.lab.test" is flagged as a decoy, lane stops'
+    decision = gate.Decision(allow=False, reasons=[words], stop_lane=True, no_answer="x" + (gate.DOWN if down else ""))
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: decision)
+    prover = authorize.Prover(verified[3], public_key=verified[2])
+    assert cli._dry_calls([dict(SCAN)], verified[0], verified[2], prover, False) == 2
+    block = _dry_block(capsys.readouterr().out, 0)
+    line = "  the gate could not answer its fixed health question, so Knight's own gate is down\n"
+    assert f"  gate, before the name lookup: refuse\n    - {words}\n" in block
+    assert (line in block) is down
+
+
 def test_run_calls_dry_run_names_a_gate_that_could_not_answer(verified, home, docker, monkeypatch, capsys):
     # A gate that could not answer at all judged nothing, so the batch dry run never prints it as the
     # gate's refusal, though it counts the call as refused, since the call would not run.

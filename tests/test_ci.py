@@ -327,6 +327,21 @@ def test_an_infrastructure_refusal_exits_1_and_skips_the_replays(verified, home,
     assert out.exists()
 
 
+def test_a_decoy_call_refused_while_the_gate_was_down_makes_the_job_exit_1():
+    # A decoy call the gate gave no answer about takes class decoy, so a job whose lanes each opened
+    # with one on a down gate counted no infrastructure failure and exited clean. It is a problem of its own now, in
+    # fixed words with a count; a decoy refused by a working gate, answered or not, is none. Failed before the fix.
+    # The words cover a call Knight could not match against the decoys, which the count takes in too.
+    from knight import gate
+
+    def decoy(no_answer):
+        return run.Result("refused", {}, reasons=["a decoy"], stop_lane=True, failure_class="decoy", gate_no_answer=no_answer)
+
+    assert ci_mode.problems([decoy(None), decoy("x")], None) == []
+    assert ci_mode.problems([decoy("x" + gate.DOWN), decoy(None)], None) == ["1 call was stopped as a decoy, or as a call Knight could not match against the decoys, while Knight's own gate was down"]
+    assert ci_mode.problems([decoy("x" + gate.DOWN)] * 2, None) == ["2 calls were stopped as a decoy, or as a call Knight could not match against the decoys, while Knight's own gate was down"]
+
+
 def test_a_usage_error_exits_1(tmp_path, capsys):
     # knight ci keeps 2 for a finding at or above --fail-on, so a bad option is an error, 1.
     assert cli.main(["ci", "--scope", "s", "--pub", "p", "--calls", "c", "--sarif", str(tmp_path / "x"), "--fail-on", "severe"]) == 1

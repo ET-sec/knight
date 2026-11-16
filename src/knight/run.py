@@ -155,7 +155,10 @@ Order matters, and every step fails closed:
    call that committed when its guard's address could not be read; the
    commit's `call_started` entry then holds why in `source.reason`, in
    fixed words. Refusals are
-   recorded too, with the gate's reasons. Every refused, failed or halted
+   recorded too, with the gate's reasons. A decoy refusal gate.ask made
+   without the policy's answer (gate._decoy_hold) also carries
+   `gate_no_answer`, which says why the gate's decision is absent and
+   whether the gate was down; no other entry carries it. Every refused, failed or halted
    call's chain entry names its failure class (failure.py, decision 0039),
    so a Docker daemon that does not answer, a gate that cannot answer or
    an owner's proof Knight could not check never counts against the run. A
@@ -338,6 +341,10 @@ class Result:
     # Why the call's daemon did not confirm its containers were removed, as the record's `cleanup` says it, for the
     # terminal to print beneath the status (write_record sets it). The record and the chain entry carry it already.
     cleanup: str | None = None
+    # The gate's no_answer, set only on a decoy refusal gate.ask made without the policy's answer, as the chain entry's
+    # gate_no_answer: for the operator's terminal and knight ci to say when the gate was down (gate.down), since such
+    # a refusal carries class decoy. Never put in the reasons.
+    gate_no_answer: str | None = None
 
 
 def knight_home() -> Path:
@@ -777,6 +784,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "attack_ids": extra.get("attack_ids"),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
+            # Only a decoy refusal the gate gave no answer about carries why its decision is absent (gate.Decision.no_answer).
+            **({"gate_no_answer": extra["gate_no_answer"]} if extra.get("gate_no_answer") else {}),
             # Only a replay carries the finding it resends and the hash of the request built for it (findings.request).
             **({"replay_of": result.call["replay_of"]} if result.call.get("replay_of") else {}),
             # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
@@ -1499,15 +1508,20 @@ def _execute(
     may_run: list[str] = []
 
     def refuse(reasons: list[str], cls: str, stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
-        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide, failure_class=cls)
+        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide, failure_class=cls,
+                        gate_no_answer=extra.get("gate_no_answer"))
         result.record = write_record(result, extra, may_run)
         return result
 
     def refuse_gate(verdict: gate.Decision) -> Result:
         # A gate that could not answer at all is infrastructure, never the gate's refusal (gate.ask); otherwise the
         # gate refused, at a decoy, for the whole run, or for a reason a target could steer.
+        if verdict.no_answer:
+            # A decoy refusal made without the policy's answer: the chain says why the gate's decision is absent.
+            extra["gate_no_answer"] = verdict.no_answer
         if verdict.failure_class:
-            return refuse(verdict.reasons, verdict.failure_class)
+            # A lane stop is never dropped, whatever class the decision carries.
+            return refuse(verdict.reasons, failure.DECOY if verdict.stop_lane else verdict.failure_class, verdict.stop_lane)
         if not verdict.stop_lane and len(verdict.reasons) == 1 and authorize.pinned_refused(verified_scope):
             # The one reason is an owner's proof Knight refused because a file it pins changed: Knight's own fault,
             # which no target caused and no retry mends.

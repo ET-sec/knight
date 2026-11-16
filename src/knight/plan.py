@@ -501,8 +501,9 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     An advisor candidate the gate refuses is different: with `refused_advisor`
     given, its proposal number, key and the gate's reasons are added there
     and the rest are still asked, so the caller can drop it and plan again.
-    A gate that could not answer at all (an answer with a failure class,
-    gate.ask) refused nothing, so it stops planning for every candidate alike.
+    A gate that could not answer at all (an answer with a failure class, or a
+    decoy refusal whose no_answer says the gate is down, gate.down) refused
+    nothing, so it stops planning for every candidate alike.
 
     A refusal the gate reports as `needs_signature` is the one exception: every
     check the gate makes before the address is resolved passed except the
@@ -538,6 +539,10 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         if decision.failure_class:
             # The gate could not answer at all, so it judged nothing: no candidate is dropped, an advisor's included.
             raise PlanError(f"the gate could not be asked about {c['key']}: {'; '.join(decision.reasons)}")
+        if gate.down(decision.no_answer):
+            # The same for a decoy candidate refused while the gate was down, which carries no failure class: its
+            # no_answer says the gate is down, and its decoy words stay out of the error.
+            raise PlanError(f"the gate could not be asked about {c['key']}: {decision.no_answer}")
         if decision.needs_signature:
             needs.append(c["rank"])
         elif not decision.allow:

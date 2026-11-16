@@ -4790,6 +4790,68 @@ def test_a_lookup_the_gate_refuses_carries_the_gates_verdicts(signed, box, monke
     assert box.cmds == [] and "resolved" not in box.__dict__
 
 
+@pytest.mark.parametrize("failure_class", [None, "infra_transient"])
+def test_a_decoy_lookup_the_gate_gives_no_answer_about_stops_its_lane_and_says_why(signed, box, monkeypatch, failure_class):
+    # Fail-open D3: osint.refuse_gate dropped the lane stop of a decision that carries a failure class, and the query
+    # did not say the gate gave no answer. Failed before its fix.
+    why = "x; the gate could not answer its fixed health question either, so Knight's own gate is down and this refusal is not counted"
+    verdict = gate.Decision(False, ["destination refused"], stop_lane=True, failure_class=failure_class, no_answer=why)
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: verdict)
+    result = go(box, call(), verified(signed))
+    q = entries(osint.QUERY)[-1]
+    assert (result.status, result.stop_lane, result.failure_class) == ("refused", True, "decoy")
+    assert q["decoy"] is True and q["failure_class"] == "decoy" and q["gate_no_answer"] == why
+    assert box.cmds == []
+    # The result carries no_answer too, for the operator's terminal alone. Failed before the fix.
+    assert result.gate_no_answer == why and result.reasons == ["destination refused"]
+
+
+@pytest.mark.parametrize("down", [False, True])
+def test_knight_osint_run_says_when_the_gate_was_down_at_a_decoy_lookup(signed, box, monkeypatch, capsys, down):
+    # A decoy lookup refused while the gate was down printed the decoy words alone, so the operator
+    # read a working gate. The down line follows them now, and only then. The down case failed before the fix. The
+    # False case pins that no down line is printed for a gate that is up; it fails on fb2c64b8 only because its stub
+    # needs Decision.no_answer, which that commit lacks.
+    why = "x" + (gate.DOWN if down else "")
+    verdict = gate.Decision(False, ['subject "example.com" is flagged as a decoy in the scope, so the OSINT lane stops'], stop_lane=True, no_answer=why)
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: verdict)
+    path, public = signed
+    argv = ["osint", "run", "--scope", str(path), "--pub", str(public), "--run-id", "r1", "--source", "crtsh", "--kind", "domain", "--subject", "example.com"]
+    assert cli.main(argv) == 2
+    out = capsys.readouterr().out
+    assert out.startswith(f"refused\n  - {verdict.reasons[0]}\n")
+    assert ("the gate could not answer its fixed health question, so Knight's own gate is down\n" in out) is down
+    assert box.cmds == []
+
+
+@needs_opa
+@pytest.mark.parametrize("ask", ["first", "second"])
+def test_an_osint_decoy_the_gate_gives_no_answer_about_stops_its_lane_as_an_answered_one_does(signed, box, monkeypatch, ask):
+    # Fail-open D3 in the OSINT lane: with no answer at the first ask, about a decoy subject, or at the second, about a
+    # decoy destination address, the lookup was refused with no lane stop and its query read decoy False. Each is
+    # held to the answered gate's refusal of the same lookup. Failed before the fix.
+    s = verified(signed)
+    s["flagged_decoys"] = ["example.com"] if ask == "first" else [PUBLIC]
+    answered = go(box, call(run_id="r0"), s)
+    real = gate._evaluate
+
+    def evaluate(command, root, c, verified_scope, catalog=None):
+        if c is not gate.HEALTH_CALL and (ask == "first" or "destination_address" in c):
+            raise gate._NoAnswer("x")
+        return real(command, root, c, verified_scope, catalog)
+
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+    unanswered = go(box, call(run_id="r1"), s)
+    for result in (answered, unanswered):
+        assert (result.status, result.stop_lane, result.failure_class) == ("refused", True, "decoy"), result.reasons
+    assert unanswered.reasons == answered.reasons and len(answered.reasons) == 1
+    first, second = entries(osint.QUERY)[-2:]
+    assert first["decoy"] is second["decoy"] is True and first["failure_class"] == second["failure_class"] == "decoy"
+    assert "gate_no_answer" not in first and second["gate_no_answer"] == "x"
+    # Nothing sent either time; the destination was looked up only when the first ask passed.
+    assert box.cmds == [] and box.guards == [] and box.__dict__.get("resolved", []) == ([] if ask == "first" else ["crt.sh", "crt.sh"])
+
+
 # --- Every docker command names its daemon ----------------------------------------
 # Each test below failed before its fix.
 

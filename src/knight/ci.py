@@ -90,7 +90,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from knight import anchor, audit, authorize, binding, dispatch, failure, findings, keystore, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
+from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
 
 # The levels --fail-on takes, highest first, and their rank. ZAP's risk tops out at high, so critical is never reached.
 FAIL_ON = ("critical", "high", "medium", "low", "informational")
@@ -693,7 +693,9 @@ def shred(engagement: str) -> None:
 
 
 def problems(results: list[runner.Result], paused: str | None) -> list[str]:
-    """What in a run's results makes knight ci exit 1: a halt, a pause, and every infrastructure failure.
+    """What in a run's results makes knight ci exit 1: a halt, a pause, every infrastructure failure, and every call
+    stopped as a decoy, or as one Knight could not match against the decoys, while Knight's own gate was down
+    (gate.down), which carries class decoy.
 
     Each line is fixed text with the failure class and a count: the calls' reasons stay in the audit chain and the
     sealed run records, since a job log is read by more people than the evidence."""
@@ -704,6 +706,9 @@ def problems(results: list[runner.Result], paused: str | None) -> list[str]:
     infra = Counter((r.status, r.failure_class) for r in results if r.status != "halted" and r.failure_class in failure.INFRASTRUCTURE)
     for (status, cls), n in sorted(infra.items()):
         out.append(f"{_calls(n)} {status} for {cls}")
+    downs = sum(r.status == "refused" and gate.down(r.gate_no_answer) for r in results)
+    if downs:
+        out.append(f"{_calls(downs)} stopped as a decoy, or as a call Knight could not match against the decoys, while Knight's own gate was down")
     if paused:
         out.append("the run paused, so no later call of it ran; the reason is in the audit chain")
     return out

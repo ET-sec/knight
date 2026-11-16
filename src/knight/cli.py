@@ -601,6 +601,10 @@ def _check(args: argparse.Namespace) -> int:
     print("the gate could not answer" if decision.failure_class else "refuse")
     for reason in decision.reasons:
         print(f"  - {t(reason)}")
+    if gate.down(decision.no_answer):
+        # A decoy refusal made while the gate was down carries class decoy and the gate's decoy words, so this line
+        # says what its failure class used to.
+        print(gate.DOWN_LINE)
     return 2
 
 
@@ -805,6 +809,8 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
         print(f"  gate, before the name lookup: {answer}")
         for reason in verdict.reasons:
             print(f"    - {_dry_shown(reason)}")
+        if gate.down(verdict.no_answer):
+            print(f"  {gate.DOWN_LINE}")
         allowed += verdict.allow
         refused += not verdict.allow
     shown = f", {unchecked} not checked" if unchecked else ""
@@ -911,6 +917,11 @@ def _run(args: argparse.Namespace) -> int:
         if infra:
             # Knight's own failures: neither the run credential nor the injection pause counted them.
             print(f"{infra} of the refused calls were refused as infrastructure and not counted against the run")
+        downs = sum(r.status == "refused" and gate.down(r.gate_no_answer) for r in results)
+        if downs:
+            # A decoy refusal made while the gate was down carries class decoy, so the count above leaves it out. It
+            # takes in a call Knight could not match against the decoys (gate.UNMATCHED), which may name no decoy.
+            print(f"{downs} of the refused calls were stopped as a decoy, or as a call Knight could not match against the decoys, while {gate.DOWN_LINE}")
         if results.paused:
             # No prompt: the run stopped itself, and the operator decides what happens next.
             print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more calls or withheld lookups, which planted content steering the run would cause. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
@@ -943,6 +954,8 @@ def _run(args: argparse.Namespace) -> int:
     print(result.status)
     for reason in result.reasons:
         print(f"  - {t(reason)}")
+    if gate.down(result.gate_no_answer):
+        print(gate.DOWN_LINE)
     for line in [*_cleanup_lines(result), *_earlier_left_lines(result)]:
         print(f"  - {line}")
     if result.evidence_sha256:
@@ -3078,6 +3091,8 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
         print(f"  gate, before the name lookup: {answer}")
         for reason in decision.reasons:
             print(f"    - {_dry_shown(reason)}")
+        if gate.down(decision.no_answer):
+            print(f"  {gate.DOWN_LINE}")
         needs += decision.needs_signature
         refused += not decision.needs_signature
     return allowed, needs, refused, unchecked
@@ -3237,6 +3252,8 @@ def _osint_run(args: argparse.Namespace) -> int:
     print(result.status)
     for reason in result.reasons:
         print(f"  - {t(reason)}")
+    if gate.down(result.gate_no_answer):
+        print(gate.DOWN_LINE)
     print(f"queries recorded: {result.queries}")
     if result.stopped:
         print(f"source {t(args.source)} answered HTTP {result.stopped}; it is stopped for the rest of run {t(args.run_id)}")

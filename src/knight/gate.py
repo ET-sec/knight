@@ -1,8 +1,8 @@
 """Asking the policy gate about one call.
 
 The gate is the OPA policy in `policy/`. This module hands it the verified
-scope and the call, and returns its answer. It never decides anything itself.
-OPA itself is the binary Knight installed and checked by hash (opa.py),
+scope and the call, and returns its answer. The one thing it decides itself is
+the decoy hold described last. OPA itself is the binary Knight installed and checked by hash (opa.py),
 never one found on PATH.
 
 When `opa` does not answer in time, exits with an error or prints no
@@ -15,6 +15,16 @@ If it gets its pinned answer, the error belongs to this call, which a target
 may have steered into it, and the refusal is an ordinary one, counted as any
 gate refusal is. An OPA that is missing or fails its checks still raises
 opa.OpaError, a ScopeError, before any question is asked.
+
+A call that reaches a flagged decoy is held whether or not the gate answers
+(fail-open D3, decision 0039's note of 2026-11-15). On every return of ask
+that is not the policy's answer (a root holding a colon, a rule file git does
+not track, no answer with the health question answered or not, and an error
+raised by opa.argv, the call's question or the health question), _decoy_hold
+matches the call against the scope's flagged_decoys. A match, or a match it
+cannot make, is refused with stop_lane, no failure class and the reason in
+no_answer, so its lane classes it decoy and stops. Every other call keeps the
+infra_transient or counted refusal described above, or raises the error.
 """
 
 from __future__ import annotations
@@ -47,7 +57,8 @@ ASK_SECONDS = 10
 class Decision:
     allow: bool
     reasons: list[str]
-    # The gate's own verdict that this call reached a flagged decoy, so its lane stops.
+    # The call reached a flagged decoy, so its lane stops: the gate's verdict, or Knight's own match when the gate gave
+    # none (_decoy_hold), which also stops a call it could not match against the decoys.
     stop_lane: bool = False
     # What let an allowed call through: signed, standing, autonomous, or none for free class work.
     approval_basis: str = "none"
@@ -58,6 +69,10 @@ class Decision:
     needs_signature: bool = False
     # Set only when the gate could not answer at all (failure.INFRA_TRANSIENT): the call is refused, and no reader counts it.
     failure_class: str | None = None
+    # Set only on a decoy refusal ask made without the policy's answer (_decoy_hold): why the gate's own decision is
+    # absent. The reasons hold the gate's decoy words, or UNMATCHED when Knight could not make the match, so a lane and
+    # an advisor learn no more than at an answered decoy; the chain records this beside them (gate_no_answer).
+    no_answer: str | None = None
 
 
 # The fixed health question: a scan of a lab name under a scope whose window closed in 2000, so its answer never
@@ -81,6 +96,22 @@ HEALTH_ANSWER = Decision(False, ["call is outside the engagement window"], run_w
 
 class _NoAnswer(Exception):
     """`opa` gave no decision for the question, for the reason given."""
+
+
+# What a no-answer refusal adds when the health question failed too.
+DOWN = "; the gate could not answer its fixed health question either, so Knight's own gate is down and this refusal is not counted"
+# The reason of a decoy match Knight could not make: the call is refused and its lane stops, whatever it names.
+UNMATCHED = "the call names a target Knight could not match against the scope's decoys, so its lane stops"
+# The operator's line for a decoy refusal made while the gate was down (down): the commands print it and knight ci
+# counts it, where a call's failure class used to say so. It never goes in the reasons a lane or an advisor reads.
+DOWN_LINE = "the gate could not answer its fixed health question, so Knight's own gate is down"
+
+
+def down(no_answer: str | None) -> bool:
+    """Whether a Decision's no_answer, or the gate_no_answer a result carries, says the gate was down.
+
+    _decoy_hold ends no_answer with DOWN exactly when the health question failed too."""
+    return isinstance(no_answer, str) and no_answer.endswith(DOWN)
 
 
 def is_ip_literal(value: str) -> bool:
@@ -126,6 +157,139 @@ def with_carried(call: dict[str, Any]) -> dict[str, Any]:
         if found is not None:
             out[field] = found
     return out
+
+
+def _quoted(value: Any) -> str:
+    """`value` as the gate's sprintf %q quotes a string."""
+    return json.dumps(value)
+
+
+def _spelled(value: str) -> str:
+    """The gate's `canonical`: lower case with one trailing dot removed."""
+    low = value.lower()
+    return low[:-1] if low.endswith(".") else low
+
+
+def _range_of(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """`value` as the gate's net.cidr_intersects reads net_of(canonical(value)), or ValueError when it cannot.
+
+    net_of gives an address with no slash its /32 or /128, and rules.common._network then reads the range as Go does,
+    an IPv4-mapped one of prefix 96 or longer as the IPv4 range it holds, so a mapped spelling overlaps an IPv4 one.
+    """
+    from knight.rules import common  # the planner's reader of a range the way the gate reads it
+
+    spelled = _spelled(value)
+    found = common._network(spelled if "/" in spelled else f"{spelled}/{128 if ':' in spelled else 32}")
+    if found is None:
+        raise ValueError("not a range the gate reads")
+    return found
+
+
+def _decoy_words(call: dict[str, Any], verified_scope: dict[str, Any]) -> list[str]:
+    """The reasons the gate gives when `call` reaches a flagged decoy, one per field that does, or none.
+
+    The fields are the ones the gate's stop_lane reads: the target, by address or range when it is an IP address and
+    by spelling otherwise; outside the OSINT lane the resolved address, and the IPv4 address an IPv6 target or
+    resolved address carries (the ones with_carried hands the gate); in the OSINT lane the subject, by spelling for a
+    domain or hostname, and the destination address. Each of those is matched through authorize._tripwire with the
+    scope's resolved map, as the screen matches an answer. An ip_range subject is matched outside it, by its overlap
+    with each address or range entry of flagged_decoys, as the gate's net.cidr_intersects reads them (_range_of).
+    Raises whatever the match raises.
+    """
+    from knight import authorize  # authorize imports this module at load
+
+    entries = authorize._entries(verified_scope, "flagged_decoys")
+    recorded = verified_scope.get("resolved")
+    resolved: dict[str, Any] = recorded if isinstance(recorded, dict) else {}
+
+    def hit(seen: list[str] | None = None, sixes: list[str] | None = None, aliases: list[str] | None = None) -> str | None:
+        return authorize._tripwire(seen or [], sixes or [], aliases or [], entries, resolved)
+
+    def named(value: str) -> str | None:
+        # A name matches by spelling. authorize._tripwire drops every trailing dot where the gate's canonical drops one,
+        # so a name the gate still spells with one at the end, which no entry it accepts can equal, matches nothing.
+        return None if _spelled(value).endswith(".") else hit(aliases=[value])
+
+    def carried_hit(value: str, who: str) -> str | None:
+        if carried(value) is None:
+            return None
+        found = hit(sixes=[_spelled(value)])
+        if found is None:
+            return None
+        how = "may carry" if found.endswith(" may carry)") else "carries"
+        return f"{who} {how} the IPv4 address {_quoted(found.split(' ', 1)[0])}, which is flagged as a decoy, lane stops"
+
+    words = []
+    target, subject, kind = call.get("target"), call.get("subject"), call.get("subject_kind")
+    # Only the fields the match reads: the target in any lane, and the subject in the OSINT lane when its kind is one the
+    # gate matches against the decoys. Any other subject, an organization's name included, may hold any letters.
+    read = [target, subject] if call.get("lane") == "osint" and kind in ("domain", "hostname", "ip_range") else [target]
+    if any(isinstance(v, str) and not v.isascii() for v in read):
+        # The gate refuses every such target and subject, but its lower() folds some letters to ASCII ones (the dotted
+        # capital I becomes i) where Python's does not, so Knight cannot match the spelling as the gate does.
+        raise ValueError("a target or subject that is not ASCII")
+    if isinstance(target, str):
+        spelled = _spelled(target)
+        if hit(seen=[spelled]) if is_ip_literal(spelled) else named(target):
+            words.append(f"target {_quoted(target)} is flagged as a decoy, lane stops")
+    if call.get("lane") != "osint":
+        if isinstance(target, str):
+            found = carried_hit(target, f"target {_quoted(target)}")
+            if found:
+                words.append(found)
+        address = call.get("resolved_address")
+        if isinstance(address, str):
+            spelled = _spelled(address)
+            if hit(seen=[spelled]):
+                words.append(f"resolved address {_quoted(spelled)} of {_quoted(target)} is flagged as a decoy, lane stops")
+            found = carried_hit(address, f"resolved address {_quoted(spelled)} of {_quoted(target)}")
+            if found:
+                words.append(found)
+        return sorted(words)
+    if isinstance(subject, str) and kind in ("domain", "hostname") and named(subject):
+        words.append(f"subject {_quoted(subject)} is flagged as a decoy in the scope, so the OSINT lane stops")
+    if isinstance(subject, str) and kind == "ip_range":
+        wanted = _range_of(subject)
+        for entry in entries:
+            if not is_ip_literal(_spelled(entry).split("/")[0]):
+                continue
+            net = _range_of(entry)
+            if net.version == wanted.version and net.overlaps(wanted):
+                words.append(f"subject {_quoted(subject)} is flagged as a decoy in the scope, so the OSINT lane stops")
+                break
+    address = call.get("destination_address")
+    if isinstance(address, str):
+        spelled = _spelled(address)
+        sixes = [spelled] if carried(address) is not None else []
+        if hit(seen=[spelled], sixes=sixes):
+            words.append(f"destination address {_quoted(spelled)} of {_quoted(call.get('destination', ''))} is flagged as a decoy in the scope, so the OSINT lane stops")
+    return sorted(words)
+
+
+def _decoy_hold(call: dict[str, Any], verified_scope: dict[str, Any], why: str, *, down: bool = False) -> Decision | None:
+    """The decoy refusal for a call ask refuses without the policy's answer, or None when the call reaches no decoy.
+
+    Asked on every return of ask that is not the policy's answer: a root OPA cannot be pointed at, a rule file git
+    does not track, no answer, with the health question answered or not (`down`), and an error that left a question
+    unasked or unanswered, held as on a down gate. A decoy stops its lane whether
+    or not the gate answers (decision 0039's note of 2026-11-15, fail-open D3), so the refusal reads as an answered
+    decoy's does: the gate's own words, stop_lane, and no failure class, with `why` in no_answer alone. Its lane
+    classes it decoy, and a decoy stop is never counted toward the pause (decision 0016, point 6). A scope that flags
+    no decoy keeps today's refusal and is never matched. A match that raises fails closed: the call is refused and its
+    lane stops.
+    """
+    tail = DOWN if down else ""
+    decoys = verified_scope.get("flagged_decoys") if isinstance(verified_scope, dict) else None
+    if not isinstance(decoys, list) or not any(isinstance(e, str) for e in decoys):
+        return None
+    try:
+        words = _decoy_words(call, verified_scope)
+    except Exception as exc:  # noqa: BLE001 - fail closed: a call Knight cannot match against the decoys stops its lane
+        # The exception's type goes before the down sentence, so no_answer ends with DOWN whenever the gate was down.
+        return Decision(False, [UNMATCHED], stop_lane=True, no_answer=f"{why}; {type(exc).__name__}{tail}")
+    if not words:
+        return None
+    return Decision(False, words, stop_lane=True, no_answer=f"{why}{tail}")
 
 
 def _root_for(module: Path) -> Path:
@@ -295,33 +459,49 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
     hash and the gate is not what the gate reads. The file under the root must still be one git tracks.
 
     With no checked OPA installed this raises opa.OpaError, a ScopeError. cli.main reports it as a refusal and runs
-    nothing; the run loops do not catch it.
+    nothing; the run loops do not catch it. A call that reaches a flagged decoy, or that Knight cannot match against
+    the decoys, is the exception: that error, and any other the call's question or the health question raises, gives
+    its decoy refusal on a down gate instead (_decoy_hold), so its lane stops whatever kept the gate from answering.
 
     The gate is handed the IPv4 addresses an IPv6 target or resolved address carries (with_carried), never the
     caller's own.
     """
     call = with_carried(call)
     root = root or repo_root()
+    # Every return below that is not the policy's answer first asks whether the call reaches a decoy (_decoy_hold).
     refusal = colon_refusal(root)
     if refusal is not None:
-        return Decision(False, [refusal])
+        return _decoy_hold(call, verified_scope, refusal) or Decision(False, [refusal])
     # An installed package's bundle, built by setup.py, has no git, so only the named-file loading guards it there.
     # Every other root, a temporary one a test passes included, must pass the tracked check or the call is refused.
     if not _installed_bundle(root):
         refusal = _untracked(root)
         if refusal is not None:
-            return Decision(False, [refusal])
-    # Resolved once, so the call and the health question run the same checked file (opa.verified).
-    command = opa.argv()
+            return _decoy_hold(call, verified_scope, refusal) or Decision(False, [refusal])
     try:
+        # Resolved once, so the call and the health question run the same checked file (opa.verified).
+        command = opa.argv()
         return _evaluate(command, root, call, verified_scope, catalog)
     except _NoAnswer as exc:
         why = str(exc)
-    if healthy(command, root):
-        # The gate answers the fixed question, so this failure is the call's own: an ordinary refusal, counted as any.
-        return Decision(False, [why])
-    return Decision(
-        False,
-        [f"{why}; the gate could not answer its fixed health question either, so Knight's own gate is down and this refusal is not counted"],
-        failure_class=failure.INFRA_TRANSIENT,
-    )
+    except Exception as exc:
+        # The gate could not be asked at all (an OPA that changed while it was checked, a fork or a write that failed),
+        # so a decoy call is held as on a down gate; any other call raises as it always did.
+        held = _decoy_hold(call, verified_scope, f"gate error: {type(exc).__name__}", down=True)
+        if held is None:
+            raise
+        return held
+    try:
+        up = healthy(command, root)
+    except Exception as exc:
+        # The health question raised in place of answering, so it was not answered: the same for a decoy call.
+        held = _decoy_hold(call, verified_scope, f"{why}; gate error: {type(exc).__name__}", down=True)
+        if held is None:
+            raise
+        return held
+    if up:
+        # The gate answers the fixed question, so this failure is the call's own: an ordinary refusal, counted as any,
+        # unless the call reaches a flagged decoy, or Knight cannot match it against the decoys, which is refused as a
+        # decoy and stops its lane (_decoy_hold).
+        return _decoy_hold(call, verified_scope, why) or Decision(False, [why])
+    return _decoy_hold(call, verified_scope, why, down=True) or Decision(False, [f"{why}{DOWN}"], failure_class=failure.INFRA_TRANSIENT)

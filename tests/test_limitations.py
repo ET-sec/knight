@@ -3341,3 +3341,51 @@ def test_the_docs_say_the_core_limit_does_not_stop_a_piped_dump() -> None:
     assert not [p for p in (ROOT / "src" / "knight").rglob("*.py") if "PR_SET_DUMPABLE" in p.read_text()]
     _gap, sealed, _closed = _row_with(_gap_rows(), "Sealed evidence opens on this Mac for whoever holds the key")
     assert "core dumps are off" not in sealed and "core size limit is 0" in sealed
+
+
+def test_the_docs_say_a_decoy_stops_its_lane_whether_or_not_the_gate_answers() -> None:
+    """Fail-open D3: wherever the docs describe a gate that gives no answer, or the decoy tripwire, they say a decoy
+    stops its lane whether or not the gate answers, and that the chain records gate_no_answer."""
+    _gap, effect, _closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
+    for phrase in ("whether or not the gate answers", "class `decoy`", "`gate_no_answer`", "`_decoy_hold`"):
+        assert phrase in effect, f"the infrastructure refusals row of LIMITATIONS.md does not say {phrase!r}"
+    # The sentences that stay true are kept beside it.
+    assert "An `opa` error the health question does not share belongs to the call and stays a counted refusal" in effect
+    # "refused this way" still follows the infrastructure refusals it counts, and the row says how the
+    # operator learns of a gate that was down at a decoy call, whose refusal carries class decoy.
+    assert effect.index("prints how many calls were refused this way") < effect.index("whether or not the gate answers")
+    for phrase in ("Knight's own gate is down", "`knight ci` exits 1", "`net.cidr_intersects`"):
+        assert phrase in effect, f"the infrastructure refusals row of LIMITATIONS.md does not say {phrase!r}"
+    threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+    for marker in ("runs when the gate is down", "pull the planner into a tarpit"):
+        (row,) = [line for line in threat if marker in line]
+        for phrase in ("whether or not the gate answers", "`gate_no_answer`"):
+            assert phrase in row, f"the threat model row on {marker!r} does not say {phrase!r}"
+    (down,) = [line for line in threat if "runs when the gate is down" in line]
+    for test in ("test_a_decoy_stops_its_lane_alike_whether_or_not_the_gate_answers", "test_a_lane_whose_decoy_call_got_no_answer_runs_nothing_more"):
+        assert f"`{test}`" in down, test
+    (queue,) = [p for p in (ROOT / "docs" / "architecture.md").read_text().split("\n\n") if "A decoy interrupts the queue" in p]
+    for phrase in ("whether or not the gate answers", "`gate_no_answer`"):
+        assert phrase in queue, f"the lane stop paragraph of docs/architecture.md does not say {phrase!r}"
+    osint = (ROOT / "docs" / "tools" / "osint.md").read_text()
+    (entries,) = [line for line in osint.splitlines() if line.startswith("Every query, sent or not, is an `osint_query` entry")]
+    assert "`gate_no_answer`" in entries and "could not match against the decoys at all" in entries
+    adr = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text()
+    notes = adr.split("## Notes", 1)[1]
+    (note,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-15:")]
+    for phrase in ("whether or not the gate answers", "class `decoy`", "`gate_no_answer`", "`_decoy_hold`", "`knight gate check`", "items 4, 5 and 6",
+                   "for a decoy call the gate gave no answer about", 'for any other call on a down gate that Knight could match against the decoys it still prints "the gate could not answer"',
+                   "a call it could not match is refused with the fixed reason and class `decoy`, and stops its lane",
+                   "`gate.down`", "Knight's own gate is down", "`net.cidr_intersects`"):
+        assert phrase in note, f"ADR 0039's note of 2026-11-15 does not say {phrase!r}"
+    policy = (ROOT / "docs" / "decisions" / "0003-policy-engine.md").read_text().split("## Notes", 1)[1]
+    (engine,) = [line for line in policy.splitlines() if line.startswith("- Note, 2026-11-15:")]
+    for phrase in ("whether or not the gate answers", "class `decoy`", "(0039-failure-classes.md#notes)"):
+        assert phrase in engine, f"ADR 0003's note of 2026-11-15 does not say {phrase!r}"
+    # Items 4 and 6 are history: the note corrects them, the items stay as decided.
+    assert '`knight gate check` prints "the gate could not answer" and exits 2.' in adr
+    # Held to the code: the helper the docs name exists, and both lanes write the key the docs name.
+    gate_py = (ROOT / "src" / "knight" / "gate.py").read_text()
+    assert "def _decoy_hold(" in gate_py and "def down(" in gate_py and "Knight's own gate is down" in gate_py
+    for lane in ("run.py", "osint.py"):
+        assert '"gate_no_answer"' in (ROOT / "src" / "knight" / lane).read_text(), lane

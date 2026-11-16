@@ -1481,6 +1481,23 @@ def test_plan_dry_run_names_a_rank_waiting_for_a_signature_and_a_gate_that_could
 
 
 @needs_opa
+@pytest.mark.parametrize("down", [False, True])
+def test_plan_dry_run_says_when_the_gate_was_down_at_a_decoy_candidate(home, tmp_path, keys, capsys, monkeypatch, down):
+    # A decoy candidate the gate gave no answer about is refused as a decoy, with no failure class, so
+    # the plan dry run printed "refuse" and the decoy words alone on a gate that was down. The down line follows them
+    # now, and only then. The down case failed before the fix. The False case pins that no down line is printed for a
+    # gate that is up; it fails on fb2c64b8 only because its stub needs Decision.no_answer, which that commit lacks.
+    words = f'target "{TARGET}" is flagged as a decoy, lane stops'
+    decision = gate.Decision(allow=False, reasons=[words], stop_lane=True, no_answer="x" + (gate.DOWN if down else ""))
+    monkeypatch.setattr(cli.gate, "ask", lambda *a, **k: decision)
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--dry-run"]) == 2
+    shown = [f"rank 1: scout/naabu/top100/{TARGET}", "  gate, before the name lookup: refuse", f"    - {words}"]
+    if down:
+        shown.append("  the gate could not answer its fixed health question, so Knight's own gate is down")
+    assert capsys.readouterr().out.splitlines()[1:] == [*shown, "dry run: 1 candidates, 0 allowed, 1 refused; nothing ran and nothing was written"]
+
+
+@needs_opa
 def test_plan_dry_run_makes_nothing_plan_make_would_write(home, tmp_path, keys, monkeypatch):
     # plan.make under dry_run verifies the scope read only, makes no key, records no administrator's list, asks no gate
     # and takes no advisor; the candidates are the ones a real plan ranks.
@@ -2155,6 +2172,65 @@ def test_an_infrastructure_gate_answer_stops_planning_and_drops_no_advisor_candi
     dropped: list = []
     with pytest.raises(plan.PlanError, match="the gate could not be asked about"):
         plan.preflight(doc, scope.verify(path, keys[1]), refused_advisor=dropped)
+    assert dropped == []
+
+
+def unanswered_calls(monkeypatch, healthy=True):
+    """gate._evaluate gives no answer ("x") for every candidate; the health question is the real one, or, with healthy
+    False, gets no answer either, so the gate is down."""
+    real = gate._evaluate
+
+    def evaluate(command, root, call, verified_scope, catalog=None):
+        if call is not gate.HEALTH_CALL or not healthy:
+            raise gate._NoAnswer("x")
+        return real(command, root, call, verified_scope, catalog)
+
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+
+
+def advised(doc: dict) -> dict:
+    """`doc` with every candidate put forward by the advisor, so a refusal drops it instead of stopping the plan."""
+    out = copy.deepcopy(doc)
+    for n, c in enumerate(out["candidates"]):
+        c["origin"], c["proposal"] = "advisor", n + 1
+    return out
+
+
+@needs_opa
+@pytest.mark.parametrize("gate_state", ["answered", "no answer"])
+def test_the_preflight_refuses_a_decoy_candidate_as_a_decoy_whether_or_not_the_gate_answers(home, tmp_path, keys, monkeypatch, gate_state):
+    # Fail-open D3 at plan.py's ask: a decoy candidate the gate gave no answer about was dropped with the bare
+    # no-answer reason. It is refused in the answered gate's decoy words now, as long as the gate itself answers its
+    # health question. The "no answer" case failed before the fix; the "answered" one is a control.
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1])
+    verified = scope.verify(path, keys[1])
+    verified["flagged_decoys"] = [TARGET]
+    if gate_state != "answered":
+        unanswered_calls(monkeypatch)
+    words = f'target "{TARGET}" is flagged as a decoy, lane stops'
+    dropped: list = []
+    plan.preflight(advised(doc), verified, refused_advisor=dropped)
+    assert dropped == [{"n": n + 1, "key": c["key"], "reasons": [words]} for n, c in enumerate(doc["candidates"])]
+    with pytest.raises(plan.PlanError, match=re.escape(f"the planner and the gate disagree and no plan is made: {words}")):
+        plan.preflight(doc, verified)
+
+
+@needs_opa
+@pytest.mark.parametrize("decoys", [["decoy.lab.test"], [TARGET]])
+def test_the_preflight_stops_planning_on_a_down_gate_decoy_or_not(home, tmp_path, keys, monkeypatch, decoys):
+    # A down gate judged nothing, so no candidate is dropped and planning stops, with the down sentence. A
+    # decoy candidate on a down gate was dropped in the decoy words, so a plan of only such advisor candidates was
+    # made while the gate was down. The decoy case failed before that fix; the other is a control that passed before it.
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1])
+    verified = scope.verify(path, keys[1])
+    verified["flagged_decoys"] = decoys
+    unanswered_calls(monkeypatch, healthy=False)
+    dropped: list = []
+    for shown, kept in ((advised(doc), dropped), (doc, None)):
+        with pytest.raises(plan.PlanError, match="the gate could not be asked about .*Knight's own gate is down"):
+            plan.preflight(shown, verified, refused_advisor=kept)
     assert dropped == []
 
 
