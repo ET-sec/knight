@@ -4761,6 +4761,230 @@ def check_joust_blind(errors: list[str]) -> None:
         errors.append(f"{name}:{line}: {why}")
 
 
+# The data map: src/knight/datamap.py names every kind of file Knight writes, and each write site in src/knight.
+DATA_MAP = "src/knight/datamap.py"
+DATA_CLASSES = ("A", "B", "C", "D", "E", "F")
+DATA_FIELDS = ("id", "cls", "where", "holds", "cap", "lifetime", "gap", "sites")
+# The classes whose rows need a gap when nothing caps them or nothing ends them: client content, deliverables, and
+# operations and debug files.
+DATA_GAP_CLASSES = ("A", "C", "D")
+# The page printed from the data map, and its printer.
+DATA_MAP_PAGE = "docs/data-map.md"
+DATA_MAP_PRINTER = "scripts/make_data_map.py"
+PATHS_MODULE = "src/knight/paths.py"
+# The write primitives of paths.py. A call to one is a write site; the body of each, in paths.py, is not.
+PATH_PRIMITIVES = ("private_dir", "write_private", "replace_private", "replace_volatile", "_write_all")
+# Calls that write wherever they are made, by full dotted name. Every name shutil starts with copy is one too.
+DATA_WRITES = frozenset({
+    *(f"knight.paths.{name}" for name in PATH_PRIMITIVES),
+    "os.write", "os.pwrite", "os.pwritev", "os.writev", "os.sendfile", "os.copy_file_range", "os.replace", "os.rename",
+    "os.link", "os.symlink", "os.mkdir", "os.makedirs", "os.truncate", "os.ftruncate", "shutil.move", "sqlite3.connect",
+    "sqlite3.dbapi2.connect", "tempfile.mkstemp", "tempfile.mkdtemp", "tempfile.NamedTemporaryFile",
+    "tempfile.TemporaryDirectory", "tempfile.TemporaryFile", "tempfile.SpooledTemporaryFile", "logging.FileHandler",
+    "logging.handlers.RotatingFileHandler", "gzip.open", "gzip.GzipFile", "zipfile.ZipFile",
+})
+# Opens that write when their mode does, with the place of the mode among the positional arguments.
+DATA_MODE_OPENS = {"builtins.open": 1, "io.open": 1, "io.FileIO": 1, "os.fdopen": 1, "tarfile.open": 1, "lzma.open": 1,
+                   "bz2.open": 1}
+# Path methods that write, matched by attribute name on any receiver. `replace` counts only with one positional
+# argument and no keyword, so a date's or a string's replace is no site; `open` counts when its mode writes.
+# extract and extractall are an archive's, tarfile's or zipfile's, which write the members they take out.
+DATA_PATH_WRITES = frozenset({"write_text", "write_bytes", "mkdir", "touch", "rename", "symlink_to", "hardlink_to", "extract",
+                              "extractall"})
+DATA_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC", "O_EXCL", "O_TMPFILE"})
+
+
+def _mode_writes(call: ast.Call, place: int) -> bool:
+    """Whether an open's mode, its keyword `mode` or the positional argument at `place`, holds w, a, x or +. No mode
+    reads; a mode the check cannot read, or arguments it unpacks, count as a write."""
+    if any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
+        return True
+    given = [k.value for k in call.keywords if k.arg == "mode"] + call.args[place : place + 1]
+    if not given:
+        return False
+    mode = given[0]
+    return not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)) or any(c in mode.value for c in "wax+")
+
+
+def _flag_writes(node: ast.AST, names: dict[str, str]) -> bool:
+    """Whether os.open flags may write: one of them is in DATA_WRITE_FLAGS, or one is anything but an os.O_ name, a
+    `getattr(os, "O_...", 0)` or the constant 0, such as flags held in a variable."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _flag_writes(node.left, names) or _flag_writes(node.right, names)
+    flag = _dotted(node, names) or ""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+            and len(node.args) >= 2 and _dotted(node.args[0], names) == "os"
+            and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
+        flag = f"os.{node.args[1].value}"
+    if flag.startswith("os.O_"):
+        return flag.removeprefix("os.") in DATA_WRITE_FLAGS
+    return not (isinstance(node, ast.Constant) and node.value == 0)
+
+
+def _data_write(call: ast.Call, names: dict[str, str]) -> str | None:
+    """The write a call makes, as the dotted name of what it calls or `.<attribute>` for a Path method, or None."""
+    func = call.func
+    full = _dotted(func, names)
+    if full is None and isinstance(func, ast.Name) and func.id == "open":
+        full = "builtins.open"
+    if full in DATA_WRITES or (full or "").startswith("shutil.copy"):
+        return full
+    if full in DATA_MODE_OPENS:
+        return full if _mode_writes(call, DATA_MODE_OPENS[full]) else None
+    if full == "os.open":
+        if any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
+            return full
+        flags = [k.value for k in call.keywords if k.arg == "flags"] + call.args[1:2]
+        return full if not flags or _flag_writes(flags[0], names) else None
+    if not isinstance(func, ast.Attribute):
+        return None
+    if func.attr in DATA_PATH_WRITES:
+        return f".{func.attr}"
+    if func.attr == "replace" and len(call.args) == 1 and not call.keywords and not isinstance(call.args[0], ast.Starred):
+        return ".replace"
+    if func.attr == "open" and _dotted(func.value, names) is None and _mode_writes(call, 0):
+        return ".open"
+    return None
+
+
+def _scoped_calls(node: ast.AST, scope: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], ast.Call]]:
+    """Each call under `node`, with the names of the classes and functions it sits in, outermost first."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.Call):
+            yield scope, child
+        inner = (*scope, child.name) if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else scope
+        yield from _scoped_calls(child, inner)
+
+
+def _write_sites(name: str, tree: ast.Module) -> dict[str, tuple[int, str]]:
+    """Each write site of module `name`, by qualified name or `<module>`, with the line and form of its first write."""
+    names = _imported_names(tree, name)
+    own = name.removeprefix("src/").removesuffix(".py").replace("/", ".")
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.setdefault(node.name, f"{own}.{node.name}")
+    sites: dict[str, tuple[int, str]] = {}
+    for scope, call in _scoped_calls(tree):
+        if name == PATHS_MODULE and scope[:1] and scope[0] in PATH_PRIMITIVES:
+            continue
+        form = _data_write(call, names)
+        if form is not None:
+            qual = ".".join(scope) or "<module>"
+            sites[qual] = min(sites.get(qual, (call.lineno, form)), (call.lineno, form))
+    return sites
+
+
+def _data_map_rows(errors: list[str]) -> list[dict[str, object]]:
+    """The rows of the data map, read from the last module-level assignment of the table in its source without running it: each a
+    `Row(...)` call with keyword fields only, each field a literal. Each row also carries the line it starts on."""
+    if DATA_MAP not in tracked.files(ROOT):
+        errors.append(f"{DATA_MAP}: missing or not tracked; check_data_map reads the data map from it")
+        return []
+    tree = ast.parse((ROOT / DATA_MAP).read_text(encoding="utf-8"), filename=DATA_MAP)
+    value: ast.AST | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and [t.id for t in node.targets if isinstance(t, ast.Name)] == ["ROWS"]:
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "ROWS":
+            value = node.value
+    if not isinstance(value, ast.Tuple):
+        errors.append(f"{DATA_MAP}: ROWS is not a tuple written out in the source; check_data_map reads it from there")
+        return []
+    rows: list[dict[str, object]] = []
+    for item in value.elts:
+        if not (isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == "Row" and not item.args):
+            errors.append(f"{DATA_MAP}:{item.lineno}: each item of ROWS is a Row(...) call with keyword fields only")
+            continue
+        row: dict[str, object] = {"line": item.lineno}
+        for keyword in item.keywords:
+            try:
+                row[keyword.arg or "**"] = ast.literal_eval(keyword.value)
+            except ValueError:
+                errors.append(f"{DATA_MAP}:{keyword.value.lineno}: field {keyword.arg} is not a literal, so check_data_map"
+                              " cannot read it")
+        rows.append(row)
+    return rows
+
+
+def check_data_map(errors: list[str]) -> None:
+    """Every write site in src/knight is in exactly one row of the data map, src/knight/datamap.py, and every row is
+    whole.
+
+    A write site is a function, named by module and qualified name, or `<module>` for code at a module's top, that
+    calls a write (`_data_write`): a paths.py write primitive; write_text, write_bytes, mkdir, touch, rename,
+    symlink_to, hardlink_to, extract, extractall, a one-argument replace, or an open whose mode writes, by attribute name on any receiver;
+    os.open with flags that write or that the check cannot read; open, io.open, io.FileIO, os.fdopen, tarfile.open,
+    lzma.open or bz2.open with a mode that writes; and DATA_WRITES. Names are read through each module's imports (`_imported_names`). The bodies of the
+    paths.py primitives are not sites. A site in no row, a site in two rows, a row site that no longer writes, a row
+    field that is empty, a class outside A to F, and a `none` cap or a lifetime starting `kept` on class A, C or D
+    with no gap each fail. Only tracked modules under src/knight are walked. What the walk cannot see, a write through
+    a program the code starts or through a C extension, is named in the header of docs/data-map.md. That page must
+    equal what scripts/make_data_map.py prints (`_check_data_map_page`).
+    """
+    found_errors: list[str] = []
+    rows = _data_map_rows(found_errors)
+    listed: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for row in rows:
+        at = f"{DATA_MAP}:{row['line']}"
+        rid = row.get("id") or "at this line"
+        for extra in sorted(set(row) - {"line", *DATA_FIELDS}):
+            found_errors.append(f"{at}: row {rid} has a field {extra} that is not one of {', '.join(DATA_FIELDS)}")
+        for field in DATA_FIELDS:
+            value = row.get(field, "")
+            if field != "gap" and not value:
+                found_errors.append(f"{at}: row {rid} has an empty or missing {field}")
+            elif field != "sites" and not isinstance(value, str):
+                found_errors.append(f"{at}: row {rid} has a {field} that is not a string")
+        cls, cap, lifetime = row.get("cls"), row.get("cap"), row.get("lifetime")
+        if cls and cls not in DATA_CLASSES:
+            found_errors.append(f"{at}: row {rid} has class {cls!r}; the classes are A to F")
+        if (cls in DATA_GAP_CLASSES and (cap == "none" or str(lifetime).startswith("kept")) and not row.get("gap")):
+            found_errors.append(f"{at}: row {rid} is class {cls} with cap {cap!r} and lifetime {lifetime!r} and names no gap;"
+                          " name the data method gap or the LIMITATIONS.md entry it falls under")
+        sites = row.get("sites", ())
+        for site in sites if isinstance(sites, tuple) else [sites]:
+            if isinstance(site, tuple) and len(site) == 2 and all(isinstance(part, str) for part in site):
+                listed.setdefault(site, []).append((int(str(row["line"])), str(rid)))
+            else:
+                found_errors.append(f"{at}: row {rid} has a site {site!r} that is not a (module, function) pair")
+    found: dict[tuple[str, str], tuple[int, str]] = {}
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        for qual, place in _write_sites(name, tree).items():
+            found[(name, qual)] = place
+    for (name, qual), (line, form) in found.items():
+        if (name, qual) not in listed:
+            found_errors.append(f"{name}:{line}: {qual} writes a file ({form}) and no row of {DATA_MAP} lists it; add"
+                          f" ('{name}', '{qual}') to the sites of the row for the file it writes, or a new row")
+    for (name, qual), owners in listed.items():
+        line, rid = owners[0]
+        if len(owners) > 1:
+            found_errors.append(f"{DATA_MAP}:{owners[1][0]}: rows {rid} and {owners[1][1]} both list ('{name}', '{qual}'); a"
+                          " write site belongs to one row")
+        if (name, qual) not in found:
+            found_errors.append(f"{DATA_MAP}:{line}: row {rid} lists ('{name}', '{qual}'), which writes no file; follow the"
+                          " rename or take the site out of the row")
+    _check_data_map_page(found_errors)
+    errors.extend(sorted(found_errors))
+
+
+def _check_data_map_page(errors: list[str]) -> None:
+    """docs/data-map.md equals what scripts/make_data_map.py prints from the data map, as check_lane_views holds the
+    lane views to their generator. The printer runs isolated (python -I) and loads the table by path; a tree that
+    tracks no printer is not held to a page."""
+    names = tracked.files(ROOT)
+    if DATA_MAP_PRINTER not in names:
+        return
+    run = subprocess.run([sys.executable, "-I", str(ROOT / DATA_MAP_PRINTER), "--print"], capture_output=True,
+                         timeout=120, check=False)
+    if run.returncode != 0:
+        errors.append(f"{DATA_MAP_PRINTER}: failed: {run.stderr.decode(errors='replace').strip()[-200:]}")
+    elif DATA_MAP_PAGE not in names:
+        errors.append(f"{DATA_MAP_PAGE}: not tracked; run python {DATA_MAP_PRINTER} and git add it")
+    elif (ROOT / DATA_MAP_PAGE).read_bytes() != run.stdout:
+        errors.append(f"{DATA_MAP_PAGE}: differs from what {DATA_MAP_PRINTER} prints; run python {DATA_MAP_PRINTER}")
+
+
 # The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
 SECURITY_MODULES = (
     "src/knight/records.py",
@@ -5037,6 +5261,7 @@ def run(args: argparse.Namespace) -> int:
     check_joust_blind(errors)
     check_quality_gates(errors)
     check_pins(errors)
+    check_data_map(errors)
     for w in warnings:
         print("warning:", w)
     for e in errors:

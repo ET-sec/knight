@@ -1,0 +1,599 @@
+# Data map
+
+Acronyms: open source intelligence (OSINT), application programming interface (API), Hypertext Transfer Protocol
+Secure (HTTPS), JavaScript Object Notation (JSON), Open Policy Agent (OPA), process id (pid), Static Analysis Results
+Interchange Format (SARIF), Uniform Resource Locator (URL).
+
+Every kind of file Knight writes, one row each: its class, where it lives, what it holds, what bounds it, how it ends,
+and the functions that write it. This page is printed from `src/knight/datamap.py` by `scripts/make_data_map.py`;
+edit the table there and run the script, never this page. `scripts/check_repo.py` `check_data_map` fails when a
+function in `src/knight` writes a file and no row lists it, when two rows list one function, when a row lists a
+function that writes nothing, and when this page differs from what the script prints. The check proves that every
+writer is listed. It does not prove that a row's class is right.
+
+In a path, H is the Knight home (`$KNIGHT_HOME`, by default `.knight` in the user's home folder). `operator path` is a path the operator
+names, and `temp` a folder in the system's temporary folder. A row whose place starts `not a file` or `not a write` is
+a call the check counts as a write that keeps nothing on disk: a pipe, a request that leaves the machine, or a read
+whose flags the check cannot read. It is listed so that nothing is skipped in silence.
+
+A gap written `method N` is gap N in the data method's list of gaps, the planning note this map came from; a gap
+written `LIMITATIONS:` names a row of [LIMITATIONS.md](../LIMITATIONS.md). A row of class A, C or D with no cap, or
+one that is kept, names its gap.
+
+Class F rows are the writes the check finds that send data off the machine. They are not the list of what leaves the
+machine: the data handling form, [templates/data-handling.md](../templates/data-handling.md), names what goes where, and
+the test traffic to the targets themselves is never a row.
+
+## What the check does not cover
+
+The check reads the Python modules under `src/knight` and nothing else:
+
+- Tests, scripts and the advisor evaluations in `evals/` are not checked.
+- The broker in `broker/`, the in-image wrappers in `wrapper/` and the bundled lab in `lab/` are not checked.
+- The guard, the crawler and the osint images write only inside their containers, which run with `--rm` and
+  `--read-only`.
+- The knight-re virtual machine's disk is the guest's own; close prints a manual step for it.
+- A core dump is written by the operating system, never by Knight, and a collector may keep one.
+- A write made by a program Knight starts, such as Docker, OPA, gpgv, ssh-keygen or tmutil, is that program's.
+- A write made inside a C extension is not seen: the journal files SQLite keeps beside a database, and the socket files
+  a bind makes, `run/knightd.sock` and `run/control.sock`.
+- Files the operator writes by hand and Knight only reads are not rows: `knight.toml`, `alerts.toml`, image waivers in
+  `H/waivers/` and passkey attestation roots in `H/attestation-roots/`.
+
+## A. Client content
+
+### sealed-evidence
+
+- Where: `H/engagements/<engagement>.noindex/evidence/<keyed name>, with .stream.*.part files beside it while a stream is written`
+- Holds: tool output and standard error, framed members, ingested sensor alert files, OSINT detail and callback personal fields, sealed to the engagement's key
+- Cap: container.MAX_OUTPUT per call; no total
+- Lifetime: destroyed at close with the sealed store
+- Gap: method 5
+- Written by: `src/knight/records.py` `store_evidence`, `src/knight/records.py` `store_stream`, `src/knight/records.py` `stage_stream`, `src/knight/records.py` `link_staged`
+
+### sealed-run-records
+
+- Where: `H/engagements/<engagement>.noindex/runs/<run id>/<stamp>-<tool>-<status>.json`
+- Holds: the call, reasons, argument vector, parsed assets, pages, alerts, replay replies and detail that quotes tool output, sealed
+- Cap: none
+- Lifetime: destroyed at close with the sealed store
+- Gap: method 5
+- Written by: `src/knight/records.py` `write_run_record`
+
+### osint-records
+
+- Where: `H/engagements/<engagement>.noindex/osint/records/<time>-<source>.json`
+- Holds: registry and search data about the client organization from public sources, person fields tokenised or dropped, sealed
+- Cap: osint.OSINT_PARSE_ANSWER_BYTES per answer
+- Lifetime: destroyed at close with the sealed store
+- Written by: `src/knight/records.py` `write_osint_record`, `src/knight/osint.py` `engagement_dir`
+
+### osint-raw-replies
+
+- Where: `H/engagements/<engagement>.noindex/osint/raw/<keyed name>, only when the scope sets keep_raw`
+- Holds: raw replies from public sources, sealed
+- Cap: broker.MAX_REPLY per reply
+- Lifetime: destroyed at close with the sealed store
+- Written by: `src/knight/records.py` `keep_sealed`
+
+### loot
+
+- Where: `H/engagements/<engagement>.noindex/loot/<keyed name>`
+- Holds: credentials moved out of parsed alerts and crawl pages: cookies, tokens, keys and passwords, sealed
+- Cap: none
+- Lifetime: destroyed at close with the loot store
+- Gap: method 5
+- Written by: `src/knight/records.py` `write_loot`
+
+### sealed-plans
+
+- Where: `H/engagements/<engagement>.noindex/plans/<plan hash>-<hex>.plan, and the owner-only folders on the way to it and to the tool keys`
+- Holds: the recorded scope, the attack graph with service, product and version strings a target sent, and the advisor's raw reply, sealed
+- Cap: none
+- Lifetime: destroyed at close with the sealed store
+- Gap: method 5
+- Written by: `src/knight/records.py` `_open_folder`, `src/knight/records.py` `write_plan`
+
+### migrated-seals
+
+- Where: `H/engagements/<engagement>.noindex, under the name of each kind a plaintext file from before sealing becomes`
+- Holds: a plaintext evidence, run, facts or loot file of an older layout, sealed by knight evidence migrate
+- Cap: none
+- Lifetime: destroyed at close with the sealed store
+- Gap: method 5
+- Written by: `src/knight/records.py` `seal_plaintext`
+
+### knightd-queue
+
+- Where: `H/queue/queue.db`
+- Holds: queued call documents sealed under a payload key, a keyed target alias, the deduplication key, state, class and cost
+- Cap: admission.QUEUE_CAP unfinished rows per engagement
+- Lifetime: a document is dropped when its call ends; close deletes the engagement's rows
+- Written by: `src/knight/queuestore.py` `SqliteQueue._open_writer`, `src/knight/queuestore.py` `SqliteQueue._open_reader`
+
+### gate-input
+
+- Where: `temp: scope.json, input.json and tools.yaml in an owner-only folder: of the system temp folder for a call run in the foreground; under knightd, of the user's own temp folder on macOS, on disk, and of H/tmp elsewhere, on disk in the Knight home`
+- Holds: the verified scope and one call with its targets and inputs, in plaintext, for the gate to read
+- Cap: none
+- Lifetime: removed when the gate answers; a kill or a power loss during the question leaves the files, and nothing sweeps them
+- Gap: method 12; LIMITATIONS: The gate's question is written in plaintext to a temporary folder
+- Written by: `src/knight/gate.py` `_evaluate`
+
+### parser-pipes
+
+- Where: `not a file: a pipe to or from a parser child process`
+- Holds: tool output on its way to the parser, or a parsed answer on its way back, kept nowhere
+- Cap: nothing kept
+- Lifetime: nothing kept
+- Written by: `src/knight/sandbox.py` `_Child.feed`, `src/knight/osint.py` `_write_all`
+
+## B. Proof record
+
+### audit-chain
+
+- Where: `H/audit/<engagement>.jsonl`
+- Holds: one hash-linked entry per event: targets, addresses, hashes, who approved what, and fixed words
+- Cap: none
+- Lifetime: kept after close, by design
+- Gap: LIMITATIONS: The audit chain names the evidence after the evidence is destroyed
+- Written by: `src/knight/audit.py` `append`, `src/knight/audit.py` `_write_entry`, `src/knight/audit.py` `repair`
+
+### tools-chain
+
+- Where: `H/tools/chain.jsonl`
+- Holds: one hash-linked entry per tool install, with hashes and versions
+- Cap: none
+- Lifetime: kept
+- Written by: `src/knight/supply.py` `_tools_append`, `src/knight/supply.py` `_open_tools_chain`
+
+### approvals-ledger
+
+- Where: `H/approvals.db`
+- Holds: each spent approval nonce, with the engagement, run id and time
+- Cap: none
+- Lifetime: kept; nothing deletes a row
+- Gap: method 1
+- Written by: `src/knight/approval.py` `Ledger.__init__`
+
+### approval-files
+
+- Where: `operator path, from knight approve --out`
+- Holds: a signed approval for one call
+- Cap: none
+- Lifetime: kept by the operator; it stops counting when it expires
+- Written by: `src/knight/cli.py` `_approve`
+
+### scope-signatures
+
+- Where: `operator path, beside the scope; a temp copy of the scope in a knight-sign- folder while it is signed`
+- Holds: the scope's signature and its signed assertion
+- Cap: none
+- Lifetime: kept by the operator; the temp copy is removed when signing ends
+- Written by: `src/knight/cli.py` `_sign_checked`, `src/knight/scope.py` `sign`
+
+### scope-files
+
+- Where: `operator path`
+- Holds: the scope with an approver added, or the scope as it was when adding one fails
+- Cap: none
+- Lifetime: kept by the operator
+- Written by: `src/knight/scope.py` `add_approver`, `src/knight/cli.py` `_approver_add`
+
+### authorization-summary
+
+- Where: `operator path, from --summary-out`
+- Holds: the summary of a recorded proof of authorization
+- Cap: none
+- Lifetime: kept by the operator
+- Written by: `src/knight/cli.py` `_authorize_record`
+
+### report-signatures
+
+- Where: `H/reports/<engagement>/<report>.sig.json, beside each tier`
+- Holds: the tester's signature over one rendered tier
+- Cap: none
+- Lifetime: kept after close, as the reports are
+- Written by: `src/knight/report.py` `sign`
+
+## C. Deliverables
+
+### reports
+
+- Where: `H/reports/<engagement>/at<head>-<tier>-<hex>.md`
+- Holds: rendered reports; the full tier holds targets, addresses, ports and excerpts a target wrote
+- Cap: none
+- Lifetime: kept after close; no code deletes them
+- Gap: method 3
+- Written by: `src/knight/records.py` `write_report`
+
+### report-copies
+
+- Where: `operator path, from knight report render -o`
+- Holds: a copy of each rendered tier
+- Cap: none
+- Lifetime: kept by the operator; close cannot reach it
+- Gap: method 11
+- Written by: `src/knight/report.py` `write`
+
+### sarif-file
+
+- Where: `operator path`
+- Holds: rule ids, fixed messages, the finding's target and cut path, and hashes
+- Cap: none
+- Lifetime: kept by the operator; close cannot reach it
+- Gap: method 11
+- Written by: `src/knight/ci.py` `write`
+
+### calls-out
+
+- Where: `operator path, from knight plan --calls-out`
+- Holds: the calls a plan proposes, with their targets, in plaintext
+- Cap: none
+- Lifetime: kept by the operator; close cannot reach it
+- Gap: method 11
+- Written by: `src/knight/cli.py` `_plan`
+
+### demo-output
+
+- Where: `operator path, the knight demo output folder, and work copies in the demo's temp home`
+- Holds: both tiers of the demo report, their signatures and metrics.json, from the recorded lab engagement
+- Cap: none
+- Lifetime: kept by the operator; the temp home is removed when the demo ends
+- Gap: method 1
+- Written by: `src/knight/demo.py` `_replay`
+
+## D. Operations and debug
+
+### knightd-log
+
+- Where: `H/run/knightd.log`
+- Holds: warnings, one refusal detail line per refusal that can quote a line of a file the client named, hold names and stack dumps
+- Cap: none
+- Lifetime: kept after close
+- Gap: method 4
+- Written by: `src/knight/cli.py` `_start_knightd`
+
+### event-logs
+
+- Where: `H/events/knightd.jsonl and H/events/engagements/<engagement>/ events.jsonl, audit.jsonl and audit.cursor, each with one .1 file`
+- Holds: events in closed-list words, fixed-form ids and hashes, and real engagement ids
+- Cap: eventlog.MAX_FILE_BYTES per file, then one rotation
+- Lifetime: kept after close; rotation drops the older half
+- Gap: LIMITATIONS: An event log is cut by size and outlives its engagement
+- Written by: `src/knight/eventlog.py` `_folder`, `src/knight/eventlog.py` `_append`, `src/knight/eventlog.py` `_set_cursor`
+
+### sched-journal
+
+- Where: `H/queue/sched/<hash>.block and <hash>.frame`
+- Holds: compressed scheduling snapshots: ordinals and call ids
+- Cap: none
+- Lifetime: kept; nothing purges it
+- Gap: LIMITATIONS: The scheduler journal is plaintext and never purged
+- Written by: `src/knight/schedjournal.py` `Journal.__init__`, `src/knight/schedjournal.py` `Journal._put`
+
+### halt-file
+
+- Where: `H/halt/<engagement>.json`
+- Holds: the halt's reason, who halted and when
+- Cap: fixed fields and the operator's reason
+- Lifetime: removed by a signed resume
+- Written by: `src/knight/audit.py` `halt`
+
+### closed-marker
+
+- Where: `H/closed/<engagement>`
+- Holds: the engagement id and that it is closed
+- Cap: fixed fields
+- Lifetime: kept, so a closed engagement stays halted
+- Gap: method 1
+- Written by: `src/knight/close.py` `_mark`
+
+### pause-flag
+
+- Where: `H/pause/<engagement>.json`
+- Holds: the pause, who set it and why
+- Cap: control.FLAG_MAX
+- Lifetime: kept after close
+- Gap: LIMITATIONS: Close purges the queue rows and leaves knightd's other files
+- Written by: `src/knight/control.py` `write_pause`
+
+### lane-flag
+
+- Where: `H/lanestop/<engagement>.json`
+- Holds: the lanes stopped for an engagement
+- Cap: control.FLAG_MAX
+- Lifetime: kept after close
+- Gap: LIMITATIONS: Close purges the queue rows and leaves knightd's other files
+- Written by: `src/knight/control.py` `write_lanes`
+
+### call-leases
+
+- Where: `H/leases/<engagement>/<call id>`
+- Holds: the process that holds a call
+- Cap: fixed fields
+- Lifetime: removed when the call returns
+- Written by: `src/knight/reconcile.py` `lease`, `src/knight/reconcile.py` `try_lease`
+
+### knightd-pid
+
+- Where: `H/run/knightd.pid, in the owner-only run folder`
+- Holds: knightd's pid and start time, under its lock
+- Cap: fixed fields
+- Lifetime: emptied when knightd lets the lock go
+- Written by: `src/knight/knightd.py` `run_dir`, `src/knight/knightd.py` `lock`, `src/knight/knightd.py` `Lock.release`
+
+### knightd-tmp
+
+- Where: `H/tmp`
+- Holds: knightd's temporary folder where the user's own one cannot be had, on every system but macOS; the gate's question (row gate-input) lands here for each call knightd runs
+- Cap: none
+- Lifetime: the folder stays; what is put in it is removed by what put it there
+- Gap: method 1
+- Written by: `src/knight/knightd.py` `_tmpdir`
+
+### inflight-records
+
+- Where: `H/run/inflight/<call id>.json`
+- Holds: the stage of each running call, in fixed labels
+- Cap: observe.MAX_BYTES
+- Lifetime: removed when the call's block ends
+- Written by: `src/knight/observe.py` `folder`, `src/knight/observe.py` `_write`
+
+### pump-record
+
+- Where: `H/run/pump.json`
+- Holds: the pump's pid and stop time
+- Cap: observe.MAX_BYTES
+- Lifetime: replaced on each stop
+- Written by: `src/knight/observe.py` `pump_stopped`
+
+### heartbeat
+
+- Where: `H/run/heartbeat.json`
+- Holds: knightd's pid and last beat
+- Cap: observe.MAX_BYTES
+- Lifetime: replaced on each beat
+- Written by: `src/knight/observe.py` `heartbeat`
+
+### chain-locks
+
+- Where: `H/run/locks/<engagement>.json`
+- Holds: the holder of an engagement's chain lock, by pid
+- Cap: observe.MAX_BYTES
+- Lifetime: replaced by the next holder
+- Written by: `src/knight/observe.py` `hold_chain`
+
+### deadman-state
+
+- Where: `H/run/deadman.json`
+- Holds: the dead man's switch state, pid and start time
+- Cap: deadman.MAX_BYTES
+- Lifetime: replaced on each change
+- Written by: `src/knight/deadman.py` `record_state`
+
+### osint-source-locks
+
+- Where: `H/osint-locks/<tool>.lock`
+- Holds: the time of the last question sent to one source
+- Cap: fixed fields
+- Lifetime: kept, one per source
+- Gap: method 1
+- Written by: `src/knight/osint.py` `source_lock`, `src/knight/osint.py` `SourceLock.sent`
+
+### passkey-counters
+
+- Where: `H/passkey-counters.json`
+- Holds: the signature counter of each passkey
+- Cap: none
+- Lifetime: kept; nothing deletes it
+- Gap: method 1
+- Written by: `src/knight/passkey.py` `note_counter`
+
+### tool-locks
+
+- Where: `H/tools/lock.json, manifest.json and install.json`
+- Holds: the machine lock, the built tools' manifest and the install record
+- Cap: supply.MAX_MACHINE_LOCK
+- Lifetime: replaced on each install; install.json goes once the tools chain holds the row
+- Written by: `src/knight/supply.py` `write_machine_lock`, `src/knight/supply.py` `_write_files`, `src/knight/supply.py` `_record`, `src/knight/supply.py` `_restore`
+
+### tool-artifacts
+
+- Where: `H/tools/artifacts/<sha256>`
+- Holds: verified tool downloads, named by their hash
+- Cap: supply.MAX_ARTIFACT per file
+- Lifetime: kept; nothing deletes them
+- Gap: method 1
+- Written by: `src/knight/supply.py` `_verified`, `src/knight/supply.py` `_download_file`, `src/knight/supply.py` `fetch.owner_only`
+
+### install-lock
+
+- Where: `H/tools/install.lock`
+- Holds: nothing; it is a lock
+- Cap: empty
+- Lifetime: left in place, empty
+- Written by: `src/knight/supply.py` `_open_install_lock`
+
+### opa-binary
+
+- Where: `H/bin/opa-<version>`
+- Holds: the pinned OPA release
+- Cap: opa.MAX_BINARY
+- Lifetime: kept; nothing deletes it
+- Gap: method 1
+- Written by: `src/knight/opa.py` `install`
+
+### grype-and-scans
+
+- Where: `H/tools/grype-<version>/ and H/freshness/<hex>.json`
+- Holds: the pinned Grype archive and binary, and each image's newest scan
+- Cap: imagescan.MAX_ARCHIVE
+- Lifetime: kept; a scan replaces the last one of its image
+- Gap: method 1
+- Written by: `src/knight/imagescan.py` `_write`
+
+### build-contexts
+
+- Where: `temp: knight-build-, knight-bake- and knight-scan- folders, and the build context a caller names`
+- Holds: copies of the image build folders, their tool.lock and verified artifacts
+- Cap: supply.MAX_ARTIFACT per artifact
+- Lifetime: removed when the build or scan ends
+- Written by: `src/knight/images.py` `stage_wrapper`, `src/knight/images.py` `_build`, `src/knight/images.py` `_place_artifacts`, `src/knight/images.py` `bake`, `src/knight/imagescan.py` `scan`, `src/knight/supply.py` `stage`, `src/knight/supply.py` `stage.fresh`
+
+### gpgv-temp
+
+- Where: `temp: a knight-gpgv- folder`
+- Holds: a pinned keyring and a detached signature for gpgv
+- Cap: supply.MAX_ARTIFACT
+- Lifetime: removed when the check ends
+- Written by: `src/knight/supply.py` `verify_openpgp`
+
+### ssh-verify-temp
+
+- Where: `temp: a folder of the system temp folder`
+- Holds: an allowed signers file of public keys for ssh-keygen
+- Cap: fixed fields
+- Lifetime: removed when the check ends
+- Written by: `src/knight/authorize.py` `ssh_verify`
+
+### doctor-gate-tests
+
+- Where: `temp: a folder of the system temp folder`
+- Holds: what the gate's own tests need while knight doctor runs them
+- Cap: fixed fields
+- Lifetime: removed when the tests end
+- Written by: `src/knight/doctor.py` `gate_tests`
+
+### docker-config-temp
+
+- Where: `temp: a knight-re-docker- folder`
+- Holds: a docker client config with one placeholder auth entry and no credential
+- Cap: fixed fields
+- Lifetime: removed when the process exits
+- Written by: `src/knight/confine.py` `_empty_docker_config`
+
+### sandbox-canaries
+
+- Where: `temp: knight-canary- folders`
+- Holds: canary files and an application bundle the parser sandbox self test must not reach
+- Cap: fixed fields
+- Lifetime: removed when the self test ends
+- Written by: `src/knight/sandbox.py` `_bundle`, `src/knight/sandbox.py` `_selftest`, `src/knight/parserchild.py` `_write`
+
+### demo-home
+
+- Where: `temp: a knight-demo- folder, the demo's own Knight home`
+- Holds: a copy of the recorded lab engagement, its settings and work copies
+- Cap: demo.MAX_BYTES
+- Lifetime: removed when the demo ends
+- Written by: `src/knight/demo.py` `_copy`, `src/knight/demo.py` `run`
+
+### read-only-opens
+
+- Where: `not a write: reads a file through os.open flags held in a name, which the check counts as a write`
+- Holds: nothing written; each site only reads
+- Cap: nothing written
+- Lifetime: nothing written
+- Written by: `src/knight/admission.py` `file_problem`, `src/knight/control.py` `_flag_bytes`, `src/knight/deadman.py` `read_state`, `src/knight/eventlog.py` `_cursor`, `src/knight/eventlog.py` `behind`, `src/knight/eventlog.py` `export_chain`, `src/knight/observe.py` `_read_one`, `src/knight/observe.py` `_read_record`, `src/knight/schedjournal.py` `_unpacked`, `src/knight/trust.py` `_read`
+
+### not-a-file
+
+- Where: `not a file: the null device, or a parser sandbox session`
+- Holds: nothing kept
+- Cap: nothing kept
+- Lifetime: nothing kept
+- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/sandbox.py` `parse`
+
+## E. Keys and secrets
+
+### kek-file
+
+- Where: `H/kek.file`
+- Holds: the key that wraps each engagement's root under file custody
+- Cap: 32 bytes
+- Lifetime: kept at close; only knight ci removes its own
+- Gap: method 6
+- Written by: `src/knight/keystore.py` `_create_whole`, `src/knight/keystore.py` `FileCustody._kek`
+
+### engagement-keys
+
+- Where: `H/engagements/<engagement>.noindex/keys/root.wrapped and writer.json`
+- Holds: the wrapped root of the engagement and the writer card
+- Cap: fixed size
+- Lifetime: destroyed at close
+- Written by: `src/knight/keystore.py` `create`, `src/knight/keystore.py` `create.install`
+
+### demo-keys
+
+- Where: `H/engagements/<engagement>.noindex/keys/ in the demo's temp home`
+- Holds: the demo engagement's wrapped root and writer card, from a public seed
+- Cap: fixed size
+- Lifetime: removed with the demo's temp home
+- Written by: `src/knight/demo.py` `make_keys`
+
+### tool-keys
+
+- Where: `H/engagements/<engagement>.noindex/toolkeys/<source>.key`
+- Holds: a source's API key, sealed
+- Cap: fixed size
+- Lifetime: destroyed at close; replaced by the next key of the source
+- Written by: `src/knight/records.py` `_tool_key_folder`, `src/knight/records.py` `write_tool_key`
+
+### operator-token
+
+- Where: `H/run/operator.token`
+- Holds: knightd's operator token
+- Cap: tokens.TOKEN_BYTES
+- Lifetime: replaced each epoch; removed when knightd stops
+- Written by: `src/knight/tokens.py` `Tokens.__init__`
+
+### operator-signing-keys
+
+- Where: `operator path`
+- Holds: an Ed25519 private key with no passphrase, and its public key
+- Cap: fixed size
+- Lifetime: kept by the operator; no Knight command removes it, and close does not reach it
+- Written by: `src/knight/scope.py` `generate_key`
+
+### approvers-pin
+
+- Where: `H/approvers.pin`
+- Holds: the credential ids, public keys and names of the approvers Knight trusts
+- Cap: none
+- Lifetime: kept across engagements; close does not reach it, and it holds no secret
+- Written by: `src/knight/passkey.py` `write_pin`
+
+### broker-key-frame
+
+- Where: `not a file: the standard input pipe of the broker or a tool`
+- Holds: one API key in one frame, zeroed after
+- Cap: nothing kept
+- Lifetime: nothing kept
+- Written by: `src/knight/broker.py` `write_frame`
+
+## F. Leaves the machine
+
+### deadman-ping
+
+- Where: `not a file: the owner's receiver URL in alerts.toml`
+- Holds: a fixed alive or end body
+- Cap: fixed fields
+- Lifetime: nothing kept
+- Written by: `src/knight/deadman.py` `https_sender.send`
+
+### doh-queries
+
+- Where: `not a file: public resolvers over HTTPS`
+- Holds: owner-proof names and target names to resolve
+- Cap: nothing kept
+- Lifetime: nothing kept
+- Written by: `src/knight/doh.py` `_request`
+
+### tool-downloads
+
+- Where: `not a file: the pinned hosts of each tool, OPA and Grype`
+- Holds: requests for pinned release files
+- Cap: nothing kept
+- Lifetime: nothing kept
+- Written by: `src/knight/supply.py` `_open`

@@ -179,6 +179,7 @@ jobs:
           tests/test_audit_workflows.py
           tests/test_authenticator.py
           tests/test_check_repo_catalog.py
+          tests/test_check_repo_datamap.py
           tests/test_check_repo_evidence.py
           tests/test_check_repo_go.py
           tests/test_check_repo_home.py
