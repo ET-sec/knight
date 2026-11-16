@@ -1890,7 +1890,7 @@ PLANTED_IN_SCRIPTS = tuple(PLANTED_AS)
 # The checker's own import list: by name from
 # its file in scripts/, the scripts beside it that it imports, and from src/, the package knight. Nothing else is ever
 # looked up in scripts/, src/ or the repository root during a run.
-GUEST_SCRIPTS = ("facts", "livemods", "locked_policy", "pins", "tracked")
+GUEST_SCRIPTS = ("facts", "livemods", "locked_policy", "make_metrics", "pins", "tracked")
 SUMMARY = re.compile(r"[0-9]+ errors, [0-9]+ warnings")
 # A sitecustomize.py for the checker's child. A path hook first on sys.path_hooks wraps the finder of every folder on
 # the import path and notes each name looked up in it, from the moment python -m starts runpy, marked "before", and
@@ -2002,6 +2002,19 @@ def checker_tree(root: Path) -> Path:
 def test_the_guest_list_names_the_scripts_the_whole_run_test_expects() -> None:
     # Kept apart from the whole run test, so a failure there is a lookup or a loader the run took.
     assert load().GUESTS == GUEST_SCRIPTS
+
+
+def test_check_repo_run_as_a_program_imports_every_module_it_names_and_ends_in_its_summary_line(tmp_path: Path) -> None:
+    # `import make_metrics` was once added to the checker but not to GUESTS,
+    # and run as __main__ the GuestList finder refused it, so python3 -I scripts/check_repo.py, as the pre-commit hook
+    # runs it, ended in ModuleNotFoundError at import and blocked every commit. A test that loads the checker as a
+    # module never meets the finder, so this one runs it as a program, in a child, from the repository root. The child
+    # has no -I, so it loads the tests/noanchor shim; run as __main__, the checker installs GuestList either way. The
+    # test holds the import, not the tree's findings: no import is refused, and the run reaches its summary line.
+    done = subprocess.run([sys.executable, "scripts/check_repo.py"], cwd=REPO, capture_output=True, text=True,
+                          timeout=900, check=False, env=childenv.child_env(tmp_path / "home"))
+    assert "ModuleNotFoundError" not in done.stderr, done.stderr[-4000:]
+    assert SUMMARY.fullmatch(done.stdout.splitlines()[-1] if done.stdout else ""), (done.stdout[-2000:], done.stderr[-4000:])
 
 
 def bare_python(tmp_path: Path, site: Path) -> str:

@@ -38,7 +38,7 @@ SCRIPTS_FOLDER = os.path.dirname(os.path.realpath(__file__))
 REPO_FOLDER = os.path.dirname(SCRIPTS_FOLDER)
 SRC_FOLDER = os.path.join(REPO_FOLDER, "src")
 START_FOLDER = os.path.realpath(os.curdir)
-GUESTS = ("facts", "livemods", "locked_policy", "pins", "tracked")
+GUESTS = ("facts", "livemods", "locked_policy", "make_metrics", "pins", "tracked")
 
 
 def kept_on_path(entries: tuple[object, ...]) -> list[str]:

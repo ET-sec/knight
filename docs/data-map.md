@@ -42,6 +42,14 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ## A. Client content
 
+### sealed-store-folders
+
+- Where: `folders under H/engagements/<engagement>.noindex/, below the engagement's own folder`
+- Holds: no content of its own: the owner-only folder levels a seal is written into, never the engagement's folder itself
+- Cap: folders only; the files in them are bounded by their own rows
+- Lifetime: destroyed at close with the sealed store; a seal after close is refused and makes nothing
+- Written by: `src/knight/records.py` `_leaf`
+
 ### sealed-evidence
 
 - Where: `H/engagements/<engagement>.noindex/evidence/<keyed name>, with .stream.*.part files beside it while a stream is written`
@@ -218,12 +226,30 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### sarif-file
 
-- Where: `operator path`
-- Holds: rule ids, fixed messages, the finding's target and cut path, and hashes
+- Where: `operator path, outside the Knight home (ci.artifact_refusal)`
+- Holds: rule ids, fixed messages, the finding's target and cut path, and hashes; ci.write_bytes, its writer, also writes the activity log and the ATT&CK Navigator layer (rows activity-log-csv and navigator-layer)
 - Cap: none
 - Lifetime: kept by the operator; close cannot reach it
 - Gap: method 11
-- Written by: `src/knight/ci.py` `write`
+- Written by: `src/knight/ci.py` `write_bytes`
+
+### activity-log-csv
+
+- Where: `operator path, outside the Knight home, from knight audit attempts --format csv --out`
+- Holds: one row per call entry of the verified audit chain up to the pinned entry: time, lane, tool, profile, target, resolved and source address, technique ids, status, failure class and verdict, in plaintext
+- Cap: none
+- Lifetime: kept by the operator; close cannot reach it
+- Gap: method 11
+- Written by: `src/knight/cli.py` `_audit_attempts_csv`
+
+### navigator-layer
+
+- Where: `operator path, outside the Knight home, from knight joust navigator --out`
+- Holds: an ATT&CK Navigator layer: one technique per id the steps name, colored by its least detected status; no host, address or engagement id
+- Cap: none
+- Lifetime: kept by the operator; close cannot reach it
+- Gap: method 11
+- Written by: `src/knight/cli.py` `_joust_navigator`
 
 ### calls-out
 

@@ -48,6 +48,18 @@ class Row:
 
 ROWS: tuple[Row, ...] = (
     Row(
+        id='sealed-store-folders',
+        cls='A',
+        where="folders under H/engagements/<engagement>.noindex/, below the engagement's own folder",
+        holds="no content of its own: the owner-only folder levels a seal is written into, never the engagement's folder itself",
+        cap='folders only; the files in them are bounded by their own rows',
+        lifetime='destroyed at close with the sealed store; a seal after close is refused and makes nothing',
+        gap='',
+        sites=(
+            ('src/knight/records.py', '_leaf'),
+        ),
+    ),
+    Row(
         id='sealed-evidence',
         cls='A',
         where='H/engagements/<engagement>.noindex/evidence/<keyed name>, with .stream.*.part files beside it while a stream is written',
@@ -295,13 +307,40 @@ ROWS: tuple[Row, ...] = (
     Row(
         id='sarif-file',
         cls='C',
-        where='operator path',
-        holds="rule ids, fixed messages, the finding's target and cut path, and hashes",
+        where='operator path, outside the Knight home (ci.artifact_refusal)',
+        holds=("rule ids, fixed messages, the finding's target and cut path, and hashes; ci.write_bytes, its writer, also"
+               " writes the activity log and the ATT&CK Navigator layer (rows activity-log-csv and navigator-layer)"),
         cap='none',
         lifetime='kept by the operator; close cannot reach it',
         gap='method 11',
         sites=(
-            ('src/knight/ci.py', 'write'),
+            ('src/knight/ci.py', 'write_bytes'),
+        ),
+    ),
+    Row(
+        id='activity-log-csv',
+        cls='C',
+        where='operator path, outside the Knight home, from knight audit attempts --format csv --out',
+        holds=('one row per call entry of the verified audit chain up to the pinned entry: time, lane, tool, profile,'
+               ' target, resolved and source address, technique ids, status, failure class and verdict, in plaintext'),
+        cap='none',
+        lifetime='kept by the operator; close cannot reach it',
+        gap='method 11',
+        sites=(
+            ('src/knight/cli.py', '_audit_attempts_csv'),
+        ),
+    ),
+    Row(
+        id='navigator-layer',
+        cls='C',
+        where='operator path, outside the Knight home, from knight joust navigator --out',
+        holds=('an ATT&CK Navigator layer: one technique per id the steps name, colored by its least detected status;'
+               ' no host, address or engagement id'),
+        cap='none',
+        lifetime='kept by the operator; close cannot reach it',
+        gap='method 11',
+        sites=(
+            ('src/knight/cli.py', '_joust_navigator'),
         ),
     ),
     Row(
