@@ -443,3 +443,34 @@ def test_the_zap_readme_says_a_new_release_reads_the_history_types_and_the_made_
         assert phrase in step, phrase
     tests = (ROOT / "tests" / "test_zap.py").read_text()
     assert "def test_the_history_types_the_baseline_judges_by_are_the_constants_of_the_jar_the_image_ships(" in tests
+
+
+def test_the_guard_by_hand_section_names_the_counting_check_and_its_exit_4():
+    """A guard whose counting rules a kernel refuses, or that finds one missing at its check,
+    exits 4 before its ready file with one fixed line, and the section an operator reads to see why says so."""
+    guard_sh = (ROOT / "guard" / "guard.sh").read_text()
+    assert 'echo "guard_uncounted: $family $why" >&2; exit 4' in guard_sh
+    maintenance = (ROOT / "docs" / "maintenance.md").read_text()
+    section = maintenance.split("## Running the guard by hand", 1)[1].split("\n## ", 1)[0]
+    for item in ("connmark-once counting pair", "reopen rule", "`guard_uncounted: ipv4|ipv6 refused|missing`",
+                 "exits 4", "without writing the ready file", "`guard.sh counts`"):
+        assert item in section, item
+
+
+def test_the_guard_says_which_missing_matches_stop_it_with_exit_4_and_which_under_set_eu():
+    """A brokered guard's first use of the owner match, and every address guard's first use of
+    the conntrack match, is now a counting rule, which the guard runs inside its own check. A kernel without either
+    match, or without connmark, makes the guard print `guard_uncounted` and exit 4, never fail under set -eu, and the
+    header and the section an operator reads say so, with the line that names the missing match."""
+    header = (ROOT / "guard" / "guard.sh").read_text().split("\nset -eu\n", 1)[0]
+    flat = " ".join(line.removeprefix("#").strip() for line in header.splitlines())
+    assert "the rt, u32 or hl match fails a rule under set -eu" in flat
+    assert "owner match fails a rule" not in flat and "hl or owner" not in flat
+    assert ("One without the connmark or conntrack match, or a brokered guard's kernel without the owner match, fails a "
+            "counting rule first, so the guard prints `guard_uncounted: <family> refused` and exits 4") in flat
+    maintenance = (ROOT / "docs" / "maintenance.md").read_text()
+    section = maintenance.split("## Running the guard by hand", 1)[1].split("\n## ", 1)[0]
+    assert "as a kernel without the connmark match does" not in section
+    for item in ("as a kernel without the connmark, conntrack or owner match does",
+                 "the `iptables` or `ip6tables` line printed just before it names the missing match"):
+        assert item in section, item

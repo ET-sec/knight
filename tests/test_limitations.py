@@ -2049,14 +2049,20 @@ def test_limitations_says_what_the_broker_leaves_open(tmp_path: Path) -> None:
     proc, rules = _guard_sh(tmp_path, "192.0.2.7", "443", "--owner", broker.UID.split(":")[0])
     assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
     owner = f"-m owner --uid-owner {broker.UID.split(':')[0]}"
-    assert [r for r in rules if " OUTPUT " in r and "192.0.2.7" in r] == [
+    # The guard's counting pair (M3b B2a) and the reopen rule beside it carry the same match and let nothing out, so
+    # they are left out here.
+    assert [r for r in rules if " OUTPUT " in r and "192.0.2.7" in r and "connmark" not in r and "--syn" not in r] == [
         f"iptables -A OUTPUT -d 192.0.2.7 -p tcp --dport 443 {owner} -j ACCEPT"
     ]
     gap, effect, closed = _row_with(rows, "The broker's counts are its own word")
     for phrase in ("`broker_requests`", "`broker_refused`", "undercount", "`max_requests`", "guard",
                    "1 for censys and for shodan", "`--uid-owner 65533`", "budget", "fails closed"):
         assert phrase in effect, phrase
-    assert "no count kept by the guard is planned" in closed, closed
+    # Since M3b B2 the guard keeps a count of the broker's connections, compared with nothing yet.
+    assert "no count kept by the guard is planned" not in closed, closed
+    for phrase in ("Since M3b B2 the guard counts the connections it lets out for the broker's user", "`guard.counts`",
+                   "may be fewer than its requests", "nothing compares it with `broker_requests` until M3b B4 and B5"):
+        assert phrase in closed, phrase
     assert "GA-297 pull request 1" not in closed and "pull requests 1 and 2" in closed, closed
     assert profile.BROKER_MAX_REQUESTS == 32
     # A forged count is read as the whole cap.

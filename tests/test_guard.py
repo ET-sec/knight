@@ -1190,7 +1190,7 @@ CHAINS = ("INPUT", "OUTPUT", "FORWARD")
 
 def _command(r: str) -> tuple[str, str | None] | None:
     """The command and chain of a logged iptables or ip6tables line, or None for another stand-in's line. guard.sh
-    sets a policy (-P), appends (-A) and flushes (-F), each as its own word before a chain of its own; any other
+    sets a policy (-P), appends (-A), flushes (-F) and checks its counting rules (-C), each as its own word before a chain of its own; any other
     command, or one written with its chain attached (-AINPUT, --append=INPUT), raises, so no rule escapes a test by
     how it was spelled."""
     words = r.split()
@@ -1198,7 +1198,7 @@ def _command(r: str) -> tuple[str, str | None] | None:
         return None
     if words[1:] == ["-F"]:
         return "-F", None
-    if len(words) > 2 and words[1] in ("-A", "-P", "-F") and words[2] in CHAINS:
+    if len(words) > 2 and words[1] in ("-A", "-P", "-F", "-C") and words[2] in CHAINS:
         return words[1], words[2]
     raise AssertionError(f"the reader does not know the command {' '.join(words[1:3])} in {r}")
 
@@ -1353,7 +1353,9 @@ def test_established_is_the_only_state_the_target_answers_in(tmp_path, args):
     t, proto, flag, errors = ("ip6tables", "ipv6-icmp", "--icmpv6-type", V6_ERRORS) if ":" in address else ("iptables", "icmp", "--icmp-type", V4_ERRORS)
     assert not [r for r in rules if "ESTABLISHED,RELATED" in r or "RELATED,ESTABLISHED" in r]
     tcp = f" -p tcp --sport {port}" if port else ""
-    assert [r for r in rules if "ESTABLISHED" in r] == [f"{t} -A INPUT -s {address}{tcp} -m conntrack --ctstate ESTABLISHED -j ACCEPT"]
+    # The reopen rule beside the counting pair reads `ESTABLISHED` on `OUTPUT` with no target, so
+    # it accepts nothing and is left out here.
+    assert [r for r in rules if "ESTABLISHED" in r and r not in _counting(rules)] == [f"{t} -A INPUT -s {address}{tcp} -m conntrack --ctstate ESTABLISHED -j ACCEPT"]
     related = [r for r in rules if "RELATED" in r]
     assert related == [f"{t} -A INPUT -s {address} -p {proto} {flag} {kind} -m conntrack --ctstate RELATED -j ACCEPT" for kind in errors] + [MTU_RULES[t]]
     out = f"{t} -A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT" if port else f"{t} -A OUTPUT -d {address} -j ACCEPT"
@@ -1728,17 +1730,18 @@ def test_a_brokered_guard_lets_only_the_brokers_user_out(tmp_path, family, until
     assert {r for r in out if address not in r} <= {
         "iptables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A OUTPUT -o lo -j ACCEPT", *[r for r in NDP if " OUTPUT " in r],
     }
-    # The owner match is on that rule alone: an `INPUT` rule cannot match a socket's owner, and none is asked to.
-    assert [r for r in rules if "--uid-owner" in r] == [f"{t} -A OUTPUT -d {address} -p tcp --dport {port} {OWNER_MATCH} -j ACCEPT"]
+    # The owner match is on that rule alone, and on its counting pair (M3b B2a): an `INPUT` rule cannot match a
+    # socket's owner, and none is asked to.
+    assert [r for r in rules if "--uid-owner" in r and r not in _counting(rules)] == [f"{t} -A OUTPUT -d {address} -p tcp --dport {port} {OWNER_MATCH} -j ACCEPT"]
 
 
 @pytest.mark.parametrize("mode", list(BEFORE))
 def test_a_guard_without_owner_writes_the_same_rules_as_before(tmp_path, mode):
     # Pin: a guard given no --owner, every guard of a call with no broker, writes byte for byte the rules it wrote
-    # before --owner existed, with and without a deadline.
+    # before --owner existed, with and without a deadline, once the counting rules of M3b B2a are left out.
     args = BEFORE_ARGS[mode]
-    assert "\n".join(_rules(tmp_path, *args)) + "\n" == BEFORE[mode]
-    assert "\n".join(_rules(tmp_path, *args, "--until", "1000", clock=[1000])) + "\n" == BEFORE[mode]
+    for rules in (_rules(tmp_path, *args), _rules(tmp_path, *args, "--until", "1000", clock=[1000])):
+        assert "\n".join(r for r in rules if r not in _counting(rules)) + "\n" == BEFORE[mode]
     if not mode.endswith("-port"):
         return
     # And the guard given --owner writes the same rules but for the one `OUTPUT` accept to the address, which gains the
@@ -1746,6 +1749,7 @@ def test_a_guard_without_owner_writes_the_same_rules_as_before(tmp_path, mode):
     address, port = args
     accept = f"-A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT"
     owned = _rules(tmp_path, address, port, "--owner", OWNER)
+    owned = [r for r in owned if r not in _counting(owned)]
     expected = [r.replace(accept, accept.replace(" -j ACCEPT", f" {OWNER_MATCH} -j ACCEPT")) for r in BEFORE[mode].splitlines()]
     assert owned == expected
     assert sum(a != b for a, b in zip(owned, BEFORE[mode].splitlines(), strict=True)) == 1
@@ -2381,3 +2385,520 @@ def test_guard_sh_opens_a_port_exactly_when_guard_start_could_write_it(tmp_path,
         assert result.returncode == 2, (port, result.stdout, result.stderr)
         assert result.stderr == f"{PORT_REFUSAL[port]}\n", port
         assert rules == [] and not _ready_file(tmp_path).exists()
+# --- Every address guard counts the connections it lets out, with a connmark-once pair ----------------------
+# A connection's first packet that passes the pair's first rule bumps its packet counter, and the second rule marks the
+# connection, so its later packets, a SYN sent again included, pass uncounted. The pair sits right before the accept
+# it counts, with that accept's own match, so only a packet the accept lets out is counted. Each test below failed at
+# the branch's base, where no guard counted, except the resolve guard's pins, which pass there and say so where they
+# stand.
+
+COUNT = "-m connmark --mark 0x0/0x1"
+MARK = f"{COUNT} -j CONNMARK --set-xmark 0x1/0x1"
+# A TCP connection opened again on the 5-tuple of one whose conntrack entry is still alive, as after a
+# reset from the target, is no new entry: its SYN passes as `ESTABLISHED` with the mark already set. The reopen rule
+# beside the pair counts that SYN. A first SYN sent again is still `NEW`, so it passes this rule uncounted.
+REOPEN = "--syn -m conntrack --ctstate ESTABLISHED"
+COUNTED = {
+    "ipv4": ("192.0.2.7",), "ipv4-port": ("192.0.2.7", "443"), "ipv4-owner": ("192.0.2.7", "443", "--owner", OWNER),
+    "ipv6": (V6,), "ipv6-port": (V6, "443"), "ipv6-owner": (V6, "443", "--owner", OWNER),
+}
+
+
+def _counting(rules: list[str]) -> list[str]:
+    """The lines of `rules` that count: the counting pair, the reopen rule beside it, and their checks."""
+    return [r for r in rules if "connmark" in r or "CONNMARK" in r or r.endswith(f" {REOPEN}")]
+
+
+def _reopen(t: str, command: str, match: str) -> str:
+    """The reopen rule for the accept whose match is `match`, set (-A) or checked (-C); TCP alone, so a match with no
+    protocol gains one."""
+    tcp = "" if " -p tcp " in f" {match} " else " -p tcp"
+    return f"{t} {command} OUTPUT {match}{tcp} {REOPEN}"
+
+
+@pytest.mark.parametrize("mode", list(COUNTED))
+def test_each_accept_that_lets_a_connection_out_follows_its_counting_pair_with_the_same_match(tmp_path, mode):
+    args = COUNTED[mode]
+    address, t = args[0], _family(args[0])
+    rules = _rules(tmp_path, *args)
+    out = [i for i, r in enumerate(rules) if r.startswith(f"{t} -A OUTPUT -d {address} ") and r.endswith(" -j ACCEPT")]
+    assert len(out) == 1, rules
+    accept = rules[out[0]]
+    match = accept.removeprefix(f"{t} -A OUTPUT ").removesuffix(" -j ACCEPT")
+    pair = [f"{t} -A OUTPUT {match} {COUNT}", f"{t} -A OUTPUT {match} {MARK}", _reopen(t, "-A", match)]
+    assert rules[out[0] - 3:out[0]] == pair
+    # Checked in place before the ready file, after every rule is set; nothing else names the mark or counts.
+    assert rules[-3:] == [r.replace(" -A ", " -C ", 1) for r in pair]
+    assert _counting(rules) == [*pair, *rules[-3:]]
+    # Never a packet counter: no new state and no byte or packet count of a connection, and the SYN flag only on the
+    # reopen rule, where conntrack has already seen a reply, so a first SYN sent again never reaches it.
+    for r in rules:
+        words = r.split()
+        assert "connbytes" not in words, r
+        assert not any("NEW" in w.split(",") for w in words), r
+        assert "--syn" not in words or r in (pair[2], rules[-1]), r
+
+
+@pytest.mark.parametrize("mode", list(BEFORE))
+def test_a_guards_rules_are_the_bases_plus_only_the_counting_rules(tmp_path, mode):
+    # K8c, the rule list: with the counting rules taken out, every guard, brokered (--owner) or not, sets byte for byte
+    # the rules it set before them, in the same order, so the counting rules change no verdict of the guard's own.
+    # The resolve case is a pin: it passes at the base, where no guard set a counting rule, and holds that it never will.
+    args = BEFORE_ARGS[mode]
+    rules = _rules(tmp_path, *args)
+    assert [r for r in rules if r not in _counting(rules)] == BEFORE[mode].splitlines()
+    assert len(_counting(rules)) == (0 if mode == "resolve" else 6)
+    if not mode.endswith("-port"):
+        return
+    address, port = args
+    accept = f"-A OUTPUT -d {address} -p tcp --dport {port} -j ACCEPT"
+    base = [r.replace(accept, accept.replace(" -j ACCEPT", f" {OWNER_MATCH} -j ACCEPT")) for r in BEFORE[mode].splitlines()]
+    owned = _rules(tmp_path, address, port, "--owner", OWNER)
+    counting = _counting(owned)
+    assert [r for r in owned if r not in counting] == base
+    t, match = _family(address), f"-d {address} -p tcp --dport {port} {OWNER_MATCH}"
+    assert counting == [r for c in ("-A", "-C") for r in (f"{t} {c} OUTPUT {match} {COUNT}", f"{t} {c} OUTPUT {match} {MARK}", _reopen(t, c, match))]
+
+
+# A pin of the resolve guard, not a failing-first test: it passes at the base, where no guard set a counting rule.
+def test_a_resolve_guard_sets_no_counting_rule(tmp_path):
+    # It opens no address, so nothing it lets out is counted, and it checks nothing.
+    assert _counting(_rules(tmp_path, "resolve", "127.0.0.11")) == []
+
+
+def _refusing(tmp_path: Path, family: str, refused: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run guard.sh for a brokered guard of `family` whose iptables or ip6tables stand-in refuses every command whose
+    words, with a space on each side, match the shell pattern `refused`, as a kernel with no connmark match would, and
+    logs every command it was given."""
+    address = "192.0.2.7" if family == "ipv4" else V6
+    _guard_sh(tmp_path, "resolve", "127.0.0.11")
+    _ready_file(tmp_path).unlink()
+    log = tmp_path / "rules.log"
+    log.unlink()
+    t = _family(address)
+    _script(tmp_path / "bin" / t, (
+        f'echo "{t} $*" >> "{log}"\n'
+        f'case " $* " in {refused}) echo "{t}: No chain/target/match by that name." >&2; exit 2 ;; esac\n'
+    ))
+    env = {"PATH": str(tmp_path / "bin"), "KNIGHT_GUARD_READY": str(_ready_file(tmp_path))}
+    proc = subprocess.run(["/bin/sh", str(GUARD_SH), address, "443", "--owner", OWNER], env=env, capture_output=True, text=True, timeout=30, check=False)
+    return proc, log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+def test_a_guard_whose_kernel_refuses_connmark_never_says_ready(tmp_path, family):
+    # K6e: a kernel that refuses the connmark match fails the counting pair's first rule. The guard says why in one
+    # fixed line, exits 4 with every policy at DROP, writes no ready file and never opens the address, so no call
+    # runs uncounted.
+    proc, rules = _refusing(tmp_path, family, '*" -m connmark "*')
+    assert proc.returncode == 4 and "ready" not in proc.stdout
+    assert proc.stderr.splitlines()[-1] == f"guard_uncounted: {family} refused"
+    assert not _ready_file(tmp_path).exists()
+    address = "192.0.2.7" if family == "ipv4" else V6
+    assert not [r for r in _accepts(rules) if address in r.split()]
+    assert rules[-1].endswith(f" {COUNT}") and " -A OUTPUT " in rules[-1]
+    assert {"iptables -P OUTPUT DROP", "ip6tables -P OUTPUT DROP", "iptables -P INPUT DROP", "ip6tables -P INPUT DROP"} <= set(rules)
+
+
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+def test_a_counting_rule_missing_at_the_check_means_no_ready_file(tmp_path, family):
+    # A rule the kernel took but does not hold when asked with -C fails the guard the same way, with its own reason.
+    proc, rules = _refusing(tmp_path, family, '*" -C "*')
+    assert proc.returncode == 4 and "ready" not in proc.stdout
+    assert proc.stderr.splitlines()[-1] == f"guard_uncounted: {family} missing"
+    assert not _ready_file(tmp_path).exists()
+    assert " -C OUTPUT " in rules[-1]
+
+
+# Pins, not failing-first tests; they pass at the round's base. A brokered guard's first rule with the
+# owner match, and every address guard's first with the conntrack match, is a counting rule, so a kernel without
+# either match stops the guard in its count, with the iptables line that names the match and then the fixed one.
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+@pytest.mark.parametrize("match", ["owner", "conntrack"])
+def test_a_kernel_without_the_owner_or_conntrack_match_stops_the_guard_uncounted(tmp_path, family, match):
+    proc, rules = _refusing(tmp_path, family, f'*" -m {match} "*')
+    assert proc.returncode == 4 and "ready" not in proc.stdout
+    t = "iptables" if family == "ipv4" else "ip6tables"
+    assert proc.stderr.splitlines()[-2:] == [f"{t}: No chain/target/match by that name.", f"guard_uncounted: {family} refused"]
+    assert not _ready_file(tmp_path).exists()
+    assert f" -m {match} " in rules[-1] and " -A OUTPUT " in rules[-1], rules[-1]
+    address = "192.0.2.7" if family == "ipv4" else V6
+    assert not [r for r in _accepts(rules) if address in r.split()]
+
+
+# A kernel, or an nf_tables compatibility layer, that takes the connmark match but refuses the `CONNMARK`
+# target or the reopen rule's matches, or holds one of the later rules alone missing at the check. Each refuses only
+# that one command, so the guard gets past every rule before it.
+LATER_REFUSALS = {
+    "mark": ('*" -A OUTPUT "*" -j CONNMARK "*', "refused"),
+    "reopen": ('*" -A OUTPUT "*" --syn "*', "refused"),
+    "mark-check": ('*" -C OUTPUT "*" -j CONNMARK "*', "missing"),
+    "reopen-check": ('*" -C OUTPUT "*" --syn "*', "missing"),
+}
+
+
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+@pytest.mark.parametrize("case", list(LATER_REFUSALS))
+def test_a_later_counting_rule_refused_or_missing_means_no_ready_file(tmp_path, family, case):
+    # Every rule of the count is checked, not only the first: the guard says which family would run uncounted, exits
+    # 4, writes no ready file, and when a rule is refused as it is set, never opens the address.
+    refused, why = LATER_REFUSALS[case]
+    proc, rules = _refusing(tmp_path, family, refused)
+    assert proc.returncode == 4 and "ready" not in proc.stdout
+    assert proc.stderr.splitlines()[-1] == f"guard_uncounted: {family} {why}"
+    assert not _ready_file(tmp_path).exists()
+    command = "-A" if why == "refused" else "-C"
+    word = "-j CONNMARK" if case.startswith("mark") else "--syn"
+    assert f" {command} OUTPUT " in rules[-1] and word in rules[-1], rules[-1]
+    address = "192.0.2.7" if family == "ipv4" else V6
+    if why == "refused":
+        assert not [r for r in _accepts(rules) if address in r.split()]
+        # The rules before the refused one were taken.
+        assert f" -A OUTPUT -d {address} " in rules[-2] and "connmark" in rules[-2]
+
+
+# What iptables 1.8.13 (nf_tables) in the guard image lists for `-L OUTPUT -n -v -x` with a counting pair set, as read
+# from a throwaway guard container, with these counts in place of its zeros and its trailing spaces trimmed.
+LISTED_V4 = """\
+Chain OUTPUT (policy DROP {dropped} packets, 720 bytes)
+    pkts      bytes target     prot opt in     out     source               destination
+       0        0 DROP       all  --  *      *       0.0.0.0/0            0.0.0.0/0            u32 "0x0>>0x18&0xf=0x6:0xf"
+       0        0 DROP       all  --  *      *       0.0.0.0/0            127.0.0.11
+       4      240 ACCEPT     all  --  *      lo      0.0.0.0/0            0.0.0.0/0
+{rules}"""
+PAIR_V4 = """\
+       {count}      180            tcp  --  *      *       0.0.0.0/0            192.0.2.7            tcp dpt:443 owner UID match 65533 connmark match  0x0/0x1
+       3      180 CONNMARK   tcp  --  *      *       0.0.0.0/0            192.0.2.7            tcp dpt:443 owner UID match 65533 connmark match  0x0/0x1 CONNMARK or 0x1
+       {again}      120            tcp  --  *      *       0.0.0.0/0            192.0.2.7            tcp dpt:443 flags:0x17/0x02 owner UID match 65533 ctstate ESTABLISHED
+      21     1460 ACCEPT     tcp  --  *      *       0.0.0.0/0            192.0.2.7            tcp dpt:443 owner UID match 65533
+"""
+
+
+def _pair(count: object, again: object = 0) -> str:
+    """PAIR_V4 with `count` on the pair's counting rule and `again` on the reopen rule."""
+    return PAIR_V4.format(count=count, again=again)
+
+
+LISTED_V6 = """\
+Chain OUTPUT (policy DROP {dropped} packets, 0 bytes)
+    pkts      bytes target     prot opt in     out     source               destination
+       0        0 DROP       all  --  *      *       ::/0                 ::/0                 rt
+       0        0 ACCEPT     all  --  *      lo      ::/0                 ::/0
+"""
+
+
+# These stand-ins take under dash, the host's /bin/sh. This host's busybox runs its own sleep, ip and date applets
+# ahead of a stand-in on PATH, so the unit tests below speak for dash. The guard image's shell is busybox ash, and
+# the live module (tests/live/test_guard_counts_live.py) is what runs guard.sh under it, on the real iptables.
+def _counts(tmp_path: Path, v4: str, v6: str, code: int = 0, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Run `guard.sh counts` in `cwd` with iptables and ip6tables stand-ins that print `v4` and `v6` for any
+    listing, exit with `code`, and log every command they were given to rules.log."""
+    log = tmp_path / "rules.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("iptables", v4), ("ip6tables", v6)):
+        (tmp_path / f"{name}.txt").write_text(text)
+        _script(bin_dir / name, f'echo "{name} $*" >> "{log}"\nwhile IFS= read -r line; do printf \'%s\\n\' "$line"; done < "{tmp_path / f"{name}.txt"}"\nexit {code}\n')
+    env = {"PATH": str(bin_dir), "KNIGHT_GUARD_READY": str(_ready_file(tmp_path))}
+    return subprocess.run(["/bin/sh", str(GUARD_SH), "counts"], env=env, capture_output=True, text=True, timeout=30, check=False,
+                          cwd=cwd)
+
+
+def test_guard_sh_counts_prints_one_line_of_whole_numbers_and_changes_nothing(tmp_path):
+    proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5))
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5\n", "")
+    # It only lists: no rule, policy or counter is set, checked or zeroed, and no ready file is written.
+    assert (tmp_path / "rules.log").read_text().splitlines() == ["iptables -L OUTPUT -n -v -x", "ip6tables -L OUTPUT -n -v -x"]
+    assert not _ready_file(tmp_path).exists()
+
+
+def test_guard_sh_counts_reads_an_ipv6_guards_pair(tmp_path):
+    pair = _pair(7, 1).replace("0.0.0.0/0  ", "::/0       ").replace("192.0.2.7", "2001:db8::7")
+    proc = _counts(tmp_path, LISTED_V4.format(dropped=0, rules=""), LISTED_V6.format(dropped=2) + pair)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=8 dropped4=0 dropped6=2\n", "")
+
+
+def test_guard_sh_counts_adds_the_connections_opened_again_on_a_live_entry(tmp_path):
+    # One connection counted by the pair and two opened again on its 5-tuple after a reset, which the
+    # reopen rule counted, are three connections.
+    proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=_pair(1, 2)), LISTED_V6.format(dropped=5))
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5\n", "")
+
+
+def _no_reopen(text: str) -> str:
+    return "".join(line for line in text.splitlines(keepends=True) if " ctstate ESTABLISHED" not in line)
+
+
+def _reopen_only(text: str) -> str:
+    return "".join(line for line in text.splitlines(keepends=True) if " ctstate ESTABLISHED" in line)
+
+
+# A resolve guard's `OUTPUT` chains, as the guard image lists them, read from a throwaway resolve guard
+# with these counts in place of its zeros and its trailing spaces trimmed: a drop to every address and the loopback
+# accept, in each family. It sets no counting rule, since it opens no address.
+RESOLVE_V4 = """\
+Chain OUTPUT (policy DROP {dropped} packets, 180 bytes)
+    pkts      bytes target     prot opt in     out     source               destination
+       0        0 DROP       all  --  *      *       0.0.0.0/0            0.0.0.0/0            u32 "0x0>>0x18&0xf=0x6:0xf"
+       9      540 ACCEPT     all  --  *      lo      0.0.0.0/0            0.0.0.0/0
+{rules}"""
+RESOLVE_V6 = """\
+Chain OUTPUT (policy DROP {dropped} packets, 0 bytes)
+    pkts      bytes target     prot opt in     out     source               destination
+       0        0 DROP       all  --  *      *       ::/0                 ::/0                 rt
+       0        0 ACCEPT     all  --  *      lo      ::/0                 ::/0
+{rules}"""
+FLUSHED = """\
+Chain OUTPUT (policy DROP {dropped} packets, 0 bytes)
+    pkts      bytes target     prot opt in     out     source               destination
+"""
+# An address guard's accept, as it would stand with its counting rules gone.
+BARE_ACCEPT = "      21     1460 ACCEPT     tcp  --  *      *       0.0.0.0/0            192.0.2.7            tcp dpt:443\n"
+
+
+def test_guard_sh_counts_reads_a_resolve_guard_as_no_connection_in_either_family(tmp_path):
+    # A resolve guard opens no address, so it lets no connection out, and its counts say so with both policies read.
+    proc = _counts(tmp_path, RESOLVE_V4.format(dropped=3, rules=""), RESOLVE_V6.format(dropped=1, rules=""))
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=0 dropped4=3 dropped6=1\n", "")
+
+
+# The IPv6 routing header drop as `ip6tables -L OUTPUT -n -v -x` lists it in the guard image, read from
+# a throwaway address guard and a throwaway resolve guard, its trailing spaces trimmed.
+V6_RT_ROW = "       0        0 DROP       all  --  *      *       ::/0                 ::/0                 rt"
+
+
+def test_both_ipv6_listings_spell_the_routing_header_drop_as_the_guard_image_lists_it():
+    for text in (LISTED_V6.format(dropped=0), RESOLVE_V6.format(dropped=0, rules="")):
+        assert text.splitlines()[2] == V6_RT_ROW
+
+
+@pytest.mark.parametrize(("v4", "v6"), [
+    # An address guard whose pair is gone: its accept to the address, or its drop of Docker's resolver, is still there.
+    (RESOLVE_V4.format(dropped=3, rules=BARE_ACCEPT), RESOLVE_V6.format(dropped=1, rules="")),
+    (RESOLVE_V4.format(dropped=3, rules=""), RESOLVE_V6.format(dropped=1, rules=BARE_ACCEPT.replace("0.0.0.0/0  ", "::/0       ").replace("192.0.2.7", "2001:db8::7"))),
+    (LISTED_V4.format(dropped=3, rules=""), RESOLVE_V6.format(dropped=1, rules="")),
+    # A guard whose rules were flushed, as by `guard.sh drop`, or that holds a loopback accept in one family alone.
+    (FLUSHED.format(dropped=3), FLUSHED.format(dropped=1)),
+    (RESOLVE_V4.format(dropped=3, rules=""), FLUSHED.format(dropped=1)),
+    (RESOLVE_V4.format(dropped=3, rules="       0        0 ACCEPT     all  --  *      lo      0.0.0.0/0            0.0.0.0/0\n"),
+     RESOLVE_V6.format(dropped=1, rules="")),
+], ids=["v4-accept", "v6-accept", "resolver-drop", "flushed", "one-family", "two-loopback-accepts"])
+def test_guard_sh_counts_reads_no_zero_for_an_address_guard_with_no_counting_rule(tmp_path, v4, v6):
+    # Only the resolve guard's own rule set reads as no connection; any other guard with no pair is unread.
+    proc = _counts(tmp_path, v4, v6)
+    assert proc.returncode == 1 and proc.stdout == ""
+    assert proc.stderr.splitlines()[-1] == "guard_counts_unread: no counting rule"
+
+
+@pytest.mark.parametrize(("v4", "v6", "code", "why"), [
+    (LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5), 1, "ipv4 listing failed"),
+    (LISTED_V4.format(dropped=12, rules=""), LISTED_V6.format(dropped=5), 0, "no counting rule"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3) * 2), LISTED_V6.format(dropped=5), 0, "ipv4 counted twice"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5) + _pair(1), 0, "counting rules in both families"),
+    (LISTED_V4.format(dropped=12, rules=_pair("3K")), LISTED_V6.format(dropped=5), 0, "ipv4 counter unread"),
+    (LISTED_V4.format(dropped=12, rules=_pair("-3")), LISTED_V6.format(dropped=5), 0, "ipv4 counter unread"),
+    (LISTED_V4.format(dropped="", rules=_pair(3)), LISTED_V6.format(dropped=5), 0, "ipv4 policy unread"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3)).replace("policy DROP", "policy ACCEPT"), LISTED_V6.format(dropped=5), 0, "ipv4 policy unread"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped="x"), 0, "ipv6 policy unread"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3)), "", 0, "ipv6 policy unread"),
+    # The reopen rule stands beside each pair, once.
+    (LISTED_V4.format(dropped=12, rules=_no_reopen(_pair(3))), LISTED_V6.format(dropped=5), 0, "ipv4 counting rules unpaired"),
+    (LISTED_V4.format(dropped=12, rules=_reopen_only(_pair(3))), LISTED_V6.format(dropped=5), 0, "ipv4 counting rules unpaired"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3) + _reopen_only(_pair(3))), LISTED_V6.format(dropped=5), 0, "ipv4 reopen counted twice"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3, "2K")), LISTED_V6.format(dropped=5), 0, "ipv4 reopen counter unread"),
+    (LISTED_V4.format(dropped=12, rules=_pair(3, "-2")), LISTED_V6.format(dropped=5), 0, "ipv4 reopen counter unread"),
+    # Two counters of 19 digits could overflow the shell's addition, so a counter that long is not read.
+    (LISTED_V4.format(dropped=12, rules=_pair(1, "9" * 19)), LISTED_V6.format(dropped=5), 0, "ipv4 reopen counter unread"),
+    (LISTED_V4.format(dropped=12, rules=_pair("9" * 19)), LISTED_V6.format(dropped=5), 0, "ipv4 counter unread"),
+    # B2c (the hand-mutant record, G15): the policy line is read once; a second one is not read over the first.
+    (LISTED_V4.format(dropped=12, rules=_pair(3)) + "Chain OUTPUT (policy DROP 99 packets, 0 bytes)\n", LISTED_V6.format(dropped=5), 0,
+     "ipv4 policy unread"),
+    # B2c (G25): only a rule with the SYN flags is the reopen rule; one in ESTABLISHED state without them is not.
+    (LISTED_V4.format(dropped=12, rules=_pair(3, 2).replace(" flags:0x17/0x02 ", " ")), LISTED_V6.format(dropped=5), 0,
+     "ipv4 counting rules unpaired"),
+], ids=["listing-failed", "no-rule", "twice", "both-families", "suffix", "negative", "empty-policy", "accept-policy", "word-policy",
+        "empty-listing", "no-reopen", "reopen-alone", "reopen-twice", "reopen-suffix", "reopen-negative", "reopen-huge",
+        "huge", "two-policy-lines", "reopen-without-syn"])
+def test_guard_sh_counts_never_reads_a_count_it_cannot_read_as_zero(tmp_path, v4, v6, code, why):
+    # A listing that fails, a counter or policy count that is not a whole number, or a guard holding no counting rule,
+    # or more than one, prints no line on standard output and exits 1 with one fixed line, so no reader takes it as 0.
+    proc = _counts(tmp_path, v4, v6, code)
+    assert proc.returncode == 1 and proc.stdout == ""
+    assert proc.stderr.splitlines()[-1] == f"guard_counts_unread: {why}"
+
+
+def _folder_of(tmp_path: Path, *names: str) -> Path:
+    folder = tmp_path / "cwd"
+    folder.mkdir()
+    for name in names:
+        (folder / name).write_text("")
+    return folder
+
+
+# B2c (the hand-mutant record, G6): `counts` splits each listed line with globbing off, so a * column stays a word
+# whatever folder it runs in. With globbing on, a file named lo would turn the * columns of an address guard's accept
+# into lo, and that guard, its counting pair gone, would read as a resolve guard that let nothing out.
+def test_guard_sh_counts_reads_no_zero_for_a_guard_with_no_counting_rule_in_a_folder_holding_lo(tmp_path):
+    v4 = FLUSHED.format(dropped=7) + BARE_ACCEPT
+    proc = _counts(tmp_path, v4, RESOLVE_V6.format(dropped=7, rules=""), cwd=_folder_of(tmp_path, "lo"))
+    assert (proc.returncode, proc.stdout) == (1, "")
+    assert proc.stderr.splitlines()[-1] == "guard_counts_unread: no counting rule"
+
+
+@pytest.mark.parametrize("names", [("lo",), ("127.0.0.11",), ("lo", "127.0.0.11")], ids=["lo", "resolver", "both"])
+def test_guard_sh_counts_reads_the_same_lines_in_a_folder_holding_a_columns_words(tmp_path, names):
+    # With globbing on, a file named 127.0.0.11 would turn a resolve guard's drops into drops of Docker's resolver.
+    folder = _folder_of(tmp_path, *names)
+    resolve_dir, pair_dir = tmp_path / "resolve", tmp_path / "pair"
+    resolve_dir.mkdir()
+    pair_dir.mkdir()
+    resolve = _counts(resolve_dir, RESOLVE_V4.format(dropped=3, rules=""), RESOLVE_V6.format(dropped=1, rules=""), cwd=folder)
+    assert (resolve.returncode, resolve.stdout, resolve.stderr) == (0, "counts v4=0 v6=0 dropped4=3 dropped6=1\n", "")
+    pair = _counts(pair_dir, LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5), cwd=folder)
+    assert (pair.returncode, pair.stdout, pair.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5\n", "")
+
+
+def test_guard_sh_counts_reads_exact_counters_and_never_the_rounded_ones(tmp_path):
+    # B2c (the hand-mutant record's thin kill G10): without -x, iptables rounds a counter past 99999 to K or M. A
+    # stand-in that lists rounded counters unless it is asked for exact ones shows counts asks for exact ones.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    texts = {"iptables": (LISTED_V4.format(dropped=123456, rules=_pair(234567)), LISTED_V4.format(dropped="123K", rules=_pair("234K"))),
+             "ip6tables": (LISTED_V6.format(dropped=5), LISTED_V6.format(dropped=5))}
+    for name, (exact, rounded) in texts.items():
+        (tmp_path / f"{name}-exact.txt").write_text(exact)
+        (tmp_path / f"{name}-rounded.txt").write_text(rounded)
+        _script(bin_dir / name, f'case " $* " in *" -x "*) f="{tmp_path}/{name}-exact.txt" ;; *) f="{tmp_path}/{name}-rounded.txt" ;; esac\n'
+                                'while IFS= read -r line; do printf \'%s\\n\' "$line"; done < "$f"\n')
+    env = {"PATH": str(bin_dir), "KNIGHT_GUARD_READY": str(_ready_file(tmp_path))}
+    proc = subprocess.run(["/bin/sh", str(GUARD_SH), "counts"], env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=234567 v6=0 dropped4=123456 dropped6=5\n", "")
+
+
+# --- guard.counts reads `guard.sh counts` in a running guard, strictly, and never reads a failure as 0 -------
+# Each test below failed before the change: guard.counts did not exist.
+
+COUNTS_ARGS = ["exec", "knight-c1-1-guard", "/bin/sh", "/usr/local/bin/guard.sh", "counts"]
+
+
+class CountsExec:
+    """Answers the one docker exec guard.counts runs, and keeps it with the time limit it was given."""
+
+    def __init__(self, stdout="counts v4=3 v6=0 dropped4=12 dropped6=5\n", code=0, stderr="", raises=None):
+        self.stdout, self.code, self.stderr, self.raises = stdout, code, stderr, raises
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append((cmd, kwargs))
+        if self.raises is not None:
+            raise self.raises
+        return subprocess.CompletedProcess(cmd, self.code, self.stdout, self.stderr)
+
+
+def counting(monkeypatch, **kw) -> CountsExec:
+    f = CountsExec(**kw)
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(guard.subprocess, "run", f)
+    return f
+
+
+def test_guard_counts_reads_the_one_line_into_whole_numbers_with_one_bounded_exec(monkeypatch):
+    f = counting(monkeypatch)
+    found = guard.counts("knight-c1-1-guard", daemon=daemons.lanes())
+    assert found == guard.Counts(v4=3, v6=0, dropped4=12, dropped6=5)
+    assert all(type(getattr(found, k)) is int for k in ("v4", "v6", "dropped4", "dropped6"))
+    ((cmd, kwargs),) = f.calls
+    assert dockerargv.args(cmd) == COUNTS_ARGS
+    assert dockerargv.split(cmd)[0][1:] == ["--host", daemons.lanes().host]
+    assert kwargs["timeout"] == guard.COUNTS_SECONDS and 0 < guard.COUNTS_SECONDS <= guard.READY_SECONDS
+    with pytest.raises(AttributeError):
+        found.v4 = 0  # frozen: what was read stays what was read
+
+
+def test_guard_counts_takes_the_time_limit_its_caller_gives(monkeypatch):
+    f = counting(monkeypatch)
+    guard.counts("knight-c1-1-guard", daemon=daemons.lanes(), seconds=1.5)
+    ((_, kwargs),) = f.calls
+    assert kwargs["timeout"] == 1.5
+
+
+def test_guard_counts_reads_what_guard_sh_counts_prints(tmp_path, monkeypatch):
+    # The parser and the script agree on the line: the stand-in listing goes through the real guard.sh counts.
+    proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5))
+    counting(monkeypatch, stdout=proc.stdout)
+    assert guard.counts("knight-c1-1-guard", daemon=daemons.lanes()) == guard.Counts(v4=3, v6=0, dropped4=12, dropped6=5)
+
+
+@pytest.mark.parametrize("stdout", [
+    "",
+    "\n",
+    "counts v4=3 v6=0 dropped4=12\n",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5 v5=1\n",
+    "counts v4=3 v6=0 dropped6=5 dropped4=12\n",
+    "counts v4=3 v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=-3 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4= v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=3 v6=x dropped4=12 dropped6=5\n",
+    "counts v4=3.0 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=3K v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=03 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=+3 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=٣ v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=1" + "0" * 20 + " v6=0 dropped4=12 dropped6=5\n",
+    "counts  v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5 \n",
+    " counts v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "Counts v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5\r\n",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5\n\n",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5\ncounts v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "ready\ncounts v4=3 v6=0 dropped4=12 dropped6=5\n",
+    "counts v4=3 v6=0 dropped4=12 dropped6=5\n" + "x" * 300,
+], ids=["empty", "blank", "missing-key", "extra-key", "reordered", "repeated-key", "negative", "empty-field", "word",
+        "decimal", "suffix", "leading-zero", "plus", "other-script-digit", "past-64-bits", "double-space",
+        "trailing-space", "leading-space", "capital", "no-word", "no-newline", "carriage-return", "two-newlines",
+        "two-lines", "line-before", "long"])
+def test_guard_counts_refuses_a_line_it_cannot_read_and_never_reads_it_as_zero(monkeypatch, stdout):
+    counting(monkeypatch, stdout=stdout)
+    with pytest.raises(guard.GuardError) as exc:
+        guard.counts("knight-c1-1-guard", daemon=daemons.lanes())
+    assert str(exc.value).startswith(f"{guard.COUNTS_UNREAD} knight-c1-1-guard: guard.sh counts printed no line of the form ")
+
+
+@pytest.mark.parametrize(("kw", "why"), [
+    # The guard's own fixed words, or Docker's, are kept, cleaned, so a reader learns why the count is missing.
+    ({"code": 1, "stdout": "", "stderr": "guard_counts_unread: no counting rule\n"}, "guard_counts_unread: no counting rule"),
+    ({"code": 1, "stdout": "", "stderr": "guard_counts_unread: ipv4 counter unread\n"}, "guard_counts_unread: ipv4 counter unread"),
+    ({"code": 1, "stdout": "", "stderr": "Error response from daemon: No such container: knight-c1-1-guard\n"},
+     "Error response from daemon: No such container: knight-c1-1-guard"),
+    ({"code": 126, "stdout": "", "stderr": "line one\nlast \x1b[31mline\n"}, "last [31mline"),
+    # A line on standard output beside a failed exit is no count either.
+    ({"code": 1, "stdout": "counts v4=0 v6=0 dropped4=0 dropped6=0\n", "stderr": ""}, "docker exec exited with 1"),
+    ({"code": 137, "stdout": "", "stderr": ""}, "docker exec exited with 137"),
+    ({"raises": subprocess.TimeoutExpired(["docker"], 5)}, "docker exec did not finish in 5 seconds"),
+    ({"raises": OSError("no such file")}, "no such file"),
+], ids=["no-rule", "counter", "no-container", "control", "line-on-failure", "killed", "timeout", "oserror"])
+def test_a_counts_exec_that_fails_is_a_guard_error_in_the_daemons_words(monkeypatch, kw, why):
+    counting(monkeypatch, **kw)
+    with pytest.raises(guard.GuardError) as exc:
+        guard.counts("knight-c1-1-guard", daemon=daemons.lanes())
+    assert str(exc.value) == f"{guard.COUNTS_UNREAD} knight-c1-1-guard: {why}"
+
+
+def test_a_counts_read_with_no_docker_command_line_is_a_guard_error(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: None)
+    monkeypatch.setattr(guard.subprocess, "run", lambda *a, **k: pytest.fail("ran with no docker command line"))
+    with pytest.raises(guard.GuardError) as exc:
+        guard.counts("knight-c1-1-guard", daemon=daemons.lanes())
+    assert str(exc.value).startswith(f"{guard.COUNTS_UNREAD} knight-c1-1-guard: `docker` is not on PATH")
+
+
+@pytest.mark.parametrize("name", ["", "-x", "--privileged", "a b", "knight/guard", "g\n"])
+def test_guard_counts_runs_no_exec_for_a_name_that_is_not_a_container_name(monkeypatch, name):
+    # docker exec reads a word that starts with a dash as its own option, so only a container name reaches it.
+    f = counting(monkeypatch)
+    with pytest.raises(guard.GuardError, match="is not a container name"):
+        guard.counts(name, daemon=daemons.lanes())
+    assert f.calls == []

@@ -91,6 +91,19 @@ later gives IPv6 removes the network while no run uses it, and the next call
 creates it with both families. Knight reads the families a call may use from
 the network's subnets (container.Backend.egress_subnets), never from how it
 asked for them, so a network left IPv4 only gives no IPv6 call a path.
+
+Every address guard counts the connections it lets out, with a
+connmark-once pair right before each accept and a reopen rule beside it for
+a TCP connection opened again on the 5-tuple of one whose conntrack entry is
+still alive (guard/guard.sh), and `guard.sh counts` prints one line of those
+counters. counts reads that line with one
+bounded docker exec into a Counts of whole numbers, and raises GuardError on
+a failed exec or a line it cannot read whole, so a count it could not read is
+never taken for 0. Nothing calls it yet: the reconcile that compares the
+counts with what the call recorded is M3b B4 and B5. The counters say only
+how many connections the guard let out and how many packets its `DROP` policy
+took; whether a call's target answered is one fact on the call's record,
+which its lane's own check will set, and nothing here sets it.
 """
 
 from __future__ import annotations
@@ -103,6 +116,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -134,6 +148,17 @@ SOURCE_UNREAD = "the guard's own address could not be read"
 # How long a halt's guard drops may take on one daemon before its kill goes ahead, and how many run at once.
 DROP_SECONDS = 5.0
 DROP_WORKERS = 16
+# How long one `guard.sh counts` may take inside a running guard, and the start of every reason counts gives for a
+# count it could not read. The line is `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n>` and a newline, each <n> a whole
+# number in ASCII digits with no leading zero and at most 20 digits, which holds every 64-bit counter. Its longest form
+# is COUNTS_MAX characters; a longer answer is refused after the read, before it is parsed.
+COUNTS_SECONDS = 5
+COUNTS_UNREAD = "cannot read the connection counts of egress guard"
+_WHOLE = "(0|[1-9][0-9]{0,19})"
+COUNTS_LINE = re.compile(f"counts v4={_WHOLE} v6={_WHOLE} dropped4={_WHOLE} dropped6={_WHOLE}\n")
+COUNTS_MAX = len("counts v4= v6= dropped4= dropped6=\n") + 4 * 20
+# A name Docker gives a container: docker exec reads a word that starts with a dash as one of its own options.
+CONTAINER_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 
 
 class GuardError(Exception):
@@ -514,6 +539,49 @@ def source_address(name: str, network: str, toward: str, *, daemon: daemons.Daem
     return str(found)
 
 
+@dataclass(frozen=True)
+class Counts:
+    """What `guard.sh counts` read in one guard, each a whole number.
+
+    v4 and v6 are the connections the guard let out in each family, the packet counters of its counting pair's first rule
+    and of its reopen rule added, 0 in the family it opens no address in. A resolve guard opens no address and holds no counting rule, so
+    guard.sh counts reads 0 in both families for its rule set alone; any other guard with no counting rule is unread. dropped4 and dropped6 are the packets each family's `OUTPUT` `DROP` policy took.
+    """
+
+    v4: int
+    v6: int
+    dropped4: int
+    dropped6: int
+
+
+def counts(name: str, *, daemon: daemons.Daemon, seconds: float = COUNTS_SECONDS) -> Counts:
+    """The guard `name`'s counts, read with one `guard.sh counts` by docker exec bounded by `seconds` (COUNTS_SECONDS).
+
+    It starts, stops and changes nothing: guard.sh counts only lists the firewall's counters. The one line it prints
+    must match COUNTS_LINE whole, a trailing newline included, or it is refused. A name that is not a container name,
+    a docker command line that cannot be found or run, an exec that does not finish in time or exits other than 0, and
+    a line that is missing, malformed, or carries a missing, extra, negative or non-numeric field each raise GuardError
+    in COUNTS_UNREAD's words, with the last line the guard or the daemon wrote on standard error, cleaned, when the
+    exec failed. No failure is ever read as a count of 0.
+    """
+    what = f"{COUNTS_UNREAD} {name}"
+    if not CONTAINER_NAME.fullmatch(name):
+        raise GuardError(f"{COUNTS_UNREAD}: {name!r} is not a container name")
+    try:
+        argv = daemon.argv("exec", name, "/bin/sh", "/usr/local/bin/guard.sh", "counts")
+    except daemons.DaemonError as exc:
+        raise GuardError(f"{what}: {exc}") from exc
+    proc = _docker(argv, daemon.env(), what, "docker exec", seconds)
+    if proc.returncode != 0:
+        lines = (proc.stderr or "").strip().splitlines()
+        raise GuardError(f"{what}: {parse.clean(lines[-1] if lines else '') or f'docker exec exited with {proc.returncode}'}")
+    found = COUNTS_LINE.fullmatch(proc.stdout) if len(proc.stdout) <= COUNTS_MAX else None
+    if found is None:
+        raise GuardError(f"{what}: guard.sh counts printed no line of the form `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n>`")
+    v4, v6, dropped4, dropped6 = (int(n) for n in found.groups())
+    return Counts(v4=v4, v6=v6, dropped4=dropped4, dropped6=dropped6)
+
+
 def _internal(network: str, *, daemon: daemons.Daemon, seconds: float = START_SECONDS) -> None:
     """Refuse unless the daemon says `network` is internal, the one kind where its resolver forwards nothing from the host.
 
@@ -533,7 +601,7 @@ def _docker(argv: list[str], env: dict[str, str], what: str, command: str, secon
     """Run one docker command of a guard within `seconds`; a hang or a command line that cannot run is a GuardError.
 
     Every docker command of a guard's start and removal comes here: the run, the readiness checks, the networks it
-    needs and the `rm -f`. The docker ps that checks a failed `rm -f`, and a halt's guard drop, go through
+    needs and the `rm -f`; so does the docker exec of a counts read. The docker ps that checks a failed `rm -f`, and a halt's guard drop, go through
     daemons.running and daemons.failure, bounded there.
     A GuardError before the tool starts is turned into a refusal with a record. One from an `rm -f` after it that
     docker ps does not show gone (stop) is turned by Docker.run into container.UnstoppedError, a failure on the

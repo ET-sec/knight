@@ -35,20 +35,136 @@
 # error RELATED only when the header it carries matches a flow the guard
 # tracks. Router solicitation,
 # router advertisement and redirects meet the DROP policy. A kernel without
-# the rt, u32, hl or owner match fails a rule under set -eu, before the ready
-# file.
+# the rt, u32 or hl match fails a rule under set -eu, before the ready file.
+# One without the connmark or conntrack match, or a brokered guard's kernel
+# without the owner match, fails a counting rule first, so the guard prints
+# `guard_uncounted: <family> refused` and exits 4, before the ready file.
 # guard.sh ready: exec'd by the harness while the guard starts; exits 0 once
 # the ready file exists, so every rule is in place, and 1 before. Knight reads
 # only that exit code, never the guard's output or its container log. The
 # file sits on the guard's own /run tmpfs, which the tool, sharing
 # only the guard's network namespace, cannot reach. Knight never sets
 # KNIGHT_GUARD_READY; only the repository's tests point it elsewhere.
+# Every address guard counts the connections it lets out. Right before the
+# OUTPUT accept to its address, with that accept's own match, it sets a
+# connmark-once pair: a rule with no target matching -m connmark --mark
+# 0x0/0x1, whose packet counter counts each new conntrack entry, then the same
+# match with -j CONNMARK --set-xmark 0x1/0x1, so every later packet of that
+# entry, a first packet sent again included, passes the first rule uncounted.
+# A TCP connection opened again on the 5-tuple of one whose entry is still
+# alive, as after a reset from the target, gets no entry of its own: its SYN
+# passes as ESTABLISHED with the mark already set. So a reopen rule after the
+# pair, with the same match and no target, counts a TCP SYN that conntrack
+# calls ESTABLISHED, a state an entry reaches only once it has seen a reply;
+# a first SYN sent again is still NEW and passes it uncounted. A family's
+# connection count is the pair's counter plus the reopen rule's. It can read
+# high only for a SYN sent again after its SYN/ACK reached conntrack, never
+# low. The pair uses bit 0x1 of the connection mark, and no other rule in the
+# guard's namespace reads or sets a mark. All three rules fall through, so no
+# verdict changes, and a packet the accept would not let out is never counted.
+# No other rule counts the TCP SYN flag, and none counts conntrack's NEW
+# state: both read 2 for one connection whose first packet was sent again. A
+# guard opened to an address with no port counts each entry to it, of any
+# protocol, and each TCP connection opened again; a UDP or other flow that
+# reuses a 5-tuple while its entry is alive is that same entry, counted once.
+# A resolve guard opens no address and sets none of these rules.
+# Before the ready file the guard checks its three counting rules with -C. A
+# rule refused when set, or missing at the check, prints the line
+# `guard_uncounted: <family> refused` or `guard_uncounted: <family> missing`
+# (family ipv4 or ipv6) to stderr and exits 4, so the guard never reports
+# ready and no call runs uncounted.
+# guard.sh counts: read only; it lists each family's OUTPUT chain with exact
+# counters and sets, checks and zeroes nothing. It prints one line,
+# `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n>`: each family's connection
+# count, the packet counters of its pair's first rule and of its reopen rule
+# added, 0 for the family the guard opens no address in, and the packets each
+# family's OUTPUT DROP policy took. Each is a whole number. A resolve guard
+# holds no pair by design, so when each family's OUTPUT chain holds only drops
+# to every address and one loopback accept, its rule set, both counts read 0.
+# When it cannot read one, or any other guard holds no pair, or the guard
+# holds a pair in each family, more than one in a family, or a pair without
+# exactly one reopen rule beside it, it prints nothing on stdout, one line
+# starting `guard_counts_unread:` on stderr, and exits 1.
 set -eu
 READY="${KNIGHT_GUARD_READY:-/run/knight-ready}"
 if [ "${1:-}" = "ready" ]; then
   # Written out so that the exit status is the test's alone, whatever set -e does.
   if [ -f "$READY" ]; then exit 0; fi
   exit 1
+fi
+unread() {
+  echo "guard_counts_unread: $*" >&2; exit 1
+}
+whole() {
+  case "$1" in "" | *[!0-9]*) return 1 ;; esac
+}
+# A counter the shell can add to another without overflow: a whole number of at most 18 digits.
+counter() {
+  whole "$1" && case "$1" in ???????????????????*) return 1 ;; esac
+}
+if [ "${1:-}" = "counts" ]; then
+  set -f
+  ifs="$IFS" rules=0 bare=0
+  for family in ipv4 ipv6; do
+    if [ "$family" = ipv4 ]; then t=iptables; else t=ip6tables; fi
+    listing=$($t -L OUTPUT -n -v -x) || unread "$family listing failed"
+    policy="" conns=0 seen=0 again=0 reopened=0 loops=0 others=0
+    IFS='
+'
+    for line in $listing; do
+      IFS=' '
+      # Unquoted, under set -f, so the words split on spaces and a * column stays a word.
+      set -- $line
+      case "$*" in
+        "Chain OUTPUT "*)
+          # Chain OUTPUT (policy DROP <packets> packets, <bytes> bytes), once.
+          if [ -n "$policy" ] || [ "$#" != 8 ] || [ "$2:$3:$4:$6:$8" != "OUTPUT:(policy:DROP:packets,:bytes)" ] || ! whole "$5"; then
+            unread "$family policy unread"
+          fi
+          policy="$5"
+          ;;
+        *" connmark match 0x0/0x1")
+          seen=$((seen + 1))
+          if [ "$seen" -gt 1 ]; then unread "$family counted twice"; fi
+          if ! counter "$1"; then unread "$family counter unread"; fi
+          conns="$1"
+          ;;
+        # The reopen rule: --syn lists as flags:0x17/0x02, its state last.
+        *" flags:0x17/0x02 "*"ctstate ESTABLISHED")
+          again=$((again + 1))
+          if [ "$again" -gt 1 ]; then unread "$family reopen counted twice"; fi
+          if ! counter "$1"; then unread "$family reopen counter unread"; fi
+          reopened="$1"
+          ;;
+        "pkts bytes target "*) ;;
+        *)
+          # Every other rule: a resolve guard holds only drops to every address and one loopback accept.
+          case "${3:-}: $* " in
+            DROP:*" 127.0.0.11 "*) others=$((others + 1)) ;;
+            DROP:*) ;;
+            ACCEPT:*" lo "*) loops=$((loops + 1)) ;;
+            *) others=$((others + 1)) ;;
+          esac
+          ;;
+      esac
+    done
+    IFS="$ifs"
+    if [ -z "$policy" ]; then unread "$family policy unread"; fi
+    if [ "$seen" != "$again" ]; then unread "$family counting rules unpaired"; fi
+    conns=$((conns + reopened))
+    rules=$((rules + seen))
+    if [ "$seen:$loops:$others" = 0:1:0 ]; then bare=$((bare + 1)); fi
+    if [ "$family" = ipv4 ]; then v4="$conns" dropped4="$policy"; else v6="$conns" dropped6="$policy"; fi
+  done
+  if [ "$rules" = 0 ] && [ "$bare" = 2 ]; then
+    # A resolve guard's rule set in both families: it opens no address, so it let no connection out.
+    echo "counts v4=0 v6=0 dropped4=$dropped4 dropped6=$dropped6"
+    exit 0
+  fi
+  if [ "$rules" = 0 ]; then unread "no counting rule"; fi
+  if [ "$rules" != 1 ]; then unread "counting rules in both families"; fi
+  echo "counts v4=$v4 v6=$v6 dropped4=$dropped4 dropped6=$dropped6"
+  exit 0
 fi
 drop_all() {
   for t in iptables ip6tables; do
@@ -288,10 +404,25 @@ for t in iptables ip6tables; do
   $t -A OUTPUT -o lo -j ACCEPT
   $t -A INPUT -i lo -j ACCEPT
 done
+# count -A|-C MATCH...: set, or check, the connmark-once pair and the reopen
+# rule for MATCH in family $t, the words of the accept they stand before; or
+# say which family would run uncounted and exit 4, before the ready file. The
+# reopen rule is TCP's alone, so a MATCH with no protocol gains -p tcp.
+count() {
+  action="$1"; shift
+  if [ "$action" = -A ]; then why=refused; else why=missing; fi
+  case " $* " in *" -p tcp "*) tcp="" ;; *) tcp="-p tcp" ;; esac
+  # $tcp unquoted: no word when empty, two when set.
+  if ! $t "$action" OUTPUT "$@" -m connmark --mark 0x0/0x1 ||
+    ! $t "$action" OUTPUT "$@" -m connmark --mark 0x0/0x1 -j CONNMARK --set-xmark 0x1/0x1 ||
+    ! $t "$action" OUTPUT "$@" $tcp --syn -m conntrack --ctstate ESTABLISHED; then
+    echo "guard_uncounted: $family $why" >&2; exit 4
+  fi
+}
 if [ "$mode" = address ]; then
   case "$addr" in
     *:*)
-      t=ip6tables proto=ipv6-icmp flag=--icmpv6-type mtu=packet-too-big
+      t=ip6tables proto=ipv6-icmp flag=--icmpv6-type mtu=packet-too-big family=ipv6
       errors="destination-unreachable time-exceeded parameter-problem"
       # Neighbour solicitation and advertisement go to and come from the
       # neighbour and its solicited-node multicast address, so they name no
@@ -303,7 +434,7 @@ if [ "$mode" = address ]; then
       done
       ;;
     *)
-      t=iptables proto=icmp flag=--icmp-type mtu=fragmentation-needed
+      t=iptables proto=icmp flag=--icmp-type mtu=fragmentation-needed family=ipv4
       errors="destination-unreachable time-exceeded parameter-problem"
       ;;
   esac
@@ -313,12 +444,20 @@ if [ "$mode" = address ]; then
     # only on OUTPUT, where the socket that sends a packet is known; the
     # answers come back on the ESTABLISHED rule, to the broker's
     # connections only, since no other socket here could open one.
+    # The positional words hold each accept's match from here on, for its
+    # counting rules now and for the check before the ready file.
+    set -- -d "$addr" -p tcp --dport "$port" -m owner --uid-owner "$owner"
+    count -A "$@"
     $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -m owner --uid-owner "$owner" -j ACCEPT
     $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   elif [ -n "$port" ]; then
+    set -- -d "$addr" -p tcp --dport "$port"
+    count -A "$@"
     $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
     $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   else
+    set -- -d "$addr"
+    count -A "$@"
     $t -A OUTPUT -d "$addr" -j ACCEPT
     $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   fi
@@ -329,6 +468,10 @@ if [ "$mode" = address ]; then
   # cannot pass the packet, so it names no source, and RELATED keeps it to an
   # error about a flow the guard tracks. Every other error stays on -s.
   $t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT
+fi
+if [ "$mode" = address ]; then
+  # Every counting rule is in place, or the guard never says ready.
+  count -C "$@"
 fi
 # After the last rule in every mode, so the probe says ready only once the firewall is whole.
 : > "$READY"
