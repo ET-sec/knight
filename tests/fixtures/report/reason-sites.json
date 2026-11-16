@@ -1,0 +1,848 @@
+[
+ {
+  "exception": "AuthorizationError",
+  "function": "_agreeing_txt",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "name",
+   "u",
+   "a"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_agreeing_txt",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "name",
+   "u",
+   "shown(a)"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_attestation",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "entry",
+   "att.get('owner')",
+   "', '.join(names) or 'no owner'",
+   "platform",
+   "OWNER_MIN_LENGTH"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_attestation",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "entry",
+   "shown"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_attestation",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "entry",
+   "widest",
+   "net.version"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_attestation",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "entry"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_attested",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "entry"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_attested",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "exc",
+   "REVERSE_CHECKED",
+   "refused"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_config",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path",
+   "exc"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_local",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "argv[0]",
+   "HOST_PATH"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_local",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "shown",
+   "exc"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_local",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "shown",
+   "proc.returncode",
+   "proc.stderr.strip()[:200]"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_owner_file",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "shown",
+   "FILE_LIMIT"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_owner_file",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "shown",
+   "status"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_owner_file",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "shown",
+   "why"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_owner_record",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "name",
+   "why"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_owner_record",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "where"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_rdap_base",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "address"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_record_or_file",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "exc",
+   "RECORD_CHECKED",
+   "record"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_reverse_zone",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "entry",
+   "widest"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "_served",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "host",
+   "address"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "candidates",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "domain"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "host_ipv6_route",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "system"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "host_networks",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "system"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "rdap_owner",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "url",
+   "status"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "rdap_owner",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "url"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "recheck_minutes",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path",
+   "RECHECK_MINUTES_MIN",
+   "RECHECK_MINUTES_MAX",
+   "value"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "resolvers",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path",
+   "MIN_RESOLVERS",
+   "len(hosts)"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "resolvers",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path",
+   "r",
+   "', '.join(shipped)"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "resolvers",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path",
+   "r"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "resolvers",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path"
+  ]
+ },
+ {
+  "exception": "AuthorizationError",
+  "function": "suffixes",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "str(path)",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "__init__",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(rrset.name)",
+   "_shown(zone)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "__init__",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(rrset.name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "__init__",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(rrset.name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "__init__",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(zone)",
+   "self.iterations",
+   "NSEC3_MAX_ITERATIONS"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "__init__",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(zone)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "__init__",
+  "module": "src/knight/doh.py",
+  "values": [
+   "self.algorithm"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "n",
+   "_shown(signer)",
+   "tag",
+   "MAX_KEYS_PER_TAG"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "', '.join(sorted(_shown(b) for b in bad))",
+   "_shown(signer)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "MAX_VERIFICATIONS"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "_shown(signer)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_check",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "len(sigs)",
+   "MAX_SIGNATURES"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_cut",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_cut",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_cut",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_denials",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "_shown(zone)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_denials",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(rrset.name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_digested",
+  "module": "src/knight/doh.py",
+  "values": [
+   "n",
+   "_shown(zone)",
+   "tag",
+   "MAX_KEYS_PER_TAG"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_hold",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "dns.rdatatype.to_text(alias)",
+   "dns.rdatatype.to_text(data)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(WILD.concatenate(encloser))"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(WILD.concatenate(encloser))"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(closer)",
+   "_shown(zone)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(zone)",
+   "shown",
+   "kind"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(zone)",
+   "shown",
+   "kind"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(zone)",
+   "shown"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "_shown(zone)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_negative",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_no_alias",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "dns.rdatatype.to_text(rrset.rdtype)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_no_ds",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(zone)",
+   "_shown(child)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_not_a_delegation",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_not_below_a_cut",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "_shown(owner)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_not_wild",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "exc.reason"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "limit"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "type(exc).__name__",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_step",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(child)",
+   "len(usable)",
+   "MAX_DS"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_step",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(child)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "_step",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(child)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "addresses",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "MAX_ALIASES"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "addresses",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(name)",
+   "_shown(target)"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "addresses",
+  "module": "src/knight/doh.py",
+  "values": [
+   "_shown(target)",
+   "_shown(current)",
+   "why"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "ask",
+  "module": "src/knight/doh.py",
+  "values": [
+   "resolver",
+   "dns.rcode.to_text(answer.rcode())",
+   "shown"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "ask",
+  "module": "src/knight/doh.py",
+  "values": [
+   "resolver",
+   "shown",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "ask",
+  "module": "src/knight/doh.py",
+  "values": [
+   "resolver",
+   "shown"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "https",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "https_at",
+  "module": "src/knight/doh.py",
+  "values": [
+   "address"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "https_at",
+  "module": "src/knight/doh.py",
+  "values": [
+   "name"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "https_at",
+  "module": "src/knight/doh.py",
+  "values": [
+   "path"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "load_anchors",
+  "module": "src/knight/doh.py",
+  "values": [
+   "path",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "load_anchors",
+  "module": "src/knight/doh.py",
+  "values": [
+   "path",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsError",
+  "function": "load_anchors",
+  "module": "src/knight/doh.py",
+  "values": [
+   "path"
+  ]
+ },
+ {
+  "exception": "DnsTransportError",
+  "function": "_bounded",
+  "module": "src/knight/doh.py",
+  "values": [
+   "shown",
+   "DEADLINE_SECONDS"
+  ]
+ },
+ {
+  "exception": "DnsTransportError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsTransportError",
+  "function": "_request",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url",
+   "exc"
+  ]
+ },
+ {
+  "exception": "DnsTransportError",
+  "function": "ask",
+  "module": "src/knight/doh.py",
+  "values": [
+   "resolver",
+   "status",
+   "shown"
+  ]
+ },
+ {
+  "exception": "PinnedFileError",
+  "function": "shipped_resolvers",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "path"
+  ]
+ },
+ {
+  "exception": "PinnedFileError",
+  "function": "shipped_resolvers",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "str(path)",
+   "exc"
+  ]
+ },
+ {
+  "exception": "ProofUnknown",
+  "function": "_agreeing_txt",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "name",
+   "u",
+   "a"
+  ]
+ },
+ {
+  "exception": "ProofUnknown",
+  "function": "_record_or_file",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "exc",
+   "RECORD_CHECKED",
+   "record"
+  ]
+ },
+ {
+  "exception": "ValueError",
+  "function": "addresses",
+  "module": "src/knight/doh.py",
+  "values": [
+   "dns.rdatatype.to_text(rdtype)"
+  ]
+ },
+ {
+  "exception": "_OverBudget",
+  "function": "check",
+  "module": "src/knight/authorize.py",
+  "values": [
+   "target",
+   "RESOLVE_SECONDS"
+  ]
+ }
+]

@@ -272,7 +272,15 @@ HOST_SECONDS = 10
 
 
 class AuthorizationError(Exception):
-    """The owner's proof cannot be checked, or no longer holds."""
+    """The owner's proof cannot be checked, or no longer holds.
+
+    `outside` names the values from outside Knight that the message quotes, such as the names and blocks a registry
+    answered, by kind ("names", "blocks"). Prover.check keeps them in the proof's `outside` field beside its reason,
+    and the report's sanitized tier learns them from there (report.OWNER_SIDE), since a reason is free text."""
+
+    def __init__(self, message: str = "", outside: dict[str, list[str]] | None = None) -> None:
+        super().__init__(message)
+        self.outside = {kind: list(values) for kind, values in (outside or {}).items() if values}
 
 
 class PinnedFileError(AuthorizationError):
@@ -979,6 +987,8 @@ class Prover:
             "reason": f"{PROOF_STALE}: it could not be checked again by {self._stale_at(scope, checked).strftime(STAMP)}, the last answer that held "
                       f"({checked.strftime(STAMP)}) plus recheck_minutes plus one renewal (decision 0014): {result.get('reason')}",
             "checked_at": result.get("checked_at"),
+            # The wrapped reason quotes what the last one quoted.
+            **({"outside": result["outside"]} if result.get("outside") else {}),
         }
 
     def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool, why: str | None = None) -> None:
@@ -994,7 +1004,8 @@ class Prover:
                 self.on_revoke(why)
         killed = audit.stop_containers(engagement)
         # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
-        audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None,
+        audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), **({"outside": result["outside"]} if result.get("outside") else {}),
+                                                           "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None,
                                                            **({"cause": PROOF_STALE} if stale else {}),
                                                            **({"failure_class": failure.INFRA_FATAL} if result.get("failure_class") == failure.INFRA_FATAL else {})})
 
@@ -1310,7 +1321,9 @@ class Prover:
             # Knight's own data changed (threat T-102): no owner refused, and no retry mends it.
             result = {"verified": False, "method": method, "failure_class": failure.INFRA_FATAL, "reason": f"{PINNED_CHANGED}: {exc}"}
         except (AuthorizationError, doh.DnsError) as exc:
-            result = {"verified": False, "method": method, "reason": str(exc)}
+            # The outside values the reason quotes go beside it, so the report's sanitized tier can learn them.
+            outside = getattr(exc, "outside", None)
+            result = {"verified": False, "method": method, "reason": str(exc), **({"outside": outside} if outside else {})}
         except Exception as exc:  # noqa: BLE001 - fail closed: any other failure is a failed proof, with its reason
             result = {"verified": False, "method": method, "reason": f"{type(exc).__name__}: {exc}"}
         result["checked_at"] = now.strftime(STAMP)
@@ -1572,7 +1585,7 @@ class Prover:
             if not refused:
                 raise
             # A registry that cannot be reached is no reason to wait: the reverse zone, which decides, said no.
-            raise AuthorizationError(f"{exc}. {REVERSE_CHECKED}{refused}") from exc
+            raise AuthorizationError(f"{exc}. {REVERSE_CHECKED}{refused}", outside=exc.outside) from exc
 
     def _attestation(self, entry: str, net: ipaddress.IPv4Network | ipaddress.IPv6Network, att: dict[str, Any], lookups: list[dict[str, Any]], refused: str) -> dict[str, Any]:
         """The operator's attestation of `entry`: alone for an attest-only range, and supporting evidence for a public one."""
@@ -1588,13 +1601,15 @@ class Prover:
         owner = rdap_owner(self._fetcher(), str(net.network_address), lookups)
         if not any(net.version == block.version and net.subnet_of(block) for block in owner["blocks"]):
             shown = ", ".join(str(b) for b in owner["blocks"]) or "no address range"
-            raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({shown})")
+            raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({shown})",
+                                     outside={"blocks": [str(b) for b in owner["blocks"]]})
         # The network's name and its registrant's, never handles or contacts, which are boilerplate or someone else.
         names = [n for n in (owner.get("name"), *owner.get("entities", [])) if n]
         if not owner_matches(str(att.get("owner", "")), names):
             # A site on a hosting platform shows here: the registry names the platform, never its customer.
             platform = "; if that is a platform the client's host runs on, testing it needs that platform's permission. Otherwise give" if names else "; give"
-            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}{platform} the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters")
+            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}{platform} the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters",
+                                     outside={"names": [str(n) for n in names]})
         # The registry agrees with the operator, and that still proves nothing about a public range: anyone can name
         # a provider's block and its owner. It is kept as supporting evidence; the address needs its own proof.
         supporting = {"name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}

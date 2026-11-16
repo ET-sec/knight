@@ -1,0 +1,412 @@
+"""The canary: no value a target, a tool or a registry wrote reaches the sanitized tier.
+
+tests/canary.py builds one engagement in which every such value is a unique marker, walks everything `report.build`
+was handed, quotes every marker into the free text channels a value only a record holds can reach the tier by, and
+renders both tiers. These tests judge every marker the canary issued, in awkward shapes too; check
+that every entry kind and finding field the report can read is planted, that
+every leaf the report read is a marker or Knight's vocabulary and that vocabulary's width is pinned,
+that the full tier never reads the hidden list and no writer serialises it; and that every lane source
+and parser has a canary record. Every case holds; the canary once showed five holes, and each is closed.
+
+The canary is built once per test process, inside the first test that asks for it, and every test reads that one
+build: its own home, keys and chain stay that test's, and what the others read is plain data.
+"""
+
+import ast
+import collections
+import dataclasses
+import hashlib
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+
+import canary
+from knight import findings, parsers, run
+from test_report import keys  # noqa: F401 - a fixture
+from test_run import home  # noqa: F401 - a fixture
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILT: dict[str, canary.Canary] = {}
+
+
+@pytest.fixture
+def made(home, tmp_path, keys, monkeypatch):
+    if "quoted" not in BUILT:
+        BUILT["quoted"] = canary.build(tmp_path, keys, monkeypatch)
+    return BUILT["quoted"]
+
+
+# Each source of the ledger outside the awkward shapes: a case of its own.
+SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
+           "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
+           "rdap_url", "attested_owner")
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_no_target_side_marker_reaches_the_sanitized_tier(made, source):
+    issued = [i for i in made.ledger.issued.values() if i.cls == "S" and i.source == source]
+    assert issued, f"the canary issued no value of source {source}"
+    assert canary.judge(made, issued) == []
+
+
+def test_every_ledger_source_is_a_case(made):
+    sources = {i.source for i in made.ledger.issued.values() if i.cls == "S" and not i.source.startswith("awkward_") or i.source.startswith("awkward_other")}
+    assert sources == set(SOURCES)
+
+
+@pytest.mark.parametrize("source", ["zap_path", "channel_path", "awkward_other_path", "crawl", "rdap_url"])
+def test_a_path_marker_without_its_leading_slash_is_not_in_the_sanitized_tier(made, source):
+    # The dispatcher's addendum: the ledger holds each path marker with and without its leading slash, and the walk
+    # fails if either form reaches the sanitized copy.
+    issued = [i for i in made.ledger.issued.values() if i.source == source and i.value.startswith("/") and i.value not in made.ledger.dropped]
+    assert issued and all(i.value[1:] in i.written() for i in issued)
+    assert canary.judge(made, issued, slashless=True) == []
+
+
+@pytest.mark.parametrize("kind,shape", [(k, s) for k in canary.AWKWARD_KINDS for s in canary.AWKWARD_SHAPES])
+def test_awkward_markers_per_kind(made, kind, shape):
+    # One value per kind in each awkward shape, quoted into the same channels. A three
+    # letter value that is not a path or a parameter name is excused by the short value rule (LIMITATIONS), and the
+    # judge says so; a parameter name is learned at any length, so it is judged.
+    issued = [i for i in made.ledger.issued.values() if i.source == f"awkward_{kind}_{shape}"]
+    assert issued
+    if shape == "three" and kind not in ("path", "param"):
+        assert all(i.excuse == canary.SHORT for i in issued)
+    if shape == "prefix":
+        # The shorter value stands whole inside the longer one, and the tail is judged.
+        shorter, longer = (i.value for i in issued)
+        assert longer.startswith(shorter + "/") and len(canary.cores(longer)) == 2
+    assert canary.judge(made, issued) == []
+
+
+def test_every_issued_marker_is_met_by_the_walk_or_dropped_by_its_parser(made):
+    # Condition 1, first half: the ledger is what is judged, so a value the walk never met is a failure naming its
+    # source, never a value quietly left out.
+    met = {cls: "\n".join(leaf for _r, _a, leaf in walked).lower() for cls, walked in (("S", made.walked), ("O", made.read), ("T", made.read))}
+    unmet = [canary.named(i, made.ledger) for i in made.ledger.issued.values() if canary.core(i.value) not in met[i.cls] and i.value not in made.ledger.dropped]
+    assert unmet == []
+    assert made.ledger.dropped, "every parser kept every marker, so the dropped bucket is never exercised"
+
+
+def test_every_issued_marker_is_judged(made):
+    # Every value the canary issued ends in exactly one bucket: an S value in the full tier and held out of
+    # the sanitized one, an O or T value in both, a value its parser dropped in neither, or a named excuse.
+    assert canary.judge(made, list(made.ledger.issued.values())) == []
+
+
+def test_a_planted_marker_the_walk_never_met_fails(made):
+    # Condition 1: a reader the spies do not wrap leaves its values planted and never met, and the judge names them.
+    unspied = dataclasses.replace(made, walked=[w for w in made.walked if w[0] != "records.Reader.vouched_osint"])
+    osint = made.ledger.of("osint")
+    said = canary.judge(unspied, osint)
+    assert len([p for p in said if "the walk never met it" in p]) == len(osint)
+    # And a value issued into a field no reader hands build is never met either.
+    ledger = canary.Ledger()
+    ledger.issued, ledger.count = dict(made.ledger.issued), made.ledger.count
+    planted = ledger.issue("S", "osint", "text")
+    said = canary.judge(dataclasses.replace(made, ledger=ledger), [ledger.issued[planted]])
+    assert said and "the walk never met it" in said[0] and planted not in said[0]
+
+
+def test_the_canary_tiers_lint(made):
+    assert made.lint == {"full": [], "sanitized": []}
+
+
+def test_the_bound_has_room_over_the_canary(made):
+    # The canary is the largest engagement in this repository, and the token table's bound
+    # stands five times over what its sanitized tier needs.
+    report = importlib.import_module("knight.report")
+    assert made.table * 5 <= report.TABLE_MAX
+
+
+def test_the_full_tier_never_reads_hidden(made):
+    assert made.full == made.full_without_hidden
+    assert made.clean_hidden == 0
+
+
+# --- every leaf is a marker or Knight's vocabulary, and the vocabulary's width is pinned ------------------
+
+# The excused leaves: how many, and the SHA-256 of their sorted list. A new excused word changes both, and its commit
+# says why it is Knight's. X-sanitized fix round, candidate 1: 'outside', 'names' and 'blocks' are the keys of the
+# field a failed proof keeps the values its reason quotes in (authorize.AuthorizationError.outside), Knight's own.
+EXCUSED_COUNT = 332
+EXCUSED_SHA256 = "c7964110b1ba0683b2e975afb9f38aa5c17298944f9d789227ea42aa2250a067"
+
+
+# Every issued value judged by a named excuse instead of its class's rule, as
+# its class, source, shape and the excuse's name in canary.EXCUSES: how many, and the SHA-256 of their
+# sorted list. A new excuse, or a named one used at a new site, changes both, and its commit says why.
+# X-sanitized fix round: 7 -> 5, the ZAP title excuse (deviation 2, option (ii)) and the short parameter name's
+# (candidate 8) are gone.
+EXCUSES_COUNT = 5
+EXCUSES_SHA256 = "e4f25f47975f51525b2cd75d9fd2247874eee4e385a004460a67f9b743ad1055"
+# The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
+# fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
+# judged, so a new one changes these counts, and its commit says why.
+OWN_MARKED = {"number": 23, "time": 2}
+# X-sanitized fix round, candidate 1: the canary plants the failure shapes too (two failed proofs and a revocation),
+# whose report own words and check times add 48 and 40 leaves read.
+OWN_READ = {"report own": 3740, "number": 24, "time": 755, "signature": 90}
+
+
+def test_every_excuse_is_named_and_pinned(made):
+    names = {text: name for name, text in canary.EXCUSES.items()}
+    excused = sorted((i.cls, i.source, i.shape, names[i.excuse]) for i in made.ledger.issued.values() if i.excuse is not None)
+    got = (len(excused), hashlib.sha256(json.dumps(excused).encode()).hexdigest())
+    assert got == (EXCUSES_COUNT, EXCUSES_SHA256), f"the excused values changed: {excused}"
+
+
+def test_the_leaves_taken_for_knights_own_are_pinned_by_shape(made):
+    read = collections.Counter(canary.own_shape(leaf) for _reader, _at, leaf in made.read if canary.own_shape(leaf))
+    assert (dict(made.ledger.own), dict(read)) == (OWN_MARKED, OWN_READ)
+
+
+def test_a_token_shaped_like_a_hash_is_judged(made):
+    # Finding 2: the canary took any 32 hexadecimal characters or 40 of base64 for Knight's own and never judged them, a
+    # shape wider than report._own, the usual shape of a session id or a key. Each source that reads such a value
+    # plants one of each shape, unexcused, and the judge searches it whole.
+    issued = [i for i in made.ledger.issued.values() if i.kind == "token"]
+    assert sorted((i.source, i.shape) for i in issued) == sorted((s, shape) for s in ("replay", "crawl", "osint") for shape in ("hex", "base64"))
+    assert not any(canary.shaped_own(i.value) or i.excuse for i in issued)
+    assert canary.judge(made, issued) == []
+
+
+def excused_and_uncovered(c):
+    words, pattern = canary.vocabulary()
+    cores = {canary.core(i.value) for i in c.ledger.issued.values()}
+    short = {k for k in cores if not canary.MARKER.fullmatch(k)}
+    excused, uncovered = set(), []
+    for reader, at, leaf in c.read:
+        low = leaf.lower()
+        if canary.MARKER.search(low) or any(k in low for k in short) or canary.shaped_own(leaf) or not leaf.strip():
+            continue
+        if canary.is_word(leaf) or pattern.fullmatch(leaf):
+            excused.add(leaf)
+        else:
+            uncovered.append(f"{reader}{at}")
+    return sorted(excused), uncovered
+
+
+def test_every_string_leaf_build_reads_is_a_marker_or_knights_vocabulary(made):
+    _excused, uncovered = excused_and_uncovered(made)
+    assert uncovered == []
+
+
+def test_the_excused_vocabulary_is_pinned(made):
+    excused, _uncovered = excused_and_uncovered(made)
+    got = (len(excused), hashlib.sha256(json.dumps(excused).encode()).hexdigest())
+    assert got == (EXCUSED_COUNT, EXCUSED_SHA256), f"the excused leaves changed: {excused}"
+
+
+def test_no_template_of_placeholders_alone_is_vocabulary():
+    # A template with no fixed text would match any leaf; vocabulary() keeps only those with four fixed letters.
+    _words, pattern = canary.vocabulary()
+    assert not pattern.fullmatch("zqaaaaqz")
+    assert not pattern.fullmatch("a b")
+
+
+# --- the lanes, the parsers and the record fields ---------------------------------------------------------------------
+
+
+def _lane_sources(row):
+    """A lane row's sources as (record field, {tool: parser name}): one today. The Lane sources pull request replaces
+    this with `row.sources` and deletes it."""
+    return ((row.field, row.parsers),)
+
+
+# The canary's record for each parser it runs: the run id it keeps the parser's output under.
+CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1"}
+# A parser the canary has no record of, with why the report reads nothing it wrote.
+LISTED = {
+    "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",
+    "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
+    "falco_json_v1": "a sensor parser: knight joust ingest reads it, and no run record the report reads holds its output",
+    "crtsh_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "rdap_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+}
+
+
+def test_the_lane_sources_helper_covers_every_row_of_the_lane_table():
+    for name, row in findings.LANES.items():
+        assert _lane_sources(row), name
+        for field, tools in _lane_sources(row):
+            assert field and tools, name
+
+
+def test_every_lane_source_and_parser_has_a_canary_record(made):
+    held = {}
+    for body in made.bodies:
+        held.setdefault(body["call"]["run_id"], body)
+    for name, row in findings.LANES.items():
+        for field, tools in _lane_sources(row):
+            for tool, parser in tools.items():
+                assert parser in CANARY_PARSERS, f"lane {name}, field {field}, tool {tool}, parser {parser} has no canary record"
+                body = held[CANARY_PARSERS[parser]]
+                assert body["call"]["tool"] == tool and body.get(field), (name, field, tool, parser)
+    for parser, run_id in CANARY_PARSERS.items():
+        assert held[run_id].get(parsers.get(parser).record_field), f"parser {parser}'s canary record holds no {parsers.get(parser).record_field}"
+    assert set(parsers.REGISTRY) == set(CANARY_PARSERS) | set(LISTED), "a parser is neither in the canary nor listed with its reason"
+    assert not set(CANARY_PARSERS) & set(LISTED)
+    for parser, why in LISTED.items():
+        entry = parsers.get(parser)
+        if "REFUSED_FIELDS" in why:
+            assert entry.record_field in run.REFUSED_FIELDS, parser
+        elif why.startswith("a sensor"):
+            assert parser in parsers.SENSORS
+        else:
+            assert entry.kind == "osint", parser
+
+
+# --- every entry kind and finding field the report can read is planted -----------------------------------
+
+
+def _module_constants():
+    """Every module level string or tuple of strings in src/knight, by (module, name)."""
+    out = {}
+    for path in sorted((ROOT / "src" / "knight").rglob("*.py")):
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if not isinstance(node, ast.Assign):
+                continue
+            targets = node.targets[0].elts if isinstance(node.targets[0], ast.Tuple) else node.targets
+            values = node.value.elts if isinstance(node.targets[0], ast.Tuple) and isinstance(node.value, ast.Tuple) else [node.value]
+            for target, value in zip(targets, values, strict=False):
+                if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    out[(path.stem, target.id)] = (value.value,)
+                elif isinstance(target, ast.Name) and isinstance(value, ast.Tuple) and all(isinstance(e, ast.Constant) for e in value.elts):
+                    out[(path.stem, target.id)] = tuple(e.value for e in value.elts if isinstance(e.value, str))
+    return out
+
+
+# The calls to audit.append whose kind is not a constant the test can read, by file and the expression that names it,
+# with the kinds each writes. A new one fails the test until it is listed here.
+UNREAD_KIND_SITES = {
+    ("credential.py", "f'credential_{kind}'"): ("credential_issue", "credential_renew"),
+    ("osint.py", "FACTS"): ("osint_facts",),
+    ("passkey.py", "*needed"): ("passkey_policy", "passkey_policy_changed"),
+    ("reconcile.py", "kind"): ("call", "slot_release", "orphan_killed"),
+    ("verifier.py", "KINDS[verdict.result]"): ("finding_replayed", "finding_dropped", "finding_replay_inconclusive"),
+}
+# An entry kind the report reads that the canary does not plant, with why.
+UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the serialisation test signs a canary report",
+             # The Joust's two kinds came later. A verdict is checked against a committed
+             # call entry, which needs the Docker and OPA fixtures the canary does not use; tests/test_report_joust.py
+             # writes real ones through joust.write and holds the sanitized tier to no target, address or source
+             # address a verdict holds, and pins its sanitized golden.
+             # The canary does not plant Joust entries yet; a follow-up row, required before the first client Joust
+             # report (the same gate as the item for a sensor that stops mid run).
+             "joust_pull": "planted by tests/test_report_joust.py through joust.write (needs the Docker and OPA fixtures)",
+             "joust_verdict": "planted by tests/test_report_joust.py through joust.write; its sanitized tier holds no verdict value"}
+
+
+def appended_kinds():
+    consts = _module_constants()
+    kinds, unread = set(), []
+    for path in sorted((ROOT / "src" / "knight").rglob("*.py")):
+        mod = path.stem
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Call) and len(node.args) >= 2):
+                continue
+            f = node.func
+            if not (isinstance(f, ast.Attribute) and f.attr == "append" and isinstance(f.value, ast.Name) and f.value.id == "audit"
+                    or isinstance(f, ast.Name) and f.id == "append" and mod == "audit"):
+                continue
+            k = node.args[1]
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                kinds.add(k.value)
+            elif isinstance(k, ast.Name) and (mod, k.id) in consts and len(consts[(mod, k.id)]) == 1:
+                kinds |= set(consts[(mod, k.id)])
+            elif isinstance(k, ast.Attribute) and isinstance(k.value, ast.Name) and (k.value.id, k.attr) in consts:
+                kinds |= set(consts[(k.value.id, k.attr)])
+            else:
+                unread.append((path.name, ast.unparse(k)))
+    return kinds, unread
+
+
+def report_kinds():
+    """Every string the report module names, as a literal or through a module constant: the entry kinds it can read."""
+    consts = _module_constants()
+    named = set()
+    for node in ast.walk(ast.parse((ROOT / "src" / "knight" / "report.py").read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            named.add(node.value)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and (node.value.id, node.attr) in consts:
+            named |= set(consts[(node.value.id, node.attr)])
+        elif isinstance(node, ast.Name) and ("report", node.id) in consts:
+            named |= set(consts[("report", node.id)])
+    return named
+
+
+def test_every_chain_entry_kind_has_a_canary_entry_or_a_listed_reason(made):
+    kinds, unread = appended_kinds()
+    assert sorted(set(unread)) == sorted(UNREAD_KIND_SITES), "an audit.append call names its kind in a way this test cannot read; list it"
+    for sited in UNREAD_KIND_SITES.values():
+        kinds |= set(sited)
+    planted = {e["kind"] for e in made.entries}
+    wanted = (kinds & report_kinds()) - set(UNPLANTED)
+    assert sorted(wanted - planted) == []
+    assert set(UNPLANTED) <= kinds & report_kinds()
+
+
+def _schema_strings(node, schema, at=(), seen=()):
+    """The paths of every string property of the finding schema, `[]` for an array's items, with $ref followed once."""
+    out = []
+    if not isinstance(node, dict):
+        return out
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/") and ref not in seen:
+        target = schema
+        for part in ref[2:].split("/"):
+            target = target[part]
+        out += _schema_strings(target, schema, at, (*seen, ref))
+    types = node.get("type")
+    if types == "string" or isinstance(types, list) and "string" in types:
+        out.append(at)
+    for key, sub in (node.get("properties") or {}).items():
+        out += _schema_strings(sub, schema, (*at, key), seen)
+    if isinstance(node.get("items"), dict):
+        out += _schema_strings(node["items"], schema, (*at, "[]"), seen)
+    for key in ("allOf", "anyOf", "oneOf"):
+        for sub in node.get(key) or []:
+            out += _schema_strings(sub, schema, at, seen)
+    for key in ("then", "else"):
+        out += _schema_strings(node.get(key), schema, at, seen)
+    return out
+
+
+def _filled(doc, at):
+    if not at:
+        return isinstance(doc, str) and doc != ""
+    if at[0] == "[]":
+        return isinstance(doc, list) and any(_filled(d, at[1:]) for d in doc)
+    return isinstance(doc, dict) and _filled(doc.get(at[0]), at[1:])
+
+
+def test_every_string_property_of_the_finding_schema_is_filled(made):
+    schema = json.loads((ROOT / "schemas" / "finding.schema.json").read_text())
+    wanted = sorted(set(_schema_strings(schema, schema)))
+    assert wanted
+    assert [at for at in wanted if not any(_filled(f, at) for f in made.found)] == []
+
+
+# --- the hidden list is never serialised -----------------------------------------------------------------
+
+
+def test_the_hidden_list_is_never_serialised(home, tmp_path, keys, monkeypatch):
+    # The canary rendered, written, linted and signed: no file a writer or the signer made (the sanitized tier, both
+    # signature files) and no chain entry they appended holds a value of the full model's hidden list, and the
+    # sanitized model holds no hidden list. The full tier alone prints them.
+    c = canary.build(tmp_path, keys, monkeypatch, quote=False, sign=True)
+    assert c.lint == {"full": [], "sanitized": []}
+    assert c.clean_hidden == 0
+    assert any(name.endswith(".sig.json") for name in c.written) and "new chain entries" in c.written
+    held = [v.lower() for v in c.hidden if len(v) >= 4]
+    # Every planted value the report learns is in the list: the finding fields, the records' results, the owners.
+    assert len(held) > 200
+    for name, raw in c.written.items():
+        text = raw.decode("utf-8").lower()
+        assert sum(k in text for k in held) == 0, f"{name} holds a value the full model learned"

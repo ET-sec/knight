@@ -217,8 +217,10 @@ jobs:
           tests/test_queuestore.py
           tests/test_reconcile.py
           tests/test_report.py
+          tests/test_report_canary.py
           tests/test_report_joust.py
           tests/test_report_lint.py
+          tests/test_report_reason_sites.py
           tests/test_rules_registry.py
           tests/test_sandbox.py
           tests/test_schedjournal.py

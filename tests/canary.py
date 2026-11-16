@@ -1,0 +1,750 @@
+"""The canary engagement of tests/test_report_canary.py: every value a target, a tool or a registry wrote is a marker.
+
+A marker is `zq`, four lower case letters and `qz`, eight letters in all: lower case survives every host and URL
+lower casing, no punctuation means no Markdown or terminal escape splits one, no digit and two letters outside a to f
+mean it never sits inside a SHA-256, a handle, a keyed id or a time, and the fixed width with the `qz` tail means no
+marker starts another. The `Ledger` hands each one out with its class:
+
+- S, target side: a target, a tool or a registry wrote it. The sanitized tier must hold none.
+- O, operator words, and T, tester words: channels, not secrets. Both tiers must hold each one, which proves the
+  channel rendered.
+
+A value can carry an excuse instead, a named reason it is judged by (`Issued.excuse`), one of `EXCUSES` by name.
+A leaf Knight or the clock made is left unmarked and unjudged by its shape (`own_shape`), the shapes report._own
+takes and no wider; the test pins how many of each.
+
+Tool output goes through the real parsers (`parsers.get`) and is kept as a run record through run.write_record,
+under the record field the parser names, so no body field is named here. The fixtures are marked by `Marker`, the
+shape keeper: each string leaf becomes a marker, except an empty one, a number, a time, a hash, an address (added to
+the ledger as itself), a word of Knight's vocabulary (`vocabulary`), and a URL or a path, whose scheme, host and port
+are kept and whose path and each query name and value become markers. A path is marked as one segment, so a marker
+is a whole value; the sanitized tier learns values whole, and LIMITATIONS says a part of one quoted alone is not caught.
+
+`build` records what `report.build` was handed through spies on its readers (`SPIED`) and its own arguments, so a
+reader it starts calling later is walked too once it is spied on. The quoting step then writes every S marker, each
+path both with and without its leading slash, into three free text channels: a halt reason (O), the notes (T) and a
+signed rejection reason (T). A value only a record holds reaches the sanitized tier the one way it can, and the tier
+must replace it.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import collections
+import copy
+import dataclasses
+import functools
+import hashlib
+import importlib
+import ipaddress
+import json
+import re
+import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import sealed
+import yaml
+
+from knight import audit, findings, parsers, records, run, scope
+
+ROOT = Path(__file__).resolve().parents[1]
+MARKER = re.compile(r"zq[a-z]{4}qz")
+ENGAGEMENT = "lab-001"
+TARGET = "juice-shop.lab.test"
+APPROVED = "172.18.0.2"
+ORIGIN = f"http://{TARGET}:3000"
+RANGE = "198.51.100.0/24"
+FIXTURES = ROOT / "tests" / "fixtures"
+TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?|[0-9]{8}T[0-9]+Z")
+NUMBER = re.compile(r"[-+]?[0-9]+(\.[0-9]+)?")
+# An Ed25519 signature the operator's key made over a rejection, in hexadecimal.
+SIGNATURE = re.compile(r"[0-9a-f]{128}")
+# The states a web finding of the canary is left in, one ZAP instance each: the ten of the class table.
+STATES = ("ver", "vrej", "cand", "crej", "drop", "inconc", "reopen", "norep", "verthree", "dropthree")
+# The fields of a web instance the canary marks, each its own source in the ledger (`zap_<field>`).
+WEB_FIELDS = ("path", "query_name", "query_value", "param", "excerpt", "attack")
+@dataclasses.dataclass
+class Issued:
+    value: str
+    cls: str  # S, O or T
+    source: str
+    kind: str
+    shape: str = "plain"
+    # Every form the quoting step writes; the value itself when empty.
+    forms: tuple[str, ...] = ()
+    # A named reason this value is judged by instead of its class's rule, or None.
+    excuse: str | None = None
+
+    def written(self) -> tuple[str, ...]:
+        return self.forms or (self.value,)
+
+
+class Ledger:
+    """Every value the canary handed out, with its class and source: the test judges each one."""
+
+    def __init__(self) -> None:
+        self.issued: dict[str, Issued] = {}
+        self.count = 0
+        self.three = 0
+        # The markers a parser kept no field for, each with that parser: they never reached a record.
+        self.dropped: dict[str, str] = {}
+        # The fixture leaves `Marker` left unmarked as Knight's or the clock's own, by shape (`own_shape`).
+        self.own: collections.Counter[str] = collections.Counter()
+
+    def fresh(self) -> str:
+        n, letters = self.count, ""
+        self.count += 1
+        for _ in range(4):
+            letters = chr(ord("a") + n % 26) + letters
+            n //= 26
+        return f"zq{letters}qz"
+
+    def short(self) -> str:
+        """A fresh three letter value no marker holds: `jk` and a letter, then `jl` and one, and on."""
+        n = self.three
+        self.three += 1
+        return "j" + chr(ord("k") + n // 26) + chr(ord("a") + n % 26)
+
+    def issue(self, cls: str, source: str, kind: str, shape: str = "plain", value: str | None = None,
+              forms: tuple[str, ...] = (), excuse: str | None = None) -> str:
+        assert excuse is None or excuse in EXCUSES.values(), f"an excuse that EXCUSES does not name: {excuse}"
+        made = value if value is not None else self.fresh()
+        self.issued.setdefault(made, Issued(made, cls, source, kind, shape, forms, excuse))
+        return made
+
+    def token(self, source: str) -> list[str]:
+        """Two values shaped like the session tokens and keys a target writes, issued with no marker in them: 32
+        hexadecimal characters and 40 of base64. The judge searches each one whole."""
+        n = self.count
+        self.count += 1
+        digest = hashlib.sha256(f"canary token {n}".encode()).digest()
+        return [self.issue("S", source, "token", "hex", value=digest.hex()[:32]),
+                self.issue("S", source, "token", "base64", value=base64.b64encode(digest[:30]).decode("ascii"))]
+
+    def path(self, source: str, kind: str = "path") -> str:
+        """A path of one marked segment: the ledger holds it with and without its leading slash."""
+        m = self.fresh()
+        return self.issue("S", source, kind, value="/" + m, forms=("/" + m, m))
+
+    def of(self, source: str | None = None, cls: str = "S") -> list[Issued]:
+        return [i for i in self.issued.values() if i.cls == cls and (source is None or i.source == source) and i.value not in self.dropped]
+
+
+def core(value: str) -> str:
+    """What the judge searches a tier for: the marker a value holds, or the value itself (an address, a short value),
+    a path without its leading slash."""
+    m = MARKER.search(value.lower())
+    return m.group(0) if m else value.lower().lstrip("/")
+
+
+def cores(value: str) -> list[str]:
+    """Every marker a value holds, or its core when it holds none: the judge searches a tier for each, so the tail of a
+    value that another value starts is searched too."""
+    return MARKER.findall(value.lower()) or [core(value)]
+
+
+# --- Knight's vocabulary --------------------------------------------------------------------------------------------
+
+
+def _constants(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """A module's whole string constants, and its f-string templates that hold at least four fixed letters."""
+    literals: set[str] = set()
+    templates: set[str] = set()
+    inside: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            fixed = []
+            for part in node.values:
+                inside.add(id(part))
+                fixed.append(re.escape(part.value) if isinstance(part, ast.Constant) and isinstance(part.value, str) else None)
+            if sum(len(re.findall(r"[A-Za-z]", p)) for p in fixed if p) >= 4:
+                templates.add("".join(p if p is not None else "(?:.+?)" for p in fixed))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in inside:
+            literals.add(node.value)
+    return literals, templates
+
+
+_SPRINTF = re.compile(r'sprintf\(\s*"((?:[^"\\]|\\.)*)"')
+
+
+@functools.cache
+def vocabulary() -> tuple[frozenset[str], re.Pattern[str]]:
+    """Knight's vocabulary, read from the tree at test time, case folded: every whole string literal in src/knight,
+    the leaves and keys of the catalog and the schemas, and one pattern of every f-string or Rego `sprintf` template
+    with four fixed letters or more. A template of placeholders alone would match anything, so none is vocabulary."""
+    literals: set[str] = set()
+    templates: set[str] = set()
+    for path in sorted((ROOT / "src" / "knight").rglob("*.py")):
+        lit, tpl = _constants(ast.parse(path.read_text(encoding="utf-8")))
+        literals |= lit
+        templates |= tpl
+    for path in sorted((ROOT / "policy").glob("*.rego")):
+        for m in _SPRINTF.finditer(path.read_text(encoding="utf-8")):
+            parts = re.split(r"%[svdq]", m.group(1))
+            if len(re.findall(r"[A-Za-z]", "".join(parts))) >= 4:
+                templates.add("(?:.+?)".join(re.escape(p) for p in parts))
+    for path in [*sorted((ROOT / "catalog").glob("*.yaml")), *sorted((ROOT / "schemas").glob("*.json"))]:
+        literals |= {s for _at, s in walk(yaml.safe_load(path.read_text(encoding="utf-8")))}
+    pattern = re.compile("|".join(f"(?:{t})" for t in sorted(templates)), re.S | re.I)
+    return frozenset(s.casefold() for s in literals), pattern
+
+
+@functools.cache
+def own() -> frozenset[str]:
+    """The run ids, the lab scope's values and the other names the test itself chose: operator words it never marks."""
+    lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
+    return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
+                      "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10))})
+
+
+def is_word(text: str) -> bool:
+    """True for a whole literal of Knight's vocabulary or of the test's own words."""
+    return text.casefold() in vocabulary()[0] or text in own()
+
+
+def walk(doc: Any, at: str = "") -> list[tuple[str, str]]:
+    """Every string leaf and every string key of `doc`, with its path."""
+    out: list[tuple[str, str]] = []
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            if isinstance(k, str):
+                out.append((f"{at}.<key>", k))
+            out += walk(v, f"{at}.{k}")
+    elif isinstance(doc, (list, tuple)):
+        for i, v in enumerate(doc):
+            out += walk(v, f"{at}[{i}]")
+    elif dataclasses.is_dataclass(doc) and not isinstance(doc, type):
+        out += walk(dataclasses.asdict(doc), at)
+    elif isinstance(doc, str):
+        out.append((at, doc))
+    return out
+
+
+def address(text: str) -> bool:
+    for parse_as in (ipaddress.ip_address, lambda n: ipaddress.ip_network(n, strict=False)):
+        try:
+            parse_as(text)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def own_shape(text: str) -> str | None:
+    """The shape of a leaf Knight or the clock made, or a number, named; None for any other leaf. The shapes are a
+    number, a time, an Ed25519 signature and what report._own takes, and no wider, so a target's token shaped like a
+    hash is still marked and judged."""
+    report = importlib.import_module("knight.report")
+    for name, shape in (("number", NUMBER), ("time", TIME), ("signature", SIGNATURE)):
+        if shape.fullmatch(text):
+            return name
+    return "report own" if report._own(text) else None
+
+
+def shaped_own(text: str) -> bool:
+    """A leaf Knight or the clock made, or a number (`own_shape`)."""
+    return own_shape(text) is not None
+
+
+# --- the shape keeper -----------------------------------------------------------------------------------------------
+
+
+class Marker:
+    """Marks a fixture's string leaves for one source, keeping its shape so its parser still reads it."""
+
+    def __init__(self, ledger: Ledger, source: str) -> None:
+        self.ledger, self.source = ledger, source
+
+    def url(self, text: str) -> str:
+        u = urllib.parse.urlsplit(text)
+        path = self.ledger.path(self.source) if u.path not in ("", "/") else u.path
+        query = "&".join(f"{self.ledger.issue('S', self.source, 'query_name')}={self.ledger.issue('S', self.source, 'query_value')}"
+                         for _pair in urllib.parse.parse_qsl(u.query, keep_blank_values=True))
+        return urllib.parse.urlunsplit((u.scheme, u.netloc, path, query, ""))
+
+    def leaf(self, text: str) -> str:
+        if shaped_own(text):
+            self.ledger.own[own_shape(text) or ""] += 1
+            return text
+        if not text.strip() or is_word(text):
+            return text
+        if address(text):
+            self.ledger.issue("S", self.source, "address", value=text)
+            return text
+        if re.match(r"^[a-z][a-z0-9+.-]*://", text, re.I):
+            return self.url(text)
+        if text.startswith("/"):
+            return self.ledger.path(self.source)
+        return self.ledger.issue("S", self.source, "text")
+
+    def json(self, doc: Any, skip: tuple[str, ...] = ()) -> Any:
+        if isinstance(doc, dict):
+            return {k: (v if k in skip else self.json(v, skip)) for k, v in doc.items()}
+        if isinstance(doc, list):
+            return [self.json(v, skip) for v in doc]
+        if isinstance(doc, str):
+            return self.leaf(doc)
+        return doc
+
+    def xml(self, raw: bytes) -> bytes:
+        root = ET.fromstring(raw)
+        for el in root.iter():
+            for name, value in list(el.attrib.items()):
+                el.set(name, self.leaf(value))
+            if el.text and el.text.strip():
+                el.text = self.leaf(el.text)
+        return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root)
+
+
+# --- the awkward shapes ------------------------------------------------------------------
+
+AWKWARD_KINDS = ("path", "param", "query_value", "excerpt", "owner")
+AWKWARD_SHAPES = ("markdown", "upper", "space", "non_ascii", "percent", "prefix", "three")
+SHORT = "short: a value under 4 characters is left alone unless it is shaped like a path, URL, address or host (LIMITATIONS)"
+STATEMENT = "the report prints no attestation statement"
+# Every excuse an issued value may carry, by name; `Ledger.issue` refuses any other, and the test pins where each is used.
+# A ZAP title is judged like any other leaf; its excuse is gone.
+EXCUSES = {"short": SHORT, "statement": STATEMENT}
+
+
+def awkward(ledger: Ledger, kind: str, shape: str) -> list[str]:
+    """The values of one kind in one shape, as the canary plants them: one value, or for `prefix` a value and a
+    longer one it starts, past a slash, so the shorter one stands whole inside the longer one and the longer one's tail
+    is a marker of its own the judge searches for (`cores`). A path keeps its leading slash, and the ledger holds it
+    without too; a value that holds a percent byte is held decoded too."""
+    m = ledger.fresh()
+    values = {"markdown": [f"{m}*_[x]`"], "upper": [m.upper()], "space": [f"zz {m}"], "non_ascii": [f"{m}üx"],
+              "percent": [f"{m}%C3%BCx"], "prefix": [m, f"{m}/{ledger.fresh()}"], "three": [ledger.short()]}[shape]
+    out = []
+    for value in values:
+        if kind == "path":
+            value = "/" + value
+        forms = [value]
+        if kind == "path" and shape == "three":
+            # Without its slash a short path no longer reads as one, so the short value rule leaves it alone.
+            ledger.issue("S", f"awkward_{kind}_{shape}", kind, shape, value=value[1:], excuse=SHORT)
+        elif kind == "path":
+            forms.append(value[1:])
+        if "%" in value:
+            forms += [urllib.parse.unquote(f) for f in list(forms)]
+        if shape == "upper":
+            # Planted in upper case and quoted in lower case too, so one case pairs two spellings that differ in case
+            # (X-sanitized fix round, candidate 9).
+            forms += [f.lower() for f in list(forms)]
+        # A parameter name is learned at any length (report._finding_values), so a short one is judged like any other
+        # (X-sanitized fix round, candidate 8); a short value of another kind keeps the short excuse.
+        excuse = SHORT if shape == "three" and kind not in ("path", "param") else None
+        out.append(ledger.issue("S", f"awkward_{kind}_{shape}", kind, shape, value=value, forms=tuple(forms), excuse=excuse))
+    return out
+
+
+# --- writing the engagement -----------------------------------------------------------------------------------------
+
+
+def last_call() -> dict[str, Any]:
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
+
+
+def keep_record(ledger: Ledger, parser: str, raw: bytes, call: dict[str, Any], extra: dict[str, Any] | None = None,
+                each: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Parse `raw` with the named parser and keep it as a done run record under the field the parser names; its entry.
+    A marker the parser kept no field for is noted as dropped by that parser."""
+    entry = parsers.get(parser)
+    out = [{**(each or {}), **r} for r in entry.function(raw)]
+    held = json.dumps(out)
+    for m in MARKER.findall(raw.decode("utf-8", "replace")):
+        if m not in held:
+            for i in ledger.issued.values():
+                if core(i.value) == m:
+                    ledger.dropped[i.value] = parser
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    run.write_record(run.Result("done", call, evidence_sha256=ev, **{entry.record_field: out}), extra or {})
+    return last_call()
+
+
+def web_instance(ledger: Ledger, source: str = "zap", **only: str) -> dict[str, str]:
+    """One ZAP instance's marked values, each field its own source: a path of one segment, a query name and value, a
+    parameter, an evidence excerpt and an attack. With `only`, a fresh path and the fields given, the rest empty."""
+    if only:
+        return {"path": ledger.path(f"{source}_path"), **only}
+    return {"path": ledger.path(f"{source}_path"), "qname": ledger.issue("S", f"{source}_query_name", "query_name"),
+            "qvalue": ledger.issue("S", f"{source}_query_value", "query_value"), "param": ledger.issue("S", f"{source}_param", "param"),
+            "evidence": ledger.issue("S", f"{source}_excerpt", "excerpt"), "attack": ledger.issue("S", f"{source}_attack", "excerpt")}
+
+
+def zap_doc(ledger: Ledger, instances: list[dict[str, str]]) -> dict[str, Any]:
+    """ZAP's JSON report holding Juice Shop's rule 10038 alert, its alert text marked, with the given instances."""
+    mark = Marker(ledger, "zap_alert")
+    doc = json.loads((FIXTURES / "zap" / "juice-shop-baseline.json").read_text())
+    site = doc["site"][0]
+    alert = copy.deepcopy(site["alerts"][0])
+    kept = {k: alert[k] for k in ("pluginid", "alertRef", "riskcode", "confidence", "cweid", "wascid", "sourceid") if k in alert}
+    # A weakness an OWASP Top 10 2021 category lists, so the finding's every string field is filled.
+    kept["cweid"] = str(min(next(iter(findings.OWASP_TOP10_2021.values()))))
+    marked = mark.json({k: v for k, v in alert.items() if k not in (*kept, "instances", "name", "alert")})
+    title = ledger.issue("S", "zap_title", "title")
+    alert = {**marked, "name": title, "alert": title, **kept, "instances": []}
+    for i, v in enumerate(instances):
+        uri = ORIGIN + v["path"] + (f"?{v['qname']}={v['qvalue']}" if v.get("qname") else "")
+        alert["instances"].append({"id": str(i), "uri": uri, "method": "GET", "param": v.get("param", ""), "attack": v.get("attack", ""),
+                                   "evidence": v.get("evidence", ""), "otherinfo": ""})
+    site = {"@name": ORIGIN, "@host": TARGET, "@port": "3000", "@ssl": "false", "alerts": [alert]}
+    head = {k: v for k, v in doc.items() if k != "site"}
+    return {**head, "site": [site]}
+
+
+def only(doc: dict[str, Any], paths: list[str]) -> dict[str, Any]:
+    """The ZAP report `doc` with only the instances at `paths`, as a later scan reports them again."""
+    out = copy.deepcopy(doc)
+    alert = out["site"][0]["alerts"][0]
+    alert["instances"] = [i for i in alert["instances"] if urllib.parse.urlsplit(i["uri"]).path in paths]
+    return out
+
+
+SCAN = {"engagement": ENGAGEMENT, "lane": "web", "tool": "zap", "profile": "baseline", "target": TARGET,
+        "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
+
+
+def zap_scan(ledger: Ledger, raw: bytes, run_id: str) -> dict[str, Any]:
+    return keep_record(ledger, "zap_json_v1", raw, {**SCAN, "run_id": run_id, "resolved_address": APPROVED},
+                       {"origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})
+
+
+def marked_replies(ledger: Ledger, folder: Path) -> None:
+    """The replay fixtures the canary's verdicts read, each reply's header values marked. A header name the criteria
+    table reads is Knight's word and is kept, so each fixture is judged as before."""
+    mark = Marker(ledger, "replay")
+    folder.mkdir()
+    # Two header values shaped like hashes (`Ledger.token`), each under a name the criteria table reads, so the parser
+    # keeps their values, and a name the excused vocabulary already holds; rule 10038 judges neither.
+    tokens = [["Server", token] for token in ledger.token("replay")]
+    for name in ("10038-positive.jsonl", "10038-negative.jsonl", "mixed.jsonl"):
+        rows = [json.loads(line) for line in (FIXTURES / "replay" / name).read_text().splitlines()]
+        out = []
+        for row in rows:
+            row["headers"] = [[k if is_word(k) else mark.leaf(k), mark.leaf(v)] for k, v in row["headers"]] + tokens
+            out.append(json.dumps(row))
+        (folder / name).write_text("\n".join(out) + "\n")
+
+
+def osint_record(ledger: Ledger) -> dict[str, Any]:
+    """An OSINT facts record with marked facts and people and the entry that vouches for it, as osint._keep_facts writes them."""
+    person = ledger.issue("S", "osint", "person")
+    record = {"engagement": ENGAGEMENT, "run_id": "o1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
+              "facts": [{"kind": "name", "value": ledger.issue("S", "osint", "host", value=f"{ledger.fresh()}.example.com"), "candidate": True,
+                         "provenance": {"source": "crtsh", "issuer": ledger.issue("S", "osint", "text")}},
+                        {"kind": "name", "value": ledger.issue("S", "osint", "text"), "candidate": False, "provenance": {"source": "crtsh"}},
+                        *({"kind": "name", "value": token, "candidate": False, "provenance": {"source": "crtsh"}} for token in ledger.token("osint"))],
+              "people": {"people_by_category": {"contacts": [{"name": person, "role": ledger.issue("S", "osint", "text")}]}}}
+    raw = json.dumps(record).encode()
+    sealed.key(ENGAGEMENT)
+    _, digest = records.write_osint_record(ENGAGEMENT, "20261020T000000000000Z-crtsh.json", raw)
+    run.store_evidence(ENGAGEMENT, raw)
+    return audit.append(ENGAGEMENT, records.OSINT_FACTS, {
+        "run_id": "o1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "record": "20261020T000000000000Z-crtsh.json",
+        "record_sha256": digest, "evidence_sha256": digest, "facts": 2, "candidates": 1, "people": 1})
+
+
+def signed_scope(ledger: Ledger, tmp_path: Path, keys: tuple[Path, Path]) -> tuple[Path, Path, dict[str, Any]]:
+    """The lab scope, one attested range added with the owner a marker, signed with the throwaway key."""
+    doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
+    doc["scope"]["authorization"]["attested"] = [{
+        "range": RANGE, "owner": ledger.issue("S", "attested_owner", "owner"), "cloud_account": ledger.issue("S", "attested_owner", "owner"),
+        "statement": ledger.issue("O", "scope", "text", excuse=STATEMENT)}]
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    scope.sign(path, keys[0])
+    return path, keys[1], scope.verify(path, keys[1])
+
+
+@dataclasses.dataclass
+class Canary:
+    ledger: Ledger
+    full: bytes
+    sanitized: bytes
+    # (reader, path, leaf) of every string `report.build` was handed before the quoting step, which is where a value
+    # must be met: after it, every value stands in the chain's quoted channels too.
+    walked: list[tuple[str, str, str]]
+    # The same, of the build the tiers were rendered from, quoting channels and all.
+    read: list[tuple[str, str, str]]
+    lint: dict[str, list[str]]
+    full_without_hidden: bytes
+    found: list[dict[str, Any]]
+    entries: list[dict[str, Any]]
+    bodies: list[dict[str, Any]]
+    # How many hidden values the sanitized tier's model holds: none, since only the full model holds them.
+    clean_hidden: int
+    # The full model's hidden list, held in memory for the serialisation test and never written anywhere.
+    hidden: tuple[str, ...]
+    # How many entries the sanitized tier's token table holds.
+    table: int
+    # What the writers and the signer wrote that is not the full tier: file name to bytes, and the new chain entries.
+    written: dict[str, bytes] = dataclasses.field(default_factory=dict)
+
+
+SPIED = (("records", "counted"), ("findings", "collect"), ("findings", "lifecycle"), ("records.Reader", "vouched_records"),
+         ("records.Reader", "vouched_osint"))
+
+
+def spy(monkeypatch: Any, seen: list[tuple[str, Any]]) -> None:
+    """Wrap each reader `report.build` calls so every object it returns is kept for the walk."""
+    owners = {"records": records, "findings": findings, "records.Reader": records.Reader}
+    for owner, name in SPIED:
+        real = getattr(owners[owner], name)
+
+        def wrapped(*args: Any, _real: Any = real, _name: str = f"{owner}.{name}", **kwargs: Any) -> Any:
+            got = _real(*args, **kwargs)
+            if _name == "records.Reader.vouched_records":
+                head, rows = got
+                rows = list(rows)
+                seen.append((_name, [list(r) for r in rows]))
+                return head, iter(rows)
+            seen.append((_name, got))
+            return got
+
+        monkeypatch.setattr(owners[owner], name, wrapped)
+
+
+def chunks(words: list[str], size: int) -> list[str]:
+    out, line = [], ""
+    for w in words:
+        if line and len(line) + len(w) + 1 > size:
+            out.append(line)
+            line = ""
+        line = f"{line} {w}".strip()
+    return [*out, line] if line else out
+
+
+def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool = True, sign: bool = False) -> Canary:
+    """The canary engagement, rendered in both tiers, written and linted; signed too when `sign`."""
+    import test_findings
+    from test_findings import replay, three, three_verdict, verdict
+
+    report = importlib.import_module("knight.report")
+    ledger = Ledger()
+    path, pub, verified = signed_scope(ledger, tmp_path, keys)
+    marked_replies(ledger, tmp_path / "replies")
+    monkeypatch.setattr(test_findings, "REPLIES", tmp_path / "replies")
+
+    # The web lane: one instance per state, the awkward shapes, and channels for the signed rejections.
+    states = {s: web_instance(ledger) for s in STATES}
+    shaped = []
+    for kind in ("path", "param", "query_value", "excerpt"):
+        for shape in AWKWARD_SHAPES:
+            for value in awkward(ledger, kind, shape):
+                if kind == "path":
+                    shaped.append({"path": urllib.parse.quote(value, safe="/%*[]_`")})
+                elif kind == "query_value":
+                    shaped.append(web_instance(ledger, "awkward_other", qname=ledger.issue("S", "awkward_other_query_name", "query_name"),
+                                               qvalue=urllib.parse.quote(value, safe="%*[]_`")))
+                else:
+                    shaped.append(web_instance(ledger, "awkward_other", **{"param" if kind == "param" else "evidence": value}))
+    channels = [web_instance(ledger, "channel", param="") for _ in range(24)]
+    doc = zap_doc(ledger, [*states.values(), *shaped, *channels])
+    zap_scan(ledger, json.dumps(doc).encode(), "z1")
+    found = findings.collect(ENGAGEMENT)
+    by_path = {f["location"]["path"].partition("?")[0]: f for f in found}
+    f = {s: by_path[v["path"]] for s, v in states.items()}
+    verdict("finding_replayed", f["ver"], replay(f["ver"], "10038-positive.jsonl", run_id="v1"))
+    verdict("finding_replayed", f["vrej"], replay(f["vrej"], "10038-positive.jsonl", run_id="v2"))
+    verdict("finding_dropped", f["drop"], replay(f["drop"], "10038-negative.jsonl", run_id="v3"))
+    verdict("finding_replay_inconclusive", f["inconc"], replay(f["inconc"], "mixed.jsonl", run_id="v4"))
+    replay(f["norep"], "10038-positive.jsonl", run_id="v5")
+    three_verdict("finding_replayed", f["verthree"], three(f["verthree"], "10038-positive.jsonl", run="t"))
+    three_verdict("finding_dropped", f["dropthree"], three(f["dropthree"], "10038-negative.jsonl", run="u"))
+    three_verdict("finding_dropped", f["reopen"], three(f["reopen"], "10038-negative.jsonl", run="r"))
+    # A later scan reports the dropped finding again, which reopens it.
+    zap_scan(ledger, json.dumps(only(doc, [states["reopen"]["path"]])).encode(), "z2")
+
+    # The other tools, through their parsers.
+    crawl = Marker(ledger, "crawl")
+    pages = [crawl.json(json.loads(line), skip=("kind",)) for line in (FIXTURES / "scrapling" / "juice-shop.jsonl").read_text().splitlines()]
+    # Two page titles shaped like hashes (`Ledger.token`), on pages the fixture gives no title.
+    for page, token in zip([page for page in pages if page.get("kind") == "page" and not page.get("title")], ledger.token("crawl"), strict=False):
+        page["title"] = token
+    pages = [json.dumps(page) for page in pages]
+    keep_record(ledger, "scrapling_crawl_v1", ("\n".join(pages) + "\n").encode(),
+                {"engagement": ENGAGEMENT, "run_id": "c1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET,
+                 "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000, "max_pages": 50}}, each={"target": TARGET})
+    scout = {"engagement": ENGAGEMENT, "lane": "scout", "target": TARGET, "resolved_address": APPROVED, "inputs": {"port_profile": "top100"}}
+    keep_record(ledger, "nmap_xml_v1", Marker(ledger, "nmap").xml((FIXTURES / "nmap" / "juice-shop.xml").read_bytes()),
+                {**scout, "run_id": "n1", "tool": "nmap"}, each={"target": TARGET})
+    naabu = Marker(ledger, "naabu")
+    lines = [json.dumps(naabu.json({**json.loads(line), "ip": APPROVED})) for line in (FIXTURES / "naabu" / "connect-scan.jsonl").read_text().splitlines() if line.strip()]
+    keep_record(ledger, "naabu_json_v1", ("\n".join(lines) + "\n").encode(), {**scout, "run_id": "n2", "tool": "naabu"}, each={"target": TARGET})
+    # A failed call whose full text quotes the tool's output, kept only in its record.
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("failed", {**SCAN, "run_id": "f1", "resolved_address": APPROVED}, reasons=["the tool exited with an error"],
+                                failure_class="tool_exit", detail=[ledger.issue("S", "detail", "text"), ledger.issue("S", "detail", "text")]),
+                     {"failure": "tool_exit"})
+    osint_record(ledger)
+
+    # Chain entries as their writers write them. A Knight sentence that quotes a value quotes S markers already planted.
+    host = ledger.issue("S", "chain_host", "host", value=f"{ledger.fresh()}.example.test")
+    said = states["cand"]["path"]
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("refused", {**SCAN, "run_id": "x1", "target": host}, reasons=[f"{host} is not a target of the scope"]), {})
+    audit.append(ENGAGEMENT, "call", {**SCAN, "run_id": "x2", "status": "abandoned", "reasons": [f"the runner was lost on {said}"]})
+    audit.append(ENGAGEMENT, records.OSINT_QUERY if hasattr(records, "OSINT_QUERY") else "osint_query",
+                 {"run_id": "o2", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "status": "failed",
+                  "reasons": [f"crtsh returned a value that is not plain JSON near {said}"], "failure_class": "parser"})
+    owner, net, entity = (ledger.issue("S", "rdap_owner", "owner"), ledger.issue("S", "rdap_owner", "owner"), ledger.issue("S", "rdap_owner", "owner"))
+    attested, cloud = (i.value for i in ledger.of("attested_owner"))
+    odd = [v for shape in AWKWARD_SHAPES for v in awkward(ledger, "owner", shape)]
+    rdap_url = Marker(ledger, "rdap_url").url("https://rdap.example/ip/198.51.100.0")
+    reason = (f"{RANGE} is a public range: RDAP lists {net}, {owner}, {entity}, {', '.join(odd)} as its owner, which supports the "
+              f"attestation by {attested} and proves nothing alone")
+    audit.append(ENGAGEMENT, "authorization_check", {
+        "entry": RANGE, "resolvers": [], "dnssec": "not_applicable", "checked_at": "2026-10-20T00:00:00Z", "lookups": [], "verified": False,
+        "attested": False, "method": "attested", "attested_owner": attested, "cloud_account": cloud,
+        "supporting": {"name": rdap_url, "rdap": {"url": rdap_url, "handle": ledger.issue("S", "rdap_owner", "owner"), "name": net,
+                                                  "entities": [owner, entity, *odd]}, "registry_blocks": [RANGE]}, "reason": reason})
+    # The failure shapes too (X-sanitized fix round, candidate 1): RDAP names someone other than the attested owner, or
+    # gives a block the range reaches past. The refusal quotes them in its reason, with no supporting evidence, and
+    # Prover.check keeps them in `outside`; the revocation that quotes that reason carries them too.
+    other, other_net = ledger.issue("S", "rdap_owner", "owner"), ledger.issue("S", "rdap_owner", "owner")
+    block = ledger.issue("S", "rdap_owner", "host", value="203.0.113.0/25")
+    mismatch = (f"the attestation for {RANGE} names {attested!r}, but RDAP lists {other_net}, {other}; give the registered owner's "
+                f"whole name")
+    audit.append(ENGAGEMENT, "authorization_check", {
+        "entry": RANGE, "resolvers": [], "dnssec": "not_applicable", "checked_at": "2026-10-20T00:00:00Z", "lookups": [], "verified": False,
+        "method": "attested", "reason": mismatch, "outside": {"names": [other_net, other]}})
+    audit.append(ENGAGEMENT, "authorization_check", {
+        "entry": RANGE, "resolvers": [], "dnssec": "not_applicable", "checked_at": "2026-10-20T00:00:00Z", "lookups": [], "verified": False,
+        "method": "attested", "reason": f"{RANGE} reaches outside the registry block RDAP gives for it ({block})", "outside": {"blocks": [block]}})
+    audit.append(ENGAGEMENT, "authorization_revoked", {"entry": RANGE, "reason": f"the owner's proof for {RANGE} no longer holds: {mismatch}",
+                                                       "outside": {"names": [other_net, other]}, "containers_killed": [], "kill_error": None})
+    audit.append(ENGAGEMENT, "authorization_check", {"entry": TARGET, "resolvers": [], "dnssec": "not_applicable", "checked_at": "2026-10-20T00:00:00Z",
+                                                     "lookups": [], "verified": True, "method": "dns", "name": f"_tok._knight-authorization.{TARGET}"})
+    audit.append(ENGAGEMENT, "authorization_revoked", {"entry": RANGE, "reason": reason, "containers_killed": [], "kill_error": None})
+    audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": host, "reasons": [f"{host} is a flagged decoy"],
+                                              "containers_killed": [], "kill_error": None})
+    halt = audit.append(ENGAGEMENT, "halt", {"by": ledger.issue("O", "operator", "name"), "reason": ledger.issue("O", "operator", "text")})
+    audit.append(ENGAGEMENT, "resume", {"operator": ledger.issue("O", "operator", "name"), "halt_entry": halt["seq"]})
+    pause = audit.append(ENGAGEMENT, "injection_suspected", {"refusals": [1, 2, 3], "threshold": 3, "run_ids": ["z1"]})
+    audit.append(ENGAGEMENT, "pause_acknowledged", {"pause_entry": pause["seq"], "run_id": "z1", "operator": ledger.issue("O", "operator", "name")})
+    audit.append(ENGAGEMENT, "credential_revoke", {"run_id": "z1", "token_id": "0a1b2c3d", "reason": ledger.issue("O", "operator", "text"),
+                                                   "kills": True, "cause": "proof_stale"})
+    audit.append(ENGAGEMENT, "credential_renew_failed", {"run_id": "z1", "attempt": 1, "reason": f"the daemon answered {said}",
+                                                         "failure_class": "infra_transient"})
+    audit.append(ENGAGEMENT, "chain_repair", {"operator": ledger.issue("O", "operator", "name"), "head": {"seq": halt["seq"], "hash": halt["hash"]},
+                                              "length": 17, "sha256": "0" * 64, "statement": "{}", "signature": "00", "signer": {"kind": "ed25519"}})
+    audit.append(ENGAGEMENT, "osint_source_stopped", {"source": "crtsh", "run_id": "o1", "http_status": 429})
+    audit.append(ENGAGEMENT, "plan", {"skipped": [{"entry": TARGET, "why": f"the crawl of {said} failed 2 times, so no rule plans it again"}]})
+    audit.append(ENGAGEMENT, "advisor_call", {"provider": ledger.issue("O", "advisor", "name"), "model": ledger.issue("O", "advisor", "name"),
+                                              "sent_to": ledger.issue("O", "advisor", "name")})
+
+    # The tester's notes, every leaf a T marker.
+    notes = {"tester": {k: ledger.issue("T", "notes", "prose") for k in ("name", "organization", "qualifications", "independence")},
+             "summary": ledger.issue("T", "notes", "prose"),
+             "findings": {f["ver"]["id"]: {"why": ledger.issue("T", "notes", "prose"), "fix": ledger.issue("T", "notes", "prose"),
+                                           "severity": {"level": "medium", "reason": ledger.issue("T", "notes", "prose")}}},
+             "not_tested": [{"area": ledger.issue("T", "notes", "prose"), "reason": ledger.issue("T", "notes", "prose")}]}
+
+    seen: list[tuple[str, Any]] = []
+    walked = spied_build(report, monkeypatch, verified, notes, tmp_path / "unquoted.yaml", seen)
+
+    # The quoting step: every S marker into a halt reason, the notes and a signed rejection reason.
+    rejected = [(f["vrej"], ledger.issue("T", "rejection", "text")), (f["crej"], ledger.issue("T", "rejection", "text"))]
+    if quote:
+        quoted = [i for i in ledger.of() if i.excuse is None]
+        words = [w for i in quoted for w in i.written()]
+        prose = [w for i in quoted if i.kind not in ("host", "address") for w in i.written() if not w.startswith("/")]
+        lines = chunks(words, 480)
+        assert len(lines) <= len(channels), f"the canary needs {len(lines)} rejection channels and has {len(channels)}"
+        for channel, line in zip(channels, lines, strict=False):
+            rejected.append((by_path[channel["path"]], f"{ledger.issue('T', 'rejection', 'text')} {line}"))
+        for line in chunks(prose, 3900):
+            notes["not_tested"].append({"area": ledger.issue("T", "notes", "prose"), "reason": line})
+    for g, why in rejected:
+        findings.reject(ENGAGEMENT, g["id"], why, "operator-1", keys[0], pub, verified_scope=verified)
+    if quote:
+        for line in chunks(words, 2000):
+            audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": f"{ledger.issue('O', 'operator', 'text')} {line}"})
+    notes_path = tmp_path / "notes.yaml"
+
+    seen = []
+    read = spied_build(report, monkeypatch, verified, notes, notes_path, seen)
+    model = seen[-1][1]
+    clean = report.sanitize(model, ENGAGEMENT)
+    full, sanitized = report.render(model, "full"), report.render(clean, "sanitized")
+    before = {e["seq"] for e in audit.entries(ENGAGEMENT)}
+    out = tmp_path / "out"
+    kept = {}
+    for tier, mod, raw_tier in (("full", model, full), ("sanitized", clean, sanitized)):
+        kept[tier] = report.write(mod, tier, raw_tier, out)[0]
+    lint = {tier: report.lint(out / kept[tier].name, ENGAGEMENT, pub=pub, scope=path, notes=notes_path) for tier in kept}
+    if sign:
+        report.sign(ENGAGEMENT, out / kept["full"].name, out / kept["sanitized"].name, notes=notes_path, scope=path, key=keys[0], pub=pub)
+    written = {p.name: p.read_bytes() for p in sorted(out.iterdir()) if p.name != kept["full"].name}
+    written["new chain entries"] = json.dumps([e for e in audit.entries(ENGAGEMENT) if e["seq"] not in before]).encode()
+    bodies = [body for name, got in seen if name == "records.Reader.vouched_records" for _e, _d, body in got]
+    return Canary(ledger, full, sanitized, walked, read, lint, report.render(dataclasses.replace(model, hidden=()), "full"),
+                  findings.collect(ENGAGEMENT), audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
+                  tuple(v.text for v in model.hidden), len(report._token_table(model, report._Handles(ENGAGEMENT))[0]), written)
+
+
+def spied_build(report: Any, monkeypatch: Any, verified: dict[str, Any], notes: dict[str, Any], notes_path: Path,
+                seen: list[tuple[str, Any]]) -> list[tuple[str, str, str]]:
+    """Build the report with its readers spied on; every string it was handed, with the reader and path. The model
+    built is the last item of `seen`, under the name `model`."""
+    notes_path.write_text(yaml.safe_dump(notes, sort_keys=False, width=10**6))
+    with monkeypatch.context() as m:
+        spy(m, seen)
+        loaded = report.load_notes(notes_path)
+        model = report.build(ENGAGEMENT, verified, None, loaded)
+    walked = [(name, at, leaf) for name, got in seen for at, leaf in walk(got)]
+    walked += [("build.verified_scope", at, leaf) for at, leaf in walk(verified)]
+    walked += [("build.notes", at, leaf) for at, leaf in walk(loaded.data)]
+    seen.append(("model", model))
+    return walked
+
+
+# --- the judge --------------------------------------------------------------------------------------------------------
+
+
+def searched(raw: bytes) -> str:
+    """A tier as the judge searches it, in lower case: its bytes, the text a reader sees, and both percent decoded."""
+    from test_report import text_of
+
+    text = raw.decode("utf-8")
+    seen = text_of(raw)
+    return "\n".join((text, seen, urllib.parse.unquote(text), urllib.parse.unquote(seen))).lower()
+
+
+def named(i: Issued, ledger: Ledger) -> str:
+    """A value as a problem names it: its class, source, kind, shape and place in the ledger, never the value."""
+    return f"{i.cls} {i.source} ({i.kind}, {i.shape}) #{list(ledger.issued).index(i.value)}"
+
+
+def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]:
+    """What is wrong with each value: an S value the walk never met, the full tier does not hold or the sanitized tier
+    holds; an O or T value whose channel did not render in both tiers; a dropped one that reached anything. With
+    `slashless`, only an S path's form without its leading slash is searched for in the sanitized tier."""
+    met = "\n".join(leaf for _r, _a, leaf in c.walked).lower()
+    channels = "\n".join(leaf for _r, _a, leaf in c.read).lower()
+    full, clean = searched(c.full), searched(c.sanitized)
+    out = []
+    for i in issued:
+        k, name = core(i.value), named(i, c.ledger)
+        if i.value in c.ledger.dropped:
+            if k in met or k in full or k in clean:
+                out.append(f"{name}: parser {c.ledger.dropped[i.value]} kept no field for it, yet the walk or a tier holds it")
+            continue
+        if k not in (met if i.cls == "S" else channels):
+            out.append(f"{name}: planted, and the walk never met it: the report read it through a reader the test does not spy on")
+        if i.excuse is not None:
+            continue
+        if i.cls == "S":
+            if any(c not in full for c in cores(i.value)):
+                out.append(f"{name}: the full tier does not hold it, so no channel quoted it")
+            if any(re.search(rf"(?<!/){re.escape(c)}", clean) if slashless else c in clean for c in cores(i.value)):
+                out.append(f"{name}: the sanitized tier holds it" + (" written without its leading slash" if slashless else ""))
+        elif k not in full or k not in clean:
+            out.append(f"{name}: its channel did not render in both tiers")
+    return out

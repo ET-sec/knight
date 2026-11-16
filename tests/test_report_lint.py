@@ -27,7 +27,7 @@ import yaml
 from opabin import needs_opa
 
 from knight import audit, cli, decision, findings, joust, parse, records, run, scope
-from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, scan
+from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, replay, scan, verdict
 from test_joust_cli import falco, ingest, one_step, scoped, two_steps, verdicts  # noqa: F401 - scoped is a fixture
 from test_joust_match import CANARY, DEST, SOURCE, alerts, pulled, clock, edges, inside  # noqa: F401 - clock is a fixture
 from test_joust_match import line as falco_line
@@ -419,6 +419,76 @@ def scan_with_alert(run_id: str = "q1", **changed) -> None:
     run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
 
 
+def put_back(raw: bytes, said: str, value: str) -> tuple[int, bytes]:
+    """The sanitized tier with `value` written into the line that holds `said`, where its handle would stand: its index."""
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if said in line)
+    lines[n] = lines[n].replace(said, f"{said} {value}")
+    return n, "\n".join(lines).encode("utf-8")
+
+
+def test_a_sanitized_tier_holding_a_query_value_of_the_full_model_fails(home, signed):
+    # Hole 2 of row X-sanitized-tier, lint's side: rule 7 searches the scrubber's own table, so a finding's query value
+    # put back into a halt line of the sanitized tier fails.
+    lab()
+    scan_with_alert("q3", path="/search?item=zzqueryvalue")
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted for the night"})
+    _full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    n, edited = put_back(raw, "halted for the night", "zzqueryvalue")
+    problems = lint(recorded(clean, "sanitized", edited), signed)
+    assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
+
+
+def test_a_sanitized_tier_holding_a_candidates_parameter_fails(home, signed):
+    # Hole 1 of row X-sanitized-tier, lint's side: a candidate's parameter put back into a halt line fails rule 7.
+    lab()
+    scan_with_alert("q4", path="/search", param="zzparameter")
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted for the night"})
+    _full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    n, edited = put_back(raw, "halted for the night", "zzparameter")
+    problems = lint(recorded(clean, "sanitized", edited), signed)
+    assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
+
+
+def test_a_sanitized_tier_holding_the_registrys_owner_name_fails(home, signed):
+    # Hole 5 of row X-sanitized-tier, lint's side: an owner name the registry gave, put back into a halt line, fails
+    # rule 7, as the scrubber's own table holds it.
+    lab()
+    proof("198.51.100.0/24", verified=False, attested=False, method="attested", attested_owner=None, cloud_account=None,
+          supporting={"name": "https://rdap.example/ip/198.51.100.0", "rdap": {"name": "ZZEXAMPLE-NET-1", "entities": ["Zzexample Holdings"]}},
+          reason="198.51.100.0/24 is a public range, which proves nothing alone")
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted for the night"})
+    _full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    n, edited = put_back(raw, "halted for the night", "Zzexample Holdings")
+    problems = lint(recorded(clean, "sanitized", edited), signed)
+    assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
+
+
+def test_a_path_quoted_without_its_leading_slash_is_not_in_the_sanitized_tier(home, signed):
+    # The dispatcher's addendum to row X-sanitized-tier: a path the model holds, quoted in free text without its leading
+    # slash, is replaced as the path is, and rule 7 finds it put back; a short one that no longer reads as a path stays.
+    verified_csp()
+    scan_with_alert(path="/rest/basket/items")
+    refused_call(reasons=("the crawl stopped at rest/basket/items", "it never reached ftp"))
+    full, clean = models(signed)
+    r = report()
+    raw = r.render(clean, "sanitized")
+    assert b"rest/basket/items" in r.render(full, "full") and b"rest/basket/items" not in raw
+    lines = lines_of(raw)
+    (n,) = [i for i, line in enumerate(lines) if "the crawl stopped at" in line]
+    assert re.search(r"the crawl stopped at P-[0-9a-f]{12}; it never reached ftp`", lines[n])
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    lines[n] = re.sub(r"stopped at P-[0-9a-f]{12}", "stopped at rest/basket/items", lines[n])
+    problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
+
+
 def test_a_one_letter_parameter_leaves_finding_ids_and_record_names_whole(home, tmp_path, keys, signed):
     # A parameter named f is a token of the sanitized tier's table. Knight's own ids, record names, hashes and times hold
     # no target value, so the token never rewrites the F of a finding id or the tool in a record name.
@@ -652,7 +722,11 @@ def test_a_finding_id_a_target_wrote_puts_no_finding_into_section_4(home, tmp_pa
     path, pub = signed
     full, clean = render_both(path, pub, tmp_path / "out")
     assert planted in section(full.read_bytes(), 4)
-    assert report().keyed_id(ENGAGEMENT, planted) in section(clean.read_bytes(), 4)
+    # X-sanitized fix round, deviation 2 (option (ii)): a title the catalog does not name prints in the sanitized tier
+    # as its rule id, so the planted id stands there neither as written nor keyed (it was keyed before the fix).
+    sanitized_four = section(clean.read_bytes(), 4)
+    assert planted not in sanitized_four and report().keyed_id(ENGAGEMENT, planted) not in sanitized_four
+    assert "ZAP rule 10038" in sanitized_four
     for kept in (full, clean):
         assert lint(kept, signed) == [], kept.name
     capsys.readouterr()
@@ -679,6 +753,26 @@ def test_an_excerpt_or_attack_put_into_the_sanitized_tier_fails(home, signed):
         edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(planted) + " <!--claim:", 1)
         problems = lint(recorded(clean, "sanitized", "\n".join(edited).encode("utf-8")), signed)
         assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems, planted
+
+
+def test_a_dropped_findings_short_excerpt_standing_whole_in_the_sanitized_tier_fails(home, signed):
+    # Hole 3 of row X-sanitized-tier, lint's side: rule 7 reads the excerpts and attacks of every finding, in every state,
+    # not only those a line prints, so a dropped finding's excerpt put back as a whole value fails with the excerpt's
+    # own problem, even one shorter than MIN_EXCERPT, which the token table never holds.
+    lab()
+    scan_with_alert("q6", path="/dropped", evidence="zzshort")
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["location"]["path"] == "/dropped"]
+    verdict("finding_dropped", f, replay(f, "10038-negative.jsonl", run_id="v6"))
+    full, clean = models(signed)
+    r = report()
+    assert len("zzshort") < r.MIN_EXCERPT and "zzshort" not in r.render(full, "full").decode("utf-8")
+    raw = r.render(clean, "sanitized")
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "Scope SHA" in line)
+    lines[n] = lines[n].replace(" <!--claim:", ", " + r.markdown_code("zzshort") + " <!--claim:", 1)
+    problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems
 
 
 def test_lint_with_another_notes_file_or_scope_names_it(home, tmp_path, keys, signed):

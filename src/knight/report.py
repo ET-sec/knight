@@ -113,8 +113,11 @@ a value. A loot handle in free text, `{loot:<kind>:L-<12 hex>}`, is cut to
 `{loot:<kind>}`. Free text (gate reasons, plan notes, failure text, verdict
 reasons, the tester's prose) passes an exact token replacement built from the
 model's own host, address, path and parameter values and the target side
-values the chain holds up to the head (`_hidden`), longest first, case
-insensitive and in percent encoded form; a value outside the tester's prose
+values the chain, the scope and every finding hold up to the head (`_hidden`),
+whatever the finding's state, a query's values too, longest first, case
+insensitive, in percent encoded form and a path also without its leading
+slash; a value too short to replace safely is left alone (`_short`), and a
+table larger than `TABLE_MAX` refuses the tier; a value outside the tester's prose
 then has each address and dotted host name left turned into a handle by its
 shape (`_shapes`). What Knight makes itself, SHA-256
 values, record file names and chain times, holds no target value and passes
@@ -171,11 +174,13 @@ the scope cannot be read. The rules:
 6. The tester's prose names no host, address, URL or path that no claim
    holds, and in the sanitized tier none at all except handles.
 7. In the sanitized tier only: no value a target wrote and no tester prose
-   holds a host, address, path or parameter name of the full model (the
-   token table `sanitize` replaces from), no line holds a loot handle, a
-   raw finding id or a link to a host that is not a handle, and no line holds the text of a
-   scanner's evidence excerpt or attack, found whole: one shorter than
-   `MIN_EXCERPT` only as a whole code span.
+   holds a host, address, path, parameter name, query value, owner name or
+   record value of the full model (the token table `sanitize` replaces from,
+   so the two read one list), no line holds a loot handle, a raw finding id
+   or a link to a host that is not a handle, and no line holds the text of a
+   scanner's evidence excerpt or attack of any finding, found whole: one
+   shorter than `MIN_EXCERPT` only as a whole code span. A table past
+   `TABLE_MAX` is a problem of its own.
 8. With `--signed`: a `report_signed` entry names the file's SHA-256 for
    its tier, and every one that does carries a statement naming this
    report whose signature verifies with the operator's public key, a
@@ -207,20 +212,22 @@ reject`).
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import ipaddress
 import json
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
 import yaml
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, decision, failure, findings, joust, loot, osint, passkey, paths, records, run, schema, tools
+from knight import audit, decision, failure, findings, joust, loot, osint, parse, parsers, passkey, paths, records, run, schema, tools
 from knight.gate import repo_root
 from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
@@ -318,6 +325,12 @@ class Model:
     hidden: tuple[Value, ...] = ()
     # The renderer version the model was built for, one of RENDERERS; `render` names it in the header.
     renderer: str = RENDERER
+    # Knight's and the scanners' own words (`_record_words`) the full model was built with: the token table learns no
+    # query value of a URL that is one of them, as `_finding_values` learns none (fix round, candidate 4).
+    words: frozenset[str] = frozenset()
+    # Each finding's title with the ZAP rule that raised it, so the sanitized tier prints a title only when the catalog
+    # names that rule so (`_zap_catalog`; fix round, deviation 2, option (ii)).
+    titles: tuple[tuple[str, str], ...] = ()
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -433,47 +446,207 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _machine_only(chain, calls, candidates, osint, renderer),
         _tester(notes),
     )
+    hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections)))
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=_hidden(entries, verified_scope, renderer), renderer=renderer)
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys(hidden)), renderer=renderer,
+                 words=frozenset(_record_words(osint, found)),
+                 titles=tuple(dict.fromkeys((str(f.get("title")), str((f.get("standards") or {}).get("zap_plugin_id") or "")) for f in found)))
 
 
-# The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it. A refused or
-# halted call's resolved address is never rendered on its own line, but the gate writes it into the call's reasons.
-# A verdict entry names the step's target, its canonical address and the address the guard gave the tool, which no
-# other entry kind listed here holds. Its row is read only for a renderer that lists verdicts (`_hidden`).
+# The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it, each a dotted
+# path that steps into every item of a list it meets. A refused or halted call's resolved address is never rendered on
+# its own line, but the gate writes it into the call's reasons. A proof's reason quotes the registry's owner names and
+# the owner the operator attested, which no line prints on its own.
+OWNER_SIDE: tuple[tuple[str, str], ...] = (
+    ("attested_owner", "param"), ("cloud_account", "param"), ("supporting.name", "url"), ("supporting.rdap.url", "url"),
+    ("supporting.rdap.name", "param"), ("supporting.rdap.handle", "param"), ("supporting.rdap.entities", "param"),
+    # The values from outside Knight a failed proof's reason quotes (authorize.AuthorizationError.outside): the
+    # registry's names when they do not match the attestation, and the blocks it gives when the range reaches past them.
+    ("outside.names", "param"), ("outside.blocks", "host"),
+)
 TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
     "call": (("target", "host"), ("resolved_address", "address")),
+    # A Joust verdict names the step's target, its canonical address and the address the guard gave the tool, which no
+    # other entry kind listed here holds. Its row is read only for a renderer that lists verdicts (`_hidden`).
     joust.VERDICT: (("target", "host"), ("address", "address"), ("source_address", "address")),
-    PROOF: (("entry", "host"), ("name", "url")),
-    "authorization_revoked": (("entry", "host"), ("name", "url")),
+    PROOF: (("entry", "host"), ("name", "url"), *OWNER_SIDE),
+    "authorization_revoked": (("entry", "host"), ("name", "url"), *OWNER_SIDE),
     "osint_query": (("subject", "host"),),
     "lane_stopped": (("target", "host"),),
 }
-SCOPE_SIDE = ("targets", "excluded", "flagged_decoys", "capture")
+# The scope's target side values, read the same way: its entries, and the owner and cloud account it attests.
+SCOPE_SIDE: tuple[tuple[str, str], ...] = (
+    ("targets", "host"), ("excluded", "host"), ("flagged_decoys", "host"), ("capture", "host"),
+    ("authorization.attested.owner", "param"), ("authorization.attested.cloud_account", "param"),
+)
+# The fields of a finding that hold a target side value, with the kind the sanitized tier gives each, read from every
+# finding `findings.collect` lists, whatever its state. A path's query is split into its names and values, each a
+# parameter. A lane whose findings carry another such field adds its row here.
+FINDING_SIDE: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("location", "path"), "path"),
+    (("location", "url"), "url"),
+    (("location", "param"), "param"),
+    (("evidence_excerpt",), "excerpt"),
+    (("attack",), "excerpt"),
+)
 
 
-def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], renderer: str) -> tuple[Value, ...]:
-    """Every target side value the entries and the scope hold: each call's target and resolved address, each Joust
-    verdict's target, address and source address, each proof's entry and name, each OSINT query's subject, each lane
-    stop's target, and the scope's entries with the addresses it lists.
+def _finding_values(found: list[dict[str, Any]]) -> list[Value]:
+    """The target side values of every finding (`FINDING_SIDE`), in every state: a verified one, a candidate, a dropped
+    one and one the tester rejected alike. A query value too short to replace safely is left out (`_short`), and so is
+    one of Knight's or a scanner's own words (`_record_words`), as the record walk leaves them, so a query value such as
+    `status` never rewrites Knight's own reasons."""
+    words = _record_words([], found)
+    out: list[Value] = []
+    for f in found:
+        # A title the catalog does not name is a target side value too, as free text may quote it (deviation 2).
+        if f.get("title") and not _catalogued(f):
+            out.append(Value(str(f["title"]), "param"))
+        for keys, kind in FINDING_SIDE:
+            held: Any = f
+            for key in keys:
+                held = held.get(key) if isinstance(held, dict) else None
+            if not isinstance(held, str) or not held:
+                continue
+            if kind not in ("path", "url"):
+                out.append(Value(held, kind))
+                continue
+            # A path's or a URL's query is learned name by name and value by value, through the one filter, so the URL a
+            # finding carries beside its path never learns what its path leaves (fix round, candidate 4).
+            base, _q, query = held.partition("?")
+            out.append(Value(base, kind))
+            out += _query_values(query, words)
+    return out
 
-    A renderer in NO_JOUST reads no verdict entry here, as it reads none in section 5. The sanitized tier's token table
-    (`_token_table`) and the leak search of lint rule 7 (`_leaks`) are built from these values, and a value in the
-    table is replaced wherever free text spells it, with a port after it too, where the shape pass leaves it as
-    written. With a verdict's source address in its table, a report one of those renderers wrote would render other
-    bytes once the chain gained a verdict, and would no longer lint."""
+
+# The separators a query's pairs stand between: '&', and ';', which some servers take too (fix round). parse_qsl
+# splits on '&' alone, so the split is Knight's own.
+QUERY_SEPARATORS = re.compile(r"[&;]")
+
+
+def _query_values(query: str, words: set[str]) -> list[Value]:
+    """Each name of `query` as a parameter, and each value unless it is short (`_short`) or one of `words`."""
+    out: list[Value] = []
+    for name, _eq, value in (pair.partition("=") for pair in QUERY_SEPARATORS.split(query)):
+        out += [Value(t, "param") for t in (name, value) if t and (t == name or not _short(t) and t.lower() not in words)]
+    return out
+
+
+def _values_at(doc: Any, at: str) -> list[str]:
+    """The strings at the dotted path `at` in `doc`, stepping into every item of each list on the way and at the end."""
+    held = [doc]
+    for step in at.split("."):
+        held = [h.get(step) for h in held if isinstance(h, dict)]
+        held = [i for h in held for i in (h if isinstance(h, list) else [h])]
+    return [h for h in held if isinstance(h, str) and h]
+
+
+def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[str, Any]], renderer: str) -> tuple[Value, ...]:
+    """Every target side value the entries, the scope and the findings hold: each call's target and resolved address,
+    each proof's entry and name, the registry's owner names and the attested owner and cloud account a proof or a
+    revoked proof holds, each OSINT query's subject, each lane stop's target, the scope's entries with the addresses
+    it lists and the owners it attests, and each finding's path, URL, query names and values, parameter, and the
+    scanner's evidence excerpt and attack (`_finding_values`). A name or a value too short to replace safely is left
+    out (`_short`); a host never is.
+
+    Each Joust verdict's target, address and source address too, except for a renderer in NO_JOUST, which reads no
+    verdict entry here, as it reads none in section 5: the sanitized tier's token table and lint rule 7's leak search
+    are built from these values, so a report one of those renderers wrote would otherwise render other bytes once the
+    chain gained a verdict, and would no longer lint."""
     out: list[Value] = []
     for e in entries:
         d = e.get("data")
         if isinstance(d, dict) and not (e.get("kind") == joust.VERDICT and renderer in NO_JOUST):
-            out += [Value(d[field], kind) for field, kind in TARGET_SIDE.get(str(e.get("kind")), ()) if isinstance(d.get(field), str) and d[field]]
-    for field in SCOPE_SIDE:
-        out += [Value(item, "host") for item in sc.get(field) or [] if isinstance(item, str) and item]
+            out += [Value(text, kind) for at, kind in TARGET_SIDE.get(str(e.get("kind")), ()) for text in _values_at(d, at)
+                    if kind == "host" or not _short(text)]
+    out += [Value(text, kind) for at, kind in SCOPE_SIDE for text in _values_at(sc, at) if kind == "host" or not _short(text)]
     resolved = sc.get("resolved")
     if isinstance(resolved, dict):
         for name, addresses in resolved.items():
             out += [Value(str(name), "host"), *(Value(a, "host") for a in addresses or [] if isinstance(a, str) and a)]
+    out += _finding_values(found)
     return tuple(dict.fromkeys(out))
+
+
+# The list fields of a run record's result that are not what the tool returned: the reasons are Knight's own sentences,
+# which the chain holds too, and the argv is the command Knight built. Every other list field of `run.Result` is walked.
+NOT_RESULTS = ("reasons", "argv")
+# nmap's own words for a port's and a host's state and for how it named a service, which its records hold beside what
+# the target sent, and which are English words a tester's prose uses ("anyone can open the file").
+NMAP_WORDS = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered", "up", "down", "unknown", "skipped", "probed", "table")
+
+
+def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any]]) -> set[str]:
+    """The words a record holds that are Knight's or a scanner's own, in lower case, which the sanitized tier never
+    replaces: the verifier's criteria table, the parsers' field names (a basis lists them), ZAP's risk and confidence
+    words, nmap's state words (`NMAP_WORDS`), the OSINT fact and subject kinds and source names, the failure words, URL
+    schemes, and each finding's title,
+    a ZAP rule's name, which the sanitized tier prints by design."""
+    words = {w for w in _strings(verify_web.table().doc)}
+    words |= {name for table in parsers.FIELDS.values() for name in table}
+    words |= {name for kinds in parsers.OSINT_FACTS.values() for kind, table in kinds.items() for name in (kind, *table)}
+    words |= {*parse.ZAP_RISK, *parse.ZAP_CONFIDENCE, *osint.KINDS, *run.FAILURES, *NMAP_WORDS, "http", "https", "ws", "wss"}
+    # A finding's states, the entry kinds that move it and the verifier's results (fix round, candidate 4): a query
+    # value such as "verified" otherwise replaced the word in Knight's and the tester's sentences.
+    words |= {*findings.STATUSES, *(row[1] for row in findings.TRANSITIONS), *findings.VERDICTS, *findings.VERDICTS.values()}
+    # A title is Knight's own only when the catalog names its rule so (fix round, deviation 2); any other is learned.
+    words |= {str(r.get("source")) for r in osint_records} | {str(f.get("title")) for f in found if _catalogued(f)}
+    return {w.lower() for w in words}
+
+
+def _strings(doc: Any) -> list[str]:
+    """Every string leaf of `doc`."""
+    if isinstance(doc, dict):
+        return [s for v in doc.values() for s in _strings(v)]
+    if isinstance(doc, list):
+        return [s for v in doc for s in _strings(v)]
+    return [doc] if isinstance(doc, str) else []
+
+
+def _by_shape(text: str) -> str:
+    """The kind the sanitized tier gives a value a record holds, by its shape: a URL, a path, an address, a dotted host
+    name, and anything else a parameter."""
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", text):
+        return "url"
+    if text.startswith("/"):
+        return "path"
+    if _address(text):
+        return "address"
+    return "host" if HOST_TEXT.fullmatch(text) else "param"
+
+
+def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found: list[dict[str, Any]], kept: set[str]) -> list[Value]:
+    """Every string a vouched run record's results or an OSINT record's facts and people hold, by shape (`_by_shape`).
+    The results are the record's list fields of `run.Result`, read with `dataclasses.fields`, so a field added there is
+    learned the day it lands. Left out: what the sanitized tier shows as it is (`kept`), what Knight makes (`_own`), a
+    number, Knight's and a scanner's own words (`_record_words`), a finding's excerpt or attack that no field but a
+    scanner alert's evidence or attack holds, which the finding gives under its own rule, and a value too short to
+    replace safely (`_short`)."""
+    listed = [f.name for f in fields(run.Result) if "list" in str(f.type) and f.name not in NOT_RESULTS]
+    held = [s for _entry, _data, body in calls for name in listed for s in _strings(body.get(name))]
+    held += [s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))]
+    words = _record_words(osint_records, found)
+    # A finding's excerpt and attack are learned from the finding, under the excerpt rule (`MIN_EXCERPT`), which leaves a
+    # short one alone. The same text in any other field, such as nmap's product beside ZAP's Server header evidence, is
+    # learned here.
+    elsewhere = {s for _entry, _data, body in calls for name in listed for s in _strings(_without_excerpts(name, body.get(name)))}
+    elsewhere |= {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
+    excerpts = {f.get(key) for f in found for key in ("evidence_excerpt", "attack")} - elsewhere
+    out: list[Value] = []
+    for text in dict.fromkeys(held):
+        if (not text.strip() or text in kept or _own(text) or re.fullmatch(r"[-+]?[0-9]+(\.[0-9]+)?", text) or text.lower() in words
+                or text in excerpts or _short(text)):
+            continue
+        out.append(Value(text, _by_shape(text)))
+    return out
+
+
+def _without_excerpts(name: str, held: Any) -> Any:
+    """A record's result list `name`, with each scanner alert's evidence and attack taken out when it holds alerts: the
+    fields a finding's excerpt and attack are read from (`findings`)."""
+    if name != "alerts" or not isinstance(held, list):
+        return held
+    return [{k: v for k, v in item.items() if k not in ("evidence", "attack")} if isinstance(item, dict) else item for item in held]
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -583,7 +756,7 @@ def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim) -> S
         elif held:
             parts.append(": attested by the operator, which Knight did not check")
         else:
-            parts += [": not proven, ", _v(d.get("reason"), "text")]
+            parts += [": not proven, ", _v(d.get("reason"), REASON)]
         if d.get("checked_at"):
             parts += [", checked at ", _v(d.get("checked_at"), "time")]
         parts.append(".")
@@ -646,7 +819,7 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
     lines: list[Line] = [_text(intro) for intro in dict.fromkeys(row.section4_intro for name, row in findings.LANES.items() if name in lanes)]
     said = notes.data.get("findings") or {}
     for f in verified:
-        lines.append(Line("heading", ("Finding ", _v(f["id"], "id"), ": ", _v(f["title"], "text"))))
+        lines.append(Line("heading", ("Finding ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE))))
         # The finding's lane prints what it holds; the heading and the tester's notes are the same for every lane.
         lines += _row(f).section4(chain, f, life, renderer)
         mine = said.get(f["id"])
@@ -1028,7 +1201,7 @@ def _covers(entry: str, target: str) -> bool:
 
 def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
     """Section 10's line for one web candidate: where ZAP saw it, its ZAP risk and sources (the web row of findings.LANES)."""
-    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
+    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
                         _v(f["severity"]["risk"], "name"), f", {_plural(len(f['sources']), 'source', 'sources')}"]
     if f.get("evidence_excerpt"):
         said += [", excerpt ", _v(f["evidence_excerpt"], "excerpt")]
@@ -1077,7 +1250,7 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
     for f in rows:
         named = life.get(f["id"], [])
         seqs = _finding_seqs([f], renderer)
-        head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ": "]
+        head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ": "]
         rejected = _rejection(f["id"], chain.entries)
         ver = f.get("verification")
         if f["status"] == "dropped" and ver:
@@ -1276,7 +1449,7 @@ def _stop_parts(kind: str, d: dict[str, Any]) -> list[Part]:
     if kind == "credential_revoke":
         out: list[Part] = ["the run credential of run ", _v(d.get("run_id"), "id"), " was revoked: ", _v(d.get("reason"), "text")]
     elif kind == "authorization_revoked":
-        out = ["the owner's proof for ", _v(d.get("entry"), "host"), " stopped holding: ", _v(d.get("reason"), "text")]
+        out = ["the owner's proof for ", _v(d.get("entry"), "host"), " stopped holding: ", _v(d.get("reason"), REASON)]
     elif kind == "credential_renew_failed":
         return ["renewing the run credential of run ", _v(d.get("run_id"), "id"), " failed on attempt ", _v(d.get("attempt"), "text"), ": ",
                 _v(d.get("reason"), "text"), "; ", *_class(d), "."]
@@ -1324,12 +1497,53 @@ def _stops(chain: _Chain) -> Section:
 # The handle kinds of the sanitized tier and the prefix each is shown with. loot.handle keys them under the engagement's
 # key apart from the loot kinds (cookie, url_secret and the rest); a handle is made again at each render and never stored.
 HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-"}
+
+# --- a proof's reason in the sanitized tier ---------------
+# A proof's or a revoked proof's reason is free text authorize.py and doh.py build, and many of their raises quote a
+# value no field names: another resolver's answer, a registry's words, another library's own message (Prover.check's
+# catch-all writes `type(exc).__name__: exc`). The sanitized tier never prints it: it prints the method and the fixed
+# sentence REASON_WITHHELD. The full tier prints the reason whole. (To print a reason whose every word is a word of
+# Knight's own strings is not enough: a registry name made of such words, such as "Cloud Security Services Inc", passes.)
+REASON = "reason"
+# Plain, naming no value, and true for every entry it stands for: a failed proof of any kind, and a revocation that ran
+# no ownership check (a re-signed scope, Knight's own pinned data changed, a stale proof).
+REASON_WITHHELD = "The reason is left out of this report. The full report has it."
+# A finding's title, the name of the ZAP rule that raised it (fix round, deviation 2, the option (ii)): the
+# sanitized tier prints it only when Knight's catalog, the lab answer key's ZAP rules (ZAP_CATALOG), names that rule with
+# that title, and otherwise "ZAP rule <plugin id>", since whether a rule builds its name from what it found is not
+# known. The full tier prints every title whole.
+TITLE = "title"
+ZAP_CATALOG = Path("lab") / "answer-key.yaml"
+
+
+@functools.lru_cache(maxsize=1)
+def _zap_catalog() -> dict[str, str]:
+    """Each ZAP rule Knight's catalog names, by plugin id, with its name."""
+    doc = yaml.safe_load((repo_root() / ZAP_CATALOG).read_text(encoding="utf-8")) or {}
+    rules = ((doc.get("zap_baseline") or {}).get("rules") or []) if isinstance(doc, dict) else []
+    return {str(r["id"]): str(r["name"]) for r in rules if isinstance(r, dict) and "id" in r and "name" in r}
+
+
+def _catalogued(f: dict[str, Any]) -> bool:
+    """True when Knight's catalog names finding `f`'s rule with `f`'s title."""
+    plugin_id = str((f.get("standards") or {}).get("zap_plugin_id") or "")
+    return bool(plugin_id) and _zap_catalog().get(plugin_id) == str(f.get("title"))
+
+
+def _title(text: str, plugin_id: str) -> str:
+    """A finding's title as the sanitized tier prints it: whole when the catalog names its rule so, else its rule id."""
+    return text if plugin_id and _zap_catalog().get(plugin_id) == text else f"ZAP rule {plugin_id or 'unknown'}"
+
+
 # A loot handle as a finding's free text carries it. The sanitized tier keeps the kind alone, so a reader cannot link one
 # session value across findings.
 LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):L-[0-9a-f]{12}\}")
 # The value kinds the sanitizer replaces whole, by field; every other kind is free text, except what Knight makes (`_own`)
 # and the kinds it keeps (`KEPT_KINDS`).
 BY_FIELD = ("host", "address", "path", "param", "url")
+# The value kinds the token table learns: those above, and a scanner's evidence excerpt or attack, which no line of
+# the sanitized tier prints but free text can quote; one shorter than `MIN_EXCERPT` is never replaced in free text.
+LEARNED = (*BY_FIELD, "excerpt")
 # A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
 OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -1419,8 +1633,9 @@ class _Handles:
             out += "?" + "&".join(self.of("path", n) for n in names)
         return out
 
-    def tokens(self, value: Value) -> list[tuple[str, str]]:
-        """The text a structured value holds, each piece with the handle the sanitized tier writes for it."""
+    def tokens(self, value: Value, words: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
+        """The text a structured value holds, each piece with the handle the sanitized tier writes for it. A URL's query
+        value that is one of `words` is not learned (fix round, candidate 4)."""
         text = value.text
         if not text:
             return []
@@ -1428,6 +1643,10 @@ class _Handles:
             return [(text, self.host(text))]
         if value.kind in ("path", "param"):
             return [(text, self.of("path", text))]
+        if value.kind == "excerpt":
+            # A `P-` handle, as for a parameter; a short excerpt, such as one word ZAP kept, would replace that word
+            # wherever it stands, so it is left alone (`MIN_EXCERPT`).
+            return [(text, self.of("path", text))] if len(text) >= MIN_EXCERPT else []
         out = [(text, self.url(text))]
         u = urllib.parse.urlsplit(text)
         if u.scheme and u.netloc:
@@ -1435,7 +1654,10 @@ class _Handles:
                 out.append((u.hostname, self.host(u.hostname)))
             if u.path:
                 out.append((u.path, self.of("path", u.path)))
-            out += [(n, self.of("path", n)) for n, _eq, _v in (p.partition("=") for p in u.query.split("&")) if n]
+            for name, _eq, given in (p.partition("=") for p in QUERY_SEPARATORS.split(u.query)):
+                # A query value is learned beside its name, unless it is too short to replace safely (`_short`) or is
+                # one of Knight's or a scanner's own words.
+                out += [(t, self.of("path", t)) for t in (name, given) if t and (t == name or not _short(t) and t.lower() not in words)]
         return out
 
 
@@ -1447,38 +1669,171 @@ def _bounded(token: str) -> str:
     return head + re.escape(token) + tail
 
 
-def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], re.Pattern[str] | None]:
+# A value shorter than this is left alone in free text unless it reads as a path, a URL, an address or a host
+# (`_short`): header values and service words are full of two and three letter tokens that are also English words, and
+# replacing each one across the tester's prose would leave the tier unreadable. LIMITATIONS.md names the limit.
+SHORT_VALUE = 4
+
+
+def _short(text: str) -> bool:
+    """True for a value under `SHORT_VALUE` characters that does not read as a path, a URL, an address or a host."""
+    if len(text) >= SHORT_VALUE:
+        return False
+    return not ("/" in text or "://" in text or _address(text) or HOST_TEXT.fullmatch(text))
+
+
+# The most entries the sanitized tier's token table may hold. A target chooses how many pages, headers and frames its
+# replies hold, so it chooses how large the table grows. One ZAP report at parse.MAX_ALERTS instances, each at its own
+# URL, and one crawl at parse.MAX_PAGES pages need 99021 entries (tests/test_report.py,
+# `zap_and_crawl_at_their_caps`), and the bound stands over twice that. Measured on a laptop, that engagement's
+# sanitized tier takes about 7 seconds in 35 MiB, and the same padded to the bound about 25 to 31 seconds in 54 MiB.
+# Past the bound the sanitized tier is refused (`TableTooLarge`), never written with part of the table left out.
+TABLE_MAX = 250000
+
+
+class TableTooLarge(ReportError):
+    """The sanitized tier holds more values to replace than one render takes (`TABLE_MAX`). The full tier still renders
+    and lints, and sign, which signs both tiers together, refuses the report with this reason."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__(f"the sanitized tier is not rendered: it would have to replace {size} target values, more than the {TABLE_MAX} "
+                         "one render takes, and a tier with part of them left in place is never written; the full tier still renders "
+                         "and lints alone (knight report render --tier full), but knight report sign signs both tiers together, so this "
+                         "report cannot be signed: keep the full tier inside the engagement")
+
+
+# Letters Python's re takes for one another case insensitively that their case folds keep apart.
+FOLD_EXTRA = {"\u0131": "i"}
+
+
+@functools.lru_cache(maxsize=4096)
+def _fold_char(c: str) -> str:
+    """One character as the token table compares it: its lower case, cut to one character (U+0130 lowers to two), then
+    its case fold when that is one character, so the long s is an s and the Kelvin sign a k."""
+    low = c.lower()[0]
+    folded = low.casefold()
+    return FOLD_EXTRA.get(folded, folded) if len(folded) == 1 else low
+
+
+def _fold(text: str) -> str:
+    """`text` folded one character for one (`_fold_char`), so a token's place in the folded text is its place in the text."""
+    return text.lower() if text.isascii() else "".join(map(_fold_char, text))
+
+
+WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+class _Tokens:
+    """The token table as the scrubber and rule 7 search it: each folded form with its handle, indexed by its first
+    `HEAD` characters and the lengths of the forms that start so, so one pass over a text finds every token whatever the
+    table's size. At each place the longest form that stands whole there is taken (`_bounded`'s rule: an end that is a
+    letter or digit does not run on into another one)."""
+
+    HEAD = 3
+
+    def __init__(self, table: dict[str, str]) -> None:
+        self.table = table
+        lengths: dict[str, set[int]] = {}
+        for token in table:
+            lengths.setdefault(token[:self.HEAD], set()).add(len(token))
+        self.lengths = {head: sorted(found, reverse=True) for head, found in lengths.items()}
+        self.heads = sorted({len(head) for head in self.lengths})
+
+    def _whole(self, low: str, start: int, end: int) -> bool:
+        return not (low[start] in WORD_CHARS and start > 0 and low[start - 1] in WORD_CHARS
+                    or low[end - 1] in WORD_CHARS and end < len(low) and low[end] in WORD_CHARS)
+
+    def _at(self, low: str, start: int) -> int | None:
+        """The end of the longest form that stands whole at `start` in the folded text `low`, or None."""
+        best = None
+        for k in self.heads:
+            if start + k > len(low):
+                break
+            for n in self.lengths.get(low[start:start + k], ()):
+                if best is not None and start + n <= best:
+                    break
+                if start + n <= len(low) and low[start:start + n] in self.table and self._whole(low, start, start + n):
+                    best = start + n
+                    break
+        return best
+
+    def spans(self, text: str) -> list[tuple[int, int, str | None]]:
+        """Each run of tokens found in `text`, leftmost first: its start, its end and its token's handle. A token that
+        starts inside another and runs on past its end, such as a query value that starts one character into a path,
+        takes the run on, so no tail of it is left; such a run has no one token's handle, and its handle is None."""
+        low = _fold(text)
+        out: list[tuple[int, int, str | None]] = []
+        at = 0
+        while at < len(low):
+            end = self._at(low, at)
+            if end is None:
+                at += 1
+                continue
+            made: str | None = self.table[low[at:end]]
+            inner = at + 1
+            while inner < end:
+                further = self._at(low, inner)
+                if further is not None and further > end:
+                    end, made = further, None
+                inner += 1
+            out.append((at, end, made))
+            at = end
+        return out
+
+    def search(self, text: str) -> bool:
+        """True when `text` holds a token whole."""
+        low = _fold(text)
+        return any(self._at(low, at) is not None for at in range(len(low)))
+
+
+def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], _Tokens | None]:
     """Every host, address, path and parameter name the model holds, on its lines or among the target side values the chain
-    holds (`Model.hidden`), in lower case and in percent encoded form, each with its handle, and one pattern that finds any of them whole, longest first and case insensitively."""
+    holds (`Model.hidden`), folded (`_fold`), in percent encoded and in percent decoded form, a path also without its
+    leading slash, each with its handle, and the index that finds any of them whole, longest first and case
+    insensitively (`_Tokens`)."""
     table: dict[str, str] = {}
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
-    pairs = [pair for p in [*shown, *model.hidden] if p.kind in BY_FIELD for pair in handles.tokens(p)]
+    pairs = [pair for p in [*shown, *model.hidden] if p.kind in LEARNED for pair in handles.tokens(p, model.words)]
     for text, made in pairs:
-        for form in (text, urllib.parse.quote(text, safe=""), urllib.parse.quote(text, safe="/")):
+        # A path is also written without its leading slash, as a tester or a reason quotes it, unless that leaves a
+        # short value that no longer reads as a path (`_short`).
+        bare = text.lstrip("/")
+        texts = [text, bare] if text.startswith("/") and not _short(bare) else [text]
+        # A path learned with its last slash is also written without it (fix round, candidate 2).
+        texts += [t.rstrip("/") for t in list(texts) if t.endswith("/") and not _short(t.strip("/"))]
+        # A value a target sent percent encoded is also written decoded, as a reason or the tester quotes it; a query
+        # value's plus is a space there too.
+        texts += [d for t in list(texts) for d in (urllib.parse.unquote(t), urllib.parse.unquote_plus(t)) if d != t and not _short(d)]
+        # Each in both Unicode forms, composed and decomposed, as text copied from another program can be (fix round,
+        # candidate 3); _fold keeps one character for one, so a form's place in a text is still its place.
+        texts += [n for t in list(texts) if not t.isascii() for n in (unicodedata.normalize("NFC", t), unicodedata.normalize("NFD", t)) if n != t]
+        for form in (f for t in texts for f in (t, urllib.parse.quote(t, safe=""), urllib.parse.quote(t, safe="/"))):
             # A token with no letter or digit, such as the root path, names nothing and would only break Knight's sentences.
             if re.search(r"[A-Za-z0-9]", form):
-                table.setdefault(form.lower(), made)
-    pattern = re.compile("|".join(_bounded(t) for t in sorted(table, key=lambda t: (-len(t), t))), re.I) if table else None
-    return table, pattern
+                table.setdefault(_fold(form), made)
+                # A letter whose lower case is longer, such as U+0130, folds to one letter as written and to two in its
+                # lower case, so a form written in lower case is held too.
+                if not form.isascii():
+                    table.setdefault(_fold(form.lower()), made)
+    if len(table) > TABLE_MAX:
+        raise TableTooLarge(len(table))
+    return table, _Tokens(table) if table else None
 
 
 def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
     """Free text with every host, address, path and parameter name the model holds replaced by its handle, longest first,
     compared case insensitively and also in percent encoded form, each loot handle cut to its kind, and each finding id
     keyed (`keyed_id`). The text of a finding id is never searched for tokens, so a one-letter parameter cannot cut it."""
-    table, pattern = _token_table(model, handles)
-    folded = {key.casefold(): made for key, made in table.items()}
-
-    def made_for(found: str) -> str:
-        # re.I takes some characters for a letter whose lower case they are not, such as the long s for an s, so a match
-        # is looked up in lower case, then fully case folded, then against each token; a miss never raises.
-        made = table.get(found.lower()) or folded.get(found.casefold())
-        if made is None:
-            made = next((m for key, m in table.items() if re.fullmatch(re.escape(key), found, re.I)), None)
-        return made if made is not None else handles.of("path", found)
+    _table, found = _token_table(model, handles)
 
     def tokens(text: str) -> str:
-        return pattern.sub(lambda m: made_for(m.group(0)), text) if pattern else text
+        if found is None:
+            return text
+        out, last = [], 0
+        for start, end, made in found.spans(text):
+            out += [text[last:start], made if made is not None else handles.of("path", text[start:end])]
+            last = end
+        return "".join([*out, text[last:]])
 
     def scrub(text: str) -> str:
         text = LOOT_HANDLE.sub(r"{loot:\1}", text)
@@ -1529,10 +1884,15 @@ def sanitize(model: Model, engagement: str) -> Model:
         raise ReportError(f"the model is for engagement {model.engagement!r}, not {engagement!r}")
     handles = _Handles(engagement)
     scrub = _scrubber(model, handles)
+    titles = dict(model.titles)
 
     def clean(part: Part) -> Part:
         if not isinstance(part, Value) or part.kind in KEPT_KINDS or not part.text:
             return part
+        if part.kind == TITLE:
+            # The catalog's name or the rule id (option (ii)), then scrubbed as any text is, so a word of it that is
+            # also a learned value, such as a parameter named web, still becomes its handle.
+            return Value(_shapes(scrub(_title(part.text, titles.get(part.text, ""))), handles.host), part.kind)
         if FINDING_ID.fullmatch(part.text):
             return Value(handles.finding(part.text), part.kind)
         if _own(part.text):
@@ -1543,6 +1903,8 @@ def sanitize(model: Model, engagement: str) -> Model:
             return Value(handles.of("path", part.text), part.kind)
         if part.kind == "url":
             return Value(handles.url(part.text), part.kind)
+        if part.kind == REASON:
+            return Value(REASON_WITHHELD, part.kind)
         return Value(_shapes(scrub(part.text), handles.host), part.kind)
 
     sections = []
@@ -2172,10 +2534,15 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
     model, or excerpt text. It searches only what sanitize replaces: a value of a kind sanitize keeps (`KEPT_KINDS`) and
     the scheme and port of a URL it rebuilt are not searched."""
     problems: list[str] = []
-    _table, pattern = _token_table(model, _Handles(engagement))
+    try:
+        _table, tokens = _token_table(model, _Handles(engagement))
+    except TableTooLarge as exc:
+        problems.append(str(exc))
+        tokens = None
     kept = _kept(model)
-    excerpts = [terminal(p.text) for sec in model.sections for line in sec.lines for p in line.parts
-                if isinstance(p, Value) and p.kind == "excerpt" and re.search(r"[A-Za-z0-9]", p.text)]
+    # The excerpts and attacks of every finding, in every state: the same list the token table learns them from.
+    shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
+    excerpts = list(dict.fromkeys(terminal(p.text) for p in [*shown, *model.hidden] if p.kind == "excerpt" and re.search(r"[A-Za-z0-9]", p.text)))
     for i, line in enumerate(lines):
         if loot.HANDLE_TEXT.search(KIND_ONLY.sub(" ", line)):
             problems.append(f"line {i + 1}: the sanitized tier holds a loot handle")
@@ -2186,7 +2553,7 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         if not first <= i < body_end or marks[i] == FENCE:
             continue
         held = [line] if marks[i] == PROSE else _split(line)[0]
-        if pattern is not None and any(t not in kept and not _own(t) and pattern.search(_unkept(t)) for t in held):
+        if tokens is not None and any(t not in kept and not _own(t) and tokens.search(_unkept(t)) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
         if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(_unkept(t)) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
@@ -2197,7 +2564,11 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
 
 def _kept(model: Model) -> set[str]:
     """The values of the full model the sanitized tier shows as they are, because sanitize never replaces their kind."""
-    return {p.text for sec in model.sections if not sec.full_only for line in sec.lines if not line.full_only
+    return _kept_in(model.sections)
+
+
+def _kept_in(sections: Iterable[Section]) -> set[str]:
+    return {p.text for sec in sections if not sec.full_only for line in sec.lines if not line.full_only
             for p in line.parts if isinstance(p, Value) and p.kind in KEPT_KINDS}
 
 
@@ -2208,8 +2579,9 @@ def _unkept(text: str) -> str:
     return HANDLE.sub(" ", KIND_ONLY.sub(" ", ANY_FINDING_ID.sub(" ", text)))
 
 
-# An excerpt shorter than this, such as a word ZAP kept from a comment, counts in rule 7 only as a whole code span: as a
-# piece of text it would turn up inside hashes, handles and Knight's own words.
+# An excerpt shorter than this, such as a word ZAP kept from a comment, counts in rule 7 only as a whole code span, and
+# the token table never replaces it in free text: as a piece of text it would turn up inside hashes, handles and
+# Knight's own words.
 MIN_EXCERPT = 8
 
 

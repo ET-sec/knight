@@ -2928,8 +2928,22 @@ def _report_render(args: argparse.Namespace) -> int:
     notes_file = report.load_notes(Path(args.notes))
     model = report.build(args.engagement, verified, args.at, notes_file)
     # Both tiers come from the one model and are rendered before either is written, so a tier that fails writes nothing.
+    # One refusal is the exception: past the token table's bound, --tier both writes the full tier, refuses only the
+    # sanitized one with the bound and the count, and exits 2, since writing neither would discard the operator's own
+    # output (X-sanitized fix round, condition 5).
     tiers = report.TIERS if args.tier == "both" else (args.tier,)
-    made = [(tier, report.sanitize(model, args.engagement) if tier == "sanitized" else model) for tier in tiers]
+    made: list[tuple[str, report.Model]] = []
+    refused: report.TableTooLarge | None = None
+    for tier in tiers:
+        if tier != "sanitized":
+            made.append((tier, model))
+            continue
+        try:
+            made.append((tier, report.sanitize(model, args.engagement)))
+        except report.TableTooLarge as exc:
+            if args.tier != "both":
+                raise
+            refused = exc
     rendered = [(tier, m, report.render(m, tier)) for tier, m in made]
     for tier, m, raw in rendered:
         kept, entry = report.write(m, tier, raw, Path(args.out) if args.out else None)
@@ -2938,6 +2952,9 @@ def _report_render(args: argparse.Namespace) -> int:
               f"recorded as audit chain entry {entry['seq']}")
         if tier == "sanitized":
             print(SANITIZED_WARNING, file=sys.stderr)
+    if refused is not None:
+        print(f"the sanitized tier was not written: {t(str(refused))}", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -1605,6 +1605,38 @@ def test_a_platform_owner_is_named_in_the_refusal():
     )
 
 
+# --- X-sanitized fix round, candidate 1: a failed attestation names the registry's owners and blocks in a field ------
+# The refusal's reason quotes RDAP's names and blocks, values from outside Knight that the report's sanitized tier must
+# learn. Before the fix they stood only in the reason's words, with no field the report reads, so they reached the
+# sanitized tier as written. Each test below failed before the fix: the result held no `outside`.
+
+
+def test_a_failed_attestation_carries_the_registrys_names_and_blocks_it_quotes_in_a_field():
+    proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested("Client Shop"), "203.0.113.5")["203.0.113.0/28"]
+    assert "but RDAP lists EXAMPLE-NET, Example Hosting Inc." in proof["reason"]
+    assert proof["outside"] == {"names": ["EXAMPLE-NET", "Example Hosting Inc."]}
+    proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc(start="203.0.113.0", end="203.0.113.7"))}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert "(203.0.113.0/29)" in proof["reason"] and proof["outside"] == {"blocks": ["203.0.113.0/29"]}
+    # A fragment of a name is refused with the registry's names quoted too, so it carries them as well.
+    proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested("e"), "203.0.113.5")["203.0.113.0/28"]
+    assert proof["outside"] == {"names": ["EXAMPLE-NET", "Example Hosting Inc."]}
+    # A refusal that quotes nothing from RDAP carries no field.
+    proof = proofs_for(World(), letter(targets=("203.0.113.0/28",)), "203.0.113.5")["203.0.113.0/28"]
+    assert "no owner's record in the reverse DNS zone at" in proof["reason"] and "outside" not in proof
+
+
+def test_a_revoked_proof_carries_the_outside_values_its_reason_quotes(monkeypatch):
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    prover = World().prover()
+    result = {"verified": False, "method": "attested", "reason": "but RDAP lists ZZ-NET", "outside": {"names": ["ZZ-NET"]}}
+    prover._stop(letter(), "203.0.113.0/28", result, False)
+    (revoked,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
+    assert revoked["reason"] == "but RDAP lists ZZ-NET" and revoked["outside"] == {"names": ["ZZ-NET"]}
+    # A stale answer wraps the last reason, and keeps what it quotes.
+    stale = prover._stale(letter(), datetime(2026, 10, 20, tzinfo=UTC), result)
+    assert stale["reason"].endswith("but RDAP lists ZZ-NET") and stale["outside"] == {"names": ["ZZ-NET"]}
+
+
 def test_the_attest_only_list_equals_the_gates():
     assert [str(n) for n in addresses.ATTEST_ONLY] == gate_list("attest_only_ranges")
     assert authorize.ATTEST_ONLY is addresses.ATTEST_ONLY

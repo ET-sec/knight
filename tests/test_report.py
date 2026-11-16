@@ -5,6 +5,8 @@ The setup writes records and chain entries the way the run loop and `knight veri
 tests/test_findings.py), so what each test exercises is the reporter. Rendered Markdown is read back through
 markdown-it-py, the dev dependency, as a reader's viewer would show it."""
 
+import ast
+import dataclasses
 import hashlib
 import html
 import importlib
@@ -19,6 +21,7 @@ import socket
 import sqlite3
 import sys
 import types
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -1108,6 +1111,779 @@ def test_a_loot_handle_becomes_its_kind_only(home, signed):
     (row,) = rows_with(clean, 7, "Refused:")
     assert row[0].endswith(": the request carried {loot:cookie}; class unclassified: the entry records no failure class.")
     assert "L-0123456789ab" not in clean.decode("utf-8")
+
+
+# The states a web finding can be in when a report renders it, as the class table of row X-sanitized-tier lists them.
+WEB_STATES = ("ver", "vrej", "cand", "crej", "drop", "reopened", "inconclusive")
+
+
+def scan_instance(run_id: str, **instance) -> None:
+    """A ZAP baseline that reported Juice Shop's rule 10038 alert at one instance, its fields given, as the run loop keeps it."""
+    doc = json.loads(ZAP_JUICE_SHOP.read_text())
+    alert = dict(doc["site"][0]["alerts"][0])
+    alert["instances"] = [{"id": "0", "method": "GET", "param": "", "attack": "", "evidence": "", "otherinfo": "", **instance}]
+    doc["site"] = [{**doc["site"][0], "alerts": [alert]}]
+    raw = json.dumps(doc).encode()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    run.write_record(run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts),
+                     {"origin": {"scheme": "http", "port": 3000}})
+
+
+def web_finding_in(state: str, tmp_path, keys, signed, quoted: list[str], prose: bool = True, **instance) -> tuple[bytes, bytes, list[str]]:
+    """One web finding left in `state` (WEB_STATES), each of `quoted` written into its rejection reason when the tester
+    rejected it, into a halt reason and, with `prose`, into the notes' summary; both tiers rendered, written and linted.
+    The full and the sanitized bytes, and every problem lint found in either tier."""
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    verified_scope = scope.verify(path, pub)
+    scan_instance("z1", **instance)
+    (f,) = findings.collect(ENGAGEMENT)
+    if state in ("ver", "vrej"):
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    elif state == "drop":
+        verdict("finding_dropped", f, replay(f, "10038-negative.jsonl"))
+    elif state == "inconclusive":
+        verdict("finding_replay_inconclusive", f, replay(f, "mixed.jsonl"))
+    elif state == "reopened":
+        three_verdict("finding_dropped", f, three(f, "10038-negative.jsonl"))
+        scan_instance("z2", **instance)
+    if state in ("vrej", "crej"):
+        findings.reject(ENGAGEMENT, f["id"], "checked by hand: " + ", ".join(quoted), "operator-1", keys[0], pub, verified_scope=verified_scope)
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted over " + ", ".join(quoted)})
+    notes = yaml.safe_load(NOTES.read_text())
+    if prose:
+        notes["summary"] = "\n".join(f"The tester looked at {q} by hand." for q in quoted)
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(notes_path))
+    clean = report.sanitize(model, ENGAGEMENT)
+    raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
+    kept = {tier: report.write(model if tier == "full" else clean, tier, raw)[0] for tier, raw in raws.items()}
+    problems = [p for tier in kept for p in report.lint(kept[tier], ENGAGEMENT, scope=path, pub=pub, notes=notes_path)]
+    return raws["full"], raws["sanitized"], problems
+
+
+@pytest.mark.parametrize("state", WEB_STATES)
+def test_a_web_findings_query_value_is_not_in_the_sanitized_tier(home, tmp_path, keys, signed, state):
+    # Hole 2 of row X-sanitized-tier: the token table took a URL's query names and never its values, and learned no
+    # value of a finding's own fields at all, so a query value quoted in free text stood in the sanitized tier as
+    # written, whatever the finding's state, a verified one first. Now every finding's query values are learned.
+    value = f"zzqv{state}"
+    full, clean, problems = web_finding_in(state, tmp_path, keys, signed, [value], uri=f"http://juice-shop.lab.test:3000/zz{state}?item={value}")
+    assert value in full.decode("utf-8")
+    assert value not in clean.decode("utf-8").lower()
+    assert problems == []
+
+
+@pytest.mark.parametrize("state", ("vrej", "cand", "crej", "drop"))
+def test_a_web_findings_parameter_is_not_in_the_sanitized_tier(home, tmp_path, keys, signed, state):
+    # Hole 1 of row X-sanitized-tier: a finding's parameter (a POST field, header or cookie name) was learned only from
+    # section 4's line, which a verified finding that was not rejected alone prints, so in any other state it stood in
+    # the sanitized tier as written wherever free text quoted it. Now every finding's parameter is learned.
+    param = f"zzparam{state}"
+    full, clean, problems = web_finding_in(state, tmp_path, keys, signed, [param], uri=f"http://juice-shop.lab.test:3000/zz{state}", param=param)
+    assert full.decode("utf-8").count(param) >= 2
+    assert param not in clean.decode("utf-8").lower()
+    assert problems == []
+
+
+@pytest.mark.parametrize("state", ("vrej", "crej", "drop"))
+def test_a_rejected_or_dropped_findings_excerpt_and_attack_are_not_in_the_sanitized_tier(home, tmp_path, keys, signed, state):
+    # Hole 3 of row X-sanitized-tier: the scrubber never replaced a scanner's excerpt or attack, and rule 7 knew them only
+    # from section 4 and 10 lines, which a rejected or dropped finding never prints, so quoted in its rejection reason,
+    # a halt or the tester's prose they stood in the sanitized tier and lint passed them.
+    excerpt, attack = f"zzExcerpt{state}01", f"zzAttack{state}01"
+    full, clean, problems = web_finding_in(state, tmp_path, keys, signed, [excerpt, attack], uri=f"http://juice-shop.lab.test:3000/zz{state}",
+                                           evidence=excerpt, attack=attack)
+    for value in (excerpt, attack):
+        assert value in full.decode("utf-8")
+        assert value.lower() not in clean.decode("utf-8").lower()
+    assert problems == []
+
+
+def test_a_candidates_excerpt_in_prose_is_replaced_not_refused(home, tmp_path, keys, signed):
+    # Before row X-sanitized-tier lint refused a candidate's excerpt quoted in the tester's prose, which the operator
+    # could only fix by editing the notes; now the scrubber replaces it with a P- handle and the tier lints.
+    excerpt = "zzExcerptcand01"
+    full, clean, problems = web_finding_in("cand", tmp_path, keys, signed, [excerpt], uri="http://juice-shop.lab.test:3000/zzcand", evidence=excerpt)
+    assert f"The tester looked at {excerpt} by hand." in full.decode("utf-8")
+    assert re.search(r"The tester looked at P-[0-9a-f]{12} by hand\.", clean.decode("utf-8"))
+    assert problems == []
+
+
+def test_an_excerpt_below_min_excerpt_is_not_scrubbed_in_free_text(home, tmp_path, keys, signed):
+    # MIN_EXCERPT stays the floor for replacing an excerpt in free text, so a short one, such as
+    # a word ZAP kept from a comment, is left as written there; lint still finds it standing whole as a value.
+    report = importlib.import_module("knight.report")
+    short = "zzshort"
+    assert len(short) < report.MIN_EXCERPT
+    _full, clean, problems = web_finding_in("cand", tmp_path, keys, signed, [short], uri="http://juice-shop.lab.test:3000/zzcand", evidence=short)
+    assert f"halted over {short}" in clean.decode("utf-8")
+    assert problems == []
+
+
+OWNERS = ("Zzexample Holdings", "ZZEXAMPLE-NET-1", "ZZEXAMPLE-HANDLE-1", "Zzattested Owner Ltd", "zzcloudaccount")
+RDAP_REASON = (f"198.51.100.0/24 is a public range: RDAP lists {OWNERS[1]}, {OWNERS[0]} as its owner, which supports the attestation by "
+               f"{OWNERS[3]} for account {OWNERS[4]} and proves nothing alone; a public address needs proof tied to it")
+
+
+def attested_scope(tmp_path, keys) -> tuple[Path, Path]:
+    """The lab scope with one attested range, its owner and cloud account the operator's words, signed with the throwaway key."""
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["authorization"]["attested"] = [{"range": "198.51.100.0/24", "owner": OWNERS[3], "cloud_account": OWNERS[4],
+                                                  "statement": "The letter names the client as this range's registered owner."}]
+    path = tmp_path / "attested.yaml"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    scope.sign(path, keys[0])
+    return path, keys[1]
+
+
+def test_registry_owner_names_and_the_attested_owner_are_not_in_the_sanitized_tier(home, tmp_path, keys):
+    # Hole 5 of row X-sanitized-tier: the registry's owner names and the owner and cloud account the operator attests
+    # stood in a proof's reason (section 2) and in a revoked proof's (section 8) as written, since no line prints them
+    # on their own and neither the entry nor the scope was read for them.
+    report = importlib.import_module("knight.report")
+    path, pub = attested_scope(tmp_path, keys)
+    scan()
+    proof("198.51.100.0/24", verified=False, attested=False, method="attested", attested_owner=OWNERS[3], cloud_account=OWNERS[4],
+          supporting={"name": "https://rdap.example/ip/198.51.100.0", "registry_blocks": ["198.51.100.0/24"],
+                      "rdap": {"url": "https://rdap.example/ip/198.51.100.0", "handle": OWNERS[2], "name": OWNERS[1], "entities": [OWNERS[0]]}},
+          reason=RDAP_REASON + f"; registry handle {OWNERS[2]}")
+    audit.append(ENGAGEMENT, "authorization_revoked", {"entry": "198.51.100.0/24", "reason": RDAP_REASON, "containers_killed": [], "kill_error": None})
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    full, raw = report.render(model, "full"), report.render(clean, "sanitized")
+    for name in OWNERS:
+        assert name in section(full, 2) and name.lower() not in section(raw, 2).lower(), name
+        assert name.lower() not in raw.decode("utf-8").lower(), name
+    for name in OWNERS[:2] + OWNERS[3:]:
+        assert name in section(full, 8) and name.lower() not in section(raw, 8).lower(), name
+    for tier, mod, made in (("full", model, full), ("sanitized", clean, raw)):
+        kept, _entry = report.write(mod, tier, made)
+        assert report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES) == [], tier
+
+
+MISMATCH = ("the attestation for 198.51.100.0/24 names {attested!r}, but RDAP lists {names}; if that is a platform the client's "
+            "host runs on, testing it needs that platform's permission. Otherwise give the registered owner's whole name")
+
+
+def test_registry_names_and_blocks_a_failed_attestation_quotes_are_not_in_the_sanitized_tier(home, tmp_path, keys):
+    # X-sanitized fix round, candidate 1 (medium, confirmed by a run at 96ac338d): when RDAP names someone other
+    # than the attested owner, or gives a block the range reaches past, the refusal quotes RDAP's names or blocks in its
+    # reason, with no supporting evidence. They reached the sanitized tier as written, in sections 2 and 8, and lint
+    # said nothing. The entries are written as authorize.Prover now writes them, with the quoted values in `outside`.
+    # Failed before the fix: the report did not learn `outside`.
+    report = importlib.import_module("knight.report")
+    path, pub = attested_scope(tmp_path, keys)
+    scan()
+    names, block = [OWNERS[1], OWNERS[0]], "203.0.113.0/25"
+    reason = MISMATCH.format(attested=OWNERS[3], names=", ".join(names))
+    proof("198.51.100.0/24", verified=False, method="attested", reason=reason, outside={"names": names})
+    wider = f"198.51.100.0/24 reaches outside the registry block RDAP gives for it ({block})"
+    proof("198.51.100.0/24", verified=False, method="attested", reason=wider, outside={"blocks": [block]})
+    audit.append(ENGAGEMENT, "authorization_revoked", {"entry": "198.51.100.0/24", "reason": reason, "outside": {"names": names},
+                                                       "containers_killed": [], "kill_error": None})
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    full, raw = report.render(model, "full"), report.render(clean, "sanitized")
+    for value in (*names, OWNERS[3], block):
+        assert value in full.decode("utf-8"), value
+        assert value.lower() not in raw.decode("utf-8").lower(), value
+    for name in names:
+        assert name in section(full, 8) and name.lower() not in section(raw, 8).lower(), name
+    for tier, mod, made in (("full", model, full), ("sanitized", clean, raw)):
+        kept, _entry = report.write(mod, tier, made)
+        assert report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES) == [], tier
+
+
+def record_of(run_id: str, status: str = "done", lane: str = "web", tool: str = "scrapling", profile: str | None = "fetch", **result) -> None:
+    """A run record of one call with the result fields given, kept as the run loop keeps one."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": SCAN["target"], "resolved_address": APPROVED}
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, json.dumps(result).encode())
+    run.write_record(run.Result(status, call, evidence_sha256=ev, **result), {})
+
+
+def osint_fact(value: str) -> None:
+    """An OSINT facts record whose one fact, of kind name, holds `value`, and the entry that vouches for it."""
+    record = {"engagement": ENGAGEMENT, "run_id": "o9", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
+              "facts": [{"kind": "name", "value": value, "candidate": False, "provenance": {"source": "crtsh"}}], "people": {"people_by_category": {}}}
+    raw = json.dumps(record).encode()
+    sealed.key(ENGAGEMENT)
+    _, digest = records.write_osint_record(ENGAGEMENT, "20261021T000000000000Z-crtsh.json", raw)
+    run.store_evidence(ENGAGEMENT, raw)
+    audit.append(ENGAGEMENT, records.OSINT_FACTS, {"run_id": "o9", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
+                                                   "record": "20261021T000000000000Z-crtsh.json", "record_sha256": digest, "evidence_sha256": digest,
+                                                   "facts": 1, "candidates": 0, "people": 0})
+
+
+def plant_record_only(case: str, tmp_path, monkeypatch) -> str:
+    """Plant one value only a run record or an OSINT record holds, as the tool or the source wrote it; the value."""
+    if case == "crawl_page":
+        record_of("c1", pages=[{"path": "/zzcrawlonly/backup", "status": 200}])
+        return "/zzcrawlonly/backup"
+    if case == "replay_header_value":
+        import test_findings
+
+        replies = tmp_path / "replies"
+        replies.mkdir()
+        rows = [json.loads(line) for line in (REPLIES / "10038-positive.jsonl").read_text().splitlines()]
+        (replies / "banner.jsonl").write_text("".join(json.dumps({**r, "headers": [*r["headers"], ["Server", "zzserverbanner/1.0"]]}) + "\n" for r in rows))
+        monkeypatch.setattr(test_findings, "REPLIES", replies)
+        replay(csp_at_root(), "banner.jsonl", run_id="v9")
+        return "zzserverbanner/1.0"
+    if case == "nmap_product":
+        output = NMAP_LAB.read_bytes().replace(b'<service name="ppp"', b'<service name="ppp" product="Zzproduct httpd"')
+        record_of("n1", lane="scout", tool="nmap", profile=None, assets=[{"target": SCAN["target"], **a} for a in parse.nmap_xml_v1(output)])
+        return "Zzproduct httpd"
+    if case == "failed_detail":
+        record_of("f1", status="failed", tool="zap", profile="baseline", reasons=["the tool exited with an error"], failure_class="tool_exit",
+                  detail=["zzdetail the target closed the stream"])
+        return "zzdetail the target closed the stream"
+    osint_fact("zzfactvalue")
+    return "zzfactvalue"
+
+
+@pytest.mark.parametrize("case", ["crawl_page", "replay_header_value", "nmap_product", "failed_detail", "osint_fact"])
+def test_a_value_only_a_run_record_holds_is_not_in_the_sanitized_tier(home, tmp_path, signed, monkeypatch, case):
+    # Hole 4 of row X-sanitized-tier: a crawl's pages, a replay's replies, nmap's service text, a failed call's detail
+    # and an OSINT record's facts were never read for the sanitized tier, so a value only they hold, quoted in a halt
+    # or the tester's prose, stood in it as written. Now every list field of a vouched record's result is learned.
+    # A browser capture or a WebSocket capture has no case: run.REFUSED_FIELDS keeps both out of every run record.
+    report = importlib.import_module("knight.report")
+    scan()
+    value = plant_record_only(case, tmp_path, monkeypatch)
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": f"halted over {value}"})
+    notes = yaml.safe_load(NOTES.read_text())
+    if not value.startswith("/"):
+        notes["summary"] = f"The tester looked at {value} by hand."
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(notes_path))
+    clean = report.sanitize(model, ENGAGEMENT)
+    full, raw = report.render(model, "full"), report.render(clean, "sanitized")
+    assert value in full.decode("utf-8")
+    assert value.lower() not in raw.decode("utf-8").lower()
+    for tier, mod, made in (("full", model, full), ("sanitized", clean, raw)):
+        kept, _entry = report.write(mod, tier, made)
+        assert report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=notes_path) == [], tier
+
+
+def test_a_result_field_added_to_run_result_is_learned(monkeypatch):
+    # The record walk reads run.Result's list fields with dataclasses.fields, so a field a new tool's results land in is
+    # learned the day it is added, with no edit to the report.
+    report = importlib.import_module("knight.report")
+
+    @dataclasses.dataclass
+    class Wider(run.Result):
+        probes: list[dict] | None = None
+
+    body = {"probes": [{"answer": "zzprobeanswer"}]}
+    assert report.Value("zzprobeanswer", "param") not in report._record_values([({}, {}, body)], [], [], set())
+    monkeypatch.setattr(run, "Result", Wider)
+    assert report.Value("zzprobeanswer", "param") in report._record_values([({}, {}, body)], [], [], set())
+
+
+def test_a_short_value_only_a_record_holds_is_left_alone_unless_it_reads_as_a_path(home, signed):
+    # The short value rule (option A, until the owner rules): a record-only value under four characters is left alone in
+    # free text, so "sid" stays as written; one that reads as a path, "/sid", is replaced. LIMITATIONS names the limit.
+    report = importlib.import_module("knight.report")
+    scan()
+    record_of("c1", pages=[{"path": "/sid", "status": 200, "title": "sid"}])
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "the login page passes a sid query parameter at /sid"})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert re.search(r"the login page passes a sid query parameter at P-[0-9a-f]{12}", raw)
+
+
+def test_a_record_value_that_is_also_a_short_excerpt_is_learned(home, tmp_path, signed):
+    # The record walk left out every string equal to a finding's
+    # excerpt, as the excerpt rule's to learn, and that rule leaves an excerpt under MIN_EXCERPT alone. nmap's product
+    # `nginx` beside ZAP's Server header evidence `nginx` was learned by neither, and stood in the tester's prose.
+    report = importlib.import_module("knight.report")
+    scan()
+    output = NMAP_LAB.read_bytes().replace(b'<service name="ppp"', b'<service name="ppp" product="nginx"')
+    record_of("n1", lane="scout", tool="nmap", profile=None, assets=[{"target": SCAN["target"], **a} for a in parse.nmap_xml_v1(output)])
+    scan_instance("q1", uri="http://juice-shop.lab.test:3000/zzserver", evidence="nginx")
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = "The front server runs nginx on port 443."
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(notes_path))
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "The front server runs nginx on port 443." in report.render(model, "full").decode("utf-8")
+    assert re.search(r"The front server runs P-[0-9a-f]{12} on port 443\.", raw)
+    assert report.Value("nginx", "param") in report._record_values([({}, {}, {"assets": [{"product": "nginx"}]})], [], [{"evidence_excerpt": "nginx"}], set())
+
+
+def test_every_key_the_registry_reply_gives_a_proof_is_learned():
+    # A proof copies every key of authorize.rdap_owner's result but its
+    # blocks into supporting.rdap, and the report learns only the keys OWNER_SIDE lists. A key rdap_owner gains, such
+    # as a registry remark, fails here until OWNER_SIDE lists it.
+    report = importlib.import_module("knight.report")
+    authorize = importlib.import_module("knight.authorize")
+    doc = {"handle": "NET-1", "name": "EXAMPLE-NET", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255", "ipVersion": "v4",
+           "entities": [{"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Example Org"]]]}]}
+    owner = authorize.rdap_owner(lambda url, data, headers: (200, {}, json.dumps(doc).encode()), "198.51.100.1", [])
+    learned = {at for at, _kind in report.OWNER_SIDE}
+    assert {f"supporting.rdap.{key}" for key in owner if key != "blocks"} <= learned
+
+
+# The keys of an OSINT facts record the report does not learn, each with why it holds no target side value.
+OSINT_RECORD_KEPT = {
+    "time": "the clock's", "engagement": "the operator's name for the engagement", "run_id": "Knight's", "source": "the OSINT source's name",
+    "parser": "Knight's", "subject_kind": "Knight's word", "subject": "learned from the osint_query entry (TARGET_SIDE)",
+    "destination": "the OSINT source's server, never the target", "destination_address": "the OSINT source's server's address",
+    "daemon": "Knight's", "start_entry": "a chain entry number", "counts": "numbers",
+}
+
+
+def test_every_key_an_osint_facts_record_holds_is_learned_or_listed():
+    # _record_values reads an OSINT record's facts and people. Each key osint._keep_facts
+    # writes is either learned, which a value planted under it shows, or listed above with why; a new key fails here.
+    report = importlib.import_module("knight.report")
+    tree = ast.parse(Path(inspect.getsourcefile(importlib.import_module("knight.osint"))).read_text())
+    keep = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_keep_facts")
+    record = next(n.value for n in ast.walk(keep) if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["record"])
+    keys = {k.value for k in record.keys if isinstance(k, ast.Constant)}
+    assert len(keys) == len(record.keys)
+    planted = {key: f"zzosint{key.replace('_', '')}value" for key in keys}
+    learned = {v.text for v in report._record_values([], [planted], [], set())}
+    assert {key for key in keys if planted[key] in learned} == keys - set(OSINT_RECORD_KEPT) == {"facts", "people"}
+    assert set(OSINT_RECORD_KEPT) <= keys
+
+
+def test_name_avery_example_keeps_its_label_and_hides_the_name(home, signed):
+    # An OSINT fact's kind is Knight's word, so the tester's "Name:" label is never replaced; a person's name the OSINT
+    # record holds is, wherever the sanitized tier would print it, the tester's own section too.
+    report = importlib.import_module("knight.report")
+    scan()
+    osint_fact("Avery Example")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    full = report.render(model, "full").decode("utf-8")
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "Name: Avery Example" in full
+    assert re.search(r"^Name: P-[0-9a-f]{12}$", raw, re.M) and "Avery Example" not in raw
+
+
+def test_a_path_written_percent_decoded_in_a_reason_is_not_in_the_sanitized_tier(home, tmp_path, keys, signed):
+    # The row next to the holes of row X-sanitized-tier: the table held a path or a query value as the target sent it
+    # and percent encoded, never decoded, so a rejection reason or a halt that quoted it decoded stood as written.
+    full, clean, problems = web_finding_in("crej", tmp_path, keys, signed, ["/zzpct\u00fcx", "zz v"], prose=False,
+                                           uri="http://juice-shop.lab.test:3000/zzpct%C3%BCx?k=zz%20v")
+    for value in ("/zzpct\u00fcx", "zz v"):
+        assert value in full.decode("utf-8")
+        assert value not in clean.decode("utf-8").lower()
+    assert problems == []
+
+
+def test_a_query_value_with_a_plus_quoted_with_a_space_is_not_in_the_sanitized_tier(home, signed):
+    # A query value's plus is a space (`unquote_plus`), and no test
+    # quoted one so. Without that decoded form, a halt that quotes "zzplus secret" stands as written.
+    report = importlib.import_module("knight.report")
+    scan_instance("z1", uri="http://juice-shop.lab.test:3000/zzq?k=zzplus+secret")
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted over zzplus secret"})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "zzplus secret" in report.render(model, "full").decode("utf-8")
+    assert "zzplus secret" not in raw and re.search(r"halted over P-[0-9a-f]{12}", raw)
+
+
+def halted_over(signed, uri: str, said: str) -> tuple[str, str]:
+    """A finding at `uri` and a halt whose reason quotes `said`: the full and the sanitized tier, as text."""
+    report = importlib.import_module("knight.report")
+    scan_instance("z1", uri=uri)
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": f"halted over {said}"})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    return report.render(model, "full").decode("utf-8"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+
+
+@pytest.mark.parametrize(("learned", "said"), [
+    ("/zzadminx/", "/zzadminx"),
+    ("/zzadminx/", "zzadminx"),
+    ("/zzadminx/", "/zzadminx/"),
+    ("/zzadminx", "/zzadminx/"),
+], ids=["slash-dropped", "both-dropped", "as-learned", "slash-added"])
+def test_a_path_quoted_without_or_with_its_last_slash_is_not_in_the_sanitized_tier(home, signed, learned, said):
+    # X-sanitized fix round, candidate 2 (confirmed by a run at 96ac338d): a path learned with a last slash,
+    # quoted without it, stood in the sanitized tier as written, and lint said nothing. The first two cases failed
+    # before the fix; the other two held before it and pin that.
+    full, raw = halted_over(signed, f"http://juice-shop.lab.test:3000{learned}", said)
+    assert f"halted over {said}" in full
+    assert "zzadminx" not in raw.lower() and re.search(r"halted over P-[0-9a-f]{12}", raw), raw
+
+
+@pytest.mark.parametrize("form", ["NFD", "NFC"])
+def test_a_path_quoted_in_another_unicode_form_is_not_in_the_sanitized_tier(home, signed, form):
+    # X-sanitized fix round, candidate 3 (confirmed by a run): a path learned in one Unicode form (the target
+    # sent /zzpct%C3%BCx, which decodes to Normalization Form C (NFC)) and quoted in another (Normalization Form D (NFD), as text copied from some file managers is)
+    # stood in the sanitized tier. The NFD case failed before the fix; NFC held and pins it.
+    said = unicodedata.normalize(form, "/zzpctüx")
+    full, raw = halted_over(signed, "http://juice-shop.lab.test:3000/zzpct%C3%BCx", said)
+    assert said in full
+    assert said not in raw and "zzpct" not in raw.lower(), raw
+
+
+@pytest.mark.parametrize(("value", "learned"), [("result", True), ("verified", False), ("baseline", True)])
+def test_a_query_value_named_like_a_knight_word_leaves_knight_sentences_whole(home, signed, value, learned):
+    # A trade-off, checked for query values: a value that is also one of Knight's words is learned, and Knight's
+    # fixed words and the names it keeps still stand in the sanitized tier, as many times as when nothing was learned
+    # from the findings, and lint passes. X-sanitized fix round, candidate 4: a finding's states and the verifier's
+    # results joined Knight's words (`_record_words`), so "verified" is no longer learned at all; its case is kept,
+    # with the count assert below unchanged, and its learned assert reads the other way.
+    report = importlib.import_module("knight.report")
+    verified_csp()
+    scan_instance("q1", uri=f"http://juice-shop.lab.test:3000/search?q={value}")
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES))
+    assert (report.Value(value, "param") in model.hidden) is learned
+    clean = report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    unlearned = report.render(report.sanitize(dataclasses.replace(model, hidden=()), ENGAGEMENT), "sanitized")
+    assert clean.decode("utf-8").count(value) == unlearned.decode("utf-8").count(value) > 0
+    kept, _entry = report.write(report.sanitize(model, ENGAGEMENT), "sanitized", clean)
+    assert report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES) == []
+
+
+def test_a_query_value_in_knights_vocabulary_leaves_knights_reasons_whole(home, signed):
+    # The record walk leaves Knight's and the scanners' own words
+    # unlearned (`_record_words`), and the findings' query values were learned with no such filter. A dropped finding at
+    # /orders?sort=status rewrote Knight's verdict reason "status 404, not 2xx" in the sanitized tier.
+    # X-sanitized fix round, candidates 4 and 6: this test was blind to the URL a real finding carries beside its path
+    # (findings.py builds location.url with the query), and the scrubber learned that URL's query values with no word
+    # filter, so the same reason was rewritten through it. The finding now carries both, as findings.collect gives it.
+    # Failed before the fix: "status 404, not 2xx" read "P-... 404, not 2xx".
+    report = importlib.import_module("knight.report")
+    scan()
+    reason = report.Section(6, "What was not verified", (report.Line("text", ("Reason: ", report.Value("status 404, not 2xx", "text"))),))
+    found = [{"location": {"path": "/orders?sort=status&view=zzorderview", "url": "http://juice-shop.lab.test:3000/orders?sort=status&view=zzorderview"}}]
+    hidden = tuple(report._finding_values(found))
+    model = report.Model(ENGAGEMENT, {"seq": 1, "hash": "0" * 64}, "t", "0" * 64, "0" * 64, (reason,), hidden=hidden)
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert report.Value("zzorderview", "param") in hidden
+    assert "status 404, not 2xx" in raw, [line for line in raw.splitlines() if "404" in line]
+
+
+def test_a_verified_findings_query_values_in_knights_vocabulary_leave_the_words_whole_end_to_end(home, tmp_path, keys, signed):
+    # X-sanitized fix round, candidate 4, end to end as a probe ran it at 96ac338d: a verified web finding
+    # at /orders?sort=verified&x=status&y=result. Its URL stands on a line of the report, and the token table learned
+    # that URL's query values with no word filter, and "verified", a finding's state, was in no word list either, so
+    # the summary's "replayed by a second tool and verified." read "... and P-...". Failed before the fix.
+    full, raw, problems = web_finding_in("ver", tmp_path, keys, signed, ["zzquoted"], prose=False,
+                                         uri="http://juice-shop.lab.test:3000/orders?sort=verified&x=status&y=result")
+    assert problems == []
+    sentence = "replayed by a second tool and verified."
+    assert sentence in full.decode("utf-8") and sentence in raw.decode("utf-8")
+
+
+# --- X-sanitized fix round, B2 and (S): a proof's reason never prints in the sanitized tier ------------------------------
+# A proof's or a revoked proof's reason is free text that authorize.py and doh.py build, and 94 of their raises quote a
+# value, some from outside Knight and some another library's own message (the catch-all writes `type(exc).__name__:
+# exc`), which no field names. B2 printed a reason whose every word was Knight's own; a run showed that
+# registry names made of such words ("Cloud Security Services Inc") passed. The sanitized
+# tier always prints the method and the fixed sentence REASON_WITHHELD. The full tier is unchanged.
+
+
+def tiers_linted(signed) -> tuple[str, str, dict[str, list[str]]]:
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    full, raw = report.render(model, "full"), report.render(clean, "sanitized")
+    problems = {tier: report.lint(report.write(mod, tier, made)[0], ENGAGEMENT, scope=path, pub=pub, notes=NOTES)
+                for tier, mod, made in (("full", model, full), ("sanitized", clean, raw))}
+    return full.decode("utf-8"), raw.decode("utf-8"), problems
+
+
+@pytest.mark.parametrize("kind", ["authorization_check", "authorization_revoked"])
+def test_a_proof_reason_quoting_txt_answers_and_resolvers_is_withheld_in_the_sanitized_tier(home, signed, kind):
+    # Candidate 5 (confirmed by a run at 96ac338d): "resolvers disagree" quotes each resolver's URL and the text (TXT)
+    # strings it answered; none is learned, so they stood in the sanitized tier (lint caught the resolver's host only).
+    # Failed before the fix.
+    report = importlib.import_module("knight.report")
+    scan()
+    name = f"_tok._knight-authorization.{SCAN['target']}"
+    reason = (f"resolvers disagree about {name}: https://dns.zzresolverone.example/dns-query says insecure "
+              "['zztxtvalueone knight-authorization=zzownertoken']; https://dns.zzresolvertwo.example/dns-query says no record")
+    if kind == "authorization_check":
+        proof(SCAN["target"], verified=False, method="dns", name=name, reason=reason)
+    else:
+        audit.append(ENGAGEMENT, kind, {"entry": SCAN["target"], "reason": reason, "containers_killed": [], "kill_error": None})
+    full, raw, problems = tiers_linted(signed)
+    for word in ("zztxtvalueone", "zzownertoken", "zzresolverone", "zzresolvertwo"):
+        assert word in full and word not in raw.lower(), word
+    assert report.REASON_WITHHELD in raw
+    assert problems == {"full": [], "sanitized": []}
+
+
+def test_a_proof_reason_that_is_another_librarys_message_is_withheld_in_the_sanitized_tier(home, signed):
+    # Prover.check's catch-all writes `type(exc).__name__: exc` for any exception, whose words no one at Knight chose.
+    # Failed before the fix.
+    report = importlib.import_module("knight.report")
+    scan()
+    proof(SCAN["target"], verified=False, method="dns", reason="ValueError: zzlibraryword at zzsomewhere.example.org")
+    full, raw, problems = tiers_linted(signed)
+    assert "zzlibraryword" in full and "zzlibraryword" not in raw and "zzsomewhere" not in raw
+    assert report.REASON_WITHHELD in raw and problems["sanitized"] == []
+
+
+@needs_opa
+def test_a_zap_record_through_run_execute_equals_the_canarys_and_its_values_stay_out_of_the_sanitized_tier(verified, home, docker, monkeypatch):
+    # The canary parses and writes with run.write_record and does not send each tool's output through run.execute on the
+    # fake Docker. Here is one parser through the real loop: ZAP's baseline report, with values planted in a path, a
+    # query, a parameter and an evidence excerpt, run by run.execute. Its record's alerts equal what the canary's way
+    # writes from the same bytes, so the canary's shortcut loses no leaf; and the report's sanitized tier holds none of
+    # the planted values. New: the gap was a missing test, not a defect.
+    from test_run import ZAP_SCAN
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    inst = [{"uri": "http://juice-shop.lab.test:3000/zzexecpath?zzexecname=zzexecvalue", "method": "GET", "param": "zzexecparam",
+             "attack": "", "evidence": "zzexecevidence-long-enough", "otherinfo": ""}]
+    alert = {"pluginid": "10038", "alertRef": "10038-1", "alert": "Content Security Policy (CSP) Header Not Set", "riskcode": "2",
+             "confidence": "3", "cweid": "693", "wascid": "15", "desc": "<p>x</p>", "instances": inst}
+    site = {"@name": "http://juice-shop.lab.test:3000", "@host": "juice-shop.lab.test", "@port": "3000", "@ssl": "false", "alerts": [alert]}
+    body = json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [site]}).encode()
+    docker.stdout = body
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    through = json.loads(sealed.text(result.record))
+    canary_way = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(body)]
+    assert through["alerts"] == canary_way
+    full, raw, problems = tiers_linted((verified[3], verified[2]))
+    for value in ("zzexecpath", "zzexecname", "zzexecvalue", "zzexecparam", "zzexecevidence"):
+        assert value in full or value in json.dumps(through), value
+        assert value not in raw, value
+    assert problems["sanitized"] == []
+
+
+def test_an_uncatalogued_zap_title_prints_as_its_rule_id(home, signed):
+    # A ZAP alert's title is the rule's name, and whether a rule builds its name from what it found is not known, so in
+    # the sanitized tier a title prints only when Knight's catalog (the lab answer key's ZAP rules) names that rule with
+    # that title; any other prints as "ZAP rule <plugin id>". The full tier keeps the title whole. Failed before the fix:
+    # the sanitized tier printed "Leak At H-... And zztitleword" (a run showed it at 96ac338d).
+    doc = json.loads(ZAP_JUICE_SHOP.read_text())
+    alert = dict(doc["site"][0]["alerts"][0])
+    title = "Leak At zztitlevalue.internal.example And zztitleword"
+    alert.update({"alert": title, "name": title, "pluginid": "99123", "alertRef": "99123"})
+    alert["instances"] = [{"id": "0", "method": "GET", "param": "", "attack": "", "evidence": "", "otherinfo": "",
+                           "uri": "http://juice-shop.lab.test:3000/zzt"}]
+    doc["site"] = [{**doc["site"][0], "alerts": [alert]}]
+    raw_doc = json.dumps(doc).encode()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw_doc)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw_doc)]
+    run.write_record(run.Result("done", {**SCAN, "run_id": "t1", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts),
+                     {"origin": {"scheme": "http", "port": 3000}})
+    scan()
+    full, raw, problems = tiers_linted(signed)
+    assert full.count(title) >= 1
+    assert "zztitleword" not in raw and "zztitlevalue" not in raw and "ZAP rule 99123" in raw
+    # A catalogued rule's title still prints whole in the sanitized tier: the lab's CSP rule, 10038.
+    assert "Content Security Policy (CSP) Header Not Set" in raw
+    assert problems == {"full": [], "sanitized": []}
+
+
+def test_a_proof_reason_even_of_knights_own_words_is_withheld_in_the_sanitized_tier(home, signed):
+    # (S), the opposite of B2's pin (test_a_proof_reason_of_knights_own_words_and_handles_still_prints_in_the_sanitized_
+    # tier): a reason Knight wrote whole, whose only value is the entry it names, no longer prints in the sanitized
+    # tier; the method and the fixed sentence do. The full tier keeps it whole. Failed before the fix: B2 printed it.
+    report = importlib.import_module("knight.report")
+    scan()
+    target = SCAN["target"]
+    reason = f"{target} is an address with no DNS record to check; letter mode needs an attestation for it under authorization.attested"
+    proof(target, verified=False, method="attested", reason=reason)
+    full, raw, problems = tiers_linted(signed)
+    assert reason in full
+    assert "is an address with no DNS record to check" not in raw
+    assert f"by `attested`\\: not proven\\, `{report.REASON_WITHHELD}`" in raw, [line for line in raw.splitlines() if "not proven" in line]
+    # The fixed sentence is plain, names no value, and is true for every entry it stands for, a revocation with no
+    # ownership check among them (a re-signed scope, Knight's own pinned data changed, a stale proof).
+    assert report.REASON_WITHHELD == "The reason is left out of this report. The full report has it."
+    assert problems == {"full": [], "sanitized": []}
+
+
+@pytest.mark.parametrize("kind", ["authorization_check", "authorization_revoked"])
+def test_registry_words_in_a_reason_with_no_outside_field_are_withheld_in_the_sanitized_tier(home, signed, kind):
+    # A medium finding at b8efca22, shown by a run: a failed proof without fix A's `outside` field,
+    # as main writes one today and as 92 of the 94 raise sites do, quoting registry names made of words that also stand
+    # in authorize.py's and doh.py's own strings. B2's word gate printed them, with lint at 0. Failed before the fix.
+    report = importlib.import_module("knight.report")
+    scan()
+    # Every word of the reason, the registry's names among them, is a word of authorize.py's or doh.py's own strings,
+    # and it holds no address, so B2's gate printed it whole; the canary's random markers could not show this shape.
+    names = ("NET-203-0-113-0-1", "AS64500", "Internet Services", "Cloud Security Services Inc")
+    reason = f"RDAP lists {', '.join(names)}"
+    if kind == "authorization_check":
+        proof(SCAN["target"], verified=False, method="attested", reason=reason)
+    else:
+        audit.append(ENGAGEMENT, kind, {"entry": SCAN["target"], "reason": reason, "containers_killed": [], "kill_error": None})
+    full, raw, problems = tiers_linted(signed)
+    for name in names:
+        assert name in full and name.lower() not in raw.lower(), name
+    assert report.REASON_WITHHELD in raw
+    assert problems == {"full": [], "sanitized": []}
+
+
+@pytest.mark.parametrize("where", ["path", "url"])
+def test_a_query_split_by_semicolons_is_learned_value_by_value(home, signed, where):
+    # X-sanitized fix round, deviation 4's residual (a run showed it): a query split by ';' was learned as one
+    # value, so its second value quoted alone stood in the sanitized tier. parse_qsl does not split ';' either, so ';'
+    # is split here as '&' is. Failed before the fix for both fields.
+    report = importlib.import_module("knight.report")
+    query = "a=zzoneval;b=zztwoval"
+    location = {"path": f"/zzq?{query}"} if where == "path" else {"url": f"http://juice-shop.lab.test:3000/zzq?{query}"}
+    hidden = report._finding_values([{"location": location}])
+    assert report.Value("zzoneval", "param") in hidden and report.Value("zztwoval", "param") in hidden, hidden
+
+
+@pytest.mark.parametrize("value", ["TÜRK TELEKOMÜNİKASYON A.Ş.", "İSTANBUL HOLDİNG", "/İzmir-ofis"])
+def test_a_value_holding_a_capital_dotted_i_is_found(home, signed, value):
+    # The table held each form in lower case and searched case
+    # insensitively, and the lower case of U+0130 is two code points, so the text a registry or a target wrote, which
+    # holds the one, was never found, by the scrubber or by lint.
+    report = importlib.import_module("knight.report")
+    scan()
+    said = report.Section(6, "What was not verified", (report.Line("text", ("Reason: ", report.Value(f"the registry names {value} today", "text"))),))
+    kind = "path" if value.startswith("/") else "param"
+    model = report.Model(ENGAGEMENT, {"seq": 1, "hash": "0" * 64}, "t", "0" * 64, "0" * 64, (said,), hidden=(report.Value(value, kind),))
+    _table, pattern = report._token_table(model, report._Handles(ENGAGEMENT))
+    assert pattern is not None and pattern.search(f"the registry names {value} today")
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert re.search(r"the registry names P-[0-9a-f]{12} today", raw), [line for line in raw.splitlines() if "registry" in line]
+
+
+def test_a_value_starting_inside_a_shorter_one_leaves_no_tail(home, signed):
+    # The leftmost token was taken, and longest first only ordered
+    # tokens that start at one place. A crawl's path /reports and a finding's query value reports/q3-board-minutes,
+    # which starts one character later, left the value's tail in the prose. The overlapping run now gets one handle.
+    report = importlib.import_module("knight.report")
+    scan()
+    said = report.Section(6, "What was not verified", (report.Line("text", ("Reason: ", report.Value("see /reports/q3-board-minutes today", "text"))),))
+    hidden = (report.Value("/reports", "path"), report.Value("reports/q3-board-minutes", "param"))
+    model = report.Model(ENGAGEMENT, {"seq": 1, "hash": "0" * 64}, "t", "0" * 64, "0" * 64, (said,), hidden=hidden)
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert re.search(r"see P-[0-9a-f]{12} today", raw), [line for line in raw.splitlines() if "today" in line]
+    assert "q3-board-minutes" not in raw
+
+
+def test_a_path_that_starts_a_longer_path_leaves_no_tail(home, signed):
+    # Two paths that start at one place, the longer one is replaced whole.
+    # Taking the shorter first would leave /zztailsecret after its handle.
+    report = importlib.import_module("knight.report")
+    scan_instance("z1", uri="http://juice-shop.lab.test:3000/zzpre")
+    scan_instance("z2", uri="http://juice-shop.lab.test:3000/zzpre/zztailsecret")
+    audit.append(ENGAGEMENT, "halt", {"by": "tester", "reason": "halted over /zzpre/zztailsecret"})
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "zztailsecret" in report.render(model, "full").decode("utf-8")
+    assert "zztailsecret" not in raw and re.search(r"halted over P-[0-9a-f]{12}", raw)
+
+
+def test_a_table_past_the_bound_refuses_the_sanitized_tier(home, tmp_path, keys, signed, capsys, monkeypatch):
+    # A target chooses how many values the sanitized tier must
+    # replace. Past TABLE_MAX the sanitized tier is refused with a reason that says what to do, no file and no
+    # report_rendered entry is written for it, lint names the same reason, and the full tier renders as before.
+    # The full tier still lints, and sign, which signs both tiers together, refuses with
+    # the same reason and records nothing, as the refusal now says.
+    report = importlib.import_module("knight.report")
+    verified_csp()
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES))
+    size = len(report._token_table(model, report._Handles(ENGAGEMENT))[0])
+    clean = report.sanitize(model, ENGAGEMENT)
+    kept, _entry = report.write(clean, "sanitized", report.render(clean, "sanitized"))
+    monkeypatch.setattr(report, "TABLE_MAX", size - 1)
+    said = f"it would have to replace {size} target values, more than the {size - 1} one render takes"
+    with pytest.raises(report.TableTooLarge, match=said):
+        report.sanitize(model, ENGAGEMENT)
+    assert [p for p in report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES) if said in p]
+    before = audit.entries(ENGAGEMENT)
+    common = ["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]
+    out = tmp_path / "sanitized"
+    capsys.readouterr()
+    assert cli.main([*common, "--tier", "sanitized", "-o", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert said in err and "knight report render --tier full" in err
+    assert not out.exists() or not any(out.iterdir())
+    assert audit.entries(ENGAGEMENT) == before and sorted(p.name for p in records.report_dir(ENGAGEMENT).iterdir()) == [kept.name]
+    # X-sanitized fix round, condition 5 (the dispatcher): --tier both past the bound writes the full tier and refuses
+    # only the sanitized one, naming the bound and the count, and exits non-zero; writing neither discarded the
+    # operator's own output. Failed before the fix: --tier both wrote nothing.
+    out = tmp_path / "both"
+    assert cli.main([*common, "--tier", "both", "-o", str(out)]) == 2
+    captured = capsys.readouterr()
+    assert said in captured.err and "the sanitized tier was not written" in captured.err
+    assert "wrote the full report" in captured.out and "wrote the sanitized report" not in captured.out
+    (both_full,) = out.iterdir()
+    assert both_full.read_bytes() == report.render(report.build(ENGAGEMENT, scope.verify(path, pub), before[-1]["seq"], report.load_notes(NOTES)), "full")
+    rendered = audit.entries(ENGAGEMENT)[len(before):]
+    assert [(e["kind"], e["data"].get("tier")) for e in rendered] == [("report_rendered", "full")]
+    before = audit.entries(ENGAGEMENT)
+    out = tmp_path / "full"
+    assert cli.main([*common, "--tier", "full", "-o", str(out)]) == 0
+    (full,) = out.iterdir()
+    assert full.read_bytes() == report.render(report.build(ENGAGEMENT, scope.verify(path, pub), before[-1]["seq"], report.load_notes(NOTES)), "full")
+    assert report.lint(full, ENGAGEMENT, scope=path, pub=pub, notes=NOTES) == []
+    with pytest.raises(report.TableTooLarge) as refused:
+        report.sanitize(model, ENGAGEMENT)
+    assert "so this report cannot be signed" in str(refused.value) and "the full tier still renders and lints alone" in str(refused.value)
+    before = audit.entries(ENGAGEMENT)
+    with pytest.raises(report.ReportError, match=f"the sanitized report {kept} does not lint, so it is not signed: .*{said}"):
+        report.sign(ENGAGEMENT, full, kept, notes=NOTES, scope=path, key=keys[0], pub=pub)
+    assert audit.entries(ENGAGEMENT) == before
+
+
+def zap_and_crawl_at_their_caps() -> None:
+    """The largest web engagement one ZAP report and one crawl allow: a ZAP baseline of Juice Shop's alerts at
+    parse.MAX_ALERTS instances, each at its own path with its own query, parameter and evidence, and a crawl of
+    parse.MAX_PAGES pages, each with a form, its inputs and its scripts, through the parsers and kept as the run loop
+    keeps them."""
+    doc = json.loads(ZAP_JUICE_SHOP.read_text())
+    alerts, n = doc["site"][0]["alerts"], 0
+    for alert in alerts:
+        alert["instances"] = []
+        for _ in range(parse.MAX_ALERTS // len(alerts)):
+            alert["instances"].append({"id": str(n), "method": "GET", "param": f"field{n % 40}", "attack": "", "otherinfo": "",
+                                       "uri": f"http://juice-shop.lab.test:3000/rest/products/{n}/reviews?q=item-{n}&sort=price-asc",
+                                       "evidence": f"Set-Cookie: session-{n}"})
+            n += 1
+    raw = json.dumps(doc).encode()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    found = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    run.write_record(run.Result("done", {**SCAN, "run_id": "z1", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=found),
+                     {"origin": {"scheme": "http", "port": 3000}})
+    pages = [json.dumps({"content_type": "text/html; charset=UTF-8", "kind": "page", "location": "", "path": f"/page/section-{i}/index.html",
+                         "forms": [{"action": f"/api/form-{i}", "method": "POST", "inputs": [f"input-{i}-{k}" for k in range(8)]}],
+                         "powered_by": "Express", "scripts": [f"chunk-{i}-{k}.js" for k in range(20)], "server": "nginx", "status": 200,
+                         "title": f"Page title number {i}"}) for i in range(parse.MAX_PAGES)]
+    pages.append(json.dumps({"kind": "summary", "origin_port": 3000, "pages": parse.MAX_PAGES, "scheme": "http"}))
+    record_of("c1", pages=[{"target": SCAN["target"], **p} for p in parse.scrapling_crawl_v1(("\n".join(pages) + "\n").encode())])
+
+
+def test_the_bound_has_room_over_a_zap_report_and_a_crawl_at_their_caps(home, signed):
+    # One URL in an alert is about nine entries of the table, so
+    # one ZAP report at its cap needed four times the old bound of 20000, and an ordinary large engagement lost its
+    # sanitized tier. The bound stands twice over the largest web engagement one ZAP report and one crawl allow, and the
+    # sanitized tier of that engagement renders.
+    report = importlib.import_module("knight.report")
+    zap_and_crawl_at_their_caps()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    assert len(model.hidden) > parse.MAX_ALERTS
+    assert len(report._token_table(model, report._Handles(ENGAGEMENT))[0]) * 2 <= report.TABLE_MAX
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "/rest/products/" not in raw and "session-" not in raw
+
+
+@needs_opa
+def test_the_bound_has_room_over_the_largest_lab(home, keys, signed, docker, monkeypatch):
+    # Condition 5: the bound sits well above what the bundled lab's engagement needs, ten times over.
+    report = importlib.import_module("knight.report")
+    lab_engagement(signed, docker, monkeypatch)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    assert len(report._token_table(model, report._Handles(ENGAGEMENT))[0]) * 10 <= report.TABLE_MAX
 
 
 def test_one_host_gets_one_handle_per_engagement_and_another_in_the_next(home, tmp_path, keys, signed):
