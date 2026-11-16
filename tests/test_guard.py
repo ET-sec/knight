@@ -15,7 +15,7 @@ import dockerargv
 import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import daemons, guard, images, observe, profile
+from knight import daemons, gate, guard, images, observe, profile
 from test_observe import inflight_writes
 
 live = pytest.mark.skipif(
@@ -1972,3 +1972,412 @@ def test_a_source_address_read_with_no_docker_command_line_is_a_guard_error_in_f
     with pytest.raises(guard.GuardError) as exc:
         guard.source_address("knight-c1-1-guard", "knight-lab", "172.18.0.2", daemon=daemons.lanes())
     assert str(exc.value) == f"{guard.SOURCE_UNREAD}: docker inspect did not answer in time or could not run"
+
+
+# --- the guard opens exactly one address literal (fail-open audit S8 with B2) --------------------------------------
+# Each new behaviour below failed first: every test and row that changed what guard.start does failed at its parent.
+# Some rows passed there, held as mutant or regression rows: ("::ffff:192.0.2.256", "ipv6") and ("1_2", "character")
+# in REFUSED, which hold two messages against mutants; the spellings just outside each prefix and block guard.start
+# refuses (CARRIES_NOT and RELAY_NOT), which hold what still opens; ::0.0.0.1 in REFUSED, whose reason did not
+# change; and 1::2:0:0:0:3, ::ffff:1:2:3 and 1:0000:2:3:4:5:6:7 in SPELLINGS, which guard.start always passed and
+# which hold guard.sh's own parse. The pin on the table's source holds the test's own helper.
+
+LITERAL = "the guard opens one address literal"
+# The last multicast address and the one below the block, written from the block: the repository's address tripwire
+# (.gitleaks.toml, public-ipv4) reads a dotted quad outside its listed ranges as someone's host. For the same reason
+# the C library's octal form is 0177.0.0.1 and 0300.0.2.7 here, in place of the plan read's octal example.
+MULTICAST_TOP = str(ipaddress.ip_network("224.0.0.0/4")[-1])
+BELOW_MULTICAST = str(ipaddress.ip_network("224.0.0.0/4")[0] - 1)
+
+
+def _why(kind: str, address: object) -> str:
+    """The GuardError guard.start gives for `address`, refused as `kind`."""
+    a = repr(address)
+    return {
+        "number": f"{LITERAL} written as text, and {a} is a whole number",
+        "bytes": f"{LITERAL} written as text, and {a} is packed bytes",
+        "object": f"{LITERAL} written as text, and {a} is a {type(address).__name__}",
+        "empty": f"{LITERAL}, and its address is empty",
+        "prefix": f"{LITERAL}, and {a} carries a prefix or mask, which names a network; /32 and /128 are refused too",
+        "comma": f"{LITERAL}, and {a} is a comma list",
+        "spaces": f"{LITERAL}, and {a} is a list separated by spaces",
+        "range": f"{LITERAL}, and {a} is a range",
+        "zone": f"{LITERAL}, and {a} carries a zone id, which names an interface of the host and means nothing in the guard's own namespace",
+        "ipv4 in ipv6": f"{LITERAL}, and {a} is an IPv4 address inside an IPv6 one",
+        "dotted": f"{LITERAL}, and {a} is written with a dotted IPv4 tail; write it in hex",
+        "carries": f"{LITERAL}, and {a} is an IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible)",
+        "relay": f"{LITERAL}, and {a} is a 6to4 relay anycast address (192.88.99.0/24), whose traffic goes through a relay to an IPv6 host the rule does not name",
+        "quad": f"{LITERAL}, and {a} is not a dotted quad of four decimal parts from 0 to 255 written without a leading zero",
+        "ipv6": f"{LITERAL}, and {a} is not an IPv6 address of at most eight groups of one to four hexadecimal digits with at most one ::",
+        "name": f"{LITERAL}, and {a} is a name, which the guard never resolves",
+        "character": f"{LITERAL}, and {a} holds a character outside an address literal",
+        "unspecified": f"{LITERAL}, and {a} is the unspecified address, which stands for every address",
+        "multicast": f"{LITERAL} to one host, and {a} is a multicast address, which reaches many",
+        "broadcast": f"{LITERAL} to one host, and {a} is the limited broadcast address, which reaches every host on the link",
+    }[kind]
+
+
+# IPv6 addresses that carry another host's IPv4 address, in canonical text, each refused by name in both layers:
+# NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16, Teredo 2001::/32 and IPv4-compatible ::/96. The last holds
+# :: and ::1 too; the gate's translated() leaves out ::/127, so the guard does, and :: stays the unspecified address
+# while ::1 stays loopback. Each address carried from a real host is a documentation one (192.0.2.7 is c000:207;
+# the Teredo row carries 192.0.2.1 and 203.0.113.7, and 64:ff9b:1::c000:207 carries 192.0.2.7 under a /96 inside its
+# /48). The rest are at or near the prefixes' edges, and carry an IPv4 address in 0.0.0.0/8 or 240.0.0.0/4, which is
+# no one's host.
+CARRIES = [
+    "64:ff9b::c000:207", "64:ff9b::", "64:ff9b::ffff:ffff", "64:ff9b::1",
+    "64:ff9b:1::c000:207", "64:ff9b:1::", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+    "2002:c000:207::1", "2002::", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    "2001:0:c000:201::34ff:8ef8", "2001::1", "2001::", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+    "::c000:207", "::2", "::1:0", "::ffff:ffff", "::ffff:1",
+]
+# Just outside each of those prefixes, each still opened: below and above them, and inside each prefix widened by one
+# bit (64:ff9b::1:0:0 and 64:ff9b:0:1::1 for the two NAT64 ones, 2003::1, 2001:1::1 and ::1:0:0), with loopback ::1.
+CARRIES_NOT = [
+    "64:ff9a::1", "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff", "64:ff9b::1:0:0", "64:ff9b:0:1::1", "64:ff9b:2::1",
+    "2003::1", "2001:1::1", "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "::1:0:0", "::1:2:3", "::1",
+]
+# The IPv4 side of 6to4, the relay anycast block 192.88.99.0/24, refused by name in both layers: its first, one and
+# last address. Just outside it, each still opened: the address below the block and the one above it, written from
+# the block, since the repository's address tripwire (.gitleaks.toml, public-ipv4) reads either as someone's host.
+RELAY = ["192.88.99.0", "192.88.99.1", "192.88.99.255"]
+RELAY_NOT = [str(ipaddress.ip_network("192.88.99.0/24")[0] - 1), str(ipaddress.ip_network("192.88.99.0/24")[-1] + 1)]
+
+
+# Every form the guard refuses by name, with the form it names. The four texts runs/S8.md opened come first. The C
+# library's forms (condition 3 of the plan read) are here because iptables itself would take them; upper case, the
+# one the gate accepts, is in SPELLINGS, since guard.start hands it on in its canonical lower case.
+REFUSED = [
+    ("10.0.0.0/24", "prefix"), ("10.0.0.1,10.0.0.2", "comma"), ("0.0.0.0/0", "prefix"), ("localhost", "name"),
+    ("203.0.113.7/32", "prefix"), ("2001:db8::7/128", "prefix"), ("10.0.0.0/255.255.255.0", "prefix"), ("::/0", "prefix"),
+    ("203.0.113.7,", "comma"), ("2001:db8::7,2001:db8::8", "comma"),
+    ("10.0.0.1 10.0.0.2", "spaces"), ("10.0.0.1\t10.0.0.2", "spaces"), ("2001:db8::7 2001:db8::8", "spaces"),
+    ("10.0.0.1-10.0.0.9", "range"), ("10.0.0.1-9", "range"), ("2001:db8::1-2001:db8::9", "range"),
+    ("0.0.0.0", "unspecified"), ("::", "unspecified"), ("0:0:0:0:0:0:0:0", "unspecified"),
+    ("example.com", "name"), ("localhost.", "name"), ("knight-lab", "name"), ("cafe", "name"),
+    ("", "empty"),
+    (" 203.0.113.7", "character"), ("203.0.113.7 ", "character"), ("203.0.113.7\t", "character"), ("203.0.113.7\n", "character"),
+    ("'203.0.113.7'", "character"), ('"203.0.113.7"', "character"), ("203.0.113.7;", "character"), ("$(id)", "character"),
+    ("1.2.3.*", "character"), ("-203.0.113.7", "character"), ("203.0.113.7-", "character"), ("--help", "character"),
+    ("fe80::1%eth0", "zone"), ("fe80::1%1", "zone"), ("fe80::1%", "zone"),
+    ("fe80::1%br-1a2b3c4d5e6f", "zone"), ("fe80::1%a,b", "zone"), ("fe80::1%a b", "zone"), ("fe80::1%a/b", "zone"),
+    ("::ffff:203.0.113.7", "ipv4 in ipv6"), ("::ffff:cb00:7107", "ipv4 in ipv6"), ("::FFFF:CB00:7107", "ipv4 in ipv6"),
+    ("2001:db8::192.0.2.7", "dotted"), ("::0.0.0.1", "dotted"), ("64:ff9b::192.0.2.7", "carries"), ("::192.0.2.7", "carries"),
+    ("2002:c000:207::192.0.2.7", "carries"), ("2001:0:c000:201::192.0.2.7", "carries"), ("::0.0.0.0", "unspecified"),
+    ("ff02::192.0.2.7", "multicast"),
+    *[(a, "carries") for a in CARRIES], ("64:FF9B::C000:207", "carries"), ("2001:0000:c000:201::34ff:8ef8", "carries"),
+    *[(a, "relay") for a in RELAY],
+    ("224.0.0.0", "multicast"), ("224.0.0.1", "multicast"), ("224.0.0.251", "multicast"), (MULTICAST_TOP, "multicast"),
+    ("ff00::", "multicast"), ("ff02::1", "multicast"), ("FF02::1", "multicast"), ("ff05::1:3", "multicast"), ("ffff::1", "multicast"),
+    ("255.255.255.255", "broadcast"),
+    ("0177.0.0.1", "quad"), ("0300.0.2.7", "quad"), ("192.0.2", "quad"), ("0x7f.0.0.1", "quad"), ("2130706433", "quad"),
+    ("192.0.2.256", "quad"), ("192.0.2.7.5", "quad"), ("192.0.2.7.", "quad"), ("192..0.2", "quad"), ("192.0.2.\u0664", "character"),
+    (":::1", "ipv6"), ("1:2:3:4:5:6:7:8:9", "ipv6"), ("2001:db8::12345", "ipv6"), ("1::2::3", "ipv6"), (":1:2:3:4:5:6:7", "ipv6"),
+    ("::ffff:192.0.2.256", "ipv6"), ("1_2", "character"),
+    (2130706433, "number"), (True, "number"), (b"\x7f\x00\x00\x01", "bytes"), (bytearray(b"\x7f\x00\x00\x01"), "bytes"),
+    (ipaddress.ip_address("203.0.113.7"), "object"), (None, "object"),
+]
+
+
+@pytest.mark.parametrize("resolve", [False, True], ids=["address", "resolve"])
+@pytest.mark.parametrize(("address", "kind"), REFUSED, ids=[f"{k}-{a!r}" for a, k in REFUSED])
+def test_guard_start_refuses_every_address_but_one_literal_by_name_before_any_docker_command(fake, monkeypatch, address, kind, resolve):
+    # runs/S8.md: guard.start passed 10.0.0.0/24, a list, 0.0.0.0/0 and a name on to guard.sh, which opened each.
+    # Each form is now a GuardError that names it, before the image, the network or any docker command.
+    f = fake()
+    monkeypatch.setattr(guard, "ensure_image", lambda **_: pytest.fail("the guard image was asked for a refused address"))
+    with pytest.raises(guard.GuardError) as exc:
+        guard.start(address, guard.EGRESS_NETWORK if not resolve else "knight-lab", "g", "r1", "lab-001", "scout", resolve=resolve, daemon=daemons.lanes())
+    assert str(exc.value) == _why(kind, address)
+    assert f.calls == []
+
+
+def test_a_dotted_spelling_is_told_to_write_it_in_hex_only_when_its_hex_form_would_open():
+    # Every IPv6 address of the tables, written with its last 32 bits as a dotted IPv4 tail, gets the reason its hex
+    # form gets, and only one whose hex form opens is told to write it in hex: before, 64:ff9b::192.0.2.7 was sent to
+    # a hex form refused as carried.
+    hexes = sorted({str(ipaddress.ip_address(s)) for s in SPELLINGS if ":" in s and "%" not in s and guard._parses(s)})
+    told = []
+    for hexed in hexes:
+        value = ipaddress.IPv6Address(hexed)
+        dotted = ":".join(value.exploded.split(":")[:6]) + f":{ipaddress.IPv4Address(int(value) & 0xFFFFFFFF)}"
+        with pytest.raises(guard.GuardError) as exc:
+            guard.one_literal(dotted)
+        try:
+            opened = guard.one_literal(hexed)
+        except guard.GuardError as hex_exc:
+            assert str(exc.value).replace(repr(dotted), repr(hexed)) == str(hex_exc), dotted
+        else:
+            assert opened == hexed and str(exc.value) == _why("dotted", dotted), dotted
+            told.append(hexed)
+    assert {"::1", "2001:db8::7", *CARRIES_NOT} <= set(told) and not set(CARRIES) & set(told)
+
+
+# Spellings of addresses, of every kind. The table of spellings the gate accepts is this list filtered by
+# gate.is_ip_literal when each test runs (_gate_accepts), never a list of its own, so a change in the gate changes it.
+SPELLINGS = [
+    "203.0.113.7", "192.0.2.1", "198.51.100.255", "10.0.0.1", "172.18.0.2", "192.0.2.4", "0.0.0.1", "127.0.0.1",
+    "127.0.0.11", BELOW_MULTICAST, "240.0.0.1", "255.255.255.254", *RELAY, *RELAY_NOT,
+    "0.0.0.0", "224.0.0.0", "224.0.0.1", MULTICAST_TOP, "255.255.255.255",
+    "2001:db8::7", "::1", "::2", "1::", "fe80::1", "fd7c:25d:384a:1::10", "1:2:3:4:5:6:7:8", "1:0:2:3:4:5:6:7",
+    "2001:db8::1:0:0:1", "2001:db8:0:1:1:1:1:1", "feff::1", "fe00::", *CARRIES_NOT, *CARRIES, "64:FF9B::C000:207",
+    "2001:0000:c000:201::34ff:8ef8", "1::2:0:0:0:3", "::ffff:1:2:3", "1:0000:2:3:4:5:6:7",
+    "2001:DB8::7", "FE80::1", "2001:0db8:0000:0000:0000:0000:0000:0007", "2001:db8:0:0:0:0:0:7", "0:0:0:0:0:0:0:1",
+    "0::1", "1:2:3:4:5:6:7::", "2001:db8:0:0:1:0:0:1", "2001:db8::00ff", "2001:db8:0:0:1::1",
+    "::", "::0", "0:0:0:0:0:0:0:0", "fe80::1%eth0", "fe80::1%1", "::ffff:203.0.113.7", "::ffff:cb00:7107",
+    "::FFFF:CB00:7107", "2001:db8::192.0.2.7", "64:ff9b::192.0.2.7", "::192.0.2.7", "2002:c000:207::192.0.2.7",
+    "2001:0:c000:201::192.0.2.7", "::0.0.0.0", "::0.0.0.1", "ff02::192.0.2.7", "ff00::", "ff02::1", "FF02::1",
+    "ff05::1:3", "ff0e::1",
+    "10.0.0.0/24", "10.0.0.1,10.0.0.2", "0.0.0.0/0", "localhost", "203.0.113.7/32", "2001:db8::7/128", "0177.0.0.1",
+    "192.0.2", "0x7f.0.0.1", "2130706433", "192.0.2.256", "192.0.2.7.5", "192.0.2.7.", "192.0.2.\u0664", ":::1",
+    "1:2:3:4:5:6:7:8:9", "2001:db8::12345", "1::2::3", " 203.0.113.7", "203.0.113.7 ", "",
+]
+# The spellings the gate accepts that the guard refuses all the same, each with the form it names (a zone id;
+# an IPv4 address inside an IPv6 one), an IPv6 address written with a
+# dotted IPv4 tail ("dotted", given only when its hex form opens), the unspecified addresses, multicast, the limited
+# broadcast address, an IPv6 address that carries another host's IPv4 address and a 6to4 relay anycast address.
+NAMED_EXCEPTIONS = {
+    "0.0.0.0": "unspecified", "::": "unspecified", "::0": "unspecified", "0:0:0:0:0:0:0:0": "unspecified",
+    "fe80::1%eth0": "zone", "fe80::1%1": "zone",
+    "::ffff:203.0.113.7": "ipv4 in ipv6", "::ffff:cb00:7107": "ipv4 in ipv6", "::FFFF:CB00:7107": "ipv4 in ipv6",
+    "2001:db8::192.0.2.7": "dotted", "::0.0.0.1": "dotted", "64:ff9b::192.0.2.7": "carries", "::192.0.2.7": "carries",
+    "2002:c000:207::192.0.2.7": "carries", "2001:0:c000:201::192.0.2.7": "carries", "::0.0.0.0": "unspecified",
+    "ff02::192.0.2.7": "multicast",
+    "224.0.0.0": "multicast", "224.0.0.1": "multicast", MULTICAST_TOP: "multicast", "ff00::": "multicast",
+    "ff02::1": "multicast", "FF02::1": "multicast", "ff05::1:3": "multicast", "ff0e::1": "multicast",
+    "255.255.255.255": "broadcast",
+    **{a: "carries" for a in CARRIES}, "64:FF9B::C000:207": "carries", "2001:0000:c000:201::34ff:8ef8": "carries",
+    **{a: "relay" for a in RELAY},
+}
+
+
+def _gate_accepts() -> list[str]:
+    """SPELLINGS as the gate judges them now: each one gate.is_ip_literal accepts, in order."""
+    return [s for s in SPELLINGS if gate.is_ip_literal(s)]
+
+
+def test_the_accepted_table_is_the_spellings_list_filtered_by_the_gate_when_the_test_runs(monkeypatch):
+    # The pin: the table is asked of the gate's own function at test time, so the two can never drift apart.
+    accepted = _gate_accepts()
+    assert accepted == [s for s in SPELLINGS if gate.is_ip_literal(s)]
+    assert 0 < len(accepted) < len(SPELLINGS)
+    assert set(NAMED_EXCEPTIONS) <= set(accepted), "a named exception the gate no longer accepts"
+    asked = []
+    monkeypatch.setattr(gate, "is_ip_literal", lambda s: asked.append(s) or s == "2001:db8::7")
+    assert _gate_accepts() == ["2001:db8::7"]
+    assert asked == SPELLINGS
+
+
+def test_every_spelling_the_gate_accepts_starts_the_guard_with_its_canonical_text(fake):
+    # Every spelling gate.is_ip_literal accepts, apart from the named exceptions, starts the guard, and the guard is
+    # handed ipaddress's one spelling as its last argument: upper case and written-out zeros come down canonical.
+    started = {}
+    for spelling in _gate_accepts():
+        f = fake()
+        if spelling in NAMED_EXCEPTIONS:
+            with pytest.raises(guard.GuardError) as exc:
+                guard.start(spelling, "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+            assert str(exc.value) == _why(NAMED_EXCEPTIONS[spelling], spelling)
+            assert f.calls == []
+            continue
+        assert guard.start(spelling, "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes()) == "g"
+        started[spelling] = next(c for c in f.calls if dockerargv.sub(c) == "run")[-1]
+    assert started == {s: str(ipaddress.ip_address(s)) for s in _gate_accepts() if s not in NAMED_EXCEPTIONS}
+    # Loopback passes, Docker's resolver among it, and upper case comes down in lower case.
+    assert started["127.0.0.11"] == "127.0.0.11" and started["127.0.0.1"] == "127.0.0.1"
+    assert started["2001:DB8::7"] == "2001:db8::7" and started["2001:0db8:0000:0000:0000:0000:0000:0007"] == "2001:db8::7"
+    # Just outside each prefix that carries another host's IPv4 address the guard still starts, ::1 among them.
+    assert {s: started[s] for s in CARRIES_NOT} == {s: s for s in CARRIES_NOT}
+    # Just outside the 6to4 relay anycast block, below it and above it, the guard still starts.
+    assert {s: started[s] for s in RELAY_NOT} == {s: s for s in RELAY_NOT}
+
+
+def test_every_spelling_the_gate_refuses_the_guard_refuses_too(fake):
+    # The other half of the table: the guard is never wider than the gate's own reading of one address.
+    for spelling in [s for s in SPELLINGS if s not in _gate_accepts()]:
+        f = fake()
+        with pytest.raises(guard.GuardError):
+            guard.start(spelling, "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+        assert f.calls == []
+
+
+
+# --- guard.sh parses its own address and opens one canonical literal alone (fail-open audit S8 with B2) ----------
+# Each test below failed before its change, with two exceptions. The one that every canonical form still comes up
+# holds the accepted side of the same parse. And twelve cases of the refusal table passed before it: the four dotted
+# spellings ::ffff:203.0.113.7, 2001:db8::192.0.2.7, 64:ff9b::192.0.2.7 and ::192.0.2.7, each alone, with a port and
+# with an owner, which the *:*.* arm held over from 3.7a PR2 already refused with the same line. Later rows that
+# passed at their parent are held as mutant or regression rows: 64:FF9B::C000:207 and 2001:0000:c000:201::34ff:8ef8
+# in SH_REFUSED (six cases), which the parse already refused as text; 1::2:0:0:0:3, 2001:db8::1:0:0:0:0 and
+# 1:0000:2:3:4:5:6:7 (nine cases), which hold the :: rule and a lone zero group against mutants; and the spellings
+# just outside each prefix and block, which hold what still comes up. Of the port tests, the leading-zero test
+# failed first, and of the 24 cases of the one that opens a port exactly when guard.start could write it only 010,
+# 0080, 01, 065535 and the 25-digit run did; the other 19 passed, held against mutants. Its exact refusal lines
+# (PORT_REFUSAL) came later, to kill message mutants, and passed at their parent.
+
+SH_LITERAL = (
+    "a guard opens one address literal, a dotted quad of four decimal parts from 0 to 255 with no leading zero or "
+    "lowercase IPv6 as Python prints it, and its address is neither"
+)
+
+
+def _sh_why(kind: str, address: str) -> str:
+    """The line guard.sh gives on stderr for `address`, refused as `kind`."""
+    return {
+        "literal": SH_LITERAL,
+        "zone": "a guard opens no zone id: a zone names an interface of the host, which means nothing in the guard's own namespace",
+        "dotted": f"a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside {address}",
+        "mapped": f"a guard opens no IPv4 address carried inside an IPv6 one, as {address} is",
+        "carries": f"a guard opens no IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), as {address} does",
+        "relay": f"a guard opens no 6to4 relay anycast address (192.88.99.0/24), as {address} is: its traffic goes through a relay to an IPv6 host the rule does not name",
+        "unspecified": f"a guard opens one address, and {address} is the unspecified address, which stands for every address",
+        "multicast": f"a guard opens one host, and {address} is a multicast address, which reaches many",
+        "broadcast": f"a guard opens one host, and {address} is the limited broadcast address, which reaches every host on the link",
+    }[kind]
+
+
+# Every form guard.sh refuses, with the line it names. The four texts runs/S8.md opened come first. guard.start hands
+# down only canonical text, so every other spelling, upper case and written-out zeros among them, is refused here
+# too; so are the C library's forms (condition 3 of the plan read), since iptables itself would take them.
+SH_REFUSED = [
+    ("10.0.0.0/24", "literal"), ("10.0.0.1,10.0.0.2", "literal"), ("0.0.0.0/0", "literal"), ("localhost", "literal"),
+    ("203.0.113.7/32", "literal"), ("2001:db8::7/128", "literal"), ("10.0.0.0/255.255.255.0", "literal"), ("::/0", "literal"),
+    ("203.0.113.7,", "literal"), ("10.0.0.1 10.0.0.2", "literal"), ("10.0.0.1\t10.0.0.2", "literal"),
+    ("10.0.0.1-10.0.0.9", "literal"), ("10.0.0.1-9", "literal"), ("2001:db8::1-2001:db8::9", "literal"),
+    ("example.com", "literal"), ("knight-lab", "literal"), ("cafe", "literal"), ("abc", "literal"),
+    (" 203.0.113.7", "literal"), ("203.0.113.7 ", "literal"), ("203.0.113.7\n", "literal"), ("'203.0.113.7'", "literal"),
+    ('"203.0.113.7"', "literal"), ("203.0.113.7;", "literal"), ("$(id)", "literal"), ("`id`", "literal"),
+    ("1.2.3.*", "literal"), ("*", "literal"), ("[0-9]", "literal"), ("203.0.113.7-", "literal"),
+    ("fe80::1%eth0", "zone"), ("fe80::1%1", "zone"), ("%", "zone"),
+    ("::ffff:203.0.113.7", "dotted"), ("2001:db8::192.0.2.7", "dotted"), ("64:ff9b::192.0.2.7", "dotted"), ("::192.0.2.7", "dotted"),
+    ("::ffff:cb00:7107", "mapped"), ("::ffff:0:0", "mapped"),
+    *[(a, "carries") for a in CARRIES], ("64:FF9B::C000:207", "literal"), ("2001:0000:c000:201::34ff:8ef8", "literal"),
+    *[(a, "relay") for a in RELAY],
+    ("0.0.0.0", "unspecified"), ("::", "unspecified"), ("0:0:0:0:0:0:0:0", "literal"), ("::0", "literal"),
+    ("224.0.0.0", "multicast"), ("224.0.0.1", "multicast"), ("224.0.0.251", "multicast"), (MULTICAST_TOP, "multicast"),
+    ("ff00::", "multicast"), ("ff02::1", "multicast"), ("ff05::1:3", "multicast"), ("ffff::1", "multicast"),
+    ("FF02::1", "literal"),
+    ("255.255.255.255", "broadcast"),
+    ("0177.0.0.1", "literal"), ("0300.0.2.7", "literal"), ("192.0.2", "literal"), ("0x7f.0.0.1", "literal"),
+    ("2130706433", "literal"), ("192.0.2.256", "literal"), ("192.0.2.7.5", "literal"), ("192.0.2.7.", "literal"),
+    ("192..0.2", "literal"), (".192.0.2.7", "literal"), ("192.0.2.٤", "literal"), ("192.0.2.07", "literal"),
+    ("192.0.2.99999999999999999999", "literal"), ("192.0.2.1000", "literal"),
+    (":::1", "literal"), ("1:2:3:4:5:6:7:8:9", "literal"), ("2001:db8::12345", "literal"), ("1::2::3", "literal"),
+    (":1:2:3:4:5:6:7", "literal"), ("1:2:3:4:5:6:7:", "literal"), (":", "literal"), ("1:2:3:4:5:6:7", "literal"),
+    ("2001:DB8::7", "literal"), ("2001:0db8::7", "literal"), ("2001:db8:0:0:0:0:0:7", "literal"), ("0::1", "literal"),
+    ("1:2:3:4:5:6:7::", "literal"), ("::2:3:4:5:6:7:8", "literal"), ("2001:db8:0:0:1::1", "literal"),
+    ("2001:db8::1:0:0:0:1", "literal"), ("2001:db8::00ff", "literal"), ("fe80::0001", "literal"),
+    ("1::2:0:0:0:3", "literal"), ("2001:db8::1:0:0:0:0", "literal"), ("1:0000:2:3:4:5:6:7", "literal"),
+    ("-203.0.113.7", "literal"), ("--help", "literal"), ("-j", "literal"), ("-d", "literal"), ("-F", "literal"), ("-", "literal"),
+]
+
+
+@pytest.mark.parametrize("extra", [(), ("443",), ("443", "--owner", "1000")], ids=["alone", "port", "owner"])
+@pytest.mark.parametrize(("address", "kind"), SH_REFUSED, ids=[f"{k}-{a!r}" for a, k in SH_REFUSED])
+def test_guard_sh_refuses_every_address_but_one_canonical_literal_by_name_before_any_rule(tmp_path, address, kind, extra):
+    # runs/S8.md: the real guard came up ready for a /24, a comma list, 0.0.0.0/0 and a name, and iptables opened each
+    # as it read them. The script now judges its address itself, exits 2 with the line that names the form, and sets
+    # no rule and no ready file, so its tool never starts.
+    proc, rules = _guard_sh(tmp_path, address, *extra)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert proc.stderr == f"{_sh_why(kind, address)}\n"
+    assert proc.stdout == "" and rules == []
+    assert not _ready_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize("address", ["-203.0.113.7", "--help", "-j", "-d", "-F", "-P", "-", "--until"])
+def test_guard_sh_never_hands_iptables_an_address_that_starts_with_a_dash(tmp_path, address):
+    # Condition 1 of the plan read: a value starting with - would be read by iptables as an option, not an address.
+    # A dash is no address character, so the parse refuses it before iptables runs at all.
+    proc, rules = _guard_sh(tmp_path, address, "443")
+    assert proc.returncode == 2 and proc.stderr == f"{SH_LITERAL}\n"
+    assert rules == [] and not _ready_file(tmp_path).exists()
+
+
+def _canonical_accepted() -> list[str]:
+    """The canonical text guard.start hands down for every spelling the gate accepts and the guard does not name."""
+    return sorted({str(ipaddress.ip_address(s)) for s in _gate_accepts() if s not in NAMED_EXCEPTIONS})
+
+
+def test_guard_sh_opens_every_canonical_literal_guard_start_hands_down(tmp_path):
+    # The other side of the parse: each canonical text from the gate's own table, loopback and Docker's resolver
+    # among them, comes up ready with that address alone as its -d.
+    canon = _canonical_accepted()
+    assert {"127.0.0.11", "127.0.0.1", "2001:db8::7", "fd7c:25d:384a:1::10", "1:2:3:4:5:6:7:0"} <= set(canon)
+    # Just outside each prefix that carries another host's IPv4 address, ::1 among them, still comes up.
+    assert set(CARRIES_NOT) <= set(canon) and not set(CARRIES) & set(canon)
+    # So does the address just outside the 6to4 relay anycast block on each side.
+    assert set(RELAY_NOT) <= set(canon) and not set(RELAY) & set(canon)
+    for i, address in enumerate(canon):
+        case = tmp_path / f"case{i}"
+        case.mkdir()
+        proc, rules = _guard_sh(case, address)
+        assert proc.returncode == 0 and proc.stdout == "ready\n", (address, proc.stderr)
+        t = "ip6tables" if ":" in address else "iptables"
+        assert f"{t} -A OUTPUT -d {address} -j ACCEPT" in rules, address
+        # No other address is named, beside the drop of Docker's resolver every tool guard writes.
+        assert {r.split(" -d ")[1].split()[0] for r in rules if " -d " in r} | {"127.0.0.11"} == {address, "127.0.0.11"}
+    # The resolve guard's pin passes the same parse.
+    (tmp_path / "resolve").mkdir()
+    proc, _ = _guard_sh(tmp_path / "resolve", "resolve", "127.0.0.11")
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+
+
+def test_guard_sh_opens_exactly_the_text_guard_start_would_hand_it(tmp_path):
+    # The two layers agree: over every spelling in both tables, guard.sh comes up only for the text that
+    # guard.one_literal returns unchanged, and refuses every spelling it would have rewritten or refused.
+    spellings = sorted(set(SPELLINGS) | {a for a, _ in SH_REFUSED} | set(_canonical_accepted()))
+    for i, spelling in enumerate(spellings):
+        try:
+            handed = guard.one_literal(spelling)
+        except guard.GuardError:
+            handed = None
+        case = tmp_path / f"case{i}"
+        case.mkdir()
+        proc, rules = _guard_sh(case, spelling, "443")
+        if handed == spelling:
+            assert proc.returncode == 0 and proc.stdout == "ready\n", (spelling, proc.stderr)
+        else:
+            assert (proc.returncode, rules) == (2, []), (spelling, handed, proc.stderr)
+
+
+# The port, as guard.sh reads it: plain decimal digits as guard.start writes them (str of an int from 1 to 65535).
+# iptables reads a leading zero as octal, so "010" would open port 8; the guard refuses it by name before any rule.
+PORT_SPELLINGS = ("1", "8", "80", "443", "8080", "65535", "010", "0080", "00", "0", "01", "065535", "65536", "99999",
+                  "100000", "4294967297", "9" * 25, "+80", "-80", " 80", "80 ", "8_0", "0x50", "٨٠", "")
+
+
+# The line guard.sh gives for each port spelling it refuses, one line per arm of its port case.
+PORT_NUMBER = "port must be a number"
+PORT_RANGE = "port out of range"
+PORT_ZERO = "a port is written without a leading zero, since iptables reads a leading zero as octal"
+PORT_REFUSAL = {
+    **dict.fromkeys(("+80", "-80", " 80", "80 ", "8_0", "0x50", "٨٠"), PORT_NUMBER),
+    **dict.fromkeys(("0", "65536", "99999", "100000", "4294967297", "9" * 25), PORT_RANGE),
+    **dict.fromkeys(("00", "010", "0080", "01", "065535"), PORT_ZERO),
+}
+
+
+def _start_writes(port: str) -> bool:
+    """Whether guard.start could hand guard.sh this exact port text: str() of an int it accepts."""
+    return port.isascii() and port.isdigit() and str(int(port)) == port and 1 <= int(port) <= 65535
+
+
+@pytest.mark.parametrize("port", ["010", "0080", "01", "065535"])
+def test_guard_sh_refuses_a_port_with_a_leading_zero_by_name_before_any_rule(tmp_path, port):
+    result, rules = _guard_sh(tmp_path, "203.0.113.7", port)
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert "a port is written without a leading zero, since iptables reads a leading zero as octal" in result.stderr
+    assert rules == [] and not _ready_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize("port", [p for p in PORT_SPELLINGS if p])
+def test_guard_sh_opens_a_port_exactly_when_guard_start_could_write_it(tmp_path, port):
+    result, rules = _guard_sh(tmp_path, "203.0.113.7", port)
+    if _start_writes(port):
+        assert result.returncode == 0 and result.stdout == "ready\n", (result.stdout, result.stderr)
+        assert any(f"--dport {port} " in r for r in rules), rules
+    else:
+        assert result.returncode == 2, (port, result.stdout, result.stderr)
+        assert result.stderr == f"{PORT_REFUSAL[port]}\n", port
+        assert rules == [] and not _ready_file(tmp_path).exists()

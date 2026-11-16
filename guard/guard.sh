@@ -4,6 +4,13 @@
 # PORT is given; drop the rest. With --owner, only the sockets of user UID may
 # open a connection to ADDRESS: a brokered call's guard, where the tool and the
 # broker share this namespace and the broker alone dials out.
+# ADDRESS is exactly one address literal in the canonical text guard.start
+# hands down; a prefix, a list, a range, a name, a zone id, a multicast
+# address, an IPv6 address that carries another host's IPv4 address, a 6to4
+# relay anycast address, 0.0.0.0, :: and 255.255.255.255 are refused before
+# any rule. A call that ever needs a second address (an out-of-band
+# listener, a recording proxy) gets its own named argument, checked by the
+# same rule, never a list in ADDRESS.
 # guard.sh resolve 127.0.0.11 [--until EPOCH]: a name lookup's guard on the
 # internal lab network; allow loopback, where Docker's resolver listens, and
 # nothing else.
@@ -105,17 +112,132 @@ fi
 if [ -n "$owner" ] && [ -z "$port" ]; then
   echo "a guard lets one user alone out only to one port; --owner needs the port" >&2; exit 2
 fi
+# The port is plain decimal digits as guard.start writes them (str of an int): iptables reads a leading zero as
+# octal, so 010 would open port 8, and a long digit run would overflow the shell's test before the range is judged.
 case "$port" in
   "") ;;
   *[!0-9]*) echo "port must be a number" >&2; exit 2 ;;
+  0) echo "port out of range" >&2; exit 2 ;;
+  0?*) echo "a port is written without a leading zero, since iptables reads a leading zero as octal" >&2; exit 2 ;;
+  ??????*) echo "port out of range" >&2; exit 2 ;;
   *) if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then echo "port out of range" >&2; exit 2; fi ;;
 esac
-# The harness hands over every IPv6 address in hexadecimal groups. An IPv4
-# address written inside an IPv6 one is refused before any rule, so ip6tables
-# never opens a spelling the gate judged as the other family's address.
+# The address is exactly one address literal, parsed here and never left to
+# iptables, which would open a prefix, a list, or a name it resolves itself
+# (fail-open audit S8). guard.start hands down only ipaddress's canonical
+# text, so only that is taken: a dotted quad of four decimal parts from 0 to
+# 255 with no leading zero, or lowercase IPv6 as Python prints it. The value
+# stays inside quotes, matched by case alone, until its characters are
+# proven, and file name expansion is off for the parse. A leading - is no
+# address character, so it never reaches iptables as an option. Every
+# refusal exits 2 before any rule and before the ready file.
+set -f
+refuse() { printf '%s\n' "$1" >&2; exit 2; }
+literal="a guard opens one address literal, a dotted quad of four decimal parts from 0 to 255 with no leading zero or lowercase IPv6 as Python prints it, and its address is neither"
+family=""
+# An IPv4 address written inside an IPv6 one is refused before any rule, so
+# ip6tables never opens a spelling the gate judged as the other family's.
 case "$addr" in
-  *:*.*) echo "a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside $addr" >&2; exit 2 ;;
+  *%*) refuse "a guard opens no zone id: a zone names an interface of the host, which means nothing in the guard's own namespace" ;;
+  *:*.*) refuse "a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside $addr" ;;
+  *[!0-9.]*) ;;
+  *) family=4 ;;
 esac
+case "$addr" in
+  *[!0-9a-f:]*) ;;
+  *:*) family=6 ;;
+esac
+if [ -z "$family" ]; then refuse "$literal"; fi
+# Each IPv4 part is checked as text, one to three digits with no leading
+# zero, before it is read as a number: shell arithmetic reads 010 as octal.
+if [ "$family" = 4 ]; then
+  rest="$addr."
+  n=0
+  while [ -n "$rest" ]; do
+    part="${rest%%.*}"
+    rest="${rest#*.}"
+    n=$((n + 1))
+    case "$part" in
+      [0-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+      *) refuse "$literal" ;;
+    esac
+    if [ "$n" -gt 4 ] || [ "$part" -gt 255 ]; then refuse "$literal"; fi
+  done
+  if [ "$n" -ne 4 ]; then refuse "$literal"; fi
+  case "$addr" in
+    0.0.0.0) refuse "a guard opens one address, and 0.0.0.0 is the unspecified address, which stands for every address" ;;
+    255.255.255.255) refuse "a guard opens one host, and 255.255.255.255 is the limited broadcast address, which reaches every host on the link" ;;
+  esac
+  part="${addr%%.*}"
+  if [ "$part" -ge 224 ] && [ "$part" -le 239 ]; then
+    refuse "a guard opens one host, and $addr is a multicast address, which reaches many"
+  fi
+  # The IPv4 side of 6to4, 192.88.99.0/24, as the gate's never-connect list has
+  # it: each part is canonical by now, so the text names the /24 exactly.
+  case "$addr" in
+    192.88.99.*) refuse "a guard opens no 6to4 relay anycast address (192.88.99.0/24), as $addr is: its traffic goes through a relay to an IPv6 host the rule does not name" ;;
+  esac
+fi
+# Python prints each IPv6 group in one to four lowercase hexadecimal digits
+# with no leading zero, and writes :: for the longest run of two or more zero
+# groups, the first of two as long; any other spelling is refused. groups
+# appends z for each zero group of its argument and n for each other one.
+groups() {
+  if [ -z "$1" ]; then return 0; fi
+  rest="$1:"
+  while [ -n "$rest" ]; do
+    group="${rest%%:*}"
+    rest="${rest#*:}"
+    case "$group" in
+      0) pattern="${pattern}z" ;;
+      [1-9a-f] | [1-9a-f][0-9a-f] | [1-9a-f][0-9a-f][0-9a-f] | [1-9a-f][0-9a-f][0-9a-f][0-9a-f]) pattern="${pattern}n" ;;
+      *) refuse "$literal" ;;
+    esac
+  done
+}
+if [ "$family" = 6 ]; then
+  case "$addr" in
+    ::) refuse "a guard opens one address, and :: is the unspecified address, which stands for every address" ;;
+    *:::* | *::*::* | :[!:]* | *[!:]: | :) refuse "$literal" ;;
+    *::*) gap=yes head="${addr%%::*}" tail="${addr#*::}" ;;
+    *) gap=no head="$addr" tail="" ;;
+  esac
+  pattern=""
+  groups "$head"
+  before="$pattern"
+  pattern=""
+  groups "$tail"
+  after="$pattern"
+  if [ "$gap" = no ]; then
+    if [ "${#before}" -ne 8 ]; then refuse "$literal"; fi
+    case "$before" in *zz*) refuse "$literal" ;; esac
+  else
+    run=$((8 - ${#before} - ${#after}))
+    if [ "$run" -lt 2 ]; then refuse "$literal"; fi
+    zeros=""
+    while [ "${#zeros}" -lt "$run" ]; do zeros="${zeros}z"; done
+    # The :: takes its whole run, no earlier run is as long, no later one longer.
+    case "$before:$after" in *z:* | *:z* | *"$zeros"*:* | *:*"${zeros}z"*) refuse "$literal" ;; esac
+  fi
+  case "$addr" in
+    ::ffff:*:*:*) ;;
+    ::ffff:*:*) refuse "a guard opens no IPv4 address carried inside an IPv6 one, as $addr is" ;;
+  esac
+  # A translator on the path takes an address in these prefixes on to the IPv4
+  # host it carries, so each is refused, as the gate's translated rule does:
+  # NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16, Teredo 2001::/32 and
+  # IPv4-compatible ::/96. The text is canonical by now, so a /96 holds :: and
+  # at most two groups after it, Teredo's zero second group is 0 or the start
+  # of the ::, and ::1, loopback, is left out of ::/96 as the gate leaves it.
+  case "$addr" in
+    64:ff9b::*:*:* | ::*:*:* | ::1) ;;
+    64:ff9b::* | 64:ff9b:1:* | 2002:* | 2001::* | 2001:0:* | ::*) refuse "a guard opens no IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), as $addr does" ;;
+  esac
+  case "$addr" in
+    ff[0-9a-f][0-9a-f]:*) refuse "a guard opens one host, and $addr is a multicast address, which reaches many" ;;
+  esac
+fi
+set +f
 for t in iptables ip6tables; do
   $t -P OUTPUT DROP
   $t -P INPUT DROP

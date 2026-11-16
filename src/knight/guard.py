@@ -98,6 +98,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import re
 import subprocess
 import threading
 import time
@@ -248,6 +249,104 @@ def call_labels(call_id: str | None, attempt: int | None, deadline: datetime | N
     return ["--label", f"knight.call={call_id}", "--label", f"knight.attempt={attempt}", "--label", f"knight.deadline={until}"]
 
 
+# Two forms one_literal names once ipaddress has refused a text: dotted parts as the C library
+# reads them and Python does not (decimal, octal or hexadecimal, any count of them, empty ones too), and a name as a
+# resolver would take it. Both are ASCII only, as [0-9] and [A-Za-z] are.
+_C_LIBRARY_QUAD = re.compile(r"(?:[0-9]+|0[xX][0-9a-fA-F]*|)(?:\.(?:[0-9]+|0[xX][0-9a-fA-F]*|))*")
+_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?"
+_NAME = re.compile(rf"(?=.*[A-Za-z]){_LABEL}(?:\.{_LABEL})*\.?")
+_LITERAL = "the guard opens one address literal"
+# The IPv6 prefixes whose addresses carry another host's IPv4 address, which a translator on the path reaches: the
+# gate's translated_ranges (policy/gate.rego), NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16, Teredo
+# 2001::/32 and IPv4-compatible ::/96. As in the gate's translated(), ::/127 is left out of the last: :: is the
+# unspecified address, refused on its own, and ::1 is loopback, which passes.
+_CARRIES = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96"))
+_CARRIES_NOT = ipaddress.ip_network("::/127")
+# The IPv4 side of 6to4, the relay anycast block the gate never connects to (policy/gate.rego): a rule open to an
+# address in it lets protocol 41 out to a relay, which takes it on to an IPv6 host the rule does not name.
+_RELAY_ANYCAST = ipaddress.ip_network("192.88.99.0/24")
+
+
+def one_literal(address: object) -> str:
+    """The canonical text of `address` when it is exactly one address literal the guard may open; a GuardError by name otherwise.
+
+    The guard opens one host. So `address` must be a str, taken as it is with nothing stripped,
+    that ipaddress reads as one IPv4 or IPv6 address. Each other form is refused with its own reason, before any
+    docker command: a whole number or packed bytes, which ipaddress would also read; an empty value; a zone id, which
+    names an interface of the host and means nothing in the guard's own namespace, judged before the text checks that
+    follow so a zone holding '-', ',', a space or '/' is named as a zone; a prefix or mask, /32 and /128 included; a
+    comma or space list; a range; a dotted form the C library reads and Python does not; a malformed IPv6 address; a
+    name, which the guard never resolves; any other character outside a literal; an IPv4-mapped address
+    (::ffff:0:0/96) in any spelling, which the gate reads as IPv4 and the kernel sends as IPv4, while an ip6tables rule
+    would name it as IPv6; an IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or
+    IPv4-compatible, _CARRIES), which a translator on the path would take to that host, as the gate's own translated
+    rule says; a 6to4 relay anycast address (192.88.99.0/24, _RELAY_ANYCAST), whose traffic goes through a relay to an
+    IPv6 host the rule does not name; the unspecified addresses 0.0.0.0 and ::; a multicast address (224.0.0.0/4,
+    ff00::/8); and the limited broadcast address 255.255.255.255. Each of the last two is one literal that reaches many
+    hosts. Last, an IPv6 address written with a dotted IPv4 tail, a spelling the guard takes only in hex, is told to
+    write it in hex only when it is none of those forms, so its hex form would pass; a dotted spelling of a mapped, a
+    carried, the unspecified or a multicast address gets that form's own reason. Loopback passes, Docker's resolver
+    127.0.0.11 among it, though ::1 written as ::0.0.0.1 is told to write it in hex. The text returned is ipaddress's
+    one spelling, the only one guard.sh accepts.
+    """
+    if type(address) is not str:
+        if isinstance(address, int):
+            raise GuardError(f"{_LITERAL} written as text, and {address!r} is a whole number")
+        if isinstance(address, (bytes, bytearray)):
+            raise GuardError(f"{_LITERAL} written as text, and {address!r} is packed bytes")
+        raise GuardError(f"{_LITERAL} written as text, and {address!r} is a {type(address).__name__}")
+    if address == "":
+        raise GuardError(f"{_LITERAL}, and its address is empty")
+    # First of the text checks, so a zone holding a '-', a ',', a space or a '/' is named as the zone it is.
+    if "%" in address:
+        raise GuardError(f"{_LITERAL}, and {address!r} carries a zone id, which names an interface of the host and means nothing in the guard's own namespace")
+    if "/" in address:
+        raise GuardError(f"{_LITERAL}, and {address!r} carries a prefix or mask, which names a network; /32 and /128 are refused too")
+    if "," in address:
+        raise GuardError(f"{_LITERAL}, and {address!r} is a comma list")
+    if len(address.split()) > 1:
+        raise GuardError(f"{_LITERAL}, and {address!r} is a list separated by spaces")
+    low, dash, high = address.partition("-")
+    if dash and high and _parses(low):
+        raise GuardError(f"{_LITERAL}, and {address!r} is a range")
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        if _C_LIBRARY_QUAD.fullmatch(address):
+            raise GuardError(f"{_LITERAL}, and {address!r} is not a dotted quad of four decimal parts from 0 to 255 written without a leading zero") from None
+        if ":" in address and not address.strip("0123456789abcdefABCDEF:."):
+            raise GuardError(f"{_LITERAL}, and {address!r} is not an IPv6 address of at most eight groups of one to four hexadecimal digits with at most one ::") from None
+        if _NAME.fullmatch(address):
+            raise GuardError(f"{_LITERAL}, and {address!r} is a name, which the guard never resolves") from None
+        raise GuardError(f"{_LITERAL}, and {address!r} holds a character outside an address literal") from None
+    if getattr(parsed, "ipv4_mapped", None) is not None:
+        raise GuardError(f"{_LITERAL}, and {address!r} is an IPv4 address inside an IPv6 one")
+    if parsed.version == 6 and any(parsed in net for net in _CARRIES) and parsed not in _CARRIES_NOT:
+        raise GuardError(f"{_LITERAL}, and {address!r} is an IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible)")
+    if parsed in _RELAY_ANYCAST:
+        raise GuardError(f"{_LITERAL}, and {address!r} is a 6to4 relay anycast address (192.88.99.0/24), whose traffic goes through a relay to an IPv6 host the rule does not name")
+    if parsed.is_unspecified:
+        raise GuardError(f"{_LITERAL}, and {address!r} is the unspecified address, which stands for every address")
+    if parsed.is_multicast:
+        raise GuardError(f"{_LITERAL} to one host, and {address!r} is a multicast address, which reaches many")
+    if parsed == ipaddress.IPv4Address("255.255.255.255"):
+        raise GuardError(f"{_LITERAL} to one host, and {address!r} is the limited broadcast address, which reaches every host on the link")
+    # After every named form, so a dotted spelling of one gets that form's reason, and only a spelling whose hex form
+    # would pass is told to write it in hex.
+    if ":" in address and "." in address:
+        raise GuardError(f"{_LITERAL}, and {address!r} is written with a dotted IPv4 tail; write it in hex")
+    return str(parsed)
+
+
+def _parses(text: str) -> bool:
+    """Whether ipaddress reads `text` as one address."""
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def start(
     address: str,
     network: str,
@@ -279,8 +378,14 @@ def start(
     `step`, given a docker command's own limit, returns how long it may wait, raising once the call's budget is spent.
     With `owner`, a user id, only that user's sockets may open a connection to `address` (guard.sh --owner): the
     guard of a brokered call, whose tool shares the namespace with the broker that alone dials out. It needs `port`.
+
+    `address` is exactly one address literal (one_literal), checked before any docker command, and only its canonical
+    text reaches the guard: anything else, a range, a list, a name or a multicast address among them, is a GuardError
+    that names its form. A future call that needs a second address, such as an out-of-band listener beside the target
+    or a recording proxy, gets it as its own named argument, checked by the same rule; it is never a list in `address`.
     """
     limit = step or _own
+    address = one_literal(address)
     if resolve:
         if port is not None:
             raise GuardError("a resolve guard opens Docker's resolver alone and takes no port")
@@ -368,8 +473,9 @@ def source_address(name: str, network: str, toward: str, *, daemon: daemons.Daem
     Read once the guard is up, with one docker inspect through _docker bounded by `seconds` (SOURCE_SECONDS, or
     less when the call's budget before its commit leaves less). Its answer is read whole and its length checked after
     the read: one longer than MAX_SOURCE_ANSWER characters is refused before it is parsed. It starts, stops and
-    changes nothing; its one read is the docker inspect above. An IPv4 address carried in IPv6 counts as IPv4, as
-    the guard opens it. Raises GuardError in fixed words when the address cannot be read: no text the
+    changes nothing; its one read is the docker inspect above. A `toward` that is an IPv4-mapped address counts as
+    IPv4. The guard refuses such an address (one_literal), so this branch reads only a `toward` the caller gave.
+    Raises GuardError in fixed words when the address cannot be read: no text the
     daemon gave, and none of `toward`, is ever in it, so the reason can be recorded beside a null address.
     """
     try:
