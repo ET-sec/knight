@@ -150,6 +150,9 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
         image_id = images.image_id(wanted, daemon=daemon)
         if image_id is None:
             raise images.ImageError(f"the Docker daemon has no image {wanted} after it was built or found; run knight tools build")
+        # The folder hash in the scanned image's own label goes into the record, so a rebuild of the same folder under
+        # a new id still finds a refusing scan (images.earlier_refusal). An image with no such label gets no field.
+        source = images.source_label(image_id, daemon=daemon)
         with tempfile.TemporaryDirectory(prefix="knight-scan-") as tmp:
             archive = Path(tmp) / "image.tar"
             try:
@@ -163,6 +166,8 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 raise images.ImageError(f"the Grype scan of {wanted} failed: {exc}") from exc
         record |= {"image": wanted, "folder": name}
+        if source is not None:
+            record["source_sha256"] = source
         _write(images.record_path(image_id), json.dumps(record, indent=2).encode() + b"\n", 0o600)
         out.append((name, record))
     return out

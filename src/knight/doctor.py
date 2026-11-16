@@ -261,24 +261,49 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
 
     It asks the lanes daemon, or `daemon`, only for image ids and builds nothing. An image with no scan record still runs,
     as every image did before scans were kept, so that is a warning; so is a clean record older than images.SCAN_MAX_DAYS,
-    and a flagged image no waiver covers, which every call refuses (images.vet).
+    and a flagged image no waiver covers, which every call refuses (images.vet). An image with no record of its own that
+    a record of an earlier id of the same build folder refuses (images.earlier_refusal) is listed as refused, or as
+    waived when its own id has a waiver, never as unscanned.
     """
     try:
         daemon = daemon or daemons.lanes()
         unbuilt, unscanned, refused, waived, old = [], [], [], [], []
+        held: set[str] = set()
         for name in tools.folders(root):
             found = images.image_id(images.tag(name, root), daemon=daemon)
             if found is None:
                 unbuilt.append(name)
                 continue
+            held.add(found)
             rec = images.scan_record(found)
+            earlier, unread = None, None
             if rec is None:
+                try:
+                    earlier = images.earlier_refusal(found, daemon=daemon)
+                except images.UnreadableRecord as exc:
+                    unread = exc
+            if unread is not None:
+                # A call refuses it too (images.vet): the earlier record may be this folder's refusal, cut short.
+                refused.append(f"{name} (no record of its own, and the earlier scan record {unread.path} cannot be read)")
+            elif earlier is not None:
+                held.add(earlier[0])
+                # No record of its own, but a call refuses it through the record of an earlier id of the same build
+                # folder (images.vet), unless its own id is waived: it is listed as refused or waived, never unscanned.
+                applied, _ = images.waiver(found)
+                (waived if applied else refused).append(
+                    f"{name} ({len(images.flagged(earlier[1]))}, by the scan record of the earlier id {earlier[0][:19]})")
+            elif rec is None:
                 unscanned.append(f"{name} ({found[:19]})")
             elif images.flagged(rec):
                 applied, _ = images.waiver(found)
                 (waived if applied else refused).append(f"{name} ({len(images.flagged(rec))})")
             elif images.stale(rec):
                 old.append(f"{name} (scanned {rec.get('scanned')})")
+        # A refusing record whose id no image holds now still refuses a rebuild of its folder under a new id until that
+        # id is scanned (images.earlier_refusal); doctor names it, so the operator need not wait for the rebuild.
+        # Only a record with a folder hash can match a rebuild; one already named above as a refusal's reason is not repeated.
+        orphans = [other[:19] for other, rec in images.refusing_records()
+                   if other not in held and isinstance(rec.get("source_sha256"), str) and images.SOURCE.fullmatch(rec["source_sha256"])]
     except (daemons.DaemonError, images.ImageError) as exc:
         return Check("image scans", WARN, f"cannot read the image scans: {exc}")
     parts = []
@@ -293,6 +318,9 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
         parts.append(f"not built yet: {', '.join(unbuilt)}; knight tools build, then knight tools scan")
     if waived:
         parts.append(f"running under a waiver: {', '.join(waived)}")
+    if orphans:
+        parts.append(f"refusing scan records of ids no image holds now: {', '.join(orphans)}; each still refuses a rebuild of its "
+                     "build folder under a new id until that id is scanned (knight tools scan)")
     if refused or unscanned or old or unbuilt:
         return Check("image scans", WARN, "; ".join(parts))
     return Check("image scans", OK, "; ".join(parts) or "every image has a scan record with no fixable Critical or High finding")

@@ -457,12 +457,16 @@ def _finding(vid, severity):
     return {"id": vid, "severity": severity, "url": f"https://nvd.nist.gov/vuln/detail/{vid}", "packages": ["openssl 3.5.4-r0"]}
 
 
-def _record(image_id=IMAGE_ID, findings=None, scanned="2026-10-25T08:00:00+00:00"):
+def _record(image_id=IMAGE_ID, findings=None, scanned="2026-10-25T08:00:00+00:00", source=None):
+    """A scan record under `image_id`; with `source` it carries that folder hash, as knight tools scan writes it now."""
     path = _home() / "freshness" / f"{image_id.removeprefix('sha256:')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     found = [_finding("CVE-2026-1", "Critical"), _finding("CVE-2026-2", "High")] if findings is None else findings
-    path.write_text(json.dumps({"image_id": image_id, "image": "knight-box:x", "scanned": scanned,
-                                "grype_version": imagescan.GRYPE_VERSION, "db_built": "2026-10-25T04:00:00Z", "findings": found}))
+    body = {"image_id": image_id, "image": "knight-box:x", "scanned": scanned,
+            "grype_version": imagescan.GRYPE_VERSION, "db_built": "2026-10-25T04:00:00Z", "findings": found}
+    if source is not None:
+        body["source_sha256"] = source
+    path.write_text(json.dumps(body))
     return path
 
 
@@ -573,6 +577,112 @@ def test_an_unscanned_image_runs_and_doctor_says_so(tmp_path, monkeypatch):
     check = doctor.image_scans(tmp_path)
     assert (check.name, check.status) == ("image scans", doctor.WARN)
     assert check.detail == f"no scan record for box ({IMAGE_ID[:19]}); knight tools scan scans it, and until then its calls run unchecked"
+
+
+def test_a_refused_image_stays_refused_when_its_id_moves_with_the_same_source(tmp_path, monkeypatch):
+    # Failed before its fix: on the containerd image store a rebuild of the same folder gives a new id, the record
+    # filed under the old id was not found, and the call ran with no refusal and no audit entry.
+    _built(tmp_path, monkeypatch, image_id=OTHER_ID)
+    full = images.source_sha256("box", tmp_path)
+    old = _record(OTHER_ID, source=full)
+    wanted = images.tag("box", tmp_path)
+    with pytest.raises(images.ImageError, match=rf"^{wanted} \({OTHER_ID[:19]}\) is refused: its scan of "):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    _built(tmp_path, monkeypatch, image_id=IMAGE_ID)
+    with pytest.raises(images.ImageError) as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert str(caught.value) == (
+        f"{wanted} ({IMAGE_ID[:19]}) is refused: it has no scan record of its own, and the scan record {old} of the same "
+        f"build folder under the earlier id {OTHER_ID[:19]}, scanned 2026-10-25T08:00:00+00:00, lists 2 fixable Critical "
+        f"or High findings (CVE-2026-1, CVE-2026-2); run knight tools scan to scan this id, rebuild it on a fixed base, "
+        f"or write a dated waiver for this image id (no waiver at {images.waiver_path(IMAGE_ID)}; docs/tool-freshness.md)"
+    )
+    # A refusal writes nothing to the chain here, as one under the image's own id does not.
+    assert not audit.chain_path("eng-scan").exists()
+
+
+def _waiver_at(image_id):
+    """A dated waiver filed under and naming `image_id`."""
+    path = _home() / "waivers" / f"{image_id.removeprefix('sha256:')}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"image_id": image_id, "expires": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
+                                "reason": "the fixed base is not released yet; tracked in issue 67"}))
+    return path
+
+
+def test_a_waiver_of_the_earlier_id_does_not_follow_the_moved_id(tmp_path, monkeypatch):
+    # A waiver names one image id, so the moved id is not waived: it stays refused until it is scanned or waived again.
+    _built(tmp_path, monkeypatch, image_id=OTHER_ID)
+    _record(OTHER_ID, source=images.source_sha256("box", tmp_path))
+    _waiver_at(OTHER_ID)
+    wanted = images.tag("box", tmp_path)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    _built(tmp_path, monkeypatch, image_id=IMAGE_ID)
+    with pytest.raises(images.ImageError, match="is refused: it has no scan record of its own") as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert f"(no waiver at {images.waiver_path(IMAGE_ID)}; " in str(caught.value)
+    assert [e["data"]["image_id"] for e in audit.read("eng-scan") if e["kind"] == images.WAIVER] == [OTHER_ID]
+    # A waiver for the id it has now lets it run, and the call writes the same waiver entry as under its own record.
+    waiver = _waiver_at(IMAGE_ID)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    entry = [e for e in audit.read("eng-scan") if e["kind"] == images.WAIVER][-1]
+    w = json.loads(waiver.read_text())
+    assert entry["data"] == {"image": wanted, "image_id": IMAGE_ID, "findings": 2, "scanned": "2026-10-25T08:00:00+00:00",
+                             "expires": w["expires"], "reason": w["reason"], "waiver_sha256": hashlib.sha256(waiver.read_bytes()).hexdigest()}
+
+
+def test_a_scan_of_the_current_id_decides_over_earlier_records(tmp_path, monkeypatch):
+    _built(tmp_path, monkeypatch, image_id=IMAGE_ID)
+    full = images.source_sha256("box", tmp_path)
+    _record(OTHER_ID, source=full)
+    wanted = images.tag("box", tmp_path)
+    # A clean scan of the id the image has now lifts the earlier refusal.
+    _record(IMAGE_ID, findings=[], scanned=_ago(1), source=full)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    assert not audit.chain_path("eng-scan").exists()
+    # An earlier clean record never excuses a current one that refuses.
+    _record(OTHER_ID, findings=[], scanned=_ago(1), source=full)
+    _record(IMAGE_ID, source=full)
+    with pytest.raises(images.ImageError, match=rf"^{wanted} \({IMAGE_ID[:19]}\) is refused: its scan of "):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    # With no scan of its own, one earlier refusing record refuses, whatever clean records sit beside it.
+    third = "sha256:" + "c" * 64
+    _record(third, source=full)
+    images.record_path(IMAGE_ID).unlink()
+    with pytest.raises(images.ImageError, match=rf"under the earlier id {third[:19]}, "):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+
+
+def test_records_of_another_source_hash_do_not_apply_to_a_changed_folder(tmp_path, monkeypatch):
+    # A folder whose files changed is a new image: no earlier record applies to it, refusing or clean.
+    _box(tmp_path)
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\nLABEL edition=1\n")
+    before = images.source_sha256("box", tmp_path)
+    _record(OTHER_ID, source=before)
+    # The folder is edited back to the plain Dockerfile and built again under a new id.
+    seen = _built(tmp_path, monkeypatch, image_id=IMAGE_ID)
+    assert images.source_sha256("box", tmp_path) != before
+    wanted = images.tag("box", tmp_path)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    assert ["image", "inspect", "--format", '{{index .Config.Labels "knight.src"}}', IMAGE_ID] in seen
+    assert not audit.chain_path("eng-scan").exists()
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    unscanned = f"no scan record for box ({IMAGE_ID[:19]}); knight tools scan scans it, and until then its calls run unchecked"
+    # The old folder's refusing record is held by no image now, and doctor names it.
+    assert doctor.image_scans(tmp_path).detail == (f"{unscanned}; refusing scan records of ids no image holds now: {OTHER_ID[:19]}; each "
+                                                   "still refuses a rebuild of its build folder under a new id until that id is scanned (knight tools scan)")
+    # A clean record of the old folder does not count as a scan of the new one either, and refuses nothing.
+    _record(OTHER_ID, findings=[], scanned=_ago(1), source=before)
+    assert doctor.image_scans(tmp_path).detail == unscanned
+
+
+def test_an_earlier_record_with_no_source_hash_is_read_as_before(tmp_path, monkeypatch):
+    # Records written before scans carried the folder hash cannot be matched to a moved id, so they say nothing about it.
+    seen = _built(tmp_path, monkeypatch, image_id=IMAGE_ID)
+    _record(OTHER_ID)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == images.tag("box", tmp_path)
+    # With no earlier record to match, the daemon is not asked for the image's label by id.
+    assert [a[-1] for a in seen if a[3] != "{{.Id}}"] == [images.tag("box", tmp_path)]
 
 
 def _ago(days):
@@ -694,6 +804,160 @@ def test_doctor_names_refused_waived_and_unbuilt_images(tmp_path, monkeypatch):
     assert (check.status, check.detail) == (doctor.WARN, "not built yet: box; knight tools build, then knight tools scan")
 
 
+def test_doctor_lists_an_image_refused_through_an_earlier_record_with_the_refused_and_as_waived_once_its_id_is(tmp_path, monkeypatch):
+    # Failed before its fix: the moved id has no scan record of its own, so doctor listed it under "no scan record" and
+    # said its calls run unchecked, while every call refuses it through the earlier id's record (images.earlier_refusal).
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _built(tmp_path, monkeypatch, image_id=OTHER_ID)
+    _record(OTHER_ID, source=images.source_sha256("box", tmp_path))
+    _built(tmp_path, monkeypatch, image_id=IMAGE_ID)
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.WARN, "refused for fixable Critical or High findings with no waiver: "
+                                                         f"box (2, by the scan record of the earlier id {OTHER_ID[:19]}); "
+                                                         "rebuild them, or see docs/tool-freshness.md for a waiver")
+    # A waiver for the id it has now lets its calls run, and doctor says so, as for an image refused by its own record.
+    _waiver_at(IMAGE_ID)
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.OK, f"running under a waiver: box (2, by the scan record of the earlier id {OTHER_ID[:19]})")
+
+
+THIRD_ID = "sha256:" + "c" * 64
+
+
+def _unlabelled(monkeypatch):
+    """The daemon of _built, but its image carries no knight.src label."""
+    real = images.subprocess.run
+
+    def run(cmd, **kw):
+        if dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", '{{index .Config.Labels "knight.src"}}']:
+            return subprocess.CompletedProcess(cmd, 0, "\n", "")
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(images.subprocess, "run", run)
+
+
+def test_an_unreadable_earlier_record_refuses_an_image_with_no_record_of_its_own(tmp_path, monkeypatch):
+    # An unreadable earlier record was passed over, so a moved image ran, while an image's
+    # own unreadable record refuses. A refusing record cut short on a full disk would have opened the gate again.
+    _built(tmp_path, monkeypatch)
+    cut = _home() / "freshness" / f"{OTHER_ID.removeprefix('sha256:')}.json"
+    cut.parent.mkdir(parents=True, exist_ok=True)
+    cut.write_text('{"image_id": "' + OTHER_ID)
+    wanted = images.tag("box", tmp_path)
+    with pytest.raises(images.ImageError, match=rf"^{wanted} \({IMAGE_ID[:19]}\) is refused: it has no scan record of its own, and the scan record {cut} of an earlier image cannot be read"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    with pytest.raises(images.ImageError, match=rf"run knight tools scan to scan this id, or remove {cut} \(docs/tool-freshness.md\)$"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    check = doctor.image_scans(tmp_path)
+    assert check.status == doctor.WARN and f"box (no record of its own, and the earlier scan record {cut} cannot be read)" in check.detail, check
+
+
+def test_an_image_with_its_own_readable_record_is_untouched_by_another_images_unreadable_record(tmp_path, monkeypatch):
+    # An unreadable record cannot be tied to one image, so it stops only the tools
+    # with no record of their own, never one whose own record can be read.
+    _built(tmp_path, monkeypatch)
+    _record(IMAGE_ID, findings=[], scanned=datetime.now(UTC).isoformat())
+    cut = _home() / "freshness" / f"{OTHER_ID.removeprefix('sha256:')}.json"
+    cut.write_text("not a record")
+    wanted = images.tag("box", tmp_path)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+
+
+def test_an_image_with_no_knight_src_label_is_not_matched_to_an_earlier_record(tmp_path, monkeypatch):
+    # With no label there is no folder hash to match, so no earlier record
+    # applies; an image under Knight's tag without the label is rebuilt by images.ensure before it could run.
+    _built(tmp_path, monkeypatch)
+    _record(OTHER_ID, source=images.source_sha256("box", tmp_path))
+    _unlabelled(monkeypatch)
+    assert images.earlier_refusal(IMAGE_ID, daemon=daemons.lanes()) is None
+    assert images.vet(images.tag("box", tmp_path), daemon=daemons.lanes()) is None
+
+
+def test_of_two_earlier_refusing_records_the_newer_scan_is_named(tmp_path, monkeypatch):
+    # The refusal names the newest matching record.
+    _built(tmp_path, monkeypatch)
+    full = images.source_sha256("box", tmp_path)
+    _record(OTHER_ID, source=full, scanned="2026-10-25T08:00:00+00:00")
+    newer = _record(THIRD_ID, source=full, scanned="2026-10-26T08:00:00+00:00")
+    assert images.earlier_refusal(IMAGE_ID, daemon=daemons.lanes())[0] == THIRD_ID
+    with pytest.raises(images.ImageError, match="is refused: it has no scan record of its own") as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert f"the scan record {newer} of the same build folder under the earlier id {THIRD_ID[:19]}, scanned 2026-10-26T08:00:00+00:00" in str(caught.value)
+
+
+def test_doctor_names_a_refusing_record_whose_id_no_image_holds(tmp_path, monkeypatch):
+    # Such a record still refuses a rebuild of its folder under a new id, and nothing told
+    # the operator; doctor names it, beside the image's own clean record.
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _built(tmp_path, monkeypatch)
+    _record(IMAGE_ID, findings=[], scanned=datetime.now(UTC).isoformat())
+    _record(OTHER_ID, source=images.source_sha256("box", tmp_path))
+    check = doctor.image_scans(tmp_path)
+    assert check.status == doctor.OK, check
+    assert check.detail == (f"refusing scan records of ids no image holds now: {OTHER_ID[:19]}; each still refuses a rebuild of "
+                            "its build folder under a new id until that id is scanned (knight tools scan)")
+
+
+def test_the_label_is_read_with_its_output_captured_as_text_and_a_failing_daemon_says_why(tmp_path, monkeypatch):
+    # The mutation of 98d25df9 (images.py 661, 669 to 671): the label's inspect captures its output as text, and a
+    # daemon that refuses it raises a DaemonError naming the last line of its reason, cleaned, or "no reason given".
+    _built(tmp_path, monkeypatch)
+    real, kwargs, answer = images.subprocess.run, [], {}
+
+    def run(cmd, **kw):
+        if dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", '{{index .Config.Labels "knight.src"}}']:
+            kwargs.append(kw)
+            return subprocess.CompletedProcess(cmd, 1, "", answer["stderr"])
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(images.subprocess, "run", run)
+    for stderr, said in (("first line\nError: no such image\n", "Error: no such image"), ("", "no reason given")):
+        answer["stderr"] = stderr
+        with pytest.raises(daemons.DaemonError, match=rf"could not give the knight.src label of {IMAGE_ID[:19]}: {re.escape(said)}$"):
+            images.source_label(IMAGE_ID, daemon=daemons.lanes())
+    assert kwargs[0]["capture_output"] is True and kwargs[0]["text"] is True and kwargs[0]["check"] is False
+
+
+def test_an_earlier_search_passes_over_its_own_id_and_a_file_not_named_by_an_image_id(tmp_path, monkeypatch):
+    # The mutation of 98d25df9 (images.py 690 and 691): the image's own record is never its own earlier record, and a
+    # file in the folder whose name is no image id is no record at all.
+    _built(tmp_path, monkeypatch)
+    full = images.source_sha256("box", tmp_path)
+    _record(IMAGE_ID, source=full)
+    (_home() / "freshness" / "notes.json").write_text("{}")
+    assert images.earlier_refusal(IMAGE_ID, daemon=daemons.lanes()) is None
+
+
+def test_refusing_records_pass_over_a_file_not_named_by_an_image_id(tmp_path, monkeypatch):
+    # The mutation of 98d25df9 (images.py 718): a file whose name is no image id is no record, even one that holds a
+    # refusing record naming itself by that name, so it never counts as a refusing record doctor names.
+    _built(tmp_path, monkeypatch)
+    _record(OTHER_ID)
+    stray = _home() / "freshness" / "notes.json"
+    stray.write_text(json.dumps({"image_id": "sha256:notes", "image": "knight-box:x", "scanned": "2026-10-25T08:00:00+00:00",
+                                 "findings": [_finding("CVE-2026-9", "Critical")]}))
+    assert [other for other, _rec in images.refusing_records()] == [OTHER_ID]
+
+
+def test_refusing_records_pass_over_one_that_cannot_be_read(tmp_path, monkeypatch):
+    # The mutation of 98d25df9 (images.py 718): an unreadable record is left out, and the readable refusing ones are kept.
+    _built(tmp_path, monkeypatch)
+    _record(OTHER_ID)
+    (_home() / "freshness" / f"{THIRD_ID.removeprefix('sha256:')}.json").write_text("not a record")
+    assert [other for other, _rec in images.refusing_records()] == [OTHER_ID]
+
+
+def test_doctor_names_no_refusing_record_an_image_holds_as_its_own(tmp_path, monkeypatch):
+    # The mutation of 98d25df9 (doctor.py 277): a refusing record with a folder hash whose id the image holds is that
+    # image's own refusal, listed once with the refused, never as a record no image holds.
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _built(tmp_path, monkeypatch)
+    _record(IMAGE_ID, source=images.source_sha256("box", tmp_path))
+    assert doctor.image_scans(tmp_path).detail == ("refused for fixable Critical or High findings with no waiver: box (2); "
+                                                   "rebuild them, or see docs/tool-freshness.md for a waiver")
+
+
 def test_doctor_warns_when_the_image_scans_cannot_be_read(tmp_path, monkeypatch):
     # Pins behavior: a record that cannot be read and a daemon that cannot be named are each a warning with the reason.
     monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
@@ -757,13 +1021,16 @@ def test_a_scan_writes_the_record_under_the_image_id(tmp_path, monkeypatch):
     monkeypatch.setattr(imagescan, "grype", lambda: "/fake/grype")
     [(folder, wrote)] = imagescan.scan(["box"], tmp_path, daemon=daemons.lanes())
     assert folder == "box"
-    assert json.loads((_home() / "freshness" / f"{'a' * 64}.json").read_text()) == wrote == record | {"image": images.tag("box", tmp_path), "folder": "box"}
+    # The record carries the folder hash in the scanned image's knight.src label, so a rebuild under a new id finds it.
+    assert json.loads((_home() / "freshness" / f"{'a' * 64}.json").read_text()) == wrote == record | {
+        "image": images.tag("box", tmp_path), "folder": "box", "source_sha256": images.source_sha256("box", tmp_path)}
     assert saved and saved[0][-1] == IMAGE_ID and ["image", "inspect", "--format", "{{.Id}}", images.tag("box", tmp_path)] in seen
+    assert ["image", "inspect", "--format", '{{index .Config.Labels "knight.src"}}', IMAGE_ID] in seen
 
 
 
 def _store(monkeypatch, held):
-    """A daemon's store of images: `held` maps a tag to its id and its knight.src label. An inspect reads the store, a
+    """A daemon's store of images: `held` maps a tag to its id and its knight.src label. An inspect reads the store by tag or id, a
     save writes a stand-in archive, and a build adds its tag unless its Dockerfile copies artifacts/ its context lacks,
     which fails as Docker's COPY does. Returns each command as ("inspect", "save" or "build", tag or id), in order."""
     store = dict(held)
@@ -774,9 +1041,11 @@ def _store(monkeypatch, held):
         assert kw.get("timeout"), f"docker {args} has no time limit"
         if args[:2] == ["image", "inspect"]:
             seen.append(("inspect", args[-1]))
-            if args[-1] not in store:
+            # Docker finds an image by its id as well as by a tag.
+            held = store.get(args[-1]) or next((each for each in store.values() if each[0] == args[-1]), None)
+            if held is None:
                 return subprocess.CompletedProcess(cmd, 1, "", f"Error: No such image: {args[-1]}\n")
-            return subprocess.CompletedProcess(cmd, 0, store[args[-1]][0 if args[3] == "{{.Id}}" else 1] + "\n", "")
+            return subprocess.CompletedProcess(cmd, 0, held[0 if args[3] == "{{.Id}}" else 1] + "\n", "")
         if args[:2] == ["image", "save"]:
             seen.append(("save", args[-1]))
             Path(args[args.index("-o") + 1]).write_bytes(b"tar")

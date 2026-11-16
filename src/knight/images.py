@@ -66,6 +66,8 @@ WRAPPED = ("naabu", "nmap")
 WRAPPER_TREE = "wrapper"
 BUILD_SECONDS = 1800
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+# A full folder hash, as `source_sha256` gives it and the `knight.src` label and a scan record's `source_sha256` hold it.
+SOURCE = re.compile(r"[0-9a-f]{64}")
 # The levels a fixable finding refuses an image at: scripts/tool_freshness.py SEVERITIES, which the daily scan reports.
 SEVERITIES = ("Critical", "High")
 # The audit chain entry an applied waiver writes; decision.NO_FACT lists it.
@@ -88,6 +90,16 @@ DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=", re.IGNORECASE)
 USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
 # A third-party folder's tool lock (supply.LOCK), which a machine lock row can replace in the hashed and built context.
 LOCK = supply.LOCK
+
+
+class UnreadableRecord(Exception):
+    """An earlier image's scan record that cannot be read, met while the image asked about has no record of its own
+    (`earlier_refusal`). Whether it refuses that image's build folder cannot be told, so vet refuses, as it refuses an
+    image whose own record cannot be read."""
+
+    def __init__(self, path: Path, why: str) -> None:
+        super().__init__(f"the scan record {path} of an earlier image cannot be read ({why}), so whether it refuses this build folder is unknown")
+        self.path = path
 
 
 class ImageError(Exception):
@@ -637,12 +649,91 @@ def _any_record() -> bool:
     return folder.is_dir() and any(folder.glob("*.json"))
 
 
+def source_label(image_id: str, *, daemon: daemons.Daemon) -> str | None:
+    """The full folder hash in the `knight.src` label of the image with this id, or None when it carries none.
+
+    A daemon that fails or does not answer in time raises daemons.DaemonError, as `image_id` does.
+    """
+    try:
+        with observe.in_flight("docker image inspect"):
+            have = subprocess.run(
+                daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", image_id),
+                capture_output=True, text=True, errors="replace", timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env(),
+            )
+    except subprocess.TimeoutExpired as exc:
+        raise daemons.DaemonTimeout(
+            f"the Docker daemon {daemon.name} at {daemon.host} did not give the knight.src label of {image_id[:19]} in"
+            f" {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor"
+        ) from exc
+    if have.returncode != 0:
+        lines = have.stderr.strip().splitlines()
+        said = (parse.clean(lines[-1]) if lines else None) or "no reason given"
+        raise daemons.DaemonError(f"the Docker daemon {daemon.name} at {daemon.host} could not give the knight.src label of {image_id[:19]}: {said}")
+    found = have.stdout.strip()
+    return found if SOURCE.fullmatch(found) else None
+
+
+def earlier_refusal(image_id: str, *, daemon: daemons.Daemon) -> tuple[str, dict[str, Any]] | None:
+    """The newest scan record filed under another id that lists a fixable Critical or High finding and carries the
+    `knight.src` folder hash the image with this id carries now, as (that id, record); None when there is none.
+
+    On Docker's containerd image store a rebuild of an unchanged folder gives the image a new id, so its refusing
+    record would otherwise be left under the old one. Only records that carry `source_sha256`, which knight tools
+    scan writes, can be matched. A record that cannot be read fails closed: when no readable record refuses, it raises
+    UnreadableRecord, since it may be this folder's refusal cut short, and vet refuses as for the image's own record.
+    The daemon is asked for the label only when a refusing record exists.
+    """
+    folder = home() / "freshness"
+    candidates, unreadable = [], []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        other = f"sha256:{path.stem}"
+        if other == image_id or not IMAGE_ID.fullmatch(other):
+            continue
+        try:
+            rec = scan_record(other)
+        except ImageError as exc:
+            unreadable.append((path, str(exc)))
+            continue
+        source = rec.get("source_sha256") if rec is not None else None
+        if isinstance(source, str) and SOURCE.fullmatch(source) and flagged(rec):
+            candidates.append((other, rec))
+    if candidates:
+        label = source_label(image_id, daemon=daemon)
+        same = [(other, rec) for other, rec in candidates if label is not None and rec["source_sha256"] == label]
+        if same:
+            return max(same, key=lambda pair: (str(pair[1].get("scanned")), pair[0]))
+    if unreadable:
+        raise UnreadableRecord(*unreadable[0])
+    return None
+
+
+def refusing_records() -> list[tuple[str, dict[str, Any]]]:
+    """Every readable scan record that lists a fixable Critical or High finding, as (its image id, record); one that
+    cannot be read is left to the image it names (scan_record) and to earlier_refusal."""
+    folder = home() / "freshness"
+    out = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        other = f"sha256:{path.stem}"
+        if not IMAGE_ID.fullmatch(other):
+            continue
+        try:
+            rec = scan_record(other)
+        except ImageError:
+            continue
+        if rec is not None and flagged(rec):
+            out.append((other, rec))
+    return out
+
+
 def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -> None:
     """Refuse the image `wanted` when its newest scan record lists a fixable Critical or High finding, unless a
     waiver bound to its id applies now; a waiver applied for a call goes into `engagement`'s audit chain.
 
-    An image with no scan record passes, as every image did before scans were kept, and knight doctor names it.
-    So does one whose clean record is older than SCAN_MAX_DAYS; the call writes that to `engagement`'s chain.
+    An image with no scan record of its own is refused as well when a record under an earlier id of the same build
+    folder refuses (`earlier_refusal`), until its own id is scanned or waived; the earlier id's waiver does not carry
+    over. An image with no scan record under any id for its folder hash passes, as every image did before scans were
+    kept, and knight doctor names it. So does one whose clean record is older than SCAN_MAX_DAYS; the call writes that
+    to `engagement`'s chain.
     """
     if not _any_record():
         return  # nothing was ever scanned here, so no record can name this image
@@ -650,8 +741,16 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
     if found_id is None:
         raise ImageError(f"the Docker daemon has no image {wanted} after it was built or found; run knight tools build")
     rec = scan_record(found_id)
+    earlier = None
     if rec is None:
-        return
+        try:
+            earlier = earlier_refusal(found_id, daemon=daemon)
+        except UnreadableRecord as exc:
+            raise ImageError(f"{wanted} ({found_id[:19]}) is refused: it has no scan record of its own, and {exc}; run knight tools "
+                             f"scan to scan this id, or remove {exc.path} (docs/tool-freshness.md)") from exc
+        if earlier is None:
+            return
+        rec = earlier[1]
     found = flagged(rec)
     if not found:
         # A stale clean record is no worse than none, so the call runs, and its chain says the scan was old.
@@ -663,6 +762,13 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
     count = f"{len(found)} fixable Critical or High finding{'' if len(found) == 1 else 's'}"
     if applied is None:
         ids = ", ".join(f["id"] for f in found[:5]) + (", and more" if len(found) > 5 else "")
+        if earlier is not None:
+            raise ImageError(
+                f"{wanted} ({found_id[:19]}) is refused: it has no scan record of its own, and the scan record "
+                f"{record_path(earlier[0])} of the same build folder under the earlier id {earlier[0][:19]}, scanned "
+                f"{rec.get('scanned')}, lists {count} ({ids}); run knight tools scan to scan this id, rebuild it on a "
+                f"fixed base, or write a dated waiver for this image id ({why}; docs/tool-freshness.md)"
+            )
         raise ImageError(
             f"{wanted} ({found_id[:19]}) is refused: its scan of {rec.get('scanned')} lists {count} ({ids}); "
             f"rebuild it on a fixed base and run knight tools scan again, or write a dated waiver for this image id "
