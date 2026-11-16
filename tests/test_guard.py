@@ -2956,6 +2956,28 @@ def test_the_broker_output_rules_ci_listed_hold_the_shape_and_the_old_count_did_
     pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--dport 443 -m owner --uid-owner 65533 -j ACCEPT",
                                                    "--dport 8443 -m owner --uid-owner 65533 -j ACCEPT"),
                  id="the-accept-on-another-port"),
+    # Each kills a mutant of tests/brokerrules.py the cases above let live.
+    # The `ACCEPT` for another user than the broker's (mutant: any uid passes).
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--uid-owner 65533 -j ACCEPT", "--uid-owner 0 -j ACCEPT"),
+                 id="the-accept-for-uid-0"),
+    # A counting rule that leaves by `RETURN` (mutant: the rules with no -j are not counted).
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--ctstate ESTABLISHED\n", "--ctstate ESTABLISHED -j RETURN\n"),
+                 id="a-counting-rule-returns"),
+    # Every interface but loopback let out in place of loopback's line (mutant: loopback's is any rule naming lo).
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("-A OUTPUT -o lo -j ACCEPT", "-A OUTPUT ! -o lo -j ACCEPT"),
+                 id="not-loopback-accepted"),
+    # (B): what the five points let by, named now.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--dport 443 -m owner --uid-owner 65533 -j ACCEPT",
+                                                   "! --dport 443 -m owner --uid-owner 65533 -j ACCEPT"),
+                 id="the-accept-on-every-port-but-443"),
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -j ACCEPT",
+                                                   "-A OUTPUT ! -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -j ACCEPT"),
+                 id="the-accept-to-every-address-but-the-destination"),
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--ctstate ESTABLISHED\n", "--ctstate ESTABLISHED -g OPEN\n"),
+                 id="a-counting-rule-goes-to-a-chain"),
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("-A OUTPUT -o lo -j ACCEPT\n", "-A OUTPUT -o lo -j ACCEPT\n-A OUTPUT -j OPEN\n"),
+                 id="a-jump-to-a-chain-of-its-own"),
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("-P OUTPUT DROP", "-P OUTPUT ACCEPT"), id="the-policy-accepts"),
 ])
 def test_a_broker_output_listing_off_the_shape_is_named(broken):
     import brokerrules
