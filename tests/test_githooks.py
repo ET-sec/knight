@@ -921,7 +921,7 @@ def test_the_policy_gate_runs_opa_when_a_diff_driver_would_erase_a_staged_policy
     repo.git(where, "add", "policy/p.rego")
     # Sanity: with the textconv driver the two blobs read as the same text, so a plain --quiet would skip.
     erased = subprocess.run(
-        ["git", "-C", str(where), "diff", "--cached", "--quiet", "--", "policy"], env=repo.env, capture_output=True
+        ["git", "-C", str(where), "diff", "--cached", "--quiet", "--", "policy"], env=repo.env, capture_output=True, check=False
     )
     assert erased.returncode == 0, "the textconv driver did not erase the change; the test cannot prove the fix"
     result, opa_log = repo.policy_gate(where)
