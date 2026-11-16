@@ -85,10 +85,12 @@ jobs:
           tests/test_check_repo_shards.py
           tests/test_check_repo_tracked.py
           tests/test_ci.py
+          tests/test_cli_datastatus.py
           tests/test_cli_tools.py
           tests/test_crawler.py
           tests/test_credential.py
           tests/test_daemons.py
+          tests/test_datastatus.py
           tests/test_dockerargv.py
           tests/test_docs_truth.py
           tests/test_doctor.py

@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knight data status",
+  "description": "What knight data status --json prints on one line: per engagement and per data class, how much Knight keeps on this machine and where, read by stat alone at read_at (src/knight/datastatus.py). Every name taken from the disk is shown as knight.output shows it.",
+  "type": "object",
+  "required": [
+    "schema",
+    "read_at",
+    "home",
+    "engagements",
+    "unclassed",
+    "machine",
+    "not_counted"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "knight.data-status/1"
+    },
+    "read_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "home": {
+      "type": "string"
+    },
+    "engagements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/engagement"
+      }
+    },
+    "unclassed": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Entries of the folders engagements are found in that can name no engagement."
+    },
+    "machine": {
+      "type": "object",
+      "required": [
+        "knightd_log",
+        "event_logs",
+        "sched_journal",
+        "approvals_db",
+        "kek_file",
+        "queue"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "knightd_log": {
+          "$ref": "#/$defs/count"
+        },
+        "event_logs": {
+          "$ref": "#/$defs/count"
+        },
+        "sched_journal": {
+          "$ref": "#/$defs/count"
+        },
+        "approvals_db": {
+          "$ref": "#/$defs/count"
+        },
+        "kek_file": {
+          "type": "boolean"
+        },
+        "queue": {
+          "type": "object",
+          "required": [
+            "present",
+            "error"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "present": {
+              "type": "boolean"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "not_counted": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What the counter cannot see: close.UNREACHED and every data map row at an operator path."
+    }
+  },
+  "$defs": {
+    "stamp": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "count": {
+      "type": "object",
+      "required": [
+        "files",
+        "bytes",
+        "oldest",
+        "newest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "oldest": {
+          "$ref": "#/$defs/stamp"
+        },
+        "newest": {
+          "$ref": "#/$defs/stamp"
+        }
+      }
+    },
+    "total": {
+      "type": "object",
+      "required": [
+        "files",
+        "bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "required": [
+        "path",
+        "bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "engagement": {
+      "type": "object",
+      "required": [
+        "engagement",
+        "state",
+        "state_note",
+        "age_days",
+        "classes",
+        "places",
+        "links",
+        "unclassed",
+        "unreadable",
+        "close_due",
+        "after_close"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "engagement": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "open",
+            "halted",
+            "on hold",
+            "closed",
+            "unknown"
+          ]
+        },
+        "state_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "age_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "classes": {
+          "description": "Each file found, counted in the class of the data map row whose place matches it.",
+          "type": "object",
+          "required": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "E"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "A": {
+              "description": "Client content: the whole sealed store, and the engagement's rows in queue.db, null when queue.db could not be read or is not there.",
+              "type": "object",
+              "required": [
+                "files",
+                "bytes",
+                "oldest",
+                "newest",
+                "queue_rows"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "oldest": {
+                  "$ref": "#/$defs/stamp"
+                },
+                "newest": {
+                  "$ref": "#/$defs/stamp"
+                },
+                "queue_rows": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            },
+            "B": {
+              "$ref": "#/$defs/count"
+            },
+            "C": {
+              "$ref": "#/$defs/count"
+            },
+            "D": {
+              "$ref": "#/$defs/count"
+            },
+            "E": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "places": {
+          "description": "Every file found in each place the engagement's files are looked for, whatever its class.",
+          "type": "object",
+          "required": [
+            "store",
+            "chain",
+            "reports",
+            "event_log"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "store": {
+              "$ref": "#/$defs/total"
+            },
+            "chain": {
+              "$ref": "#/$defs/total"
+            },
+            "reports": {
+              "$ref": "#/$defs/total"
+            },
+            "event_log": {
+              "$ref": "#/$defs/total"
+            }
+          }
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Links found, each listed and never followed."
+        },
+        "unclassed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/file"
+          },
+          "description": "Files no data map row matches."
+        },
+        "unreadable": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Folders that could not be listed."
+        },
+        "close_due": {
+          "const": "not set: no retention period (DM3)"
+        },
+        "after_close": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "reports",
+            "chain",
+            "event_log"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "reports": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chain": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "event_log": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "description": "For a closed engagement, the bytes close left in each place; null otherwise."
+        }
+      }
+    }
+  }
+}

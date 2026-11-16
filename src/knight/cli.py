@@ -4003,6 +4003,16 @@ def build_parser() -> argparse.ArgumentParser:
     close_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     close_cmd.set_defaults(func=_engagement_close)
+    data_cmd = sub.add_parser("data", help="what Knight keeps on this machine, by engagement and by data class")
+    data_sub = data_cmd.add_subparsers(dest="action", required=True)
+    data_status = data_sub.add_parser("status", help="count, per engagement and per data class of the data map, the files Knight keeps and "
+                                      "where, by stat alone: no symbolic link is followed, no file under a sealed store or a keys "
+                                      "folder is opened, no key is unwrapped, and queue.db is opened read only, which can leave queue.db-shm and an empty "
+                                      "queue.db-wal beside it; exit 0 unless the engagement named cannot be one")
+    data_status.add_argument("--engagement", help="count this engagement only (default every engagement in the Knight home)")
+    data_status.add_argument("--json", action="store_true", help="print the same facts as one JSON object on one line, schema "
+                             "knight.data-status/1 (schemas/data-status.schema.json)")
+    data_status.set_defaults(func=_data_status)
     return parser
 
 
@@ -4064,6 +4074,16 @@ def _engagement_close(args: argparse.Namespace) -> int:
     if signer.get("counter_warning") and not out.again:
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 1 if out.failed else 0
+
+
+def _data_status(args: argparse.Namespace) -> int:
+    """knight data status: the counter's view (datastatus.py) as text, or with --json as one JSON object on one line,
+    ASCII with its keys sorted, holding the same facts. A name that cannot name an engagement is refused (exit 2)."""
+    from knight import datastatus
+
+    shown = datastatus.view(args.engagement)
+    print(json.dumps(shown, sort_keys=True, ensure_ascii=True) if args.json else datastatus.text(shown), end="\n" if args.json else "")
+    return 0
 
 
 def _evidence_migrate(args: argparse.Namespace) -> int:

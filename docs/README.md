@@ -48,6 +48,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [tool-freshness.md](tool-freshness.md) | How stale pins and known vulnerabilities in pinned tools are found, and how an update reaches `main` with no automatic merge |
 | [witness.md](witness.md) | The capture witness: an independent measurement of what crossed the lab's wire in the continuous integration (CI) lab job, judged against the audit chain; its three assertions, CI steps, controls, limits and how to read a failure |
 | [events.md](events.md) | The event logs `knightd` writes: where they are, the one schema, the heartbeat, the audit export and why no event is evidence |
+| [data-status.md](data-status.md) | `knight data status`: per engagement and per data class, how much Knight keeps on this machine and where, read by stat alone |
 | [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
 | [lessons.md](lessons.md) | Problems found while building Knight, the principle each one taught, and why the code looks the way it does |
 | [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
