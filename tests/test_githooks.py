@@ -228,9 +228,10 @@ class Repository:
         env = {**self.env, "PATH": f"{bin_dir}{os.pathsep}{self.env['PATH']}"}
         return subprocess.run(["bash", "-c", script], cwd=where, env=env, capture_output=True, text=True, check=False), log
 
-    def commit_through_pre_commit(self, where: Path, *commit_args: str) -> tuple[subprocess.CompletedProcess, Path]:
+    def commit_through_pre_commit(self, where: Path, *commit_args: str, check_repo_exit: int = 0) -> tuple[subprocess.CompletedProcess, Path]:
         """Runs a real `git commit` with the FULL pre-commit hook active, with a stub gitleaks, check_repo and opa
-        (each exits 0; opa records its calls), and returns the result and the opa log.
+        (gitleaks and opa exit 0, opa records its calls; the stub check_repo exits `check_repo_exit`, printing an
+        `error:` line first when that is non-zero), and returns the result and the opa log.
 
         This drives the policy gate over the TEMPORARY index git builds for `git commit -a` or a pathspec commit, where
         `git diff --cached` reads GIT_INDEX_FILE rather than the repository's own index.
@@ -238,7 +239,10 @@ class Repository:
         pc = (self.base / "hooks") / "pre-commit"
         if not pc.exists():
             pc.symlink_to(HOOKS / "pre-commit")
-        put(where, "scripts/check_repo.py", "import sys\nsys.exit(0)\n")
+        if check_repo_exit:
+            put(where, "scripts/check_repo.py", f"import sys\nprint('error: planted check_repo failure')\nsys.exit({check_repo_exit})\n")
+        else:
+            put(where, "scripts/check_repo.py", "import sys\nsys.exit(0)\n")
         bin_dir = self.base / "pc-bin"
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "gitleaks").write_text("#!/bin/sh\nexit 0\n")
@@ -946,3 +950,16 @@ def test_the_policy_gate_runs_opa_over_the_temporary_index_of_a_partial_commit(r
     result, opa_log = repo.commit_through_pre_commit(where, *commit_args)
     assert result.returncode == 0, result.stdout + result.stderr
     assert opa_log.read_text() != "", "opa did not run over the temporary index of the commit"
+
+
+def test_the_pre_commit_blocks_a_commit_when_the_repo_checker_fails(repo):
+    # The whole hook must stop a commit when scripts/check_repo.py fails; it runs the checker before the policy gate
+    # and exits 1 on its failure, printing the checker's `error:` lines. A policy file is staged, so if the hook went
+    # on after the failure the policy gate would run opa; an empty opa log shows the checker's failure stopped it.
+    where = repo.main
+    put(where, "policy/p.rego", "package a\n")
+    repo.git(where, "add", "policy/p.rego")
+    result, opa_log = repo.commit_through_pre_commit(where, "-q", "-m", "change", check_repo_exit=1)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "error: planted check_repo failure" in result.stdout + result.stderr
+    assert opa_log.read_text() == "", "the hook ran the policy gate after the repo checker failed"
