@@ -294,6 +294,86 @@ def test_the_tool_pages_say_run_py_refuses_each_refused_field():
             assert clause in text, f"docs/tools/{page}: the paragraph on {name} does not say run.py refuses {field}"
 
 
+def _crawler_exit() -> tuple[int, str]:
+    """The crawler's exit for a crawl that reached nothing and the line it writes to stderr, read from crawl.py's text,
+    since importing it needs Scrapling and would leave bytecode in the image build folder."""
+    source = (ROOT / "crawler" / "crawl.py").read_text()
+    code = re.search(r"\nNOT_REACHED = (\d+)\n", source)
+    line = re.search(r'\n {8}print\("([^"]+)", file=sys\.stderr\)\n {8}return NOT_REACHED\n', source)
+    assert code and line, "crawl.py no longer sets NOT_REACHED or writes its stderr line where this test reads them"
+    return int(code.group(1)), line.group(1)
+
+
+def test_the_crawler_docs_say_a_crawl_that_reaches_nothing_fails_with_exit_4():
+    """Z-empty-scan: docs/tools/web.md and crawler/README.md say a crawl whose seeds got no HTTP status fails with exit
+    4, which Knight records as a failed call whose reason reads `tool exited with 4`, what that exit means while the
+    reason does not say it in words, and what counts as reached. The code behind each claim is read here too."""
+    import yaml
+
+    from knight import graph, run
+
+    code, stderr = _crawler_exit()
+    assert code == 4
+    # The crawler runs unwrapped (its profile declares no output), so a non-zero exit other than 137 gets no hint after
+    # the code, and it is the tool's own exit, which a crawl's failure cap counts.
+    profile = yaml.safe_load((ROOT / "profiles" / "web" / "scrapling.fetch.yaml").read_text())
+    assert "output" not in profile
+    assert run._exit_hint(code, None, {}, None, {}) == ("", "tool_exit")
+    assert "tool_exit" in graph.COUNTED_FAILURES
+    reason = f"`tool exited with {code}`"
+    web = (ROOT / "docs" / "tools" / "web.md").read_text().split("### Scrapling", 1)[1].split("\n### ", 1)[0]
+    readme = (ROOT / "crawler" / "README.md").read_text()
+    for page, text in (("docs/tools/web.md", web), ("crawler/README.md", readme)):
+        found = [p for p in text.split("\n\n") if "reaches nothing" in p]
+        assert len(found) == 1, f"{page}: {len(found)} paragraphs say what a crawl that reaches nothing does"
+        paragraph = found[0]
+        for phrase in (f"exits {code}", reason, "failed call", "in words yet", '`"reached": false`', "any HTTP status",
+                       "a 404, 500, 429 or 503", "one page and no links is reached", "fails to connect",
+                       "times out before a status line"):
+            assert phrase in paragraph, f"{page}: the paragraph on a crawl that reaches nothing does not say {phrase!r}"
+    # The tool page names the stderr line the evidence keeps and the failure cap the exit counts toward.
+    [paragraph] = [p for p in web.split("\n\n") if "reaches nothing" in p]
+    for phrase in (f"`{stderr}`", "evidence", "`tool_exit`", "`web.first-crawl`", '`"reached": true`', "0 pages"):
+        assert phrase in paragraph, f"docs/tools/web.md: the paragraph on a crawl that reaches nothing does not say {phrase!r}"
+
+
+# The timeouts stop never skips a seed, so a site that stalls on its discovery files is still asked for its home
+# page, at the cost of one more request timeout: the sentence each crawler doc carries.
+EVERY_SEED_SENT = ("Three timeouts in a row stop the crawl only once every seed has been sent",
+                   "a site that stalls on its discovery files is still asked for `/`",
+                   "one more request timeout, 20 seconds at most", "Only the crawl's own deadline can stop it before every seed is sent")
+
+
+def _seeds_and_timeouts() -> tuple[list[str], int]:
+    """The seed paths in the order the crawl sends them and the timeouts in a row that stop it, read from crawl.py's
+    text."""
+    source = (ROOT / "crawler" / "crawl.py").read_text()
+    seeds = re.search(r"\nSEEDS = \(([^)]*)\)\n", source)
+    stop = re.search(r"\nMAX_TIMEOUTS = (\d+)\n", source)
+    assert seeds and stop, "crawl.py no longer sets SEEDS or MAX_TIMEOUTS where this test reads them"
+    return re.findall(r'"([^"]+)"', seeds.group(1)), int(stop.group(1))
+
+
+def test_the_crawler_docs_say_the_timeouts_stop_never_skips_the_home_page():
+    """The crawl sends its three discovery files before `/` (docs/lessons.md T5), and three timeouts in a row stop it
+    only once every seed has been sent, so a site that stalls on those files is still asked for `/`, at the cost of one
+    more request timeout. crawl.py's docstring, docs/tools/web.md and crawler/README.md say so; the seed order and the
+    count are read from crawl.py."""
+    order, stop = _seeds_and_timeouts()
+    assert stop == 3 and order.index("/") == 3, (order, stop)
+    source = (ROOT / "crawler" / "crawl.py").read_text()
+    docstring = " ".join(source.split('"""', 2)[1].split())
+    for phrase in ("no seed the crawl sent got one", "MAX_TIMEOUTS timeouts in a row stop the crawl only once every seed has had its answer or its error",
+                   "one more request timeout (20 seconds at most)"):
+        assert phrase in docstring, f"crawler/crawl.py: the docstring does not say {phrase!r}"
+    web = (ROOT / "docs" / "tools" / "web.md").read_text().split("### Scrapling", 1)[1].split("\n### ", 1)[0]
+    readme = (ROOT / "crawler" / "README.md").read_text()
+    for page, text in (("docs/tools/web.md", web), ("crawler/README.md", readme)):
+        [paragraph] = [" ".join(p.split()) for p in text.split("\n\n") if "reaches nothing" in p]
+        for phrase in EVERY_SEED_SENT:
+            assert phrase in paragraph, f"{page}: the paragraph on a crawl that reaches nothing does not say {phrase!r}"
+
+
 def test_the_zap_pages_say_a_baseline_that_reaches_nothing_fails_with_exit_4_and_what_counts_as_reached():
     """docs/tools/web.md and zap/README.md say a baseline scan that reaches nothing fails with exit 4,
     which Knight records with the reason `tool exited with 4`, that reached needs the wrapper's own GET answered and one

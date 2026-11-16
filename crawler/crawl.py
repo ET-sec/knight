@@ -29,6 +29,20 @@ Output is JSON Lines on stdout: one record per page that answered, a 429 or
 503 that arrives in full getting none, then one summary record. Every value is
 capped here and again by Knight's parser, which treats the whole output as
 untrusted. Logs go to stderr only.
+
+The crawl reached its target when at least one seed (SEEDS, cut to the
+--max-pages budget) got any HTTP status, an error or a 429 included. The
+summary says so in its "reached" field. When no seed the crawl sent got one,
+because each failed to connect, was reset or timed out before a status line,
+the crawl exits NOT_REACHED after its summary, and Knight records a failed
+call, never a crawl done with 0 pages. The seeds go out one at a time, the
+three discovery files before the home page, so the links robots.txt and
+sitemap.xml name are queued before the home page's links can fill the request
+budget. MAX_TIMEOUTS timeouts in a row stop the crawl only once every seed has
+had its answer or its error, so a site that stalls on its discovery files
+still has its home page asked for, at the cost of one more request timeout
+(20 seconds at most). Only the deadline can stop the crawl before every seed
+is sent.
 """
 
 from __future__ import annotations
@@ -55,6 +69,8 @@ TIMED_OUT = 28
 DEADLINE_MARGIN = 60
 # Timeouts in a row that end the crawl: a site that stalls every request is not crawled for the whole budget.
 MAX_TIMEOUTS = 3
+# The exit code of a crawl whose seeds got no HTTP status: it reached nothing, which is no clean crawl of 0 pages.
+NOT_REACHED = 4
 clock = time.monotonic
 
 
@@ -168,11 +184,28 @@ def main() -> int:
     origin = f"{a.scheme}://{netloc}"
     seen: set[str] = set()
     queued: set[str] = set()
+    # The seeds this crawl sends, read before the output budget can set max_pages to 0.
+    seeds = frozenset(SEEDS[: a.max_pages])
+    # The seeds that have had their answer or their error: the timeouts stop waits for all of them.
+    seeds_done: set[str] = set()
     pages = 0
     written = 0
+    reached = False
 
     def same_origin(url: str) -> str | None:
         return origin_path(url, a.scheme, a.address, a.port)
+
+    def answered(url: str) -> None:
+        """An HTTP status reached the crawl for this URL: when it is a seed, the target answered."""
+        nonlocal reached
+        if same_origin(url) in seeds:
+            reached = True
+
+    def finished(url: str) -> None:
+        """A request for this URL ended, with an answer or an error: when it is a seed, it was sent."""
+        path = same_origin(url)
+        if path in seeds:
+            seeds_done.add(path)
 
     def emit(record: dict) -> bool:
         """Write one record unless the output budget is spent; False means stop."""
@@ -200,9 +233,14 @@ def main() -> int:
         async def is_blocked(self, response: Response) -> bool:
             # Both engines ask this about every answer that arrived in full, and a 429 or 503 then reaches no
             # callback, so the deadline is read here too: a site that answers 429 to everything still ends on time.
+            finished(str(response.url))
             self.over()
             # Only "slow down" answers count as blocking. A 401, 403 or 404 is an answer, and the page is recorded.
-            return response.status in (429, 503)
+            blocked = response.status in (429, 503)
+            if blocked:
+                # It reaches no callback, but its status line arrived: a seed answered.
+                answered(str(response.url))
+            return blocked
 
         def configure_sessions(self, manager) -> None:
             # The in-scope name goes in the Host header; the connection goes to the approved address.
@@ -239,16 +277,21 @@ def main() -> int:
                 yield self.request(url)
 
         def over(self) -> None:
-            """Past the deadline or MAX_TIMEOUTS timeouts in a row: start nothing more. The summary still prints."""
-            if timeouts >= MAX_TIMEOUTS or clock() >= stop_at:
+            """Past the deadline, or MAX_TIMEOUTS timeouts in a row once every seed has ended: start nothing more.
+            The timeouts stop never skips a seed, so a site that stalls on its discovery files is still asked for /.
+            The summary still prints."""
+            late = clock() >= stop_at
+            if late or (timeouts >= MAX_TIMEOUTS and seeds_done >= seeds):
                 if not getattr(self, "_knight_stopping", False):
                     self._knight_stopping = True
-                    print(f"stopping: {'deadline reached' if timeouts < MAX_TIMEOUTS else f'{timeouts} timeouts in a row'}", file=sys.stderr)
+                    print(f"stopping: {'deadline reached' if late else f'{timeouts} timeouts in a row'}", file=sys.stderr)
                     self.pause()
 
         async def parse(self, response: Response):
             nonlocal timeouts
             timeouts = 0
+            answered(str(response.url))
+            finished(str(response.url))
             self.over()
             body = (getattr(response, "meta", None) or {}).get("knight_body")
             content = bytes(body.data) if isinstance(body, Body) else (response.body or b"")
@@ -263,11 +306,17 @@ def main() -> int:
             # carries the status and headers it read.
             timed_out = getattr(error, "code", None) == TIMED_OUT
             timeouts = timeouts + 1 if timed_out else 0
+            finished(str(request.url))
             self.over()
             body = request.meta.get("knight_body") if isinstance(getattr(request, "meta", None), dict) else None
             answer = getattr(error, "response", None)
             status = getattr(answer, "status_code", None)
-            if isinstance(body, Body) and (body.truncated or timed_out) and type(status) is int and 100 <= status <= 599:
+            has_status = type(status) is int and 100 <= status <= 599
+            if has_status:
+                # The answer was cut short after its status line, so a seed answered. A refused or reset connection,
+                # or a timeout before any status, leaves curl's status 0 or no answer at all, and counts for nothing.
+                answered(str(request.url))
+            if isinstance(body, Body) and (body.truncated or timed_out) and has_status:
                 # Its links are not followed: on_error cannot queue requests, and a page cut short is not read for more.
                 record(request.url, status, getattr(answer, "headers", None) or {}, bytes(body.data), True)
 
@@ -344,7 +393,10 @@ def main() -> int:
 
     queued.update(s for s in SEEDS[: a.max_pages])
     Crawl().start()
-    print(json.dumps({"kind": "summary", "pages": pages, "origin_port": a.port, "scheme": a.scheme}, sort_keys=True), flush=True)
+    print(json.dumps({"kind": "summary", "pages": pages, "origin_port": a.port, "scheme": a.scheme, "reached": reached}, sort_keys=True), flush=True)
+    if not reached:
+        print("no seed got an HTTP status: the target was not reached", file=sys.stderr)
+        return NOT_REACHED
     return 0
 
 

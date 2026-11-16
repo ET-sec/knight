@@ -7,6 +7,6 @@
   "scout/naabu": "29f07213e2aebfd420b089afcad038161f0f750d7b87eae1a5f4d1bc456922e1",
   "scout/nmap": "280025cc5dadccf7787b541f010b5d6e97ea14bd988bd849a5af0dbd1f5c75b8",
   "web/replay/request": "0efe05dafc75010de4e98f5674f07567cc50eb0a6e1e26340da3b1ae164f9c38",
-  "web/scrapling/fetch": "580f93ece4654eb597d7fe8d13f50958d6407af455de7ab0667667f52b15c979",
+  "web/scrapling/fetch": "6ac9c05a7f16d9a23c8f79e15ab8d85ac7b5f62144a03f786376ad34e937540c",
   "web/zap/baseline": "c10f088aaee25bc8b0ced443176fb737612fde11599f003a6cd4c2230d0e75c4"
 }

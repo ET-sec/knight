@@ -249,6 +249,12 @@ class Spider:
                 # A Request keeps its URL as given, and the response carries the URL curl sent.
                 response = Response(requote(req.url), spec)
                 response.meta = dict(req.meta)
+                if "no_answer" in spec:
+                    # curl read no status line: the connection was refused or reset, or its timeout fired first.
+                    # curl_cffi's error then carries a response whose status is 0, or none at all.
+                    answer = None if spec.get("no_response") else CurlResponse(spec.get("status", 0), {})
+                    await self.on_error(req, CurlFailure("no answer", answer, code=spec["no_answer"]))
+                    continue
                 write = req._session_kwargs.get("content_callback")
                 if write is not None:
                     # curl hands the decoded body to the callback in chunks; a return of 0xFFFFFFFF stops the transfer.
@@ -418,7 +424,7 @@ def test_the_page_cap_and_the_summary_agree_and_parse(crawl, capsys):
     crawl(site, max_pages=3)
     recs = out_records(capsys)
     pages = [r for r in recs if r["kind"] == "page"]
-    assert len(pages) == 3 and recs[-1] == {"kind": "summary", "pages": 3, "origin_port": 3000, "scheme": "http"}
+    assert len(pages) == 3 and recs[-1] == {"kind": "summary", "pages": 3, "origin_port": 3000, "scheme": "http", "reached": True}
     data = ("\n".join(json.dumps(r) for r in recs) + "\n").encode()
     assert len(parse.parse("scrapling_crawl_v1", data)) == 3
 
@@ -909,3 +915,136 @@ def test_a_link_with_an_escape_that_is_not_hex_and_its_encoded_form_are_fetched_
     assert World.fetched[4:] == [ORIGIN + "/x%zz", ORIGIN + "/c"]
     pages = {r["path"]: r for r in out_records(capsys) if r["kind"] == "page"}
     assert pages["/x%25zz"]["title"] == "X" and pages["/c"]["title"] == "C"
+
+
+# --- a crawl whose seeds got no HTTP status reached nothing: it exits 4, and the summary says so ------------------
+
+SEED_URLS = [ORIGIN + s for s in ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/")]
+# What curl gives when no status line arrives: a refused connection (7), a reset (56) or a timeout before any answer
+# (28), with a response whose status is 0, or none at all, and a status curl read that is no HTTP status.
+NO_ANSWERS = {
+    "refused": {"no_answer": 7},
+    "reset-no-response": {"no_answer": 56, "no_response": True},
+    "timeout": {"no_answer": 28},
+    "status-600": {"no_answer": 56, "status": 600},
+}
+
+
+def silent(**answers):
+    """A site whose four seeds get no status, past the ones `answers` names by path."""
+    site = {url: dict(NO_ANSWERS["refused"]) for url in SEED_URLS}
+    site.update({ORIGIN + path: spec for path, spec in answers.items()})
+    return site
+
+
+def summary(recs):
+    assert recs[-1]["kind"] == "summary"
+    return recs[-1]
+
+
+@pytest.mark.parametrize("how", list(NO_ANSWERS), ids=list(NO_ANSWERS))
+def test_a_crawl_whose_seeds_get_no_status_exits_4_and_says_it_reached_nothing(crawl, capsys, how):
+    # A closed port or a host that never answers printed a summary of 0 pages and exited 0, which Knight
+    # recorded as a call done with nothing found. No seed got a status, so the crawl reached nothing.
+    site = {url: dict(NO_ANSWERS[how]) for url in SEED_URLS}
+    assert crawl(site) == 4
+    recs = out_records(capsys)
+    assert recs == [{"kind": "summary", "pages": 0, "origin_port": 3000, "scheme": "http", "reached": False}]
+    # No request is added: the seeds alone were sent, every one of them, since the timeouts stop never skips a seed.
+    assert World.fetched == SEED_URLS
+
+
+def test_only_the_seeds_max_pages_keeps_count_toward_reaching_the_target(crawl, capsys):
+    # With a budget of two requests the seeds are robots.txt and sitemap.xml; the home page is never asked.
+    assert crawl(silent(**{"/": {"title": "Home"}}), max_pages=2) == 4
+    assert World.fetched == SEED_URLS[:2]
+    assert summary(out_records(capsys))["reached"] is False
+
+
+@pytest.mark.parametrize("status", [404, 500, 429, 503])
+@pytest.mark.parametrize("seed", ["/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/"])
+def test_one_seed_answering_with_any_status_reaches_the_target(crawl, capsys, seed, status):
+    # Any status line counts, an error or a slow down answer included: the target answered.
+    assert crawl(silent(**{seed: {"status": status, "headers": {"Content-Type": "text/plain"}, "body": b"no"}})) == 0
+    out = capsys.readouterr().out
+    recs = [json.loads(line) for line in out.splitlines()]
+    pages = [r for r in recs if r["kind"] == "page"]
+    # A 429 or 503 that arrives in full is still neither recorded nor followed; a 404 or 500 is a page.
+    assert [p["path"] for p in pages] == ([] if status in (429, 503) else [seed])
+    assert summary(recs) == {"kind": "summary", "pages": len(pages), "origin_port": 3000, "scheme": "http", "reached": True}
+    assert World.fetched == SEED_URLS
+    assert len(parse.parse("scrapling_crawl_v1", out.encode())) == len(pages)
+
+
+def test_a_one_page_site_with_no_links_is_reached(crawl, capsys):
+    assert crawl(silent(**{"/": {"title": "Only"}})) == 0
+    recs = out_records(capsys)
+    assert [(r["path"], r["status"], r["title"]) for r in recs if r["kind"] == "page"] == [("/", 200, "Only")]
+    assert summary(recs) == {"kind": "summary", "pages": 1, "origin_port": 3000, "scheme": "http", "reached": True}
+    assert World.fetched == SEED_URLS
+
+
+@pytest.mark.parametrize("cut, recorded", [("timeout", True), ("cap", True), ("reset", False)])
+def test_a_seed_cut_short_with_a_status_reaches_the_target(crawl, capsys, monkeypatch, cut, recorded):
+    # The status line arrived and the answer then stopped: at curl's request timeout, at the body cap, or on a reset.
+    monkeypatch.setattr(crawl.mod, "MAX_BODY", 100)
+    spec = {"timeout": {"body": b"x" * 20, "timeout": True}, "cap": {"body": b"x" * 500}, "reset": {"error": True, "status": 404}}[cut]
+    assert crawl(silent(**{"/sitemap.xml": spec})) == 0
+    recs = out_records(capsys)
+    pages = [r for r in recs if r["kind"] == "page"]
+    assert [(p["path"], p["truncated"]) for p in pages] == ([("/sitemap.xml", True)] if recorded else [])
+    assert summary(recs)["reached"] is True and summary(recs)["pages"] == len(pages)
+
+
+# --- the timeouts stop never skips a seed; the discovery files still go first (T5) -------------------------------
+
+
+def test_a_site_that_stalls_on_its_discovery_files_is_still_asked_for_its_home_page(crawl, capsys):
+    # Three timeouts in a row on robots.txt, sitemap.xml and security.txt stopped the crawl before it asked for /,
+    # so a site whose home page answers exited 4. The stop now waits until every seed has been sent.
+    assert crawl(silent(**{"/robots.txt": NO_ANSWERS["timeout"], "/sitemap.xml": NO_ANSWERS["timeout"],
+                           "/.well-known/security.txt": NO_ANSWERS["timeout"], "/": {"title": "Home"}})) == 0
+    assert World.fetched == SEED_URLS
+    recs = out_records(capsys)
+    assert [(r["path"], r["status"]) for r in recs if r["kind"] == "page"] == [("/", 200)]
+    assert summary(recs)["reached"] is True
+
+
+def test_the_discovery_files_go_first_so_robots_names_a_page_the_home_page_links_would_crowd_out(crawl, capsys):
+    # docs/lessons.md T5: the home page's links filled the request budget before robots.txt could name Juice Shop's
+    # /ftp. With the discovery files first, what robots.txt names is queued before the home page's links.
+    site = {ORIGIN + "/": {"links": [f"/p{i}" for i in range(80)]},
+            ORIGIN + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"Disallow: /ftp\n"}}
+    crawl(site, max_pages=50)
+    assert World.fetched[:4] == SEED_URLS and len(World.fetched) == 50
+    assert ORIGIN + "/ftp" in World.fetched
+
+
+def test_a_seed_answered_with_a_429_counts_as_sent_for_the_timeouts_stop(crawl, capsys, monkeypatch):
+    # A 429 or 503 reaches no callback, so is_blocked marks the seed as sent: three timeouts after it still stop.
+    monkeypatch.setattr(crawl.mod, "MAX_TIMEOUTS", 3)
+    site = drip(10)
+    site.update({ORIGIN + p: {"status": 429, "headers": {"Content-Type": "text/plain"}, "body": b"slow down"}
+                 for p in ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt")})
+    assert crawl(site, max_pages=30) == 0
+    assert World.paused == 1 and [u for u in World.fetched if "/drip" in u] == [ORIGIN + f"/drip{i}" for i in range(3)]
+
+
+def test_the_deadline_still_stops_the_crawl_before_every_seed_is_sent_and_says_so(crawl, capsys, monkeypatch):
+    # Each read of the clock moves it 300 seconds: the deadline (840 seconds) passes as the third seed times out.
+    monkeypatch.setattr(crawl.mod, "clock", Clock(300))
+    site = silent(**{"/robots.txt": NO_ANSWERS["timeout"], "/sitemap.xml": NO_ANSWERS["timeout"],
+                     "/.well-known/security.txt": NO_ANSWERS["timeout"], "/": {"title": "Home"}})
+    assert crawl(site) == 4
+    assert World.fetched == SEED_URLS[:3] and World.paused == 1
+    assert "stopping: deadline reached" in capsys.readouterr().err
+
+
+def test_a_seed_that_ends_in_an_error_counts_as_sent_so_the_timeouts_stop_still_fires(crawl, capsys):
+    # A planted fault: on_error not marking its seed as sent left the timeouts stop off for the whole crawl
+    # once one discovery file failed. Here the three discovery files are refused, the home page answers, and every link
+    # it names stalls: the stop fires after three of them.
+    site = silent(**{"/": {"links": [f"/p{i}" for i in range(40)]}})
+    site.update({ORIGIN + f"/p{i}": NO_ANSWERS["timeout"] for i in range(40)})
+    assert crawl(site, max_pages=50) == 0
+    assert World.paused == 1 and [u for u in World.fetched if "/p" in u] == [ORIGIN + f"/p{i}" for i in range(3)]

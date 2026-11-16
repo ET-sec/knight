@@ -3,9 +3,11 @@
 import io
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from knight import binding, cli, daemons, images, parse, profile, run, tools
+from test_crawler import load_crawler
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -431,6 +434,78 @@ def test_the_built_crawler_image_has_no_shell_and_no_pip():
     )
     assert probe.returncode == 0, probe.stderr
     assert probe.stdout.strip() == "[] None"
+
+
+# --- the installed crawler image with no network: a crawl that reaches nothing exits 4 ----------------------------
+
+# The smallest --timeout the crawler takes (twice its DEADLINE_MARGIN), so the crawl's own deadline is 60 seconds.
+LIVE_TIMEOUT = 120
+# curl's request timeout in the crawler's session: a listener that never answers holds each seed this long.
+REQUEST_SECONDS = 20
+
+
+def run_offline(*args: str, port: int, entrypoint: tuple[str, ...] = ()) -> tuple[subprocess.CompletedProcess[str], float]:
+    """Run the crawler image the debut install made (lab_tools, then images.ensure, as the image test above gets it)
+    with no network but its own loopback, crawling 127.0.0.1 on `port` with the profile's smallest page budget; return
+    the docker run and its seconds. A run past the profile's timeout is removed and fails."""
+    tag = images.ensure("crawler", daemon=daemons.lanes())
+    name = f"knight-crawl-live-{secrets.token_hex(6)}"
+    crawl = ["--address", "127.0.0.1", "--host", "unreached.test", "--port", str(port), "--scheme", "http",
+             "--max-pages", "5", "--rate", "10", "--timeout", str(LIVE_TIMEOUT)]
+    started = time.monotonic()
+    try:
+        done = livelab.docker("run", "--rm", "--name", name, "--network", "none", *entrypoint, tag, *args, *crawl,
+                              timeout=LIVE_TIMEOUT + 30)
+    except subprocess.TimeoutExpired:
+        livelab.docker("rm", "--force", name)
+        pytest.fail(f"the crawl ran past {LIVE_TIMEOUT + 30} seconds, so Knight would have killed it")
+    return done, time.monotonic() - started
+
+
+def unreached(done: subprocess.CompletedProcess[str], port: int) -> None:
+    """The run exited 4, its last line is a summary of nothing reached, and stderr says why."""
+    assert done.returncode == 4, (done.returncode, done.stdout[-500:], done.stderr[-1500:])
+    lines = done.stdout.splitlines()
+    assert lines and json.loads(lines[-1]) == {"kind": "summary", "pages": 0, "origin_port": port, "scheme": "http", "reached": False}, done.stdout[-500:]
+    assert "no seed got an HTTP status: the target was not reached" in done.stderr, done.stderr[-1500:]
+
+
+@live
+def test_the_built_crawler_image_against_a_closed_port_exits_4_and_says_it_reached_nothing():
+    # Port 9 on the container's own loopback: every seed is refused at once, and the image used to exit 0 with
+    # 0 pages, which Knight recorded as a crawl done that found nothing.
+    done, seconds = run_offline(port=9)
+    unreached(done, 9)
+    assert seconds < LIVE_TIMEOUT, seconds
+
+
+# Runs in the image's own Python with no network: a listener on loopback that accepts each connection and never sends
+# a byte, then the crawler as its own process with the arguments after -c, exiting with its exit code.
+SILENT_LISTENER = """
+import socket, subprocess, sys, threading
+server = socket.socket()
+server.bind(("127.0.0.1", 8080))
+server.listen(16)
+held = []
+def hold():
+    while True:
+        held.append(server.accept()[0])
+threading.Thread(target=hold, daemon=True).start()
+sys.exit(subprocess.run(["/opt/knight/crawl.py", *sys.argv[1:]]).returncode)
+"""
+
+
+@live
+def test_the_built_crawler_image_against_a_listener_that_never_answers_exits_4_within_its_own_deadline():
+    # The connection is made, so the crawl waits out curl's request timeout on each seed, then stops at three
+    # timeouts in a row or at its deadline, whichever comes first. It still exits on its own before the timeout
+    # Knight kills at, and with exit 4, since no seed got a status line.
+    done, seconds = run_offline("-c", SILENT_LISTENER, port=8080, entrypoint=("--entrypoint", "/usr/local/bin/python"))
+    unreached(done, 8080)
+    assert "stopping: " in done.stderr, done.stderr[-1500:]
+    # At least one request timeout passed, so the listener held the connection rather than refusing it, and the
+    # crawl ended within its deadline plus the one request it lets finish, well inside the profile's timeout.
+    assert REQUEST_SECONDS <= seconds < load_crawler().deadline(LIVE_TIMEOUT) + REQUEST_SECONDS + 10, seconds
 
 
 STRIPPED = ("apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busybox", "busybox-binsh", "alpine-baselayout")

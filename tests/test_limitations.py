@@ -2962,6 +2962,50 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
         assert phrase in note, phrase
 
 
+def test_limitations_says_a_crawl_that_reaches_nothing_fails_with_exit_4_and_what_counts_as_reached() -> None:
+    """Z-empty-scan: a Known gaps row says a crawl whose seeds got no HTTP status fails with exit 4, which Knight records
+    as a failed call whose reason reads `tool exited with 4`, what exit 4 means while the reason does not say it in
+    words, and what counts as reached. The exit and the stderr line are read from crawl.py, so the row cannot drift."""
+    source = (ROOT / "crawler" / "crawl.py").read_text()
+    code = re.search(r"\nNOT_REACHED = (\d+)\n", source)
+    line = re.search(r'\n {8}print\("([^"]+)", file=sys\.stderr\)\n {8}return NOT_REACHED\n', source)
+    assert code and line, "crawl.py no longer sets NOT_REACHED or writes its stderr line where this test reads them"
+    assert code.group(1) == "4"
+    gap, effect, closed = _row_with(_gap_rows(), "A crawl that reaches nothing")
+    assert "A crawl that reaches nothing" in gap
+    for phrase in (
+        "exits 4",
+        "`tool exited with 4`",
+        "failed call",
+        "in words yet",
+        '`"reached": false`',
+        f"`{line.group(1)}`",
+        "evidence",
+        "any HTTP status",
+        "a 404, 500, 429 or 503",
+        "one page and no links is reached",
+        "fails to connect",
+        "times out before a status line",
+        "docs/tools/web.md",
+    ):
+        assert phrase in effect, phrase
+    assert "Not yet scheduled" in closed, closed
+
+
+def test_limitations_says_the_timeouts_stop_never_skips_the_home_page() -> None:
+    """The crawl row says the crawl sends its three discovery files before `/`, and three timeouts in a row stop it
+    only once every seed has been sent, so a site that stalls on those files is still asked for `/`, at the cost of one
+    more request timeout. The seed order and the count are read from crawl.py, and the phrases are the ones the crawler
+    docs test holds."""
+    from test_docs_truth import EVERY_SEED_SENT, _seeds_and_timeouts
+
+    order, stop = _seeds_and_timeouts()
+    assert stop == 3 and order.index("/") == 3, (order, stop)
+    _, effect, _ = _row_with(_gap_rows(), "A crawl that reaches nothing")
+    for phrase in EVERY_SEED_SENT:
+        assert phrase in effect, phrase
+
+
 def _zap_module(monkeypatch, name: str):
     """One of the ZAP image's two scripts, loaded with no bytecode written, since zap/ is hashed whole into the image."""
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
