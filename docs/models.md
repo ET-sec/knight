@@ -151,7 +151,7 @@ If your rules of engagement forbid client data leaving the country or the networ
 
 ### Hardware for a capable local advisor
 
-The figures below are estimates from parameter counts (about half a byte per parameter at 4-bit quantization, one byte at 8-bit, plus room for the context cache). They are not measured Knight results. METRICS.md will publish measured solve rates per model once the lab answer key exists (roadmap milestone M4).
+The figures below are estimates from parameter counts (about half a byte per parameter at 4-bit quantization, one byte at 8-bit, plus room for the context cache). They are not measured Knight results. [METRICS.md](../METRICS.md) holds the counts of the recorded demo run, which calls no model, so it gives no measured solve rate per model.
 
 | Model | Parameters | Rough memory for weights | Fits on |
 |-------|-----------|--------------------------|---------|
@@ -168,7 +168,7 @@ Small local models plan poorly and resist prompt injection worse than frontier m
 
 ## Recommendations
 
-These are starting points chosen on license, size, policy and the vendor's stated tool-calling support. None of them is a measured Knight result yet. When METRICS.md exists, it replaces this table.
+These are starting points chosen on license, size, policy and the vendor's stated tool-calling support. None of them is a measured Knight result yet. [METRICS.md](../METRICS.md) counts the advisor calls of the recorded demo run by provider and model, none today, and holds no solve rate, so this table is the guide for now.
 
 | Need | Recommendation | Why | Condition |
 |------|----------------|-----|-----------|
@@ -332,4 +332,4 @@ Built for the advisor: see [What gets recorded](#what-gets-recorded). The design
 - `access_tier` is what you declared in `knight.toml`. Knight cannot verify it and says so in the record.
 - For local models Knight records the hash of the weights file, so a run can be reproduced on the same weights.
 - Each model call's trace span lists the evidence hashes it saw, so you can show which client data reached which provider.
-- The report's "How AI was used" section is built from this record, and METRICS.md breaks results out by model.
+- The report's "How AI was used" section is built from this record, and [METRICS.md](../METRICS.md) counts the advisor calls of the recorded demo run by provider and model.

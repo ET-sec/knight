@@ -164,6 +164,7 @@ if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
     sys.path.append(str(SCRIPTS))
 import facts  # noqa: E402
 import livemods  # noqa: E402
+import make_metrics  # noqa: E402
 import pins  # noqa: E402
 import tracked  # noqa: E402
 import locked_policy  # noqa: E402  last: it puts scripts/ first on sys.path, and the line below takes it off
@@ -2821,6 +2822,37 @@ def floor_digests(tree: facts.Tree | None = None) -> dict[str, str | None]:
     return have
 
 
+def check_metrics(errors: list[str]) -> None:
+    """METRICS.md is the bytes scripts/make_metrics.py writes from the golden run's metrics.
+
+    The file, the golden tests/fixtures/demo/golden-metrics.json and the answer key it names must be tracked, the
+    golden must be one the script can write (its shape, its numbers and the answer key's SHA-256 digest), and the
+    committed file must equal what the script writes from it, so a golden re-recorded without the file, or a file
+    edited by hand, fails here, in the repo-checks job, which installs no runtime: the script imports the standard
+    library alone. Each error names the command that rewrites the file.
+    """
+    names = set(tracked.files(ROOT))
+    golden, key = "/".join(make_metrics.GOLDEN), "/".join(make_metrics.ANSWER_KEY)
+    rewrite = {make_metrics.OUTPUT: make_metrics.COMMAND, golden: "python scripts/make_demo.py", key: "python scripts/make_demo.py"}
+    missing = [name for name in rewrite if name not in names]
+    for name in missing:
+        errors.append(f"{name}: git does not track it, and METRICS.md is written from the tracked golden and answer key;"
+                      f" run {rewrite[name]} and stage the file")
+    if missing:
+        return
+    try:
+        text = make_metrics.build(ROOT)
+    except make_metrics.MetricsFileError as exc:
+        errors.append(f"{golden}: {exc}; run python scripts/make_demo.py, then {make_metrics.COMMAND}")
+        return
+    try:
+        same = (ROOT / make_metrics.OUTPUT).read_bytes() == text.encode("utf-8")
+    except OSError:
+        same = False
+    if not same:
+        errors.append(f"{make_metrics.OUTPUT}: differs from what {make_metrics.COMMAND} writes from {golden}; run {make_metrics.COMMAND}")
+
+
 def check_floor_held(errors: list[str], tree: facts.Tree | None = None) -> None:
     """What the test floor rests on is held as main has it.
 
@@ -4977,6 +5009,7 @@ def run(args: argparse.Namespace) -> int:
     check_tool_locks(errors)
     check_authority_tls(errors)
     check_models(errors)
+    check_metrics(errors)
     check_benchmark_suites(warnings)
     check_workflows(errors)
     check_lab_list(errors)

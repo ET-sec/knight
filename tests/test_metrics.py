@@ -20,7 +20,7 @@ import demo_build
 import pytest
 import yaml
 
-from knight import audit, demo, findings, gate, metrics, parse, report, scope
+from knight import audit, demo, findings, gate, joust, metrics, parse, report, scope
 from test_packaging import _resources
 from test_run import home  # noqa: F401 - a fixture
 
@@ -245,7 +245,10 @@ def test_score_coverage_is_found_over_expected_for_services_and_rules_and_is_who
     assert doc["coverage"] == {"open_services": {"found": 0, "expected": 1}, "zap_rules": {"found": 2, "expected": 3}}
     doc = metrics.score(found, [_service(3000)], key, HEAD)
     assert doc["coverage"]["open_services"] == {"found": 1, "expected": 1}
-    assert all(type(leaf) in (int, str) for leaf in _leaves(doc)), _leaves(doc)
+    assert all(type(leaf) in (int, str) or leaf is None for leaf in _leaves(doc)), _leaves(doc)
+    # A null is only ever a Joust count's highest priority, for a count of 0.
+    assert [leaf for leaf in _leaves(doc) if leaf is None] == [
+        held[key]["highest_priority"] for held in doc["joust"]["hidden"].values() for key in ("unattributed", "one_address")]
     # A key that expects nothing, which load_key refuses, still scores 0 of 0 and never divides.
     empty = copy.deepcopy(key.data)
     empty["ports"]["open"], empty["zap_baseline"]["rules"] = [], []
@@ -253,6 +256,10 @@ def test_score_coverage_is_found_over_expected_for_services_and_rules_and_is_who
     assert doc["coverage"] == {"open_services": {"found": 0, "expected": 0}, "zap_rules": {"found": 0, "expected": 0}}
     with pytest.raises(metrics.MetricsError, match="whole numbers"):
         metrics.render({**doc, "rate": 0.5})
+    # Null is taken only as a highest priority, the one the Joust block gives a count of 0.
+    with pytest.raises(metrics.MetricsError, match="whole numbers and text only"):
+        metrics.render({**doc, "rate": None})
+    assert b'"highest_priority": null' in metrics.render(doc)
 
 
 def _installed(home: Path) -> dict:
@@ -282,6 +289,10 @@ def test_the_committed_chain_scores_verified_10_dropped_0_candidates_5_no_false_
         "findings": {"verified": 10, "dropped": 0, "candidate": 5},
         "false_positives": {"findings": {"count": 0, "ids": []}, "ports": {"count": 0, "ids": []}},
         "coverage": {"open_services": {"found": 1, "expected": 1}, "zap_rules": {"found": 3, "expected": 3}},
+        "joust": {"steps": 27, "by_fidelity": {"tool_signature": {"alerted": 1, "logged_silent": 1, "invisible": 25},
+                                               "behavior": ZERO, "emulated": ZERO},
+                  "hidden": dict.fromkeys(joust.FIDELITIES, NONE_HIDDEN)},
+        "model_use": {"advisor_calls": 0, "models": []},
         "note": metrics.NOTE,
     }
 
@@ -309,7 +320,7 @@ def test_metrics_bytes_are_canonical_and_name_the_head_and_the_key_hash():
     assert json.loads(raw) == doc
     # The same document built in another key order gives the same bytes.
     assert metrics.render(dict(reversed(list(doc.items())))) == raw
-    assert doc["schema"] == "knight.metrics/1" and doc["chain_head"] == HEAD
+    assert doc["schema"] == "knight.metrics/2" and doc["chain_head"] == HEAD
     assert doc["answer_key"] == {"sha256": hashlib.sha256(_key_path().read_bytes()).hexdigest(), "version": 1}
     assert HEAD["hash"].encode() in raw and key.sha256.encode() in raw
     assert "recorded" in doc["note"] and doc["note"] == metrics.NOTE
@@ -336,6 +347,205 @@ def test_metrics_reads_the_chain_only_up_to_the_head_it_is_given(home, tmp_path)
     assert after["chain_head"] == {"seq": head["seq"], "hash": head["hash"]}
     with pytest.raises(metrics.MetricsError, match="has no entry"):
         metrics.compute(demo_build.ENGAGEMENT, key, head["seq"] + 1)
+
+
+# Every status at 0, the count a fidelity with no step gives.
+ZERO = {"alerted": 0, "logged_silent": 0, "invisible": 0}
+
+
+def _bundle_digest() -> str:
+    """The SHA-256 of the alert file the committed bundle carries, which its verdict entries name."""
+    return hashlib.sha256(demo.read_bundle(demo_build.DEMO).files[demo.ALERTS]).hexdigest()
+
+
+def test_the_joust_block_counts_the_newest_verdict_of_each_step_by_status_for_each_fidelity(home):  # noqa: F811 - a fixture
+    doc = _installed(home)
+    newest = joust.newest(audit.entries(demo_build.ENGAGEMENT)[: doc["head"]["seq"] + 1])
+    scored = metrics.compute(demo_build.ENGAGEMENT, metrics.load_key(_key_path()), doc["head"]["seq"])
+    statuses = [e["data"]["status"] for e in newest]
+    assert scored["joust"]["steps"] == len(newest) == 27
+    assert scored["joust"]["by_fidelity"]["tool_signature"] == {s: statuses.count(s) for s in joust.STATUSES}
+    assert scored["joust"]["by_fidelity"]["behavior"] == scored["joust"]["by_fidelity"]["emulated"] == ZERO
+
+
+def test_a_superseded_verdict_is_not_counted_and_its_successor_is(home):  # noqa: F811 - a fixture
+    from test_demo import _judged_again
+
+    doc = _installed(home)
+    key = metrics.load_key(_key_path())
+    steps, _unjudged = joust.steps(audit.entries(demo_build.ENGAGEMENT))
+    (alerted,) = [e for e in joust.newest(audit.entries(demo_build.ENGAGEMENT)) if e["data"]["status"] == "alerted"]
+    step = next(s for s in steps if s["call_entry"] == alerted["data"]["call_entry"])
+    again = _judged_again(step, _bundle_digest(), fidelity="emulated")
+    assert again["data"]["supersedes"] == alerted["seq"]
+    scored = metrics.compute(demo_build.ENGAGEMENT, key, again["seq"])["joust"]
+    # The alerted verdict is replaced: it counts nowhere, and its successor counts once, under its own fidelity.
+    assert scored["steps"] == 27
+    assert scored["by_fidelity"]["tool_signature"] == {"alerted": 0, "logged_silent": 1, "invisible": 25}
+    assert scored["by_fidelity"]["emulated"] == {"alerted": 0, "logged_silent": 0, "invisible": 1}
+    assert metrics.compute(demo_build.ENGAGEMENT, key, doc["head"]["seq"])["joust"]["by_fidelity"]["tool_signature"]["alerted"] == 1
+
+
+def test_a_chain_with_no_verdict_scores_zero_steps_and_zero_in_every_count():
+    doc = metrics.score([], [], metrics.load_key(_key_path()), HEAD)
+    assert doc["joust"] == {"steps": 0, "by_fidelity": dict.fromkeys(joust.FIDELITIES, ZERO), "hidden": dict.fromkeys(joust.FIDELITIES, NONE_HIDDEN)}
+    assert doc["model_use"] == {"advisor_calls": 0, "models": []}
+    assert metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[{"seq": 1, "kind": "call", "data": {}}])["joust"]["steps"] == 0
+
+
+@pytest.mark.parametrize("field, value", [("status", "seen-CANARY"), ("fidelity", "rumour-CANARY"), ("status", None)])
+def test_a_verdict_with_a_status_or_fidelity_outside_the_closed_sets_refuses_in_fixed_words(field, value):
+    verdict = {"seq": 9, "kind": joust.VERDICT, "data": {"call_entry": 3, "status": "alerted", "fidelity": joust.FIDELITY, field: value}}
+    with pytest.raises(metrics.MetricsError, match="a status or a fidelity the Joust does not write") as caught:
+        metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[verdict])
+    assert "CANARY" not in str(caught.value)
+
+
+def _bundle_chain() -> list[dict]:
+    """The committed demo bundle's audit chain, entry by entry, as the scorer is given a chain up to its head."""
+    path = demo_build.DEMO / demo.HOME / "audit" / f"{demo_build.ENGAGEMENT}.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _refused(entries: list[dict], said: str) -> None:
+    with pytest.raises(metrics.MetricsError, match=re.escape(said)):
+        metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=entries)
+
+
+NOT_JUDGED = "names no step the Joust judges in this chain, or holds data the Joust does not write"
+
+
+def test_a_verdict_naming_a_call_the_joust_does_not_judge_or_an_entry_that_is_no_call_stops_the_scoring():
+    # Failed before its fix: the Joust block counted any newest verdict, so a verdict naming an
+    # abandoned call or an entry that is no call counted as a step, on a chain section 5 of the report refuses.
+    chain = _bundle_chain()
+    real = next(e for e in chain if e["kind"] == joust.VERDICT)
+    assert metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=chain)["joust"]["steps"] == 27
+    # An abandoned call: its start and its call entry, which joust.steps lists as not judged.
+    start = {"seq": 2, "kind": "call_started", "data": {"call_id": "c" * 32, "run_id": "r9", "lane": "scout", "tool": "nmap"}}
+    call = {"seq": 3, "kind": "call", "data": {"call_id": "c" * 32, "run_id": "r9", "start_entry": 2, "status": "abandoned"}}
+    verdict = {"seq": 9, "kind": joust.VERDICT, "data": {**real["data"], "call_entry": 3}}
+    assert [s["call_entry"] for s in joust.steps([start, call, verdict])[0]] == []
+    _refused([start, call, verdict], NOT_JUDGED)
+    # An entry that is no call: the bundle's first entry.
+    _refused([*chain, {"seq": len(chain), "kind": joust.VERDICT, "data": {**real["data"], "call_entry": chain[0]["seq"]}}], NOT_JUDGED)
+    # A verdict whose data joust.write would not write: its match count disagrees with its status.
+    _refused([*chain, {"seq": len(chain), "kind": joust.VERDICT, "data": {**real["data"], "matched": -1}}], NOT_JUDGED)
+
+
+def test_a_superseded_verdict_with_a_status_the_joust_does_not_write_stops_the_scoring_even_under_a_good_successor():
+    # Failed before its fix: only the newest verdict of each step was checked, so a bad one a good
+    # successor replaced was never refused.
+    chain = _bundle_chain()
+    real = next(e for e in chain if e["kind"] == joust.VERDICT)
+    bad = {"seq": len(chain), "kind": joust.VERDICT, "data": {**real["data"], "status": "seen-CANARY"}}
+    good = {"seq": len(chain) + 1, "kind": joust.VERDICT, "data": {**real["data"], "supersedes": bad["seq"]}}
+    newest = [e["seq"] for e in joust.newest([*chain, bad, good])]
+    assert good["seq"] in newest and bad["seq"] not in newest and real["seq"] not in newest
+    with pytest.raises(metrics.MetricsError, match="a status or a fidelity the Joust does not write") as caught:
+        metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[*chain, bad, good])
+    assert "CANARY" not in str(caught.value)
+
+
+def test_the_status_and_fidelity_keys_equal_joust_statuses_and_joust_fidelities():
+    block = metrics.score([], [], metrics.load_key(_key_path()), HEAD)["joust"]
+    assert tuple(block["by_fidelity"]) == joust.FIDELITIES
+    assert all(tuple(counts) == joust.STATUSES for counts in block["by_fidelity"].values())
+    assert tuple(block["hidden"]) == joust.FIDELITIES
+
+
+# The counts a status alone would hide, for a fidelity with no step or none of these alerts.
+NONE_HIDDEN = {"shared": 0, "unattributed": {"count": 0, "highest_priority": None}, "one_address": {"count": 0, "highest_priority": None}}
+
+
+def _rejudged(chain: list[dict], step: dict, lines: list[dict], fidelity: str, seq: int, shared: int = 0) -> dict:
+    """A newer verdict entry for `step` that the core judges from `lines` (joust.judge), under `fidelity`, with `shared`
+    of its matched alerts matched by another step too (which joust.ingest counts across a pull's steps), superseding
+    the step's newest verdict in `chain` and naming that verdict's pull."""
+    from test_joust_match import alerts
+
+    old = next(e for e in joust.newest(chain) if e["data"]["call_entry"] == step["call_entry"])
+    judged = joust.judge(step, alerts(*lines), demo_build.JOUST["alert_priority"])
+    data = {**joust._data({**judged, "fidelity": fidelity, "shared": shared}), "pull": old["data"]["pull"], "supersedes": old["seq"]}
+    return {"seq": seq, "kind": joust.VERDICT, "data": data}
+
+
+def test_the_joust_block_counts_the_alerts_a_status_alone_would_hide_for_each_fidelity():
+    # Failed before: the block counted statuses only, so a step during which a Critical alert with no usable
+    # address fired read as plainly invisible in the metrics, as section 5 of the report no longer lets it read.
+    from test_joust_match import inside, line
+
+    chain = _bundle_chain()
+    one, two, three = joust.steps(chain)[0][:3]
+    n = len(chain)
+    hiding = [
+        # nmap's step: nothing matches; one alert names no address (Critical), one names its address with another source (Error).
+        _rejudged(chain, one, [line(inside(one), "Critical", cip=None, sip=None), line(inside(one), "Error", cip="10.9.9.9", sip=one["address"])],
+                  joust.FIDELITY, n),
+        # The next step: its one matched alert another step also matched, and an alert with no address (Notice).
+        _rejudged(chain, two, [line(inside(two), "Warning", cip=two["source_address"], sip=two["address"]),
+                               line(inside(two), "Notice", cip=None, sip=None)], joust.FIDELITY, n + 1, shared=1),
+        # A third, under another fidelity: two alerts naming its address with another source (Warning, Debug).
+        _rejudged(chain, three, [line(inside(three), "Debug", cip="10.9.9.8", sip=three["address"]),
+                                 line(inside(three), "Warning", cip="10.9.9.9", sip=three["address"])], "emulated", n + 2),
+    ]
+    assert [(v["data"]["status"], v["data"]["shared"], v["data"]["unattributed"], v["data"]["one_address"]) for v in hiding] == [
+        ("invisible", 0, {"count": 1, "highest_priority": "Critical"}, {"count": 1, "highest_priority": "Error"}),
+        ("alerted", 1, {"count": 1, "highest_priority": "Notice"}, {"count": 0, "highest_priority": None}),
+        ("invisible", 0, {"count": 0, "highest_priority": None}, {"count": 2, "highest_priority": "Warning"}),
+    ]
+    block = metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[*chain, *hiding])["joust"]
+    assert block["steps"] == 27
+    assert block["hidden"] == {
+        "tool_signature": {"shared": 1, "unattributed": {"count": 2, "highest_priority": "Critical"},
+                           "one_address": {"count": 1, "highest_priority": "Error"}},
+        "behavior": NONE_HIDDEN,
+        "emulated": {"shared": 0, "unattributed": {"count": 0, "highest_priority": None}, "one_address": {"count": 2, "highest_priority": "Warning"}},
+    }
+    # The superseded verdicts count nowhere: the bundle's own counts are all 0, so the chain alone hides nothing.
+    assert metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=chain)["joust"]["hidden"] == dict.fromkeys(joust.FIDELITIES, NONE_HIDDEN)
+
+
+def _advisor_call(provider, model) -> dict:  # noqa: ANN001 - any value, the refusals included
+    """An advisor_call entry as tests/test_advisor_plan.py appends one: the provider, the model and the worst case."""
+    return audit.append(demo_build.ENGAGEMENT, report.ADVISOR_CALL,
+                        {"provider": provider, "model": model, "worst": {"input_tokens": 5000, "output_tokens": 1024, "usd": None, "seconds": 120}})
+
+
+def test_advisor_calls_are_counted_by_provider_and_model_from_advisor_call_entries(home):  # noqa: F811 - a fixture
+    _installed(home)
+    for provider, model in (("ollama", "gemma4:e4b"), ("anthropic", "claude-opus-5-5"), ("ollama", "gemma4:e4b")):
+        last = _advisor_call(provider, model)
+    scored = metrics.compute(demo_build.ENGAGEMENT, metrics.load_key(_key_path()), last["seq"])
+    assert scored["model_use"] == {"advisor_calls": 3, "models": [{"provider": "anthropic", "model": "claude-opus-5-5", "calls": 1},
+                                                                   {"provider": "ollama", "model": "gemma4:e4b", "calls": 2}]}
+    assert report.ADVISOR_CALL == "advisor_call"
+
+
+@pytest.mark.parametrize("provider, model", [("ollama", "gemma CANARY"), ("<CANARY>", "m"), ("ollama", "C" * 129 + "ANARY"),
+                                             ("ollama", None), (7, "m"), ("ollama", "")])
+def test_a_provider_or_model_string_outside_the_name_pattern_is_refused_and_quoted_nowhere(provider, model):
+    call = {"seq": 9, "kind": report.ADVISOR_CALL, "data": {"provider": provider, "model": model}}
+    with pytest.raises(metrics.MetricsError, match="names a provider or a model that is not a short name") as caught:
+        metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[call])
+    assert "CANARY" not in str(caught.value) and "ANARY" not in str(caught.value)
+
+
+def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdicts_and_advisor_calls(home):  # noqa: F811 - a fixture
+    from test_demo import _judged_again
+
+    doc = _installed(home)
+    key = metrics.load_key(_key_path())
+    at = doc["head"]["seq"]
+    before = metrics.compute(demo_build.ENGAGEMENT, key, at)
+    steps, _unjudged = joust.steps(audit.entries(demo_build.ENGAGEMENT))
+    _judged_again(steps[-1], _bundle_digest(), fidelity="behavior")
+    later = _advisor_call("ollama", "gemma4:e4b")
+    # The entries after the head move nothing at that head, and they move the counts at their own.
+    assert metrics.compute(demo_build.ENGAGEMENT, key, at) == before
+    after = metrics.compute(demo_build.ENGAGEMENT, key, later["seq"])
+    assert after["model_use"]["advisor_calls"] == before["model_use"]["advisor_calls"] + 1
+    assert after["joust"]["by_fidelity"]["behavior"]["invisible"] == before["joust"]["by_fidelity"]["behavior"]["invisible"] + 1
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3"])

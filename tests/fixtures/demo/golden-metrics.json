@@ -33,6 +33,65 @@
     "dropped": 0,
     "verified": 10
   },
+  "joust": {
+    "by_fidelity": {
+      "behavior": {
+        "alerted": 0,
+        "invisible": 0,
+        "logged_silent": 0
+      },
+      "emulated": {
+        "alerted": 0,
+        "invisible": 0,
+        "logged_silent": 0
+      },
+      "tool_signature": {
+        "alerted": 1,
+        "invisible": 25,
+        "logged_silent": 1
+      }
+    },
+    "hidden": {
+      "behavior": {
+        "one_address": {
+          "count": 0,
+          "highest_priority": null
+        },
+        "shared": 0,
+        "unattributed": {
+          "count": 0,
+          "highest_priority": null
+        }
+      },
+      "emulated": {
+        "one_address": {
+          "count": 0,
+          "highest_priority": null
+        },
+        "shared": 0,
+        "unattributed": {
+          "count": 0,
+          "highest_priority": null
+        }
+      },
+      "tool_signature": {
+        "one_address": {
+          "count": 0,
+          "highest_priority": null
+        },
+        "shared": 0,
+        "unattributed": {
+          "count": 0,
+          "highest_priority": null
+        }
+      }
+    },
+    "steps": 27
+  },
+  "model_use": {
+    "advisor_calls": 0,
+    "models": []
+  },
   "note": "Every number here is counted from the tool output the audit chain recorded up to the head named here, scored against the answer key named by its SHA-256; the key is pinned to recorded output.",
-  "schema": "knight.metrics/1"
+  "schema": "knight.metrics/2"
 }

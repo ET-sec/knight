@@ -281,6 +281,7 @@ jobs:
           tests/test_check_repo_attack.py
           tests/test_check_repo_authorization.py
           tests/test_check_repo_knightd.py
+          tests/test_check_repo_metrics.py
           tests/test_check_repo_parsers.py
           tests/test_check_repo_supply.py
           tests/test_check_repo_workflow_audit.py
@@ -311,6 +312,7 @@ jobs:
           tests/test_knightd_approval.py
           tests/test_knightd_crash.py
           tests/test_locked_policy.py
+          tests/test_make_metrics.py
           tests/test_metrics.py
           tests/test_migrate.py
           tests/test_mutation_edges.py

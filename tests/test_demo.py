@@ -799,6 +799,19 @@ def test_the_demo_metrics_equal_their_golden(home, tmp_path, capsys):  # noqa: F
     golden(GOLDEN_METRICS, (out / demo.METRICS).read_bytes())
 
 
+def test_the_demo_metrics_head_equals_the_head_of_the_signed_report(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    # The Joust's verdict entries sit before the bundle's head, so the metrics count them at the head the report says.
+    out = tmp_path / "demo-out"
+    code, _said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    full, _clean = _tiers(out)
+    said = re.search(r"As of audit chain entry (\d+)\\, hash `([0-9a-f]{64})`", full.read_text(encoding="utf-8"))
+    assert said is not None
+    doc = json.loads((out / demo.METRICS).read_bytes())
+    assert doc["chain_head"] == {"seq": int(said.group(1)), "hash": said.group(2)}
+    assert doc["joust"]["steps"] == len(_verdicts()) > 0
+
+
 def test_the_demo_calls_no_run_container_dispatch_verifier_or_guard_entry_point(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
     import subprocess as child
 

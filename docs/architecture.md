@@ -459,7 +459,7 @@ Knight is built to need the model as little as possible: tools do the work, code
 
 `knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` is built in its first form (milestone M4): it replays a recorded engagement of the bundled lab from `demo/` in a temporary Knight home and runs no tool, so a first-time user sees a signed, linted report and its metrics without an API key, a GPU or Docker. The recording holds no plan and no model response; the advisor evaluation scores that `config/models.toml` records come to the demo in a later pull request of milestone M4 ([roadmap.md](roadmap.md), [report.md](report.md#the-demo-report)).
 
-Every run records the provider, model id, version and access tier in `run.json`, and METRICS.md publishes results per model so users can pick with evidence.
+Every run records the provider, model id, version and access tier in `run.json`, and [METRICS.md](../METRICS.md) counts the advisor calls of the recorded demo run by provider and model; it holds no solve rate and no cost, since that run calls no model.
 
 ## 23. One repo, two modes
 

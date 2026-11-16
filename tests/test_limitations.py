@@ -3400,3 +3400,34 @@ def test_the_docs_say_a_decoy_stops_its_lane_whether_or_not_the_gate_answers() -
     assert "def _decoy_hold(" in gate_py and "def down(" in gate_py and "Knight's own gate is down" in gate_py
     for lane in ("run.py", "osint.py"):
         assert '"gate_no_answer"' in (ROOT / "src" / "knight" / lane).read_text(), lane
+def test_limitations_says_metrics_md_is_one_recorded_run_with_hand_written_alerts_and_holds_no_cost_or_per_model_result() -> None:
+    """METRICS.md is a projection of one recorded run's metrics golden, its Joust counts come from a
+    hand-written alert file, and it holds no cost, token count or result per model. One row says so and names the
+    tests that hold the file to the golden."""
+    gap, effect, closed = _row_with(_gap_rows(), "METRICS.md counts one recorded run")
+    for phrase in ("`scripts/make_metrics.py`", "`tests/fixtures/demo/golden-metrics.json`", "one recorded run of the bundled lab on a fake container backend",
+                   "`lab/answer-key.yaml`, a regression key", "`demo/falco-alerts.jsonl`, a hand-written alert file", "no live sensor",
+                   "no cost, no token count and no result per model", "advisor call count is 0", "It is not signed"):
+        assert phrase in effect, phrase
+    for module, name in (("test_make_metrics", "test_build_writes_the_bytes_of_the_committed_metrics_md_from_the_committed_golden"),
+                         ("test_make_metrics", "test_the_model_use_section_states_zero_advisor_calls_and_no_cost_for_the_golden_run"),
+                         ("test_check_repo_metrics", "test_the_real_repository_passes_the_check")):
+        assert f"`tests/{module}.py`" in effect and f"`{name}`" in effect
+        assert f"def {name}(" in (ROOT / "tests" / f"{module}.py").read_text(encoding="utf-8"), name
+    assert "Not yet scheduled" in closed and "signed METRICS.md" in closed
+
+
+def test_readme_and_models_md_link_metrics_md_and_no_doc_says_it_will_publish_what_it_does_not() -> None:
+    """README, docs/models.md and docs/architecture.md link METRICS.md and say what it holds; no current
+    doc still speaks of it as a file to come that publishes solve rates or results per model."""
+    assert "](METRICS.md)" in (ROOT / "README.md").read_text(encoding="utf-8")
+    for doc in ("docs/models.md", "docs/architecture.md", "docs/roadmap.md", "docs/maintenance.md"):
+        assert "](../METRICS.md)" in (ROOT / doc).read_text(encoding="utf-8"), doc
+    stale = ("METRICS.md will publish", "When METRICS.md exists", "METRICS.md breaks results out", "METRICS.md publishes results per model")
+    names = subprocess.run(["git", "-C", str(ROOT), "ls-files", "*.md"], capture_output=True, text=True, check=True).stdout.split()
+    for name in names:
+        if name.startswith(("docs/research/", "docs/decisions/", "tests/fixtures/")):
+            continue
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert not any(s in text for s in stale), name
+

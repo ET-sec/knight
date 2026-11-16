@@ -5,15 +5,17 @@ fixed words that quote nothing the file holds, a field version 1 does not
 define, a field it lacks, a value of the wrong type, an empty list, a list
 that repeats an item and any version but 1. `score` is pure: it takes the
 findings and the graph's service nodes as the chain held them at the head,
-the key and the head, and returns a `knight.metrics/1` document. `compute`
+the key and the head, and returns a `knight.metrics/2` document. `compute`
 is the thin reader in front of it: it reads `findings.collect`, as
 `report.sign` reads it for the report renderer it is given, and
-`graph.build` at the head it is given, and the `finding_rejected` entries up
-to it, and writes nothing to the chain. The key is a ZAP answer key, so
+`graph.build` at the head it is given, and the chain entries up to it (the
+`finding_rejected`, `joust_verdict` and `advisor_call` entries), and writes
+nothing to the chain. The key is a ZAP answer key, so
 `compute` refuses, naming the lane, an engagement that holds a finding of
 any lane but web. `render` gives the document's
 canonical bytes: JSON with sorted keys, a two-space indent and a trailing
-newline, holding whole numbers and text only.
+newline, holding whole numbers and text only, and null only as the highest
+priority of a Joust count of 0.
 
 Findings are counted as `report.sign` counts the lists it signs: verified is
 a finding with status verified that no `finding_rejected` entry names;
@@ -30,12 +32,34 @@ status, carries its rule id.
 The document names the chain head it was scored at and the Secure Hash
 Algorithm 256 (SHA-256) digest of the key file, so a reader can tell which
 chain and which key gave the numbers. It is not signed.
+
+The Joust block counts the newest verdict of each step (`joust.newest`), so a
+verdict a later one replaced is not counted: `steps` is how many steps hold
+one, and `by_fidelity` gives, for each fidelity the Joust names, the number of
+those steps under each status. Statuses are counted per fidelity only, as
+section 5 of the report counts them, since one count across fidelities would
+add steps whose traffic was made in different ways. `hidden` gives, for each
+fidelity apart, the counts those newest verdicts hold that a status alone would
+hide, as section 5 of the report says them: the matched alerts another step also
+matched (`shared`), and the alerts in a step's window that name no usable
+address (`unattributed`) or name its address with another source, or its source
+with another destination (`one_address`), each summed with the most severe
+priority among them, or None for a sum of 0. A verdict entry up to the
+head, a superseded one too, whose status or fidelity is outside
+`joust.STATUSES` or `joust.FIDELITIES`, that names no step the Joust judges in
+the chain, or whose data `joust.write` would not write, stops the scoring in
+fixed words, as section 5 of the report stops the build. The model use block counts the `advisor_call` entries by the
+provider and the model each names; a provider or model that is not a short
+name of letters, digits and `._:/@+-` stops the scoring in fixed words that
+quote neither. The document carries no cost, token count or advisor
+evaluation result.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,16 +67,23 @@ from typing import Any
 
 import yaml
 
-from knight import findings, graph, records, report, sarif
+from knight import findings, graph, joust, parse, records, report, sarif
 from knight.naming import GraphError
 
-SCHEMA = "knight.metrics/1"
+SCHEMA = "knight.metrics/2"
 KEY_VERSION = 1
 # The chain entry that drops a verified finding, the kind report.sign reads for the same purpose.
 REJECTED = findings.REJECTED
 NOTE = ("Every number here is counted from the tool output the audit chain recorded up to the head named here, "
         "scored against the answer key named by its SHA-256; the key is pinned to recorded output.")
 PORTS = range(1, 65536)
+
+
+# The counts beside a verdict's status the Joust block sums under `hidden`, each a count with its highest priority
+# (joust._counted); `shared` is a whole number beside them.
+HIDDEN = ("unattributed", "one_address")
+# A provider or model name the model use block carries: operator-configured text, so only these characters.
+NAME = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
 
 
 class MetricsError(ValueError):
@@ -172,10 +203,63 @@ def _head(head: Any) -> dict[str, Any]:
     return {"seq": head["seq"], "hash": head["hash"]}
 
 
+def _joust(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The Joust block: the newest verdict of each step among `entries`, counted under each status for each fidelity.
+
+    Every verdict entry among `entries` is read first, a superseded one too, as section 5 of the report reads them
+    (`report._verdict`): one whose status or fidelity is outside the Joust's closed sets, one that names no step the
+    Joust judges in this chain (`joust.steps`: an abandoned or refused call, or an entry that is no call), and one whose
+    data `joust.write` would not write (`report._written`, which asks `joust._data`) each stop the scoring in fixed
+    words, so the metrics never count a step the report would not render."""
+    judged = {step["call_entry"] for step in joust.steps(entries)[0]}
+    for e in entries:
+        if e.get("kind") != joust.VERDICT:
+            continue
+        data = e.get("data") if isinstance(e.get("data"), dict) else {}
+        if data.get("status") not in joust.STATUSES or data.get("fidelity") not in joust.FIDELITIES:
+            raise MetricsError("a Joust verdict holds a status or a fidelity the Joust does not write")
+        if type(data.get("call_entry")) is not int or data["call_entry"] not in judged or not report._written(data):
+            raise MetricsError("a Joust verdict names no step the Joust judges in this chain, or holds data the Joust does not write")
+    newest = joust.newest(entries)
+    by_fidelity = {fidelity: dict.fromkeys(joust.STATUSES, 0) for fidelity in joust.FIDELITIES}
+    hidden = {fidelity: {"shared": 0, "unattributed": [], "one_address": []} for fidelity in joust.FIDELITIES}
+    for e in newest:
+        data = e["data"]
+        by_fidelity[data["fidelity"]][data["status"]] += 1
+        # The counts a status alone would hide, in the shape joust._data holds them to (report._written above).
+        held = hidden[data["fidelity"]]
+        held["shared"] += data["shared"]
+        for key in HIDDEN:
+            if data[key]["count"]:
+                held[key].append((data[key]["count"], data[key]["highest_priority"]))
+    return {"steps": len(newest), "by_fidelity": by_fidelity, "hidden": {fidelity: {
+        "shared": held["shared"],
+        **{key: {"count": sum(count for count, _priority in held[key]),
+                 "highest_priority": min((priority for _count, priority in held[key]), key=parse.FALCO_RANK.__getitem__, default=None)}
+           for key in HIDDEN}} for fidelity, held in hidden.items()}}
+
+
+def _model_use(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The model use block: the `advisor_call` entries among `entries`, counted by the provider and model each names."""
+    calls: dict[tuple[str, str], int] = {}
+    for e in entries:
+        if e.get("kind") != report.ADVISOR_CALL:
+            continue
+        data = e.get("data")
+        provider, model = (data.get("provider"), data.get("model")) if isinstance(data, dict) else (None, None)
+        if not all(isinstance(name, str) and NAME.fullmatch(name) for name in (provider, model)):
+            raise MetricsError("an advisor call entry names a provider or a model that is not a short name of letters, digits and ._:/@+-")
+        calls[(provider, model)] = calls.get((provider, model), 0) + 1
+    return {"advisor_calls": sum(calls.values()),
+            "models": [{"provider": provider, "model": model, "calls": n} for (provider, model), n in sorted(calls.items())]}
+
+
 def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], key: Key, head: dict[str, Any],
-          rejected: Iterable[str] = ()) -> dict[str, Any]:
-    """The `knight.metrics/1` document for the findings `found` and the graph's service nodes `services`, as the chain
-    held them at `head`, against `key`; `rejected` holds the ids the `finding_rejected` entries up to `head` name."""
+          rejected: Iterable[str] = (), entries: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
+    """The `knight.metrics/2` document for the findings `found` and the graph's service nodes `services`, as the chain
+    held them at `head`, against `key`; `rejected` holds the ids the `finding_rejected` entries up to `head` name, and
+    `entries` the chain's entries up to `head`, read for the Joust's verdicts and the advisor calls."""
+    read = list(entries)
     at = _head(head)
     named = set(rejected)
     lab = key.data["lab"]
@@ -218,6 +302,8 @@ def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], k
             "open_services": {"found": len(seen), "expected": len(expected_ports)},
             "zap_rules": {"found": len(raised & set(expected_rules)), "expected": len(expected_rules)},
         },
+        "joust": _joust(read),
+        "model_use": _model_use(read),
         "note": NOTE,
     }
 
@@ -248,13 +334,15 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER)
     rejected = {e["data"]["finding"] for e in entries
                 if e.get("kind") == REJECTED and isinstance(e.get("data"), dict) and isinstance(e["data"].get("finding"), str)}
     services = [node for node in built["nodes"] if node.get("kind") == "service"]
-    return {**score(found, services, key, head, rejected), "engagement": engagement}
+    return {**score(found, services, key, head, rejected, entries), "engagement": engagement}
 
 
 def _whole(value: Any) -> None:
     if isinstance(value, dict):
-        for v in value.values():
-            _whole(v)
+        for k, v in value.items():
+            # The one null a document holds: the highest priority of a Joust count of 0, as joust._counted gives it.
+            if not (k == "highest_priority" and v is None):
+                _whole(v)
     elif isinstance(value, list):
         for v in value:
             _whole(v)
