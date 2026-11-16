@@ -538,18 +538,40 @@ def closed_refusal(engagement: str, entry: dict[str, Any]) -> str:
 
 
 def not_closed(engagement: str, then: Callable[[list[dict[str, Any]]], str | None] | None = None) -> Callable[[list[dict[str, Any]]], str | None]:
-    """An append check that refuses the entry once the chain holds `engagement_closed`, then asks `then`, when given.
+    """An append check that refuses the entry once the chain holds `engagement_closed` or the closed marker is there
+    (`marker_refusal`), then asks `then`, when given.
 
-    A call or a lookup that outlived close (its start closed by a halt while its process ran on) records nothing after it.
+    A call or a lookup that outlived close (its start closed by a halt while its process ran on) records nothing after it,
+    and a closed engagement whose chain was removed takes no entry in a new one.
     """
 
     def check(entries: list[dict[str, Any]]) -> str | None:
         shut = closed_entry(entries)
         if shut is not None:
             return closed_refusal(engagement, shut)
+        marked = marker_refusal(engagement)
+        if marked is not None:
+            return marked
         return then(entries) if then is not None else None
 
     return check
+
+
+def marker_refusal(engagement: str) -> str | None:
+    """Why a closed engagement takes nothing when its closed marker is there, whatever its chain holds; None when not.
+
+    The marker is looked at and never followed (lstat), as keystore._marker_refusal looks at it: a link that leads
+    nowhere, a link loop and a marker that cannot be looked at for any reason but its absence all count as there, so
+    the chain refuses an entry wherever the keystore refuses a key."""
+    path = closed_path(engagement)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    return (f"engagement {engagement} is closed ({path}): it takes no call, no claim and no new key, whatever its audit "
+            "chain holds; reopening it needs a new engagement id")
 
 
 def halted(engagement: str) -> bool:

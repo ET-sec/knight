@@ -791,6 +791,17 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='engagement-keys-set-aside',
+        cls='E',
+        where='H/engagements/<engagement>.noindex/keys/root.wrapped.set-aside-<time> and writer.json.set-aside-<time>',
+        holds='the key files a creation cut short left, moved aside under a dated name before a new key is made',
+        cap='fixed size',
+        lifetime='destroyed at close',
+        sites=(
+            ('src/knight/keystore.py', '_set_aside'),
+        ),
+    ),
+    Row(
         id='demo-keys',
         cls='E',
         where="H/engagements/<engagement>.noindex/keys/ in the demo's temp home",

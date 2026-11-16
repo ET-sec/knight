@@ -6,19 +6,24 @@ no custody kind could wrap or destroy one. The keys and passphrases here are
 made fresh in each test; the canary is synthetic.
 """
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
 import resource
 import threading
+from pathlib import Path
+from datetime import datetime
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 
 import conftest
+import queue_rows
 import sealed
-from knight import audit, decision, evidence, keystore, paths, records
+from knight import audit, decision, evidence, keystore, paths, queuestore, records
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -226,11 +231,462 @@ def test_no_key_is_made_for_a_closed_engagement() -> None:
 def test_files_a_cut_short_creation_left_are_replaced() -> None:
     folder = paths.private_dir(records.keys_dir(ENGAGEMENT))
     (folder / "root.wrapped").write_bytes(b"left by a creation the chain never recorded")
+    paths.private_dir(audit.chain_path(ENGAGEMENT).parent)
+    audit.chain_path(ENGAGEMENT).touch(mode=0o600)
 
     card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
     assert keystore.writer_card(ENGAGEMENT) == card
     with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()) as keys:
         assert keys.card == card
+
+
+SCOPE = {"engagement": ENGAGEMENT, **SELF_OWNED}
+
+
+def key_files() -> dict[str, bytes]:
+    """Every file in the engagement's keys folder, by name."""
+    return {path.name: path.read_bytes() for path in sorted(records.keys_dir(ENGAGEMENT).iterdir())}
+
+
+def cut_short(monkeypatch, custody: keystore.Custody) -> None:
+    """A creation stopped after its files are written and before its entry is, which leaves an empty chain file."""
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("stopped before the evidence_key entry is written")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "_write_entry", stop)
+        with pytest.raises(RuntimeError, match="stopped before"):
+            keystore.create(ENGAGEMENT, custody, scope=SELF_OWNED)
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == b""
+
+
+def set_aside() -> dict[str, bytes]:
+    """The files the keys folder now holds under a set aside name, by the name they had."""
+    return {name.split(".set-aside-")[0]: raw for name, raw in key_files().items() if ".set-aside-" in name}
+
+
+def test_files_left_with_no_chain_file_are_refused_and_kept() -> None:
+    folder = paths.private_dir(records.keys_dir(ENGAGEMENT))
+    (folder / "root.wrapped").write_bytes(b"left by a creation the chain never recorded")
+
+    with pytest.raises(keystore.KeystoreError, match="has no audit chain"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert key_files() == {"root.wrapped": b"left by a creation the chain never recorded"}
+    assert not audit.chain_path(ENGAGEMENT).exists()
+
+
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+def test_a_key_whose_chain_is_missing_is_refused_and_kept(custody) -> None:
+    keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    before = key_files()
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+
+    with pytest.raises(keystore.KeystoreError) as refused:
+        if custody is keystore.FileCustody:
+            keystore.ensure(ENGAGEMENT, scope=SCOPE)
+        else:
+            keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    why = str(refused.value)
+    for words in (ENGAGEMENT, "has no audit chain", "root.wrapped", "writer.json", "kept", "backup",
+                  f"knight halt {ENGAGEMENT}", f"knight engagement close {ENGAGEMENT}"):
+        assert words in why
+    assert key_files() == before
+    assert not audit.chain_path(ENGAGEMENT).exists()
+
+
+def test_a_key_whose_chain_names_no_evidence_key_is_refused_and_kept() -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    before = key_files()
+    audit.chain_path(ENGAGEMENT).unlink()
+    audit.append(ENGAGEMENT, "unit_note", {"by": "unit"})
+    keystore.forget()
+
+    with pytest.raises(keystore.KeystoreError, match="names no evidence key") as refused:
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert "root.wrapped" in str(refused.value) and "kept" in str(refused.value)
+    assert key_files() == before
+    assert kinds(ENGAGEMENT) == ["unit_note"]
+
+
+@pytest.mark.parametrize("damage", ["directory", "not utf-8", "not an entry"])
+def test_a_key_whose_chain_cannot_be_read_is_refused_and_kept(damage) -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    before = key_files()
+    chain = audit.chain_path(ENGAGEMENT)
+    chain.unlink()
+    if damage == "directory":
+        chain.mkdir()
+    else:
+        chain.write_bytes(b"\xff\xfe\x00 not a chain\n" if damage == "not utf-8" else b"not an entry\n")
+    keystore.forget()
+
+    with pytest.raises(keystore.KeystoreError, match=f"audit chain of {ENGAGEMENT}"):
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert key_files() == before
+
+
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+def test_a_creation_cut_short_sets_its_files_aside_and_the_chain_names_them(monkeypatch, custody) -> None:
+    cut_short(monkeypatch, custody())
+    before = key_files()
+    assert set(before) == {"root.wrapped", "writer.json"}
+
+    if custody is keystore.FileCustody:
+        card = keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    else:
+        card = keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    assert set_aside() == before
+    entry = audit.entries(ENGAGEMENT)[0]
+    assert entry["kind"] == keystore.KEY
+    assert sorted(entry["data"]["set_aside"]) == sorted(name for name in key_files() if ".set-aside-" in name)
+    assert keystore.writer_card(ENGAGEMENT) == card
+    with keystore.unwrapped(ENGAGEMENT, custody()) as keys:
+        assert keys.card == card
+
+
+def test_a_chain_file_swapped_between_the_read_and_the_lock_refuses_and_keeps_the_key_files(monkeypatch) -> None:
+    # create reads the chain file once before the chain's lock and once
+    # under it (install), and a chain file other than the one read before the lock counts as none, since the append may
+    # have just made it. So key files beside a chain file that was swapped in between are refused and kept, never set
+    # aside as a creation cut short. With install's "same file" test gone, every other test passed.
+    cut_short(monkeypatch, keystore.FileCustody())
+    before = key_files()
+    assert set(before) == {"root.wrapped", "writer.json"}
+    real = keystore._chain_file
+    seen = []
+
+    def swapped(engagement):
+        found = real(engagement)
+        seen.append(found)
+        # The first read is the one before the lock. Every later one is of another file: the same device, another inode.
+        return found if len(seen) == 1 or found is None else (found[0], found[1] + 1, found[2])
+
+    monkeypatch.setattr(keystore, "_chain_file", swapped)
+    with pytest.raises(keystore.KeystoreError, match=rf"engagement {ENGAGEMENT} has no audit chain at .* Knight kept the files as they are and made no key"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert len(seen) == 2 and seen[0] is not None and seen[0] == seen[1]
+    assert key_files() == before
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == b""
+
+
+@pytest.mark.parametrize("chain", ["emptied", "removed"])
+def test_files_left_beside_a_sealed_store_are_refused_and_kept(chain) -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    before = key_files()
+    if chain == "emptied":
+        audit.chain_path(ENGAGEMENT).write_bytes(b"")
+    else:
+        audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+
+    with pytest.raises(keystore.KeystoreError, match="sealed" if chain == "emptied" else "has no audit chain"):
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert key_files() == before
+
+
+def mark_closed() -> None:
+    """The closed marker close writes (audit.closed_path), with nothing in the chain saying so."""
+    marker = audit.closed_path(ENGAGEMENT)
+    paths.private_dir(marker.parent)
+    marker.write_bytes(b"")
+
+
+def chain_bytes() -> bytes | None:
+    chain = audit.chain_path(ENGAGEMENT)
+    return chain.read_bytes() if chain.exists() else None
+
+
+# Fail-open audit E2, requirement (c). Failed before its fix in every case: the closed marker was read by neither create
+# nor ensure. A removed chain or one naming no key gave a new key, a creation cut short was set aside and a new key
+# made, and a chain naming a key (its evidence_key entry, the anchor) had ensure hand out the card. Where create already
+# refused, beside key files or a named key, it was for another reason than the close.
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+@pytest.mark.parametrize("chain", ["missing", "missing beside key files", "zero bytes after a cut short", "names a key",
+                                   "names no key"])
+def test_a_closed_marker_refuses_a_key_whatever_the_chain_holds(monkeypatch, custody, chain) -> None:
+    if chain == "zero bytes after a cut short":
+        cut_short(monkeypatch, custody())
+    elif chain != "missing":
+        keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+        if chain != "names a key":
+            audit.chain_path(ENGAGEMENT).unlink()
+        if chain == "names no key":
+            for name in ("root.wrapped", "writer.json"):
+                (records.keys_dir(ENGAGEMENT) / name).unlink()
+            audit.append(ENGAGEMENT, "unit_note", {"by": "unit"})
+    mark_closed()
+    keystore.forget()
+    files = key_files() if records.keys_dir(ENGAGEMENT).exists() else None
+    lines = chain_bytes()
+
+    with pytest.raises(keystore.KeystoreError, match=f"engagement {ENGAGEMENT} is closed"):
+        keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    with pytest.raises(keystore.KeystoreError, match=f"engagement {ENGAGEMENT} is closed"):
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert (key_files() if records.keys_dir(ENGAGEMENT).exists() else None) == files
+    assert chain_bytes() == lines
+
+
+def queued_row() -> None:
+    """One submission of the engagement with one queued row, its call document sealed as admission seals it."""
+    store = queuestore.SqliteQueue(queuestore.queue_path(), writer=True)
+    try:
+        sub = queuestore.Submission(sub_id="sub-unit", engagement=ENGAGEMENT, run_ids=("r1",), scope_path="/s.yaml",
+                                    pub_path="/s.pub", batch_path=None, workers=1, per_target=1, client_kind="operator",
+                                    payload_sha256="0" * 64, admitted_at="2026-11-15T00:00:00+00:00")
+        row = queuestore.Row(call_id="0" * 32, sub_id=sub.sub_id, idx=0, engagement=ENGAGEMENT, run_id="r1", lane="scout",
+                             tool="nmap", rank=1, payload=queue_rows.document(ENGAGEMENT, "0" * 32, {"target": "h.lab.test"}))
+        assert store.enqueue(sub, [row], cap=100) == 1
+    finally:
+        store.close()
+
+
+# Every place something sealed under the engagement's key lives, each written by Knight's own writer for it.
+SEALED_IN = {
+    "evidence": lambda: records.store_evidence(ENGAGEMENT, CANARY),
+    "runs": lambda: records.write_run_record(ENGAGEMENT, "r1", "unit.json", b'{"canary": "unit"}\n'),
+    "osint records": lambda: records.write_osint_record(ENGAGEMENT, "20261115T000000Z-crtsh.json", b'{"canary": "unit"}\n'),
+    "osint raw replies": lambda: records.keep_sealed(ENGAGEMENT, hashlib.sha256(CANARY).hexdigest(), CANARY),
+    "loot": lambda: records.write_loot(ENGAGEMENT, "L-0123456789ab", b'{"secret": "unit"}'),
+    "plans": lambda: records.write_plan({"engagement": ENGAGEMENT, "sha256": "a" * 64, "recorded": {}}),
+    "tool keys": lambda: records.write_tool_key(ENGAGEMENT, "censys", b"KNIGHTUNITKEY*0123456789abcdef"),
+    "reports": lambda: records.write_report(ENGAGEMENT, "at1-full-0123456789ab.md", b"# unit report\n"),
+    "queue": queued_row,
+}
+
+
+# Fail-open audit E2, requirement (b). The reports folder and the queue failed before their fix: the store check read
+# only the engagement's folder, so with an empty chain file the old key files were set aside and a new key made while
+# a report or a queued call document the old key sealed was there. Every other place passed before this commit, the
+# first round's store check having read it already.
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+@pytest.mark.parametrize("place", sorted(SEALED_IN))
+def test_something_sealed_in_any_place_refuses_a_cut_short_set_aside(monkeypatch, custody, place) -> None:
+    monkeypatch.setattr(queuestore, "TMUTIL", None)
+    keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    SEALED_IN[place]()
+    records.forget()
+    keystore.forget()
+    before = key_files()
+    audit.chain_path(ENGAGEMENT).write_bytes(b"")
+
+    with pytest.raises(keystore.KeystoreError, match="sealed under the key"):
+        keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    assert key_files() == before
+    assert chain_bytes() == b""
+
+
+def test_a_queue_that_cannot_be_read_refuses_a_cut_short_set_aside(monkeypatch) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    before = key_files()
+    paths.private_dir(queuestore.queue_path().parent)
+    queuestore.queue_path().write_bytes(b"not a queue file")
+
+    with pytest.raises(keystore.KeystoreError, match="cannot be read"):
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert key_files() == before
+
+
+STAMP = "20261115T120000Z"
+
+
+def same_second(monkeypatch) -> None:
+    """Every set aside name made in the same second, so two moves in a row ask for the same name."""
+
+    class Frozen:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 11, 15, 12, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(keystore, "datetime", Frozen)
+
+
+def aside_by_name() -> dict[str, bytes]:
+    return {name: raw for name, raw in key_files().items() if ".set-aside-" in name}
+
+
+# Fail-open audit E2, requirement (d). Passed before this commit: the first round's move asked for a name no file held.
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+def test_two_creations_cut_short_in_a_row_keep_both_sets(monkeypatch, custody) -> None:
+    same_second(monkeypatch)
+    cut_short(monkeypatch, custody())
+    first = key_files()
+    # The second creation sets the first one's files aside, writes its own, and is cut short before its entry too.
+    cut_short(monkeypatch, custody())
+    second = {name: raw for name, raw in key_files().items() if ".set-aside-" not in name}
+    assert set(second) == {"root.wrapped", "writer.json"} and second != first
+
+    keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    kept = aside_by_name()
+    assert len(kept) == 4
+    assert sorted(kept.values()) == sorted([*first.values(), *second.values()])
+    assert sorted(kept) == sorted(f"{name}.set-aside-{STAMP}{tail}" for name in ("root.wrapped", "writer.json")
+                                  for tail in ("", "-1"))
+
+
+# Failed before its fix: the move asked whether a name was free and then renamed onto it, so a file that took the name
+# between the two was written over. The test answers "free" for every set aside name, as a race would, and the file
+# already there is kept: the move now makes a hard link, which never replaces a file, and only then drops the old name.
+def test_a_set_aside_name_taken_after_the_check_is_never_written_over(monkeypatch) -> None:
+    same_second(monkeypatch)
+    cut_short(monkeypatch, keystore.FileCustody())
+    left = key_files()
+    folder = records.keys_dir(ENGAGEMENT)
+    planted = {f"{name}.set-aside-{STAMP}": f"set aside earlier: {name}".encode() for name in left}
+    for name, raw in planted.items():
+        (folder / name).write_bytes(raw)
+    real = os.path.lexists
+    monkeypatch.setattr(keystore.os.path, "lexists", lambda path: ".set-aside-" not in str(path) and real(path))
+
+    keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    monkeypatch.setattr(keystore.os.path, "lexists", real)
+    kept = aside_by_name()
+    assert {name: kept.get(name) for name in planted} == planted
+    assert sorted(raw for name, raw in kept.items() if name not in planted) == sorted(left.values())
+
+
+# Nothing held the refusal of a set aside that cannot be
+# made. On a volume that makes no hard link the move raises OSError; install must refuse and leave both key files as
+# they are. With its return gone the new key files were written over the old ones, and with its catch gone the
+# OSError left create as no KeystoreError.
+def test_a_volume_that_makes_no_hard_link_refuses_the_set_aside_and_keeps_the_key_files(monkeypatch) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    left = key_files()
+    assert set(left) == {"root.wrapped", "writer.json"}
+
+    def no_link(src, dst, **kwargs):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(keystore.os, "link", no_link)
+    with pytest.raises(keystore.KeystoreError, match=rf"the key files a creation of {ENGAGEMENT} cut short left could not be set aside \(.*Operation not supported"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    # Byte for byte, under their own names, and no set aside name beside them; the chain names no key.
+    assert key_files() == left
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == b""
+
+
+# With every set aside name taken the move gives up, and with its
+# raise gone the key file was unlinked with no link made, so the key was lost.
+def test_a_set_aside_with_every_name_taken_refuses_and_keeps_the_key_files(monkeypatch) -> None:
+    same_second(monkeypatch)
+    monkeypatch.setattr(keystore, "SET_ASIDE_TRIES", 3)
+    cut_short(monkeypatch, keystore.FileCustody())
+    left = key_files()
+    folder = records.keys_dir(ENGAGEMENT)
+    taken = {f"{name}.set-aside-{STAMP}{f'-{n}' if n else ''}": f"set aside earlier: {name} {n}".encode() for name in left for n in range(3)}
+    for name, raw in taken.items():
+        (folder / name).write_bytes(raw)
+
+    with pytest.raises(keystore.KeystoreError, match=r"could not be set aside \(no free name to set .* aside under after 3 tries\)"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    # The key files are under their own names, byte for byte; every name that was taken holds what it held.
+    assert key_files() == left | taken
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == b""
+
+
+# Passed before this commit: the move runs inside the evidence_key append's check, under the chain's exclusive lock.
+def test_the_move_aside_runs_under_the_engagements_chain_lock(monkeypatch) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    real = keystore._set_aside
+    tried: list[str] = []
+
+    def probe(folder, names):
+        fd = os.open(audit.chain_path(ENGAGEMENT), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            tried.append("free")
+        except BlockingIOError:
+            tried.append("held")
+        finally:
+            os.close(fd)
+        return real(folder, names)
+
+    monkeypatch.setattr(keystore, "_set_aside", probe)
+    keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert tried == ["held"]
+    assert len(aside_by_name()) == 2
+
+
+# Fail-open audit E2, requirement (a): only a chain file of zero bytes is what a creation cut short leaves. Passed before
+# this commit: the verified read already refused each of these bytes as a line that is blank or not an entry.
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+@pytest.mark.parametrize("held", [b"\n", b" ", b"\r\n", b"\xef\xbb\xbf", b"\x00", b"{}\n"],
+                         ids=["newline", "space", "crlf", "byte order mark", "nul", "empty object"])
+def test_a_chain_file_holding_any_byte_is_not_a_creation_cut_short(monkeypatch, custody, held) -> None:
+    cut_short(monkeypatch, custody())
+    before = key_files()
+    audit.chain_path(ENGAGEMENT).write_bytes(held)
+
+    with pytest.raises(keystore.KeystoreError, match=f"audit chain of {ENGAGEMENT}"):
+        keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    assert key_files() == before
+    assert chain_bytes() == held
+
+
+# Failed before its fix: the keystore took a chain read as no entries for an empty one, whatever its file held, so a
+# reader that read less than the file holds would have had the old key files set aside. Now the file's size decides.
+def test_a_chain_read_as_no_entries_while_its_file_holds_bytes_refuses(monkeypatch) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    before = key_files()
+    audit.chain_path(ENGAGEMENT).write_bytes(b"what a reader passed over\n")
+    monkeypatch.setattr(audit, "verified_entries", lambda text: [])
+
+    with pytest.raises(keystore.KeystoreError, match="not zero bytes"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert key_files() == before
+    assert chain_bytes() == b"what a reader passed over\n"
+
+
+# Fail-open audit E2, requirement (e): the states a second cut leaves. Both passed before this commit.
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+def test_a_chain_naming_the_key_whose_files_are_gone_refuses_and_keeps_what_was_set_aside(monkeypatch, custody) -> None:
+    # A creation cut short, then one that set its files aside and anchored its own key, whose files are then lost.
+    cut_short(monkeypatch, custody())
+    keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    for name in ("root.wrapped", "writer.json"):
+        (records.keys_dir(ENGAGEMENT) / name).unlink()
+    keystore.forget()
+    aside, lines = aside_by_name(), chain_bytes()
+    assert len(aside) == 2 and kinds(ENGAGEMENT) == [keystore.KEY]
+
+    with pytest.raises(keystore.KeystoreError, match="has its evidence key already"):
+        keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    with pytest.raises(keystore.KeystoreError, match="has no writer card"):
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert key_files() == aside
+    assert chain_bytes() == lines
+
+
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase], ids=["file", "passphrase"])
+def test_a_second_cut_after_the_move_and_before_the_new_files_keeps_the_set_aside_files(monkeypatch, custody) -> None:
+    cut_short(monkeypatch, custody())
+    left = key_files()
+
+    def stop(path, data):
+        raise RuntimeError("stopped after the move and before the new files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(keystore.paths, "write_private", stop)
+        with pytest.raises(RuntimeError, match="stopped after the move"):
+            keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    aside = aside_by_name()
+    assert sorted(aside.values()) == sorted(left.values()) and set(key_files()) == set(aside)
+    assert chain_bytes() == b""
+
+    card = keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    assert {name: raw for name, raw in key_files().items() if name in aside} == aside
+    assert "set_aside" not in audit.entries(ENGAGEMENT)[0]["data"]
+    assert keystore.writer_card(ENGAGEMENT) == card
+
+
+def test_a_first_key_on_a_clean_engagement_sets_nothing_aside() -> None:
+    keystore.ensure(ENGAGEMENT, scope=SCOPE)
+
+    assert set(key_files()) == {"root.wrapped", "writer.json"}
+    assert "set_aside" not in audit.entries(ENGAGEMENT)[0]["data"]
 
 
 def test_the_custody_kind_comes_from_knight_toml(real_configured: None) -> None:
@@ -372,3 +828,114 @@ def test_a_new_root_is_never_wrapped_under_a_short_passphrase(monkeypatch, short
     # Twelve characters, here non-ASCII ones, are enough.
     keystore.create(OTHER, passphrase("ünïcødé-pass".encode()), scope=SELF_OWNED)
     assert kinds(OTHER) == [keystore.KEY]
+
+
+#  Failed before its fix: _ensure read the closed
+# marker before its try, and audit.closed_path refuses an id that differs only by case from an existing one with a bare
+# audit.AuditError, which run.py, osint.py and callback.py do not catch around keystore.ensure. On main the same refusal
+# came from audit.entries inside the try and was a KeystoreError.
+def test_ensure_refuses_an_id_that_differs_only_by_case_with_a_keystore_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    audit.append("lab-001", "operator_note", {"text": "the engagement that is there"})
+    with pytest.raises(keystore.KeystoreError, match=r"the audit chain of LAB-001 does not verify: engagement id 'LAB-001' differs only by case from the existing 'lab-001'"):
+        keystore.ensure("LAB-001", scope={"engagement": "LAB-001"})
+    assert not records.keys_dir("LAB-001").exists()
+
+
+# --- The blocking mutation of a2671229 over main 88508913, keystore.py: six survivors the tests below kill --------------
+# Each test fails on its mutant, applied by hand, and passes on a2671229. Four more survivors are a `continue` or a
+# closing `return None` whose removal changes nothing; those are not tested here.
+
+
+# keystore.py 516: _entries turns a chain that cannot be read into a KeystoreError that says the key files are kept.
+@pytest.mark.parametrize("fault", [OSError(errno.EIO, "Input/output error"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")], ids=["os_error", "not_utf8"])
+def test_a_chain_that_cannot_be_read_refuses_a_key_with_a_keystore_error(monkeypatch, fault) -> None:
+    def unreadable(engagement, *a, **k):
+        raise fault
+
+    monkeypatch.setattr(audit, "entries", unreadable)
+    with pytest.raises(keystore.KeystoreError, match=rf"the audit chain of {ENGAGEMENT} cannot be read .*no key is read or made for it"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert not records.keys_dir(ENGAGEMENT).exists()
+
+
+# keystore.py 537: a chain file that cannot be looked at (lstat refused) is no "there is no chain": create refuses.
+def test_a_chain_file_that_cannot_be_looked_at_refuses_a_key(monkeypatch) -> None:
+    chain = audit.chain_path(ENGAGEMENT)
+    real = os.lstat
+
+    def refused(path, *a, **k):
+        if Path(path) == chain:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(keystore.os, "lstat", refused)
+    with pytest.raises(keystore.KeystoreError, match=rf"the audit chain of {ENGAGEMENT} cannot be read"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    monkeypatch.setattr(keystore.os, "lstat", real)
+    assert not records.keys_dir(ENGAGEMENT).exists() and not chain.exists()
+
+
+# keystore.py 562: the queue the set aside check reads is closed again, whatever it finds.
+def test_the_queue_a_set_aside_check_reads_is_closed_again(monkeypatch) -> None:
+    monkeypatch.setattr(queuestore, "TMUTIL", None)
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    SEALED_IN["queue"]()
+    records.forget()
+    keystore.forget()
+    audit.chain_path(ENGAGEMENT).write_bytes(b"")
+    opened, closed = [], []
+    init, close = queuestore.SqliteQueue.__init__, queuestore.SqliteQueue.close
+    monkeypatch.setattr(queuestore.SqliteQueue, "__init__", lambda self, *a, **k: opened.append(self) or init(self, *a, **k))
+    monkeypatch.setattr(queuestore.SqliteQueue, "close", lambda self: closed.append(self) or close(self))
+    with pytest.raises(keystore.KeystoreError, match="queued call row"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert len(opened) == 1 and closed == opened
+
+
+# keystore.py 576: a link in the store is something the store holds; it is never walked as a folder.
+def test_a_link_to_a_folder_in_the_store_refuses_a_cut_short_set_aside(monkeypatch, tmp_path) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    before = key_files()
+    empty = tmp_path / "an-empty-folder"
+    empty.mkdir()
+    link = records.engagement_dir(ENGAGEMENT) / "linked"
+    os.symlink(empty, link)
+    with pytest.raises(keystore.KeystoreError, match=rf"the store of {ENGAGEMENT} holds .*linked, sealed under the key"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert key_files() == before and chain_bytes() == b""
+
+
+# keystore.py 635: a key file that is a link is set aside as itself, the same link under the new name; what it points
+# at is neither moved nor linked. Shown on Linux and on macOS 27 (APFS) by the E2 probe before this test was written.
+@pytest.mark.parametrize("which", ["root.wrapped", "writer.json"])
+def test_a_key_file_that_is_a_link_is_set_aside_as_the_link_itself(monkeypatch, tmp_path, which) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    folder = records.keys_dir(ENGAGEMENT)
+    elsewhere = tmp_path / f"elsewhere-{which}"
+    os.rename(folder / which, elsewhere)
+    os.symlink(elsewhere, folder / which)
+    kept, link_inode, file_links = elsewhere.read_bytes(), os.lstat(folder / which).st_ino, os.lstat(elsewhere).st_nlink
+
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    (aside,) = [p for p in folder.iterdir() if p.name.startswith(f"{which}.set-aside-")]
+    assert aside.is_symlink() and os.lstat(aside).st_ino == link_inode and os.readlink(aside) == str(elsewhere)
+    assert elsewhere.read_bytes() == kept and os.lstat(elsewhere).st_nlink == file_links
+    # The new key file is a file of its own.
+    assert not (folder / which).is_symlink() and (folder / which).is_file()
+
+
+# keystore.py 643: the move aside is flushed to the folder before a new key file is written into it.
+def test_a_set_aside_is_flushed_to_its_folder_before_the_new_key_files_are_written(monkeypatch) -> None:
+    cut_short(monkeypatch, keystore.FileCustody())
+    folder = records.keys_dir(ENGAGEMENT)
+    order: list[tuple[str, str]] = []
+    fsync_dir, write_private = paths.fsync_dir, paths.write_private
+    monkeypatch.setattr(paths, "fsync_dir", lambda path: order.append(("fsync", str(path))) or fsync_dir(path))
+    monkeypatch.setattr(paths, "write_private", lambda path, data: order.append(("write", str(path))) or write_private(path, data))
+
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    writes = [i for i, (what, path) in enumerate(order) if what == "write" and Path(path).parent == folder]
+    assert writes, order
+    assert ("fsync", str(folder)) in order[: writes[0]], order
+

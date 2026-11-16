@@ -559,6 +559,14 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: destroyed at close
 - Written by: `src/knight/keystore.py` `create`, `src/knight/keystore.py` `create.install`
 
+### engagement-keys-set-aside
+
+- Where: `H/engagements/<engagement>.noindex/keys/root.wrapped.set-aside-<time> and writer.json.set-aside-<time>`
+- Holds: the key files a creation cut short left, moved aside under a dated name before a new key is made
+- Cap: fixed size
+- Lifetime: destroyed at close
+- Written by: `src/knight/keystore.py` `_set_aside`
+
 ### demo-keys
 
 - Where: `H/engagements/<engagement>.noindex/keys/ in the demo's temp home`

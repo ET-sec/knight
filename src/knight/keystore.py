@@ -35,7 +35,9 @@ custody (`unwrapped`).
 Making a key appends one `evidence_key` entry (`KEY`) to the engagement's audit chain with the public key's SHA-256,
 the card's SHA-256, the suite and the custody kind. `writer_card` refuses a card that does not match that entry, and
 `unwrapped` refuses a root whose derived public key does not, so a planted card or wrapped root is refused. A key is
-made once, under the chain's lock, and never for an engagement whose chain holds `engagement_closed`.
+made once, under the chain's lock, and never for an engagement whose chain holds `engagement_closed` or whose closed
+marker (audit.closed_path) is there, whatever its chain holds; `ensure` hands out no card for one either. Key files the
+chain does not name are never deleted or replaced: they are refused, or set aside when a creation cut short left them.
 
 While a root is unwrapped, the process's core size limit is set to 0 for the rest of its life (RLIMIT_CORE, hard
 limit included) and the root's bytes live in a bytearray that is zeroed after use. The limit stops a core file the
@@ -56,6 +58,7 @@ import json
 import os
 import resource
 import secrets
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -64,6 +67,7 @@ import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -74,7 +78,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from knight import audit, evidence, paths, records
+from knight import audit, evidence, paths, queuestore, records
 
 KEY = "evidence_key"
 CLOSED = audit.CLOSED
@@ -508,9 +512,158 @@ def _entries(engagement: str) -> list[dict[str, Any]]:
         return audit.entries(engagement)
     except audit.AuditError as exc:
         raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise KeystoreError(_unreadable(engagement, exc)) from exc
+
+
+def _unreadable(engagement: str, exc: Exception) -> str:
+    return (f"the audit chain of {engagement} cannot be read ({exc}); no key is read or made for it, and its key files "
+            "are kept as they are: restore the chain from a backup first")
+
+
+# What a key file a creation cut short left is renamed to: its name, this, and the time in UTC.
+SET_ASIDE = ".set-aside-"
+# How many names, the dated one and then -1, -2 and on, a move aside tries before it gives up.
+SET_ASIDE_TRIES = 1000
+
+
+def _chain_file(engagement: str) -> tuple[int, int, int] | None:
+    """The device, inode and size of the engagement's chain file, or None when there is none."""
+    try:
+        found = os.lstat(audit.chain_path(engagement))
+    except FileNotFoundError:
+        return None
+    except (OSError, audit.AuditError) as exc:
+        raise KeystoreError(_unreadable(engagement, exc)) from exc
+    return found.st_dev, found.st_ino, found.st_size
+
+
+def _left(engagement: str) -> list[str]:
+    """The names of the key files the engagement's keys folder holds, whatever they hold."""
+    folder = records.keys_dir(engagement)
+    return [name for name in (WRAPPED, CARD) if os.path.lexists(folder / name)]
+
+
+def _stored(engagement: str) -> Path | str | None:
+    """The first thing the engagement holds that was written under its key, or None when it holds nothing.
+
+    Every place: the store outside its keys folder (evidence, runs, osint records and raw replies, loot, plans, tool
+    keys), its reports folder (records.report_dir), and its rows in the queue (queuestore.queue_path), whose call
+    documents are sealed under its payload key. A place that cannot be read refuses, so the key files are kept."""
+    keys = records.keys_dir(engagement)
+    pending = [records.engagement_dir(engagement), records.report_dir(engagement)]
+    queue = queuestore.queue_path()
+    if os.path.lexists(queue):
+        try:
+            store = queuestore.SqliteQueue(queue)
+            try:
+                rows = store.rows(engagement)
+            finally:
+                store.close()
+        except (queuestore.QueueError, sqlite3.Error, OSError) as exc:
+            raise KeystoreError(f"the queue at {queue} cannot be read for rows of {engagement} ({exc}), so its key files "
+                                "are kept as they are") from exc
+        if rows:
+            return f"{len(rows)} queued call row(s) in {queue}"
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as found:
+                for item in found:
+                    path = Path(item.path)
+                    if path == keys:
+                        continue
+                    if not item.is_dir(follow_symlinks=False):
+                        return path
+                    pending.append(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise KeystoreError(f"the store of {engagement} cannot be read at {folder} ({exc}), so its key files are "
+                                "kept as they are") from exc
+    return None
+
+
+def _leftovers_refusal(engagement: str, entries: list[dict[str, Any]], chain: tuple[int, int, int] | None) -> str | None:
+    """Why key files on disk with no `evidence_key` entry are kept and no key is made; None when there are none, or
+    when they are what a creation cut short leaves.
+
+    A creation writes its files under the chain's lock, and the lock comes with the chain file, so a creation cut short
+    leaves an empty chain file: zero bytes, whatever a read of it gives. Only then, and only while the store holds
+    nothing sealed, are the files set aside."""
+    left = _left(engagement)
+    if not left:
+        return None
+    folder = records.keys_dir(engagement)
+    found = " and ".join(str(folder / name) for name in left)
+    abandon = (f"or, to abandon the engagement on purpose, run knight halt {engagement} --reason <why>, then knight "
+               f"engagement close {engagement}, and go on under a new engagement id")
+    if chain is None:
+        return (f"engagement {engagement} has no audit chain at {audit.chain_path(engagement)}, yet {found} are there: "
+                "its chain was removed or lost, or a power loss took a new chain's name, and whatever was sealed under "
+                "that key opens only with it. Knight kept the files as they are and made no key. Restore the chain "
+                f"from a backup, {abandon}")
+    if entries:
+        return (f"the audit chain of {engagement} names no evidence key, yet {found} are there: they are not what a "
+                "creation cut short leaves, and whatever was sealed under that key opens only with it. Knight kept the "
+                f"files as they are and made no key. Restore the chain that names the key from a backup, {abandon}")
+    if chain[2] != 0:
+        return (f"the audit chain of {engagement} at {audit.chain_path(engagement)} reads as no entries but is not zero "
+                f"bytes ({chain[2]}), yet {found} are there: only a chain file of zero bytes is what a creation cut short "
+                f"leaves. Knight kept the files as they are and made no key. Restore the chain from a backup, {abandon}")
+    stored = _stored(engagement)
+    if stored is not None:
+        return (f"the store of {engagement} holds {stored}, sealed under the key in {found}, which its empty audit chain "
+                "does not name, and only that key opens it. Knight kept the files as they are and made no key. Restore "
+                f"the chain from a backup, {abandon}")
+    return None
+
+
+def _set_aside(folder: Path, names: list[str]) -> list[str]:
+    """Move each key file in `names` to a dated name no file holds. Nothing is deleted or written over.
+
+    The move is a hard link to the new name, which fails on a name a file already holds, so a name taken between any
+    look and the move is never replaced; the next name is tried. Only once the link stands is the old name removed. A
+    move cut short between the two leaves the file under both names, and the next creation sets it aside again. Runs
+    in `create`'s install, under the chain's lock, and raises OSError when no link can be made."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    moved = []
+    for name in names:
+        for n in range(SET_ASIDE_TRIES):
+            target = folder / f"{name}{SET_ASIDE}{stamp}{f'-{n}' if n else ''}"
+            try:
+                os.link(folder / name, target, follow_symlinks=False)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError(f"no free name to set {folder / name} aside under after {SET_ASIDE_TRIES} tries")
+        os.unlink(folder / name)
+        moved.append(target.name)
+    paths.fsync_dir(folder)
+    return moved
+
+
+def _marker_refusal(engagement: str) -> str | None:
+    """Why no key is made or read for an engagement whose closed marker (audit.closed_path) is there; None when it is not.
+
+    Read before the chain and whatever the chain holds: a closed engagement whose chain was removed still reads closed.
+    A marker that cannot be looked at for any reason but its absence counts as there."""
+    path = audit.closed_path(engagement)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    return (f"engagement {engagement} is closed ({path}): a closed engagement gets no new key and none is read for it, "
+            "whatever its audit chain holds, and reopening it needs a new engagement id")
 
 
 def _refusal(entries: list[dict[str, Any]], engagement: str) -> str | None:
+    marked = _marker_refusal(engagement)
+    if marked:
+        return marked
     kinds = {entry.get("kind") for entry in entries}
     if CLOSED in kinds:
         return (f"engagement {engagement} is closed; a closed engagement gets no new key, and reopening it needs a "
@@ -602,7 +755,10 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
 
     `scope` is the engagement's verified scope, read for its authorization mode. Refused when the custody kind
     cannot destroy, when it is file custody and the scope is letter mode, and when the chain already names a key or
-    the engagement is closed. Files a creation cut short left, which the chain never named, are replaced.
+    the engagement is closed. Key files the chain does not name are kept and refused (`_leftovers_refusal`), unless
+    a creation cut short left them: an empty chain file and nothing in the store. Those are moved to a dated
+    name no file holds (`_set_aside`), never deleted or written over, and the `evidence_key` entry names them under
+    `set_aside`.
     `carried` holds the token key and loot handle key an engagement kept before its evidence was sealed, by the use
     USES names (`tokens`, `loot-handles`); the card holds them in place of the ones the root derives, so tokens and
     handles made before keep linking, and the `evidence_key` entry names which were carried.
@@ -621,7 +777,9 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
     carried = dict(carried or {})
     if not set(carried) <= {"tokens", "loot-handles"} or any(len(key) != USES[use] for use, key in carried.items()):
         raise KeystoreError("only a 32-byte token key and loot handle key can be carried into a writer card")
-    why = _refusal(_entries(engagement), engagement)
+    entries = _entries(engagement)
+    chain = _chain_file(engagement)
+    why = _refusal(entries, engagement) or _leftovers_refusal(engagement, entries, chain)
     if why:
         raise KeystoreError(why)
     root = bytearray(secrets.token_bytes(ROOT_BYTES))
@@ -645,12 +803,20 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
 
     def install(entries: list[dict[str, Any]]) -> str | None:
         # Under the chain's lock: nothing can anchor another key between this check and the entry.
-        refused = _refusal(entries, engagement)
+        # A chain file other than the one read before the lock counts as none: this append may have just made it.
+        # The same file is judged by its size now.
+        now = _chain_file(engagement)
+        same = now is not None and chain is not None and now[:2] == chain[:2]
+        refused = _refusal(entries, engagement) or _leftovers_refusal(engagement, entries, now if same else None)
         if refused:
             return refused
         folder = paths.private_dir(records.keys_dir(engagement))
-        for name in (WRAPPED, CARD):
-            (folder / name).unlink(missing_ok=True)
+        left = _left(engagement)
+        if left:
+            try:
+                data["set_aside"] = _set_aside(folder, left)
+            except OSError as exc:
+                return f"the key files a creation of {engagement} cut short left could not be set aside ({exc})"
         paths.write_private(folder / WRAPPED, wrapped)
         paths.write_private(folder / CARD, card.encode())
         return None
@@ -730,7 +896,12 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     scope. A chain lock that runs out raises audit.LockTimeout.
     """
     _check_id(engagement)
-    why = scope_refusal(engagement, scope)
+    try:
+        why = scope_refusal(engagement, scope) or _marker_refusal(engagement)
+    except audit.AuditError as exc:
+        # audit.closed_path refuses an id that differs only by case from an existing one, as audit.entries does below:
+        # the same KeystoreError, so a caller that catches it alone (run.py, osint.py, callback.py) still does.
+        raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
     if why:
         raise KeystoreError(why)
     try:
@@ -740,6 +911,8 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
         raise
     except audit.AuditError as exc:
         raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise KeystoreError(_unreadable(engagement, exc)) from exc
     # Before the key: a migration cut short after making it leaves records still unsealed.
     if records.unmigrated(entries, engagement):
         raise KeystoreError(records.migrate_refusal(engagement))

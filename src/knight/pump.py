@@ -345,8 +345,19 @@ class Pump:
     def _unwritten(self, engagement: str, why: str) -> None:
         """The scheduler could not record a decision of `engagement`'s: hold it and say so. Called under the
         scheduler's lock, which already holds the engagement, so this never calls the scheduler; a hold it places is
-        noted, and its event logged once the scheduler's call has returned (`_log_unwritten`)."""
+        noted, and its event logged once the scheduler's call has returned (`_log_unwritten`).
+
+        When the engagement's halt or close is on disk the hold is `halted`, with the halt's words, and no
+        `sched_unwritten` event: the halt or the close is why the record was refused, and continue must not be offered
+        for an engagement that is closed."""
         placed = self.holds.reason(engagement) is None
+        if placed and self._halt_on_disk(engagement):
+            # The record was refused because of the halt or the close: the closed marker refuses every entry
+            # (audit.not_closed), and it can land before `held` next reads the halt. It is held as `held` holds it.
+            self.holds.hold(engagement, HALTED)
+            self._warn(f"{why}; engagement {engagement} is halted or closed; it is held, its calls not started stay "
+                       "queued, and knight continue takes it up once the halt is lifted")
+            return
         if placed:
             self.holds.hold(engagement, SCHED_UNWRITTEN)
         self._warn(f"{why}; engagement {engagement} is held ({SCHED_UNWRITTEN}), its calls stay queued, and knight "
@@ -354,6 +365,15 @@ class Pump:
         if placed:
             with self._logging:
                 self._unlogged.append(engagement)
+
+    @staticmethod
+    def _halt_on_disk(engagement: str) -> bool:
+        """Whether the engagement's halt file or closed marker is on disk (audit.halted). A halt that cannot be read
+        counts as none here: the record that was not written is then what holds the engagement."""
+        try:
+            return audit.halted(engagement)
+        except Exception:  # noqa: BLE001 - `_unwritten` runs under the scheduler's lock and raises nothing
+            return False
 
     def _log_unwritten(self) -> None:
         """Log the engagement_held event of each sched_unwritten hold `_unwritten` noted, outside the scheduler's

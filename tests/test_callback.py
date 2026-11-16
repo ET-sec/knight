@@ -93,6 +93,21 @@ def test_a_callback_record_is_signed_and_chained(tmp_path):
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": entry["seq"], "at": FIELDS["when"]}
 
 
+def test_a_callback_for_an_id_that_differs_only_by_case_is_refused_as_a_callback_error(tmp_path):
+    # The same through a caller. Failed before its fix: keystore.ensure raised a bare audit.AuditError
+    # for an id that differs only by case from an existing engagement's, and callback.record catches KeystoreError
+    # alone, so the command ended in a traceback. Of the three callers that catch KeystoreError alone, this is the
+    # one the new error reached: run.execute stops at audit.halted and osint.execute at its first chain write, each
+    # before the writer card, and each raises that AuditError itself, on main too (traced 2026-11-16).
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    record(key, pub, verified)
+    before = audit.chain_path("eng-1").read_bytes()
+    with pytest.raises(callback.CallbackError, match="it cannot be used: the audit chain of ENG-1 does not verify: engagement id 'ENG-1' differs only by case"):
+        callback.record("ENG-1", "op", key, pub, verified_scope={**verified, "engagement": "ENG-1"}, fields=FIELDS)
+    assert audit.chain_path("eng-1").read_bytes() == before
+
+
 def test_the_entry_holds_the_signer_and_never_the_assertion(tmp_path):
     owner = SoftAuthenticator()
     path, key, pub = signed(tmp_path, letter(), owner)

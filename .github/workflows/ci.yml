@@ -103,6 +103,7 @@ jobs:
           tests/test_images.py
           tests/test_intake.py
           tests/test_keystore.py
+          tests/test_keystore_closed.py
           tests/test_lab.py
           tests/test_limitations.py
           tests/test_m3_exit.py

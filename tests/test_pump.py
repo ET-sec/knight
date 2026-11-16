@@ -1194,6 +1194,51 @@ def test_a_close_while_its_submission_runs_ends_the_batch_so_another_engagements
         assert daemon.commit.counts(ENG)["queued"] == 3 and daemon.holds.reason(ENG) == pump.HALTED
 
 
+def test_a_close_that_lands_after_a_halt_and_before_the_pumps_next_halt_read_holds_the_engagement_halted(monkeypatch, signed):
+    """E2's finisher round. A halt, then the closed marker, both while the first call runs, so neither is read by the
+    pump before the scheduler next records a start. From E2 on the closed marker refuses that record (audit.not_closed),
+    and the pump held the engagement `sched_unwritten`, an infrastructure hold that says knight continue takes it up
+    again, which is wrong for an engagement that is halted and closed. It is held `halted`, by the halt and close on
+    disk, and no call of it starts. Failed before its fix."""
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(4), workers=1)
+        wait_for(lambda: starts.count == 1, what="the first call")
+        _halt(ENG)
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        marker.write_text("closed\n")
+        starts.release.set()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
+        wait_for(lambda: daemon.holds.reason(ENG) is not None, what="the engagement to be held")
+        assert daemon.holds.reason(ENG) == pump.HALTED
+        assert daemon.commit.counts(ENG)["queued"] == 3 and starts.count == 1
+
+
+def test_knight_continue_is_refused_for_an_engagement_held_after_its_closed_marker_refused_a_record(monkeypatch, signed):
+    """E2's finisher round, the dispatcher's test. The closed marker lands while the batch runs, the scheduler's next
+    record is refused, and the engagement is held. knight continue is refused, since the engagement is closed, and it
+    starts nothing: the hold stays `halted` and its three calls stay queued. The refusal held before the fix too, so the
+    old hold's words, "knight continue takes it up again", could never have reopened a closed engagement; the hold's
+    reason is what failed before the fix."""
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(4), workers=1)
+        wait_for(lambda: starts.count == 1, what="the first call")
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        marker.write_text("closed\n")
+        starts.release.set()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
+        wait_for(lambda: daemon.holds.reason(ENG) is not None, what="the engagement to be held")
+        (refused,) = _operator("continue", presence="terminal")["refused"]
+        assert refused["reason_code"] == "halted" and "continue never lifts a halt" in refused["reason"]
+        # Nothing moved: no call of it started, and it is still held.
+        time.sleep(0.5)
+        assert starts.count == 1 and daemon.commit.counts(ENG)["queued"] == 3
+        assert daemon.holds.reason(ENG) == pump.HALTED
+
+
 # --- Every admitted submission runs at once under one scheduler -------------------------------------------
 # Each failed before the change: the pump ran one submission at a time, a call whose target's slot was busy held a
 # worker, and knightd had no scheduler.
