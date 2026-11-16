@@ -35,6 +35,26 @@ scan() {
 
 zero() { case "$1" in *[!0]*) return 1 ;; *) return 0 ;; esac; }
 
+# scan_message WHERE OBJECT: scans an annotated tag's own message, which the commit scan does not see.
+scan_message() {
+  local where="$1" obj="$2" out rc=0
+  # Only the message, not the tag's header lines (the tagger name and address), as a commit's author is not scanned.
+  out="$(git cat-file tag "$obj" </dev/null | sed '1,/^$/d' | gitleaks stdin --redact --no-banner --log-level error --exit-code "$LEAK" --config "$CONFIG" 2>&1)" || rc=$?
+  if [ "$rc" -eq "$LEAK" ]; then
+    echo "pre-push: BLOCKED, secret or personal data in the tag message; rewrite the tag before pushing"
+    echo "pre-push: the leak is in the tag $where"
+    exit 1
+  fi
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    echo "pre-push: BLOCKED, the secret scanner failed (exit $rc) on the tag $where; nothing was pushed"; exit 1
+  fi
+}
+
+# The commits the remote being pushed to already holds are left out, by its NAME (git passes the remote as $1); a bare
+# address, which is not a configured remote, leaves nothing out, so its whole reachable history is scanned. A commit
+# only ANOTHER remote holds is not left out, so a key block pushed to a new remote is still scanned.
+if git remote get-url "${1:-}" >/dev/null 2>&1; then pushed_excl=(--not "--remotes=${1:-}"); else pushed_excl=(); fi
+
 # git hands the hook one line per ref the push updates: local ref, local hash, remote ref, remote hash.
 lines=""
 [ -t 0 ] || lines="$(cat)"
@@ -49,12 +69,23 @@ count=0
   where="$local_ref pushes to $remote_ref"
   commit="$(git rev-parse -q --verify "$local_hash^{commit}" </dev/null)" || {
     echo "pre-push: BLOCKED, $where an object that is not a commit this clone holds, which the hook cannot scan"; exit 1; }
+  # An annotated tag carries its own message, which the commit scan does not see, and a tag can point to another tag;
+  # walk the chain and scan each tag's message.
+  obj="$local_hash"
+  while [ "$(git cat-file -t "$obj" </dev/null 2>/dev/null)" = tag ]; do
+    scan_message "$where" "$obj"
+    # Only the header's first line: a message line that begins with "object " must not be read as the pointed object.
+    obj="$(git cat-file tag "$obj" </dev/null | sed -n '1s/^object //p')"
+  done
+  # Fail closed: the walk must end at the commit the hook resolved, or an object it could not type hid a tag.
+  [ "$obj" = "$commit" ] || { echo "pre-push: BLOCKED, $where a tag chain the hook could not walk to its commit"; exit 1; }
   if ! zero "$remote_hash" && base="$(git rev-parse -q --verify "$remote_hash^{commit}" </dev/null)"; then
     # An update: the commits after the one the remote holds at that ref.
     scan "$where" "$commit" --not "$base"
   else
-    # A new ref, or a forced update over a commit this clone has never seen: everything no remote-tracking ref holds.
-    scan "$where" "$commit" --not --remotes
+    # A new ref, or a forced update over a commit this clone has never seen: the commits the remote being pushed to
+    # does not already hold (another remote's copy does not exclude them).
+    scan "$where" "$commit" ${pushed_excl[@]+"${pushed_excl[@]}"}
   fi
 done <<<"$lines"
 
@@ -62,5 +93,5 @@ done <<<"$lines"
 # before it read the lines, and says so, so a call with no lines is never weaker than that scan and never silent.
 if [ "$count" -eq 0 ]; then
   echo "pre-push: git named no refs to push; scanned the unpushed commits on every local branch instead"
-  scan "on local branches" --branches --not --remotes
+  scan "on local branches" --branches ${pushed_excl[@]+"${pushed_excl[@]}"}
 fi

@@ -609,14 +609,19 @@ LEAK_BLOCKED = "pre-push: BLOCKED, secret or personal data in unpushed history"
 SCANNER_BLOCKED = "pre-push: BLOCKED, the secret scanner failed"
 NO_REFS = "pre-push: git named no refs to push"
 STAND_IN = r"""#!/bin/sh
-# Stands in for gitleaks: reads the commits git log names with the hook's log options, split on spaces as gitleaks
-# splits them, and finds the public rule's pattern. As gitleaks does, it finds no leak in a range git cannot read.
+# Stands in for gitleaks: for `git --log-opts=...` it reads the commits git log names with the hook's options, split on
+# spaces as gitleaks splits them; for `stdin` it reads its own stdin. It finds the public rule's pattern. As gitleaks
+# does, it finds no leak in a range git cannot read.
 code=1 opts= prev= src=
 for a in "$@"; do
   [ "$prev" = --exit-code ] && code=$a
   case $a in --log-opts=*) opts=${a#--log-opts=} ;; esac
   prev=$a src=$a
 done
+if [ "${1:-}" = stdin ]; then
+  grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
+  exit 0
+fi
 git -C "$src" log -p -U0 $opts 2>/dev/null | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
 exit 0
 """
@@ -637,6 +642,9 @@ class Pushes:
 
     def run(self, *specs: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "push", "-q", "origin", *specs], cwd=self.tree, env=self.repo.env, capture_output=True, text=True, check=False)
+
+    def run_to(self, remote: str, *specs: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "push", "-q", remote, *specs], cwd=self.tree, env=self.repo.env, capture_output=True, text=True, check=False)
 
     def commit(self, text: str, where: Path | None = None) -> str:
         """Commits one new file holding `text` where HEAD is, through the commit-msg hook under test; returns the commit."""
@@ -963,3 +971,104 @@ def test_the_pre_commit_blocks_a_commit_when_the_repo_checker_fails(repo):
     assert result.returncode != 0, result.stdout + result.stderr
     assert "error: planted check_repo failure" in result.stdout + result.stderr
     assert opa_log.read_text() == "", "the hook ran the policy gate after the repo checker failed"
+def test_pre_push_blocks_a_leak_in_an_annotated_tag_message(pushes):
+    # An annotated tag carries its own message, which the commit scan does not see; before, a key block in the message
+    # went out. Both scanners scan the message now. The commit is clean, so only the message blocks.
+    commit = pushes.commit(CLEAN)
+    pushes.repo.git(pushes.tree, "tag", "-a", "-m", f"release {LEAK}", "v9", commit)
+    before = pushes.refs()
+    pushed = pushes.run("refs/tags/v9")
+    assert_blocked(pushed, "secret or personal data in the tag message")
+    assert pushes.refs() == before
+
+
+def test_pre_push_scans_a_commit_only_another_remote_holds_pushed_to_a_new_remote(pushes):
+    # A commit a DIFFERENT remote already holds is still scanned when pushed to a new remote. Before, the hook left out
+    # the commits ANY remote held (--not --remotes), so a key block origin held went out to a second remote unscanned.
+    other = pushes.elsewhere()
+    leak = pushes.commit(LEAK, where=other)
+    pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/leaky")
+    pushes.repo.git(pushes.tree, "fetch", "-q", "origin")
+    backup = pushes.repo.base / "backup.git"
+    pushes.repo.git(pushes.repo.base, "init", "-q", "--bare", str(backup))
+    pushes.repo.git(pushes.tree, "remote", "add", "backup", str(backup))
+    pushed = pushes.run_to("backup", f"{leak}:refs/heads/newref")
+    assert_blocked(pushed, LEAK_BLOCKED)
+    assert pushes.repo.git(backup, "branch", "--list") == ""
+
+def test_pre_push_blocks_a_leak_in_the_message_of_an_inner_tag_of_a_chain(pushes):
+    # A tag can point to another tag. The inner tag's message is scanned by walking the chain; before, only the outer
+    # one was. The outer tag's message and the commit are clean.
+    commit = pushes.commit(CLEAN)
+    pushes.repo.git(pushes.tree, "tag", "-a", "-m", f"inner {LEAK}", "inner", commit)
+    inner = pushes.repo.git(pushes.tree, "rev-parse", "inner").strip()
+    pushes.repo.git(pushes.tree, "tag", "-a", "-m", "outer clean", "outer", inner)
+    before = pushes.refs()
+    pushed = pushes.run("refs/tags/outer")
+    assert_blocked(pushed, "secret or personal data in the tag message")
+    assert pushes.refs() == before
+
+
+def test_pre_push_with_no_remote_argument_does_not_crash_on_an_unbound_variable(repo):
+    # Run directly with no arguments. Before, the per-remote exclusion's `git remote get-url "$1"` stopped on an unbound
+    # variable under set -u; now it falls back to no exclusion and the no-refs scan runs.
+    repo.remote()
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    result = subprocess.run([str(HOOKS / "pre-push")], cwd=repo.linked, env=repo.env, input="", capture_output=True, text=True, check=False)
+    assert "unbound variable" not in result.stdout + result.stderr, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+
+def test_pre_push_scans_everything_when_the_remote_is_a_bare_address(pushes):
+    # "A bare address leaves nothing out": pushing to a URL that is not a configured remote scans the whole reachable
+    # history, so a leak another remote already holds is still caught. The mutant that excludes all remotes for a bare
+    # address let it through.
+    other = pushes.elsewhere()
+    leak = pushes.commit(LEAK, where=other)
+    pushes.repo.git(other, "push", "-q", "origin", "HEAD:refs/heads/leaky")
+    pushes.repo.git(pushes.tree, "fetch", "-q", "origin")
+    backup = pushes.repo.base / "backup.git"
+    pushes.repo.git(pushes.repo.base, "init", "-q", "--bare", str(backup))
+    pushed = pushes.run_to(str(backup), f"{leak}:refs/heads/newref")
+    assert_blocked(pushed, LEAK_BLOCKED)
+    assert pushes.repo.git(backup, "branch", "--list") == ""
+
+
+def test_pre_push_blocks_when_the_tag_message_scanner_fails(repo):
+    # scan_message blocks when the scanner FAILS on a tag message, not only when it finds a leak. A gitleaks that errors
+    # on stdin (the tag-message scan) but not on git (the commit scan) must still block.
+    bin_dir = repo.base / "failing tag scanner"
+    bin_dir.mkdir()
+    put(bin_dir, "gitleaks", '#!/bin/sh\n[ "$1" = stdin ] && exit 1\nexit 0\n').chmod(0o755)
+    repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    remote = repo.remote()
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    commit = repo.git(repo.linked, "rev-parse", "HEAD").strip()
+    repo.git(repo.linked, "tag", "-a", "-m", "release", "v1", commit)
+    pushed = repo.push(repo.linked, "refs/tags/v1")
+    assert pushed.returncode != 0, pushed.stdout + pushed.stderr
+    assert "the secret scanner failed" in pushed.stdout + pushed.stderr
+    assert repo.git(remote, "branch", "--list") == ""
+
+
+def test_pre_push_walks_a_tag_chain_whose_outer_message_begins_with_object(pushes):
+    # An outer tag whose MESSAGE has a line beginning with "object " must not hide the inner tag: the walk reads only
+    # the header's first line for the pointed object. The inner tag's message holds the leak.
+    commit = pushes.commit(CLEAN)
+    pushes.repo.git(pushes.tree, "tag", "-a", "-m", f"inner {LEAK}", "inner", commit)
+    inner = pushes.repo.git(pushes.tree, "rev-parse", "inner").strip()
+    pushes.repo.git(pushes.tree, "tag", "-a", "-m", "release notes\nobject storage was renamed this release", "outer", inner)
+    before = pushes.refs()
+    pushed = pushes.run("refs/tags/outer")
+    assert_blocked(pushed, "secret or personal data in the tag message")
+    assert pushes.refs() == before
+
+
+def test_pre_push_scans_only_the_tag_message_not_its_tagger_header(pushes):
+    # Only the tag MESSAGE is scanned, not the header's tagger line, as a commit's author is not scanned. A tag whose
+    # tagger address would match the rule but whose message is clean is not blocked.
+    commit = pushes.commit(CLEAN)
+    env = {**pushes.repo.env, "GIT_COMMITTER_EMAIL": f"{LEAK}@example.test", "GIT_COMMITTER_NAME": "Tagger"}
+    subprocess.run(["git", "tag", "-a", "-m", "release clean", "v1", commit], cwd=pushes.tree, env=env, check=True)
+    pushed = pushes.run("refs/tags/v1")
+    assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+    assert "refs/tags/v1" in pushes.refs()
