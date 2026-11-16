@@ -4981,6 +4981,52 @@ def test_knight_osint_run_says_when_the_gate_was_down_at_a_decoy_lookup(signed, 
 
 
 @needs_opa
+@pytest.mark.parametrize("ends", ["done", "failed"])
+def test_knight_osint_run_prints_a_lookup_that_was_not_refused_with_no_down_line(signed, box, monkeypatch, capsys, ends):
+    # D3's osint.py mutation pass at a0a401d3, survivor osint.py:317 (the Result's gate_no_answer field deleted):
+    # knight osint run reads the field on every result, and only a refusal sets it, so a lookup that ended done, or
+    # failed after its fetch, would raise instead of printing. The stand-in resolver reaches the real execute through
+    # the module attribute cli calls.
+    if ends == "done":
+        box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    else:
+        box.outputs = [b"not json\n"]
+    execute = osint.execute
+    monkeypatch.setattr(osint, "execute", lambda c, s, **kw: execute(c, s, resolver=lambda host: PUBLIC, sleep=box.sleeps.append, **kw))
+    path, public = signed
+    argv = ["osint", "run", "--scope", str(path), "--pub", str(public), "--run-id", "r1", "--source", "crtsh", "--kind", "domain", "--subject", "example.com"]
+    code = cli.main(argv)
+    out = capsys.readouterr().out
+    assert out.startswith(f"{ends}\n"), out
+    assert gate.DOWN_LINE not in out
+    assert len(box.cmds) == 1 and entries(osint.QUERY)[-1]["status"] == ends
+    assert (code == 0) is (ends == "done")
+
+
+@pytest.mark.parametrize("ask", ["first", "second"])
+def test_a_lookup_that_is_no_decoy_on_a_down_gate_is_not_counted_against_its_target(signed, box, monkeypatch, ask):
+    # D3's osint.py mutation pass at a0a401d3, survivor osint.py:1310 (the return in refuse_gate's failure_class
+    # branch deleted): a lookup that is no decoy, refused because the gate is down at its first ask or its second,
+    # would fall through to the gate's ordinary refusal, classed target_caused and counted as the gate's. It stays
+    # infra_transient, not the gate's refusal, and stops no lane.
+    down = gate.Decision(False, ["x" + gate.DOWN], failure_class="infra_transient")
+    asks: list[dict] = []
+
+    def ask_gate(c, s):
+        asks.append(c)
+        return down if ask == "first" or "destination_address" in c else gate.Decision(True, [])
+
+    monkeypatch.setattr(osint.gate, "ask", ask_gate)
+    result = go(box, call(), verified(signed))
+    assert len(asks) == (1 if ask == "first" else 2)
+    assert (result.status, result.failure_class, result.gate_refused, result.stop_lane) == ("refused", "infra_transient", False, False)
+    assert result.failure_class != "target_caused" and result.reasons == down.reasons
+    q = entries(osint.QUERY)[-1]
+    assert (q["status"], q["failure_class"], q.get("decoy")) == ("refused", "infra_transient", None)
+    assert box.cmds == []
+
+
+@needs_opa
 @pytest.mark.parametrize("ask", ["first", "second"])
 def test_an_osint_decoy_the_gate_gives_no_answer_about_stops_its_lane_as_an_answered_one_does(signed, box, monkeypatch, ask):
     # Fail-open D3 in the OSINT lane: with no answer at the first ask, about a decoy subject, or at the second, about a
