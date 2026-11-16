@@ -63,6 +63,7 @@ images the count is a lower bound.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import io
@@ -77,7 +78,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -403,19 +404,106 @@ def _no_token_env() -> dict:
     return {k: v for k, v in os.environ.items() if "TOKEN" not in k.upper()}
 
 
-def grype_scan(target: str, grype: str) -> list[dict]:
+# Knight's own Grype config, written whole for every Grype run and named on its command line with -c, so no config file
+# Grype would find by itself (in its working folder, its HOME or its XDG config folder) decides what a scan reports.
+# An ignore list, if one is ever wanted, goes here and is reviewed like code. The database lives in the scanner home's
+# db folder, and Grype's own age refusal is off: Knight judges the database's age from the record
+# (src/knight/images.py stale_reason), so a machine kept offline still scans and its record says how old it is. The
+# key names are from Grype's documentation; the acceptance run on the pinned binary checks them.
+GRYPE_CONFIG = """check-for-app-update: false
+only-fixed: true
+ignore: []
+db:
+  cache-dir: {db}
+  auto-update: true
+  require-update-check: false
+  validate-age: false
+"""
+
+
+# Grype's environment is built from nothing (grype_env): a fixed PATH, and HOME, the XDG folders and TMPDIR inside the
+# run's own folder. These are the only names it takes from the caller, each when set. A proxy name lets the database
+# download and its update check out on a network that only goes out through a proxy; through TLS it can make that
+# download fail, and the scan then runs on the cached database, whose date the record names. A certificate name lets a
+# network that inspects TLS reach the database listing, so a caller who sets one chooses which certificate authority
+# vouches for the database download, and with it the database (LIMITATIONS.md).
+GRYPE_PASSED = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE",
+                "SSL_CERT_DIR")
+# Passed only for a docker: target, which the daily scan builds and scans by tag: they name the daemon that holds it.
+# knight tools scan hands Grype an archive Knight's own daemon saved (src/knight/imagescan.py), so it gets none of them.
+GRYPE_DOCKER = ("DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+# Grype is one static binary that reads docker-archive: and registry: sources itself; the fixed PATH only decides
+# which Docker credential helper it could find, and with HOME moved no Docker config names one.
+GRYPE_PATH = "/usr/bin:/bin"
+
+
+def grype_env(run: Path, target: str) -> dict[str, str]:
+    """Grype's whole environment for one run in the folder `run`, built from GRYPE_PATH, the folders under `run`, and
+    the caller's value of each GRYPE_PASSED name (and GRYPE_DOCKER name, for a docker: target) that is set. Nothing
+    else of the caller's reaches it: no GRYPE_ or SYFT_ setting, no GODEBUG, no loader variable, no token."""
+    own = run / "home"
+    env = {"PATH": GRYPE_PATH, "HOME": str(own), "XDG_CONFIG_HOME": str(own / ".config"),
+           "XDG_CACHE_HOME": str(own / ".cache"), "XDG_DATA_HOME": str(own / ".local" / "share"),
+           "XDG_STATE_HOME": str(own / ".local" / "state"), "TMPDIR": str(run / "tmp")}
+    passed = GRYPE_PASSED + (GRYPE_DOCKER if target.startswith("docker:") else ())
+    return env | {name: os.environ[name] for name in passed if name in os.environ}
+
+
+def grype_config(db: Path) -> str:
+    """GRYPE_CONFIG for the database folder `db`, quoted as a YAML string."""
+    return GRYPE_CONFIG.format(db=json.dumps(str(db)))
+
+
+@contextlib.contextmanager
+def scanner_home(home: Path | None) -> Iterator[Path]:
+    """`home`, made owner-only when it is missing, or with None a temporary one that lasts as long as the block.
+
+    The home keeps one thing from run to run: Grype's database, in its db folder. Everything else a run sees is made
+    fresh for that run (_grype_run)."""
+    if home is not None:
+        home = Path(home)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        yield home
+        return
+    with tempfile.TemporaryDirectory(prefix="knight-grype-") as tmp:
+        yield Path(tmp)
+
+
+def _grype_run(grype: str, args: list[str], *, home: Path, timeout: int) -> subprocess.CompletedProcess:
+    """Run Grype once in a folder made for this run alone, with the environment grype_env builds: an empty working
+    folder, a HOME and XDG folders with nothing in them, its own TMPDIR, and Knight's config, written whole, owner-only and with no link followed, named with -c
+    right after the target or subcommand. The run folder is new, so each folder in it is empty by proof: a mkdir or
+    the config's exclusive create that finds something already there raises OSError, and Grype never starts."""
+    db = home / "db"
+    db.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=home) as made:
+        run = Path(made)
+        work, own, tmp = run / "work", run / "home", run / "tmp"
+        for folder in (work, own, tmp):
+            folder.mkdir(mode=0o700)
+        config = run / "config.yaml"
+        fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(grype_config(db))
+        cmd = [grype, *args[:1], "-c", str(config), *args[1:]]
+        return subprocess.run(cmd, capture_output=True, text=True, env=grype_env(run, args[0]), timeout=timeout, cwd=work,
+                              check=False)
+
+
+def grype_scan(target: str, grype: str, *, home: Path | None = None) -> list[dict]:
     """Critical and High matches with a fix in one image, one entry per vulnerability id."""
-    cmd = [grype, target, "--only-fixed", "-o", "json", "-q"]
+    args = [target, "--only-fixed", "-o", "json", "-q"]
     if target.startswith("registry:"):
-        cmd[2:2] = ["--platform", "/".join(PLATFORM)]
-    run = subprocess.run(cmd, capture_output=True, text=True, env=_no_token_env(), timeout=SCAN_TIMEOUT, check=False)
+        args[1:1] = ["--platform", "/".join(PLATFORM)]
+    with scanner_home(home) as at:
+        run = _grype_run(grype, args, home=at, timeout=SCAN_TIMEOUT)
     if run.returncode != 0:
         raise RuntimeError(f"grype exited {run.returncode}: {run.stderr.strip()[-300:]}")
     return fixable(json.loads(run.stdout))
 
 
-def _grype_json(grype: str, *args: str) -> dict:
-    run = subprocess.run([grype, *args, "-o", "json"], capture_output=True, text=True, env=_no_token_env(), timeout=TIMEOUT, check=False)
+def _grype_json(grype: str, *args: str, home: Path) -> dict:
+    run = _grype_run(grype, [*args, "-o", "json"], home=home, timeout=TIMEOUT)
     if run.returncode != 0:
         raise RuntimeError(f"grype {' '.join(args)} exited {run.returncode}: {run.stderr.strip()[-300:]}")
     out = json.loads(run.stdout)
@@ -424,17 +512,26 @@ def _grype_json(grype: str, *args: str) -> dict:
     return out
 
 
-def local_record(target: str, image_id: str, grype: str, now: dt.datetime | None = None) -> dict:
+def local_record(target: str, image_id: str, grype: str, now: dt.datetime | None = None, *,
+                 home: Path | None = None) -> dict:
     """What `knight tools scan` keeps for one image: its id, when it was scanned, the Grype version and the date of
-    the vulnerability database it used, and the same fixable Critical and High rows the daily scan reports."""
+    the vulnerability database it used, and the same fixable Critical and High rows the daily scan reports.
+
+    A database date Grype does not give, or a `db status` that fails, leaves `db_built` None: the findings are kept,
+    never dropped, and Knight reads the record as "database age unknown", stale until a rescan (images.stale_reason).
+    """
     when = now or dt.datetime.now(dt.UTC)
-    findings = grype_scan(target, grype)
-    version = _grype_json(grype, "version").get("version")
-    built = _grype_json(grype, "db", "status").get("built")
-    if not isinstance(version, str) or not version:
-        raise ValueError("grype version named no version")
+    with scanner_home(home) as at:
+        findings = grype_scan(target, grype, home=at)
+        version = _grype_json(grype, "version", home=at).get("version")
+        if not isinstance(version, str) or not version:
+            raise ValueError("grype version named no version")
+        try:
+            built = _grype_json(grype, "db", "status", home=at).get("built")
+        except (RuntimeError, ValueError):
+            built = None
     if not isinstance(built, str) or not built:
-        raise ValueError("grype db status named no database build date")
+        built = None
     return {"image_id": image_id, "scanned": when.isoformat(), "grype_version": version, "db_built": built, "findings": findings}
 
 
@@ -601,12 +698,20 @@ def lookups(today: dt.date) -> dict:
             + [f"{p.file}:{p.line}: apk add {p.ref} is {p.problem}" for p in apk if p.problem]}
 
 
-def scan_rows(report: dict, grype: str | None, docker: str = "docker", budget: float = SCAN_BUDGET) -> dict:
+def scan_rows(report: dict, grype: str | None, docker: str = "docker", budget: float = SCAN_BUDGET, *,
+              home: Path | None = None) -> dict:
     """Build each folder and scan it, and scan each image that runs as it is. Fills `advisories` and `scanned`.
 
-    A row starts only when its worst case still fits in `budget` seconds; each row past that is an error."""
+    A row starts only when its worst case still fits in `budget` seconds; each row past that is an error. Every scan
+    of the run shares one scanner home (scanner_home), a temporary one when `home` is None, so the database is
+    fetched once per run."""
     if not grype:
         return report  # every row that needed a scan is reported as not scanned by completeness()
+    with scanner_home(home) as at:
+        return _scan_rows(report, grype, docker, budget, at)
+
+
+def _scan_rows(report: dict, grype: str, docker: str, budget: float, home: Path) -> dict:
     deadline = time.monotonic() + budget
     for row in report["rows"]:
         target = row.get("target")
@@ -630,7 +735,7 @@ def scan_rows(report: dict, grype: str | None, docker: str = "docker", budget: f
                     report["errors"].append(f"{row['ref']}: build failed: {exc}")
                     continue
                 target = f"docker:{tag}"
-            row["advisories"] = grype_scan(target, grype)
+            row["advisories"] = grype_scan(target, grype, home=home)
             row["scanned"] = True
         except Exception as exc:  # noqa: BLE001
             report["errors"].append(f"{row['ref']}: scan failed: {exc}")
@@ -660,8 +765,8 @@ def finish(report: dict, out: Path) -> dict:
     return report
 
 
-def check(out: Path, grype: str | None, today: dt.date, docker: str = "docker") -> dict:
-    return finish(scan_rows(lookups(today), grype, docker), out)
+def check(out: Path, grype: str | None, today: dt.date, docker: str = "docker", *, home: Path | None = None) -> dict:
+    return finish(scan_rows(lookups(today), grype, docker, home=home), out)
 
 
 def fingerprint(report: dict) -> str:

@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -569,9 +570,35 @@ def test_the_local_scan_record_holds_the_image_id_and_the_fixable_rows(tmp_path)
     assert r == {"image_id": image_id, "scanned": "2026-10-25T08:00:00+00:00", "grype_version": "0.120.1",
                  "db_built": "2026-10-25T04:00:00Z", "findings": tf.fixable(json.loads(out))}
     assert [f["id"] for f in r["findings"]] == ["CVE-2026-5"]
-    calls = log.read_text().splitlines()
+    # Each run names Knight's own config with -c after its target or subcommand (tests/test_grype_environment.py).
+    calls = [re.sub(r" -c \S+/config\.yaml", "", c) for c in log.read_text().splitlines()]
     assert calls[0] == "grype docker-archive:/scratch/image.tar --only-fixed -o json -q"
     assert sorted(calls[1:]) == ["grype db status -o json", "grype version -o json"]
+
+
+@pytest.mark.parametrize("db", [
+    """db) echo '{"schemaVersion": "v6.1.4", "valid": true}';;""",
+    """db) echo '{"schemaVersion": "v6.1.4", "built": "", "valid": true}';;""",
+    """db) echo 'no database' >&2; exit 1;;""",
+], ids=["no-built", "empty-built", "db-status-fails"])
+def test_a_scan_whose_database_date_is_unknown_keeps_its_findings(tmp_path, db):
+    # A Grype answer that names no database date is kept and marked, never dropped.
+    # Failed before its fix: local_record raised, the finding was dropped, and an older record stayed on disk.
+    out = json.dumps({"matches": [match("CVE-2026-5", "Critical", name="openssl", version="3.5.4-r0")]})
+    grype = script(tmp_path / "grype", 'case "$1" in version) echo \'{"application": "grype", "version": "0.121.0"}\';; '
+                                       f"{db} docker-archive:*) echo '{out}';; *) exit 3;; esac\n")
+    now = dt.datetime(2026, 11, 15, 8, 0, tzinfo=dt.UTC)
+    r = tf.local_record("docker-archive:/scratch/image.tar", "sha256:" + "b" * 64, grype, now=now)
+    assert r["db_built"] is None and r["grype_version"] == "0.121.0" and r["scanned"] == now.isoformat()
+    assert [(f["id"], f["severity"]) for f in r["findings"]] == [("CVE-2026-5", "Critical")]
+
+
+def test_a_scan_whose_version_is_unknown_still_fails(tmp_path):
+    # Pins behavior: a Grype that names no version is not the pinned one, so nothing is written.
+    grype = script(tmp_path / "grype", 'case "$1" in version) echo \'{"application": "grype"}\';; '
+                                       """db) echo '{"built": "2026-11-15T04:00:00Z"}';; *) echo '{"matches": []}';; esac\n""")
+    with pytest.raises(ValueError, match="^grype version named no version$"):
+        tf.local_record("docker-archive:/scratch/image.tar", "sha256:" + "b" * 64, grype)
 
 
 def test_a_failed_build_is_an_error_row_and_its_base_is_not_scanned_instead(tmp_path, monkeypatch, fakes):

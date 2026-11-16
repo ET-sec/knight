@@ -14,7 +14,8 @@ image is handed to Grype as an archive that Knight's own daemon saves
 shell's Docker variables would pick. The scan itself, its fixable Critical
 and High rows and the record's fields come from scripts/tool_freshness.py
 (`local_record`), the code the daily scan runs, so this command runs from a
-clone of the repository.
+clone of the repository. Grype runs under `$KNIGHT_HOME/grype` with a config
+Knight writes, never in the folder the command is typed in.
 """
 
 from __future__ import annotations
@@ -66,6 +67,14 @@ def _tools_dir() -> Path:
 
 def grype_path() -> Path:
     return _tools_dir() / f"grype-{GRYPE_VERSION}" / "grype"
+
+
+def scanner_home() -> Path:
+    """`$KNIGHT_HOME/grype`, owner-only: the scanner home every scan here runs Grype in. It keeps Grype's database in
+    its db folder; each Grype run gets an empty working folder, HOME and config of its own under it, so the folder the
+    command is typed in, the operator's HOME and their Grype cache are never read (scripts/tool_freshness.py
+    _grype_run)."""
+    return paths.private_dir(images.home() / "grype")
 
 
 def _download(url: str) -> bytes:
@@ -132,7 +141,8 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
     third-party folder's image is never built here: it is scanned under the tag knight tools install recorded, read
     with the machine lock in force (supply.effective_lock), and a folder not installed at that hash, whose image id
     moved since, or whose lock Knight cannot trust, is skipped and handed to `skipped` with the reason, so the folders
-    after it are still scanned.
+    after it are still scanned. A scan that images.not_kept holds back writes nothing: its record comes back with the
+    reason under "kept", and the record on disk stays.
     """
     tf = freshness()
     binary = grype()
@@ -162,12 +172,17 @@ def scan(names: list[str], root: Path | None = None, *, daemon: daemons.Daemon,
             if saved.returncode != 0:
                 raise images.ImageError(f"cannot save {wanted} for its scan: {saved.stderr.strip()[-300:]}")
             try:
-                record: dict[str, Any] = tf.local_record(f"docker-archive:{archive}", image_id, binary)
+                record: dict[str, Any] = tf.local_record(f"docker-archive:{archive}", image_id, binary, home=scanner_home())
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 raise images.ImageError(f"the Grype scan of {wanted} failed: {exc}") from exc
         record |= {"image": wanted, "folder": name}
         if source is not None:
             record["source_sha256"] = source
+        held = images.not_kept(record)
+        if held is not None:
+            # The record on disk stays; the scan's own answer is handed back with the reason, and nothing is written.
+            out.append((name, record | {"kept": held}))
+            continue
         _write(images.record_path(image_id), json.dumps(record, indent=2).encode() + b"\n", 0o600)
         out.append((name, record))
     return out

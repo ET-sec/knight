@@ -3603,6 +3603,29 @@ def check_semgrepignore(errors: list[str], tree: facts.Tree | None = None) -> No
                for n in (tree or facts.Tree(ROOT)).names() if SEMGREPIGNORE.fullmatch(PurePosixPath(n).name)]
 
 
+# Grype reads a config of its own from the folder it runs in (.grype.yaml, .grype.yml or .grype/config.yaml), and the
+# daily freshness scan runs in the checkout, so one such file in the tree could turn its scans clean. Knight's scans
+# run Grype in a folder of their own with the config scripts/tool_freshness.py writes, named with -c; this check is
+# the second wall, for the checkout itself. A name is matched without case, since a file system that ignores case, the
+# default on a Mac, finds .GRYPE.YAML at .grype.yaml.
+GRYPE_CONFIG_FILES = (".grype.yaml", ".grype.yml")
+GRYPE_CONFIG_FOLDER = ".grype"
+
+
+def check_grype_config(errors: list[str]) -> None:
+    """No Grype config file or folder is tracked anywhere in the tree: no .grype.yaml, .grype.yml or .grype/.
+
+    Every entry in git's index is judged, a link or a submodule as much as a file, and one the working tree lacks, as
+    in check_shadowing, since a clone of the repository has each of them. An ignore list, if one is ever wanted, goes
+    in scripts/tool_freshness.py GRYPE_CONFIG, where it is reviewed like code."""
+    for name, _mode in tracked.entries(ROOT):
+        parts = [part.casefold() for part in PurePosixPath(name).parts]
+        if parts[-1] in GRYPE_CONFIG_FILES or GRYPE_CONFIG_FOLDER in parts:
+            errors.append(f"{name}: a Grype config, which Grype reads by itself from the folder it runs in and which "
+                          "could turn the daily scan clean; Knight's scans name their own config with -c, and an ignore "
+                          "list belongs in scripts/tool_freshness.py GRYPE_CONFIG, so none is kept in the tree")
+
+
 # Every test job and the documented commands run with PYTHONPATH=src, which Python searches before the standard library
 # and site-packages: a src/sitecustomize.py or src/usercustomize.py runs at interpreter start, before any knight import,
 # and a src/json.py or src/cryptography/ is imported in place of the module of that name. The path is compared
@@ -5249,6 +5272,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflow_audit(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)
+    check_grype_config(errors)
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)

@@ -636,6 +636,18 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='grype-home',
+        cls='D',
+        where='H/grype/: db/ and one run-<random>/ folder per Grype run',
+        holds="Grype's vulnerability database, which Grype fetches and updates itself, and each run's empty working folder, HOME, temporary folder and the config Knight writes",
+        cap='none',
+        lifetime='kept: the database stays for the next scan; each run folder is removed when its run ends',
+        gap='method 1',
+        sites=(
+            ('src/knight/imagescan.py', 'scanner_home'),
+        ),
+    ),
+    Row(
         id='build-contexts',
         cls='D',
         where='temp: knight-build-, knight-bake- and knight-scan- folders, and the build context a caller names',

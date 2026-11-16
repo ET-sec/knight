@@ -2752,12 +2752,17 @@ def _tools_scan(args: argparse.Namespace) -> int:
     for folder, tool in moved.items():
         if folder in ([args.name] if args.name else names):
             print(f"{t(folder)}: {t(supply.moved_notice(tool))}")
+    # A file the keep decision leaves out (images.left_out_records) is named, never passed over in silence.
+    for path, why in images.left_out_records():
+        print(f"knight: warning: the file {t(path)} in the scan record folder {t(why)}, so knight tools scan leaves it out when it "
+              "decides whether a scan may be kept; remove it, or scan the image it is named for again (docs/tool-freshness.md)",
+              file=sys.stderr)
     for folder, record in imagescan.scan([args.name] if args.name else names, daemon=daemons.lanes(), skipped=skipped):
         found = images.flagged(record)
         applied, _ = images.waiver(record["image_id"]) if found else (None, "")
         verdict = "no fixable Critical or High finding" if not found else f"{len(found)} fixable Critical or High: {', '.join(f['id'] for f in found)}; " + (
             "running under its waiver" if applied else "calls refuse it until it is rebuilt or waived (docs/tool-freshness.md)")
-        print(f"{t(folder)}: {t(record['image'])} {t(record['image_id'][:19])}, Grype {t(record['grype_version'])}, database of {t(record['db_built'])}: {t(verdict)}")
+        print(f"{t(folder)}: {t(record['image'])} {t(record['image_id'][:19])}, Grype {t(record['grype_version'])}, {'database of ' + t(record['db_built']) if images.db_moment(record) else 'database age unknown, needs a rescan'}: {t(verdict)}" + (f"; {t(record['kept'])}" if "kept" in record else ""))
     return 0
 
 

@@ -72,8 +72,18 @@ SOURCE = re.compile(r"[0-9a-f]{64}")
 SEVERITIES = ("Critical", "High")
 # The audit chain entry an applied waiver writes; decision.NO_FACT lists it.
 WAIVER = "image_waiver"
-# A clean scan record older than this many days misses advisories published since, so it is stale.
+# A clean scan record older than this many days misses advisories published since, so it is stale. The limit counts
+# back from now to the scan time and to the build time of the vulnerability database the scan used, each on its own.
 SCAN_MAX_DAYS = 14
+# A database build time later than now by more than this cannot be the database this machine used, so it reads as
+# unreadable. The allowance is for a clock a little behind the database listing's.
+DB_CLOCK_SKEW = timedelta(hours=1)
+# Why a clean record is stale (stale_reason): the words its audit chain entry and knight doctor use. The two database
+# marks stay apart: a database of unknown age needs a rescan whatever its scan time says.
+NO_SCAN_TIME = "no readable scan time"
+SCAN_OLD = f"scanned more than {SCAN_MAX_DAYS} days ago"
+DB_UNKNOWN = "database age unknown"
+DB_OLD = f"database older than {SCAN_MAX_DAYS} days"
 # The audit chain entry a call on a stale clean record writes; decision.NO_FACT lists it.
 STALE = "image_scan_stale"
 # The first bytes of every folder hash. Its version names the length-prefixed encoding, which keeps these hashes
@@ -612,10 +622,119 @@ def _moment(value: object) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
-def stale(rec: dict[str, Any], now: datetime | None = None) -> bool:
-    """Whether the record was made more than SCAN_MAX_DAYS ago, or names no time it was made."""
+def db_moment(rec: dict[str, Any], now: datetime | None = None) -> datetime | None:
+    """The build time of the database the record's scan used, or None when it names none, names one that cannot be
+    read, or names one later than now by more than DB_CLOCK_SKEW."""
+    built = _moment(rec.get("db_built"))
+    if built is None or built > (now or datetime.now(UTC)) + DB_CLOCK_SKEW:
+        return None
+    return built
+
+
+def stale_reason(rec: dict[str, Any], now: datetime | None = None) -> str | None:
+    """Why the record is stale, in the words of NO_SCAN_TIME, SCAN_OLD, DB_UNKNOWN or DB_OLD, or None when it is not:
+    its scan time and its database's build time are each readable and within SCAN_MAX_DAYS of now."""
+    now = now or datetime.now(UTC)
+    limit = timedelta(days=SCAN_MAX_DAYS)
     scanned = _moment(rec.get("scanned"))
-    return scanned is None or (now or datetime.now(UTC)) - scanned > timedelta(days=SCAN_MAX_DAYS)
+    if scanned is None:
+        return NO_SCAN_TIME
+    if now - scanned > limit:
+        return SCAN_OLD
+    built = db_moment(rec, now)
+    if built is None:
+        return DB_UNKNOWN
+    if now - built > limit:
+        return DB_OLD
+    return None
+
+
+def stale(rec: dict[str, Any], now: datetime | None = None) -> bool:
+    """Whether the record is stale for any reason stale_reason names."""
+    return stale_reason(rec, now) is not None
+
+
+def _refusing(image_id: str, image: object, source: object = None) -> list[tuple[Path, dict[str, Any]]]:
+    """The records a new scan of `image_id` could clear: its own, any other image's under the same tag `image`, and any
+    other image's whose `source_sha256` is the full folder hash `source`, each only when it lists a fixable Critical or
+    High finding. Two folders with the same bytes have one folder hash and two tags, and earlier_refusal refuses by the
+    hash, so the hash is matched as well as the tag. A file that cannot be read, holds JSON that is not an object, or
+    holds an object that is not a scan record is left out here; knight tools scan names it (left_out_records), and vet
+    refuses it on its own."""
+    folder = home() / "freshness"
+    found = []
+    same_source = isinstance(source, str) and SOURCE.fullmatch(source) is not None
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(body, dict):
+                continue
+            named = body.get("image_id")
+            if named != image_id and body.get("image") != image and not (same_source and body.get("source_sha256") == source):
+                continue
+            rec = scan_record(named) if isinstance(named, str) else None
+        except (OSError, ValueError, ImageError):
+            continue
+        if rec is not None and record_path(named) == path and flagged(rec):
+            found.append((path, rec))
+    return found
+
+
+def left_out_records() -> list[tuple[Path, str]]:
+    """Each file in the scan record folder that _refusing leaves out of the keep decision, with why: one that cannot be
+    read as JSON, one whose JSON is not an object, and an object that is not a scan record (scan_record refuses it, or
+    the image id it names is not the one the file is filed under). knight tools scan names each, so none is passed over
+    in silence."""
+    folder = home() / "freshness"
+    out = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            out.append((path, f"cannot be read as JSON ({exc})"))
+            continue
+        if not isinstance(body, dict):
+            out.append((path, "is JSON but not a JSON object"))
+            continue
+        named = body.get("image_id")
+        try:
+            ok = isinstance(named, str) and IMAGE_ID.fullmatch(named) is not None and record_path(named) == path and (
+                scan_record(named) is not None)
+        except ImageError:
+            ok = False
+        if not ok:
+            out.append((path, "is not a scan record"))
+    return out
+
+
+def not_kept(new: dict[str, Any], now: datetime | None = None) -> str | None:
+    """Why the new scan record `new` must not be written, in fixed words, or None when it may.
+
+    A scan never clears findings with less knowledge than found them: over a record that lists a fixable Critical or
+    High finding for this image, or for another image under the same tag or with the same folder hash, the new record
+    is written only when its own database date and that record's are both known (db_moment) and its own is not the
+    older. A new record that lists a finding for its own image is always written over another image's record, since it
+    adds a refusal and clears none.
+    """
+    new_db = db_moment(new, now)
+    for path, old in _refusing(new["image_id"], new.get("image"), new.get("source_sha256")):
+        if old["image_id"] != new["image_id"] and flagged(new):
+            continue
+        old_db = db_moment(old, now)
+        if new_db is not None and old_db is not None and new_db >= old_db:
+            continue
+        found = flagged(old)
+        if new_db is None:
+            gap = "this scan's database is of unknown age"
+        elif old_db is None:
+            gap = "that record's database is of unknown age, so this scan cannot be shown to know as much"
+        else:
+            gap = f"this scan's database of {new.get('db_built')} is older"
+        return (f"this scan was not kept: the record {path} for {old['image_id'][:19]} lists {len(found)} fixable "
+                f"Critical or High finding{'' if len(found) == 1 else 's'} found with a database of "
+                f"{old.get('db_built')}, and {gap}; a scan never clears findings with less knowledge than found them, so "
+                "that record stays (docs/tool-freshness.md)")
+    return None
 
 
 def waiver(image_id: str, now: datetime | None = None) -> tuple[dict[str, Any] | None, str]:
@@ -732,8 +851,8 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
     An image with no scan record of its own is refused as well when a record under an earlier id of the same build
     folder refuses (`earlier_refusal`), until its own id is scanned or waived; the earlier id's waiver does not carry
     over. An image with no scan record under any id for its folder hash passes, as every image did before scans were
-    kept, and knight doctor names it. So does one whose clean record is older than SCAN_MAX_DAYS; the call writes that
-    to `engagement`'s chain.
+    kept, and knight doctor names it. So does one whose clean record is stale (stale_reason); the call writes that,
+    with the reason, to `engagement`'s chain.
     """
     if not _any_record():
         return  # nothing was ever scanned here, so no record can name this image
@@ -754,9 +873,10 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
     found = flagged(rec)
     if not found:
         # A stale clean record is no worse than none, so the call runs, and its chain says the scan was old.
-        if engagement is not None and stale(rec):
+        why = stale_reason(rec)
+        if engagement is not None and why is not None:
             audit.append(engagement, STALE, {"image": wanted, "image_id": found_id, "scanned": rec.get("scanned"),
-                                             "max_days": SCAN_MAX_DAYS})
+                                             "db_built": rec.get("db_built"), "max_days": SCAN_MAX_DAYS, "reason": why})
         return
     applied, why = waiver(found_id)
     count = f"{len(found)} fixable Critical or High finding{'' if len(found) == 1 else 's'}"

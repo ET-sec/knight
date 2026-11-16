@@ -212,6 +212,66 @@ def test_tools_scan_names_each_folder_it_did_not_scan_and_goes_on(monkeypatch, c
     assert out[1].startswith("guard: knight-guard:" + "c" * 16)
 
 
+def test_tools_scan_says_why_a_scan_was_not_kept(monkeypatch, capsys):
+    # A scan held back by images.not_kept wrote nothing, and the command says why. Failed
+    # before its fix: the line printed the scan's verdict alone.
+    from knight import imagescan, tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["guard"])
+    monkeypatch.setattr(cli.daemons, "lanes", lambda: None)
+    why = "this scan was not kept: the record /x.json for sha256:cccccccccccc lists 1 fixable Critical or High finding"
+    record = {"image": "knight-guard:" + "c" * 16, "image_id": "sha256:" + "c" * 64, "grype_version": "0.121.0",
+              "db_built": "2026-11-01T04:00:00Z", "findings": [], "kept": why}
+    monkeypatch.setattr(imagescan, "scan", lambda names, root=None, *, daemon, skipped: [("guard", record)])
+    assert cli.main(["tools", "scan"]) == 0
+    [line] = capsys.readouterr().out.splitlines()
+    assert line.endswith(f": no fixable Critical or High finding; {why}"), line
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    ("[]", "is JSON but not a JSON object"),
+    ('{"image_id": "sha256:' + "d" * 64 + '", "image": "knight-box:' + "e" * 16 + '", "findings": "none"}',
+     "is not a scan record"),
+], ids=["not-an-object", "not-a-record"])
+def test_tools_scan_warns_of_a_file_in_the_freshness_folder_it_leaves_out(monkeypatch, capsys, text, why):
+    # A file there that is JSON but not an object crashed every scan. The scan
+    # now leaves it out of the keep decision and the command names it on stderr, so it is never ignored silently. A JSON
+    # object that is not a scan record was left out with no word; it is named too.
+    from knight import images, imagescan, tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["guard"])
+    monkeypatch.setattr(cli.daemons, "lanes", lambda: None)
+    odd = images.home() / "freshness" / f"{'d' * 64}.json"
+    odd.parent.mkdir(parents=True, exist_ok=True)
+    odd.write_text(text)
+    record = {"image": "knight-guard:" + "c" * 16, "image_id": "sha256:" + "c" * 64, "grype_version": "0.121.0",
+              "db_built": "2026-11-03T04:00:00Z", "findings": []}
+    monkeypatch.setattr(imagescan, "scan", lambda names, root=None, *, daemon, skipped: [("guard", record)])
+    assert cli.main(["tools", "scan"]) == 0
+    out, err = capsys.readouterr()
+    assert err.splitlines() == [
+        f"knight: warning: the file {odd} in the scan record folder {why}, so knight tools scan "
+        "leaves it out when it decides whether a scan may be kept; remove it, or scan the image it is named for again "
+        "(docs/tool-freshness.md)"]
+    assert out.startswith("guard: knight-guard:" + "c" * 16)
+
+
+@pytest.mark.parametrize("db_built", [None, "2036-01-01T00:00:00Z"], ids=["no-date", "future"])
+def test_tools_scan_says_a_record_with_no_database_date_needs_a_rescan(monkeypatch, capsys, db_built):
+    # Failed before its fix: the line printed "database of None".
+    from knight import imagescan, tools
+
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["guard"])
+    monkeypatch.setattr(cli.daemons, "lanes", lambda: None)
+    record = {"image": "knight-guard:" + "c" * 16, "image_id": "sha256:" + "c" * 64, "grype_version": "0.121.0",
+              "db_built": db_built, "findings": []}
+    monkeypatch.setattr(imagescan, "scan", lambda names, root=None, *, daemon, skipped: [("guard", record)])
+    assert cli.main(["tools", "scan"]) == 0
+    [line] = capsys.readouterr().out.splitlines()
+    assert line == (f"guard: knight-guard:{'c' * 16} sha256:cccccccccccc, Grype 0.121.0, database age unknown, needs a rescan: "
+                    "no fixable Critical or High finding")
+
+
 def test_tools_scan_names_a_tool_whose_checkout_lock_moved_under_its_machine_lock_row(monkeypatch, capsys):
     # The machine lock's row wins over the committed tool.lock, so the scan reads the installed
     # lock; it now says when the checkout's lock moved past it, and still scans.

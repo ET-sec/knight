@@ -459,6 +459,15 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Gap: method 1
 - Written by: `src/knight/imagescan.py` `_write`
 
+### grype-home
+
+- Where: `H/grype/: db/ and one run-<random>/ folder per Grype run`
+- Holds: Grype's vulnerability database, which Grype fetches and updates itself, and each run's empty working folder, HOME, temporary folder and the config Knight writes
+- Cap: none
+- Lifetime: kept: the database stays for the next scan; each run folder is removed when its run ends
+- Gap: method 1
+- Written by: `src/knight/imagescan.py` `scanner_home`
+
 ### build-contexts
 
 - Where: `temp: knight-build-, knight-bake- and knight-scan- folders, and the build context a caller names`

@@ -261,14 +261,14 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
     """Whether each image Knight builds for a current tool, and the guard's, has a scan record, and which ones a call refuses.
 
     It asks the lanes daemon, or `daemon`, only for image ids and builds nothing. An image with no scan record still runs,
-    as every image did before scans were kept, so that is a warning; so is a clean record older than images.SCAN_MAX_DAYS,
+    as every image did before scans were kept, so that is a warning; so is a stale clean record (images.stale_reason),
     and a flagged image no waiver covers, which every call refuses (images.vet). An image with no record of its own that
     a record of an earlier id of the same build folder refuses (images.earlier_refusal) is listed as refused, or as
     waived when its own id has a waiver, never as unscanned.
     """
     try:
         daemon = daemon or daemons.lanes()
-        unbuilt, unscanned, refused, waived, old = [], [], [], [], []
+        unbuilt, unscanned, refused, waived, old, old_db, unknown_db = [], [], [], [], [], [], []
         held: set[str] = set()
         for name in tools.folders(root):
             found = images.image_id(images.tag(name, root), daemon=daemon)
@@ -298,7 +298,11 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
             elif images.flagged(rec):
                 applied, _ = images.waiver(found)
                 (waived if applied else refused).append(f"{name} ({len(images.flagged(rec))})")
-            elif images.stale(rec):
+            elif (why := images.stale_reason(rec)) == images.DB_UNKNOWN:
+                unknown_db.append(name)
+            elif why == images.DB_OLD:
+                old_db.append(f"{name} (database of {rec.get('db_built')})")
+            elif why is not None:
                 old.append(f"{name} (scanned {rec.get('scanned')})")
         # A refusing record whose id no image holds now still refuses a rebuild of its folder under a new id until that
         # id is scanned (images.earlier_refusal); doctor names it, so the operator need not wait for the rebuild.
@@ -315,6 +319,12 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
     if old:
         parts.append(f"scan record older than {images.SCAN_MAX_DAYS} days for {', '.join(old)}; knight tools scan scans it "
                      "again, and until then its calls run on a scan that misses newer advisories")
+    if old_db:
+        parts.append(f"{images.DB_OLD} for {', '.join(old_db)}; knight tools scan scans it again with a fresh database, "
+                     "and until then its calls run on a scan that misses newer advisories")
+    if unknown_db:
+        parts.append(f"{images.DB_UNKNOWN} for {', '.join(unknown_db)}: its scan record names no readable database date, "
+                     "so it needs a rescan; knight tools scan scans it again, and until then its calls run on a scan of unknown age")
     if unbuilt:
         parts.append(f"not built yet: {', '.join(unbuilt)}; knight tools build, then knight tools scan")
     if waived:
@@ -322,7 +332,7 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
     if orphans:
         parts.append(f"refusing scan records of ids no image holds now: {', '.join(orphans)}; each still refuses a rebuild of its "
                      "build folder under a new id until that id is scanned (knight tools scan)")
-    if refused or unscanned or old or unbuilt:
+    if refused or unscanned or old or old_db or unknown_db or unbuilt:
         return Check("image scans", WARN, "; ".join(parts))
     return Check("image scans", OK, "; ".join(parts) or "every image has a scan record with no fixable Critical or High finding")
 

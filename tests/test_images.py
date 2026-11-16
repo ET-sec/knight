@@ -457,13 +457,16 @@ def _finding(vid, severity):
     return {"id": vid, "severity": severity, "url": f"https://nvd.nist.gov/vuln/detail/{vid}", "packages": ["openssl 3.5.4-r0"]}
 
 
-def _record(image_id=IMAGE_ID, findings=None, scanned="2026-10-25T08:00:00+00:00", source=None):
-    """A scan record under `image_id`; with `source` it carries that folder hash, as knight tools scan writes it now."""
+def _record(image_id=IMAGE_ID, findings=None, scanned="2026-10-25T08:00:00+00:00", db_built=None, image="knight-box:x", source=None):
+    """A scan record on disk; its database was built when it was scanned unless `db_built` names another time, and
+    `db_built=False` leaves the field out; with `source` it carries that folder hash, as knight tools scan writes it now."""
     path = _home() / "freshness" / f"{image_id.removeprefix('sha256:')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     found = [_finding("CVE-2026-1", "Critical"), _finding("CVE-2026-2", "High")] if findings is None else findings
-    body = {"image_id": image_id, "image": "knight-box:x", "scanned": scanned,
-            "grype_version": imagescan.GRYPE_VERSION, "db_built": "2026-10-25T04:00:00Z", "findings": found}
+    body = {"image_id": image_id, "image": image, "scanned": scanned, "grype_version": imagescan.GRYPE_VERSION,
+            "db_built": scanned if db_built is None else db_built, "findings": found}
+    if db_built is False:
+        del body["db_built"]
     if source is not None:
         body["source_sha256"] = source
     path.write_text(json.dumps(body))
@@ -699,7 +702,8 @@ def test_a_clean_scan_past_fourteen_days_is_stale_in_the_audit_chain_and_in_doct
     _record(findings=[], scanned=scanned)
     assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
     [entry] = [e for e in audit.read("eng-scan") if e["kind"] == "image_scan_stale"]
-    assert entry["data"] == {"image": wanted, "image_id": IMAGE_ID, "scanned": scanned, "max_days": 14}
+    assert entry["data"] == {"image": wanted, "image_id": IMAGE_ID, "scanned": scanned, "db_built": scanned, "max_days": 14,
+                             "reason": "scanned more than 14 days ago"}
     # Written while the call's image is made ready, before its claim; it says nothing about the targets.
     assert "image_scan_stale" in decision.NO_FACT
     check = doctor.image_scans(tmp_path)
@@ -721,6 +725,105 @@ def test_a_clean_scan_within_fourteen_days_runs_quietly_and_doctor_is_ok(tmp_pat
     assert not audit.chain_path("eng-scan").exists()
     check = doctor.image_scans(tmp_path)
     assert (check.status, check.detail) == (doctor.OK, "every image has a scan record with no fixable Critical or High finding")
+
+
+# The database's age. Each test below failed before its fix:
+# images.stale read only the scan time, so a fresh scan with an old database, with no database date, or with one that
+# cannot be read ran quietly, and doctor said every image was fine.
+
+
+def _stale_entries(engagement):
+    return [e["data"] for e in audit.read(engagement) if e["kind"] == "image_scan_stale"]
+
+
+def test_a_fresh_scan_with_a_database_past_fourteen_days_is_stale_in_the_audit_chain_and_in_doctor(tmp_path, monkeypatch):
+    _built(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    wanted = images.tag("box", tmp_path)
+    scanned, built = _ago(1), _ago(15)
+    _record(findings=[], scanned=scanned, db_built=built)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    assert _stale_entries("eng-scan") == [{"image": wanted, "image_id": IMAGE_ID, "scanned": scanned, "db_built": built,
+                                           "max_days": 14, "reason": "database older than 14 days"}]
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.WARN, f"database older than 14 days for box (database of {built}); knight "
+                                            "tools scan scans it again with a fresh database, and until then its calls run "
+                                            "on a scan that misses newer advisories")
+
+
+UNKNOWN = ("database age unknown for box: its scan record names no readable database date, so it needs a rescan; knight "
+           "tools scan scans it again, and until then its calls run on a scan of unknown age")
+
+
+@pytest.mark.parametrize("db_built", [False, None, "", "last week", 20261025],
+                         ids=["field-missing", "null", "empty", "not-a-time", "not-text"])
+def test_a_clean_scan_with_no_readable_database_date_needs_a_rescan(tmp_path, monkeypatch, db_built):
+    # A record already on disk with no database date is kept and read, never deleted, and marked as needing a rescan.
+    _built(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    wanted = images.tag("box", tmp_path)
+    scanned = _ago(1)
+    path = _record(findings=[], scanned=scanned, db_built=db_built)
+    if db_built is None:
+        body = json.loads(path.read_text())
+        path.write_text(json.dumps(body | {"db_built": None}))
+    kept = path.read_bytes()
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    [entry] = _stale_entries("eng-scan")
+    assert (entry["reason"], entry["scanned"], entry["max_days"]) == ("database age unknown", scanned, 14)
+    assert entry["db_built"] == (None if db_built is False else db_built)
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.WARN, UNKNOWN)
+    assert path.read_bytes() == kept
+
+
+def test_a_database_date_in_the_future_reads_as_unreadable(tmp_path, monkeypatch):
+    # Condition 2: a build time ahead of the clock by more than DB_CLOCK_SKEW cannot be the database this machine used.
+    _built(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+    rec = {"scanned": now.isoformat(), "findings": []}
+    assert images.DB_CLOCK_SKEW == timedelta(hours=1)
+    assert images.stale_reason(rec | {"db_built": (now + timedelta(minutes=59)).isoformat()}, now) is None
+    assert images.stale_reason(rec | {"db_built": (now + timedelta(minutes=61)).isoformat()}, now) == "database age unknown"
+    assert images.stale_reason(rec | {"db_built": "2036-11-15T04:00:00Z"}, now) == "database age unknown"
+    _record(findings=[], scanned=_ago(0), db_built=(datetime.now(UTC) + timedelta(days=30)).isoformat())
+    images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert [e["reason"] for e in _stale_entries("eng-scan")] == ["database age unknown"]
+    assert doctor.image_scans(tmp_path).detail == UNKNOWN
+
+
+def test_database_age_unknown_and_older_than_fourteen_days_are_different_words(tmp_path, monkeypatch):
+    # Condition 3: the two marks stay apart in the chain entry and in doctor.
+    _built(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _record(findings=[], scanned=_ago(1), db_built=False)
+    images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-unknown")
+    unknown = doctor.image_scans(tmp_path).detail
+    _record(findings=[], scanned=_ago(1), db_built=_ago(20))
+    images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-old")
+    old = doctor.image_scans(tmp_path).detail
+    [a], [b] = _stale_entries("eng-unknown"), _stale_entries("eng-old")
+    assert (a["reason"], b["reason"]) == ("database age unknown", "database older than 14 days")
+    assert "database age unknown" in unknown and "older than" not in unknown
+    assert "database older than 14 days" in old and "unknown" not in old
+
+
+def test_a_flagged_record_with_no_database_date_still_refuses(tmp_path, monkeypatch):
+    # Pins behavior: findings refuse the image whatever the record says of its database.
+    _built(tmp_path, monkeypatch)
+    _record(db_built=False)
+    assert images.flagged(images.scan_record(IMAGE_ID))
+    with pytest.raises(images.ImageError, match=r"is refused: its scan of 2026-10-25T08:00:00\+00:00 lists 2 fixable"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert not audit.chain_path("eng-scan").exists()
+
+
+def test_a_fresh_scan_with_a_fresh_database_is_not_stale():
+    # Pins behavior: both times inside the limit, the record reads fresh.
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+    rec = {"scanned": (now - timedelta(days=13)).isoformat(), "db_built": (now - timedelta(days=14)).isoformat(), "findings": []}
+    assert (images.stale_reason(rec, now), images.stale(rec, now)) == (None, False)
 
 
 def _write_record(body):
@@ -1013,8 +1116,9 @@ def test_a_scan_writes_the_record_under_the_image_id(tmp_path, monkeypatch):
 
     class Freshness:
         @staticmethod
-        def local_record(target, image_id, grype):
+        def local_record(target, image_id, grype, *, home):
             assert target.startswith("docker-archive:") and target.endswith("image.tar") and image_id == IMAGE_ID
+            assert home == _home() / "grype"
             return dict(record)
 
     monkeypatch.setattr(imagescan, "freshness", lambda: Freshness)
@@ -1027,6 +1131,209 @@ def test_a_scan_writes_the_record_under_the_image_id(tmp_path, monkeypatch):
     assert saved and saved[0][-1] == IMAGE_ID and ["image", "inspect", "--format", "{{.Id}}", images.tag("box", tmp_path)] in seen
     assert ["image", "inspect", "--format", '{{index .Config.Labels "knight.src"}}', IMAGE_ID] in seen
 
+
+
+# A scan never clears findings with less knowledge than found them. Each test that names a
+# record staying failed before its fix: imagescan.scan wrote every new record over the old one with no comparison.
+
+
+def _scan_answers(tmp_path, monkeypatch, answer, image_id=IMAGE_ID):
+    """Scan box once on a daemon that holds it as `image_id`, with a stand-in local_record that answers `answer`."""
+    _built(tmp_path, monkeypatch, image_id=image_id)
+    inspect = images.subprocess.run
+
+    def save(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "save"]:
+            Path(args[args.index("-o") + 1]).write_bytes(b"tar")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return inspect(cmd, **kw)
+
+    class Freshness:
+        @staticmethod
+        def local_record(target, image_id, grype, **kw):
+            return {"image_id": image_id, "scanned": datetime.now(UTC).isoformat(), "grype_version": imagescan.GRYPE_VERSION} | answer
+
+    monkeypatch.setattr(images.subprocess, "run", save)
+    monkeypatch.setattr(imagescan, "freshness", lambda: Freshness)
+    monkeypatch.setattr(imagescan, "grype", lambda: "/fake/grype")
+    [(folder, record)] = imagescan.scan(["box"], tmp_path, daemon=daemons.lanes())
+    assert folder == "box"
+    return record
+
+
+def _kept_words(path, image_id, count, old_db, gap):
+    return (f"this scan was not kept: the record {path} for {image_id[:19]} lists {count} fixable Critical or High finding"
+            f"{'' if count == 1 else 's'} found with a database of {old_db}, and {gap}; a scan never clears findings with "
+            "less knowledge than found them, so that record stays (docs/tool-freshness.md)")
+
+
+def test_a_scan_with_an_older_database_does_not_clear_a_refusing_record(tmp_path, monkeypatch):
+    _box(tmp_path)
+    path = _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path))
+    before = path.read_bytes()
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": "2026-11-01T04:00:00Z", "findings": []})
+    assert path.read_bytes() == before
+    assert got["kept"] == _kept_words(path, IMAGE_ID, 2, "2026-11-10T04:00:00Z",
+                                      "this scan's database of 2026-11-01T04:00:00Z is older")
+    with pytest.raises(images.ImageError, match="is refused: "):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+
+
+@pytest.mark.parametrize("db_built", [None, "soon", "2036-01-01T00:00:00Z"], ids=["no-date", "unreadable", "future"])
+def test_a_scan_with_no_database_date_does_not_clear_a_refusing_record(tmp_path, monkeypatch, db_built):
+    _box(tmp_path)
+    path = _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path))
+    before = path.read_bytes()
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": db_built, "findings": []})
+    assert path.read_bytes() == before
+    assert got["kept"] == _kept_words(path, IMAGE_ID, 2, "2026-11-10T04:00:00Z", "this scan's database is of unknown age")
+
+
+def test_a_clean_scan_with_a_database_as_new_or_newer_replaces_a_refusing_record(tmp_path, monkeypatch):
+    _box(tmp_path)
+    path = _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path))
+    for built in ("2026-11-10T04:00:00Z", "2026-11-12T04:00:00Z"):
+        got = _scan_answers(tmp_path, monkeypatch, {"db_built": built, "findings": []})
+        assert "kept" not in got
+        assert json.loads(path.read_text()) == got
+        _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path))
+
+
+def test_a_refusing_record_with_no_database_date_is_not_cleared_by_any_scan(tmp_path, monkeypatch):
+    # An older record that names no date cannot be shown to know less than a new scan, so it stays.
+    _box(tmp_path)
+    path = _record(scanned=_ago(2), db_built=False, image=images.tag("box", tmp_path))
+    before = path.read_bytes()
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": _ago(0), "findings": []})
+    assert path.read_bytes() == before
+    assert got["kept"] == _kept_words(path, IMAGE_ID, 2, None, "that record's database is of unknown age, so this scan "
+                                      "cannot be shown to know as much")
+
+
+def test_a_new_scan_may_always_add_a_refusal(tmp_path, monkeypatch):
+    # Pins behavior: over a clean record, a scan that finds something is written whatever its database date says.
+    _box(tmp_path)
+    path = _record(findings=[], scanned=_ago(2), db_built=_ago(2), image=images.tag("box", tmp_path))
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": None, "findings": [_finding("CVE-2026-9", "High")]})
+    assert "kept" not in got and json.loads(path.read_text()) == got
+    with pytest.raises(images.ImageError, match=r"is refused: .*\(CVE-2026-9\)"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+
+
+def test_a_weaker_clean_scan_of_a_new_id_under_a_refused_tag_writes_no_record(tmp_path, monkeypatch):
+    # The same tag is the same folder hash: a rebuild that kept the packages has a new id, and a weaker clean scan of it
+    # writes nothing, so it cannot read as a clean record over the refusal of its earlier id.
+    _box(tmp_path)
+    old = _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path))
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": None, "findings": []}, image_id=OTHER_ID)
+    assert got["kept"] == _kept_words(old, IMAGE_ID, 2, "2026-11-10T04:00:00Z", "this scan's database is of unknown age")
+    assert not images.record_path(OTHER_ID).exists()
+    # A scan of the new id that finds something adds a refusal, so it is written.
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": None, "findings": [_finding("CVE-2026-9", "High")]}, image_id=OTHER_ID)
+    assert "kept" not in got and json.loads(images.record_path(OTHER_ID).read_text()) == got
+
+
+def _same_bytes_refusal(tmp_path, source):
+    """A refusing record under IMAGE_ID for box2, a folder whose files are byte for byte box's: its folder hash is
+    `source`, and its tag differs from box's by the folder name alone."""
+    _box(tmp_path)
+    box2 = images.tag("box", tmp_path).replace("knight-box:", "knight-box2:", 1)
+    path = _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=box2, source=source)
+    assert box2 != images.tag("box", tmp_path)
+    return path
+
+
+@pytest.mark.parametrize("db_built", [None, "2026-11-01T04:00:00Z"], ids=["no-date", "older"])
+def test_a_weaker_clean_scan_under_another_tag_of_the_same_folder_hash_writes_no_record(tmp_path, monkeypatch, db_built):
+    # Two folders with the same bytes have one folder hash and two tags.
+    # A weaker clean scan of box under a new id was written, since the refusal is box2's under another tag, and box then
+    # ran though earlier_refusal had refused it by that hash. A refusal now follows the folder hash as well as the tag.
+    _box(tmp_path)
+    old = _same_bytes_refusal(tmp_path, images.source_sha256("box", tmp_path))
+    before = old.read_bytes()
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": db_built, "findings": []}, image_id=OTHER_ID)
+    gap = ("this scan's database is of unknown age" if db_built is None
+           else f"this scan's database of {db_built} is older")
+    assert got["kept"] == _kept_words(old, IMAGE_ID, 2, "2026-11-10T04:00:00Z", gap)
+    assert not images.record_path(OTHER_ID).exists() and old.read_bytes() == before
+    with pytest.raises(images.ImageError, match=r"is refused: it has no scan record of its own"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+
+
+def test_a_refusal_of_another_folder_hash_under_another_tag_holds_no_scan_back(tmp_path, monkeypatch):
+    # Pins the reach of the rule above: a refusing record of another tag AND another folder hash is another build, so a
+    # clean scan of box with an older database is written and box runs.
+    old = _same_bytes_refusal(tmp_path, "f" * 64)
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": "2026-11-01T04:00:00Z", "findings": []}, image_id=OTHER_ID)
+    assert "kept" not in got and json.loads(images.record_path(OTHER_ID).read_text()) == got
+    assert got["source_sha256"] == images.source_sha256("box", tmp_path) and old.exists()
+    images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+
+
+@pytest.mark.parametrize("source", [None, "not-a-folder-hash"], ids=["none", "not-a-hash"])
+def test_a_scan_and_a_refusal_with_no_folder_hash_between_them_are_not_matched_by_it(tmp_path, source):
+    # The folder-hash clause matches only a full hash, so a missing or malformed
+    # source_sha256 on both sides does not read as one folder. Kills the two survivors of the guard.
+    _record(scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image="knight-box2:" + "e" * 16, source=source)
+    new = {"image_id": OTHER_ID, "image": "knight-box:" + "f" * 16, "scanned": _ago(0), "db_built": None, "findings": []}
+    if source is not None:
+        new["source_sha256"] = source
+    assert images.not_kept(new) is None
+
+
+@pytest.mark.parametrize("body", [[], "text", 3, None], ids=["list", "string", "number", "null"])
+def test_a_file_in_the_freshness_folder_that_is_not_a_json_object_is_left_out_and_named(tmp_path, monkeypatch, body):
+    # A file there that is JSON but not an object made _refusing raise
+    # AttributeError, so every knight tools scan ended in a Python error until the file was gone. It is now left out
+    # of the keep decision, a refusal beside it still holds a weaker scan back, and left_out_records names it for the
+    # command to print.
+    _box(tmp_path)
+    odd = _home() / "freshness" / f"{'d' * 64}.json"
+    odd.parent.mkdir(parents=True, exist_ok=True)
+    odd.write_text(json.dumps(body))
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": None, "findings": []})
+    assert "kept" not in got and json.loads(images.record_path(IMAGE_ID).read_text()) == got
+    assert images.left_out_records() == [(odd, "is JSON but not a JSON object")]
+    old = _record(image_id=THIRD_ID, scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path))
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": None, "findings": []}, image_id=OTHER_ID)
+    assert got["kept"] == _kept_words(old, THIRD_ID, 2, "2026-11-10T04:00:00Z", "this scan's database is of unknown age")
+    assert odd.read_text() == json.dumps(body)
+
+
+@pytest.mark.parametrize("broken", [{"findings": "none"}, {"image_id": IMAGE_ID}, {"image_id": None}],
+                         ids=["findings-not-a-list", "another-id", "no-id"])
+def test_a_json_object_under_the_same_tag_and_hash_that_is_not_a_scan_record_is_named(tmp_path, monkeypatch, broken):
+    # Review early note on f980c057: a JSON object that scan_record refuses is a third kind of file the keep decision
+    # leaves out. Under box's tag and folder hash it lets a weaker clean scan through (the documented way out, kept), and
+    # it was skipped with no word. left_out_records now names it, so knight tools scan warns of it.
+    _box(tmp_path)
+    path = _record(image_id=THIRD_ID, scanned=_ago(2), db_built="2026-11-10T04:00:00Z", image=images.tag("box", tmp_path),
+                   source=images.source_sha256("box", tmp_path))
+    path.write_text(json.dumps(json.loads(path.read_text()) | broken))
+    assert images.left_out_records() == [(path, "is not a scan record")]
+    got = _scan_answers(tmp_path, monkeypatch, {"db_built": None, "findings": []}, image_id=OTHER_ID)
+    assert "kept" not in got and images.record_path(OTHER_ID).exists()
+
+
+def test_a_copy_of_a_valid_record_filed_under_another_id_is_named_and_the_record_is_not(tmp_path):
+    # A valid record's body read through the image id it names finds the record, so
+    # only the check that the file is filed under that id tells a copy from the record. _refusing takes the record and
+    # leaves the copy out; left_out_records names the copy alone.
+    good = _record()
+    copy = images.record_path(OTHER_ID)
+    copy.write_bytes(good.read_bytes())
+    assert images.left_out_records() == [(copy, "is not a scan record")]
+
+
+def test_left_out_records_names_a_file_that_is_not_json_and_nothing_for_good_records(tmp_path):
+    assert images.left_out_records() == []
+    _record()
+    assert images.left_out_records() == []
+    bad = _home() / "freshness" / f"{'d' * 64}.json"
+    bad.write_text("{not json")
+    [(path, why)] = images.left_out_records()
+    assert path == bad and why.startswith("cannot be read as JSON ("), why
 
 
 def _store(monkeypatch, held):
@@ -1072,7 +1379,7 @@ def test_a_scan_skips_a_third_party_folder_that_was_not_installed_and_scans_the_
 
     class Freshness:
         @staticmethod
-        def local_record(target, image_id, grype):
+        def local_record(target, image_id, grype, *, home):
             return {"image_id": image_id, "scanned": "2026-10-25T08:00:00+00:00", "grype_version": imagescan.GRYPE_VERSION,
                     "db_built": "2026-10-25T04:00:00Z", "findings": []}
 
@@ -1104,7 +1411,7 @@ def test_ensure_and_the_scan_name_an_untrusted_machine_lock_tool_state_untrusted
 
     class Freshness:
         @staticmethod
-        def local_record(target, image_id, grype):
+        def local_record(target, image_id, grype, *, home):
             return {"image_id": image_id, "scanned": "2026-10-25T08:00:00+00:00", "grype_version": imagescan.GRYPE_VERSION,
                     "db_built": "2026-10-25T04:00:00Z", "findings": []}
 

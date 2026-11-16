@@ -199,6 +199,7 @@ jobs:
           tests/test_events.py
           tests/test_evidence.py
           tests/test_facts.py
+          tests/test_grype_environment.py
           tests/test_guard_checks.py
           tests/test_livelab.py
           tests/test_livemods.py
