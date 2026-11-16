@@ -73,7 +73,12 @@ read by what refuses after it: `commit.check` and a claim refuse on it
 (`closed_entry`), a resume refuses it, and the key store gives no key. A
 `closed/<engagement>` marker beside the halt files keeps the engagement
 halted with no halt file (`halted`); deleting the marker reopens nothing,
-since the entry stays. Reopening needs a new engagement id.
+since the entry stays. Reopening needs a new engagement id. A run's credential
+and a phone callback record refuse on it too, under the chain's lock
+(X-seal-after-close). An append with no check of its own is still
+taken after it, the halt among them; `after_close` names every entry after
+the close, expected or not expected, and `knight audit verify` and doctor
+print what it names, refusing nothing.
 
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
@@ -146,6 +151,7 @@ import threading
 import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -1361,6 +1367,113 @@ def _standing(entries: list[dict[str, Any]], public_key: Path | None) -> list[di
             if lifted:
                 standing = standing[lifted:]
     return standing
+
+
+# --- what a closed chain holds after its close (X-seal-after-close) ----------------------------------------
+
+# The kinds Knight's own code writes after a close and that reading the code can justify: the kill switch,
+# and the passkey records a close run again and `knight evidence migrate` write through scope.verify. Every other kind
+# after a close is named as not expected. The owner settles the wider list; nothing here refuses anything.
+AFTER_CLOSE_EXPECTED = ("halt", HALT_INCOMPLETE, "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement",
+                        "passkey_pin_dropped", "passkey_pin_moved")
+
+
+def after_close(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The entries of a verified chain after its first `engagement_closed`, in chain order; empty when it has none.
+
+    A pure function over entries already verified: it raises nothing and is never called by `verify` or
+    `verified_entries`, which every reader uses. Integrity and policy are two facts, and main's own code writes after a
+    close (a halt, the passkey records), so a chain holding such entries still verifies and is still read.
+    """
+    for at, entry in enumerate(entries):
+        if entry.get("kind") == CLOSED:
+            return entries[at + 1:]
+    return []
+
+
+@dataclass(frozen=True)
+class AfterClose:
+    """One finding of what a closed chain holds after its close.
+
+    `what` is "kind" (one per kind: `seq` its first entry, `count` how many, `expected` whether in AFTER_CLOSE_EXPECTED),
+    "pause" or "hold" (one per pause or legal hold trigger opened after the close: `seq` its entry, `open` whether no
+    acknowledgement or release names it, `left` the runs a pause still holds). Doctor reads these fields, never a line.
+    """
+
+    what: str
+    kind: str
+    seq: int
+    count: int
+    expected: bool
+    open: bool
+    left: tuple[str, ...] = ()
+    answer: int | None = None
+
+    @property
+    def flagged(self) -> bool:
+        """A kind not expected after a close, or a pause or hold left open: what doctor warns on."""
+        return not self.expected if self.what == "kind" else self.open
+
+
+def after_close_findings(entries: list[dict[str, Any]]) -> list[AfterClose]:
+    """What a verified chain holds after its first `engagement_closed`, as fields (AfterClose); empty when nothing.
+
+    One finding per kind, then one per pause (PAUSES) and per legal hold trigger (`_holds`) written after the close,
+    with whether an acknowledgement for each run it paused, or a release whose span holds it, follows. Signatures are not
+    checked here, so a finding reads what the entries say, not whether the operator's key signed them.
+    """
+    later = after_close(entries)
+    kinds: dict[str, list[int]] = {}
+    for entry in later:
+        kinds.setdefault(str(entry.get("kind")), []).append(int(entry.get("seq", -1)))
+    found = [AfterClose("kind", kind, seqs[0], len(seqs), kind in AFTER_CLOSE_EXPECTED, False) for kind, seqs in kinds.items()]
+    for entry in later:
+        seq, kind = entry.get("seq"), str(entry.get("kind"))
+        if kind in PAUSES:
+            # A pause holds each run it names until an acknowledgement for that run names it (`paused`).
+            answers = {str(e["data"].get("run_id")): e["seq"] for e in later if e.get("kind") == ACKNOWLEDGED
+                       and isinstance(e.get("data"), dict) and isinstance(e["data"].get("pause_entry"), dict)
+                       and e["data"]["pause_entry"].get("seq") == seq}
+            runs = _paused_ids(entry)
+            left = tuple(run for run in runs if run not in answers)
+            done = bool(runs) and not left
+            found.append(AfterClose("pause", kind, int(seq), 1, kind in AFTER_CLOSE_EXPECTED, not done,
+                                    left if left and len(left) < len(runs) else (),
+                                    max(answers[run] for run in runs) if done else None))
+        if _holds(entry):
+            release = next((e for e in later if e.get("kind") == HOLD_RELEASED and _releases(e, seq)), None)
+            found.append(AfterClose("hold", kind, int(seq), 1, kind in AFTER_CLOSE_EXPECTED, release is None,
+                                    answer=release["seq"] if release else None))
+    return found
+
+
+def after_close_line(found: AfterClose) -> str:
+    """The line `knight audit verify` prints for one finding."""
+    if found.what == "kind":
+        count = f"{found.count} {found.kind} entr{'y' if found.count == 1 else 'ies'}"
+        first = f"at entry {found.seq}" if found.count == 1 else f"the first at entry {found.seq}"
+        return f"after close: {count}, {first}, {'expected' if found.expected else 'not expected'}"
+    if found.what == "pause":
+        said = (f"acknowledged at entry {found.answer}" if not found.open
+                else "not acknowledged since" + (f" for run {', '.join(found.left)}" if found.left else ""))
+        return f"after close: a pause opened at entry {found.seq} ({found.kind}), {said}"
+    said = f"released at entry {found.answer}" if not found.open else "no release follows it"
+    return f"after close: a legal hold opened at entry {found.seq} ({found.kind}), {said}"
+
+
+def after_close_lines(entries: list[dict[str, Any]]) -> list[str]:
+    """What `knight audit verify` says of the entries after a close, one line per finding; empty when there are none."""
+    return [after_close_line(found) for found in after_close_findings(entries)]
+
+
+def _releases(entry: dict[str, Any], seq: Any) -> bool:
+    """Whether a `legal_hold_released` entry names a span, from its hold through its newest trigger, that holds `seq`."""
+    data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+    hold, through = data.get("hold_entry"), data.get("through")
+    if not (isinstance(hold, dict) and isinstance(through, dict)):
+        return False
+    low, high = hold.get("seq"), through.get("seq")
+    return all(isinstance(n, int) and not isinstance(n, bool) for n in (low, high, seq)) and low <= seq <= high
 
 
 def legal_hold(entries: list[dict[str, Any]], public_key: Path | None) -> dict[str, Any] | None:

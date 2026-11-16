@@ -151,7 +151,9 @@ class RunCredential:
         # The seq of the chain entry that issued the credential in use; the next renewal counts refusals after it.
         self.issued_seq = -1
         _ISSUED.append(f"run {self.run_id} of engagement {engagement}")
-        self._issue("issue")
+        # A closed engagement takes no run: refused under the chain's lock before the issue entry, so a run on it writes
+        # nothing, where it once wrote this entry and then the revocation, a new pause and hold on a closed chain.
+        self._issue("issue", audit.not_closed(engagement))
 
     def _issue(self, kind: str, check: Callable[[list[dict[str, Any]]], str | None] | None = None) -> None:
         """Write the issue or renewal entry, then take its token, its times and its seq; nothing changes if the chain refuses it."""
@@ -279,7 +281,12 @@ class RunCredential:
         counted: list[str] = []
 
         def unrefused(entries: list[dict[str, Any]]) -> str | None:
-            # Read under the chain's write lock: no refusal lands between this count and the renewal entry.
+            # Read under the chain's write lock: a close that landed since the check above refuses the renewal in its own
+            # words, and no refusal lands between this count and the renewal entry.
+            shut = audit.closed_entry(entries)
+            if shut is not None:
+                counted.append(audit.closed_refusal(self.engagement, shut))
+                return counted[0]
             refused = refused_since(entries, self.run_ids, self.issued_seq)
             if refused:
                 counted.append(f"{refused} refused calls since the last renewal")

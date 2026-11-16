@@ -48,6 +48,17 @@ and `open_tool_key` read `toolkeys/`, which the chain does not index. A change t
 these folders are read has to cover those readers too. Nothing reads the loot
 store yet.
 
+Every writer above but `write_report`, which seals nothing, seals through one
+helper, `_sealing`. It takes the writer card,
+which refuses a closed engagement, and makes the writer's folder below the
+engagement's own folder, never that folder itself: it holds the keys, so it
+exists from the key's creation until close removes it whole, and a seal after
+the removal is refused and puts nothing back. Once the writer is done it reads
+the closed marker again. Close writes the marker before it removes anything, so
+a seal that sees no marker still has a removal to come, and one that sees it
+takes back the files it created, never one it found there, and is refused in
+the closed words.
+
 A plan file is the plan document's bytes (`plan_bytes`) sealed with the writer
 card under a header that names the engagement and the kind `plan`, kept as
 `plans/<plan sha256>-<inputs hash, 16 characters>.plan`. `write_plan` never
@@ -112,6 +123,8 @@ The attack graph, `knight findings`, `knight pages`, `knight assets`,
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -119,8 +132,8 @@ import re
 import secrets
 import stat
 import tempfile
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -328,6 +341,125 @@ def _closed(engagement: str) -> str:
     return f"engagement {engagement} is closed ({audit.closed_path(engagement)}); reopening it needs a new engagement id"
 
 
+@dataclass
+class _Seal:
+    """What one seal holds: the writer card it took, the files this call created and the folders it made."""
+
+    card: keystore.WriterCard
+    folder: Path | None
+    created: list[tuple[Path, tuple[int, int], bool]] = field(default_factory=list)
+    made: list[Path] = field(default_factory=list)
+
+    def own(self, path: Path, private: bool = False) -> None:
+        """Note a file this call created, by its device and inode, so a file put at the name since is never taken back.
+
+        `private` marks a name no other call can know, a temporary file. Any other name is shared once it is there: the
+        store keeps identical bytes once, so another writer may already have found it and named it in the chain, and a
+        tool key has already replaced the one before it. An open engagement keeps a shared name whatever fails after it."""
+        there = os.stat(path, follow_symlinks=False)
+        self.created.append((path, (there.st_dev, there.st_ino), private))
+
+
+def _closed_refusal(engagement: str, why: str) -> str:
+    """The refusal of a seal: in the closed words once the engagement's closed marker is there, else `why`."""
+    if audit.closed_path(engagement).exists():
+        why = _closed(engagement)
+    return f"nothing can be sealed for engagement {engagement!r}: {why}"
+
+
+def _leaf(engagement: str, folder: Path, made: list[Path]) -> None:
+    """Make `folder` and each level between it and the engagement's own folder, owner-only, never the engagement's
+    folder itself, and add each level this call made to `made`.
+
+    The engagement's folder holds its keys (keys_dir), so it exists from the key's creation until close removes it
+    whole. A seal that makes only the levels below it is refused once close has removed it and puts nothing back;
+    paths.private_dir, which makes every missing level, once put a closed engagement's folder back.
+    """
+    top = engagement_dir(engagement)
+    if not top.is_dir():
+        raise RecordError(_closed_refusal(engagement, f"its folder {top} is missing"))
+    level = top
+    for part in folder.relative_to(top).parts:
+        level = level / part
+        try:
+            level.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            raise RecordError(_closed_refusal(engagement, f"its folder {top} was removed")) from None
+        made.append(level)
+
+
+def _gone_or_full(exc: OSError) -> bool:
+    return exc.errno in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST)
+
+
+def _take_back(engagement: str, seal: _Seal) -> None:
+    """Remove the files this seal created, never a file it found: in an open engagement only its private names, once
+    the engagement is closed every file it created, and its folders too.
+
+    A close running at the same time may remove a name or a folder first, and another late seal may have a file in a
+    folder this one made, so a name already gone or a folder not empty is passed over. Folders are removed only once
+    the engagement is closed, while empty and never as a tree, and then an empty leaf whoever made it, since two late
+    seals may each have made one level of it. An open engagement keeps them.
+    """
+    shut = audit.closed_path(engagement).exists()
+    for path, mine, private in reversed(seal.created):
+        if not (shut or private):
+            # In an open engagement a shared name stays: another writer may hold it (`own`).
+            continue
+        try:
+            there = os.stat(path, follow_symlinks=False)
+            if (there.st_dev, there.st_ino) == mine:
+                path.unlink()
+        except OSError as exc:
+            if not _gone_or_full(exc):
+                raise
+    if not shut:
+        # An open engagement keeps its folders: a write that failed in one leaves it for the next.
+        return
+    levels = set(seal.made)
+    if seal.folder is not None:
+        top = engagement_dir(engagement)
+        level = seal.folder
+        while level != top and top in level.parents:
+            levels.add(level)
+            level = level.parent
+    for level in sorted(levels, key=lambda p: len(p.parts), reverse=True):
+        try:
+            level.rmdir()
+        except OSError as exc:
+            if not _gone_or_full(exc):
+                raise
+
+
+@contextlib.contextmanager
+def _sealing(engagement: str, folder: Path | None,
+             card: Callable[[str], keystore.WriterCard] | None = None) -> Iterator[_Seal]:
+    """The one way a writer seals a file under the engagement's folder.
+
+    It takes the writer card (`_card`, or `card` for the tool keys), which refuses a closed engagement, then makes
+    `folder`'s levels below the engagement's own folder (`_leaf`); a writer that opens its folders itself passes None
+    and adds what it made to `made`. The writer notes each file it creates (`own`), and never a name it found
+    already there, since the store keeps identical bytes once. Once the writer is done, the closed marker is read again:
+    close writes it before it removes anything, so a seal that sees no marker has a removal still to come, and one that
+    sees it takes back what it created and is refused in the closed words. A writer that fails on any path takes back
+    what it created too, in a `finally`, and an OSError raised once the engagement is closed is refused in those words.
+    """
+    seal = _Seal((card or _card)(engagement), folder)
+    try:
+        if folder is not None:
+            _leaf(engagement, folder, seal.made)
+        yield seal
+        if audit.closed_path(engagement).exists():
+            raise RecordError(_closed_refusal(engagement, "it is closed"))
+    except BaseException as exc:
+        _take_back(engagement, seal)
+        if isinstance(exc, OSError) and audit.closed_path(engagement).exists():
+            raise RecordError(_closed_refusal(engagement, "it is closed")) from exc
+        raise
+
+
 def _seal(card: keystore.WriterCard, kind: str, data: bytes) -> bytes:
     return evidence.seal(card.public_key, evidence.Header(card.engagement, kind), data, suite=card.suite)
 
@@ -335,14 +467,14 @@ def _seal(card: keystore.WriterCard, kind: str, data: bytes) -> bytes:
 def store_evidence(engagement: str, data: bytes) -> str:
     """Keep tool output sealed to the engagement's key, owner-only; returns its plaintext SHA-256. Identical output is kept once per engagement."""
     digest = hashlib.sha256(data).hexdigest()
-    card = _card(engagement)
-    path = evidence_path(engagement, card.name_key, digest)
-    paths.private_dir(path.parent)
-    if not path.exists():
-        try:
-            paths.write_private(path, _seal(card, EVIDENCE, data))
-        except FileExistsError:
-            pass
+    with _sealing(engagement, engagement_dir(engagement) / "evidence") as seal:
+        path = evidence_path(engagement, seal.card.name_key, digest)
+        if not path.exists():
+            try:
+                paths.write_private(path, _seal(seal.card, EVIDENCE, data))
+                seal.own(path)
+            except FileExistsError:
+                pass
     return digest
 
 
@@ -358,25 +490,28 @@ def store_stream(engagement: str, chunks: Iterable[bytes]) -> str:
     so a stream cut short leaves nothing at a keyed name and only a crash leaves the temporary file, which holds sealed
     bytes; nothing reads the evidence folder by listing it, and closing the engagement removes it whole.
     """
-    card = _card(engagement)
-    folder = paths.private_dir(engagement_dir(engagement) / "evidence")
-    fd, name = tempfile.mkstemp(dir=folder, prefix=".stream.", suffix=".part")
-    temp = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            writer = evidence.Writer(card.public_key, evidence.Header(card.engagement, EVIDENCE), fh.write, suite=card.suite)
-            for chunk in chunks:
-                writer.write(chunk)
-            digest = writer.close()
-            fh.flush()
-            paths.flush(fh.fileno())
+    folder = engagement_dir(engagement) / "evidence"
+    with _sealing(engagement, folder) as seal:
+        card = seal.card
+        fd, name = tempfile.mkstemp(dir=folder, prefix=".stream.", suffix=".part")
+        temp = Path(name)
         try:
-            os.link(temp, evidence_path(engagement, card.name_key, digest), follow_symlinks=False)
-        except FileExistsError:
-            pass
-    finally:
-        temp.unlink(missing_ok=True)
-    paths.fsync_dir(folder)
+            with os.fdopen(fd, "wb") as fh:
+                writer = evidence.Writer(card.public_key, evidence.Header(card.engagement, EVIDENCE), fh.write, suite=card.suite)
+                for chunk in chunks:
+                    writer.write(chunk)
+                digest = writer.close()
+                fh.flush()
+                paths.flush(fh.fileno())
+            target = evidence_path(engagement, card.name_key, digest)
+            try:
+                os.link(temp, target, follow_symlinks=False)
+                seal.own(target)
+            except FileExistsError:
+                pass
+        finally:
+            temp.unlink(missing_ok=True)
+        paths.fsync_dir(folder)
     return digest
 
 
@@ -401,11 +536,12 @@ def stage_stream(engagement: str, chunks: Iterable[bytes]) -> Staged:
     or a disk that fails included. Once this returns, the caller links it (link_staged) or removes it (discard_staged)
     on every path; only a crash leaves it, as it leaves store_stream's.
     """
-    card = _card(engagement)
-    folder = paths.private_dir(engagement_dir(engagement) / "evidence")
-    fd, name = tempfile.mkstemp(dir=folder, prefix=".stream.", suffix=".part")
-    temp = Path(name)
-    try:
+    folder = engagement_dir(engagement) / "evidence"
+    with _sealing(engagement, folder) as seal:
+        card = seal.card
+        fd, name = tempfile.mkstemp(dir=folder, prefix=".stream.", suffix=".part")
+        temp = Path(name)
+        seal.own(temp, private=True)
         with os.fdopen(fd, "wb") as fh:
             writer = evidence.Writer(card.public_key, evidence.Header(card.engagement, EVIDENCE), fh.write, suite=card.suite)
             for chunk in chunks:
@@ -413,10 +549,8 @@ def stage_stream(engagement: str, chunks: Iterable[bytes]) -> Staged:
             digest = writer.close()
             fh.flush()
             paths.flush(fh.fileno())
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
-    return Staged(engagement, digest, temp, evidence_path(engagement, card.name_key, digest), folder)
+        staged = Staged(engagement, digest, temp, evidence_path(engagement, card.name_key, digest), folder)
+    return staged
 
 
 def link_staged(staged: Staged) -> str:
@@ -427,11 +561,12 @@ def link_staged(staged: Staged) -> str:
     that outlived close never puts its purged store back. The temporary name is removed on every path.
     """
     try:
-        _card(staged.engagement)
-        try:
-            os.link(staged.temp, staged.path, follow_symlinks=False)
-        except FileExistsError:
-            pass
+        with _sealing(staged.engagement, staged.folder) as seal:
+            try:
+                os.link(staged.temp, staged.path, follow_symlinks=False)
+                seal.own(staged.path)
+            except FileExistsError:
+                pass
     finally:
         staged.temp.unlink(missing_ok=True)
     paths.fsync_dir(staged.folder)
@@ -447,9 +582,11 @@ def write_run_record(engagement: str, run_id: str, name: str, raw: bytes) -> tup
     if not RECORD_NAME.fullmatch(name):
         raise RecordError(f"run record name {name!r} is not a plain file name")
     _readable("run record", name, raw)
-    card = _card(engagement)
-    path = paths.private_dir(run_dir(engagement, run_id)) / name
-    paths.write_private(path, _seal(card, RUN, raw))
+    folder = run_dir(engagement, run_id)
+    with _sealing(engagement, folder) as seal:
+        path = folder / name
+        paths.write_private(path, _seal(seal.card, RUN, raw))
+        seal.own(path)
     return path, hashlib.sha256(raw).hexdigest()
 
 
@@ -458,9 +595,11 @@ def write_osint_record(engagement: str, name: str, raw: bytes) -> tuple[Path, st
     if not OSINT_RECORD_NAME.fullmatch(name):
         raise RecordError(f"OSINT record name {name!r} is not a time stamp and a source")
     _readable("OSINT record", name, raw)
-    card = _card(engagement)
-    path = paths.private_dir(osint_dir(engagement) / "records") / name
-    paths.write_private(path, _seal(card, FACTS, raw))
+    folder = osint_dir(engagement) / "records"
+    with _sealing(engagement, folder) as seal:
+        path = folder / name
+        paths.write_private(path, _seal(seal.card, FACTS, raw))
+        seal.own(path)
     return path, hashlib.sha256(raw).hexdigest()
 
 
@@ -480,13 +619,13 @@ def write_report(engagement: str, name: str, raw: bytes) -> Path:
 def write_loot(engagement: str, handle: str, raw: bytes) -> Path:
     """Keep one secret under its handle, sealed to the engagement's key and owner-only. One already kept stays as it is."""
     _readable("loot", handle, raw)
-    card = _card(engagement)
-    path = loot_path(engagement, card.name_key, handle)
-    paths.private_dir(path.parent)
-    try:
-        paths.write_private(path, _seal(card, LOOT, raw))
-    except FileExistsError:
-        pass
+    with _sealing(engagement, loot_dir(engagement)) as seal:
+        path = loot_path(engagement, seal.card.name_key, handle)
+        try:
+            paths.write_private(path, _seal(seal.card, LOOT, raw))
+            seal.own(path)
+        except FileExistsError:
+            pass
     return path
 
 
@@ -503,13 +642,14 @@ def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
     _check_digest(digest)
     if hashlib.sha256(data).hexdigest() != digest:
         raise RecordError(f"raw reply {digest} does not match its hash")
-    card = _card(engagement)
-    path = osint_dir(engagement) / "raw" / evidence.name(card.name_key, RAW, digest)
-    paths.private_dir(path.parent)
-    try:
-        paths.write_private(path, _seal(card, RAW, data))
-    except FileExistsError:
-        pass
+    folder = osint_dir(engagement) / "raw"
+    with _sealing(engagement, folder) as seal:
+        path = folder / evidence.name(seal.card.name_key, RAW, digest)
+        try:
+            paths.write_private(path, _seal(seal.card, RAW, data))
+            seal.own(path)
+        except FileExistsError:
+            pass
     return path
 
 
@@ -719,8 +859,9 @@ def _tool_key_folder(engagement: str, make: bool) -> tuple[list[int], int | None
     try:
         if make:
             fds.append(os.open(paths.private_dir(home()), os.O_RDONLY | os.O_DIRECTORY))
+            # The engagement's own folder (folder.parent) is never made here: a seal makes its leaf alone (_leaf).
             for level in (folder.parent.parent, folder.parent, folder):
-                fds.append(_open_folder(fds[-1], level.name, level, what="tool keys"))
+                fds.append(_open_folder(fds[-1], level.name, level, what="tool keys", make=level != folder.parent))
             return fds, fds[-1]
         fds.append(os.open(home(), os.O_RDONLY | os.O_DIRECTORY))
         for level in (folder.parent.parent, folder.parent, folder):
@@ -800,40 +941,45 @@ def write_tool_key(engagement: str, source: str, key: bytes | bytearray) -> str:
         check_key(key)
     except RecordError as exc:
         raise RecordError(f"{what} is refused: {exc}") from None
-    card = _tool_card(engagement, source)
-    key_id = secrets.token_hex(8)
-    data = key_id.encode("ascii") + b"\n" + seal_tool_key(card, source, key_id, key)
-    name = f"{source}.key"
-    path = toolkeys_dir(engagement) / name
-    try:
-        fds, at = _tool_key_folder(engagement, make=True)
-    except OSError as exc:
-        raise RecordError(f"cannot write {what} to {path}: {exc.strerror}") from exc
-    except RecordError as exc:
-        raise RecordError(f"cannot write {what}: {exc}") from exc
-    try:
-        if at is None:
-            raise RecordError(f"cannot write {what} to {path}: its folder could not be made")
-        temp = f".{name}.{secrets.token_hex(8)}.part"
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
+    with _sealing(engagement, None, lambda e: _tool_card(e, source)) as seal:
+        card = seal.card
+        key_id = secrets.token_hex(8)
+        data = key_id.encode("ascii") + b"\n" + seal_tool_key(card, source, key_id, key)
+        name = f"{source}.key"
+        path = toolkeys_dir(engagement) / name
+        had_folder = toolkeys_dir(engagement).is_dir()
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                paths.flush(fh.fileno())
-            os.replace(temp, name, src_dir_fd=at, dst_dir_fd=at)
-        except BaseException:
+            fds, at = _tool_key_folder(engagement, make=True)
+        except OSError as exc:
+            raise RecordError(_closed_refusal(engagement, f"cannot write {what} to {path}: {exc.strerror}")) from exc
+        except RecordError as exc:
+            raise RecordError(f"cannot write {what}: {exc}") from exc
+        try:
+            if at is None:
+                raise RecordError(_closed_refusal(engagement, f"cannot write {what} to {path}: its folder could not be made"))
+            if not had_folder:
+                seal.made.append(toolkeys_dir(engagement))
+            temp = f".{name}.{secrets.token_hex(8)}.part"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
             try:
-                os.unlink(temp, dir_fd=at)
-            except OSError:
-                pass
-            raise
-        paths.flush(at)
-    except OSError as exc:
-        raise RecordError(f"cannot write {what} to {path}: {exc.strerror}") from exc
-    finally:
-        for held in fds:
-            os.close(held)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    paths.flush(fh.fileno())
+                os.replace(temp, name, src_dir_fd=at, dst_dir_fd=at)
+                seal.own(path)
+            except BaseException:
+                try:
+                    os.unlink(temp, dir_fd=at)
+                except OSError:
+                    pass
+                raise
+            paths.flush(at)
+        except OSError as exc:
+            raise RecordError(f"cannot write {what} to {path}: {exc.strerror}") from exc
+        finally:
+            for held in fds:
+                os.close(held)
     return key_id
 
 
@@ -918,14 +1064,22 @@ def _plan_name(doc: dict[str, Any]) -> str:
     return f"{sha}-{inputs[:16]}.plan"
 
 
-def _open_folder(parent_fd: int, name: str, where: Path, what: str = "plans") -> int:
-    """Open (creating if missing) an owner-only folder under parent_fd, never through a symbolic link."""
-    try:
-        os.mkdir(name, 0o700, dir_fd=parent_fd)
-    except FileExistsError:
-        pass
+def _open_folder(parent_fd: int, name: str, where: Path, what: str = "plans", make: bool = True) -> int:
+    """Open an owner-only folder under parent_fd, never through a symbolic link, creating it if missing when `make`.
+
+    An engagement's own folder is opened with `make` false, since a seal never makes it (`_leaf`): one that is missing
+    raises FileNotFoundError, which the caller refuses in the closed words when the engagement is closed."""
+    if make:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
     try:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if make:
+            raise RecordError(f"cannot open {where}: it was removed while it was opened") from None
+        raise
     except OSError as exc:
         if os.path.islink(where):
             raise RecordError(f"{where} is a symbolic link; {what} are written only to a real folder") from exc
@@ -1041,59 +1195,67 @@ def write_plan(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
     name = _plan_name(doc)
     path = folder / name
     data = plan_bytes(doc)
-    card = _card(engagement)
-    try:
-        blob = _seal(card, PLAN, data)
-    except evidence.EvidenceError as exc:
-        raise RecordError(f"cannot seal {path}: {exc}") from exc
-    root = paths.private_dir(home())
-    fds: list[int] = []
-    try:
-        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
-        for level in (folder.parent.parent, folder.parent, folder):
-            fds.append(_open_folder(fds[-1], level.name, level))
-        at = fds[-1]
+    with _sealing(engagement, None) as seal:
         try:
-            os.stat(name, dir_fd=at, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            return _plan_kept(at, name, path, engagement, data, blob), None
-        # A name no plan file takes: a dot first, and no .plan suffix.
-        temp = f".{name.removesuffix('.plan')}.{secrets.token_hex(8)}.part"
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
+            blob = _seal(seal.card, PLAN, data)
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"cannot seal {path}: {exc}") from exc
+        root = paths.private_dir(home())
+        fds: list[int] = []
         try:
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(blob)
-                    fh.flush()
-                    paths.flush(fh.fileno())
-                    made = os.fstat(fh.fileno())
-                os.link(temp, name, src_dir_fd=at, dst_dir_fd=at, follow_symlinks=False)
-            finally:
+            fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+            # The engagement's own folder (folder.parent) is never made here: a seal makes its leaf alone (_leaf).
+            had_folder = folder.is_dir()
+            for level in (folder.parent.parent, folder.parent, folder):
                 try:
-                    os.unlink(temp, dir_fd=at)
+                    fds.append(_open_folder(fds[-1], level.name, level, make=level != folder.parent))
+                except FileNotFoundError:
+                    raise RecordError(_closed_refusal(engagement, f"its folder {folder.parent} is missing")) from None
+            if not had_folder:
+                seal.made.append(folder)
+            at = fds[-1]
+            try:
+                os.stat(name, dir_fd=at, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return _plan_kept(at, name, path, engagement, data, blob), None
+            # A name no plan file takes: a dot first, and no .plan suffix.
+            temp = f".{name.removesuffix('.plan')}.{secrets.token_hex(8)}.part"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
+            try:
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(blob)
+                        fh.flush()
+                        paths.flush(fh.fileno())
+                        made = os.fstat(fh.fileno())
+                    os.link(temp, name, src_dir_fd=at, dst_dir_fd=at, follow_symlinks=False)
+                    seal.own(path)
+                finally:
+                    try:
+                        os.unlink(temp, dir_fd=at)
+                    except OSError:
+                        pass
+            except FileExistsError:
+                # Another plan run linked the same name between the check above and this link.
+                return _plan_kept(at, name, path, engagement, data, blob), None
+            try:
+                paths.flush(at)
+            except BaseException:
+                # The name is this call's own link, so a folder flush that fails takes it back and leaves nothing there.
+                try:
+                    there = os.stat(name, dir_fd=at, follow_symlinks=False)
+                    if (there.st_dev, there.st_ino) == (made.st_dev, made.st_ino):
+                        os.unlink(name, dir_fd=at)
                 except OSError:
                     pass
-        except FileExistsError:
-            # Another plan run linked the same name between the check above and this link.
-            return _plan_kept(at, name, path, engagement, data, blob), None
-        try:
-            paths.flush(at)
-        except BaseException:
-            # The name is this call's own link, so a folder flush that fails takes it back and leaves nothing there.
-            try:
-                there = os.stat(name, dir_fd=at, follow_symlinks=False)
-                if (there.st_dev, there.st_ino) == (made.st_dev, made.st_ino):
-                    os.unlink(name, dir_fd=at)
-            except OSError:
-                pass
-            raise
-    except OSError as exc:
-        raise RecordError(f"cannot write {path}: {exc}") from exc
-    finally:
-        for fd in fds:
-            os.close(fd)
+                raise
+        except OSError as exc:
+            raise RecordError(f"cannot write {path}: {exc}") from exc
+        finally:
+            for fd in fds:
+                os.close(fd)
     return path, (made.st_dev, made.st_ino)
 
 
@@ -1774,8 +1936,11 @@ def seal_plaintext(engagement: str, card: keystore.WriterCard, item: Plaintext) 
             raise RecordError(f"loot file {item.path} is not a JSON document") from exc
         if not isinstance(body, dict) or body.get("handle") != item.name:
             raise RecordError(f"loot file {item.path} does not hold the secret its name says")
-    paths.private_dir(target.parent)
-    paths.replace_private(target, _seal(card, item.kind, data))
+    # Through the one sealing helper with the card migrate read once, so a close that lands during the migration's loop
+    # refuses this file in the closed words and never puts the removed folder back (X-seal-after-close).
+    with _sealing(engagement, target.parent, lambda _engagement: card) as seal:
+        paths.replace_private(target, _seal(seal.card, item.kind, data))
+        seal.own(target)
     return "sealed"
 
 

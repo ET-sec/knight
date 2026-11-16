@@ -188,7 +188,8 @@ def record(
     fields validate and before anything is signed or a passkey is asked; it never unwraps the key, so nothing asks for
     the passphrase. An engagement with no key, or one keyed under file custody, is refused there. The object is kept
     once the statement is signed, before the entry is appended; when the append is refused it stays, unreadable without
-    the key, until close removes the store.
+    the key, until close removes the store. The append takes `audit.not_closed`, so a close that lands after the seal
+    refuses the record in the closed words.
     """
     from knight import keystore, passkey, records
     from knight.authorize import summary_sha256
@@ -234,7 +235,10 @@ def record(
         records.store_evidence(engagement, sealed)
     except (records.RecordError, OSError) as exc:
         raise CallbackError(f"the phone callback's personal fields could not be sealed, so nothing was recorded: {exc}") from exc
-    return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": kept})
+    # A close that lands between the seal and here refuses the entry under the chain's lock, as a call's append is
+    # refused, so a closed chain never ends with a callback naming sealed fields close has removed (X-seal-after-close).
+    return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": kept},
+                        check=audit.not_closed(engagement))
 
 
 def _instant(value: Any) -> datetime | None:

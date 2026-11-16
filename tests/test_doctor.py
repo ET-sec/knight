@@ -480,11 +480,11 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
-EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "broker_keys")
+EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "closed_chains", "broker_keys")
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
 
 
 def _raise(exc):
@@ -546,7 +546,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed", "broker_keys"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 

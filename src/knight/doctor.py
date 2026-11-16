@@ -73,6 +73,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "custody", "custody"),
     (MACHINE, "backups", "backups"),
     (MACHINE, "evidence", "evidence_sealed"),
+    (MACHINE, "closed chains", "closed_chains"),
     (MACHINE, "broker keys", "broker_keys"),
 )
 
@@ -887,6 +888,31 @@ def backups() -> Check:
         return Check("backups", WARN, "; ".join(problems))
     snapshot_note = "; no local snapshot predates a migration" if moved else ""
     return Check("backups", OK, f"Time Machine skips {', '.join(str(path) for path in held)}{snapshot_note}")
+
+
+def closed_chains() -> Check:
+    """Whether a closed engagement's chain holds entries after its close (audit.after_close_lines), named and never refused.
+
+    WARN names each engagement with a kind after its close that Knight's own code is not expected to write there, or a
+    pause or legal hold opened after the close that no acknowledgement or release follows. OK gives the count when every
+    entry after a close is of an expected kind (audit.AFTER_CLOSE_EXPECTED). A chain that does not verify is the evidence
+    row's to name (X-seal-after-close)."""
+    flagged: list[str] = []
+    seen = 0
+    for name, entries, _why in _chains():
+        if entries is None:
+            continue
+        seen += len(audit.after_close(entries))
+        # The detection's fields decide, never the ending of a printed sentence.
+        open_ = [audit.after_close_line(found).removeprefix("after close: ") for found in audit.after_close_findings(entries)
+                 if found.flagged]
+        if open_:
+            flagged.append(f"{name}: {'; '.join(open_)}")
+    if flagged:
+        return Check("closed chains", WARN, "entries after a close: " + " | ".join(flagged) + "; knight audit verify names each one")
+    if seen:
+        return Check("closed chains", OK, f"{seen} entr{'y' if seen == 1 else 'ies'} after a close, each of a kind Knight writes there")
+    return Check("closed chains", OK, "no chain holds an entry after its close")
 
 
 def evidence_sealed() -> Check:

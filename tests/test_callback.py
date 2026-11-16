@@ -1236,3 +1236,27 @@ def test_sealed_details_that_are_not_a_callbacks_object_are_refused(tmp_path):
         digest = records.store_evidence("eng-1", json.dumps(doc, sort_keys=True).encode())
         with pytest.raises(records.RecordError, match="is not the details of a phone callback"):
             reader.callback_detail({"fields": {**first["data"]["fields"], "personal_sha256": digest}})
+
+
+def test_a_callback_record_that_a_close_lands_inside_is_refused_and_writes_nothing_after_it(tmp_path, monkeypatch, idle_daemons):
+    # Failed before: a whole close landing between the record's seal and its append left
+    # the chain ending engagement_closed, then authority_check, naming sealed fields close had removed, and the chain
+    # still verified. The append now takes audit.not_closed, as a call's does.
+    from knight import close
+
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    audit.halt("eng-1", "the test is over", "operator")
+    real, shut = records.store_evidence, []
+
+    def sealed_then_closed(engagement, data):
+        digest = real(engagement, data)
+        shut.append(close.close("eng-1", verified["operator"], key, pub, verified_scope=verified).entry)
+        return digest
+
+    monkeypatch.setattr(records, "store_evidence", sealed_then_closed)
+    with pytest.raises(audit.AuditError, match="^engagement eng-1 was closed at audit chain entry"):
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS)
+    entries = audit.read("eng-1")
+    assert shut and entries[-1]["kind"] == audit.CLOSED and entries[-1]["seq"] == shut[0]["seq"]

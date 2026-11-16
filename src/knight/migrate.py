@@ -116,6 +116,11 @@ def _record(engagement: str, out: Outcome, entries: list[dict[str, Any]]) -> dic
             "plaintext_to": before[-1].get("time") if before else None}
 
     def once(chain: list[dict[str, Any]]) -> str | None:
+        # A close that landed during the migration's loop refuses the entry, so a closed chain never names files its
+        # purge removed (X-seal-after-close); a migration run on a closed engagement writes no entry at all (migrate).
+        shut = audit.closed_entry(chain)
+        if shut is not None:
+            return audit.closed_refusal(engagement, shut)
         return f"engagement {engagement} was migrated by another command meanwhile" if _has(chain, records.MIGRATED) else None
 
     try:

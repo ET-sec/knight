@@ -25,6 +25,12 @@ knightd's worker holds, leased or started, stays and is named as a step by hand;
 rest, and with no knightd running every row goes. A knightd that does not answer fails this row alone, and close run
 again finishes it.
 
+A writer that took the engagement's writer card before close wrote its marker can still be sealing while close runs.
+Every writer seals through records._sealing, which never makes the engagement's own folder and reads the marker again
+after its write, so it either finds the folder gone and is refused, or takes back the file it made; the store row's
+walk counts an entry such a writer took back as removed (_vanished), and walks again while a late file kept the
+folder from going (WALKS), so the row says purged only once the folder is gone (X-seal-after-close).
+
 What close cannot reach is said, never claimed: UNREACHED, the rendered reports, which are the operator's deliverable
 and stay where they are, and the plans an older Knight wrote, which hold the graph a plan read in plaintext
 (a plan sealed since lies in the engagement's folder, which the store row removes whole).
@@ -32,8 +38,10 @@ and stay where they are, and the plans an older Knight wrote, which hold the gra
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -66,12 +74,42 @@ def _custody_kind(entries: list[dict[str, Any]]) -> str | None:
     return None
 
 
+# How many times a removal walks a folder that a late seal made not empty again (X-seal-after-close).
+WALKS = 3
+
+
+def _vanished(function: Any, path: str, exc: Any) -> None:
+    """shutil.rmtree's error hook: an entry gone before the walk reached it counts as removed, any other error stands.
+
+    A late seal takes back its own file while close walks the folder (records._sealing), so an entry the walk listed can
+    be gone when it gets there. Python 3.14 skips such an entry and 3.12 raises; this hook makes both skip it."""
+    error = exc if isinstance(exc, BaseException) else exc[1]
+    if isinstance(error, FileNotFoundError):
+        return
+    raise error
+
+
 def _remove_tree(folder: Path) -> None:
-    """Delete a folder and everything in it, links never followed, then flush the folder above it."""
+    """Delete a folder and everything in it, links never followed, then flush the folder above it.
+
+    An entry that vanished during the walk counts as removed (_vanished). A folder found not empty when the walk ends, a
+    late seal's file having landed in it, is walked again, up to WALKS walks; past that the error stands, so the row is
+    reported as not purged and never as purged with a file still there."""
     if folder.is_symlink():
         folder.unlink()
-    elif folder.exists():
-        shutil.rmtree(folder)
+    else:
+        for walk in range(WALKS):
+            if not folder.exists():
+                break
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(folder, onexc=_vanished)
+                else:
+                    shutil.rmtree(folder, onerror=_vanished)
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY or walk == WALKS - 1:
+                    raise
     if folder.parent.is_dir():
         paths.fsync_dir(folder.parent)
 

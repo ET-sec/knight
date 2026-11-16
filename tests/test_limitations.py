@@ -3231,25 +3231,36 @@ def test_limitations_says_two_alerts_around_a_step_do_not_prove_the_sensor_ran_t
     assert "later row" in closed and "canary" in closed, closed
 
 
-def test_limitations_says_a_joust_ingest_raced_by_a_close_can_leave_one_sealed_file_that_no_entry_names() -> None:
-    """The #200 survivor decisions and its read of 13ffaad4: ingest refuses a closed engagement before
-    the seal; a close between the seal and the append leaves nothing, since close removes the store whole; a close inside
-    the seal's own two steps puts the store back with one file nobody can open; any other refused append leaves one in an
-    open engagement; nothing reports either, and row X-ingest-close is the design that closes it."""
-    gap, effect, closed = _row_with(_gap_rows(), "ingest raced by a close")
-    for phrase in ("`knight joust ingest` refuses a closed engagement", "before it reads and seals", "leaves nothing",
-                   "between the seal and the pull's append leaves nothing", "removes the store whole",
-                   "inside the seal's own two steps", "`records.store_stream` checks the closed marker",
-                   "puts the purged store back", "a key the close has destroyed", "nobody can open it",
-                   "under the chain's lock", "`joust_pull`", "`engagement_closed` and nothing of the ingest",
-                   "running the close again removes the file", "ingest holds none", "`knight callback record`",
-                   "in an open engagement", "Nothing lists the store", "`knight audit verify` reads the chain alone",
-                   "no `knight doctor` row lists an engagement's evidence folder",
-                   "can make that removal fail", "reports its sealed store row as not purged"):
+def test_limitations_says_a_joust_ingest_whose_pull_entry_is_refused_leaves_its_sealed_file_in_an_open_engagement() -> None:
+    """The close race row: a close no longer
+    leaves a sealed file, since every writer seals through one helper that never makes the engagement's folder and
+    takes back what it made once the marker is there; what stays is an open engagement whose pull entry is refused
+    after the seal, a file no entry names that nothing reports."""
+    gap, effect, closed = _row_with(_gap_rows(), "pull entry is refused")
+    for phrase in ("`knight joust ingest` refuses a closed engagement", "before it reads and seals",
+                   "A close that lands later leaves nothing either", "`records._sealing`", "which never makes the engagement's own folder",
+                   "never makes the engagement's own folder", "reads the closed marker again", "taking back what it made",
+                   "counts a vanished entry as removed", "a chain that stops verifying", "What stays is the open engagement",
+                   "named by no entry", "Nothing lists the store", "`knight audit verify` reads the chain alone",
+                   "no `knight doctor` row lists an engagement's evidence folder"):
         assert phrase in effect, phrase
-    assert "still leaves the file sealed in the store" not in effect
-    assert "X-ingest-close" in closed and "lease" in closed and "under the chain's lock" in closed, closed
-    assert "`src/knight/records.py` is a boundary file" in closed, closed
+    for gone in ("puts the purged store back", "a key the close has destroyed", "can make that removal fail",
+                 "X-ingest-close", "ingest holds none"):
+        assert gone not in effect + closed, gone
+    assert "Not yet scheduled" in closed and "one step" in closed, closed
+
+
+def test_limitations_says_a_closed_engagements_chain_still_takes_an_append_with_no_check() -> None:
+    """The run credential, the callback record and every sealing writer refuse a closed
+    engagement, and the rest of the writers still append after a close for now; a Known gaps row says so, that
+    `knight audit verify` and doctor name each entry after the close, and that the rest is not built yet."""
+    gap, effect, closed = _row_with(_gap_rows(), "chain still takes an append that has no check")
+    for phrase in ("`engagement_closed`", "a run's credential", "a phone callback record", "`records._sealing`",
+                   "still taken after a close", "`knight authorize check`", "`knight audit verify`", "closed chains",
+                   "refuse nothing", "expected", "not expected", "legal hold opened after the close",
+                   "check no signature", "`audit.legal_hold`"):
+        assert phrase in effect, phrase
+    assert "Planned" in closed and "owner" in closed and "`audit.append`" in closed, closed
 
 
 def _stack_dump_section() -> str:

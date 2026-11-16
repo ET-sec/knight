@@ -21,9 +21,8 @@ import yaml
 
 import knightd_fixtures as kf
 import queue_rows
-from knight import (approval, audit, cli, close, commit, commitsvc, decision, eventlog, graph, keystore, knightd, parse,
-                    paths,
-                    queuestore, records, run, scope)
+from knight import (approval, audit, cli, close, commit, commitsvc, credential, decision, dispatch, eventlog, graph, keystore,
+                    knightd, parse, paths, queuestore, records, run, scope)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -886,3 +885,37 @@ def test_rows_knightd_held_under_the_halt_are_gone_after_close(pair, keys, tmp_p
         wait(lambda: daemon.commit.counts(OTHER)["done"] == len(theirs), "the other engagement's calls to run")
         assert daemon.commit.rows(ENGAGEMENT) == []
     assert [c["engagement"] for c in ran] == [ENGAGEMENT, OTHER, OTHER]
+
+
+def test_a_run_on_a_closed_engagement_is_refused_before_it_writes_anything(two, keys, capsys):
+    # Failed before: one knight run --calls on a closed engagement wrote
+    # credential_issue with no check and then credential_revoke, so the closed chain gained a new pause and a new legal
+    # hold that a close run again does not see. The run is refused in the closed words before anything is written.
+    shut = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
+    call = {"engagement": ENGAGEMENT, "run_id": "r9", **SCAN}
+    with pytest.raises(audit.AuditError, match=f"^engagement {ENGAGEMENT} was closed at audit chain entry {shut['seq']}"):
+        dispatch.execute_many([call], two[ENGAGEMENT], keys[1], workers=1, recheck=lambda: two[ENGAGEMENT])
+    assert kinds(ENGAGEMENT)[-1] == audit.CLOSED
+    entries = audit.entries(ENGAGEMENT)
+    assert audit.paused(entries, "r9", keys[1]) is None and audit.legal_hold(entries, keys[1]) is None
+
+
+def test_a_run_credential_is_never_issued_on_a_closed_engagement(two, keys):
+    # The same refusal under the chain's lock, where the issue entry is written: no credential_issue after the close.
+    shut = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
+    with pytest.raises(audit.AuditError, match=f"^engagement {ENGAGEMENT} was closed at audit chain entry {shut['seq']}"):
+        credential.RunCredential(ENGAGEMENT, {"r7"}, lambda: two[ENGAGEMENT], two[ENGAGEMENT])
+    assert kinds(ENGAGEMENT)[-1] == audit.CLOSED
+
+
+def test_a_renewal_racing_a_close_is_refused_in_the_closed_words_and_writes_no_renewal(two, keys, monkeypatch):
+    # A credential issued before the close, whose renewal passed its halted check just before the close landed (the
+    # check made blind here): the renewal entry is refused under the lock in the closed words, and the credential is
+    # revoked, which a held credential may still record after a close.
+    cred = credential.RunCredential(ENGAGEMENT, {"r7"}, lambda: {**two[ENGAGEMENT], "halted": False}, two[ENGAGEMENT])
+    shut = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
+    monkeypatch.setattr(audit, "halted", lambda engagement: False)
+    assert cred.renew() is False
+    assert cred.revoked_reason.startswith(f"engagement {ENGAGEMENT} was closed at audit chain entry {shut['seq']}")
+    after = kinds(ENGAGEMENT)[shut["seq"] + 1:]
+    assert after == ["credential_revoke"]

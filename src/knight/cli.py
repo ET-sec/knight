@@ -2293,7 +2293,13 @@ def _audit_verify(args: argparse.Namespace) -> int:
     path = audit.chain_path(args.engagement)
     if not path.exists():
         raise audit.AuditError(f"no audit chain for {args.engagement!r}")
-    print(f"chain intact: {audit.verify(path)} entries")
+    # Read once, so the count and what follows the close describe the same chain.
+    entries = audit.verified_entries(path.read_text(encoding="utf-8"))
+    print(f"chain intact: {len(entries)} entries")
+    # What follows the close, if the chain has one: named, never refused, and the exit code stays 0 (X-seal-after-close).
+    # A kind is whatever the chain holds, which its hashes do not vouch for, so each line goes through the terminal filter.
+    for line in audit.after_close_lines(entries):
+        print(t(line))
     return 0
 
 

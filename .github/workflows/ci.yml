@@ -217,6 +217,7 @@ jobs:
           tests/test_sandbox.py
           tests/test_schedjournal.py
           tests/test_scope.py
+          tests/test_seal_after_close.py
           tests/test_status_stuck.py
           tests/test_supply_fetch.py
           tests/test_supply_install.py
