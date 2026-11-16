@@ -1,9 +1,11 @@
 """The recorded demo bundle under demo/: how it is built from the golden lab flow, and how a test installs it.
 
 `build` runs the bundled lab's engagement of tests/test_report.py (`lab_engagement`) on the fake Docker under its held
-clock, copies an allowlist of the home into a folder laid out as demo/ (the audit chain and the engagement's sealed
-store, without its keys folder), then renders, signs and lints both tiers with demo/notes.yaml in the home, so the
-bundle's chain ends at the head that render is pinned at. No key of any kind is committed.
+clock, judges the hand-written sensor alerts of demo/falco-alerts.jsonl against that chain through the functions
+`knight joust ingest` calls (`record_alerts`), copies an allowlist of the home into a folder laid out as demo/ (the
+audit chain, which now ends with the verdict entries, and the engagement's sealed store, without its keys folder),
+then renders, signs and lints both tiers with demo/notes.yaml in the home, so the bundle's chain ends at the head
+that render is pinned at. `knight demo` judges nothing: it shows the verdicts this build recorded. No key of any kind is committed.
 The engagement's root is the SHA-256 of src/knight/demo.py `SEED`, a plain phrase
 anyone can read, so anyone can open the sealed demo evidence: the bundle is for a demo only, and its manifest says so.
 `install` makes the key files in the Knight home from the same phrase through Knight's own key code, as `knight demo`
@@ -16,10 +18,12 @@ KNIGHT_PARITY_WRITE in tests/parity.py, so a run meant to check it never rewrite
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import secrets
 import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from knight import audit, demo, keystore, scope
@@ -32,7 +36,17 @@ WRITE = "KNIGHT_DEMO_WRITE"
 MANIFEST = demo.MANIFEST
 SCHEMA = demo.SCHEMA
 # The files a person writes and reviews; the build copies them as they are, and the manifest lists their hashes.
-WRITTEN = ("README.md", demo.NOTES, demo.SCOPE)
+WRITTEN = ("README.md", demo.ALERTS, demo.NOTES, demo.SCOPE)
+# The hand-written sensor alerts the build judges, and the copy under tests/fixtures/falco/ the parser tests read.
+ALERTS = DEMO / demo.ALERTS
+# When the bundle's alert file is pulled: after its last alert, at 10:00:02 on the held clock's day.
+PULLED = datetime(2026, 10, 29, 10, 0, 3)
+ALERTS_FIXTURE = ROOT / "tests" / "fixtures" / "falco" / "demo-alerts.jsonl"
+# What the demo's scope holds beyond the example lab scope: the alert threshold `knight joust ingest` reads from the
+# signed scope. The build appends JOUST_BLOCK under the `scope` key of its own copy of the example, so the example and
+# its signature never move, and demo/scope.yaml holds the same block.
+JOUST = {"alert_priority": "Warning"}
+JOUST_BLOCK = "  joust:\n    alert_priority: Warning\n"
 # The home's files the demo needs: the chain and the engagement's sealed store. Paths are relative to the home.
 CHAIN = demo.CHAIN
 STORE = f"engagements/{ENGAGEMENT}.noindex/"
@@ -151,9 +165,50 @@ def seeded_create(monkeypatch) -> None:  # noqa: ANN001 - a pytest fixture
     monkeypatch.setattr(keystore, "create", create)
 
 
+def clock_from(monkeypatch, module, start: datetime) -> None:  # noqa: ANN001 - pytest fixture and a module
+    """Set `module`'s clock to read `start` and then one millisecond later at each reading, as the held clock does."""
+    tick = itertools.count()
+
+    class Ticking(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206 - the signature datetime.now has
+            return start.replace(tzinfo=tz) + timedelta(milliseconds=next(tick))
+
+    monkeypatch.setattr(module, "datetime", Ticking)
+
+
+def record_alerts(signed: Path, pub: Path, monkeypatch) -> list[dict]:  # noqa: ANN001 - pytest fixture
+    """Judge the bundle's alert file against the chain in the Knight home and write its verdict entries, through the
+    functions `knight joust ingest` calls and in its order (cli.py `_joust_ingest`); the entries written.
+
+    The threshold comes from the signed scope, the alerts from the Falco parser in the parser sandbox, and the file is
+    sealed into the engagement's evidence before any verdict names its hash. Every judged step must get a verdict: a
+    step the file's span does not cover would leave the demo with a step it cannot show."""
+    from knight import decision, joust, parsers, run, sandbox
+
+    verified = scope.verify(signed, pub)
+    assert verified.get("engagement") == ENGAGEMENT
+    # The file is pulled after its last alert, as a sensor's file is read once written: the chain's clock moves on to
+    # PULLED, still a millisecond at each reading, so no alert is dated after the pull and the span reaches every step.
+    clock_from(monkeypatch, audit, PULLED)
+    threshold = joust.alert_priority(verified)
+    before = audit.verified_entries(audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8"))
+    data = ALERTS.read_bytes()
+    alerts = sandbox.parse(parsers.get(joust.PARSER), data)
+    joust.span(alerts)
+    joust.prepare(alerts)
+    digest = run.store_evidence(ENGAGEMENT, data)
+    assert digest == hashlib.sha256(data).hexdigest(), "the sealed alert file is not named by the SHA-256 of its bytes"
+    written, _unjudged, _pulled = joust.ingest(ENGAGEMENT, alerts, threshold, digest, decision.scope_sha256(verified))
+    judged, _not = joust.steps(before)
+    assert [e["data"]["call_entry"] for e in written] == [step["call_entry"] for step in judged], f"a judged step got no verdict from the demo's alert file: {sorted({(u.get('reason'), u.get('call_entry')) for u in _unjudged}, key=str)}"
+    return written
+
+
 def build(home: Path, work: Path, into: Path, docker, monkeypatch) -> tuple[dict, dict[str, Path]]:  # noqa: ANN001 - pytest fixtures
-    """Run the golden lab flow in `home`, using `work` for the scope, keys and reports, and lay the bundle out in
-    `into`; return its manifest and the builder's own render of each tier, by tier.
+    """Run the golden lab flow in `home`, using `work` for the scope, keys and reports, judge the bundle's alert file
+    against its chain under the same held clock, and lay the bundle out in `into`; return its manifest and the
+    builder's own render of each tier, by tier.
 
     The home is copied before the render, so the bundle's chain ends at the head the builder's render is pinned at and
     holds no report_rendered entry and no report_signed entry made with the build's thrown-away key. The render then
@@ -166,7 +221,7 @@ def build(home: Path, work: Path, into: Path, docker, monkeypatch) -> tuple[dict
     private, pub = work / "op.key", work / "op.pub"
     scope.generate_key(private, pub)
     path = work / "scope.yaml"
-    shutil.copyfile(EXAMPLE, path)
+    path.write_bytes(EXAMPLE.read_bytes() + JOUST_BLOCK.encode("ascii"))
     scope.sign(path, private)
     held_clock(monkeypatch)
     seeded_create(monkeypatch)
@@ -174,6 +229,8 @@ def build(home: Path, work: Path, into: Path, docker, monkeypatch) -> tuple[dict
     # the bundle; tests/test_binding.py checks the real value.
     monkeypatch.setattr(run.binding, "digest", lambda bound: "e" * 64)
     lab_engagement((path, pub), docker, monkeypatch)
+    # Before the copy, so the bundle's chain ends with the verdict entries and its store holds the sealed alert file.
+    record_alerts(path, pub, monkeypatch)
     into.mkdir(parents=True)
     copy_home(home, into / demo.HOME)
     for name in WRITTEN:
@@ -198,8 +255,9 @@ def write(built: Path) -> None:
     (DEMO / MANIFEST).write_bytes((built / MANIFEST).read_bytes())
 
 
-def install(bundle: Path, into_home: Path) -> list[str]:
+def install(bundle: Path, into_home: Path, *, alerts: bool = True) -> list[str]:
     """Install the bundle laid out in `bundle` into the Knight home `into_home` as `knight demo` does: demo.read_bundle
     checks it against its manifest, and demo.install copies its home owner-only and makes the engagement's key files
-    from demo.SEED (demo.make_keys). Returns the files copied, which hold no key."""
-    return demo.install(demo.read_bundle(bundle), into_home)
+    from demo.SEED (demo.make_keys). With `alerts` false, a bundle recorded before the Joust, with no alert file, is
+    installed too. Returns the files copied, which hold no key."""
+    return demo.install(demo.read_bundle(bundle, alerts=alerts), into_home)

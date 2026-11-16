@@ -438,7 +438,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     report = importlib.import_module("knight.report")
     path, pub = signed
     notes = report.load_notes(NOTES)
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3") and report.RENDERER == "knight.report/3"
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4") and report.RENDERER == "knight.report/4"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -467,10 +467,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/3, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/4, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/3`" in raw
+    assert b"Renderer\\: `knight.report/4`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -478,11 +478,11 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/3"
+    assert entry["data"]["renderer"] == "knight.report/4"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
-    with pytest.raises(report.ReportError, match="knight.report/4"):
-        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/4")
+    with pytest.raises(report.ReportError, match="knight.report/5"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/5")
 
 
 def steady(raw: bytes) -> str:
@@ -643,7 +643,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == "knight.report/3"
+    assert d["tier"] == "full" and d["renderer"] == "knight.report/4"
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -1201,7 +1201,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/3", sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/4", sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]

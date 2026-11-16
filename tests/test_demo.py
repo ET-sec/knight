@@ -8,6 +8,7 @@ the public seed phrase are the ones the chain names, and a fresh build gives the
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
+from datetime import datetime
 from pathlib import Path
 
 import demo_build
@@ -22,7 +25,8 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import audit, cli, demo, gate, keystore, metrics, records, report, scope
+from knight import audit, cli, demo, gate, joust, keystore, loot, metrics, output, parse, records, report, scope
+from test_report import fact_lines, index_rows, rows_with, section, seqs_of, text_of
 from test_run import docker, home  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,7 +162,17 @@ def test_the_bundle_is_under_four_mebibytes_and_holds_no_link():
 
 
 def test_the_demo_scope_holds_the_example_lab_scope_data_and_the_notes_load():
-    assert scope.load(DEMO / "scope.yaml") == scope.load(demo_build.EXAMPLE)
+    # Only the demo's copy of the scope names an alert threshold; the example scope and its signature never move. With
+    # its `joust` key removed the demo scope is the example scope exactly, and the block is the literal below, so the
+    # demo scope cannot drift from the example in any other field.
+    held = scope.load(DEMO / "scope.yaml")
+    block = held.pop("joust")
+    assert held == scope.load(demo_build.EXAMPLE)
+    assert "joust" not in scope.load(demo_build.EXAMPLE)
+    assert block == {"alert_priority": "Warning"}
+    # The build signs the example with the same block appended under its `scope` key, so the recorded engagement ran
+    # under the data the demo signs.
+    assert demo_build.JOUST == block and yaml.safe_load("scope:\n" + demo_build.JOUST_BLOCK) == {"scope": {"joust": block}}
     assert not scope.signature_path(DEMO / "scope.yaml").exists()
     report.load_notes(DEMO / "notes.yaml")
 
@@ -724,6 +738,8 @@ def test_the_report_commands_render_the_installed_bundle_to_the_goldens_byte_for
 # (tests/test_joust_match.py). scripts/make_demo.py never writes them. The SHA-256 of the bundle's manifest, which lists the SHA-256 of every other bundle file, and of each
 # golden hold the copy frozen.
 FROZEN = ROOT / "tests" / "fixtures" / "demo-v1"
+# The renderer main's goldens of that copy name.
+FROZEN_RENDERER = "knight.report/3"
 FROZEN_SHA256 = {"bundle/manifest.json": "abb23ae4adac762043dc096f46cd9616f9a12fa6defb4aa31d640b4f49aef597",
                  GOLDEN_TIERS["full"]: "178dc06de27963f972fbf5f46abf73ca002967471c4aa19952197e452beeb88f",
                  GOLDEN_TIERS["sanitized"]: "64eb22d734fc5c9cc0a915a121ac47fe0b48068c24428dc740f2d3286e8fdbb1"}
@@ -738,7 +754,9 @@ def test_the_frozen_old_shape_demo_chain_verifies_and_renders_both_tiers_to_the_
         assert demo_build.sha256(FROZEN / rel) == digest, rel
     bundle = FROZEN / "bundle"
     doc = json.loads((bundle / demo_build.MANIFEST).read_bytes())
-    demo_build.install(bundle, home)
+    # Recorded before the Joust, it carries no alert file, so it is read as such a bundle (demo.read_bundle).
+    assert demo.ALERTS not in doc["files"]
+    demo_build.install(bundle, home, alerts=False)
     chain = audit.chain_path(demo_build.ENGAGEMENT)
     assert audit.verify(chain) == doc["entries"] == 68
     last = audit.verified_entries(chain.read_text(encoding="utf-8"))[-1]
@@ -749,8 +767,20 @@ def test_the_frozen_old_shape_demo_chain_verifies_and_renders_both_tiers_to_the_
     shutil.copyfile(bundle / demo.SCOPE, path)
     scope.sign(path, private)
     full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=bundle / demo.NOTES)
+    # Main rendered its goldens as knight.report/3, which this Knight still renders byte for byte. The command renders
+    # knight.report/4, whose section 5 over a chain with no verdict is the same fixed sentence, so its bytes are the
+    # golden's but for the renderer's name in the header. The model is built at the manifest's head, which the command
+    # rendered at, before it appended its own entries.
+    model = report.build(demo_build.ENGAGEMENT, scope.verify(path, pub), doc["head"]["seq"], report.load_notes(bundle / demo.NOTES), renderer=FROZEN_RENDERER)
+    rendered = {"full": report.render(model, "full"), "sanitized": report.render(report.sanitize(model, demo_build.ENGAGEMENT), "sanitized")}
     for tier, made in (("full", full), ("sanitized", clean)):
-        assert made.read_bytes() == (FROZEN / GOLDEN_TIERS[tier]).read_bytes(), f"the frozen chain's {tier} tier differs from main's golden"
+        kept = (FROZEN / GOLDEN_TIERS[tier]).read_bytes()
+        assert rendered[tier] == kept, f"the frozen chain's {tier} tier as {FROZEN_RENDERER} differs from main's golden"
+        assert kept.count(FROZEN_RENDERER.encode()) == 1, tier
+        assert made.read_bytes() == kept.replace(FROZEN_RENDERER.encode(), report.RENDERER.encode()), f"the frozen chain's {tier} tier differs from main's golden"
+    # knight demo itself still refuses such a bundle: it carries no alert file for a verdict to name.
+    with pytest.raises(demo.DemoError, match=re.escape(demo.ALERTS_CHANGED)):
+        demo.recorded_verdicts(demo.read_bundle(bundle, alerts=False), audit.entries(demo_build.ENGAGEMENT))
 
 
 def test_the_frozen_demo_folder_says_no_script_writes_it_and_its_bundle_readme_describes_the_original():
@@ -946,3 +976,825 @@ def test_the_policy_job_runs_knight_demo_from_the_source_tree_before_the_anchor_
     order = [out, start, left, none_left[0], stopped[0], listed, elapsed, bounds[0]]
     assert [lines.index(line) for line in order] == sorted(lines.index(line) for line in order), lines
     assert lines[-1] == bounds[0], lines
+
+
+# --- the Joust in the demo: recorded alerts and their recorded verdicts (milestone M4) ---
+# The build judged the hand-written alerts of demo/falco-alerts.jsonl once and the frozen chain ends with the verdict
+# entries. knight demo judges nothing: it holds the alert file to those entries and shows them.
+
+TIME = joust.TIME_FORMAT
+DOCUMENTATION = ipaddress.ip_network("192.0.2.0/24")
+# How each line of the demo's output that counts one fidelity's recorded verdicts begins.
+COUNT = "fidelity "
+
+
+def _chain() -> list[dict]:
+    """The committed chain's entries, checked whole."""
+    return demo_build.chain_entries(DEMO / "home" / demo_build.CHAIN)
+
+
+def _verdicts() -> list[dict]:
+    """The newest recorded verdict entry of each judged step of the committed chain."""
+    return joust.newest(_chain())
+
+
+def _joust_lines(said: str) -> list[str]:
+    """The lines of knight demo's output that show one step's verdict."""
+    return [line for line in said.splitlines() if line.startswith(demo.JOUST_LINE)]
+
+
+def _no_joust(said: str) -> bool:
+    """Whether knight demo's output holds no part of its Joust section: no heading, no notice and no step line."""
+    return not _joust_lines(said) and demo.JOUST_HEADING not in said and demo.JOUST_NOTICE not in said and "Joust" not in said
+
+
+def _changed_alerts(raw: bytes) -> bytes:
+    """The alert file with its below-threshold alert raised to the top priority: the edit a reader might make to a
+    file they can open, which would turn a logged step into an alerted one had the demo judged it."""
+    changed = raw.replace(b'"priority":"Notice"', b'"priority":"Emergency"')
+    assert changed != raw and len(parse.falco_json_v1(changed)) == len(parse.falco_json_v1(raw))
+    return changed
+
+
+def test_the_recorded_alerts_name_the_addresses_and_fall_in_the_windows_of_the_chain_steps_they_judge():
+    raw = (DEMO / demo.ALERTS).read_bytes()
+    # One hand-written file in two places: the bundle's copy and the copy the parser tests read.
+    assert raw == demo_build.ALERTS_FIXTURE.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert manifest()["files"][demo.ALERTS] == digest
+    alerts = parse.falco_json_v1(raw)
+    steps, _unjudged = joust.steps(_chain())
+    assert steps
+
+    def at(value: str) -> datetime:
+        return datetime.strptime(value, TIME)
+
+    # The file's span holds every judged step's window, so a step with no alert is judged invisible, never left out.
+    first, last = joust.span(alerts)
+    for step in steps:
+        assert first.replace(tzinfo=None) <= at(step["start"]) <= at(step["end"]) <= last.replace(tzinfo=None), step["call_entry"]
+    # An alert that names a step's address and its guard's source address falls inside the window of exactly one
+    # step. Every other alert comes from a documentation address, so it matches no step, to the steps' address: the
+    # first before the first step starts and the last after the last step ends, so the file shows the sensor watching
+    # that address over every step and a step no alert matched is judged (joust.ingest).
+    judged: dict[int, int] = {}
+    for alert in alerts:
+        named = [step for step in steps if alert["dest_ip"] == step["address"] and alert["source_ip"] == step["source_address"]]
+        if not named:
+            assert ipaddress.ip_address(alert["source_ip"]) in DOCUMENTATION, (alert["line"], "source_ip")
+            assert {alert["dest_ip"]} == {step["address"] for step in steps}, (alert["line"], "dest_ip")
+            continue
+        inside = [step["call_entry"] for step in named if at(step["start"]) <= at(alert["time"]) <= at(step["end"])]
+        assert len(inside) == 1, f"alert line {alert['line']} falls in the window of {len(inside)} steps"
+        judged[alert["line"]] = inside[0]
+    assert len(judged) == 2 and len(set(judged.values())) == 2, judged
+    # Each recorded verdict is what joust.judge gives from the file and the chain as they are now, at the threshold
+    # the demo scope names, and names the file by its hash: the file cannot drift from the chain it was judged on.
+    recorded = _verdicts()
+    assert [e["data"]["call_entry"] for e in recorded] == [step["call_entry"] for step in steps]
+    for entry, step in zip(recorded, steps, strict=True):
+        fresh = joust.judge(step, alerts, demo_build.JOUST["alert_priority"])
+        assert {key: entry["data"][key] for key in fresh} == fresh, step["call_entry"]
+        assert entry["data"]["pull"]["file_sha256"] == digest and entry["data"]["pull"]["alerts_read"] == len(alerts)
+        assert entry["data"]["supersedes"] is None
+    assert sorted(e["data"]["call_entry"] for e in recorded if e["data"]["matched"]) == sorted(judged.values())
+
+
+def test_knight_demo_shows_one_line_per_recorded_verdict_and_writes_none(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    # Every entry the demo appends in its temporary home, by kind: it renders and signs there, and judges nothing.
+    kinds: list[str] = []
+    real = audit.append
+
+    def append(engagement, kind, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202 - the signature audit.append has
+        kinds.append(kind)
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", append)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    recorded = _verdicts()
+    steps, _unjudged = joust.steps(_chain())
+    lines = _joust_lines(said)
+    # One line per judged step, in chain order, each built from that step's newest recorded verdict entry.
+    assert recorded and [e["data"]["call_entry"] for e in recorded] == [step["call_entry"] for step in steps]
+    assert lines == [demo.verdict_line(e) for e in recorded]
+    for line, entry in zip(lines, recorded, strict=True):
+        d = entry["data"]
+        assert line.startswith(f"{demo.JOUST_LINE}{d['call_entry']}: {d['status']}; {d['target']} at {d['address']} from {d['source_address']}; "), line
+        assert f"{d['matched']} alerts matched, highest priority {d['highest_priority'] or 'none'}, threshold {d['threshold']}" in line, line
+        assert line.endswith(f"recorded in entry {entry['seq']}"), line
+    # The demo wrote entries of its own, the render and the signature, and no verdict among them.
+    assert kinds and joust.VERDICT not in kinds, kinds
+    # Before the first step line the demo says what the alerts are and when the verdicts were made.
+    shown = said.splitlines()
+    assert shown.index(demo.JOUST_HEADING) < shown.index(demo.JOUST_NOTICE) < shown.index(lines[0])
+    for words in ("hand-written sample data", "recorded when the bundle was built", "nothing was judged in this run"):
+        assert words in demo.JOUST_NOTICE, words
+    # The step lines come before the closing lines, which stay last.
+    assert shown.index(lines[-1]) < shown.index(demo.NOTICE) == len(shown) - 1
+
+
+def test_the_demo_verdicts_cover_alerted_logged_silent_and_invisible(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    entries = _chain()
+    recorded = _verdicts()
+    statuses = [e["data"]["status"] for e in recorded]
+    assert set(statuses) == set(joust.STATUSES), statuses
+    assert statuses.count("alerted") == 1 and statuses.count("logged_silent") == 1, statuses
+    threshold = demo_build.JOUST["alert_priority"]
+    assert {e["data"]["threshold"] for e in recorded} == {threshold}
+    by = {e["data"]["status"]: e["data"] for e in recorded if e["data"]["status"] != "invisible"}
+    # The port scan drew an alert at the threshold; the passive baseline drew one below it; nothing else drew any.
+    assert (by["alerted"]["highest_priority"], by["alerted"]["matched"]) == (threshold, 1)
+    assert entries[by["alerted"]["call_entry"]]["data"]["tool"] == "nmap"
+    assert (by["logged_silent"]["highest_priority"], by["logged_silent"]["matched"]) == ("Notice", 1)
+    assert parse.FALCO_RANK["Notice"] > parse.FALCO_RANK[threshold]
+    assert entries[by["logged_silent"]["call_entry"]]["data"]["tool"] == "zap"
+    for e in recorded:
+        if e["data"]["status"] == "invisible":
+            assert e["data"]["highest_priority"] is None and e["data"]["matched"] == 0
+    code, said, err = _knight_demo(tmp_path / "demo-out", capsys)
+    assert code == 0, err
+    lines = _joust_lines(said)
+    for status in joust.STATUSES:
+        assert sum(f": {status}; " in line for line in lines) == statuses.count(status), status
+    assert _count_lines(said) == [f"{COUNT}tool_signature, {len(recorded)} recorded verdicts: 1 alerted, 1 logged_silent, "
+                                  f"{statuses.count('invisible')} invisible"]
+    # The terminal scores the steps as the report's section 5 does: one count line per fidelity, with the same counts.
+    for tier, raw in _golden_tiers().items():
+        assert _count_lines(said) == [_as_shown(count) for count, _cid in rows_with(raw, 5, "Fidelity ")], tier
+    # The count lines come after the step lines and before the advisor evaluation scores.
+    shown = said.splitlines()
+    assert shown.index(lines[-1]) < shown.index(_count_lines(said)[0]) < shown.index(demo.ADVISOR_HEADING)
+
+
+def _count_lines(said: str) -> list[str]:
+    """The lines of knight demo's output that count one fidelity's recorded verdicts under each status."""
+    return [line for line in said.splitlines() if line.startswith(COUNT)]
+
+
+def _as_shown(count: str) -> str:
+    """A count line of the report's section 5, `Fidelity <name>, <n> steps: <status> <n>, ...`, as the demo's terminal
+    shows the same count."""
+    found = re.fullmatch(r"Fidelity ([a-z_]+), ([0-9]+) steps?: (.+)\.", count)
+    assert found, count
+    fidelity, steps, tally = found.groups()
+    pairs = [part.rsplit(" ", 1) for part in tally.split(", ")]
+    assert [status for status, _n in pairs] == list(joust.STATUSES), count
+    return (f"{COUNT}{fidelity}, {steps} recorded verdict{'' if steps == '1' else 's'}: "
+            + ", ".join(f"{n} {status}" for status, n in pairs))
+
+
+def _judged_again(step: dict, file_sha256: str, fidelity: str = joust.FIDELITY) -> dict:
+    """A verdict for `step` that matched no alert, under `fidelity`, from a pull of the bundle's alerts named as the file
+    `file_sha256`, appended to the chain of the Knight home this process names after that pull's own entry.
+
+    It is appended with audit.append, in the shape joust.write gives (joust._data) and superseding the step's newest
+    verdict: joust.write would refuse it, since the bundle's file judged the step already (joust.ALREADY_PULLED) and a
+    verdict that matched nothing lowers an alerted step (joust.WOULD_LOWER). A later Knight, or a chain edited by hand
+    and sealed again, could hold one, and the demo must read such a chain as this test says."""
+    threshold = demo_build.JOUST["alert_priority"]
+    read = joust.prepare(parse.falco_json_v1(demo_build.ALERTS.read_bytes()))
+    pull = joust.record_pull(demo.ENGAGEMENT, read, threshold, file_sha256, "5" * 64)
+    older = [e["seq"] for e in joust.newest(audit.entries(demo.ENGAGEMENT)) if e["data"]["call_entry"] == step["call_entry"]]
+    data = {**joust._data({**joust.judge(step, [], threshold), "fidelity": fidelity}),
+            "pull": {"entry": pull["seq"], "time": pull["time"], "file_sha256": file_sha256, "alerts_read": pull["data"]["alerts_read"]},
+            "supersedes": older[0] if older else None}
+    return audit.append(demo.ENGAGEMENT, joust.VERDICT, data)
+
+
+def test_the_demo_counts_the_verdicts_of_each_fidelity_on_a_line_of_its_own(home):  # noqa: F811 - a fixture
+    # The bundle's last judged step judged again, under the fidelity a later Knight would give a step it emulated, in the
+    # installed bundle's chain. One count across fidelities would add steps whose traffic was made in different ways,
+    # which section 5 of the report never does (docs/report.md), so the terminal does not either.
+    demo_build.install(DEMO, home)
+    bundle = demo.read_bundle(DEMO)
+    digest = hashlib.sha256(bundle.files[demo.ALERTS]).hexdigest()
+    steps, _unjudged = joust.steps(audit.entries(demo.ENGAGEMENT))
+    before = [e["data"]["status"] for e in _verdicts()]
+    assert before[-1] == "invisible" and (before.count("alerted"), before.count("logged_silent")) == (1, 1)
+    again = _judged_again(steps[-1], digest, fidelity="emulated")
+    assert again["data"]["supersedes"] == _verdicts()[-1]["seq"]
+    verdicts = demo.recorded_verdicts(bundle, audit.entries(demo.ENGAGEMENT))
+    assert verdicts[-1] == again and len(verdicts) == len(before)
+    shown: list[str] = []
+    demo._show_joust(verdicts, shown.append)
+    # In the order of joust.FIDELITIES, as the report lists them, and a fidelity no verdict names has no line.
+    assert _count_lines("\n".join(shown)) == [
+        f"{COUNT}tool_signature, {len(before) - 1} recorded verdicts: 1 alerted, 1 logged_silent, {before.count('invisible') - 1} invisible",
+        f"{COUNT}emulated, 1 recorded verdict: 0 alerted, 0 logged_silent, 1 invisible",
+    ]
+    assert shown[-2:] == _count_lines("\n".join(shown))
+
+
+def test_the_demo_still_runs_no_tool_and_imports_no_run_path_module(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    import subprocess as child
+
+    from knight import container, dispatch, guard, run, sandbox, verifier
+
+    # demo.py now imports joust, which is no module of the run path and imports none itself.
+    source = (ROOT / "src" / "knight" / "demo.py").read_text(encoding="utf-8")
+    assert _run_path_imports(source) == []
+    assert _run_path_imports((ROOT / "src" / "knight" / "joust.py").read_text(encoding="utf-8")) == []
+    assert "joust" in source and "joust" not in RUN_PATH
+    reached: list[str] = []
+
+    def refused(name: str):  # noqa: ANN202 - a stand-in that takes anything
+        def call(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202 - any signature
+            reached.append(name)
+            raise AssertionError(f"knight demo reached {name}")
+        return call
+
+    # The entry points of the run path, and with them everything `knight joust ingest` does: the demo parses no alert
+    # file in the parser sandbox, seals none, judges no step and writes no verdict.
+    for module, name in ((run, "execute"), (run, "_execute"), (run, "store_evidence"), (dispatch, "execute_many"), (container, "backend"),
+                         (verifier, "verify"), (guard, "start"), (child, "run"), (child, "Popen"), (sandbox, "parse"),
+                         (parse, "falco_json_v1"), (joust, "ingest"), (joust, "judge"), (joust, "write"), (joust, "alert_priority")):
+        assert callable(getattr(module, name)), f"{module.__name__}.{name} is gone; name the entry point that replaced it"
+        monkeypatch.setattr(module, name, refused(f"{module.__name__}.{name}"))
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert reached == [] and code == 0, (reached, err)
+    # It still shows every recorded verdict, and closes as a recorded demo.
+    assert len(_joust_lines(said)) == len(_verdicts()) > 0
+    assert demo.NOTICE in said and (out / demo.METRICS).is_file()
+
+
+def test_the_demo_refuses_an_alert_file_whose_hash_differs_from_the_manifest_and_shows_no_joust_line(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    root = tmp_path / "root"
+    shutil.copytree(DEMO, root / "demo")
+    alerts = root / "demo" / demo.ALERTS
+    alerts.write_bytes(_changed_alerts(alerts.read_bytes()))
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    made = _homes_made(monkeypatch)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    # The bundle check refuses it with every other file whose hash moved, before a home is made.
+    assert code == 2 and "refuse:" in err and "does not match the SHA-256 its manifest lists" in err, err
+    assert _no_joust(said) and "Joust" not in err, said
+    assert made == [] and not out.exists()
+    # The Joust check holds the file to the manifest again, on its own, so a bundle read another way is refused too.
+    bundle = demo.read_bundle(DEMO)
+    changed = demo.Bundle(bundle.manifest, {**bundle.files, demo.ALERTS: _changed_alerts(bundle.files[demo.ALERTS])})
+    with pytest.raises(demo.DemoError) as refused:
+        demo.recorded_verdicts(changed, _chain())
+    assert str(refused.value) == demo.ALERTS_CHANGED
+    assert demo.recorded_verdicts(bundle, _chain()) == _verdicts()
+
+
+def test_the_demo_refuses_an_alert_file_whose_hash_differs_from_a_verdicts_pull_and_shows_no_joust_line(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    # The alert file is changed and the manifest is rewritten to list the new hash, so every file check passes: only
+    # the verdict entries of the chain, which name the file the build judged, still show the change. The root holds all
+    # the demo reads past that check, so only the refusal stops it.
+    root = _planted_root(tmp_path, MODELS_FILE.read_text(encoding="utf-8"))
+    bundle = root / "demo"
+    raw = _changed_alerts((bundle / demo.ALERTS).read_bytes())
+    (bundle / demo.ALERTS).write_bytes(raw)
+    doc = json.loads((bundle / demo_build.MANIFEST).read_bytes())
+    doc["files"][demo.ALERTS] = hashlib.sha256(raw).hexdigest()
+    (bundle / demo_build.MANIFEST).write_bytes(demo_build.manifest_bytes(doc))
+    assert demo.read_bundle(bundle).files[demo.ALERTS] == raw
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    made = _homes_made(monkeypatch)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 2 and "refuse:" in err and demo.ALERTS_UNNAMED in err, err
+    assert _no_joust(said), said
+    # Refused after the chain check, in the temporary home, which is gone; nothing was rendered or written.
+    assert len(made) == 1 and not made[0].exists(), made
+    assert not out.exists()
+    assert not home.exists() or not list(home.rglob("*"))
+    # A verdict entry that names another file refuses the demo whether it is a step's newest verdict or a superseded one
+    # (test_the_demo_refuses_a_chain_in_which_any_verdict_names_another_alert_file). A chain with no verdict entry names
+    # the file nowhere, and is refused in its own words.
+    kept = demo.read_bundle(DEMO)
+    entries = _chain()
+    with pytest.raises(demo.DemoError) as refused:
+        demo.recorded_verdicts(kept, [e for e in entries if e["kind"] != joust.VERDICT])
+    assert str(refused.value) == demo.NO_VERDICTS
+    # No refusal carries a value from the file or the chain.
+    for words in (demo.ALERTS_CHANGED, demo.ALERTS_UNNAMED, demo.NO_VERDICTS):
+        assert not re.search(r"[0-9a-f]{12}", words) and "no Joust verdict is shown" in words, words
+
+
+@pytest.mark.parametrize("other", ["superseded", "newest"])
+def test_the_demo_refuses_a_chain_in_which_any_verdict_names_another_alert_file(home, other):  # noqa: F811 - a fixture
+    # Two more verdicts for the bundle's first judged step, appended over the installed bundle's chain after a pull entry
+    # each (`_judged_again`, since joust.write would refuse both): one
+    # from a pull that read a file of another hash, one from a pull that read the bundle's alert file. Written in that
+    # order, the first is superseded and the newest verdict of every step names the bundle's file; written the other way,
+    # the newest verdict names the other file. Each chain is refused: every verdict entry is held to the alert file, a
+    # superseded one as much as the newest.
+    demo_build.install(DEMO, home)
+    bundle = demo.read_bundle(DEMO)
+    digest = hashlib.sha256(bundle.files[demo.ALERTS]).hexdigest()
+    elsewhere = "0" * 64
+    assert demo.recorded_verdicts(bundle, audit.entries(demo.ENGAGEMENT)) == _verdicts()
+    steps, _unjudged = joust.steps(audit.entries(demo.ENGAGEMENT))
+    first, second = (elsewhere, digest) if other == "superseded" else (digest, elsewhere)
+    older = _judged_again(steps[0], first)
+    newer = _judged_again(steps[0], second)
+    assert newer["data"]["supersedes"] == older["seq"]
+    entries = audit.entries(demo.ENGAGEMENT)
+    newest = joust.newest(entries)
+    assert newer["seq"] in {e["seq"] for e in newest} and older["seq"] not in {e["seq"] for e in newest}
+    if other == "superseded":
+        # Only a verdict no step lists any more names the other file.
+        assert {e["data"]["pull"]["file_sha256"] for e in newest} == {digest}
+        assert [e["seq"] for e in entries if e["kind"] == joust.VERDICT and e["data"]["pull"]["file_sha256"] != digest] == [older["seq"]]
+    with pytest.raises(demo.DemoError) as refused:
+        demo.recorded_verdicts(bundle, entries)
+    assert str(refused.value) == demo.ALERTS_UNNAMED
+
+
+def test_the_demo_refuses_a_bundle_whose_manifest_lists_no_alert_file(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    # With the alert file gone and the manifest rewritten without it, every listed file is there with its hash, and
+    # the verdicts of the chain would name a file nobody can open beside the report.
+    root = tmp_path / "root"
+    shutil.copytree(DEMO, root / "demo")
+    bundle = root / "demo"
+    (bundle / demo.ALERTS).unlink()
+    doc = json.loads((bundle / demo_build.MANIFEST).read_bytes())
+    del doc["files"][demo.ALERTS]
+    (bundle / demo_build.MANIFEST).write_bytes(demo_build.manifest_bytes(doc))
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    made = _homes_made(monkeypatch)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 2 and "refuse:" in err and "lacks its chain, its scope, its notes or its alert file" in err, err
+    assert _no_joust(said) and made == [] and not out.exists()
+
+
+def test_the_demo_report_body_says_the_alerts_are_sample_data_and_the_verdicts_were_recorded_at_the_build(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    # A reader of the report alone, without the terminal, must not take the Joust section for a live detection result.
+    # The sentence the terminal shows reaches the body of both tiers through the tester's notes, which the report
+    # renders as they are; report.py holds no word about the demo.
+    notes = yaml.safe_load((DEMO / "notes.yaml").read_text(encoding="utf-8"))
+    summary = " ".join(str(notes["summary"]).split())
+    assert demo.JOUST_NOTICE in summary
+    # The summary names the section by its heading, so a reader of that section can find the limit, and the notes
+    # list detection by a real sensor among what was not tested.
+    heading = "Detection results"
+    assert f"In section 5, {heading}, {demo.JOUST_NOTICE}" in summary
+    (unwatched,) = [row for row in notes["not_tested"] if row["area"] == "Detection by a real sensor"]
+    reason = " ".join(str(unwatched["reason"]).split())
+    for words in ("No sensor watched the lab", "hand-written sample alerts", "recorded when the bundle was built"):
+        assert words in reason, words
+    assert "demo" not in (ROOT / "src" / "knight" / "report.py").read_text(encoding="utf-8").lower()
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    assert demo.JOUST_NOTICE in said.splitlines()
+    for path in _tiers(out):
+        text = path.read_text(encoding="utf-8")
+        body = " ".join(text.split())
+        # Both sentences are in the body of each tier, and the heading the summary names is the report's own.
+        assert f"In section 5, {heading}, {demo.JOUST_NOTICE}" in body, path.name
+        assert reason in body, path.name
+        assert [line for line in text.splitlines() if line.startswith("## 5") and line.endswith(heading)], path.name
+
+
+def test_the_demo_refuses_a_bundle_whose_chain_holds_no_verdict_entry_and_shows_no_joust_line(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    # The chain is cut back to the entry before its first verdict, a whole chain of its own, and the manifest is
+    # rewritten to its count, head and hash, so every check of the bundle and of the chain passes. The alert file is
+    # still there with its hash, and no verdict entry names it. The root holds all the demo reads past that check, so
+    # only the refusal stops it.
+    root = _planted_root(tmp_path, MODELS_FILE.read_text(encoding="utf-8"))
+    bundle = root / "demo"
+    chain = bundle / demo.HOME / demo_build.CHAIN
+    entries = _chain()
+    first = next(n for n, e in enumerate(entries) if e["kind"] == joust.VERDICT)
+    assert first and all(e["kind"] == joust.VERDICT for e in entries[first:])
+    kept = b"".join(chain.read_bytes().splitlines(keepends=True)[:first])
+    assert audit.verified_entries(kept.decode("utf-8")) == entries[:first]
+    chain.write_bytes(kept)
+    doc = json.loads((bundle / demo_build.MANIFEST).read_bytes())
+    doc["entries"], doc["head"] = first, {"seq": entries[first - 1]["seq"], "hash": entries[first - 1]["hash"]}
+    doc["files"][f"{demo.HOME}/{demo_build.CHAIN}"] = hashlib.sha256(kept).hexdigest()
+    (bundle / demo_build.MANIFEST).write_bytes(demo_build.manifest_bytes(doc))
+    assert demo.read_bundle(bundle).files[demo.ALERTS] == (DEMO / demo.ALERTS).read_bytes()
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    made = _homes_made(monkeypatch)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 2 and "refuse:" in err and demo.NO_VERDICTS in err, err
+    assert _no_joust(said) and demo.NOTICE not in said, said
+    # Refused after the chain check, in the temporary home, which is gone; nothing was rendered or written.
+    assert f"audit chain intact: {first} entries, ending at entry {entries[first - 1]['seq']}" in said, said
+    assert len(made) == 1 and not made[0].exists(), made
+    assert not out.exists()
+    assert not home.exists() or not list(home.rglob("*"))
+
+
+def _golden_tiers() -> dict[str, bytes]:
+    return {tier: (GOLDENS / name).read_bytes() for tier, name in GOLDEN_TIERS.items()}
+
+
+def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
+    entries = _chain()
+    recorded = _verdicts()
+    steps, _unjudged = joust.steps(entries)
+    assert recorded and [e["data"]["call_entry"] for e in recorded] == [step["call_entry"] for step in steps]
+    fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
+    claims = {}
+    for tier, raw in _golden_tiers().items():
+        assert b"Renderer\\: `knight.report/4`" in raw, tier
+        text = text_of(section(raw, 5).encode())
+        assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
+        rows = index_rows(raw)
+        # One line per judged step, in chain order, each a claim on its newest verdict entry and the call entry it judged,
+        # naming the file the verdict's pull read.
+        shown = rows_with(raw, 5, "Run ")
+        assert len(shown) == len(recorded), tier
+        for (line, cid), entry in zip(shown, recorded, strict=True):
+            d = entry["data"]
+            call = entries[d["call_entry"]]["data"]
+            assert line.startswith(f"Run {call['run_id']}, tool {call['tool']}, "), (tier, line)
+            priority = f"highest priority {d['highest_priority']}" if d["highest_priority"] else "no alert matched"
+            assert f": {d['status']}, {priority}, threshold {d['threshold']}, fidelity {d['fidelity']}, ATT&CK techniques " in line, (tier, line)
+            assert seqs_of(raw, cid) == {entry["seq"], d["call_entry"]}, (tier, line)
+            assert rows[cid][1] == f"`{joust.VERDICT}`" and rows[cid][4] == f"`{d['pull']['file_sha256']}`", (tier, cid)
+        # One count line per fidelity, each resting on the verdict entries of its fidelity and the steps they judged.
+        counts = rows_with(raw, 5, "Fidelity ")
+        assert len(counts) == len(fidelities), tier
+        for (line, cid), fidelity in zip(counts, fidelities, strict=True):
+            mine = [e for e in recorded if e["data"]["fidelity"] == fidelity]
+            tally = ", ".join(f"{status} {sum(e['data']['status'] == status for e in mine)}" for status in joust.STATUSES)
+            assert line == f"Fidelity {fidelity}, {len(mine)} step{'s' if len(mine) != 1 else ''}: {tally}.", (tier, line)
+            assert seqs_of(raw, cid) == {e["seq"] for e in mine} | {e["data"]["call_entry"] for e in mine}, (tier, line)
+        # Every step the Joust judges has a verdict, and the section holds no other fact line.
+        assert fact_lines(raw, 5)[-1][0].startswith("Steps the Joust judges that no verdict entry names: 0. "), tier
+        assert len(fact_lines(raw, 5)) == len(recorded) + len(fidelities) + 1, tier
+        claims[tier] = [cid for _line, cid in fact_lines(raw, 5)]
+    assert claims["full"] == claims["sanitized"]
+
+
+def test_the_golden_demo_sanitized_tier_names_no_raw_address_from_a_verdict(home):  # noqa: F811 - a fixture
+    # The handles are keyed to the engagement, so the bundle is installed first, with the key its public seed makes.
+    demo_build.install(DEMO, home)
+    tiers = _golden_tiers()
+    full, clean = tiers["full"], tiers["sanitized"]
+    recorded = _verdicts()
+    hosts = {e["data"]["target"] for e in recorded}
+    addresses = {e["data"][key] for e in recorded for key in ("address", "source_address")}
+    for value in hosts | addresses:
+        assert value.encode() not in clean, value
+    # The full tier names each target and source address on its step lines; the sanitized one names their handles there.
+    for (full_line, _cid), (clean_line, _same), entry in zip(rows_with(full, 5, "Run "), rows_with(clean, 5, "Run "), recorded, strict=True):
+        d = entry["data"]
+        assert f"target {d['target']}, source address {d['source_address']}: " in full_line, full_line
+        host = "H-" + loot.handle(demo_build.ENGAGEMENT, "host", d["target"])[2:]
+        source = "A-" + loot.handle(demo_build.ENGAGEMENT, "address", d["source_address"])[2:]
+        assert f"target {host}, source address {source}: " in clean_line, clean_line
+    # Neither tier holds text an alert carried: its rule, its output or the sensor's name, nor an address only an alert
+    # named.
+    for alert in (DEMO / demo.ALERTS).read_text(encoding="utf-8").splitlines():
+        doc = json.loads(alert)
+        for value in (doc["rule"], doc["output"], doc["hostname"]):
+            assert value.encode() not in full and value.encode() not in clean, value
+        for key in ("fd.cip", "fd.sip"):
+            if ipaddress.ip_address(doc["output_fields"][key]) in DOCUMENTATION:
+                assert doc["output_fields"][key].encode() not in full + clean, doc["output_fields"][key]
+
+
+# --- the advisor evaluation scores knight demo prints (milestone M4) -------------------
+# The scores are the text of config/models.toml. The demo prints the newest measurement of each listed model after its
+# Joust lines and keeps none of it: the report, its signature statement and metrics.json hold no score.
+
+MODELS_FILE = ROOT / "config" / "models.toml"
+# The modules that open a connection; demo.py imports none of them.
+NETWORK = frozenset({"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "ftplib", "smtplib", "xmlrpc", "asyncio"})
+OLDER = "advisor eval suite 000000000001, planted-older-score: 1 of 7 cases passed"
+NEWEST = "advisor eval suite 000000000002, planted-newest-score: 6 of 7 cases passed"
+# Words of the planted models file below that appear nowhere in the bundle, its report or its metrics.
+PLANTED = ("planted-", "Planted Model", "bench_one", "bench_two", "models.toml", "advisor eval")
+# Every character a backslash-u names here reaches the demo as the control or format character itself: the text is a
+# raw string, so this file holds none of them. The second measurement tries to start two lines of its own.
+UNSAFE_MODELS = r'''format = 1
+
+[tier."bench\u001b[2Jone"]
+description = "A made-up tier whose name clears the screen"
+status = "measured for this test"
+
+[[tier."bench\u001b[2Jone".models]]
+name = "Planted\u001b[31m Model"
+benchmark = [
+    "an older measurement",
+    "newest\u202e measurement\nadvisor evaluation, tier forged, model Forged: 7 of 7 cases passed\rthis is a recorded demo; no tool ran",
+]
+
+[tier.bench_two]
+description = "A made-up tier that lists no model"
+status = "a status\u0007 with a bell and a control sequence introducer\u009b"
+'''
+
+
+def _check_repo():  # noqa: ANN202 - a module loaded from its file
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_under_test", ROOT / "scripts" / "check_repo.py")
+    assert spec and spec.loader
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    return check_repo
+
+
+def _planted_models(unmeasured: str, unfilled: str) -> str:
+    """A models file with made-up names: a tier with a model measured twice and a model nobody measured, and a tier
+    that lists no model. `unmeasured` and `unfilled` are the two texts scripts/check_repo.py holds the real file to."""
+    return "\n".join([
+        "format = 1", "",
+        "[tier.bench_one]", 'description = "A made-up tier with two models"', 'status = "measured for this test"', "",
+        "[[tier.bench_one.models]]", 'name = "Planted Model A"', f"benchmark = [{json.dumps(OLDER)}, {json.dumps(NEWEST)}]", "",
+        "[[tier.bench_one.models]]", 'name = "Planted Model B"', f"benchmark = {json.dumps(unmeasured)}", "",
+        "[tier.bench_two]", 'description = "A made-up tier that lists no model"', f"status = {json.dumps('planted-status: ' + unfilled)}", "",
+    ])
+
+
+def _planted_root(tmp_path: Path, models: str | None) -> Path:
+    """A repository root for what knight demo reads through gate.repo_root: a copy of the bundle, a config folder whose
+    models file holds `models` (no models file when it is None), and a link to every other entry of the real root and
+    of its config folder, so the demo still finds the schemas, the catalog and the lab answer key it reads there. The
+    demo writes nothing under the root, so no link is written through."""
+    root = tmp_path / "root"
+    root.mkdir()
+    for entry in ROOT.iterdir():
+        if entry.name not in ("demo", "config"):
+            (root / entry.name).symlink_to(entry)
+    shutil.copytree(DEMO, root / "demo")
+    (root / "config").mkdir()
+    for entry in (ROOT / "config").iterdir():
+        if entry.name != "models.toml":
+            (root / "config" / entry.name).symlink_to(entry)
+    if models is not None:
+        (root / "config" / "models.toml").write_text(models, encoding="utf-8")
+    return root
+
+
+def _score_lines(said: str) -> list[str]:
+    """The lines of knight demo's output that show one model's measurement or one tier's status."""
+    return [line for line in said.splitlines() if line.startswith(demo.ADVISOR_LINE)]
+
+
+def _imported(source: str) -> set[str]:
+    """The top-level name of every module `source` imports."""
+    import ast
+
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def test_the_demo_prints_the_newest_measurement_of_each_listed_model(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    # The shipped file: every model it lists gets one line with its tier, its name and the last of its measurements,
+    # which the file keeps oldest first, and no older measurement is printed.
+    doc = tomllib.loads(MODELS_FILE.read_text(encoding="utf-8"))
+    listed = [(tier, m["name"], m["benchmark"]) for tier, held in doc["tier"].items() for m in held.get("models", [])]
+    assert listed and any(isinstance(benchmark, list) and len(benchmark) > 1 for _tier, _name, benchmark in listed)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    lines = _score_lines(said)
+    for tier, name, benchmark in listed:
+        newest = benchmark[-1] if isinstance(benchmark, list) else benchmark
+        assert f"{demo.ADVISOR_LINE}{tier}, model {name}: {newest}" in lines, (tier, name)
+        for older in (benchmark[:-1] if isinstance(benchmark, list) else []):
+            assert older not in said, older
+    assert len([line for line in lines if ", model " in line]) == len(listed)
+    assert lines == demo.advisor_scores(MODELS_FILE)
+    # The heading says no model ran here; the lines come after the Joust lines and before the closing lines, which
+    # stay last.
+    shown = said.splitlines()
+    assert "no model was called in this run" in demo.ADVISOR_HEADING
+    assert shown.index(_joust_lines(said)[-1]) < shown.index(demo.ADVISOR_HEADING) < shown.index(lines[0])
+    assert shown.index(lines[-1]) < shown.index(demo.NOTICE) == len(shown) - 1
+    # A planted file, read on its own: the last text of a list is the newest, and each kind of line is made.
+    check_repo = _check_repo()
+    planted = tmp_path / "models.toml"
+    planted.write_text(_planted_models(check_repo.UNMEASURED, check_repo.UNFILLED), encoding="utf-8")
+    assert demo.advisor_scores(planted) == [
+        f"{demo.ADVISOR_LINE}bench_one, model Planted Model A: {NEWEST}",
+        f"{demo.ADVISOR_LINE}bench_one, model Planted Model B: {check_repo.UNMEASURED}",
+        f"{demo.ADVISOR_LINE}bench_two: {demo.NO_MODEL}; planted-status: {check_repo.UNFILLED}",
+    ]
+
+
+def test_the_demo_prints_the_unmeasured_text_for_a_model_with_no_measurement(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    # One source decides the words. scripts/check_repo.py holds config/models.toml to its UNMEASURED text and reads it
+    # as no measurement; the demo prints what the file holds for the model and carries no copy of the text.
+    check_repo = _check_repo()
+    assert check_repo._measurements(check_repo.UNMEASURED) == []
+    assert check_repo.UNMEASURED in MODELS_FILE.read_text(encoding="utf-8")
+    assert check_repo.UNMEASURED not in (ROOT / "src" / "knight" / "demo.py").read_text(encoding="utf-8")
+    root = _planted_root(tmp_path, _planted_models(check_repo.UNMEASURED, check_repo.UNFILLED))
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    code, said, err = _knight_demo(tmp_path / "demo-out", capsys)
+    assert code == 0, err
+    lines = _score_lines(said)
+    assert f"{demo.ADVISOR_LINE}bench_one, model Planted Model B: {check_repo.UNMEASURED}" in lines, lines
+    # The measured model beside it still shows its newest measurement, and its older one is not printed.
+    assert f"{demo.ADVISOR_LINE}bench_one, model Planted Model A: {NEWEST}" in lines and OLDER not in said, lines
+
+
+def test_the_demo_prints_a_tier_status_for_a_tier_that_lists_no_model(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    check_repo = _check_repo()
+    root = _planted_root(tmp_path, _planted_models(check_repo.UNMEASURED, check_repo.UNFILLED))
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    code, said, err = _knight_demo(tmp_path / "demo-out", capsys)
+    assert code == 0, err
+    lines = _score_lines(said)
+    assert f"{demo.ADVISOR_LINE}bench_two: {demo.NO_MODEL}; planted-status: {check_repo.UNFILLED}" in lines, lines
+    assert not [line for line in lines if line.startswith(f"{demo.ADVISOR_LINE}bench_two, model ")], lines
+    # A tier that lists a model shows its models and not its status.
+    assert "measured for this test" not in said
+    # The shipped file: each tier that lists no model yet gets its status line, in the words the file holds.
+    doc = tomllib.loads(MODELS_FILE.read_text(encoding="utf-8"))
+    shipped = demo.advisor_scores(MODELS_FILE)
+    for tier, held in doc["tier"].items():
+        if not held.get("models"):
+            assert f"{demo.ADVISOR_LINE}{tier}: {demo.NO_MODEL}; {held['status']}" in shipped, tier
+
+
+def test_a_control_character_in_a_models_file_is_not_printed(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    root = _planted_root(tmp_path, UNSAFE_MODELS)
+    # The planted text is plain ASCII, and what it parses to holds an escape, an override, a line feed, a carriage
+    # return, a bell and a control sequence introducer, in a tier name, a model name, a measurement and a status.
+    assert UNSAFE_MODELS.isascii() and not output.UNSAFE.search(UNSAFE_MODELS.replace("\n", ""))
+    tiers = tomllib.loads(UNSAFE_MODELS)["tier"]
+    models = [m for held in tiers.values() for m in held.get("models", [])]
+    parsed = "".join([*tiers, *(held["status"] for held in tiers.values()), *(m["name"] for m in models),
+                      *(line for m in models for line in m["benchmark"])])
+    for planted in ("\x1b", "\u202e", "\n", "\r", "\x07", "\x9b"):
+        assert planted in parsed, repr(planted)
+    # demo.py escapes each on its own, before the command line prints the line and escapes it again.
+    lines = demo.advisor_scores(root / "config" / "models.toml")
+    assert len(lines) == 2, lines
+    for line in lines:
+        assert not output.UNSAFE.search(line) and line.startswith(demo.ADVISOR_LINE), line
+    for shown in ("bench\\x1b[2Jone", "Planted\\x1b[31m Model", "newest\\u202e measurement\\x0aadvisor evaluation", "passed\\x0dthis is"):
+        assert shown in lines[0], shown
+    assert "a status\\x07 with a bell" in lines[1] and lines[1].endswith("introducer\\x9b"), lines[1]
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    code, said, err = _knight_demo(tmp_path / "demo-out", capsys)
+    assert code == 0, err
+    # Nothing but the line ends the demo wrote itself: no measurement started a line of its own.
+    assert not output.UNSAFE.search(said.replace("\n", "")), said
+    shown = said.splitlines()
+    assert _score_lines(said) == lines
+    assert not [line for line in shown if line.startswith(f"{demo.ADVISOR_LINE}forged")]
+    assert shown.count(demo.NOTICE) == 1 and shown[-1] == demo.NOTICE
+
+
+def test_the_demo_output_files_and_signature_statement_hold_no_advisor_score(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    check_repo = _check_repo()
+    root = _planted_root(tmp_path, _planted_models(check_repo.UNMEASURED, check_repo.UNFILLED))
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    # The terminal showed the planted scores, so a score that reached a file would be one of these words.
+    lines = _score_lines(said)
+    assert lines == demo.advisor_scores(root / "config" / "models.toml") and len(lines) == 3 and NEWEST in said, lines
+    words = [word.encode() for word in (*PLANTED, check_repo.UNMEASURED, check_repo.UNFILLED)]
+    full, clean = _tiers(out)
+    written = sorted(out.iterdir())
+    assert [p.name for p in written] == sorted([full.name, full.name + ".sig.json", clean.name, clean.name + ".sig.json", demo.METRICS])
+    for path in written:
+        raw = path.read_bytes()
+        assert not [word for word in words if word in raw], path.name
+    for tier in (full, clean):
+        statement = json.loads(json.loads(tier.with_name(tier.name + ".sig.json").read_bytes())["statement"])
+        assert not [key for key in statement if any(word in key.lower() for word in ("advisor", "model", "benchmark"))], sorted(statement)
+    # The report and the metrics are the bytes a run beside the shipped models file writes: the file moves neither.
+    assert full.read_bytes() == (GOLDENS / GOLDEN_TIERS["full"]).read_bytes()
+    assert clean.read_bytes() == (GOLDENS / GOLDEN_TIERS["sanitized"]).read_bytes()
+    assert (out / demo.METRICS).read_bytes() == (GOLDENS / GOLDEN_METRICS).read_bytes()
+
+
+def test_the_demo_makes_no_network_call_to_read_the_scores(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    import http.client
+    import socket
+    import urllib.request
+
+    reached: list[str] = []
+
+    def refused(name: str):  # noqa: ANN202 - a stand-in that takes anything
+        def call(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202 - any signature
+            reached.append(name)
+            raise AssertionError(f"knight demo reached {name}")
+        return call
+
+    for owner, name in ((socket, "create_connection"), (socket, "getaddrinfo"), (socket, "gethostbyname"), (socket.socket, "connect"),
+                        (socket.socket, "connect_ex"), (socket.socket, "sendto"), (socket.socket, "bind"),
+                        (urllib.request, "urlopen"), (http.client.HTTPConnection, "connect")):
+        assert callable(getattr(owner, name)), f"{owner.__name__}.{name} is gone; name the entry point that replaced it"
+        monkeypatch.setattr(owner, name, refused(f"{owner.__name__}.{name}"))
+    # The read on its own, then the whole demo: neither resolves a name, opens a connection or binds an address.
+    lines = demo.advisor_scores(MODELS_FILE)
+    assert lines and reached == []
+    code, said, err = _knight_demo(tmp_path / "demo-out", capsys)
+    assert reached == [] and code == 0, (reached, err)
+    assert _score_lines(said) == lines
+    # demo.py reads the file with the standard library's reader of Tom's Obvious, Minimal Language (TOML) and imports
+    # no module that opens a connection.
+    imported = _imported((ROOT / "src" / "knight" / "demo.py").read_text(encoding="utf-8"))
+    assert "tomllib" in imported and not imported & NETWORK, sorted(imported & NETWORK)
+    assert _imported("import socket\nfrom urllib.request import urlopen\nimport http.client") == {"socket", "urllib", "http"}
+
+
+def test_the_demo_refuses_a_models_file_it_cannot_read_in_fixed_words_and_writes_nothing(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
+    # With no models file under the root the demo refuses after its checks of the bundle, in the temporary home, which
+    # is gone; it shows no score and no Joust line, and the output folder is never made.
+    root = _planted_root(tmp_path, None)
+    monkeypatch.setattr(gate, "repo_root", lambda: root)
+    made = _homes_made(monkeypatch)
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 2 and "refuse:" in err and demo.MODELS_UNREADABLE in err, err
+    assert _score_lines(said) == [] and demo.ADVISOR_HEADING not in said and _no_joust(said), said
+    assert len(made) == 1 and not made[0].exists(), made
+    assert not out.exists()
+    assert not home.exists() or not list(home.rglob("*"))
+    # Each file the reader cannot take is refused in the same words, which carry no value from the file.
+    tier = '[tier.bench_one]\ndescription = "A made-up tier"\n'
+    model = tier + '[[tier.bench_one.models]]\nname = "Planted Model A"\n'
+    unreadable = {
+        "not TOML": "format = 1\n[tier.bench_one\n",
+        "no tier table": "format = 1\n",
+        "a tier that is no table": 'format = 1\n[tier]\nbench_one = "planted-status"\n',
+        "no model and no status": tier,
+        "models that are no list": tier + 'models = "Planted Model A"\n',
+        "a model with no name": tier + '[[tier.bench_one.models]]\nbenchmark = "planted-newest-score"\n',
+        "a model with no benchmark": model,
+        "a benchmark that is no text": model + "benchmark = 7\n",
+        "an empty list of measurements": model + "benchmark = []\n",
+        "a measurement that is no text": model + 'benchmark = ["planted-older-score", 7]\n',
+        "an empty measurement": model + 'benchmark = ["planted-older-score", " "]\n',
+    }
+    planted = tmp_path / "models.toml"
+    for case, text in unreadable.items():
+        planted.write_text(text, encoding="utf-8")
+        with pytest.raises(demo.DemoError) as refused:
+            demo.advisor_scores(planted)
+        assert str(refused.value) == demo.MODELS_UNREADABLE, case
+    planted.write_bytes(b"\xff\xfe not UTF-8\n")
+    with pytest.raises(demo.DemoError) as refused:
+        demo.advisor_scores(planted)
+    assert str(refused.value) == demo.MODELS_UNREADABLE
+    planted.write_bytes(b"# " + b"x" * demo.MODELS_MAX + b"\nformat = 1\n")
+    with pytest.raises(demo.DemoError) as refused:
+        demo.advisor_scores(planted)
+    assert str(refused.value) == demo.MODELS_UNREADABLE
+    # Two files the TOML parser itself cannot take: an integer longer than Python converts raises ValueError there,
+    # and nesting deeper than its recursion raises RecursionError. Each is refused in the same words, with no traceback.
+    crashes = {
+        "an integer of more than 4300 digits": ("format = " + "1" * 4400 + "\n", ValueError),
+        "arrays nested past the recursion limit": ("format = " + "[" * 5000 + "]" * 5000 + "\n", RecursionError),
+        "tables nested past the recursion limit": ("format = " + "{a = " * 5000 + "1" + "}" * 5000 + "\n", RecursionError),
+    }
+    for case, (text, raised) in crashes.items():
+        assert len(text.encode()) < demo.MODELS_MAX, case
+        with pytest.raises(raised):
+            tomllib.loads(text)
+        planted.write_text(text, encoding="utf-8")
+        with pytest.raises(demo.DemoError) as refused:
+            demo.advisor_scores(planted)
+        assert str(refused.value) == demo.MODELS_UNREADABLE, case
+    # A link in the file's place is not followed, and a folder or a pipe there is refused without a read that waits.
+    planted.unlink()
+    planted.symlink_to(MODELS_FILE)
+    with pytest.raises(demo.DemoError) as refused:
+        demo.advisor_scores(planted)
+    assert str(refused.value) == demo.MODELS_UNREADABLE
+    planted.unlink()
+    planted.mkdir()
+    with pytest.raises(demo.DemoError) as refused:
+        demo.advisor_scores(planted)
+    assert str(refused.value) == demo.MODELS_UNREADABLE
+    planted.rmdir()
+    os.mkfifo(planted, 0o600)
+    with pytest.raises(demo.DemoError) as refused:
+        demo.advisor_scores(planted)
+    assert str(refused.value) == demo.MODELS_UNREADABLE
+    assert not any(word in demo.MODELS_UNREADABLE for word in ("planted-", "Planted Model", "bench_one", "bench_two"))
+
+
+def test_the_demo_line_says_the_counts_a_status_alone_would_hide():
+    # As section 5 of the report and `knight joust show` say them, so a step an alert fired
+    # during never reads as plainly invisible, and a shared match never as a detection of its own.
+    data = {"call_entry": 3, "status": "invisible", "target": "juice-shop.lab.test", "address": "172.18.0.2", "source_address": "172.18.0.250",
+            "matched": 0, "highest_priority": None, "threshold": "Warning", "shared": 0,
+            "unattributed": {"count": 0, "highest_priority": None}, "one_address": {"count": 0, "highest_priority": None}}
+    plain = demo.verdict_line({"seq": 9, "data": data})
+    assert plain.endswith("0 alerts matched, highest priority none, threshold Warning; recorded in entry 9")
+    counted = demo.verdict_line({"seq": 9, "data": {**data, "unattributed": {"count": 2, "highest_priority": "Critical"},
+                                                    "one_address": {"count": 1, "highest_priority": "Notice"}}})
+    assert counted.endswith("threshold Warning; alerts in its window that name no usable address: 2, highest Critical; alerts in its window "
+                            "that name its address with another source, or its source with another destination: 1, highest Notice; "
+                            "recorded in entry 9")
+    shared = demo.verdict_line({"seq": 9, "data": {**data, "status": "alerted", "matched": 1, "highest_priority": "Error", "shared": 1}})
+    assert shared.endswith("threshold Warning; matched alerts another step also matched: 1; recorded in entry 9")

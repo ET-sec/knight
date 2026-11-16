@@ -11,7 +11,8 @@ summary: >
   the missing content security policy header and the cross-domain misconfiguration were replayed and
   verified. No tool ran while this report was made. The demo's evidence key is made from a public seed,
   so anyone can open the sealed demo evidence: the sealing shows the format and keeps nothing
-  confidential.
+  confidential. In section 5, Detection results, the sensor alerts in this demo are hand-written sample data,
+  and its Joust verdicts were recorded when the bundle was built; nothing was judged in this run.
 findings:
   F-0e6e1e0e138feb62a11c7b8b:
     why: Without a content security policy a browser has no second line of defense against injected script.
@@ -22,3 +23,7 @@ findings:
 not_tested:
   - area: Anything outside the bundled lab
     reason: The demo replays one recorded engagement of the bundled lab and reaches no other system.
+  - area: Detection by a real sensor
+    reason: >-
+      No sensor watched the lab. The Joust section rests on hand-written sample alerts and on verdicts
+      recorded when the bundle was built, so it shows the format of a detection score and measures nothing.

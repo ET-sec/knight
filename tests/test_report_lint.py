@@ -9,20 +9,40 @@ that the sanitized tier holds no token of the full model.
 
 A hand edit changes the file's SHA-256, so no `report_rendered` entry names it. Most tests below record the edited
 bytes through `report.write`, as the render command records a report, so the chain vouches for them and what fails
-is the rule each test is about."""
+is the rule each test is about.
 
+The last tests are about section 5 under `knight.report/4`. Their steps are written by the real run path on the fake
+Docker with the chain's clock held, and their verdicts by `joust.write` or `knight joust ingest`, over the example
+scope with a `joust` block (tests/test_joust_cli.py)."""
+
+import hashlib
 import importlib
+import json
 import re
 from pathlib import Path
 
 import pytest
 import sealed
 import yaml
+from opabin import needs_opa
 
-from knight import cli, decision, findings, parse, records, run, scope
+from knight import audit, cli, decision, findings, joust, parse, records, run, scope
 from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, scan
-from test_report import NOTES, keys, plant_osint, proof, refused_call, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
-from test_run import home  # noqa: F401 - fixture
+from test_joust_cli import falco, ingest, one_step, scoped, two_steps, verdicts  # noqa: F401 - scoped is a fixture
+from test_joust_match import CANARY, DEST, SOURCE, alerts, pulled, clock, edges, inside  # noqa: F401 - clock is a fixture
+from test_joust_match import line as falco_line
+from test_report import NOTES, keys, plant_osint, proof, refused_call, rows_with, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
+from test_run import docker, home  # noqa: F401 - fixtures
+
+# The file a pull read, by its SHA-256 (test_joust_match.pulled with its default digest).
+PULL_SHA = "a" * 64
+
+
+def wrote(verdicts: list[dict], digest: str = "a") -> list[dict]:
+    """The verdict entries joust.write appends for `verdicts`, under a pull entry written here for a file whose hash is
+    `digest` 64 times (test_joust_match.pulled)."""
+    written, _listed = joust.write(ENGAGEMENT, verdicts, pulled(digest))
+    return written
 
 
 def report():
@@ -801,9 +821,9 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/3", "knight.report/4"), renderer="knight.report/4")
-    assert lint(path, signed) == ["the report was rendered by 'knight.report/4', which this version of Knight does not render "
-                                  "(knight.report/1, knight.report/2, knight.report/3)"]
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/4", "knight.report/5"), renderer="knight.report/5")
+    assert lint(path, signed) == ["the report was rendered by 'knight.report/5', which this version of Knight does not render "
+                                  "(knight.report/1, knight.report/2, knight.report/3, knight.report/4)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)
@@ -820,3 +840,311 @@ def test_a_header_naming_another_head_than_its_entry_fails(home, tmp_path, signe
                                                       f"entry {seq - 1}\\, hash `{earlier['hash']}`"))
     problems = lint(path, signed)
     assert f"the header's at is not the one the report_rendered entry at audit chain entry {entry['seq']} records" in problems
+
+
+# --- section 5 under knight.report/4: the Joust's verdicts ---------------------------------------------------------
+
+
+def joust_scope(scoped) -> tuple[Path, Path]:  # noqa: F811 - the fixture's value
+    """The Joust scope fixture as this module's helpers take a signed scope: its path and the public key."""
+    return scoped[3], scoped[2]
+
+
+def joust_lab(scoped):  # noqa: F811 - the fixture's value
+    """Two steps the run path wrote and one verdict for each through joust.write, the first alerted and the second
+    invisible, both from one pull: the steps and the verdict entries."""
+    one, two = two_steps(scoped)
+    first, second = wrote([joust.judge(one, alerts(falco_line(inside(one), "Critical")), "Warning"),
+                                             joust.judge(two, [], "Warning")])
+    assert (first["data"]["status"], second["data"]["status"]) == ("alerted", "invisible")
+    return (one, two), (first, second)
+
+
+def joust_report(scoped):  # noqa: F811 - the fixture's value
+    """The full tier at the head: its model, its lines, and the claim id of the line section 5 gives the nmap step."""
+    full, _clean = models(joust_scope(scoped))
+    raw = report().render(full, "full")
+    ((_shown, cid),) = rows_with(raw, 5, "tool nmap")
+    return full, lines_of(raw), cid
+
+
+def kept_full(full, lines: list[str]) -> Path:
+    return recorded(full, "full", "\n".join(lines).encode("utf-8"))
+
+
+def entry_at(seq: int) -> dict:
+    return next(e for e in audit.entries(ENGAGEMENT) if e["seq"] == seq)
+
+
+@needs_opa
+def test_a_joust_claim_naming_a_missing_verdict_entry_fails(scoped, home, docker, clock):  # noqa: F811
+    (one, _two), (first, _second) = joust_lab(scoped)
+    pair = joust_scope(scoped)
+    full, lines, cid = joust_report(scoped)
+    head = full.head["seq"]
+    no_verdict = f"claim {cid} is a Joust claim, and names no Joust verdict entry in the chain at entry {head}"
+    n, cells = index_row(lines, cid)
+    assert cells[2] == f"{one['call_entry']}\\, {first['seq']}"
+    # The claim names an entry past the head where its verdict entry was.
+    cells[2] = f"{one['call_entry']}\\, {head + 50}"
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert f"claim {cid} names audit entry {head + 50}, which is not in the chain at entry {head}" in problems
+    assert no_verdict in problems
+    # The claim names the step's start entry there instead: that entry is in the chain with its hash, and is no verdict.
+    start = entry_at(one["start_entry"])
+    cells[2] = f"{one['call_entry']}\\, {start['seq']}"
+    cells[3] = cells[3].replace(first["hash"], start["hash"])
+    assert start["hash"] in cells[3] and first["hash"] not in cells[3]
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert no_verdict in problems
+    assert not any("which is not in the chain" in p or "a hash the chain does not hold" in p for p in problems)
+
+
+@needs_opa
+def test_a_joust_claim_whose_verdict_names_a_call_the_claim_omits_fails(scoped, home, docker, clock):  # noqa: F811
+    (one, _two), (first, _second) = joust_lab(scoped)
+    pair = joust_scope(scoped)
+    full, lines, cid = joust_report(scoped)
+    no_call = f"claim {cid} rests on the Joust verdict at audit entry {first['seq']} and names no call entry as the one it judged"
+    # As rendered, the claim names its verdict entry and the call entry that verdict judged, and the report lints.
+    assert lint(kept_full(full, lines), pair) == []
+    n, whole = index_row(lines, cid)
+    call = entry_at(one["call_entry"])
+    assert call["kind"] == "call" and call["hash"] in whole[3]
+    # The claim names its verdict entry alone.
+    cells = list(whole)
+    cells[2], cells[3] = str(first["seq"]), f"`{first['hash']}`"
+    lines[n] = " | ".join(cells)
+    assert no_call in lint(kept_full(full, lines), pair)
+    # The claim names the step's start entry where the call entry was: an entry of the chain, and not the one judged.
+    start = entry_at(one["start_entry"])
+    cells = list(whole)
+    cells[2] = f"{start['seq']}\\, {first['seq']}"
+    cells[3] = whole[3].replace(call["hash"], start["hash"])
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert no_call in problems
+    assert not any("which is not in the chain" in p or "a hash the chain does not hold" in p for p in problems)
+
+
+@needs_opa
+def test_a_joust_claim_naming_a_hash_the_verdict_does_not_hold_fails(scoped, home, docker, clock):  # noqa: F811
+    (_one, _two), (first, _second) = joust_lab(scoped)
+    pair = joust_scope(scoped)
+    full, lines, cid = joust_report(scoped)
+    no_pull = f"claim {cid} rests on the Joust verdict at audit entry {first['seq']} and does not name the SHA-256 of the file its pull read"
+    n, cells = index_row(lines, cid)
+    # As rendered, the claim names the file the verdict's pull read, which the verdict entry holds, and the report lints.
+    assert cells[4] == f"`{PULL_SHA}` |" and first["data"]["pull"]["file_sha256"] == PULL_SHA
+    assert lint(kept_full(full, lines), pair) == []
+    unrelated = "ab" * 32
+    cells[4] = f"`{unrelated}` |"
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert f"claim {cid} names SHA-256 {unrelated}, which no entry it rests on holds" in problems
+    assert no_pull in problems
+    # A Joust claim that names no SHA-256 at all does not resolve either.
+    cells[4] = "none |"
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert no_pull in problems and not any("which no entry it rests on holds" in p for p in problems)
+
+
+@needs_opa
+def test_a_hand_edited_joust_line_fails_the_rerender(scoped, home, docker, clock):  # noqa: F811
+    joust_lab(scoped)
+    pair = joust_scope(scoped)
+    full, lines, _cid = joust_report(scoped)
+    n = next(i for i, text in enumerate(lines) if text.startswith("- Run ") and "`alerted`" in text)
+    edited = lines[n].replace("`alerted`", "`invisible`", 1)
+    assert edited != lines[n]
+    lines[n] = edited
+    problems = lint(kept_full(full, lines), pair)
+    assert f"line {n + 1} differs from the report rendered again at audit chain entry {full.head['seq']}" in problems
+    # The claim on the line still resolves: only the render done again sees the changed status.
+    assert not any(p.startswith("claim ") or "claim marker" in p for p in problems)
+    # A count is held the same way.
+    full, lines, _cid = joust_report(scoped)
+    n = next(i for i, text in enumerate(lines) if text.startswith("- Fidelity "))
+    edited = lines[n].replace("`invisible` 1", "`invisible` 0", 1)
+    assert edited != lines[n]
+    lines[n] = edited
+    problems = lint(kept_full(full, lines), pair)
+    assert f"line {n + 1} differs from the report rendered again at audit chain entry {full.head['seq']}" in problems
+    assert not any(p.startswith("claim ") or "claim marker" in p for p in problems)
+
+
+@needs_opa
+def test_the_sanitized_tier_holds_no_alert_text_and_no_raw_address_from_a_verdict(scoped, home, docker, clock, tmp_path):  # noqa: F811
+    r = report()
+    # A verdict entry's target and its two addresses are target side values, so the sanitized tier's handle table and
+    # the leak search of rule 7 know them.
+    assert r.TARGET_SIDE[joust.VERDICT] == (("target", "host"), ("address", "address"), ("source_address", "address"))
+    one = one_step(scoped)
+    # One alert that matches the step, with a canary in its rule, its output, every tag and every other field a sensor fills.
+    planted = falco_line(inside(one), "Critical", rule=f"rule {CANARY}", output=f"output {CANARY}\x1b[31m", tags=[f"tag {CANARY}", CANARY],
+                         hostname=f"{CANARY}.lab.test", source=CANARY)
+    planted["output_fields"].update({"proc.name": CANARY, "proc.cmdline": f"nmap {CANARY}", CANARY: CANARY})
+    path = falco(tmp_path, planted, *edges(one), name=f"{CANARY}.jsonl")
+    assert CANARY in json.dumps(parse.falco_json_v1(path.read_bytes()))
+    assert ingest(scoped, path) == 0
+    (verdict,) = verdicts()
+    assert (verdict["data"]["status"], verdict["data"]["address"], verdict["data"]["source_address"]) == ("alerted", DEST, SOURCE)
+    pair = joust_scope(scoped)
+    full, clean = models(pair)
+    assert {r.Value("juice-shop.lab.test", "host"), r.Value(DEST, "address"), r.Value(SOURCE, "address")} <= set(full.hidden)
+    raws = {"full": r.render(full, "full"), "sanitized": r.render(clean, "sanitized")}
+    file_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    for tier, raw in raws.items():
+        ((shown, cid),) = rows_with(raw, 5, "Run ")
+        assert ": alerted, highest priority Critical, threshold Warning, " in shown, tier
+        assert f"`{file_sha}` |" in index_row(lines_of(raw), cid)[1][4], tier
+        # No text the alert carried is in either tier, in any case, and no escape character.
+        assert CANARY.lower().encode() not in raw.lower() and b"\x1b" not in raw, tier
+    assert SOURCE.encode() in raws["full"] and b"juice-shop.lab.test" in raws["full"]
+    # The sanitized tier names the step's target and source address by handle, and holds neither address nor the target.
+    ((shown, _cid),) = rows_with(raws["sanitized"], 5, "Run ")
+    assert re.search(r", target H-[0-9a-f]{12}, source address A-[0-9a-f]{12}: alerted, ", shown)
+    for value in (SOURCE, DEST, "juice-shop.lab.test"):
+        assert value.encode() not in raws["sanitized"], value
+    # Both tiers lint: every Joust claim resolves, and rule 7 finds no target side value in the sanitized tier.
+    for model, tier in ((full, "full"), (clean, "sanitized")):
+        assert lint(recorded(model, tier, raws[tier]), pair) == [], tier
+
+
+@needs_opa
+def test_a_joust_claim_kind_is_accepted_and_an_unknown_kind_still_fails(scoped, home, docker, clock):  # noqa: F811
+    joust_lab(scoped)
+    pair = joust_scope(scoped)
+    full, lines, cid = joust_report(scoped)
+    n, cells = index_row(lines, cid)
+    assert cells[1] == f"`{joust.VERDICT}`" and joust.VERDICT in report().CLAIM_KINDS
+    # Every claim of section 5 is of the verdict kind, and the report lints with them.
+    raw = "\n".join(lines).encode("utf-8")
+    kinds = {index_row(lines, c)[1][1] for _shown, c in rows_with(raw, 5, "")}
+    assert kinds == {f"`{joust.VERDICT}`"}
+    assert lint(kept_full(full, lines), pair) == []
+    cells[1] = "`joust_verdicts`"
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert f"claim {cid} names kind 'joust_verdicts', which is not a claim kind" in problems
+    # A kind lint does not know is named as that and is not resolved as a Joust claim.
+    assert not any("Joust" in p for p in problems)
+
+
+@needs_opa
+def test_a_joust_pull_claim_lints_and_one_naming_no_pull_or_not_its_file_fails(scoped, home, docker, clock):  # noqa: F811
+    # A chain whose only pull judged nothing gives section 5 one count, a claim of the pull
+    # kind on the pull entry and the step it counts. It lints; one that names no pull entry, or not the file the pull
+    # read, fails.
+    one = one_step(scoped)
+    blind = pulled("c", seen=alerts(*edges(one)))
+    assert blind["data"]["known_source_alerts"] == 0
+    pair = joust_scope(scoped)
+    full, _clean = models(pair)
+    raw = report().render(full, "full")
+    ((_shown, cid),) = rows_with(raw, 5, "Steps the Joust judges")
+    lines = lines_of(raw)
+    n, whole = index_row(lines, cid)
+    assert whole[1] == f"`{joust.PULL}`" and joust.PULL in report().CLAIM_KINDS
+    assert lint(kept_full(full, lines), pair) == []
+    head = full.head["seq"]
+    # The claim names the step's call entry alone.
+    call = entry_at(one["call_entry"])
+    cells = list(whole)
+    cells[2], cells[3] = str(call["seq"]), f"`{call['hash']}`"
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert f"claim {cid} is a Joust pull claim, and names no Joust pull entry in the chain at entry {head}" in problems
+    # The claim names the pull entry and the call entry, and not the file the pull read.
+    cells = list(whole)
+    assert cells[4] == f"`{'c' * 64}` |"
+    cells[4] = "none |"
+    lines[n] = " | ".join(cells)
+    problems = lint(kept_full(full, lines), pair)
+    assert f"claim {cid} rests on the Joust pull at audit entry {blind['seq']} and does not name the SHA-256 of the file it read" in problems
+
+
+@needs_opa
+def test_lint_still_passes_a_report_rendered_before_any_verdict_existed(scoped, home, docker, clock):  # noqa: F811
+    r = report()
+    one, two = two_steps(scoped)
+    pair = joust_scope(scoped)
+    full, clean = models(pair)
+    at = full.head["seq"]
+    kept = [recorded(full, "full", r.render(full, "full")), recorded(clean, "sanitized", r.render(clean, "sanitized"))]
+    assert [lint(path, pair) for path in kept] == [[], []]
+    wrote([joust.judge(one, alerts(falco_line(inside(one), "Critical")), "Warning"), joust.judge(two, [], "Warning")])
+    # The report is pinned at the head it had: verdicts written since change nothing lint reads for it.
+    assert [lint(path, pair) for path in kept] == [[], []]
+    # The renderer that lists the verdicts holds their addresses among its hidden values. A report one of the older
+    # renderers writes over the chain as it is now reads no verdict entry: its hidden values are the ones it held before
+    # a verdict existed, and both tiers are the bytes the renderer wrote before verdict entries had a row to read.
+    notes = r.load_notes(NOTES)
+    assert r.Value(SOURCE, "address") in r.build(ENGAGEMENT, scoped[0], None, notes).hidden
+    for renderer in r.NO_JOUST:
+        model = r.build(ENGAGEMENT, scoped[0], None, notes, renderer=renderer)
+        assert r.Value(SOURCE, "address") not in model.hidden, renderer
+        assert model.hidden == r.build(ENGAGEMENT, scoped[0], at, notes, renderer=renderer).hidden, renderer
+        with_row = (r.render(model, "full"), r.render(r.sanitize(model, ENGAGEMENT), "sanitized"))
+        with pytest.MonkeyPatch.context() as without:
+            without.delitem(r.TARGET_SIDE, joust.VERDICT)
+            bare = r.build(ENGAGEMENT, scoped[0], None, notes, renderer=renderer)
+            assert bare.hidden == model.hidden, renderer
+            assert (r.render(bare, "full"), r.render(r.sanitize(bare, ENGAGEMENT), "sanitized")) == with_row, renderer
+        # It writes and lints as it did before the Joust section existed.
+        for m, tier, raw in ((model, "full", with_row[0]), (r.sanitize(model, ENGAGEMENT), "sanitized", with_row[1])):
+            assert lint(recorded(m, tier, raw), pair) == [], (renderer, tier)
+
+
+@needs_opa
+def test_a_report_3_whose_free_text_spells_a_verdict_source_address_renders_and_lints_as_it_did(scoped, home, docker, clock, tmp_path):  # noqa: F811
+    # knight.report/3 lists no verdict, so a verdict entry gives it nothing to hide. Free text that both tiers show can
+    # spell the address a guard gave a tool with a port after it, a form the shape pass does not read as an address, so
+    # the sanitized tier prints it as written. That has to stay so once a verdict entry holds the same address: the
+    # token table replaces a value it holds wherever it is spelled, and other bytes would fail lint rules 3 and 7.
+    r = report()
+    renderer = "knight.report/3"
+    assert renderer in r.NO_JOUST
+    one = one_step(scoped)
+    spelled = f"seen from {SOURCE}:44321"
+    # A refused call's reason, which section 7 prints on a fact line, and a row of the tester's own not tested list,
+    # which it prints as tester prose.
+    refused_call(run_id="rs", reasons=(spelled,))
+    data = yaml.safe_load(NOTES.read_text())
+    data["not_tested"].append({"area": "Sensor placement", "reason": f"The one alert the tester read was {spelled}."})
+    notes_path = tmp_path / "notes-source.yaml"
+    notes_path.write_text(yaml.safe_dump(data))
+    notes = r.load_notes(notes_path)
+    pair = joust_scope(scoped)
+
+    def rendered():
+        model = r.build(ENGAGEMENT, scoped[0], None, notes, renderer=renderer)
+        clean = r.sanitize(model, ENGAGEMENT)
+        return (model, "full", r.render(model, "full")), (clean, "sanitized", r.render(clean, "sanitized"))
+
+    before = rendered()
+    for _model, tier, raw in before:
+        assert section(raw, 7).count(spelled) == 2, tier
+    (verdict,) = wrote([joust.judge(one, alerts(falco_line(inside(one), "Critical")), "Warning")])
+    assert verdict["data"]["source_address"] == SOURCE
+    after = rendered()
+    assert r.Value(SOURCE, "address") not in after[0][0].hidden
+    for (_old, tier, old), (_new, _tier, new) in zip(before, after, strict=True):
+        # Both tiers still print the text as written, and sections 5 and 7 are the bytes they were before the verdict.
+        assert section(new, 7).count(spelled) == 2, tier
+        assert (section(new, 5), section(new, 7)) == (section(old, 5), section(old, 7)), tier
+    # The bytes are the ones the renderer wrote before a verdict entry had a row among the target side values, and a
+    # report kept with those bytes lints as it did, in both tiers.
+    with pytest.MonkeyPatch.context() as without:
+        without.delitem(r.TARGET_SIDE, joust.VERDICT)
+        earlier = rendered()
+    assert [raw for _model, _tier, raw in earlier] == [raw for _model, _tier, raw in after]
+    for model, tier, raw in earlier:
+        assert lint(recorded(model, tier, raw), pair, notes=notes_path) == [], tier
+    # The renderer that lists the verdict shows its source address as a handle, in the free text too.
+    listed = r.build(ENGAGEMENT, scoped[0], None, notes)
+    clean = r.render(r.sanitize(listed, ENGAGEMENT), "sanitized")
+    assert listed.renderer == r.RENDERER and SOURCE.encode() not in clean and b":44321" in clean

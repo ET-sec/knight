@@ -50,12 +50,29 @@ What this docstring says such a line holds is what the web row prints. A
 report whose rows print criteria tables of different SHA-256 in section 6
 is refused, since a report records one.
 
+Section 5 holds the Joust's verdicts (`_detection`, joust.py) when the chain
+holds one at the head: for each step the newest verdict entry that names it
+(`joust.newest`), with its run, tool, profile, target, source address, status,
+highest matched priority, threshold, fidelity and ATT&CK technique ids; then a
+count of the steps under each status for each fidelity, each fidelity apart;
+then a count of the steps the Joust judges that no verdict entry names
+(`joust.not_judged`, under `joust.NO_PULL` or `joust.NO_KNOWN_SOURCE`). Each of those lines is a
+claim of the verdict kind (`joust.VERDICT`) on the verdict entries it read, the
+call entries they judged and the SHA-256 of the file each pull read. A verdict
+entry holds no alert text, so the section holds none. A chain with no verdict
+keeps the one fixed sentence (`NO_DETECTION`), and so does every renderer in
+`NO_JOUST` whatever the chain holds: `knight.report/4` is the first to list a
+verdict. A verdict entry stops the build when it is not one `joust.write`
+writes (`_verdict`): its shape, a status, highest priority and threshold that
+disagree, a copy of a step field that differs from the step the chain gives,
+or an ATT&CK id outside `ATTACK_ID`.
+
 Section 6 lists every finding that is not in section 4: a dropped one with
 the verifier's or the tester's reason, and a candidate with its latest
 inconclusive verdict, a drop a later scan reported again with the drop and
 that scan, its replay with no verdict, or what the verifier would do with it
-(`verify.web.replayable`) and the SHA-256 of the criteria table. Only
-`knight.report/3` reads such a drop as reopened: a report rendered as
+(`verify.web.replayable`) and the SHA-256 of the criteria table.
+`knight.report/3` and every later renderer read such a drop as reopened: a report rendered as
 `knight.report/1` or `knight.report/2` reads the chain with every drop final
 (`DROPS_FINAL`), as it did when it was written, so its "Dropped" line and its
 lint stay as they were.
@@ -140,7 +157,10 @@ the scope cannot be read. The rules:
    entry a claim names is in the chain at the head with its hash; every
    SHA-256 a claim names is one its entries hold; and every run record, OSINT
    record and evidence file those entries name is read through records.py
-   and hashed again.
+   and hashed again. A claim of the Joust's verdict kind names at least one
+   verdict entry, and for each one the call entry it judged and the SHA-256
+   of the file its pull read, which the verdict entry holds. Lint checks that
+   hash against the chain entry and does not read the pull's file again.
 5. Section 4 holds only findings verified at the head that no
    `finding_rejected` entry names, so a candidate there fails; in the
    sanitized tier by their keyed ids (`keyed_id`). Each `finding_rejected`
@@ -200,7 +220,7 @@ from typing import Any
 import yaml
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, decision, failure, findings, loot, osint, passkey, paths, records, run, schema, tools
+from knight import audit, decision, failure, findings, joust, loot, osint, passkey, paths, records, run, schema, tools
 from knight.gate import repo_root
 from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
@@ -208,16 +228,19 @@ from knight.verify import VerifyError
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 
-RENDERER = "knight.report/3"
+RENDERER = "knight.report/4"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
-# one of them wrote renders and lints as it did; only knight.report/3 reads a drop a later scan reported again as reopened.
+# one of them wrote renders and lints as it did; knight.report/3 and every later one read a drop a later scan reported again as reopened.
 DROPS_FINAL = (CITES_ONE_REPLAY, "knight.report/2")
+# The renderers written before the Joust wrote verdicts: section 5 is their one fixed sentence whatever the chain holds,
+# so a report one of them wrote renders and lints as it did; only knight.report/4 lists the newest verdict of each step there.
+NO_JOUST = (*DROPS_FINAL, "knight.report/3")
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
 SIGNED = "report_signed"
-CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed")
+CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed", joust.VERDICT, joust.PULL)
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")
 # The kinds a proof Knight checked itself carries (authorize.Prover.check): a DNS record or a file the host served.
 CHECKED_METHODS = ("dns", "well_known")
@@ -402,7 +425,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _scope(chain, verified_scope, scope_sha, scope_claim),
         _methodology(chain, calls),
         _findings(chain, verified, life, notes, renderer),
-        Section(5, "Detection results", (_text("Detection scoring comes in milestone M4; this report holds no detection results."),)),
+        _detection(chain, renderer),
         six,
         _not_tested(chain, verified_scope, calls, failed, notes),
         _stops(chain),
@@ -411,13 +434,16 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _tester(notes),
     )
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=_hidden(entries, verified_scope), renderer=renderer)
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=_hidden(entries, verified_scope, renderer), renderer=renderer)
 
 
 # The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it. A refused or
 # halted call's resolved address is never rendered on its own line, but the gate writes it into the call's reasons.
+# A verdict entry names the step's target, its canonical address and the address the guard gave the tool, which no
+# other entry kind listed here holds. Its row is read only for a renderer that lists verdicts (`_hidden`).
 TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
     "call": (("target", "host"), ("resolved_address", "address")),
+    joust.VERDICT: (("target", "host"), ("address", "address"), ("source_address", "address")),
     PROOF: (("entry", "host"), ("name", "url")),
     "authorization_revoked": (("entry", "host"), ("name", "url")),
     "osint_query": (("subject", "host"),),
@@ -426,13 +452,20 @@ TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
 SCOPE_SIDE = ("targets", "excluded", "flagged_decoys", "capture")
 
 
-def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any]) -> tuple[Value, ...]:
-    """Every target side value the entries and the scope hold: each call's target and resolved address, each proof's entry
-    and name, each OSINT query's subject, each lane stop's target, and the scope's entries with the addresses it lists."""
+def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], renderer: str) -> tuple[Value, ...]:
+    """Every target side value the entries and the scope hold: each call's target and resolved address, each Joust
+    verdict's target, address and source address, each proof's entry and name, each OSINT query's subject, each lane
+    stop's target, and the scope's entries with the addresses it lists.
+
+    A renderer in NO_JOUST reads no verdict entry here, as it reads none in section 5. The sanitized tier's token table
+    (`_token_table`) and the leak search of lint rule 7 (`_leaks`) are built from these values, and a value in the
+    table is replaced wherever free text spells it, with a port after it too, where the shape pass leaves it as
+    written. With a verdict's source address in its table, a report one of those renderers wrote would render other
+    bytes once the chain gained a verdict, and would no longer lint."""
     out: list[Value] = []
     for e in entries:
         d = e.get("data")
-        if isinstance(d, dict):
+        if isinstance(d, dict) and not (e.get("kind") == joust.VERDICT and renderer in NO_JOUST):
             out += [Value(d[field], kind) for field, kind in TARGET_SIDE.get(str(e.get("kind")), ()) if isinstance(d.get(field), str) and d[field]]
     for field in SCOPE_SIDE:
         out += [Value(item, "host") for item in sc.get(field) or [] if isinstance(item, str) and item]
@@ -690,6 +723,164 @@ def _excerpt(claim: Claim, f: dict[str, Any]) -> list[Line]:
     if f.get("attack"):
         out.append(_fact(claim, "Attack the scanner sent: ", _v(f["attack"], "excerpt"), ".", full_only=True))
     return out
+
+
+# Section 5 as every renderer in NO_JOUST writes it, and as knight.report/4 writes it for a chain that holds no verdict
+# entry and no pull entry.
+NO_DETECTION = "Detection scoring comes in milestone M4; this report holds no detection results."
+# Section 5's first line under knight.report/4 for a chain that holds pull entries and no verdict entry: each pull judged
+# nothing, as when no alert came from a source address the engagement's calls used, or no step lay where the file spoke.
+PULLS_ONLY = ("The Joust read Falco alerts Knight read from a file and wrote no verdict. Each pull entry names that file by its SHA-256, "
+              "which the evidence index gives. This report holds no text an alert carried.")
+# A MITRE ATT&CK technique id as section 5 prints one: T and four digits, or a sub-technique id with a dot and three
+# more. scripts/check_repo.py ATTACK_ID is where the tree defines the pattern, and it holds every shipped profile to it;
+# a script is not a module the report can import, so this is a second spelling, which tests/test_report_joust.py holds
+# equal to that one.
+ATTACK_ID = re.compile(r"T[0-9]{4}(\.[0-9]{3})?")
+# The reasons `joust.not_judged` gives a step the Joust judges that no verdict entry names: no pull has judged it yet,
+# or the newest pull that spans it named no source address the chain's calls used, so it judged nothing.
+UNNAMED = (joust.NO_PULL, joust.NO_KNOWN_SOURCE)
+# A verdict entry as section 5 reads it: its data, the step it judged as the chain gives that step (`joust.steps`), the
+# data of the step's call entry, and the SHA-256 of its pull's file.
+Verdict = tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]
+
+
+def _written(data: dict[str, Any]) -> bool:
+    """Whether a verdict entry's data has the shape `joust.write` gives one. `joust._data` is the one definition of that
+    shape and joust.py gives the check no public name, so it is called here and no rule is copied: the status, the
+    fidelity and the priorities are in joust.py's closed sets, and the status, the highest priority, the match count and
+    the threshold agree."""
+    try:
+        joust._data(data)
+    except joust.JoustError:
+        return False
+    return True
+
+
+def _verdict(chain: _Chain, entry: dict[str, Any], steps: dict[int, dict[str, Any]]) -> Verdict:
+    """One verdict entry read for section 5, against `steps`, the chain's judged steps by call entry (`joust.steps`).
+
+    An entry `joust.write` would not write stops the build, in fixed words that name the entry and none of its values:
+    one whose shape `joust._data` refuses (`_written`); one that names no judged step of this chain; one whose copy of
+    a step field (joust.STEP_FIELDS: the run id, the target, the addresses and the ATT&CK ids among them) differs from
+    what the chain gives the step, compared as JSON so true is not 1, as `joust.write` compares them under the chain's
+    lock; one whose window is not the step's; and one whose pull is not a pull entry of this chain, older than the
+    verdict, with the time, file hash, alert count and threshold the verdict gives it (`joust._agrees`, as `joust.write`
+    checks it). So does an entry whose step holds an ATT&CK id outside `ATTACK_ID`,
+    which a call entry holds only when its profile named one, and no shipped profile does. So every value a step line
+    prints is one both entries its claim names hold, the verdict entry and its call entry, and each id it prints as an
+    ATT&CK technique has the shape of one."""
+    held = entry.get("data")
+    data: dict[str, Any] = held if isinstance(held, dict) else {}
+    step = steps.get(data["call_entry"]) if type(data.get("call_entry")) is int else None
+    held_pull = data.get("pull")
+    # A pull that is no mapping is read as an empty one, which names no pull entry, so `_pulled_by` refuses it on its
+    # own and no later check has to lean on the file hash test before it.
+    pull: dict[str, Any] = held_pull if isinstance(held_pull, dict) else {}
+    sha = pull.get("file_sha256")
+    if (step is None or not _written(data) or not isinstance(sha, str) or records.SHA256.fullmatch(sha) is None
+            or any(json.dumps(data[name], sort_keys=True) != json.dumps(step[name], sort_keys=True) for name in joust.STEP_FIELDS)
+            or [data["window"]["start"], data["window"]["end"]] != [step["start"], step["end"]]
+            or not _pulled_by(chain, entry, pull, data["threshold"])
+            or any(ATTACK_ID.fullmatch(technique) is None for technique in step["attack_ids"] or [])):
+        raise ReportError(f"the Joust verdict at audit chain entry {entry['seq']} is not one the Joust writes: its status, fidelity, priority, "
+                          "call entry, ATT&CK ids or pull file is outside what a verdict holds")
+    call: dict[str, Any] = chain.by_seq[step["call_entry"]]["data"]
+    return data, step, call, sha
+
+
+def _pulled_by(chain: _Chain, entry: dict[str, Any], pull: dict[str, Any], threshold: Any) -> bool:
+    """Whether a verdict entry's `pull` names a pull entry of the chain, older than the verdict, that agrees with it."""
+    return (set(pull) == {"entry", "time", "file_sha256", "alerts_read"} and type(pull["entry"]) is int
+            and 0 <= pull["entry"] < entry["seq"] and joust._agrees(chain.entries, pull, threshold))
+
+
+def _counted(data: dict[str, Any]) -> list[Part]:
+    """What a step line adds when its verdict counts alerts a status alone would hide, as `knight joust show` notes
+    them: matched alerts another step of the same pull matched too, alerts in the step's window that name no usable
+    address, and alerts in it that name the step's address with another source or its source with another
+    destination. Each is said only when above 0, with the most severe priority among them, so a step such an alert
+    fired during never reads as plainly invisible, and a shared match never as a detection of its own."""
+    said: list[Part] = []
+    if data["shared"] > 0:
+        said.append(f", matched alerts another step also matched: {data['shared']}")
+    for key, words in (("unattributed", "alerts in its window that name no usable address"),
+                       ("one_address", "alerts in its window that name its address with another source, or its source with another destination")):
+        if data[key]["count"] > 0:
+            said += [f", {words}: {data[key]['count']}, highest ", _v(data[key]["highest_priority"], "name")]
+    return said
+
+
+def _joust_claim(chain: _Chain, verdicts: list[dict[str, Any]], read: dict[int, Verdict], more: Iterable[int] = ()) -> Claim:
+    """A claim on verdict entries: each one, the call entry it judged and the SHA-256 of the file its pull read, with
+    the entries of `more` a count also read."""
+    seqs = [seq for e in verdicts for seq in (e["seq"], read[e["seq"]][0]["call_entry"])]
+    return chain.claim(joust.VERDICT, [*seqs, *more], [read[e["seq"]][3] for e in verdicts])
+
+
+def _detection(chain: _Chain, renderer: str) -> Section:
+    """Section 5. A renderer in NO_JOUST, and any renderer over a chain with no verdict entry and no pull entry at the
+    head, gives the one fixed sentence. A chain with pull entries and no verdict entry gives PULLS_ONLY and the last
+    count below, as a claim of the pull kind on the pull entries and the steps it counts. Otherwise: the newest verdict of each step (`joust.newest`), one line each; for each fidelity a
+    verdict names, the count of its steps under each status; and the count of the steps the Joust judges that no
+    verdict entry names, as `joust.not_judged` lists them under `joust.NO_PULL` or `joust.NO_KNOWN_SOURCE` (UNNAMED).
+    That last count holds a step that failed once its tool ran, and leaves out every call the Joust does not judge, a
+    finished one too.
+    Every verdict entry at the head is read through `_verdict` first, a superseded one too, so one the Joust does not
+    write stops the build. A step line takes its run id, target, source address and ATT&CK ids from the step the chain
+    gives, which `_verdict` holds equal to the verdict's copies. A verdict holds no alert text, and its target and
+    addresses are values of the kinds the sanitized tier turns into handles."""
+    verdicts = [e for e in chain.entries if e.get("kind") == joust.VERDICT]
+    pulls = [e for e in chain.entries if e.get("kind") == joust.PULL]
+    if renderer in NO_JOUST or not (verdicts or pulls):
+        return Section(5, "Detection results", (_text(NO_DETECTION),))
+    if not verdicts:
+        bare = [row["call_entry"] for row in joust.not_judged(chain.entries) if row["reason"] in UNNAMED]
+        shas = [e["data"].get("file_sha256") for e in pulls if isinstance(e.get("data"), dict)]
+        return Section(5, "Detection results", (_text(PULLS_ONLY), _fact(chain.claim(joust.PULL, [*(e["seq"] for e in pulls), *bare], shas),
+                                                                         _last_count(len(bare)))))
+    steps = {step["call_entry"]: step for step in joust.steps(chain.entries)[0]}
+    read = {e["seq"]: _verdict(chain, e, steps) for e in verdicts}
+    newest = joust.newest(chain.entries)
+    alerted, silent, invisible = joust.STATUSES
+    lines: list[Line] = [_text(
+        "The Joust judged each step below against Falco alerts Knight read from a file. Each verdict entry names that file by its SHA-256, "
+        "which the evidence index gives. An alert matches a step by its time and its two addresses. A step is ", _v(alerted, "name"),
+        " when an alert that matched it is at or above the threshold the signed scope names, ", _v(silent, "name"),
+        " when every alert that matched it is below that threshold, and ", _v(invisible, "name"), " when no alert matched it. "
+        "Fidelity names how a step's traffic was made, and each fidelity is counted apart. This report holds no text an alert carried.")]
+    for e in newest:
+        data, step, call, _sha = read[e["seq"]]
+        said: list[Part] = ["Run ", _v(step["run_id"], "id"), ", tool ", _v(call.get("tool"), "name"), ", profile ", _v(_profile(call), "name"),
+                            ", target ", _v(step["target"], "host"), ", source address ", _v(step["source_address"], "address"),
+                            ": ", _v(data["status"], "name")]
+        if data.get("highest_priority") is None:
+            said.append(", no alert matched")
+        else:
+            said += [", highest priority ", _v(data["highest_priority"], "name")]
+        said += _counted(data)
+        said += [", threshold ", _v(data["threshold"], "name"), ", fidelity ", _v(data["fidelity"], "name")]
+        ids: list[str] = step["attack_ids"] or []
+        for i, technique in enumerate(ids):
+            said += [", ATT&CK techniques " if i == 0 else ", ", _v(technique, "text")]
+        if not ids:
+            said.append(", no ATT&CK technique recorded")
+        lines.append(_fact(_joust_claim(chain, [e], read), *said, "."))
+    for fidelity in joust.FIDELITIES:
+        counted = [e for e in newest if read[e["seq"]][0]["fidelity"] == fidelity]
+        if not counted:
+            continue
+        said = ["Fidelity ", _v(fidelity, "name"), f", {_plural(len(counted), 'step', 'steps')}"]
+        for i, status in enumerate(joust.STATUSES):
+            said += [": " if i == 0 else ", ", _v(status, "name"), f" {sum(1 for e in counted if read[e['seq']][0]['status'] == status)}"]
+        lines.append(_fact(_joust_claim(chain, counted, read), *said, "."))
+    bare = [row["call_entry"] for row in joust.not_judged(chain.entries) if row["reason"] in UNNAMED]
+    lines.append(_fact(_joust_claim(chain, newest, read, bare), _last_count(len(bare))))
+    return Section(5, "Detection results", tuple(lines))
+
+
+def _last_count(count: int) -> str:
+    return f"Steps the Joust judges that no verdict entry names: {count}. A call the Joust does not judge is not counted here."
 
 
 def _record_sha(chain: _Chain, seq: int) -> str | None:
@@ -1506,7 +1697,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*DROPS_FINAL, RENDERER)
+RENDERERS = (*NO_JOUST, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -1830,7 +2021,9 @@ def _claims(engagement: str, lines: list[str], marks: list[int], first: int, bod
             by_seq: dict[int, dict[str, Any]], seq: int, scope_sha: str) -> list[str]:
     """Rule 4: every fact line carries a claim marker in the evidence index, every indexed entry is in the chain at the
     head with its hash, every SHA-256 a claim names is one its entries hold, and every record, OSINT record and
-    evidence file its entries name still hashes to what the chain holds."""
+    evidence file its entries name still hashes to what the chain holds. A Joust verdict entry holds the SHA-256 of the
+    file its pull read, and a claim of the verdict kind must resolve as `_joust_resolves` says. The pull's file is not
+    read again here: the claim is checked against the chain entry and no further."""
     problems: list[str] = []
     cited: dict[str, int] = {}
     for i in range(first, body_end):
@@ -1871,6 +2064,7 @@ def _claims(engagement: str, lines: list[str], marks: list[int], first: int, bod
         if len(seqs) != len(hashes):
             problems.append(f"claim {cid} names {len(seqs)} audit entries and {len(hashes)} entry hashes")
         held: set[str] = {scope_sha} if spans == ["scope"] else set()
+        named: dict[int, dict[str, Any]] = {}
         for s, h in zip(seqs, hashes, strict=False):
             entry = by_seq.get(s)
             if entry is None or s > seq:
@@ -1880,14 +2074,61 @@ def _claims(engagement: str, lines: list[str], marks: list[int], first: int, bod
                 problems.append(f"claim {cid} names audit entry {s} with a hash the chain does not hold there")
                 continue
             data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
-            held |= {v for v in (data.get("record_sha256"), data.get("evidence_sha256")) if isinstance(v, str)}
+            held |= {v for v in (data.get("record_sha256"), data.get("evidence_sha256"), _pull_sha(entry)) if isinstance(v, str)}
+            named[s] = entry
             if s not in rehashed:
                 rehashed[s] = _rehash(engagement, entry, seq, osint)
                 if rehashed[s] is not None:
                     problems.append(f"audit entry {s}, which claim {cid} rests on: {rehashed[s]}")
-        for named in records.SHA256.findall(cells[4]):
-            if named not in held:
-                problems.append(f"claim {cid} names SHA-256 {named}, which no entry it rests on holds")
+        shas = records.SHA256.findall(cells[4])
+        for sha in shas:
+            if sha not in held:
+                problems.append(f"claim {cid} names SHA-256 {sha}, which no entry it rests on holds")
+        if spans == [joust.VERDICT]:
+            problems += _joust_resolves(cid, named, shas, seq)
+        elif spans == [joust.PULL]:
+            problems += _pulls_resolve(cid, named, shas, seq)
+    return problems
+
+
+def _pull_sha(entry: dict[str, Any]) -> str | None:
+    """The SHA-256 of the file a Joust pull entry read, or a Joust verdict entry's pull read; None for any other entry,
+    and for a verdict that names none."""
+    data = entry.get("data")
+    if entry.get("kind") == joust.PULL and isinstance(data, dict):
+        sha = data.get("file_sha256")
+        return sha if isinstance(sha, str) else None
+    pull = data.get("pull") if entry.get("kind") == joust.VERDICT and isinstance(data, dict) else None
+    sha = pull.get("file_sha256") if isinstance(pull, dict) else None
+    return sha if isinstance(sha, str) else None
+
+
+def _pulls_resolve(cid: str, named: dict[int, dict[str, Any]], shas: list[str], seq: int) -> list[str]:
+    """What keeps a claim of the pull kind from resolving: it must name at least one pull entry in the chain at the head
+    `seq`, and for each one the SHA-256 of the file it read."""
+    pulls = {s: entry for s, entry in named.items() if entry.get("kind") == joust.PULL}
+    if not pulls:
+        return [f"claim {cid} is a Joust pull claim, and names no Joust pull entry in the chain at entry {seq}"]
+    return [f"claim {cid} rests on the Joust pull at audit entry {s} and does not name the SHA-256 of the file it read"
+            for s, entry in pulls.items() if _pull_sha(entry) not in shas]
+
+
+def _joust_resolves(cid: str, named: dict[int, dict[str, Any]], shas: list[str], seq: int) -> list[str]:
+    """What keeps a claim of the verdict kind from resolving. `named` holds the entries the claim names that are in the
+    chain at the head `seq` with the hashes it gives, and `shas` the SHA-256 values it names. The claim must name at
+    least one verdict entry, and for each one it names, the call entry that verdict judged, which must be a call, and
+    the SHA-256 of the file its pull read."""
+    verdicts = {s: entry for s, entry in named.items() if entry.get("kind") == joust.VERDICT}
+    if not verdicts:
+        return [f"claim {cid} is a Joust claim, and names no Joust verdict entry in the chain at entry {seq}"]
+    problems: list[str] = []
+    for s, entry in verdicts.items():
+        data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+        judged = data.get("call_entry")
+        if type(judged) is not int or named.get(judged, {}).get("kind") != "call":
+            problems.append(f"claim {cid} rests on the Joust verdict at audit entry {s} and names no call entry as the one it judged")
+        if _pull_sha(entry) not in shas:
+            problems.append(f"claim {cid} rests on the Joust verdict at audit entry {s} and does not name the SHA-256 of the file its pull read")
     return problems
 
 

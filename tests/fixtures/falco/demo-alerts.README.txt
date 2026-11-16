@@ -1,0 +1,19 @@
+demo-alerts.jsonl is hand-written sample data in a recorded style. Nobody recorded it
+from a running Falco sensor, and it says nothing about what a real sensor would see.
+
+It holds four alerts in the shape parse.falco_json_v1 reads, written against the
+recorded demo engagement under demo/home:
+
+- the first and the last alert come from a documentation address to the lab address,
+  match no step, since no step used that source, and set the span the file speaks for,
+  so every step of the engagement lies inside it; naming the lab address before the
+  first step starts and after the last ends, they show the sensor watching it, so a
+  step no alert matched is judged too;
+- the Warning alert falls in the window of the nmap step and names the lab address and
+  the guard's source address that step's chain entries hold;
+- the Notice alert falls in the window of the passive baseline step, with the same two
+  addresses.
+
+demo/falco-alerts.jsonl holds the same bytes. tests/demo_build.py reads that copy when it
+builds the bundle, and tests/test_demo.py holds the two copies equal and holds each alert
+to the chain step it is written for.

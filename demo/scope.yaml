@@ -1,6 +1,6 @@
-# The demo's copy of the lab scope, unsigned. It holds the same data as examples/scope/lab.yaml, which
-# tests/test_demo.py checks. `knight demo` signs a copy of it with a key it makes for that run alone, in a temporary
-# Knight home, and the recorded engagement under demo/home was run under the same data.
+# The demo's copy of the lab scope, unsigned. It holds the same data as examples/scope/lab.yaml and one block more,
+# `joust` at the end, which tests/test_demo.py checks. `knight demo` signs a copy of it with a key it makes for that
+# run alone, in a temporary Knight home, and the recorded engagement under demo/home was run under the same data.
 scope:
   engagement: lab-001
   operator: operator-1
@@ -33,3 +33,7 @@ scope:
     third_party_lookups: allowed  # offline_only for a covert engagement
     personal_data: redact         # or drop
     keep_raw: false
+  # The Falco priority at or above which a matched sensor alert counts as detected. The example scope names none;
+  # the demo names one because its recorded Joust verdicts were judged at it.
+  joust:
+    alert_priority: Warning
