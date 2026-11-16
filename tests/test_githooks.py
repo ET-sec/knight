@@ -285,8 +285,9 @@ class Repository:
         bin_dir.mkdir()
         log = self.base / "gitleaks.log"
         stub = bin_dir / "gitleaks"
-        # One argument per line, and a blank line after each call.
-        stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" '' >> {shlex.quote(str(log))}\n")
+        # One argument per line, and a blank line after each call. In stdin mode it drains its stdin, as a scanner
+        # reading a message does, so the hook's `git log ... | gitleaks stdin` pipe does not break.
+        stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" '' >> {shlex.quote(str(log))}\n[ \"$1\" = stdin ] && cat >/dev/null\nexit 0\n")
         stub.chmod(0o755)
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
         return log
@@ -482,7 +483,12 @@ def test_pre_push_in_a_linked_worktree_gives_gitleaks_the_main_checkouts_private
     # With no private rules anywhere, the push goes on with the public rules, as before.
     (repo.main / RULES).unlink()
     commit_and_push()
-    assert configs(log) == [(repo.main / RULES).resolve(), (repo.linked / ".gitleaks.toml").resolve()]
+    # Each commit_and_push records three gitleaks calls with the config in force: the commit-msg message scan, the
+    # push's content scan, and the push's commit-message scan. First under the main checkout's private rules, then the
+    # public config once they are gone.
+    main_rules = (repo.main / RULES).resolve()
+    public = (repo.linked / ".gitleaks.toml").resolve()
+    assert configs(log) == [main_rules, main_rules, main_rules, public, public, public]
 
 
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
@@ -622,7 +628,7 @@ if [ "${1:-}" = stdin ]; then
   grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
   exit 0
 fi
-git -C "$src" log -p -U0 $opts 2>/dev/null | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
+git -C "$src" log -p -U0 --format= $opts 2>/dev/null | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
 exit 0
 """
 SCANNERS = [pytest.param("gitleaks", marks=pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")), "stand-in"]
@@ -819,12 +825,14 @@ def test_pre_push_blocks_a_line_it_cannot_scan(pushes, line):
 def test_pre_push_blocks_when_the_scanner_fails_and_says_it_failed(repo, code, says):
     # gitleaks exits 1 on an error of its own, and it reports a range git cannot read as an error and exits 0. Before,
     # the hook called every failure a leak, and let the last through.
+    remote = repo.remote()
+    # The setup commit is made before the failing scanner is installed, so the commit-msg message scan passes; the
+    # failing scanner is for the push.
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
     bin_dir = repo.base / "failing scanner"
     bin_dir.mkdir()
     put(bin_dir, "gitleaks", f"#!/bin/sh\necho {shlex.quote(says)} >&2\nexit {code}\n").chmod(0o755)
     repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
-    remote = repo.remote()
-    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
     pushed = repo.push(repo.linked, "side")
     assert_blocked(pushed, SCANNER_BLOCKED)
     assert repo.git(remote, "branch", "--list") == ""
@@ -1036,18 +1044,48 @@ def test_pre_push_scans_everything_when_the_remote_is_a_bare_address(pushes):
 def test_pre_push_blocks_when_the_tag_message_scanner_fails(repo):
     # scan_message blocks when the scanner FAILS on a tag message, not only when it finds a leak. A gitleaks that errors
     # on stdin (the tag-message scan) but not on git (the commit scan) must still block.
+    remote = repo.remote()
+    # The setup commit is made before the failing scanner is installed, so the commit-msg message scan passes.
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    commit = repo.git(repo.linked, "rev-parse", "HEAD").strip()
     bin_dir = repo.base / "failing tag scanner"
     bin_dir.mkdir()
     put(bin_dir, "gitleaks", '#!/bin/sh\n[ "$1" = stdin ] && exit 1\nexit 0\n').chmod(0o755)
     repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
-    remote = repo.remote()
-    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
-    commit = repo.git(repo.linked, "rev-parse", "HEAD").strip()
     repo.git(repo.linked, "tag", "-a", "-m", "release", "v1", commit)
     pushed = repo.push(repo.linked, "refs/tags/v1")
     assert pushed.returncode != 0, pushed.stdout + pushed.stderr
     assert "the secret scanner failed" in pushed.stdout + pushed.stderr
     assert repo.git(remote, "branch", "--list") == ""
+
+
+def test_pre_push_blocks_a_leak_in_a_commit_message(pushes):
+    # gitleaks git scans diffs, not commit messages; the push scan reads the range's messages too, so a key block in a
+    # message made on another machine (no commit-msg hook) does not go out. The file content is clean. The commit is
+    # fetched from the other clone, not through origin, so origin does not already hold it.
+    other = pushes.elsewhere()
+    put(other, "clean.txt", CLEAN)
+    pushes.repo.git(other, "add", "clean.txt")
+    pushes.repo.git(other, "commit", "-q", "-m", f"notes {LEAK}")
+    leak = pushes.repo.git(other, "rev-parse", "HEAD").strip()
+    pushes.repo.git(pushes.tree, "fetch", "-q", str(other), "HEAD")
+    before = pushes.refs()
+    pushed = pushes.run(f"{leak}:refs/heads/viamsg")
+    assert_blocked(pushed, "secret or personal data in a commit message")
+    assert pushes.refs() == before
+
+
+def test_commit_msg_blocks_a_leak_in_the_commit_message(repo):
+    # The commit-msg hook scans the message being written; a key block in it blocks the commit. Before, it checked only
+    # identities and dashes.
+    before = repo.commits(repo.linked)
+    put(repo.linked, "f.txt", "x\n")
+    repo.git(repo.linked, "add", "f.txt")
+    result = subprocess.run(["git", "commit", "-q", "-m", f"notes {LEAK}"], cwd=repo.linked, env=repo.env, capture_output=True, text=True, check=False)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "secret or personal data in the commit message" in result.stdout + result.stderr
+    assert LEAK not in result.stdout + result.stderr
+    assert repo.commits(repo.linked) == before
 
 
 def test_pre_push_walks_a_tag_chain_whose_outer_message_begins_with_object(pushes):
@@ -1072,3 +1110,78 @@ def test_pre_push_scans_only_the_tag_message_not_its_tagger_header(pushes):
     pushed = pushes.run("refs/tags/v1")
     assert pushed.returncode == 0, pushed.stdout + pushed.stderr
     assert "refs/tags/v1" in pushes.refs()
+
+
+def test_pre_push_blocks_when_the_message_scanner_fails(repo):
+    # The pre-push message scan blocks on a scanner FAILURE, not only a finding. The content scan passes (git mode),
+    # the message scan fails (stdin mode).
+    remote = repo.remote()
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    bin_dir = repo.base / "failing message scanner"
+    bin_dir.mkdir()
+    put(bin_dir, "gitleaks", '#!/bin/sh\n[ "$1" = stdin ] && exit 1\nexit 0\n').chmod(0o755)
+    repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    pushed = repo.push(repo.linked, "side")
+    assert pushed.returncode != 0, pushed.stdout + pushed.stderr
+    assert "the secret scanner failed" in pushed.stdout + pushed.stderr
+    assert repo.git(remote, "branch", "--list") == ""
+
+
+def test_commit_msg_blocks_when_the_message_scanner_fails(repo):
+    # commit-msg blocks on a scanner FAILURE at commit, not only a finding.
+    bin_dir = repo.base / "failing commit scanner"
+    bin_dir.mkdir()
+    put(bin_dir, "gitleaks", '#!/bin/sh\n[ "$1" = stdin ] && exit 1\nexit 0\n').chmod(0o755)
+    repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    put(repo.linked, "f.txt", "x\n")
+    repo.git(repo.linked, "add", "f.txt")
+    result = subprocess.run(["git", "commit", "-q", "-m", "change"], cwd=repo.linked, env=repo.env, capture_output=True, text=True, check=False)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "the secret scanner failed" in result.stdout + result.stderr
+
+
+def test_pre_push_blocks_a_leak_in_a_commit_message_below_the_tip(pushes):
+    # The push scan reads every message in the range, not only the tip's: a leak one commit below the tip of a pushed
+    # range still blocks. The commits are made on another machine (no commit-msg hook) and fetched, not through origin.
+    other = pushes.elsewhere()
+    put(other, "a.txt", CLEAN)
+    pushes.repo.git(other, "add", "a.txt")
+    pushes.repo.git(other, "commit", "-q", "-m", f"notes {LEAK}")
+    put(other, "b.txt", CLEAN)
+    pushes.repo.git(other, "add", "b.txt")
+    pushes.repo.git(other, "commit", "-q", "-m", "clean tip")
+    tip = pushes.repo.git(other, "rev-parse", "HEAD").strip()
+    pushes.repo.git(pushes.tree, "fetch", "-q", str(other), "HEAD")
+    before = pushes.refs()
+    pushed = pushes.run(f"{tip}:refs/heads/belowtip")
+    assert_blocked(pushed, "secret or personal data in a commit message")
+    assert pushes.refs() == before
+
+
+def test_ci_scans_this_branch_commit_messages_in_the_secrets_job():
+    # Holds the whole step block, its shell line and the three run lines with nothing after the scanner call, so a
+    # dropped `shell: bash`, a dropped `set -euo pipefail`, or a `|| true` that throws the scanner's result away is
+    # caught, not only a full delete.
+    ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    block = (
+        "      - name: Scan this branch's commit messages for secrets\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        "          git rev-parse --verify refs/remotes/origin/main >/dev/null\n"
+        "          git log --format=%B refs/remotes/origin/main..HEAD | ./gitleaks stdin --redact --no-banner --config .gitleaks.toml\n"
+    )
+    assert block in ci, ci
+
+
+def test_commit_msg_blocks_when_the_message_scanner_prints_an_error_but_exits_zero(repo):
+    # The scanner can report an error and still exit 0; commit-msg blocks on any output, not only a non-zero exit.
+    bin_dir = repo.base / "noisy commit scanner"
+    bin_dir.mkdir()
+    put(bin_dir, "gitleaks", '#!/bin/sh\n[ "$1" = stdin ] && { echo "ERR bad object" >&2; exit 0; }\nexit 0\n').chmod(0o755)
+    repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    put(repo.linked, "f.txt", "x\n")
+    repo.git(repo.linked, "add", "f.txt")
+    result = subprocess.run(["git", "commit", "-q", "-m", "change"], cwd=repo.linked, env=repo.env, capture_output=True, text=True, check=False)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "the secret scanner failed" in result.stdout + result.stderr

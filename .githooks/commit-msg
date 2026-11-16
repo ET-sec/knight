@@ -10,6 +10,21 @@ ROOT="$(git rev-parse --show-toplevel)"
 # shellcheck source=.githooks/lib.sh
 . "$ROOT/.githooks/lib.sh"
 declare -F private_file >/dev/null || { echo "commit-msg: BLOCKED, .githooks/lib.sh defines no private_file"; exit 1; }
+# The message being written is scanned for secrets and personal data (gitleaks git scans diffs, not messages). The raw
+# message file is scanned, including a comment line git may later strip, so the check fails closed on a leak in one.
+MSG_CONFIG="$ROOT/.gitleaks.toml"
+MSG_LOCAL="$(private_file .gitleaks.local.toml)" || [ $? -eq 1 ] || { echo "commit-msg: BLOCKED, private file lookup failed for .gitleaks.local.toml"; exit 1; }
+if [ -n "$MSG_LOCAL" ]; then MSG_CONFIG="$MSG_LOCAL"; fi
+command -v gitleaks >/dev/null || { echo "commit-msg: BLOCKED, the secret scanner failed: gitleaks is not installed"; exit 1; }
+msgrc=0
+msgout="$(gitleaks stdin --redact --no-banner --log-level error --exit-code 3 --config "$MSG_CONFIG" <"$1" 2>&1)" || msgrc=$?
+if [ "$msgrc" -eq 3 ]; then
+  echo "commit-msg: BLOCKED, secret or personal data in the commit message; rewrite it before committing"; exit 1
+fi
+# As in pre-push: the scanner can report an error and still exit 0, so any output blocks too. The output is never printed.
+if [ "$msgrc" -ne 0 ] || [ -n "$msgout" ]; then
+  echo "commit-msg: BLOCKED, the secret scanner failed (exit $msgrc) on the commit message"; exit 1
+fi
 ok="${KNIGHT_AUTHORS_OK:-}"
 LIST="$(private_file .githooks/authors.allow)" || [ $? -eq 1 ] || { echo "commit-msg: BLOCKED, private file lookup failed for .githooks/authors.allow"; exit 1; }
 if [ -n "$LIST" ]; then ok="$ok $(grep -vE '^\s*(#|$)' "$LIST" | tr '\n' ' ')"; fi

@@ -939,6 +939,14 @@ jobs:
           tar -xzf gitleaks.tgz gitleaks
       - name: Scan full history for secrets
         run: ./gitleaks git . --redact --no-banner --config .gitleaks.toml
+      # gitleaks git scans diffs, not commit messages. Scan the messages of this pull request's OWN commits (the ones
+      # not yet on main), so a key block in a message is caught, without failing on messages already on main.
+      - name: Scan this branch's commit messages for secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse --verify refs/remotes/origin/main >/dev/null
+          git log --format=%B refs/remotes/origin/main..HEAD | ./gitleaks stdin --redact --no-banner --config .gitleaks.toml
 
   # No action runs in this job: one pinned to an impostor commit would run before the audit that catches it and could
   # put a zizmor of its own on the path. Every line is held by scripts/check_repo.py AUDIT_JOB.

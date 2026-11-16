@@ -31,6 +31,17 @@ scan() {
   if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
     echo "pre-push: BLOCKED, the secret scanner failed (exit $rc) on the commits $where; nothing was pushed"; exit 1
   fi
+  # gitleaks git scans the diffs, not the commit MESSAGES; scan the range's messages too.
+  rc=0
+  out="$(git log --format=%B "$@" -- 2>/dev/null </dev/null | gitleaks stdin --redact --no-banner --log-level error --exit-code "$LEAK" --config "$CONFIG" 2>&1)" || rc=$?
+  if [ "$rc" -eq "$LEAK" ]; then
+    echo "pre-push: BLOCKED, secret or personal data in a commit message; rewrite the commit before pushing"
+    echo "pre-push: the leak is in a message of the commits $where"
+    exit 1
+  fi
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    echo "pre-push: BLOCKED, the secret scanner failed (exit $rc) on the commit messages of $where; nothing was pushed"; exit 1
+  fi
 }
 
 zero() { case "$1" in *[!0]*) return 1 ;; *) return 0 ;; esac; }
