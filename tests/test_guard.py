@@ -2902,3 +2902,63 @@ def test_guard_counts_runs_no_exec_for_a_name_that_is_not_a_container_name(monke
     with pytest.raises(guard.GuardError, match="is not a container name"):
         guard.counts(name, daemon=daemons.lanes())
     assert f.calls == []
+
+
+# The guard's `OUTPUT` chain as CI's lab job listed it at a0a401d3 (run 43850934796, the brokered call's guard), the shape
+# tests/brokerrules.py holds: B2's three rules to the destination that give no verdict, then the broker's one `ACCEPT`.
+BROKER_OUTPUT_AT_A0A401D3 = """-P OUTPUT DROP
+-A OUTPUT -m u32 --u32 "0x0>>0x18&0xf=0x6:0xf" -j DROP
+-A OUTPUT -d 127.0.0.11/32 -j DROP
+-A OUTPUT -o lo -j ACCEPT
+-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -m connmark --mark 0x0/0x1
+-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -m connmark --mark 0x0/0x1 -j CONNMARK --set-xmark 0x1/0x1
+-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 --tcp-flags FIN,SYN,RST,ACK SYN -m owner --uid-owner 65533 -m conntrack --ctstate ESTABLISHED
+-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -j ACCEPT
+"""
+BROKER_DESTINATION = "172.24.225.7"
+BROKER_COUNTING = ("-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -m connmark --mark"
+                   " 0x0/0x1\n")
+
+
+def test_the_broker_output_rules_ci_listed_hold_the_shape_and_the_old_count_did_not():
+    import brokerrules
+
+    rules = BROKER_OUTPUT_AT_A0A401D3
+    assert brokerrules.destination_problems(rules, BROKER_DESTINATION, "65533") == []
+    owned = brokerrules.destination_rules(rules, BROKER_DESTINATION)
+    assert len(owned) == 4 and owned[-1].endswith("-j ACCEPT")
+    # The stale assert the lab job failed on.
+    assert len(owned) != 1
+
+
+@pytest.mark.parametrize("broken", [
+    # A fifth rule to the destination.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("-A OUTPUT -o lo", BROKER_COUNTING.rstrip("\n") + "\n-A OUTPUT -o lo"),
+                 id="a-fifth-rule"),
+    # A counting rule that gives a verdict.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--mark 0x0/0x1\n", "--mark 0x0/0x1 -j ACCEPT\n"),
+                 id="a-counting-rule-accepts"),
+    # A counting rule without the broker's owner match, so it would count the tool's dropped packets.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace(
+        "--dport 443 -m owner --uid-owner 65533 -m connmark --mark 0x0/0x1\n", "--dport 443 -m connmark --mark 0x0/0x1\n"),
+        id="a-counting-rule-without-the-owner"),
+    # The broker's `ACCEPT` no longer last.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.rstrip("\n").rsplit("\n", 1)[0].replace(
+        "-A OUTPUT -o lo -j ACCEPT\n",
+        "-A OUTPUT -o lo -j ACCEPT\n-A OUTPUT -d 172.24.225.7/32 -p tcp -m tcp --dport 443 -m owner --uid-owner 65533 -j ACCEPT\n"),
+        id="the-accept-not-last"),
+    # Another `ACCEPT` in `OUTPUT` besides loopback's and the broker's.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3 + "-A OUTPUT -d 10.0.0.9/32 -j ACCEPT\n", id="a-stray-accept"),
+    # The `CONNMARK` target with another word.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--set-xmark 0x1/0x1", "--set-xmark 0x1/0x1 --nfmask 0x1"),
+                 id="another-target-word"),
+    # The broker's `ACCEPT` on another port.
+    pytest.param(BROKER_OUTPUT_AT_A0A401D3.replace("--dport 443 -m owner --uid-owner 65533 -j ACCEPT",
+                                                   "--dport 8443 -m owner --uid-owner 65533 -j ACCEPT"),
+                 id="the-accept-on-another-port"),
+])
+def test_a_broker_output_listing_off_the_shape_is_named(broken):
+    import brokerrules
+
+    assert broken != BROKER_OUTPUT_AT_A0A401D3
+    assert brokerrules.destination_problems(broken, BROKER_DESTINATION, "65533")

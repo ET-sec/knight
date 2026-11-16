@@ -55,6 +55,7 @@ from typing import Any
 
 import pytest
 
+import brokerrules
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from knight import binding, container, daemons, images, lab, profile
@@ -714,12 +715,11 @@ def test_the_tool_of_a_brokered_call_cannot_reach_the_destination(
     assert len(seen) == 1, (
         f"the destination accepted {len(seen)} connections, the broker's and the tool's: {seen}"
     )
-    owned = [
-        line
-        for line in rules.splitlines()
-        if line.startswith("-A OUTPUT ") and f"-d {listener.address}/32" in line
-    ]
-    assert len(owned) == 1, f"the guard's OUTPUT rules to the destination: {rules}"
+    # The one `ACCEPT` to the destination is the broker's, last of four; the three before it are B2's counting pair and
+    # reopen rule, which give no verdict (tests/brokerrules.py).
+    owned = brokerrules.destination_rules(rules, listener.address)
+    problems = brokerrules.destination_problems(rules, listener.address, brokers.UID.split(":")[0])
+    assert not problems, f"{problems}; the guard's OUTPUT rules: {rules}"
     assert (
         "--dport 443" in owned[0]
         and f"-m owner --uid-owner {brokers.UID.split(':')[0]}" in owned[0]
