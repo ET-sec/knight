@@ -121,6 +121,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `replay_send_seconds` | 20 | `replay/replay.py` `DEADLINE_SECONDS` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
 | `sarif_version` | 2.1.0 | `src/knight/sarif.py` `VERSION` |
+| `navigator_layer_version` | 4.5 | `src/knight/defender.py` `LAYER_VERSION` |
 | `ci_fail_on_default` | high | `src/knight/ci.py` `DEFAULT_FAIL_ON` |
 | `nmap_version` | 7.993 | `profiles/scout/nmap.yaml` `version` |
 | `naabu_version` | 2.7.0 | `profiles/scout/naabu.yaml` `version` |

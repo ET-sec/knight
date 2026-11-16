@@ -16,7 +16,9 @@ audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, judging each finished call against a host sensor's alerts with
 `knight joust ingest`, which reads a Falco output file and records a pull entry and a verdict for each call the pull can judge, and listing the newest
-verdicts with `knight joust show`, reading the scheduler's records of one call with `knight sched
+verdicts with `knight joust show`, writing them as a MITRE Adversarial Tactics, Techniques, and Common Knowledge
+(ATT&CK) Navigator layer with `knight joust navigator`, writing the calls as a comma separated values (CSV) activity
+log with `knight audit attempts --format csv`, reading the scheduler's records of one call with `knight sched
 explain` and `replay`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`, with the sealed
 application programming interface (API)
@@ -64,7 +66,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -2401,7 +2403,23 @@ def _audit_decisions(args: argparse.Namespace) -> int:
     return 0
 
 
+ATTEMPTS_CSV_NEEDS_OUT = "--format csv writes a file, so it needs --out FILE"
+ATTEMPTS_CSV_NOT_JSON = "--json prints the entries; it is not taken with --format csv"
+ATTEMPTS_OUT_NEEDS_CSV = "--out names the file --format csv writes; the text listing prints to the terminal"
+ATTEMPTS_AT_NEEDS_CSV = "--at pins the file --format csv writes; the text listing reads the whole chain"
+
+
 def _audit_attempts(args: argparse.Namespace) -> int:
+    if args.format == "csv":
+        if args.out is None:
+            raise defender.DefenderError(ATTEMPTS_CSV_NEEDS_OUT)
+        if args.json:
+            raise defender.DefenderError(ATTEMPTS_CSV_NOT_JSON)
+        return _audit_attempts_csv(args)
+    if args.out is not None:
+        raise defender.DefenderError(ATTEMPTS_OUT_NEEDS_CSV)
+    if args.at is not None:
+        raise defender.DefenderError(ATTEMPTS_AT_NEEDS_CSV)
     # The calls and the verifier's verdicts on them, in chain order; each entry keeps its kind.
     calls = [e for e in _verified_chain(args.engagement) if e["kind"] == "call" or e["kind"] in findings.VERDICTS]
     if args.json:
@@ -2439,6 +2457,19 @@ def _audit_attempts(args: argparse.Namespace) -> int:
             # full message in the sealed run record, and the listing does not point at it (a known gap, see
             # run.DETAIL_CODES).
             print(f"{'':>6}  reason code {t(code)}")
+    return 0
+
+
+def _audit_attempts_csv(args: argparse.Namespace) -> int:
+    # The activity log: one row per call entry up to the head, read from the verified chain alone, as the listing is.
+    entries = _verified_chain(args.engagement)
+    pinned = defender.head(entries, args.at)
+    built = defender.log_rows(entries, pinned)
+    try:
+        sha256 = ci.write_bytes(Path(args.out), defender.log_csv(built.rows), "activity log")
+    except ci.CiError as exc:
+        raise defender.DefenderError(str(exc)) from exc
+    print(f"wrote the activity log at audit chain entry {pinned['seq']} to {t(args.out)}, SHA-256 {sha256}: {defender.log_summary(built)}")
     return 0
 
 
@@ -2617,6 +2648,20 @@ def _joust_show(args: argparse.Namespace) -> int:
     for row in unjudged:
         print(f"  call entry {t(row.get('call_entry'))} start entry {t(row.get('start_entry'))}  call {t(row.get('call_id'))} run {t(row.get('run_id'))}"
               f" {t(row.get('target'))}: {t(row.get('reason'))}")
+    return 0
+
+
+def _joust_navigator(args: argparse.Namespace) -> int:
+    # Reads the verified chain alone, as `show` does: no scope, record or key.
+    entries = _verified_chain(args.engagement)
+    pinned = defender.head(entries, args.at)
+    built = defender.layer(entries, pinned)
+    try:
+        sha256 = ci.write_bytes(Path(args.out), defender.layer_bytes(built), "ATT&CK Navigator layer")
+    except ci.CiError as exc:
+        raise defender.DefenderError(str(exc)) from exc
+    print(f"wrote the ATT&CK Navigator layer at audit chain entry {pinned['seq']} to {t(args.out)}, "
+          f"SHA-256 {sha256}: {defender.summary(built)}")
     return 0
 
 
@@ -3764,6 +3809,11 @@ def build_parser() -> argparse.ArgumentParser:
     att = audit_sub.add_parser("attempts", help="list every call tried, with its outcome, reasons and plan, and every replay verdict")
     att.add_argument("engagement")
     att.add_argument("--json", action="store_true", help="print the call and verdict entries")
+    att.add_argument("--format", choices=("text", "csv"), default="text", help="text lists the attempts (the default); csv writes the "
+                     "activity log to --out, owner-only: one row per call entry with its time (Coordinated Universal Time), lane, tool, profile, target, "
+                     "addresses, technique ids, status, failure class and newest Joust verdict; appends nothing to the chain")
+    att.add_argument("--at", type=int, metavar="SEQ", help="with --format csv, the audit chain entry the log is pinned at (default: the current head)")
+    att.add_argument("--out", metavar="FILE", help="with --format csv, the file to write, in a folder only you can write, outside the Knight home")
     att.set_defaults(func=_audit_attempts)
     ack = audit_sub.add_parser("acknowledge", help="lift the pause of a run id that paused as likely injection or lost its run credential; needs the operator's key, and a passkey when the scope lists approvers")
     ack.add_argument("engagement")
@@ -3805,6 +3855,13 @@ def build_parser() -> argparse.ArgumentParser:
     jsh.add_argument("engagement")
     jsh.add_argument("--json", action="store_true", help="print the verdict entries and the calls not judged")
     jsh.set_defaults(func=_joust_show)
+    jnav = joust_sub.add_parser("navigator", help="write the newest verdict of each step as an ATT&CK Navigator layer 4.5 file, owner-only: one "
+                                "technique per id the steps' call entries name, colored by its least detected status; no host, address or "
+                                "id of the engagement; appends nothing to the chain")
+    jnav.add_argument("engagement")
+    jnav.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the layer is pinned at (default: the current head)")
+    jnav.add_argument("--out", required=True, metavar="FILE", help="the layer file to write, in a folder only you can write, outside the Knight home")
+    jnav.set_defaults(func=_joust_navigator)
 
     sched_cmd = sub.add_parser("sched", help="read the scheduler's records of one call from the audit chain and the scheduler journal; asks knightd nothing and writes no record, though explain leaves queue.db-shm and an empty queue.db-wal beside queue.db when they are not there")
     sched_sub = sched_cmd.add_subparsers(dest="action", required=True)
@@ -4112,7 +4169,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
         return ci.ERROR if args.command == "ci" else 2

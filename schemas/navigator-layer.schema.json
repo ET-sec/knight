@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knight ATT&CK Navigator layer",
+  "description": "The MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) Navigator layer knight joust navigator writes (src/knight/defender.py layer), held to the layer format specification of the mitre-attack/attack-navigator repository for exactly the fields Knight writes: the layer format version, a Navigator release of at least 4.9.0, no ATT&CK release, and one technique object per technique id with no tactic. tests/test_defender_subset.py validates every layer against it.",
+  "type": "object",
+  "required": ["name", "domain", "versions", "description", "techniques", "legendItems", "metadata"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {"type": "string", "minLength": 1},
+    "domain": {"enum": ["enterprise-attack", "mobile-attack", "ics-attack"]},
+    "versions": {
+      "type": "object",
+      "required": ["layer", "navigator"],
+      "additionalProperties": false,
+      "properties": {
+        "layer": {"const": "4.5"},
+        "navigator": {"type": "string", "pattern": "^(4\\.(9|[1-9][0-9]+)|([5-9]|[1-9][0-9]+)\\.(0|[1-9][0-9]*))\\.(0|[1-9][0-9]*)$"}
+      }
+    },
+    "description": {"type": "string"},
+    "techniques": {"type": "array", "items": {"$ref": "#/$defs/technique"}},
+    "legendItems": {"type": "array", "items": {"$ref": "#/$defs/legendItem"}},
+    "metadata": {"type": "array", "items": {"$ref": "#/$defs/metadata"}}
+  },
+  "$defs": {
+    "color": {"type": "string", "pattern": "^#[0-9a-f]{6}$"},
+    "technique": {
+      "type": "object",
+      "required": ["techniqueID", "enabled", "score", "color", "comment"],
+      "additionalProperties": false,
+      "properties": {
+        "techniqueID": {"type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$"},
+        "enabled": {"type": "boolean"},
+        "score": {"type": "number", "minimum": 0, "maximum": 100},
+        "color": {"$ref": "#/$defs/color"},
+        "comment": {"type": "string"}
+      }
+    },
+    "legendItem": {
+      "type": "object",
+      "required": ["label", "color"],
+      "additionalProperties": false,
+      "properties": {
+        "label": {"type": "string", "minLength": 1},
+        "color": {"$ref": "#/$defs/color"}
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["name", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "value": {"type": "string"}
+      }
+    }
+  }
+}

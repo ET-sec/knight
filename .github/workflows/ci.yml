@@ -290,6 +290,9 @@ jobs:
           tests/test_consult.py
           tests/test_container.py
           tests/test_deadman.py
+          tests/test_defender_layer.py
+          tests/test_defender_log.py
+          tests/test_defender_subset.py
           tests/test_demo.py
           tests/test_dispatch.py
           tests/test_doh_live.py

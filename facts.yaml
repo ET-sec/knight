@@ -451,6 +451,14 @@ facts:
       - {file: src/knight/cli.py, regex: 'as a SARIF (\d+\.\d+\.\d+) file'}
     untagged:
       - 'SARIF (\d+\.\d+\.\d+)'
+  navigator_layer_version:
+    # The ATT&CK Navigator layer format version knight joust navigator writes.
+    format: version
+    source: {python: src/knight/defender.py, name: LAYER_VERSION}
+    copies:
+      - {file: src/knight/cli.py, regex: 'as an ATT&CK Navigator layer (\d+\.\d+) file'}
+    untagged:
+      - 'Navigator layer (?:format )?(\d+\.\d+)'
   ci_fail_on_default:
     # The lowest ZAP risk of a verified finding that makes knight ci exit 2 when --fail-on is not given.
     format: word
