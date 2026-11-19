@@ -550,23 +550,31 @@ jobs:
           RELEASE: release-20261026.0
           SHA256: 096589d2d6078ba4caa26aa0200932f571aa5da9d08a5156b98ab1d93fa54468
         run: |
-          curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
-          echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
-          # runsc and its sidecars from the pinned archive; never an unpinned download.
-          sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
-          sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
-          sudo systemctl restart docker
-          rm -f gvisor.tar.bz2
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
+            echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
+            # runsc and its sidecars from the pinned archive; never an unpinned download.
+            sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
+            sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
+            rm -f gvisor.tar.bz2
+          else
+            # Any other runner is provisioned ahead of this job: check, read-only, that runsc is there.
+            command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
+            docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
+          fi
       # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
-      # too, so the pool is merged into the file it left, and docker is restarted once more to read it.
+      # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
+      # to read both edits, with one more try on a failure. Off a GitHub-hosted runner both steps only check, read-only.
       - name: Give Docker an address range picked for this run
         run: |
           set -euo pipefail
-          # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
-          taken() {
-          ip -4 route show | python -c '
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
+            taken() {
+            ip -4 route show | python -c '
           import ipaddress, sys
           want = ipaddress.ip_network(sys.argv[1])
           seen = []
@@ -578,20 +586,52 @@ jobs:
                       pass
           sys.exit(0 if any(net.overlaps(want) for net in seen) else 1)
           ' "$1"
-          }
-          for _ in $(seq 1 20); do
-            base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
-            if ! taken "$base"; then break; fi
-            echo "a route already covers ${base}; picking again"
-            base=""
-          done
-          test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
-          sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
-          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-          sudo systemctl restart docker
-          docker info >/dev/null
-          echo "Docker address pool for this run: ${base}"
-          echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+            }
+            for _ in $(seq 1 20); do
+              base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
+              if ! taken "$base"; then break; fi
+              echo "a route already covers ${base}; picking again"
+              base=""
+            done
+            test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
+            sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+            echo "Docker address pool for this run: ${base}"
+            # Docker as it stands before the restart: if runsc install restarted it, this start time falls in the gVisor step.
+            sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID
+            if ! sudo systemctl restart docker; then
+              sudo systemctl status docker.service --no-pager -l || true
+              sudo journalctl -u docker.service -n 60 --no-pager || true
+              echo "docker restart needed a second try"
+              sudo systemctl reset-failed docker.service
+              sleep 5
+              if ! sudo systemctl restart docker; then
+                sudo systemctl status docker.service --no-pager -l || true
+                sudo journalctl -u docker.service -n 60 --no-pager || true
+                echo "docker restart failed twice"
+                exit 1
+              fi
+            fi
+            # ActiveEnterTimestamp and ExecMainPID change if the restart took effect. NRestarts counts restarts systemd made
+            # itself: above 0 means Docker crashed and came back (Restart=always), worth knowing for flakes.md row 28;
+            # reset-failed also zeroes it.
+            sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID -p NRestarts
+            docker info >/dev/null
+            docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc runtime is not registered after the restart"; exit 1; }
+            # The address pool is exactly the /20 this run picked and the only one: the whole output is compared.
+            test "$(docker info --format '{{range .DefaultAddressPools}}{{.Base}} {{end}}')" = "$base " || { echo "the docker address pools are not exactly the ${base} this run picked"; exit 1; }
+            echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+          else
+            # Any other runner is provisioned ahead of this job: read its address pool, read-only, with no privileged call,
+            # no restart and nothing from its Docker journal sent to GitHub.
+            pools="$(docker info --format '{{range .DefaultAddressPools}}{{.Base}} {{end}}')"
+            test -n "$pools" || { echo "no docker address pool is configured; a self-hosted runner is provisioned ahead of this job"; exit 1; }
+            # Exactly one pool: the witness filter takes one range, and two joined would name none.
+            set -- $pools
+            test "$#" -eq 1 || { echo "this runner has $# docker address pools, not exactly one; a self-hosted runner is provisioned ahead of this job with one"; exit 1; }
+            base="$1"
+            echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+          fi
       # The witness itself: one tcpdump on the runner host's own network namespace, outside every container and
       # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any should see
       # each container's own interface and survive the lab going down and up; the first lab run settles it (decision
@@ -755,23 +795,31 @@ jobs:
           RELEASE: release-20261026.0
           SHA256: 096589d2d6078ba4caa26aa0200932f571aa5da9d08a5156b98ab1d93fa54468
         run: |
-          curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
-          echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
-          # runsc and its sidecars from the pinned archive; never an unpinned download.
-          sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
-          sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
-          sudo systemctl restart docker
-          rm -f gvisor.tar.bz2
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
+            echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
+            # runsc and its sidecars from the pinned archive; never an unpinned download.
+            sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
+            sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
+            rm -f gvisor.tar.bz2
+          else
+            # Any other runner is provisioned ahead of this job: check, read-only, that runsc is there.
+            command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
+            docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
+          fi
       # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
       # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
       # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
-      # too, so the pool is merged into the file it left, and docker is restarted once more to read it.
+      # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
+      # to read both edits, with one more try on a failure. Off a GitHub-hosted runner both steps only check, read-only.
       - name: Give Docker an address range picked for this run
         run: |
           set -euo pipefail
-          # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
-          taken() {
-          ip -4 route show | python -c '
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
+            taken() {
+            ip -4 route show | python -c '
           import ipaddress, sys
           want = ipaddress.ip_network(sys.argv[1])
           seen = []
@@ -783,20 +831,52 @@ jobs:
                       pass
           sys.exit(0 if any(net.overlaps(want) for net in seen) else 1)
           ' "$1"
-          }
-          for _ in $(seq 1 20); do
-            base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
-            if ! taken "$base"; then break; fi
-            echo "a route already covers ${base}; picking again"
-            base=""
-          done
-          test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
-          sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
-          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-          sudo systemctl restart docker
-          docker info >/dev/null
-          echo "Docker address pool for this run: ${base}"
-          echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+            }
+            for _ in $(seq 1 20); do
+              base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
+              if ! taken "$base"; then break; fi
+              echo "a route already covers ${base}; picking again"
+              base=""
+            done
+            test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
+            sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+            echo "Docker address pool for this run: ${base}"
+            # Docker as it stands before the restart: if runsc install restarted it, this start time falls in the gVisor step.
+            sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID
+            if ! sudo systemctl restart docker; then
+              sudo systemctl status docker.service --no-pager -l || true
+              sudo journalctl -u docker.service -n 60 --no-pager || true
+              echo "docker restart needed a second try"
+              sudo systemctl reset-failed docker.service
+              sleep 5
+              if ! sudo systemctl restart docker; then
+                sudo systemctl status docker.service --no-pager -l || true
+                sudo journalctl -u docker.service -n 60 --no-pager || true
+                echo "docker restart failed twice"
+                exit 1
+              fi
+            fi
+            # ActiveEnterTimestamp and ExecMainPID change if the restart took effect. NRestarts counts restarts systemd made
+            # itself: above 0 means Docker crashed and came back (Restart=always), worth knowing for flakes.md row 28;
+            # reset-failed also zeroes it.
+            sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID -p NRestarts
+            docker info >/dev/null
+            docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc runtime is not registered after the restart"; exit 1; }
+            # The address pool is exactly the /20 this run picked and the only one: the whole output is compared.
+            test "$(docker info --format '{{range .DefaultAddressPools}}{{.Base}} {{end}}')" = "$base " || { echo "the docker address pools are not exactly the ${base} this run picked"; exit 1; }
+            echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+          else
+            # Any other runner is provisioned ahead of this job: read its address pool, read-only, with no privileged call,
+            # no restart and nothing from its Docker journal sent to GitHub.
+            pools="$(docker info --format '{{range .DefaultAddressPools}}{{.Base}} {{end}}')"
+            test -n "$pools" || { echo "no docker address pool is configured; a self-hosted runner is provisioned ahead of this job"; exit 1; }
+            # Exactly one pool: the witness filter takes one range, and two joined would name none.
+            set -- $pools
+            test "$#" -eq 1 || { echo "this runner has $# docker address pools, not exactly one; a self-hosted runner is provisioned ahead of this job with one"; exit 1; }
+            base="$1"
+            echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+          fi
       # The witness itself: one tcpdump on the runner host's own network namespace, outside every container and
       # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any should see
       # each container's own interface and survive the lab going down and up; the first lab run settles it (decision
