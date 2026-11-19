@@ -1485,11 +1485,14 @@ LAB_ONLY_STEPS = {
 }
 
 
-# The pinned lab job, as SHARD_SETUP pins the shard jobs: LAB_STEPS is the lab job's whole step list with _lab_normalize
+# The pinned lab job, as SHARD_SETUP pins the shard jobs: LAB_STEPS is a lab job's whole step list with _lab_normalize
 # applied (action SHAs, the OPA/Python versions and the gVisor release and checksum nulled, so a Dependabot bump passes;
-# the live step's own name and run and the capture artifact name nulled, the lab-N named differences). check_lab_list
-# holds lab equal to it and every lab-<n> to it less the lab-only steps. A deliberate lab step change updates these
-# values in the same change and takes the three-PR path (docs/maintenance.md), as a shard change updates SHARD_SETUP.
+# the live step's own name and run and the capture artifact name nulled, the lab-N named differences). It is the joust
+# shape, which ci.yml takes in the second pull request of the joust path; LAB_STEPS_BEFORE_JOUST below is the shape
+# ci.yml holds until then. check_lab_list holds lab equal to it and every lab-<n> to it less the lab-only steps; until
+# the narrow pull request of the joust path, check_lab_list also accepts LAB_STEPS_BEFORE_JOUST below, every lab job
+# on the same shape. A deliberate lab step change updates these values in the same change and takes the three-PR path
+# (docs/maintenance.md), as a shard change updates SHARD_SETUP.
 LAB_RUN_2 = 'want="$(grep -oE \'"opa_linux_amd64": "[0-9a-f]{64}"\' src/knight/opa.py | cut -d\'"\' -f4)"\ntest "$(printf \'%s\\n\' "$want" | grep -cE \'^[0-9a-f]{64}$\')" -eq 1\necho "$want  $(command -v opa)" | sha256sum --check --strict -\n'
 
 LAB_RUN_5 = 'set -euo pipefail\nhash="$(python -m knight.cli tools lock-hash)"\nif ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then\n  echo "knight tools lock-hash printed no lock hash, so no marker is written"\n  exit 1\nfi\nsudo install -d -m 0755 -o root -g root /etc/knight\nprintf \'%s\\n\' "$hash" | sudo tee /etc/knight/ci-runner >/dev/null\nsudo chmod 0644 /etc/knight/ci-runner\nsudo chown root:root /etc/knight/ci-runner\necho "CI runner marker written for lock hash ${hash}"\n'
@@ -1595,10 +1598,13 @@ LAB_RUN_10 = 'dir=/var/lib/knight-witness\npid="$(sudo cat "$dir/tcpdump.pid" 2>
 
 LAB_RUN_QUICKSTART = 'set -euo pipefail\nPYTHONPATH=src python scripts/check_quickstart.py\nwork="$(mktemp -d)"\nexport KNIGHT_HOME="$work/home"\nmkdir "$work/bin"\nprintf \'#!/bin/sh\\nexec %s -m knight.cli "$@"\\n\' "$(command -v python)" > "$work/bin/knight"\nchmod 0755 "$work/bin/knight"\nexport PATH="$work/bin:$PATH"\npython scripts/quickstart.py docs/quickstart.md --ci > "$work/quickstart.sh"\ncat "$work/quickstart.sh"\nstart=$(date +%s)\ncode=0\nbash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?\necho "the quickstart script exited ${code} after $(( $(date +%s) - start )) seconds"\ntest "$code" -eq 0\ngrep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }\ngrep -Eq \'^chain intact: [1-9][0-9]* entries$\' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }\n'
 
+LAB_RUN_FALCO = 'root="$(python -c \'import getpass, pathlib, tempfile; print(pathlib.Path(tempfile.gettempdir(), "pytest-of-" + getpass.getuser()))\')"\nmkdir -p "$RUNNER_TEMP/joust"\nfind "$root" -name falco-alerts.json -type f -exec cp {} "$RUNNER_TEMP/joust/" \\; || true\n'
+
 LAB_LIVE_ENV = {
     'PYTHONPATH': 'src',
     'KNIGHT_LAB_TESTS': '1',
     'KNIGHT_EXPECT_LAB_IPV6': '1',
+    'KNIGHT_JOUST_TESTS': '1',
     'KNIGHT_SHARD_COUNT': '1',
 }
 
@@ -1663,11 +1669,16 @@ LAB_STEPS = [
         'run': LAB_RUN_10,
     },
     {
+        'name': "Copy Falco's alert file out when the job failed",
+        'if': 'failure()',
+        'run': LAB_RUN_FALCO,
+    },
+    {
         'name': 'Keep the capture when the job failed',
         'if': 'failure()',
         'uses': 'actions/upload-artifact',
         'with': {
-            'path': '/var/lib/knight-witness/lab.pcap\n/var/lib/knight-witness/tcpdump.log\n',
+            'path': '/var/lib/knight-witness/lab.pcap\n/var/lib/knight-witness/tcpdump.log\n${{ runner.temp }}/joust/falco-alerts.json\n',
             'if-no-files-found': 'ignore',
         },
     },
@@ -1686,7 +1697,7 @@ LAB_STEPS = [
     {
         'name': 'Take the lab down',
         'if': 'always()',
-        'run': 'docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans',
+        'run': 'docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans',
     },
 ]
 
@@ -1694,6 +1705,35 @@ LAB_STEPS = [
 LAB_JOB_NAMES = ('lab', 'lab-2')
 LAB_RUNS_ON = 'ubuntu-24.04'
 LAB_TIMEOUT = 45
+
+# The widen of the three pull request path for the joust shape (docs/maintenance.md, The workflow guard): until the
+# narrow pull request of that path, the lab jobs may also hold the shape LAB_STEPS held before the joust steps, kept
+# whole here. check_lab_list accepts a lab job equal to one of the two shapes, every lab job on the same one. The narrow
+# pull request deletes this block, down to LAB_SHAPES, and the shape choice in _check_lab_steps_against_constant and
+# check_lab_list. Each step sits on one line, so no step here repeats a line of LAB_STEPS, and a merge of M4 part 3's
+# change to LAB_STEPS cannot line up with this copy in place of LAB_STEPS.
+LAB_LIVE_ENV_BEFORE_JOUST = {'PYTHONPATH': 'src', 'KNIGHT_LAB_TESTS': '1', 'KNIGHT_EXPECT_LAB_IPV6': '1', 'KNIGHT_SHARD_COUNT': '1'}
+
+LAB_STEPS_BEFORE_JOUST = [
+    {'uses': 'actions/checkout', 'with': {'persist-credentials': False}},
+    {'uses': 'open-policy-agent/setup-opa', 'with': {'version': None}},
+    {'name': 'Check the OPA binary against the SHA-256 src/knight/opa.py pins', 'run': LAB_RUN_2},
+    {'uses': 'actions/setup-python', 'with': {'python-version': None}},
+    {'run': 'pip install --require-hashes -r requirements-dev.txt'},
+    {'name': "Write the CI runner marker as root, holding this checkout's lock hash", 'shell': 'bash', 'env': {'PYTHONPATH': 'src'}, 'run': LAB_RUN_5},
+    {'name': 'Install gVisor runsc on systrap (release and checksum pinned)', 'env': {'RELEASE': None, 'SHA256': None}, 'run': LAB_RUN_6},
+    {'name': 'Give Docker an address range picked for this run', 'run': LAB_RUN_7},
+    {'name': "Start the capture witness on the runner's own network namespace, outside every container", 'run': LAB_RUN_8},
+    {'name': None, 'env': LAB_LIVE_ENV_BEFORE_JOUST, 'run': None},
+    {'name': 'Stop the capture witness, and fail if it dropped a packet', 'if': 'always()', 'run': LAB_RUN_10},
+    {'name': 'Keep the capture when the job failed', 'if': 'failure()', 'uses': 'actions/upload-artifact', 'with': {'path': '/var/lib/knight-witness/lab.pcap\n/var/lib/knight-witness/tcpdump.log\n', 'if-no-files-found': 'ignore'}},
+    {'name': 'gVisor runtime tests', 'env': {'PYTHONPATH': 'src', 'KNIGHT_RUNSC_TESTS': '1'}, 'run': 'python -m pytest -q -rs tests/test_runsc.py'},
+    {'name': "The quickstart guide's commands, with its three CI forms, from a fresh Knight home through the first lab scan", 'run': LAB_RUN_QUICKSTART},
+    {'name': 'Take the lab down', 'if': 'always()', 'run': 'docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans'},
+]
+
+# Each pinned shape a lab job may hold, by the name its messages give it; LAB_STEPS first.
+LAB_SHAPES = (('LAB_STEPS', LAB_STEPS), ('LAB_STEPS_BEFORE_JOUST', LAB_STEPS_BEFORE_JOUST))
 # END pinned lab job
 
 
@@ -1742,8 +1782,9 @@ def _lab_normalize(step: dict) -> dict:
     and module list, and a per-job capture artifact name, and across nothing else. The version, python-version, RELEASE
     and SHA256 values are nulled ONLY when well formed (a three- or two/three-number version, release- then eight digits
     a dot and digits, 64 lower case hex), so a tampered value (a path-traversal RELEASE with a matching checksum) keeps
-    its value and the compare refuses it. LAB_STEPS is the lab job's steps with this same
-    normalization applied, so a deliberate lab step change updates LAB_STEPS in the same change."""
+    its value and the compare refuses it. LAB_STEPS (and, until the narrow pull request,
+    LAB_STEPS_BEFORE_JOUST) is a lab job's steps with this normalization applied, so a deliberate lab step change
+    updates LAB_STEPS in the same change."""
     out: dict = {}
     for k, v in step.items():
         if k == "uses":
@@ -1781,22 +1822,38 @@ def _check_lab_job_shape(errors: list[str], name: str, job: dict) -> None:
         errors.append(f"{CI}: the {name} job's timeout-minutes is {job.get('timeout-minutes')!r}, not the pinned {LAB_TIMEOUT}")
 
 
-def _check_lab_steps_against_constant(errors: list[str], name: str, job: dict, is_lab: bool) -> None:
-    """lab must equal LAB_STEPS step for step; a lab-<n> job must equal LAB_STEPS less the lab-only steps it omits.
-    Both sides are normalized first, so a Dependabot bump and the committed named differences pass and nothing else
-    does: the same edit made to lab AND to lab-<n> is refused, because neither is held only to the other, both are held
-    to the pinned shape. A deliberate change to lab's steps updates LAB_STEPS in the same change (the three-PR path,
-    docs/maintenance.md), as a shard change updates SHARD_SETUP."""
-    want = list(LAB_STEPS) if is_lab else [s for s in LAB_STEPS if s.get("name") not in LAB_ONLY_STEPS]
+def _check_lab_steps_against_constant(errors: list[str], name: str, job: dict, is_lab: bool) -> str | None:
+    """lab must equal one pinned shape of LAB_SHAPES step for step; a lab-<n> job must equal one less the lab-only
+    steps it omits. Until the narrow pull request of the three pull request path (docs/maintenance.md) there are two
+    shapes, LAB_STEPS and LAB_STEPS_BEFORE_JOUST, and a job is accepted only when its whole step list equals one of
+    them exactly; nothing recognises a step by a part of its text. Returns the name of the shape the job holds, or None
+    after an error, so check_lab_list can hold every lab job to the same one. Both sides are normalized first, so a
+    Dependabot bump and the committed named differences pass and nothing else does: the same edit made both to lab and
+    to lab-<n> is refused, because neither is held only to the other, both are held to a pinned shape. A deliberate change
+    to lab's steps updates LAB_STEPS in the same change, through the three pull request path, as a shard change
+    updates SHARD_SETUP. A job that equals neither shape is compared with the shape of its own length, so the error
+    names its first differing step. Each kept step keeps its place in its constant, so for a lab-<n> job the error
+    gives the step's number in the shape it names, counted with the lab-only steps, and points at the step itself."""
     got = [_lab_normalize(s) for s in job.get("steps") or [] if isinstance(s, dict)]
-    whose = "lab holds the pinned LAB_STEPS" if is_lab else "a lab-<n> job holds LAB_STEPS less the lab-only steps it omits"
-    if len(got) != len(want):
-        errors.append(f"{CI}: the {name} job has {len(got)} steps, not {len(want)}; {whose}")
-        return
-    for i, (g, w) in enumerate(zip(got, want, strict=True), start=1):
+    wants = [(shape, [(place, s) for place, s in enumerate(steps, start=1) if is_lab or s.get("name") not in LAB_ONLY_STEPS])
+             for shape, steps in LAB_SHAPES]
+    for shape, want in wants:
+        if got == [s for _, s in want]:
+            return shape
+    names = " or ".join(shape for shape, _ in wants)
+    whose = (f"lab holds one pinned shape, {names}" if is_lab
+             else f"a lab-<n> job holds one pinned shape, {names}, less the lab-only steps it omits")
+    same_length = [(shape, want) for shape, want in wants if len(want) == len(got)]
+    if not same_length:
+        counts = " or ".join(f"{len(want)} ({shape})" for shape, want in wants)
+        errors.append(f"{CI}: the {name} job has {len(got)} steps, not {counts}; {whose}")
+        return None
+    shape, want = same_length[0]
+    for i, (g, (place, w)) in enumerate(zip(got, want, strict=True), start=1):
         if g != w:
-            errors.append(f"{CI}: the {name} job's step {i} differs from the pinned lab step {i} (LAB_STEPS in scripts/check_repo.py); {whose}, bar the live step's name and modules, the capture artifact name and the lab-only steps")
-            return
+            errors.append(f"{CI}: the {name} job's step {i} differs from the pinned lab step {place} of {shape} (LAB_STEPS and LAB_STEPS_BEFORE_JOUST in scripts/check_repo.py); {whose}, bar the live step's name and modules, the capture artifact name and the lab-only steps")
+            break
+    return None
 
 
 def _check_live_step_run(errors: list[str], name: str, step: dict, tracked: set) -> None:
@@ -1857,17 +1914,20 @@ def _check_lab_switch_text(errors: list[str], source: "facts.Tree", expected_in_
 
 
 def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
-    """A lab job is one pinned shape. lab equals the LAB_STEPS constant step
-    for step; every lab-<n> job equals LAB_STEPS less the lab-only steps it omits; the lab jobs are exactly LAB_JOB_NAMES;
-    each job's keys are runs-on, timeout-minutes and steps, with the runner and timeout pinned by value; the one live
-    step runs the exact pytest form over tracked modules; and the switch KNIGHT_LAB_TESTS is found by name only in a
-    lab job's live step env across all of .github/. Over that, every tracked module with the marker is on exactly one
-    lab job's list and no list names a non-live module.
+    """A lab job is one pinned shape. lab equals a pinned shape step for
+    step; every lab-<n> job equals that shape less the lab-only steps it omits. Until the narrow pull request of the
+    three pull request path for the joust shape there are two pinned shapes, LAB_STEPS and LAB_STEPS_BEFORE_JOUST
+    (LAB_SHAPES), and every lab job holds the same one: lab on one and lab-<n> on the other is refused, naming each
+    job and the shape it holds. The lab jobs are exactly LAB_JOB_NAMES; each job's keys are runs-on, timeout-minutes
+    and steps, with the runner and timeout pinned by value; the one live step runs the exact pytest form over tracked
+    modules; and the switch KNIGHT_LAB_TESTS is found by name only in a lab job's live step env across all of .github/.
+    Over that, every tracked module with the marker is on exactly one lab job's list and no list names a non-live
+    module.
 
-    An earlier check held lab and lab-<n> equal to each other but pinned neither, so the same edit to both passed; this
-    one pins lab to LAB_STEPS, as SHARD_SETUP pins the shards, so a change in both is refused too. Listing the one
-    allowed shape, as the quickstart check does, refuses the next spelling, and a green check here then means the live
-    tests ran under the witness.
+    An earlier check held lab and lab-<n> equal to each other but pinned neither, so the same edit to both passed;
+    this one pins lab to LAB_STEPS, as SHARD_SETUP pins the shards, so a change in both is refused too. Listing the
+    allowed shapes whole, as the quickstart check lists its forms, refuses the next spelling, and a green check here
+    then means the live tests ran under the witness.
     """
     source = tree or facts.Tree(ROOT)
     names = source.names()
@@ -1894,12 +1954,15 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
     live = {n for n in tracked if livemods.live_markers(ast.parse(source.read(n), filename=n))}
     before = len(errors)
     listed_by_job: dict[str, set[str]] = {}
+    held: dict[str, str] = {}
     live_step_count = 0
     for name in sorted(jobs):
         job = jobs[name]
         try:
             _check_lab_job_shape(errors, name, job)
-            _check_lab_steps_against_constant(errors, name, job, is_lab=(name == "lab"))
+            shape = _check_lab_steps_against_constant(errors, name, job, is_lab=(name == "lab"))
+            if shape is not None:
+                held[name] = shape
             steps = _lab_live_steps(job)
             live_step_count += len(steps)
             if len(steps) != 1:
@@ -1908,11 +1971,16 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
             _check_live_step_run(errors, name, steps[0], tracked)
             listed_by_job[name] = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
         except Exception as exc:  # noqa: BLE001 - low 6: a trailing backslash or a YAML merge key is an error line, not a traceback
-            errors.append(f"{CI}: the {name} job could not be read ({type(exc).__name__}: {exc}); a lab job must parse to the one pinned shape")
+            errors.append(f"{CI}: the {name} job could not be read ({type(exc).__name__}: {exc}); a lab job must parse to one of the pinned shapes, LAB_STEPS or LAB_STEPS_BEFORE_JOUST in scripts/check_repo.py")
     # Held after the per-job compare, and only when it passed: each job's docker-restart steps are one pair, the same
-    # pair in every lab job.
+    # pair in every lab job. It comes before the shape rule below, so a shape error cannot silence it (the test of
+    # mixed shapes and mixed pairs at once pins this order).
     if len(errors) == before:
         _check_lab_restart_pair(errors, jobs)
+    # Every lab job holds the same pinned shape, so no lab job runs the joust steps while another runs without them.
+    if len(set(held.values())) > 1:
+        each = ", ".join(f"{name} holds {shape}" for name, shape in sorted(held.items()))
+        errors.append(f"{CI}: the lab jobs hold different pinned shapes ({each}); every lab job holds the same one of LAB_STEPS and LAB_STEPS_BEFORE_JOUST in scripts/check_repo.py")
     # The switch appears only in lab jobs' live step envs, once per lab job, all in ci.yml.
     _check_lab_switch_text(errors, source, live_step_count)
     if len(errors) > before:

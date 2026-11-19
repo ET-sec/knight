@@ -7,6 +7,7 @@ Knight's side .50. It is not a documentation range; the IPv6 fixtures use 2001:d
 runs on this machine."""
 
 import struct
+import time
 from pathlib import Path
 
 import pytest
@@ -428,3 +429,39 @@ def test_capture_path_comes_from_the_environment_and_a_ci_run_without_one_fails(
     assert witness.capture_path({"GITHUB_ACTIONS": "false"}) is None
     with pytest.raises(witness.CaptureError, match="KNIGHT_WITNESS_PCAP"):
         witness.capture_path({"GITHUB_ACTIONS": "true"})
+
+
+def test_the_m3_flush_takes_its_sentinel_only_from_a_packet_stamped_after_it_was_sent(tmp_path, monkeypatch):
+    # Failed before: flushed() in tests/test_m3_exit.py took the very first packet the capture ever held to its random
+    # sentinel port as the sentinel. A port scan 313 s earlier had hit that port, so the window it returned was cut
+    # empty and the silent capture check refused it. Only a packet stamped at or after the send is the sentinel, as
+    # the flush in tests/live/test_witness_live.py takes it. Here the old hit, then the test's traffic, then the send.
+    import test_m3_exit as m3
+
+    flip, port = "172.20.0.6", 32194
+    capture = tmp_path / "lab.pcap"
+    now = time.time_ns()
+    early = [(now - 313 * NS, eth(ipv4(KNIGHT, flip, 41000, port))), (now - 100 * NS, eth(ipv4(KNIGHT, flip, 41001, 3000))),
+             (now - 99 * NS, eth(ipv4(flip, KNIGHT, 3000, 41001)))]
+
+    def write(records):
+        capture.write_bytes(pcap([(ns // NS, ns % NS, frame) for ns, frame in records], nano=True))
+
+    def sentinel_sent(*args, **options):
+        # The throwaway nmap container starts, then sends its one attempt, stamped by the capture after flushed() took
+        # its time. While it starts, a late packet to the address on another port and another host's packet to the
+        # port land first: both belong to the window, which ends at the sentinel, not at the send. The attempt seen
+        # twice ends the window at its first copy.
+        assert str(port) in args and flip in args, args
+        t = time.time_ns()
+        write([*early, (t + 1000, eth(ipv4(KNIGHT, flip, 41001, 3000))), (t + 2000, eth(ipv4(KNIGHT, JUICE, 41003, port))),
+               (t + 3000, eth(ipv4(KNIGHT, flip, 41002, port))), (t + 4000, eth(ipv4(KNIGHT, flip, 41002, port)))])
+        return ""
+
+    write(early)
+    monkeypatch.setattr(m3.secrets, "randbelow", lambda n: port - 20000)
+    monkeypatch.setattr(m3.images, "ensure", lambda *args, **options: "nmap-image")
+    monkeypatch.setattr(m3.daemons, "lanes", lambda *args, **options: None)
+    monkeypatch.setattr(m3, "_docker", sentinel_sent)
+    got = m3.flushed(capture, flip)
+    assert [(p.dst, p.dport) for p in got] == [(flip, port), (flip, 3000), (KNIGHT, 41001), (flip, 3000), (JUICE, port)]

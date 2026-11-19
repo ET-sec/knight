@@ -154,8 +154,13 @@ def gateways() -> set[str]:
 
 def flushed(pcap: Path, address: str) -> list[witness.Packet]:
     """The packets stamped before a sentinel: a connection attempt at `address` on a random closed port, from a
-    throwaway nmap container with no knight.engagement label, read back until the capture shows it."""
+    throwaway nmap container with no knight.engagement label, read back until the capture shows a packet to that port
+    stamped at or after the attempt was sent (tests/test_witness.py)."""
     port = 20000 + secrets.randbelow(40000)
+    # Only a packet stamped after the attempt left can be the sentinel: an earlier test's port scan or a container's
+    # reply on an ephemeral port may already have hit the random port, and taking that packet cut the window empty,
+    # as the flush in tests/live/test_witness_live.py found first.
+    sent_ns = time.time_ns()
     _docker("run", "--rm", "--network", lab.NETWORK, "--cap-drop", "ALL", "--user", "65534:65534", "--read-only", "--entrypoint", "nmap",
             images.ensure("nmap", daemon=daemons.lanes()), "-n", "-Pn", "-sT", "-p", str(port), "--max-retries", "0", "--host-timeout", "8s",
             address, timeout=90)
@@ -163,7 +168,7 @@ def flushed(pcap: Path, address: str) -> list[witness.Packet]:
     while True:
         capture = witness.read_capture(pcap.read_bytes(), live=True)
         assert capture.malformed == [], f"the capture holds records the reader cannot read: {capture.malformed[:5]}"
-        sentinel = [p.ns for p in capture.packets if p.dst == address and p.dport == port]
+        sentinel = [p.ns for p in capture.packets if p.dst == address and p.dport == port and p.ns >= sent_ns]
         if sentinel:
             return [p for p in capture.packets if p.ns < sentinel[0]]
         assert time.monotonic() < deadline, f"the capture never showed the sentinel to {address}:{port} within {FLUSH_SECONDS} s"
