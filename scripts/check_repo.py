@@ -1454,6 +1454,97 @@ LAB_RUN_6 = 'curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/release
 
 LAB_RUN_7 = 'set -euo pipefail\n# Whether a route on the runner already touches the range: every address or prefix on any route line counts.\ntaken() {\nip -4 route show | python -c \'\nimport ipaddress, sys\nwant = ipaddress.ip_network(sys.argv[1])\nseen = []\nfor line in sys.stdin:\n    for word in line.split():\n        try:\n            seen.append(ipaddress.ip_network(word))\n        except ValueError:\n            pass\nsys.exit(0 if any(net.overlaps(want) for net in seen) else 1)\n\' "$1"\n}\nfor _ in $(seq 1 20); do\n  base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"\n  if ! taken "$base"; then break; fi\n  echo "a route already covers ${base}; picking again"\n  base=""\ndone\ntest -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }\nsudo jq --arg base "$base" \'. + {"default-address-pools": [{"base": $base, "size": 24}]}\' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null\nsudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json\nsudo systemctl restart docker\ndocker info >/dev/null\necho "Docker address pool for this run: ${base}"\necho "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"\n'
 
+# The docker-restart widen (flakes.md row 28, part a): the gVisor and address-range steps run either the pair above or
+# the new pair below. Each new body branches on the runner at its top. On a GitHub-hosted runner the gVisor step
+# installs runsc without restarting Docker, and the address step picks the /20, restarts Docker once with one more
+# try, and checks runsc and the pool. On any other runner both steps only check, read-only, that what the job needs
+# is there, and fail with a reason if not. _lab_normalize turns a new body into the old one for the compare with
+# LAB_STEPS, and _check_lab_restart_pair holds each job, and every lab job, to one pair.
+_LAB_HOSTED_IF = 'if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then\n'
+
+
+def _lab_indent(block: str) -> str:
+    """Two spaces before each non-blank line of a bash block, except the lines of a `python -c '...'` program and
+    its closing quote line: Python 3.12 refuses top-level code that is indented, and taken() would then report every
+    range as free."""
+    out, in_python = [], False
+    for line in block.splitlines(keepends=True):
+        if in_python:
+            out.append(line)
+            in_python = not line.startswith("'")
+        else:
+            out.append("  " + line if line.strip() else line)
+            in_python = line.rstrip("\n").endswith("python -c '")
+    return "".join(out)
+
+
+def _lab_branched(provision: str, check: str) -> str:
+    return "set -euo pipefail\n" + _LAB_HOSTED_IF + _lab_indent(provision) + "else\n" + _lab_indent(check) + "fi\n"
+
+
+# The gVisor step on a hosted runner: LAB_RUN_6 less its restart (runsc install only edits daemon.json).
+_GVISOR_PROVISION = LAB_RUN_6.replace('sudo systemctl restart docker\n', '')
+_GVISOR_CHECK = (
+    '# Any other runner is provisioned ahead of this job: check, read-only, that runsc is there.\n'
+    'command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }\n'
+    'docker info --format \'{{json .Runtimes}}\' | grep -q \'"runsc"\' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }\n'
+)
+# The address step on a hosted runner: LAB_RUN_7's route check, pick and daemon.json edit, then the one restart.
+_ADDRESS_PICK = LAB_RUN_7[len('set -euo pipefail\n'):LAB_RUN_7.index('sudo systemctl restart docker\n')]
+_ADDRESS_RESTART = (
+    'echo "Docker address pool for this run: ${base}"\n'
+    '# Docker as it stands before the restart: if runsc install restarted it, this start time falls in the gVisor step.\n'
+    'sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID\n'
+    'if ! sudo systemctl restart docker; then\n'
+    '  sudo systemctl status docker.service --no-pager -l || true\n'
+    '  sudo journalctl -u docker.service -n 60 --no-pager || true\n'
+    '  echo "docker restart needed a second try"\n'
+    '  sudo systemctl reset-failed docker.service\n'
+    '  sleep 5\n'
+    '  if ! sudo systemctl restart docker; then\n'
+    '    sudo systemctl status docker.service --no-pager -l || true\n'
+    '    sudo journalctl -u docker.service -n 60 --no-pager || true\n'
+    '    echo "docker restart failed twice"\n'
+    '    exit 1\n'
+    '  fi\n'
+    'fi\n'
+    '# ActiveEnterTimestamp and ExecMainPID change if the restart took effect. NRestarts counts restarts systemd made\n'
+    '# itself: above 0 means Docker crashed and came back (Restart=always), worth knowing for flakes.md row 28;\n'
+    '# reset-failed also zeroes it.\n'
+    'sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID -p NRestarts\n'
+    'docker info >/dev/null\n'
+    'docker info --format \'{{json .Runtimes}}\' | grep -q \'"runsc"\' || { echo "runsc runtime is not registered after the restart"; exit 1; }\n'
+    '# The address pool is exactly the /20 this run picked and the only one: the whole output is compared.\n'
+    'test "$(docker info --format \'{{range .DefaultAddressPools}}{{.Base}} {{end}}\')" = "$base " || { echo "the docker address pools are not exactly the ${base} this run picked"; exit 1; }\n'
+    'echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"\n'
+)
+_ADDRESS_CHECK = (
+    '# Any other runner is provisioned ahead of this job: read its address pool, read-only, with no privileged call,\n'
+    '# no restart and nothing from its Docker journal sent to GitHub.\n'
+    'pools="$(docker info --format \'{{range .DefaultAddressPools}}{{.Base}} {{end}}\')"\n'
+    'test -n "$pools" || { echo "no docker address pool is configured; a self-hosted runner is provisioned ahead of this job"; exit 1; }\n'
+    '# Exactly one pool: the witness filter takes one range, and two joined would name none.\n'
+    'set -- $pools\n'
+    'test "$#" -eq 1 || { echo "this runner has $# docker address pools, not exactly one; a self-hosted runner is provisioned ahead of this job with one"; exit 1; }\n'
+    'base="$1"\n'
+    'echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"\n'
+)
+
+LAB_RUN_6_NEW = _lab_branched(_GVISOR_PROVISION, _GVISOR_CHECK)
+LAB_RUN_7_NEW = _lab_branched(_ADDRESS_PICK + _ADDRESS_RESTART, _ADDRESS_CHECK)
+# An edit to LAB_RUN_6 or LAB_RUN_7 that breaks a derivation fails here, at import, rather than leaving a new body
+# that silently differs from what this comment describes.
+assert LAB_RUN_6.count('sudo systemctl restart docker\n') == 1 and 'runsc install' in _GVISOR_PROVISION
+assert LAB_RUN_7.startswith('set -euo pipefail\n') and LAB_RUN_7.count('sudo systemctl restart docker\n') == 1
+assert 'systemctl restart docker' not in LAB_RUN_6_NEW and 'sudo' not in _GVISOR_CHECK + _ADDRESS_CHECK
+assert LAB_RUN_7_NEW.count('systemctl restart docker') == 2
+assert 'ActiveEnterTimestamp' in LAB_RUN_7_NEW and 'github-hosted' in LAB_RUN_7_NEW
+assert LAB_RUN_6_NEW.splitlines()[1] + '\n' == _LAB_HOSTED_IF == LAB_RUN_7_NEW.splitlines()[1] + '\n'
+# taken()'s python program, from its opening quote to its closing one, is LAB_RUN_7's byte for byte (not indented).
+assert LAB_RUN_7[LAB_RUN_7.index("python -c '"):LAB_RUN_7.index("\n' \"$1\"\n")] in LAB_RUN_7_NEW
+LAB_GVISOR_STEP = 'Install gVisor runsc on systrap (release and checksum pinned)'
+LAB_ADDRESS_STEP = 'Give Docker an address range picked for this run'
+
 LAB_RUN_8 = 'set -euo pipefail\ndir=/var/lib/knight-witness\nsudo install -d -m 0755 -o root -g root "$dir"\ncommand -v tcpdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends tcpdump; }\n. /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"\ndocker --version\ntcpdump --version 2>&1 | head -3\nsudo sh -c \'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"\' sh "$dir" "$KNIGHT_WITNESS_RANGE"\nfor _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done\nsudo grep "listening on" "$dir/tcpdump.log"\necho "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"\n'
 
 LAB_RUN_10 = 'dir=/var/lib/knight-witness\npid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"\nif [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi\nsudo kill -INT "$pid" || true\nfor _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done\nsudo ls -l "$dir"\nsudo cat "$dir/tcpdump.log"\nif sudo grep -Eq \'^[1-9][0-9]* packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi\nif ! sudo grep -Eq \'^0 packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi\n'
@@ -1624,6 +1715,11 @@ def _lab_normalize(step: dict) -> dict:
         out["run"] = None
     if _is_upload_step(out) and isinstance(out.get("with"), dict):
         out["with"] = {wk: wv for wk, wv in out["with"].items() if wk != "name"}
+    # The new docker-restart pair compares as the old one; _check_lab_restart_pair holds a job to one pair.
+    if out.get("name") == LAB_GVISOR_STEP and out.get("run") == LAB_RUN_6_NEW:
+        out["run"] = LAB_RUN_6
+    if out.get("name") == LAB_ADDRESS_STEP and out.get("run") == LAB_RUN_7_NEW:
+        out["run"] = LAB_RUN_7
     return out
 
 
@@ -1671,6 +1767,33 @@ def _check_live_step_run(errors: list[str], name: str, step: dict, tracked: set)
     for mod in m.group("mods").split():
         if mod not in tracked:
             errors.append(f"{CI}: the {name} job's live step runs {mod}, which is not a tracked test module under tests/")
+
+
+def _check_lab_restart_pair(errors: list[str], jobs: dict) -> None:
+    """Each lab job's gVisor and address-range steps, read raw before _lab_normalize, are both the old docker-restart
+    bodies or both the new ones, and every lab job is on the same pair. A mixed job restarts Docker twice, or once
+    without the runsc and pool checks, and each step alone is an accepted body, so the per-step compare cannot see it. A run
+    equal to neither body is left to that compare, which refuses it."""
+    forms = {LAB_GVISOR_STEP: {LAB_RUN_6: "old", LAB_RUN_6_NEW: "new"},
+             LAB_ADDRESS_STEP: {LAB_RUN_7: "old", LAB_RUN_7_NEW: "new"}}
+    kind_by_job: dict[str, str] = {}
+    for name in sorted(jobs):
+        steps = jobs[name].get("steps")
+        kinds = set()
+        for step in steps if isinstance(steps, list) else []:
+            if isinstance(step, dict) and step.get("name") in forms and isinstance(step.get("run"), str):
+                kind = forms[step["name"]].get(step["run"])
+                if kind is not None:
+                    kinds.add(kind)
+        if len(kinds) > 1:
+            errors.append(f"{CI}: the {name} job's gVisor step and address-range step are on different docker-restart"
+                          " forms; both keep the old docker restart or both take the new one")
+        elif kinds:
+            kind_by_job[name] = kinds.pop()
+    if len(set(kind_by_job.values())) > 1:
+        on = ", ".join(f"{n} on the {k}" for n, k in sorted(kind_by_job.items()))
+        errors.append(f"{CI}: the lab jobs' docker-restart steps are on different forms ({on}); every lab job uses the"
+                      " same docker-restart form, all on the old pair or all on the new pair")
 
 
 def _check_lab_switch_text(errors: list[str], source: "facts.Tree", expected_in_ci: int) -> None:
@@ -1742,6 +1865,10 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
             listed_by_job[name] = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
         except Exception as exc:  # noqa: BLE001 - low 6: a trailing backslash or a YAML merge key is an error line, not a traceback
             errors.append(f"{CI}: the {name} job could not be read ({type(exc).__name__}: {exc}); a lab job must parse to the one pinned shape")
+    # Held after the per-job compare, and only when it passed: each job's docker-restart steps are one pair, the same
+    # pair in every lab job.
+    if len(errors) == before:
+        _check_lab_restart_pair(errors, jobs)
     # The switch appears only in lab jobs' live step envs, once per lab job, all in ci.yml.
     _check_lab_switch_text(errors, source, live_step_count)
     if len(errors) > before:

@@ -8,6 +8,7 @@ import importlib.util
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -710,3 +711,379 @@ def test_a_full_width_digit_release_in_both_lab_jobs_is_refused(lab_list):
 
     errors = lab_list.edit(lambda d: _both(d, tamper))
     assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+# --- the docker-restart widen (flakes.md row 28, part a): the gVisor and address-range steps are the old pair or the
+# new pair, never mixed in a job, and the same pair in every lab job ---
+
+GVISOR_STEP = "Install gVisor runsc on systrap (release and checksum pinned)"
+ADDRESS_STEP = "Give Docker an address range picked for this run"
+
+
+def _named_step(job, name):
+    return next(s for s in job["steps"] if s.get("name") == name)
+
+
+def _set_restart_pair(mod, job, gvisor, address):
+    """Set the job's gVisor step to the old or new body (`gvisor` is "old" or "new"), and the address step likewise."""
+    _named_step(job, GVISOR_STEP)["run"] = mod.LAB_RUN_6 if gvisor == "old" else mod.LAB_RUN_6_NEW
+    _named_step(job, ADDRESS_STEP)["run"] = mod.LAB_RUN_7 if address == "old" else mod.LAB_RUN_7_NEW
+
+
+def test_the_old_restart_pair_in_both_lab_jobs_still_passes(lab_list):
+    # ci.yml as it is holds the old pair in lab and lab-2; the widen keeps it accepted.
+    mod = _module(REPO)
+    errors = lab_list.edit(lambda d: _both(d, lambda j: _set_restart_pair(mod, j, "old", "old")))
+    assert errors == [], errors
+
+
+def test_the_new_restart_pair_in_both_lab_jobs_passes(lab_list):
+    mod = _module(REPO)
+    errors = lab_list.edit(lambda d: _both(d, lambda j: _set_restart_pair(mod, j, "new", "new")))
+    assert errors == [], errors
+
+
+@pytest.mark.parametrize("job", ["lab", "lab-2"])
+@pytest.mark.parametrize(("gvisor", "address"), [("new", "old"), ("old", "new")])
+def test_a_job_mixing_the_old_and_new_restart_steps_is_refused(lab_list, job, gvisor, address):
+    # A gVisor step with no restart beside an address step that restarts once with no checks, or two restarts beside
+    # the checked one, is neither pinned form, so it is refused although each step alone is one of the accepted bodies.
+    mod = _module(REPO)
+    errors = lab_list.edit(lambda d: _set_restart_pair(mod, d["jobs"][job], gvisor, address))
+    assert any(f"the {job} job" in e and "both keep the old docker restart or both take the new one" in e for e in errors), errors
+
+
+@pytest.mark.parametrize(("lab", "lab2"), [("new", "old"), ("old", "new")])
+def test_lab_jobs_on_different_restart_pairs_are_refused(lab_list, lab, lab2):
+    mod = _module(REPO)
+
+    def split(doc):
+        _set_restart_pair(mod, doc["jobs"]["lab"], lab, lab)
+        _set_restart_pair(mod, doc["jobs"]["lab-2"], lab2, lab2)
+
+    errors = lab_list.edit(split)
+    assert any("every lab job uses the same docker-restart form" in e for e in errors), errors
+
+
+HOSTED_IF = 'if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then\n'
+PRIVILEGED = {"sudo", "curl", "jq", "systemctl", "journalctl", "tee", "mv", "tar", "install", "rm"}
+
+
+def _branches(body):
+    """The new body's hosted branch and its other-runner branch, split at its one top-level `else`."""
+    assert body.count(HOSTED_IF) == 1 and body.count("\nelse\n") == 1 and body.endswith("\nfi\n"), body
+    hosted, other = body.split(HOSTED_IF)[1].split("\nelse\n")
+    return hosted, other[: -len("fi\n")]
+
+
+def test_a_new_address_step_without_the_hosted_only_guard_is_refused(lab_list):
+    # The new address body is accepted only whole: its runner test made always true provisions and restarts Docker on
+    # any runner, and is a run equal to neither body.
+    mod = _module(REPO)
+
+    def unguard(job):
+        _set_restart_pair(mod, job, "new", "new")
+        _named_step(job, ADDRESS_STEP)["run"] = mod.LAB_RUN_7_NEW.replace(HOSTED_IF, "if true; then\n")
+
+    errors = lab_list.edit(lambda d: _both(d, unguard))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+GVISOR_TAMPERS = {
+    "always provisions": lambda body: body.replace(HOSTED_IF, "if true; then\n"),
+    "restart put back": lambda body: body.replace("  rm -f gvisor.tar.bz2\n", "  sudo systemctl restart docker || true\n  rm -f gvisor.tar.bz2\n"),
+    "runsc check dropped": lambda body: "".join(line for line in body.splitlines(keepends=True) if "command -v runsc" not in line),
+    "runsc check made soft": lambda body: body.replace("this runner\"; exit 1; }", "this runner\"; }"),
+    "trailing space": lambda body: body + " ",
+}
+
+
+@pytest.mark.parametrize("tamper", sorted(GVISOR_TAMPERS))
+def test_a_new_gvisor_step_changed_by_one_line_is_refused(lab_list, tamper):
+    # The gVisor twin of the address test above: the new gVisor body is accepted only whole, so any other run under
+    # its name is refused by the step compare.
+    mod = _module(REPO)
+    body = GVISOR_TAMPERS[tamper](mod.LAB_RUN_6_NEW)
+    assert body not in (mod.LAB_RUN_6, mod.LAB_RUN_6_NEW), tamper
+
+    def edit(job):
+        _set_restart_pair(mod, job, "new", "new")
+        _named_step(job, GVISOR_STEP)["run"] = body
+
+    errors = lab_list.edit(lambda d: _both(d, edit))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+@pytest.mark.parametrize("which", ["LAB_RUN_6_NEW", "LAB_RUN_7_NEW"])
+def test_each_new_restart_step_branches_on_the_runner_before_anything_else(which):
+    # The runner test is the first line after set -euo pipefail, so nothing privileged runs before it; the branch for
+    # any other runner calls nothing privileged and restarts nothing.
+    body = getattr(_module(REPO), which)
+    lines = [line for line in body.splitlines(keepends=True) if line.strip()]
+    assert lines[0] == "set -euo pipefail\n", lines[:2]
+    assert lines[1] == HOSTED_IF, lines[:2]
+    hosted, other = _branches(body)
+    assert "sudo" in hosted
+    for line in other.splitlines():
+        if not line.lstrip().startswith("#"):
+            assert not PRIVILEGED & set(re.findall(r"[\w/.-]+", line)), line
+
+
+@pytest.mark.parametrize("step", [GVISOR_STEP, ADDRESS_STEP])
+def test_a_privileged_line_moved_above_the_runner_branch_is_refused(lab_list, step):
+    mod = _module(REPO)
+    body = mod.LAB_RUN_6_NEW if step == GVISOR_STEP else mod.LAB_RUN_7_NEW
+    first = next(line for line in body.splitlines(keepends=True) if line.lstrip().startswith("sudo "))
+    moved = body.replace(first, "", 1).replace(HOSTED_IF, first.lstrip() + HOSTED_IF, 1)
+    assert moved.splitlines()[1].startswith("sudo "), moved
+
+    def edit(job):
+        _set_restart_pair(mod, job, "new", "new")
+        _named_step(job, step)["run"] = moved
+
+    errors = lab_list.edit(lambda d: _both(d, edit))
+    assert sum("pinned lab step" in e for e in errors) >= 2, errors
+
+
+def test_the_new_restart_pair_holds_its_guard_and_checks():
+    mod = _module(REPO)
+    new7 = mod.LAB_RUN_7_NEW
+    for text in ("RUNNER_ENVIRONMENT", "github-hosted", "ActiveEnterTimestamp", "ExecMainPID", "NRestarts", "reset-failed", "runsc", "DefaultAddressPools"):
+        assert text in new7, text
+    assert new7.count("systemctl restart docker") == 2
+    assert "systemctl restart docker" not in mod.LAB_RUN_6_NEW
+    assert "systemctl restart docker" in mod.LAB_RUN_6
+    assert "should be 1" not in new7 and "public log" not in new7
+
+
+def test_the_route_check_program_is_not_indented():
+    # bash does not care, but Python 3.12 (CI's) refuses an indented top-level `python -c` program, and taken() would
+    # then call every range free. Python 3.14 dedents it, so a local run of the step cannot show this.
+    mod = _module(REPO)
+    start, end = "python -c '\n", "\n' \"$1\"\n"
+    old, new = mod.LAB_RUN_7, mod.LAB_RUN_7_NEW
+    program = new[new.index(start) + len(start):new.index(end)]
+    assert program == old[old.index(start) + len(start):old.index(end)]
+    assert program.startswith("import ipaddress, sys\n")
+
+
+@pytest.mark.parametrize("which", ["LAB_RUN_6_NEW", "LAB_RUN_7_NEW"])
+def test_each_new_restart_body_is_valid_bash(which):
+    bash = shutil.which("bash") or "/bin/bash"
+    done = subprocess.run([bash, "-n"], input=getattr(_module(REPO), which), capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+# --- the new bodies run under bash with stand-ins for sudo, systemctl, journalctl, docker, ip, curl and sleep. PATH is
+# the stand-in folder alone, so nothing real is installed, edited or restarted ---
+
+RUNSC_RUNTIMES = '{"runc":{"path":"runc"},"runsc":{"path":"/usr/bin/runsc"}}'
+NO_RUNSC_RUNTIMES = '{"runc":{"path":"runc","status":{"f":"{\\"x\\":[\\"runsc\\"]}"}}}'
+
+STANDINS = {
+    "sudo": (
+        'echo "sudo $*" >> "$LOG"\n'
+        'case "$1" in\n'
+        '  systemctl|journalctl) exec "$@";;\n'
+        '  jq) printf "%s\\n" "$4" > "$PICKED"; echo "{}";;\n'
+        '  tee) cat > /dev/null;;\n'
+        '  mv|tar|/usr/bin/runsc) ;;\n'
+        '  *) echo "stand-in sudo refuses $1" >&2; exit 97;;\n'
+        'esac\n'
+    ),
+    "systemctl": (
+        'echo "systemctl $*" >> "$LOG"\n'
+        'case "$1" in\n'
+        '  restart) n=$(( $(cat "$COUNT") + 1 )); echo "$n" > "$COUNT"\n'
+        '    if [ "$n" -le "${RESTART_FAILS:-0}" ]; then echo "Job for docker.service failed"; exit 1; fi;;\n'
+        '  reset-failed) exit "${RESET_RC:-0}";;\n'
+        '  show) echo "ActiveEnterTimestamp=start $(cat "$COUNT")"; echo "ExecMainPID=$(( 100 + $(cat "$COUNT") ))";;\n'
+        '  status) echo "status text"; exit 3;;\n'
+        'esac\n'
+    ),
+    "journalctl": 'echo "journalctl $*" >> "$LOG"\necho "journal text"\n',
+    "docker": (
+        'echo "docker $*" >> "$LOG"\n'
+        'case "$*" in\n'
+        '  *Runtimes*) printf "%s\\n" "$RUNTIMES";;\n'
+        '  *DefaultAddressPools*) printf "%s\\n" "${POOLS//@/$(cat "$PICKED")}";;\n'
+        '  info) exit "${INFO_RC:-0}";;\n'
+        'esac\n'
+    ),
+    "ip": (
+        'echo "ip $*" >> "$LOG"\n'
+        'if [ "${ROUTES:-}" = taken ]; then echo "172.16.0.0/12 dev wide scope link"; exit 0; fi\n'
+        'echo "default via 10.1.0.1 dev eth0 proto dhcp src 10.1.0.4 metric 100"\n'
+        'echo "172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1 linkdown"\n'
+    ),
+    "curl": 'echo "curl $*" >> "$LOG"\n',
+    "sha256sum": 'echo "sha256sum $*" >> "$LOG"\ncat > /dev/null\n',
+    "rm": 'echo "rm $*" >> "$LOG"\n',
+    "sleep": 'echo "sleep $*" >> "$LOG"\n',
+}
+
+
+@pytest.fixture
+def body_run(tmp_path):
+    """`body_run(body, runner, runsc=True, **env)` runs a new body under bash with the stand-ins and returns
+    (exit code, stdout, the stand-ins' calls in order, what was written to GITHUB_ENV, the range the jq edit picked).
+    `runner` None leaves RUNNER_ENVIRONMENT unset. `POOLS` is what docker prints for its address pools, with @ standing
+    for the range the step picked."""
+    bin_dir, runsc_dir = tmp_path / "bin", tmp_path / "runsc-bin"
+    bin_dir.mkdir()
+    runsc_dir.mkdir()
+    for name, text in STANDINS.items():
+        (bin_dir / name).write_text("#!/bin/bash\n" + text)
+        (bin_dir / name).chmod(0o755)
+    (runsc_dir / "runsc").write_text('#!/bin/bash\necho "runsc $*" >> "$LOG"\n')
+    (runsc_dir / "runsc").chmod(0o755)
+    for name in ("cat", "grep", "seq", "tr"):
+        (bin_dir / name).symlink_to(shutil.which(name))
+    (bin_dir / "python").symlink_to(sys.executable)
+    bash = shutil.which("bash") or "/bin/bash"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def run(body, runner, runsc=True, **extra):
+        log, count, github_env, picked = (tmp_path / n for n in ("log", "count", "github_env", "picked"))
+        for path in (log, github_env, picked):
+            path.write_text("")
+        count.write_text("0")
+        env = {
+            "PATH": f"{bin_dir}:{runsc_dir}" if runsc else str(bin_dir),
+            "LOG": str(log), "COUNT": str(count), "GITHUB_ENV": str(github_env), "PICKED": str(picked),
+            "RUNTIMES": RUNSC_RUNTIMES, "POOLS": "@ ",
+            "RELEASE": "release-20260101.0", "SHA256": "0" * 64,
+        }
+        if runner is not None:
+            env["RUNNER_ENVIRONMENT"] = runner
+        env.update(extra)
+        done = subprocess.run([bash, "-c", body], env=env, cwd=work, capture_output=True, text=True, check=False)
+        assert "stand-in sudo refuses" not in done.stderr, done.stderr
+        return done.returncode, done.stdout, log.read_text().splitlines(), github_env.read_text(), picked.read_text().strip()
+
+    return run
+
+
+def _privileged_calls(calls):
+    return [c for c in calls if c.split()[0] in ("sudo", "systemctl", "journalctl", "curl", "rm", "ip")]
+
+
+def _restarts(calls):
+    return sum(1 for c in calls if c == "systemctl restart docker")
+
+
+def test_the_new_address_step_restarts_docker_once_and_exports_the_picked_range(body_run):
+    code, out, calls, github_env, picked = body_run(_module(REPO).LAB_RUN_7_NEW, "github-hosted")
+    assert code == 0, (out, calls)
+    assert picked.startswith("172.") and picked.endswith(".0/20"), picked
+    assert _restarts(calls) == 1
+    assert github_env == f"KNIGHT_WITNESS_RANGE={picked}\n"
+    before = calls.index("systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID")
+    after = calls.index("systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID -p NRestarts")
+    assert before < calls.index("systemctl restart docker") < after, calls
+    # The range is printed before the restart, so a failing restart still names it.
+    assert out.index(f"Docker address pool for this run: {picked}") < out.index("ActiveEnterTimestamp=start 0"), out
+    assert "ActiveEnterTimestamp=start 1" in out
+    assert not any(c.startswith(("journalctl", "systemctl status", "systemctl reset-failed", "sleep")) for c in calls), calls
+
+
+def test_the_new_address_step_tries_the_restart_a_second_time_loudly(body_run):
+    code, out, calls, github_env, picked = body_run(_module(REPO).LAB_RUN_7_NEW, "github-hosted", RESTART_FAILS="1")
+    assert code == 0, (out, calls)
+    assert _restarts(calls) == 2
+    assert "docker restart needed a second try" in out
+    assert "status text" in out and "journal text" in out
+    assert calls.index("systemctl reset-failed docker.service") < calls.index("sleep 5") < len(calls) - 1 - calls[::-1].index("systemctl restart docker")
+    assert github_env == f"KNIGHT_WITNESS_RANGE={picked}\n"
+
+
+ADDRESS_FAILURES = {
+    # case: (stand-in settings, restarts made, the line the step says)
+    "both restarts fail": ({"RESTART_FAILS": "2"}, 2, "docker restart failed twice"),
+    "reset-failed itself fails": ({"RESTART_FAILS": "1", "RESET_RC": "1"}, 1, "docker restart needed a second try"),
+    "runsc not registered, the word only in a nested string": ({"RUNTIMES": NO_RUNSC_RUNTIMES}, 1, "runsc runtime is not registered after the restart"),
+    "another pool": ({"POOLS": "10.200.0.0/20 "}, 1, "the docker address pools are not exactly the"),
+    "the picked pool among others": ({"POOLS": "10.9.0.0/16 @ "}, 1, "the docker address pools are not exactly the"),
+    "the picked pool before another": ({"POOLS": "@ 10.9.0.0/16 "}, 1, "the docker address pools are not exactly the"),
+    "the picked pool with no trailing space": ({"POOLS": "@"}, 1, "the docker address pools are not exactly the"),
+    "no pool": ({"POOLS": ""}, 1, "the docker address pools are not exactly the"),
+    "plain docker info fails": ({"INFO_RC": "1"}, 1, "Docker address pool for this run"),
+    "every range is under a route": ({"ROUTES": "taken"}, 0, "no free /20 found"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ADDRESS_FAILURES))
+def test_the_new_address_step_fails_closed(body_run, case):
+    settings, restarts, said = ADDRESS_FAILURES[case]
+    code, out, calls, github_env, _ = body_run(_module(REPO).LAB_RUN_7_NEW, "github-hosted", **settings)
+    assert code == 1, (out, calls)
+    assert _restarts(calls) == restarts, calls
+    assert said in out, out
+    assert github_env == "", github_env
+    if case == "both restarts fail":
+        assert out.count("status text") == 2 and out.count("journal text") == 2, out
+
+
+NOT_HOSTED = [None, "self-hosted", "GitHub-hosted", "github-hosted ", ""]
+
+
+@pytest.mark.parametrize("runner", NOT_HOSTED)
+def test_the_new_address_step_off_a_hosted_runner_only_reads_the_pool(body_run, runner):
+    code, out, calls, github_env, _ = body_run(_module(REPO).LAB_RUN_7_NEW, runner, POOLS="172.25.16.0/20 ")
+    assert code == 0, (out, calls)
+    assert _privileged_calls(calls) == [], calls
+    assert all(c.startswith("docker info") for c in calls), calls
+    assert github_env == "KNIGHT_WITNESS_RANGE=172.25.16.0/20\n"
+
+
+@pytest.mark.parametrize("runner", NOT_HOSTED)
+def test_the_new_address_step_off_a_hosted_runner_with_no_pool_fails(body_run, runner):
+    code, out, calls, github_env, _ = body_run(_module(REPO).LAB_RUN_7_NEW, runner, POOLS="")
+    assert code == 1, (out, calls)
+    assert "no docker address pool is configured" in out
+    assert _privileged_calls(calls) == [], calls
+    assert github_env == ""
+
+
+@pytest.mark.parametrize("runner", NOT_HOSTED)
+@pytest.mark.parametrize("pools", ["172.25.16.0/20 172.26.0.0/20 ", "172.25.16.0/20 10.9.0.0/16 172.26.0.0/20 "],
+                         ids=["two", "three"])
+def test_the_new_address_step_off_a_hosted_runner_needs_exactly_one_pool(body_run, runner, pools):
+    # Low L-A of the read at 95fe7c4b: with the spaces taken out, two pools became one garbled range and the step
+    # passed (case A10). Off a hosted runner the step now counts the pools and refuses unless there is exactly one.
+    code, out, calls, github_env, _ = body_run(_module(REPO).LAB_RUN_7_NEW, runner, POOLS=pools)
+    assert code == 1, (out, calls)
+    assert f"this runner has {len(pools.split())} docker address pools, not exactly one" in out
+    assert _privileged_calls(calls) == [], calls
+    assert github_env == ""
+
+
+def test_the_new_gvisor_step_installs_runsc_without_a_restart(body_run):
+    code, out, calls, _, _ = body_run(_module(REPO).LAB_RUN_6_NEW, "github-hosted")
+    assert code == 0, (out, calls)
+    assert any(c.startswith("curl ") for c in calls), calls
+    assert "sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin" in calls
+    assert any(c.startswith("sudo /usr/bin/runsc install ") for c in calls), calls
+    assert not any("systemctl" in c for c in calls), calls
+    assert calls[-1] == "rm -f gvisor.tar.bz2", calls
+
+
+GVISOR_OFF_HOSTED = {
+    # case: (runsc on PATH, docker runtimes, exit code, the line the step says)
+    "runsc there and registered": (True, RUNSC_RUNTIMES, 0, None),
+    "runsc not installed": (False, RUNSC_RUNTIMES, 1, "runsc is not installed"),
+    "runsc not registered": (True, NO_RUNSC_RUNTIMES, 1, "runsc is not a registered docker runtime on this runner"),
+}
+
+
+@pytest.mark.parametrize("runner", NOT_HOSTED)
+@pytest.mark.parametrize("case", sorted(GVISOR_OFF_HOSTED))
+def test_the_new_gvisor_step_off_a_hosted_runner_only_checks(body_run, runner, case):
+    runsc, runtimes, want, said = GVISOR_OFF_HOSTED[case]
+    code, out, calls, _, _ = body_run(_module(REPO).LAB_RUN_6_NEW, runner, runsc=runsc, RUNTIMES=runtimes)
+    assert code == want, (out, calls)
+    assert _privileged_calls(calls) == [], calls
+    assert not any(c.startswith("runsc") for c in calls), calls
+    if said is not None:
+        assert said in out, out
