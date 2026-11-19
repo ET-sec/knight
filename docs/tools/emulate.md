@@ -93,7 +93,7 @@ steps:                            # fixed order; every step is a fixed PowerShel
   - cleanup                       # -Cleanup, always, even after a failed run
 allowed_tactics: [TA0002, TA0003, TA0004, TA0005, TA0006, TA0007, TA0009]
 denied_tactics: [TA0011, TA0040, TA0112]     # also denied when a technique lists one of these among its tactics
-denied_techniques: [T1562, T1070, T1485, T1486, T1489, T1490, T1491, T1496, T1498, T1499, T1529, T1531, T1561, T1565, T1657]
+denied_techniques: [T1685, T1686, T1688, T1689, T1690, T1070, T1485, T1486, T1489, T1490, T1491, T1496, T1498, T1499, T1529, T1531, T1561, T1565, T1657]
 timeout: 10m
 parser: atomic_attire_v1
 evidence: [attire_json, stdout]
@@ -125,7 +125,7 @@ test_caldera_import_is_analyze if data.catalog.tools["caldera-import"].class == 
 ## Safety notes
 
 - **No command and control.** The lane delivers one test over an existing remote session, runs its cleanup, and disconnects. It installs no agent, opens no beacon and leaves nothing running.
-- **No tampering with the defender.** Tests that disable, blind or flood security tools or delete logs (for example T1562 Impair Defenses and T1070 Indicator Removal) are denied. So are impact techniques, including T1485 Data Destruction, T1486 Data Encrypted for Impact, T1490 Inhibit System Recovery, T1531 Account Access Removal, T1561 Disk Wipe, T1565 Data Manipulation, T1491 Defacement, T1498 and T1499 (denial of service). The profile works from an allowlist of tactics and also denies any technique whose tactics include TA0040 Impact or TA0112 Defense Impairment.
+- **No tampering with the defender.** Tests that disable, blind or flood security tools or delete logs (for example T1685 Disable or Modify Tools and T1070 Indicator Removal) are denied. So are impact techniques, including T1485 Data Destruction, T1486 Data Encrypted for Impact, T1490 Inhibit System Recovery, T1531 Account Access Removal, T1561 Disk Wipe, T1565 Data Manipulation, T1491 Defacement, T1498 and T1499 (denial of service). The profile works from an allowlist of tactics and also denies any technique whose tactics include TA0040 Impact or TA0112 Defense Impairment.
 - **Cleanup is mandatory and checked.** Every test runs its `cleanup_command`, the result is parsed, and a failed cleanup stops the lane and goes on the cleanup attestation as an open item.
 - **Real credential material.** Credential access tests can dump real secrets from a host. Run them on test hosts or seeded accounts. Any captured secret is loot: vault only, never shown to the model, destroyed at the end of retention.
 - **No downloads onto the target.** Prerequisite fetch commands pull tools from the internet onto the host. The profile never runs them; prerequisites are staged from Knight's own pinned copy or the test is skipped.
