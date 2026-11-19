@@ -79,7 +79,7 @@ RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", 
 
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
-     "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.4-r0", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
+     "libcrypto3=3.5.9-r1", "libssl3=3.5.9-r1", "zlib=1.4-r0", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap
 COPY --from=build /out/usr/share/nmap /usr/share/nmap
 COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
