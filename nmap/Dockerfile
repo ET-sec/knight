@@ -20,7 +20,7 @@
 # (docs/tools/scout.md, "Built images and their pins").
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
-      openssl-dev=3.5.9-r0 libssh2-dev=1.11.1-r4 zlib-dev=1.4-r0
+      openssl-dev=3.5.9-r1 libssh2-dev=1.11.1-r4 zlib-dev=1.4-r0
 COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
 WORKDIR /src
 # The --top-ports and --port-ratio checks in 7.992 and 7.993 read errno after
