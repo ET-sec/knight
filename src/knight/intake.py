@@ -33,9 +33,17 @@ refusal made before the token is read quotes nothing but the request and knightd
 `Client` is the other end, for the `knight` command. It finds knightd by its lock: `run/knightd.pid` locked by a
 process means knightd runs, and the file names its pid. It asks who holds that lock without taking it (`locked`):
 `fcntl` F_GETLK on macOS, which sees a `flock` lock, and the kernel's lock table, `/proc/locks`, on Linux, where it
-does not. So a client never holds a lock a starting knightd wants. On each connection it reads the
-server's peer first (`tokens.peer`), and sends nothing, the operator token least of all, unless the server is this
-user and the very process the lock file names. When the lock is held and a socket takes no connection or gives no
+does not. So a client never holds a lock a starting knightd wants. /proc/locks is read a page at a time, and a lock
+dropped earlier in the table between two of those reads moves the later lines back, so one read can leave out a lock
+that is held. A client reads it up to `PROC_LOCKS_READS` times, and any read that shows the lock answers held. When
+none does, the lock file has the last word: knightd writes its pid, its start time and the device and inode numbers
+of the file it locked there only once it holds the lock, and empties the file under the lock before it lets the lock
+go. So a file that names its own device and inode, as the client's open file has them, and a live process, not a
+zombie, with the start ticks that process has (`linux_process`, which knightd reads on Linux too) names the holder,
+and `Client.from_file` says the answer came from there. A copy of the file, as a copied Knight home holds, is another
+inode and names no one, and the ticks count from boot, so no step of the wall clock moves them. On each connection
+it reads the server's peer first (`tokens.peer`), and sends nothing, the operator token least of all, unless the
+server is this user and the very process the lock file names. When the lock is held and a socket takes no connection or gives no
 answer for `HUNG_SECONDS`, it says knightd hung, since `knight halt` still works without knightd. It reads the
 operator token only from `run/operator.token`, and only once the server is checked.
 """
@@ -75,6 +83,11 @@ PID_FILE = "knightd.pid"
 # macOS's struct flock: l_start, l_len (off_t), l_pid (pid_t), l_type, l_whence (short).
 DARWIN_FLOCK = struct.Struct("qqihh")
 PROC_LOCKS = Path("/proc/locks")
+# How many times a client reads /proc/locks, in all, before the lock file decides whether the lock is held.
+PROC_LOCKS_READS = 3
+# The states of /proc/<pid>/stat in which a process has closed its files, and so holds no lock: a zombie, and dead
+# (X, and x on Linux 2.6.33 to 3.13).
+GONE_STATES = ("Z", "X", "x")
 # How long a client waits for knightd to take its connection and answer, before it says knightd hung.
 HUNG_SECONDS: float = 2
 # How long a client waits for the answer to a submission, which admission checks call by call before it answers.
@@ -404,8 +417,56 @@ def locked(fd: int, found: os.stat_result) -> bool:
         answer = fcntl.fcntl(fd, fcntl.F_GETLK, asked)
         return bool(DARWIN_FLOCK.unpack(answer)[3] != fcntl.F_UNLCK)
     if sys.platform.startswith("linux"):
-        return flock_held(PROC_LOCKS.read_text(encoding="ascii", errors="replace"), found.st_dev, found.st_ino)
+        # One read can leave out a lock that is held (the module docstring says how), so any read that shows it answers.
+        for _ in range(PROC_LOCKS_READS):
+            if flock_held(PROC_LOCKS.read_text(encoding="ascii", errors="replace"), found.st_dev, found.st_ino):
+                return True
+        return False
     raise ClientError(f"knightd's lock cannot be read on {sys.platform}; Knight runs on macOS and Linux")
+
+
+def linux_process(pid: int) -> tuple[str, int] | None:
+    """Process `pid`'s state, the letter /proc/<pid>/stat gives, and when it started, in clock ticks after boot, which
+    no step of the wall clock moves; None when there is no such process. OSError when the file cannot be read for any
+    other reason, and ValueError when it does not parse. Linux only: knightd writes these ticks in its lock file
+    (knightd.py `lock`) and reckons its start time in seconds from them (`process_started`)."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # Field 3 is the state and field 22 the start time in clock ticks after boot, counted after the command name,
+    # which may hold spaces.
+    fields = text[text.rindex(")") + 2:].split()
+    if len(fields) < 20:
+        raise ValueError(f"/proc/{pid}/stat has {len(fields)} fields after the command name, not 20 or more")
+    return fields[0], int(fields[19])
+
+
+def _live_holder(raw: bytes, opened: os.stat_result) -> int | None:
+    """The pid the lock file `raw` names when it names the device and inode of the file the client opened (`opened`)
+    and a process that is alive, is not a zombie and started at the ticks the file says: knightd writes the file only
+    once it holds the lock and empties it under the lock before it lets go, so that process holds the lock. None for
+    any other file, and for a /proc/<pid>/stat that does not parse; OSError when that file cannot be read."""
+    try:
+        found = json.loads(raw or b"null")
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(found, dict):
+        return None
+    pid, ticks, dev, ino = (found.get(key) for key in ("pid", "ticks", "dev", "ino"))
+    # A JSON integer each: True and 1.0 equal 1 in Python, so only the type tells them from it.
+    if type(pid) is not int or pid <= 0 or type(ticks) is not int or type(dev) is not int or type(ino) is not int:
+        return None
+    # A copy of the file, in a copied Knight home, names the inode the original's knightd locked, not this one.
+    if (dev, ino) != (opened.st_dev, opened.st_ino):
+        return None
+    try:
+        process = linux_process(pid)
+    except (ValueError, IndexError):
+        return None
+    if process is None or process[0] in GONE_STATES or process[1] != ticks:
+        return None
+    return pid
 
 
 def _named_pid(raw: bytes) -> int | None:
@@ -423,6 +484,8 @@ class Client:
 
     def __init__(self, folder: Path) -> None:
         self.folder = Path(folder)
+        # Whether the last `holder` answer came from the lock file alone, since /proc/locks did not show the lock.
+        self.from_file = False
 
     def _folder_ready(self) -> bool:
         """False when there is no run folder yet; ClientError when it is not a folder this user alone can write."""
@@ -437,9 +500,12 @@ class Client:
 
     def holder(self) -> int | None:
         """The pid of the knightd that holds this run folder's lock; None when no process holds it. ClientError when
-        the lock file is not one this user owns, or its holder has not written its pid yet. The file opens with
-        O_NONBLOCK, so a FIFO (first in, first out special file) at that path is refused at once rather than waiting
-        for a writer."""
+        the lock file is not one this user owns, or its holder has not written its pid yet. On Linux, when no read of
+        /proc/locks shows the lock, the holder is the live process the lock file names with its start ticks, if the
+        file names its own device and inode, and `from_file` is set; a read that fails there is a ClientError too.
+        The file opens with O_NONBLOCK, so a FIFO (first in, first out special file) at that
+        path is refused at once rather than waiting for a writer."""
+        self.from_file = False
         if not self._folder_ready():
             return None
         path = self.folder / PID_FILE
@@ -458,7 +524,15 @@ class Client:
             except OSError as exc:
                 raise ClientError(f"cannot read who holds knightd's lock {path}: {exc}") from exc
             if not held:
-                return None
+                if not sys.platform.startswith("linux"):
+                    return None
+                try:
+                    named = _live_holder(os.pread(fd, 4096, 0), found)
+                except OSError as exc:
+                    raise ClientError(f"cannot read whether the process knightd's lock file {path} names holds it: "
+                                      f"{exc}") from exc
+                self.from_file = named is not None
+                return named
             pid = _named_pid(os.pread(fd, 4096, 0))
             if pid is None:
                 raise ClientError(f"knightd holds its lock {path} and has not named its pid there yet")

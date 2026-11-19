@@ -103,6 +103,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `status_watch_least` | 1 | `src/knight/cli.py` `WATCH_LEAST` |
 | `status_watch_most` | 3600 | `src/knight/cli.py` `WATCH_MOST` |
 | `doctor_stale_heartbeats` | 3 | `src/knight/doctor.py` `STALE_HEARTBEATS` |
+| `proc_locks_reads` | three | `src/knight/intake.py` `PROC_LOCKS_READS` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
 | `crawler_rate_cap` | 10 | `crawler/crawl.py` |

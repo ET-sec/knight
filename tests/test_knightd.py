@@ -61,12 +61,25 @@ def epoch_stored() -> str:
         db.close()
 
 
+def written_by_this_process(path: Path) -> dict[str, Any]:
+    """What knightd's lock file holds once this process takes the lock: its pid and start time, on Linux its start
+    time in clock ticks after boot (/proc/<pid>/stat field 22, read here and not by Knight), and the device and inode
+    numbers of the file itself, which a client on Linux compares with the file it opened (intake.py `Client.holder`)."""
+    ticks = None
+    if sys.platform.startswith("linux"):
+        text = Path(f"/proc/{os.getpid()}/stat").read_text()
+        ticks = int(text[text.rindex(")") + 2:].split()[19])
+    found = path.stat()
+    return {"pid": os.getpid(), "started": knightd.process_started(os.getpid()), "ticks": ticks, "dev": found.st_dev,
+            "ino": found.st_ino}
+
+
 def test_a_second_knightd_refuses_on_the_lock(capsys):
     folder = knightd.run_dir()
     held = knightd.lock(folder)
     try:
         written = json.loads((folder / "knightd.pid").read_text())
-        assert written == {"pid": os.getpid(), "started": knightd.process_started(os.getpid())}
+        assert written == written_by_this_process(folder / "knightd.pid")
         assert written["started"] is not None and time.time() - 86_400 * 30 < written["started"] <= time.time()
         assert stat.S_IMODE((folder / "knightd.pid").stat().st_mode) == 0o600
         assert knightd.main([]) == 2
@@ -78,6 +91,26 @@ def test_a_second_knightd_refuses_on_the_lock(capsys):
     finally:
         held.release()
     # Released, the lock is free again.
+    knightd.lock(folder).release()
+
+
+def test_a_lock_that_fails_after_its_pid_is_written_leaves_the_file_empty(monkeypatch):
+    """A client takes a lock file that names a live process with its start time as that process's lock (intake.py
+    `Client.holder`), so a lock that fails once its pid is written empties the file under the lock before it closes."""
+    folder = knightd.run_dir()
+    flushed: list[bytes] = []
+
+    def no_flush(fd: int) -> None:
+        flushed.append(os.pread(fd, 4096, 0))
+        raise OSError(errno.EIO, "the flush failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(knightd.os, "fsync", no_flush)
+        with pytest.raises(OSError, match="the flush failed"):
+            knightd.lock(folder)
+    # The pid was written before the flush failed, and is gone once the lock is.
+    assert json.loads(flushed[0]) == written_by_this_process(folder / knightd.PID_FILE)
+    assert (folder / knightd.PID_FILE).read_bytes() == b""
     knightd.lock(folder).release()
 
 

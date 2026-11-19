@@ -5,8 +5,12 @@ What this module holds:
 - The run folder, `$KNIGHT_HOME/run` (`run_dir`). knightd refuses to start when it is not a folder this user owns, or
   when other users can write it, since its lock and later its sockets live there.
 - The lock (`lock`): `flock(LOCK_EX | LOCK_NB)` on `run/knightd.pid`, held for the process's whole life, with the
-  pid and the process's start time written in after the lock is taken. A second knightd on the same home exits 2
-  naming the pid in the file. The kernel drops the lock when the process ends, however it ends.
+  pid, the process's start time (`started`, and on Linux `ticks`, the start in clock ticks after boot) and the
+  file's own device and inode numbers (`dev`, `ino`) written in after the lock is taken. A second knightd on the same
+  home exits 2 naming the pid in the file. The kernel drops the lock when the process ends, however it ends. The file
+  is emptied under the lock before the lock is let go (`Lock.release`), and also when `lock` fails once it holds the
+  lock, since a client on Linux takes a file that names its own inode and a live process with its start time as that
+  process's lock (intake.py `Client.holder`).
 - The in-flight files (observe.py), `run/inflight`: once the lock is held, every file a knightd before it left there
   is removed (`observe.sweep`), and `observe.STARTED` takes this process's start time, which each record the pump's
   workers write names beside the pid.
@@ -243,13 +247,16 @@ def holder(fd: int) -> int | None:
 
 
 def lock(folder: Path) -> Lock:
-    """Take the daemon lock in `folder` and write this process's pid and start time; raise Locked when it is held."""
+    """Take the daemon lock in `folder` and write this process's pid and start time, and the device and inode numbers
+    of the file locked, which a client on Linux compares with the file it opened (intake.py `Client.holder`); raise
+    Locked when it is held."""
     path = folder / PID_FILE
     try:
         # Never truncated before the lock is held: the file is the holder's until then.
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError as exc:
         raise KnightdError(f"cannot open the lock file {path}: {exc}") from exc
+    taken = False
     try:
         found = os.fstat(fd)
         if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
@@ -258,12 +265,21 @@ def lock(folder: Path) -> Lock:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Locked(holder(fd)) from None
+        taken = True
         os.fchmod(fd, 0o600)
         os.ftruncate(fd, 0)
-        written = json.dumps({"pid": os.getpid(), "started": process_started(os.getpid())}).encode()
+        me = os.getpid()
+        written = json.dumps({"pid": me, "started": process_started(me), "ticks": _start_ticks(me),
+                              "dev": found.st_dev, "ino": found.st_ino}).encode()
         os.pwrite(fd, written, 0)
         os.fsync(fd)
     except BaseException:
+        if taken:
+            # Still under the lock, so the file never names this process once the lock is gone.
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
         os.close(fd)
         raise
     return Lock(fd, path)
@@ -297,14 +313,28 @@ def _darwin_started(pid: int) -> float | None:
     return round(int(seconds) + int(micros) / 1_000_000, 6)
 
 
-def _linux_started(pid: int) -> float | None:
+def _start_ticks(pid: int) -> int | None:
+    """When process `pid` started, in clock ticks after boot, on Linux; None elsewhere or when it cannot be read. One
+    reader for knightd and its clients (intake.py `linux_process`), so the ticks knightd writes are the ones a client
+    reads."""
+    if not sys.platform.startswith("linux"):
+        return None
     try:
-        text = Path(f"/proc/{pid}/stat").read_text()
+        found = intake.linux_process(pid)
+    except (OSError, ValueError, IndexError):
+        return None
+    return found[1] if found is not None else None
+
+
+def _linux_started(pid: int) -> float | None:
+    # The boot time /proc/stat gives is wall-clock seconds, which a step of the clock moves; the ticks are not.
+    ticks = _start_ticks(pid)
+    if ticks is None:
+        return None
+    try:
         boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
     except (OSError, StopIteration, ValueError, IndexError):
         return None
-    # Field 22, the start time in clock ticks after boot, counted after the command name, which may hold spaces.
-    ticks = int(text[text.rindex(")") + 2:].split()[19])
     return round(boot + ticks / os.sysconf("SC_CLK_TCK"), 6)
 
 

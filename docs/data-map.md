@@ -344,7 +344,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### knightd-pid
 
 - Where: `H/run/knightd.pid, in the owner-only run folder`
-- Holds: knightd's pid and start time, under its lock
+- Holds: knightd's pid and start time, and the file's own device and inode numbers, under its lock
 - Cap: fixed fields
 - Lifetime: emptied when knightd lets the lock go
 - Written by: `src/knight/knightd.py` `run_dir`, `src/knight/knightd.py` `lock`, `src/knight/knightd.py` `Lock.release`

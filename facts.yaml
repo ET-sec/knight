@@ -355,6 +355,13 @@ facts:
     source: {python: src/knight/doctor.py, name: STALE_HEARTBEATS}
     untagged:
       - 'older than (\d+) heartbeat periods'
+  # How many times a client reads /proc/locks before the lock file decides whether knightd holds its lock.
+  proc_locks_reads:
+    source: {python: src/knight/intake.py, name: PROC_LOCKS_READS}
+    format: word
+    untagged:
+      - '\b(\w+) times, since one read'
+      - 'lock in (\w+) reads'
 
   # Crawler
   crawler_output_cap_mb:

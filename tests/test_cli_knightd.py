@@ -192,6 +192,31 @@ def test_the_cli_says_knightd_hung_when_the_lock_is_held_and_the_socket_is_silen
         held.release()
 
 
+class NoLockLine:
+    """Stands in for intake.PROC_LOCKS: every read leaves out knightd's line, as a read whose pages shifted can."""
+
+    def read_text(self, encoding: str = "ascii", errors: str = "strict") -> str:
+        return ""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc/locks and the lock file's word are Linux's")
+def test_status_says_when_the_holder_came_from_the_lock_file(monkeypatch, capsys):
+    monkeypatch.setattr(intake, "PROC_LOCKS", NoLockLine())
+    held = knightd.lock(knightd.run_dir())
+    try:
+        assert cli.main(["status"]) == 0
+        shown = capsys.readouterr().out
+        view = status_json(capsys)
+    finally:
+        held.release()
+    why = ("from its lock file: /proc/locks did not list its lock in 3 reads, and the file names this live process "
+           "with its start time")
+    assert shown.splitlines()[0] == f"knightd: running, pid {os.getpid()} ({why})"
+    assert view["knightd"] == {"state": "running", "pid": os.getpid(), "epoch": None, "reason": why}
+    assert cli.main(["status"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "knightd: down"
+
+
 def test_status_reads_the_queue_with_knightd_down(signed, tmp_path, monkeypatch, capsys):
     with kf.running():
         assert cli.main(["pause", ENG]) == 0

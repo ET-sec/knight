@@ -1513,20 +1513,27 @@ WHOSE_STALE = "stale"
 WHOSE_NOT_KNOWN = "not_known"
 # What status says after a fact whose record it cannot tie to knightd or rule out.
 NOT_KNOWN_WHOSE = "not known whether the running knightd's: its lock file cannot be read"
+# Why status names a running knightd whose lock /proc/locks did not show (intake.py `Client.holder`). It says running:
+# only a holder writes the lock file and it is emptied under the lock, so the file proves the holder, and knight
+# start, close and pause act on the same answer.
+FROM_LOCK_FILE = (f"from its lock file: /proc/locks did not list its lock in {intake.PROC_LOCKS_READS} reads, and the "
+                  "file names this live process with its start time")
 
 
 def _knightd_state(store: queuestore.SqliteQueue | None) -> dict[str, Any]:
     """What `knight status` says of knightd, from files alone: `running` with the pid in the lock file a process holds
     and the last epoch queue.db recorded (None before any), `down`, or `not_checked` with the reason the lock file
-    cannot be read. It asks no socket, so it cannot tell a knightd that answers from one that hangs."""
+    cannot be read. A running knightd's reason is None, or FROM_LOCK_FILE when its lock was not in /proc/locks and
+    the lock file named it. It asks no socket, so it cannot tell a knightd that answers from one that hangs."""
+    client = _knightd_client()
     try:
-        pid = _knightd_client().holder()
+        pid = client.holder()
     except intake.ClientError as exc:
         return {"state": "not_checked", "pid": None, "epoch": None, "reason": str(exc)}
     if pid is None:
         return {"state": "down", "pid": None, "epoch": None, "reason": None}
     epoch = store.epoch() if store is not None else 0
-    return {"state": "running", "pid": pid, "epoch": epoch or None, "reason": None}
+    return {"state": "running", "pid": pid, "epoch": epoch or None, "reason": FROM_LOCK_FILE if client.from_file else None}
 
 
 def _knightd_text(state: dict[str, Any]) -> str:
@@ -1534,7 +1541,8 @@ def _knightd_text(state: dict[str, Any]) -> str:
         return f"not checked: {state['reason']}"
     if state["state"] == "down":
         return "down"
-    return f"running, pid {state['pid']}, epoch {state['epoch']}" if state["epoch"] else f"running, pid {state['pid']}"
+    shown = f"running, pid {state['pid']}, epoch {state['epoch']}" if state["epoch"] else f"running, pid {state['pid']}"
+    return f"{shown} ({state['reason']})" if state["reason"] else shown
 
 
 def _whose(record: dict[str, Any]) -> str:
