@@ -14,7 +14,7 @@ Frameworks used for mapping on this page:
 
 - OWASP Top 10 for LLM Applications 2025: LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM04 Data and Model Poisoning, LLM05 Improper Output Handling, LLM06 Excessive Agency, LLM08 Vector and Embedding Weaknesses ([OWASP](https://genai.owasp.org/llm-top-10/)).
 - OWASP Top 10 for Agentic Applications 2026: ASI01 goal hijack, ASI02 tool misuse, ASI03 identity and privilege abuse, ASI06 memory and context poisoning, ASI07 insecure inter-agent communication, ASI08 cascading failures, ASI09 human-agent trust exploitation ([Teleport](https://goteleport.com/blog/owasp-top-10-agentic-applications/), [Auth0](https://auth0.com/blog/owasp-top-10-agentic-applications-lessons/)).
-- ATLAS ids were checked against ATLAS release v2026.09 ([ATLAS-2026.09.yaml](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml)), which includes the agent techniques AML.T0080, AML.T0086 and AML.T0110. Engagements pin the ATLAS release they map against.
+- ATLAS ids were checked against ATLAS release v2026.10 ([ATLAS-2026.10.yaml](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.10.yaml)), which includes the agent techniques AML.T0080, AML.T0086 and AML.T0110. Engagements pin the ATLAS release they map against.
 
 ## How the ai lane tests
 
@@ -168,7 +168,7 @@ Static test strings prove little against adaptive attackers, so the roadmap's M2
 - Meta, Agents Rule of Two: https://ai.meta.com/blog/practical-ai-agent-security/
 - OWASP Top 10 for LLM Applications 2025: https://genai.owasp.org/llm-top-10/
 - OWASP Top 10 for Agentic Applications 2026: https://goteleport.com/blog/owasp-top-10-agentic-applications/ ; https://auth0.com/blog/owasp-top-10-agentic-applications-lessons/
-- MITRE ATLAS data, release v2026.09, and release notes: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml ; https://github.com/mitre-atlas/atlas-data/releases
+- MITRE ATLAS data, release v2026.10, and release notes: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.10.yaml ; https://github.com/mitre-atlas/atlas-data/releases
 - AgentDojo: https://agentdojo.spylab.ai/results/
 - garak: https://github.com/NVIDIA/garak
 - PyRIT: https://github.com/microsoft/PyRIT ; https://github.com/Azure/PyRIT
