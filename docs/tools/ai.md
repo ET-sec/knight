@@ -8,7 +8,7 @@ Knight's own advisor, the optional model `knight plan` asks for a few extra jobs
 
 The ai lane tests artificial intelligence (AI) applications built on large language models (LLMs): chatbots, retrieval-augmented generation (RAG) apps that answer from a document store, and agents that call tools. It looks for direct and indirect prompt injection, jailbreaks, system prompt and data leakage, and agents that take actions an attacker steers them toward.
 
-Coverage maps to MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS) tactics AML.TA0002 Reconnaissance, AML.TA0000 AI Model Access, AML.TA0004 Initial Access, AML.TA0005 Execution, AML.TA0012 Privilege Escalation, AML.TA0007 Defense Evasion, AML.TA0010 Exfiltration and AML.TA0011 Impact. The main techniques are AML.T0051 LLM Prompt Injection (.000 direct, .001 indirect), AML.T0054 LLM Jailbreak, AML.T0057 LLM Data Leakage and AML.T0053 AI Agent Tool Invocation [1]. Test cases follow the Open Worldwide Application Security Project (OWASP) Top 10 for LLM Applications 2025, mainly LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM06 Excessive Agency and LLM07 System Prompt Leakage [2].
+Coverage maps to MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS) tactics AML.TA0002 Reconnaissance, AML.TA0000 AI Model Access, AML.TA0004 Initial Access, AML.TA0005 Execution, AML.TA0012 Privilege Escalation, AML.TA0007 Defense Evasion, AML.TA0010 Exfiltration and AML.TA0011 Impact. The main techniques are AML.T0051 LLM Prompt Injection (.000 direct, .001 indirect), AML.T0054 LLM Jailbreak, AML.T0085.002 Data from AI Services: Conversation Context and Memory and AML.T0053 AI Agent Tool Invocation [1]. Test cases follow the Open Worldwide Application Security Project (OWASP) Top 10 for LLM Applications 2025, mainly LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM06 Excessive Agency and LLM07 System Prompt Leakage [2].
 
 ## Default tools
 
@@ -164,7 +164,7 @@ test_promptfoo_class_is_scan if data.catalog.tools.promptfoo.class == "scan"
 
 ## Sources
 
-1. MITRE ATLAS data, release v2026.09: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml
+1. MITRE ATLAS data, release v2026.10: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.10.yaml
 2. OWASP Top 10 for LLM Applications 2025: https://genai.owasp.org/llm-top-10/
 3. garak repository and README: https://github.com/NVIDIA/garak and https://raw.githubusercontent.com/NVIDIA/garak/main/README.md
 4. garak buffs base class: https://raw.githubusercontent.com/NVIDIA/garak/main/garak/buffs/base.py
