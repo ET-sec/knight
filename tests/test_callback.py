@@ -1253,6 +1253,34 @@ def test_sealed_details_that_are_not_a_callbacks_object_are_refused(tmp_path):
             reader.callback_detail({"fields": {**first["data"]["fields"], "personal_sha256": digest}})
 
 
+def test_a_callback_record_that_a_closed_marker_alone_lands_inside_is_refused_and_adds_no_entry(tmp_path, monkeypatch, idle_daemons):
+    # A5: audit.not_closed refuses on the closed marker as well as on the chain's engagement_closed entry. The marker
+    # alone, with no such entry in the chain, landing between the record's seal and its append: the record is refused
+    # in the marker's words and the chain is left byte for byte as it was. A marker there from the start is refused
+    # earlier, by the keystore, so only one that lands inside reaches this check. The sealed fields written before the
+    # marker stay, unreadable, as record's own words say. Failed first with the check taken out of the append.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    marker = audit.closed_path("eng-1")
+    real, held = records.store_evidence, []
+
+    def sealed_then_marked(engagement, data):
+        digest = real(engagement, data)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("")
+        held.append(audit.read_text("eng-1"))
+        return digest
+
+    monkeypatch.setattr(records, "store_evidence", sealed_then_marked)
+    with pytest.raises(audit.AuditError) as refused:
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS)
+    assert str(refused.value) == (f"engagement eng-1 is closed ({marker}): it takes no call, no claim and no new key, "
+                                  "whatever its audit chain holds; reopening it needs a new engagement id")
+    assert held and audit.read_text("eng-1") == held[0]
+    assert audit.closed_entry(audit.read("eng-1")) is None and callback.KIND not in [e["kind"] for e in audit.read("eng-1")]
+
+
 def test_a_callback_record_that_a_close_lands_inside_is_refused_and_writes_nothing_after_it(tmp_path, monkeypatch, idle_daemons):
     # Failed before: a whole close landing between the record's seal and its append left
     # the chain ending engagement_closed, then authority_check, naming sealed fields close had removed, and the chain

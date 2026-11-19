@@ -185,6 +185,22 @@ def test_a_closed_engagement_takes_no_tool_set(home):
     assert tool_sets() == []
 
 
+def test_an_engagement_with_a_closed_marker_alone_takes_no_tool_set(home):
+    # A5: audit.not_closed refuses on the closed marker as well as on the chain's engagement_closed entry. With the
+    # marker alone, and no such entry in the chain, the tool set is refused in the marker's words and the chain is
+    # left byte for byte as it was. Failed first with the check taken out of record_tool_set's append.
+    audit.append(ENGAGEMENT, "note", {"n": 1})
+    held = audit.read_text(ENGAGEMENT)
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("")
+    with pytest.raises(audit.AuditError) as refused:
+        supply.record_tool_set(ENGAGEMENT)
+    assert str(refused.value) == (f"engagement {ENGAGEMENT} is closed ({marker}): it takes no call, no claim and no new "
+                                  "key, whatever its audit chain holds; reopening it needs a new engagement id")
+    assert audit.read_text(ENGAGEMENT) == held and tool_sets() == []
+
+
 def test_a_tool_set_is_written_again_when_an_installed_image_id_changes_and_not_otherwise(home):
     # A tool_set names each tool's installed image id, so one written before the install, with no
     # ids, is out of date once the tools are installed, and so is one written before a reinstall that followed

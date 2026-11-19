@@ -1194,3 +1194,54 @@ def test_a_member_staged_for_an_engagement_closed_and_purged_before_its_link_is_
     with pytest.raises(records.RecordError, match="closed"):
         records.link_staged(staged)
     assert not folder.exists()
+
+
+# --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
+# T5 to T7 of the plan. Each failed first: _card, queue_card and _tool_card asked closed_path(...).exists(), which
+# follows a link, so a marker that is a link to nowhere read as an open engagement. Each refusal is held to its own
+# words, since the keystore below each of them refuses a closed engagement in other words.
+
+
+def marker_to_nowhere(engagement: str = ENGAGEMENT) -> Path:
+    marker = audit.closed_path(engagement)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(marker.parent / "nowhere", marker)
+    assert marker.is_symlink() and not marker.exists()
+    return marker
+
+
+def closed_words(marker: Path, engagement: str = ENGAGEMENT) -> str:
+    return f"engagement {engagement} is closed ({marker}); reopening it needs a new engagement id"
+
+
+def test_evidence_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is_refused_by_the_writer():
+    # The card this process holds from before the close seals nothing.
+    sealed.key(ENGAGEMENT)
+    marker = marker_to_nowhere()
+    with pytest.raises(records.RecordError) as refused:
+        records.store_evidence(ENGAGEMENT, NMAP)
+    assert str(refused.value) == f"nothing can be sealed for engagement {ENGAGEMENT!r}: {closed_words(marker)}"
+    assert not (records.engagement_dir(ENGAGEMENT) / "evidence").exists()
+
+
+def test_the_queue_card_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is_refused():
+    sealed.key(ENGAGEMENT)
+    marker = marker_to_nowhere()
+    with pytest.raises(records.RecordError) as refused:
+        records.queue_card(ENGAGEMENT)
+    assert str(refused.value) == (f"engagement {ENGAGEMENT!r} has no payload key here for its queued call documents: "
+                                  f"{closed_words(marker)}")
+
+
+def test_a_tool_key_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is_neither_stored_nor_opened():
+    sealed.key(ENGAGEMENT)
+    records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_CANARY)
+    before = tool_key_file().read_bytes()
+    marker = marker_to_nowhere()
+    words = f"the API key of source {SOURCE!r} in engagement {ENGAGEMENT!r} cannot be sealed or opened: {closed_words(marker)}"
+    for refused_by in (lambda: records.write_tool_key(ENGAGEMENT, SOURCE, b"KNIGHTREPLACEMENTKEY0000"),
+                       lambda: records.open_tool_key(ENGAGEMENT, SOURCE)):
+        with pytest.raises(records.RecordError) as refused:
+            refused_by()
+        assert str(refused.value) == words
+    assert tool_key_file().read_bytes() == before

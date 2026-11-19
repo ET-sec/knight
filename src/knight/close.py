@@ -1,6 +1,6 @@
 """knight engagement close: shred a halted engagement's evidence for good, and keep its audit chain.
 
-Close is one way. It is refused unless the engagement is halted, its verified chain holds no open call start and no
+Close is one way. It is refused unless the engagement is halted (its halt file an ordinary file, `_not_halted`), its verified chain holds no open call start and no
 open claim, no process holds the lease of one of its calls (reconcile.lease), no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
 is kept under a custody kind that can destroy it. The operator signs a statement naming the chain head, with a
 passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
@@ -40,7 +40,9 @@ from __future__ import annotations
 import base64
 import errno
 import json
+import os
 import shutil
+import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -285,10 +287,65 @@ def _live_call(engagement: str) -> str | None:
     return None
 
 
+def _unread(path: Path) -> str | None:
+    """None once the ordinary file at `path` opens without following a link and reads to its end, else why not.
+
+    Opened as resume opens the halt file (audit._halt_bytes): never followed, never waited on, so a link, a pipe or a
+    folder swapped in after close's lstat is refused too."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "it is no longer an ordinary file"
+        while os.read(fd, 65536):
+            pass
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+    finally:
+        os.close(fd)
+    return None
+
+
+def _not_halted(engagement: str) -> str | None:
+    """Why close does not count the engagement as halted, or None when its halt file is an ordinary file.
+
+    Close is the one reader that goes on when the engagement is halted, so it never takes audit.halted's answer: that
+    counts a link to nowhere, a folder, a name that cannot be looked at and the closed marker alone as halted, so that
+    every other reader refuses. Close counts only the file knight halt writes by rename before its sweep, looked at by
+    lstat and never followed, and only once it can read it (`_unread`), as resume must to lift it; anything else at that
+    name, a link to a real file and a file it may not read included, is refused in fixed words."""
+    path = audit.halt_path(engagement)
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return f"engagement {engagement} is not halted; run: knight halt {engagement}, then close it once nothing runs"
+    except OSError as exc:
+        return (f"the halt file of engagement {engagement} ({path}) cannot be looked at ({exc.strerror}), so close does "
+                f"not count it as a halt; put its folder right by hand, run: knight halt {engagement}, then close it once "
+                "nothing runs")
+    if stat.S_ISREG(mode):
+        why = _unread(path)
+        if why is None:
+            return None
+        return (f"the halt file of engagement {engagement} ({path}) cannot be read ({why}), so close does not count it "
+                f"as a halt; run: knight halt {engagement}, which writes the file again by rename, then close it once "
+                "nothing runs")
+    if stat.S_ISDIR(mode):
+        return (f"the halt file of engagement {engagement} ({path}) is a folder, so close does not count it as a halt; "
+                f"remove the folder and what it holds by hand, run: knight halt {engagement}, then close it once "
+                "nothing runs")
+    return (f"the halt file of engagement {engagement} ({path}) is a link or another file knight halt never writes, so "
+            f"close does not count it as a halt; run: knight halt {engagement}, which writes the file again by rename, "
+            "then close it once nothing runs")
+
+
 def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -> str | None:
     """Why the engagement may not be closed now, or None. `entries` must come from a verified read."""
-    if not audit.halted(engagement):
-        return f"engagement {engagement} is not halted; run: knight halt {engagement}, then close it once nothing runs"
+    halt = _not_halted(engagement)
+    if halt:
+        return halt
     if records.unmigrated(entries, engagement):
         return records.migrate_refusal(engagement)
     starts = audit.open_starts(entries)

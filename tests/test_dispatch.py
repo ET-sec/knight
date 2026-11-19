@@ -1249,6 +1249,51 @@ def test_a_chain_lock_timeout_that_escapes_a_call_is_recorded_infra_transient(mo
 
 
 # --- An address holds as many open commits as per_target allows ------------------
+@pytest.mark.parametrize("shape", ["link_to_nowhere", "link_loop", "entry_then_link_to_nowhere"])
+def test_a_closed_marker_that_is_a_link_put_there_mid_batch_refuses_the_next_call_before_its_lane(monkeypatch, home, tmp_path, shape):
+    # The closed marker put there while call 1's tool runs, as a link Knight cannot follow. audit.halted looks at the
+    # marker and never follows it, so the run credential is revoked at its next use and call 2, a real call through
+    # run.execute, is refused before its lane and starts no tool. In an older Knight, where halted asked `.exists()`,
+    # the same batch ran call 2's tool and recorded it done.
+    # The third case is a pin: the chain's engagement_closed entry and then the link. The older Knight refused
+    # call 2 there already, by the entry and inside its lane; it stays refused, and now before the lane.
+    import fakebackend
+
+    verified = _signed_lab(tmp_path)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", "shop.lab.test": "172.18.0.3"}))
+    # Only the marker is under test: the gate says yes to both calls.
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
+    marker = audit.closed_path("lab-001")
+
+    def tool(r):
+        if not os.path.lexists(marker):
+            if shape == "entry_then_link_to_nowhere":
+                audit.append("lab-001", audit.CLOSED, {"operator": "operator-1"})
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(marker if shape == "link_loop" else marker.parent / "nowhere", marker)
+        return b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'
+
+    fake.answers = {"nmap.service_scan": tool}
+    entered: list[str] = []
+    real = run.execute
+
+    def lane(c, *a, **k):
+        entered.append(c["run_id"])
+        return real(c, *a, **k)
+
+    monkeypatch.setattr(run, "execute", lane)
+    calls = [dict(call(name, n), inputs={"port_profile": "top100"}) for n, name in enumerate(("juice-shop.lab.test", "shop.lab.test"))]
+    results = dispatch.execute_many(calls, verified[0], verified[2], workers=1)
+    assert marker.is_symlink() and not marker.exists()
+    # Call 2 never reached its lane, and the one tool that started is call 1's.
+    assert entered == ["r0"] and len(fake.tools) == 1
+    assert [r.status for r in results] == ["refused", "refused"]
+    assert results[1].reasons == ["run credential revoked: engagement halted"]
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert kinds.count(audit.CALL_STARTED) == 1 and "credential_revoke" in kinds and "call" not in kinds
+    assert kinds.count(audit.CLOSED) == (1 if shape == "entry_then_link_to_nowhere" else 0)
+
+
 # The test below failed before its fix.
 
 

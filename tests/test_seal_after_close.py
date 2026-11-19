@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import close, keystore, records
+from knight import audit, close, keystore, records
 from test_close import ENGAGEMENT, NMAP, closed, files_under, home, keys, two  # noqa: F401 - fixtures and helpers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -963,3 +963,95 @@ def test_a_migration_seal_written_once_the_marker_is_there_is_taken_back(two, ke
     with pytest.raises(records.RecordError, match=CLOSED_WORDS):
         records.seal_plaintext(ENGAGEMENT, card, item)
     assert not target.exists()
+
+
+# Reads 18 to 21 (A5, ruled (A) on 2026-11-19): records.py looks at the closed marker by audit.marker_there, by lstat,
+# never by Path.exists(), which follows a link. A marker that is a link to nowhere or a link loop is a marker there; one
+# that cannot be looked at counts as there too. With the marker alone (no engagement_closed entry in the chain) the
+# refusal is in the marker's own words.
+MARKER_WORDS = "reopening it needs a new engagement id"
+LINK_MARKERS = ["link_to_nowhere", "link_loop"]
+
+
+def _link_marker(shape):
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(marker.parent / "nowhere" if shape == "link_to_nowhere" else marker, marker)
+    assert not marker.exists() and os.path.islink(marker)
+
+
+@pytest.mark.parametrize("shape", LINK_MARKERS)
+def test_a_seal_written_after_a_closed_marker_that_is_a_link_is_refused_in_the_markers_words(two, monkeypatch, shape):  # noqa: F811
+    # Reads 20 (_sealing's look once the writer is done) and 18 (_closed_refusal's words). With 20 back to .exists()
+    # the seal is kept; with 18, it is refused only as "it is closed".
+    _late_card(monkeypatch, lambda: _link_marker(shape))
+    with pytest.raises(records.RecordError, match=MARKER_WORDS):
+        WRITERS["store_evidence"]()
+
+
+@pytest.mark.parametrize("shape", LINK_MARKERS)
+def test_a_seal_written_after_a_closed_marker_that_is_a_link_takes_back_the_shared_name_it_created(two, monkeypatch, shape):  # noqa: F811
+    # _take_back: once the marker is there every file the seal created goes, its shared store name too. With
+    # .exists() the engagement reads open, and an open engagement keeps a shared name (_Seal.own).
+    before = set(files_under(records.engagement_dir(ENGAGEMENT)))
+    _late_card(monkeypatch, lambda: _link_marker(shape))
+    with pytest.raises(records.RecordError):
+        WRITERS["store_evidence"]()
+    assert set(files_under(records.engagement_dir(ENGAGEMENT))) == before
+
+
+@pytest.mark.parametrize("shape", LINK_MARKERS)
+def test_a_seal_whose_write_fails_once_a_closed_marker_that_is_a_link_is_there_is_refused_in_the_markers_words(two, monkeypatch, shape):  # noqa: F811
+    # _sealing's look after an OSError: the failed write is refused as closed, not raised as a disk error.
+    def write_private(path, data, *args, **kwargs):
+        _link_marker(shape)
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    monkeypatch.setattr(records.paths, "write_private", write_private)
+    with pytest.raises(records.RecordError, match=MARKER_WORDS) as refused:
+        WRITERS["store_evidence"]()
+    assert isinstance(refused.value.__cause__, OSError)
+
+
+def test_a_seal_written_while_the_closed_marker_cannot_be_looked_at_is_refused_and_takes_back_only_its_own_files(two, monkeypatch):  # noqa: F811
+    # The pinned case: lstat of the marker raises, so the marker counts as there (fail closed). The seal is refused and
+    # takes back the files it created, each matched by device and inode; every file that was there before stays.
+    before = set(files_under(records.engagement_dir(ENGAGEMENT)))
+    assert before
+    marker = os.fspath(audit.closed_path(ENGAGEMENT))
+    real = os.lstat
+
+    def lstat(name, *args, **kwargs):
+        if os.fspath(name) == marker:
+            raise PermissionError(errno.EACCES, "Permission denied", marker)
+        return real(name, *args, **kwargs)
+
+    _late_card(monkeypatch, lambda: monkeypatch.setattr(audit.os, "lstat", lstat))
+    for writer in ("store_evidence", "write_loot", "write_run_record"):
+        with pytest.raises(records.RecordError, match=MARKER_WORDS):
+            WRITERS[writer]()
+    assert set(files_under(records.engagement_dir(ENGAGEMENT))) == before
+
+
+def _everything_under(folder: Path) -> list[str]:
+    """Every name under `folder`, folders and links included, so a folder level made and left empty is seen too."""
+    return sorted(os.fspath(p.relative_to(folder)) for p in folder.rglob("*")) if folder.exists() else []
+
+
+@pytest.mark.parametrize("shape", LINK_MARKERS)
+@pytest.mark.parametrize("writer", ["store_evidence", "store_stream", "stage_stream", "write_run_record", "write_osint_record",
+                                    "write_loot", "keep_sealed"])
+def test_a_writer_of_an_engagement_whose_closed_marker_is_a_link_makes_nothing_and_never_asks_the_keystore(two, monkeypatch, writer, shape):  # noqa: F811
+    # With the marker a link before the writer starts,
+    # the writer is refused at its card, in the marker's words, before it asks the keystore for one and before it makes
+    # a folder level or a file. Without that look the later one in _sealing refuses the same seal, so only these
+    # three points tell the two apart.
+    _link_marker(shape)
+    asked: list[str] = []
+    monkeypatch.setattr(records.keystore, "ensured", lambda engagement, *a, **k: asked.append(engagement) or pytest.fail(
+        "the keystore was asked for the card of an engagement whose closed marker is there"))
+    before = _everything_under(records.engagement_dir(ENGAGEMENT))
+    with pytest.raises(records.RecordError, match=MARKER_WORDS):
+        WRITERS[writer]()
+    assert asked == []
+    assert _everything_under(records.engagement_dir(ENGAGEMENT)) == before

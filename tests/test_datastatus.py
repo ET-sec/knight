@@ -8,6 +8,7 @@ writer. Nothing here reaches Docker, a network or a key.
 from __future__ import annotations
 
 import builtins
+import errno
 import io
 import json
 import os
@@ -148,6 +149,80 @@ def test_state_halted_on_hold_and_age():
     assert found["state"] == "on hold" and "entry 2" in found["state_note"]
     put(audit.halt_path(ENG), 5)
     assert counted(datastatus.view())["state"] == "halted"
+
+
+# --- A5, reads 16 and 17: the closed marker and the halt file by audit.marker_look and audit.halt_look --------------
+# Ruled (A) by the dispatcher on 2026-11-16: the page reads both by lstat alone through the audit helpers, so a file it
+# may not look at reads as there, as it does for every other reader, and the page says the state came from an error
+# and not from a file seen. Before, os.path.lexists read such a file as absent and the page said "open".
+
+
+def may_not_look(monkeypatch, path: Path) -> None:
+    """A stand-in os.lstat that may not look at `path` and answers for every other name."""
+    real = os.lstat
+
+    def lstat(name, *args, **kwargs):
+        if os.fspath(name) == os.fspath(path):
+            raise PermissionError(errno.EACCES, "stand-in: may not look", os.fspath(name))
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def test_a_closed_marker_that_cannot_be_looked_at_reads_closed_and_the_page_says_why(monkeypatch):
+    build()
+    assert not os.path.lexists(audit.closed_path(ENG))
+    may_not_look(monkeypatch, audit.closed_path(ENG))
+    found = counted(datastatus.view())
+    why = "the closed marker could not be looked at: stand-in: may not look"
+    assert (found["state"], found["state_note"]) == ("closed", why)
+    assert f"engagement {ENG}: closed ({why})" in datastatus.text(datastatus.view())
+
+
+def test_a_halt_file_that_cannot_be_looked_at_reads_halted_and_the_page_says_why(monkeypatch):
+    build()
+    assert not os.path.lexists(audit.halt_path(ENG))
+    may_not_look(monkeypatch, audit.halt_path(ENG))
+    found = counted(datastatus.view())
+    why = "the halt file could not be looked at: stand-in: may not look"
+    assert (found["state"], found["state_note"]) == ("halted", why)
+    assert f"engagement {ENG}: halted ({why})" in datastatus.text(datastatus.view())
+
+
+def test_a_closed_marker_or_a_halt_file_that_is_seen_gets_no_reason():
+    # The reason is for a state that comes from an error. A file seen, a link to nowhere included, is the plain state.
+    build()
+    put(audit.halt_path(ENG), 5)
+    found = counted(datastatus.view())
+    assert (found["state"], found["state_note"]) == ("halted", None)
+    audit.closed_path(ENG).parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(audit.closed_path(ENG).parent / "nowhere", audit.closed_path(ENG))
+    found = counted(datastatus.view())
+    assert (found["state"], found["state_note"]) == ("closed", None)
+
+
+def test_the_reason_joins_the_note_of_an_engagement_with_no_audit_chain(monkeypatch):
+    put(records.engagement_dir(ENG) / "evidence" / "0f" / "sealed-a", 100)
+    may_not_look(monkeypatch, audit.halt_path(ENG))
+    found = counted(datastatus.view())
+    assert (found["state"], found["state_note"]) == (
+        "halted", "no audit chain; the halt file could not be looked at: stand-in: may not look")
+
+
+@pytest.mark.parametrize("error", [OSError(errno.EACCES, "stand-in: the halt folder cannot be listed"),
+                                   audit.AuditError("stand-in: the id differs only by case")])
+@pytest.mark.parametrize("look", ["marker_look", "halt_look"])
+def test_a_marker_or_halt_file_that_cannot_be_looked_up_is_unknown_and_named_as_the_cause(monkeypatch, look, error):
+    # An error from building either path is not the chain's: the chain was read, so the page names the true cause.
+    build()
+
+    def raises(engagement):
+        raise error
+
+    monkeypatch.setattr(audit, look, raises)
+    found = counted(datastatus.view())
+    assert found["state"] == "unknown"
+    assert found["state_note"] == f"the closed marker or the halt file cannot be looked up: {error}"
 
 
 def test_a_chain_that_does_not_verify_leaves_the_state_unknown_and_the_counts_whole():

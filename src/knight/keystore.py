@@ -648,15 +648,10 @@ def _marker_refusal(engagement: str) -> str | None:
     """Why no key is made or read for an engagement whose closed marker (audit.closed_path) is there; None when it is not.
 
     Read before the chain and whatever the chain holds: a closed engagement whose chain was removed still reads closed.
-    A marker that cannot be looked at for any reason but its absence counts as there."""
-    path = audit.closed_path(engagement)
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    A marker that cannot be looked at for any reason but its absence counts as there (audit.marker_there)."""
+    if not audit.marker_there(engagement):
         return None
-    except OSError:
-        pass
-    return (f"engagement {engagement} is closed ({path}): a closed engagement gets no new key and none is read for it, "
+    return (f"engagement {engagement} is closed ({audit.closed_path(engagement)}): a closed engagement gets no new key and none is read for it, "
             "whatever its audit chain holds, and reopening it needs a new engagement id")
 
 

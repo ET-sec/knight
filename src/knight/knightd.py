@@ -755,7 +755,7 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
             _pause(engagement, reason, holds)
         return reason
 
-    if audit.closed_path(engagement).exists():
+    if audit.marker_there(engagement):
         _purge_closed(commit, engagement)
         return failed(HALTED)
     entries = _chain(engagement)
@@ -840,7 +840,7 @@ def withdraw_unsealed_of(commit: commitsvc.CommitService, engagement: str, call_
     `withdraw_unsealed` at start, and after the restart a knight continue runs again settles the engagement."""
     if call_ids is None:
         call_ids = commit.unsealed().get(engagement, [])
-    if not call_ids or audit.closed_path(engagement).exists():
+    if not call_ids or audit.marker_there(engagement):
         return
     try:
         entries = audit.entries(engagement)

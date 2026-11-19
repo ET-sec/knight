@@ -512,7 +512,7 @@ class Control(intake.Intake):
         data = {"op": "pause", "client": {"kind": flag["client"], "pid": flag["pid"]}, "reason": flag["reason"],
                 "nonce": nonce}
         # A closed engagement stays held and its chain takes nothing more: its marker alone tells it, as its entry does.
-        if audit.closed_path(engagement).exists():
+        if audit.marker_there(engagement):
             return
         try:
             entries = audit.entries(engagement)

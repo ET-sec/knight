@@ -700,3 +700,28 @@ def test_a_scope_with_no_approver_continues_after_a_crash_on_the_key_file_signat
         assert not control.paused(ENG) and not daemon.holds.held(ENG)
         wait_for(lambda: all(r.state == "done" for r in daemon.commit.rows(ENG)), seconds=60)
         assert sorted(r.call_id for r in daemon.commit.rows(ENG)) == sorted(ids)
+
+
+# --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
+# T4 of the plan. Failed first: record_pause asked closed_path(...).exists(), which follows a link, so with the marker
+# a link to nowhere it handed the pause to the commit service.
+
+
+def test_a_pause_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_records_nothing(monkeypatch):
+    audit.append(ENG, "note", {"text": "the chain before its close"})
+    marker = audit.closed_path(ENG)
+    paths.private_dir(marker.parent)
+    os.symlink(marker.parent / "nowhere", marker)
+    chain = audit.chain_path(ENG).read_bytes()
+    with kf.running() as daemon:
+        handed: list[str] = []
+        real = daemon.commit.record
+        monkeypatch.setattr(daemon.commit, "record",
+                            lambda engagement, data: handed.append(engagement) or real(engagement, data))
+        found = ask(operator("pause", engagement=ENG))
+        assert codes(found) == [] and found["paused"] is True
+        assert daemon.holds.held(ENG) and control.paused(ENG)
+        time.sleep(4 * knightd.POLL_SECONDS)
+        daemon.poll()
+        assert handed == [] and audit.chain_path(ENG).read_bytes() == chain
+    assert audit.chain_path(ENG).read_bytes() == chain and marker.is_symlink()

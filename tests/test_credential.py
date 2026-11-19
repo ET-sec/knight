@@ -201,6 +201,22 @@ def test_a_revocation_the_chain_cannot_take_still_holds(home):
         c.check()
 
 
+def test_a_run_on_an_engagement_with_a_closed_marker_alone_gets_no_credential_and_writes_nothing(home):
+    # A5: audit.not_closed refuses on the closed marker as well as on the chain's engagement_closed entry. With the
+    # marker alone, and no such entry in the chain, the credential's issue entry is refused in the marker's words and
+    # the chain is left byte for byte as it was. Failed first with the check taken out of RunCredential's issue.
+    audit.append("lab-001", "note", {"n": 1})
+    held = audit.read_text("lab-001")
+    marker = audit.closed_path("lab-001")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("")
+    with pytest.raises(audit.AuditError) as refused:
+        credential.RunCredential("lab-001", {"r1"}, lambda: SCOPE, SCOPE)
+    assert str(refused.value) == (f"engagement lab-001 is closed ({marker}): it takes no call, no claim and no new key, "
+                                  "whatever its audit chain holds; reopening it needs a new engagement id")
+    assert audit.read_text("lab-001") == held and kinds() == ["note"]
+
+
 def test_the_window_ending_stops_the_credential_at_once(home, monkeypatch):
     c = credential.RunCredential("lab-001", {"r1"}, lambda: SCOPE, SCOPE)
     c.check()

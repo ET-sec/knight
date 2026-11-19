@@ -2243,7 +2243,7 @@ def remove_key(engagement: str, source_name: str, verified_scope: dict[str, Any]
     why = keystore.scope_refusal(engagement, verified_scope)
     if why:
         raise OsintError(why)
-    if audit.closed_path(engagement).exists():
+    if audit.marker_there(engagement):
         raise OsintError(f"engagement {engagement} is closed, and close removed its API keys with the rest of its store")
     try:
         key_id = record_store.tool_key_id(engagement, source_name)

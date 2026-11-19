@@ -84,7 +84,7 @@ Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
 hold the key. It is written to a temp file, flushed, renamed, and then its
 folder is flushed, so after a power loss it is there whole or not at all.
-While it exists the harness hands the gate a halted scope, and
+While it is there in any form the harness hands the gate a halted scope, and
 `halt` also kills every running container labelled with the engagement.
 Resuming needs the operator's key, and a passkey when the scope's
 `approval_signers` ask for one, as for an approval (decision 0013). The
@@ -147,6 +147,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Collection
@@ -562,24 +563,112 @@ def marker_refusal(engagement: str) -> str | None:
 
     The marker is looked at and never followed (lstat), as keystore._marker_refusal looks at it: a link that leads
     nowhere, a link loop and a marker that cannot be looked at for any reason but its absence all count as there, so
-    the chain refuses an entry wherever the keystore refuses a key."""
-    path = closed_path(engagement)
+    the chain refuses an entry wherever the keystore refuses a key (`marker_there`)."""
+    if not marker_there(engagement):
+        return None
+    return (f"engagement {engagement} is closed ({closed_path(engagement)}): it takes no call, no claim and no new key, "
+            "whatever its audit chain holds; reopening it needs a new engagement id")
+
+
+def _there(path: Path) -> tuple[bool, str | None]:
+    """Whether a file is at `path`, looked at and never followed (lstat), and why when no look gave the answer.
+
+    Only its absence reads as not there. A link that leads nowhere, a link loop, a folder, and a name that cannot be
+    looked at for any other reason (any other OSError) all read as there, so a reader of it fails closed. The second
+    value is None when lstat answered, there or absent, and the error's own words when the file reads as there only
+    because it could not be looked at, so a reader that shows the answer can say it saw no file. Nothing is opened.
+    An OSError from building the path, such as a halt or audit folder that cannot be listed (`_one_case`), comes
+    before this look, so it escapes `marker_look`, `halt_look`, `marker_there`, `halt_there` and `halted`, and is the
+    caller's to handle."""
     try:
         os.lstat(path)
     except FileNotFoundError:
-        return None
-    except OSError:
-        pass
-    return (f"engagement {engagement} is closed ({path}): it takes no call, no claim and no new key, whatever its audit "
-            "chain holds; reopening it needs a new engagement id")
+        return False, None
+    except OSError as exc:
+        return True, exc.strerror or type(exc).__name__
+    return True, None
+
+
+def marker_look(engagement: str) -> tuple[bool, str | None]:
+    """Whether the closed marker (`closed_path`) is there, and why when no look gave the answer, by the rule of `_there`."""
+    return _there(closed_path(engagement))
+
+
+def halt_look(engagement: str) -> tuple[bool, str | None]:
+    """Whether the halt file (`halt_path`) is there, and why when no look gave the answer, by the rule of `_there`."""
+    return _there(halt_path(engagement))
+
+
+def marker_there(engagement: str) -> bool:
+    """Whether the closed marker is there: the first value of `marker_look`."""
+    return marker_look(engagement)[0]
+
+
+def halt_there(engagement: str) -> bool:
+    """Whether the halt file is there: the first value of `halt_look`."""
+    return halt_look(engagement)[0]
 
 
 def halted(engagement: str) -> bool:
-    return halt_path(engagement).exists() or closed_path(engagement).exists()
+    return halt_there(engagement) or marker_there(engagement)
+
+
+def _halt_bytes(engagement: str) -> bytes:
+    """The halt file's bytes, for resume, read through a descriptor opened with O_NOFOLLOW from an ordinary file alone.
+
+    Knight writes the halt file by rename (`halt`) and never makes it a link, so a link of any kind, to a real file as
+    well as to nowhere, is refused, as is anything that is not an ordinary file and a file that cannot be read: the
+    halt is not lifted and the name is left as it is. `knight halt` writes the file again by rename, over a link, a
+    pipe or a file that cannot be read. A rename cannot replace a folder, so a folder at that name is refused in words
+    of its own, which say to remove it by hand first. A halt file that cannot be opened and cannot be looked at
+    either (lstat fails for a reason but its absence, as in a halt folder that cannot be searched) is refused in
+    words that give the error and say to put the halt folder right by hand, since knight halt cannot write there;
+    so is a halt file whose halt or audit folder cannot be listed (`halt_path`, `_one_case`), in words that name that
+    folder and the error."""
+    try:
+        path = halt_path(engagement)
+    except OSError as exc:
+        raise AuditError(f"the halt file of engagement {engagement} cannot be looked up: "
+                         f"{exc.filename or 'the halt or audit folder'} cannot be listed ({exc.strerror}): the halt is "
+                         "not lifted and the file is left as it is; once that folder can be read, knight resume lifts it") from exc
+    unread = (f"the halt file of engagement {engagement} ({path}) is a link or cannot be read as a file: the halt is not "
+              f"lifted and the file is left as it is; knight halt {engagement} writes it again as a file, then knight "
+              "resume lifts it")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError as exc:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            pass
+        except OSError as hidden:
+            raise AuditError(f"the halt file of engagement {engagement} ({path}) cannot be looked at ({hidden.strerror}): "
+                             "the halt is not lifted and the file is left as it is; knight halt cannot write the file in "
+                             "a folder it cannot search, so put the halt folder right by hand, run knight halt "
+                             f"{engagement}, then knight resume lifts it") from exc
+        raise AuditError(unread) from exc
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            raise AuditError(f"the halt file of engagement {engagement} ({path}) is a folder: the halt is not lifted and "
+                             "the folder is left as it is; knight halt cannot write the file over a folder, so remove "
+                             f"the folder and what it holds by hand, run knight halt {engagement}, then knight resume "
+                             "lifts it")
+        if not stat.S_ISREG(mode):
+            raise AuditError(unread)
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+    except OSError as exc:
+        raise AuditError(unread) from exc
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
 
 
 def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
-    """The scope the gate sees: halted if the signed value says so or a halt file exists."""
+    """The scope the gate sees: halted if the signed value says so, or if the halt file or the closed marker is there
+    in any form (`halted`, by lstat: a link to nowhere and a name that cannot be looked at count as there)."""
     engagement = verified_scope.get("engagement")
     if isinstance(engagement, str) and halted(engagement):
         return {**verified_scope, "halted": True}
@@ -1018,9 +1107,9 @@ def resume(
     except AuditError as exc:
         raise AuditError(f"the audit chain of {engagement!r} does not verify ({exc}); a halt is lifted only on a chain that verifies, so the recovery is a new engagement id, or knight audit repair first when only the last line is torn") from exc
     shut = closed_entry(chain)
-    if shut is not None or closed_path(engagement).exists():
+    if shut is not None or marker_there(engagement):
         raise AuditError(closed_refusal(engagement, shut) if shut else f"engagement {engagement} is closed ({closed_path(engagement)}); reopening it needs a new engagement id")
-    halt_file = halt_path(engagement).read_bytes()
+    halt_file = _halt_bytes(engagement)
     lifts = _unlifted(chain)
     statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "halt_entry": lifts, "time": _now()}, sort_keys=True).encode()
     signature = _private_key(private_key).sign(statement)
@@ -1055,9 +1144,9 @@ def resume(
                 return "the halt this resume names was lifted while it was signed"
             return f"a newer halt, audit chain entry {now['seq']}, landed while this resume was signed; run knight resume again to lift it"
         try:
-            same = halt_path(engagement).read_bytes() == halt_file
-        except OSError:
-            same = False
+            same = _halt_bytes(engagement) == halt_file
+        except AuditError as exc:
+            return str(exc)
         # A halt writes its file before its chain entry, so a new file is a newer halt the chain does not show yet.
         return None if same else "a newer halt landed while this resume was signed: the halt file changed; run knight resume again to lift it"
 

@@ -4887,6 +4887,45 @@ def test_stop_hooks_that_report_no_stop_leave_the_lookup_and_its_queries_as_they
 # Each test below failed before its fix.
 
 
+@needs_opa
+@pytest.mark.parametrize("shape", ["link_to_nowhere", "link_loop", "entry_then_link_to_nowhere"])
+def test_a_closed_marker_that_is_a_link_put_there_mid_batch_stops_the_next_lookup_before_its_lane(signed, box, monkeypatch, shape):
+    # The closed marker put there mid-batch as a link Knight cannot follow, by a first item that ends done, so
+    # nothing but the dispatcher's own check before the lane stands between the marker and the next item, a real
+    # lookup. audit.halted looks at the marker and never follows it, so the run credential is revoked, the lookup
+    # never reaches its lane and nothing is fetched. The refusal's own query is refused by the closed chain
+    # (audit.not_closed), which is the AuditError the batch stops on. In an older Knight, where halted asked
+    # `.exists()`, the same lookup ran its fetch and was recorded done.
+    # The third case is a pin: the chain's engagement_closed entry and then the link. The older Knight refused
+    # the lookup there already, by the entry and inside its lane; it stays refused, and now before the lane.
+    box.outputs = [crtsh_reply()]
+    marker = audit.closed_path("lab-001")
+    entered: list[str] = []
+    real = osint.execute
+
+    def marked(c, *a, **k):
+        if shape == "entry_then_link_to_nowhere":
+            audit.append("lab-001", audit.CLOSED, {"operator": "operator-1"})
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(marker if shape == "link_loop" else marker.parent / "nowhere", marker)
+        return run.Result("done", dict(c))
+
+    def lane(c, *a, **k):
+        entered.append(c["run_id"])
+        return real(c, *a, **k)
+
+    monkeypatch.setattr(run, "execute", marked)
+    monkeypatch.setattr(osint, "execute", lane)
+    first = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "a.lab.test"}
+    results = dispatch.execute_many([first, call(run_id="r1")], verified(signed), signed[1], workers=1)
+    assert marker.is_symlink() and not marker.exists()
+    assert entered == [] and box.cmds == [] and box.guards == [] and len(box.outputs) == 1
+    assert [r.status for r in results] == ["done", "refused"]
+    assert results[1].reasons == ["not run: the dispatcher stopped (a worker raised AuditError)"]
+    closed = [audit.CLOSED] if shape == "entry_then_link_to_nowhere" else []
+    assert [e["kind"] for e in audit.read("lab-001")] == ["credential_issue", *closed, "credential_revoke"]
+
+
 def private_dns(host, port, **kwargs):
     """The system resolver poisoned: every name answers with a private address."""
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))]
@@ -7112,3 +7151,25 @@ def test_a_dns_reply_keeps_at_most_max_items_records():
         answers, "example.com", [], osint_parse.Redactor(KEY, "redact")
     )
     assert len(out["facts"][0]["mx"]) == parse.MAX_ITEMS
+
+
+# --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
+# T11 of the plan. Failed first: remove_key asked closed_path(...).exists(), which follows a link, so with the marker a
+# link to nowhere it read the engagement as open and unlinked the key file before the chain refused its entry.
+
+
+def test_remove_key_refuses_an_engagement_whose_closed_marker_is_a_link_to_nowhere_and_keeps_its_key():
+    engagement = "agent-0123456789ab"
+    sealed.key(engagement)
+    records.write_tool_key(engagement, "censys", b"KNIGHTTOOLKEYCANARY7c3e9a41")
+    kept = records.toolkeys_dir(engagement) / "censys.key"
+    before, chain = kept.read_bytes(), audit.chain_path(engagement).read_bytes()
+    marker = audit.closed_path(engagement)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(marker.parent / "nowhere", marker)
+    with pytest.raises(osint.OsintError) as refused:
+        osint.remove_key(engagement, "censys", {"engagement": engagement})
+    assert str(refused.value) == (f"engagement {engagement} is closed, and close removed its API keys with the rest of "
+                                  "its store")
+    assert kept.read_bytes() == before and audit.chain_path(engagement).read_bytes() == chain
+    assert marker.is_symlink()

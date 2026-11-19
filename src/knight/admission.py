@@ -342,7 +342,7 @@ class Check:
         if self.engagement is None or self.verified is None or self.verified.get("engagement") != self.engagement:
             return False
         try:
-            return not audit.closed_path(self.engagement).exists()
+            return not audit.marker_there(self.engagement)
         except audit.AuditError:
             return False
 
@@ -431,7 +431,7 @@ class Check:
     @staticmethod
     def _closed(engagement: str) -> bool:
         try:
-            return audit.closed_path(engagement).exists()
+            return audit.marker_there(engagement)
         except audit.AuditError:
             # The engagement check refuses it by name.
             return True
@@ -455,9 +455,9 @@ class Check:
 
     def engagement_refusal(self, engagement: str) -> Refusal | None:
         try:
-            if audit.closed_path(engagement).exists():
+            if audit.marker_there(engagement):
                 return Refusal("closed", f"engagement {engagement} is closed and takes no call")
-            if audit.halt_path(engagement).exists():
+            if audit.halt_there(engagement):
                 return Refusal("halted", f"engagement {engagement} is halted; knight resume lifts a halt")
         except audit.AuditError as exc:
             return Refusal("shape", str(exc))

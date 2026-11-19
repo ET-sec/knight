@@ -324,7 +324,7 @@ def _card(engagement: str) -> keystore.WriterCard:
     """The card a writer seals with; refused once the engagement is closed, even when this process holds the card from
     before the close, so a writer that outlived close never puts its purged store back."""
     try:
-        if audit.closed_path(engagement).exists():
+        if audit.marker_there(engagement):
             raise keystore.KeystoreError(_closed(engagement))
         return keystore.ensured(engagement)
     except (keystore.KeystoreError, audit.AuditError) as exc:
@@ -362,7 +362,7 @@ class _Seal:
 
 def _closed_refusal(engagement: str, why: str) -> str:
     """The refusal of a seal: in the closed words once the engagement's closed marker is there, else `why`."""
-    if audit.closed_path(engagement).exists():
+    if audit.marker_there(engagement):
         why = _closed(engagement)
     return f"nothing can be sealed for engagement {engagement!r}: {why}"
 
@@ -403,7 +403,7 @@ def _take_back(engagement: str, seal: _Seal) -> None:
     the engagement is closed, while empty and never as a tree, and then an empty leaf whoever made it, since two late
     seals may each have made one level of it. An open engagement keeps them.
     """
-    shut = audit.closed_path(engagement).exists()
+    shut = audit.marker_there(engagement)
     for path, mine, private in reversed(seal.created):
         if not (shut or private):
             # In an open engagement a shared name stays: another writer may hold it (`own`).
@@ -441,7 +441,8 @@ def _sealing(engagement: str, folder: Path | None,
     It takes the writer card (`_card`, or `card` for the tool keys), which refuses a closed engagement, then makes
     `folder`'s levels below the engagement's own folder (`_leaf`); a writer that opens its folders itself passes None
     and adds what it made to `made`. The writer notes each file it creates (`own`), and never a name it found
-    already there, since the store keeps identical bytes once. Once the writer is done, the closed marker is read again:
+    already there, since the store keeps identical bytes once. Once the writer is done, the closed marker is looked at
+    again (audit.marker_there, by lstat, so a link or a marker that cannot be looked at counts as there):
     close writes it before it removes anything, so a seal that sees no marker has a removal still to come, and one that
     sees it takes back what it created and is refused in the closed words. A writer that fails on any path takes back
     what it created too, in a `finally`, and an OSError raised once the engagement is closed is refused in those words.
@@ -451,11 +452,11 @@ def _sealing(engagement: str, folder: Path | None,
         if folder is not None:
             _leaf(engagement, folder, seal.made)
         yield seal
-        if audit.closed_path(engagement).exists():
+        if audit.marker_there(engagement):
             raise RecordError(_closed_refusal(engagement, "it is closed"))
     except BaseException as exc:
         _take_back(engagement, seal)
-        if isinstance(exc, OSError) and audit.closed_path(engagement).exists():
+        if isinstance(exc, OSError) and audit.marker_there(engagement):
             raise RecordError(_closed_refusal(engagement, "it is closed")) from exc
         raise
 
@@ -672,7 +673,7 @@ def queue_card(engagement: str) -> keystore.WriterCard:
     lock held past the wait or the chain not verifying, raises ChainUnread with that cause, since the engagement may
     well have its key; anything else raises RecordError."""
     try:
-        if audit.closed_path(engagement).exists():
+        if audit.marker_there(engagement):
             raise keystore.KeystoreError(_closed(engagement))
         return keystore.writer_card(engagement)
     except (keystore.KeystoreError, audit.AuditError) as exc:
@@ -841,7 +842,7 @@ def _tool_card(engagement: str, source: str) -> keystore.WriterCard:
     queued call document's is. A chain that could not be read stays ChainUnread, with its cause."""
     what = _tool_key_what(engagement, source)
     try:
-        if audit.closed_path(engagement).exists():
+        if audit.marker_there(engagement):
             raise RecordError(_closed(engagement))
         return queue_card(engagement)
     except ChainUnread as exc:
@@ -1293,7 +1294,7 @@ def remove_plan(engagement: str, name: str, made: tuple[int, int]) -> bool:
 
 def _plan_closed(engagement: str, entries: list[dict[str, Any]] | None = None) -> bool:
     try:
-        return audit.closed_path(engagement).exists() or (entries is not None and audit.closed_entry(entries) is not None)
+        return audit.marker_there(engagement) or (entries is not None and audit.closed_entry(entries) is not None)
     except audit.AuditError:
         return False
 

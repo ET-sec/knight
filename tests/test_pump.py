@@ -1239,6 +1239,28 @@ def test_knight_continue_is_refused_for_an_engagement_held_after_its_closed_mark
         assert daemon.holds.reason(ENG) == pump.HALTED
 
 
+def test_a_close_while_its_submission_runs_with_the_marker_a_link_to_nowhere_holds_the_engagement_halted(monkeypatch,
+                                                                                                         signed):
+    """A5, T12 of the plan. The closed marker lands as a link to nowhere while the first call runs. Failed first:
+    audit.halted asked closed_path(...).exists(), which follows a link, so the pump found no halt on disk and held the
+    engagement `sched_unwritten`, which says knight continue takes it up again. It is held `halted`, and no other
+    call of it starts."""
+    starts = stub(monkeypatch, Starts(blocked=("h0.lab.test",)))
+    with kf.running() as daemon:
+        submitted(signed, kf.calls(4), workers=1)
+        wait_for(lambda: starts.count == 1, what="the first call")
+        marker = audit.closed_path(ENG)
+        paths.private_dir(marker.parent)
+        os.symlink(marker.parent / "nowhere", marker)
+        starts.release.set()
+        wait_for(lambda: daemon.commit.counts(ENG)["done"] == 1, what="the first call to finish")
+        wait_for(lambda: daemon.holds.reason(ENG) is not None, what="the engagement to be held")
+        assert daemon.holds.reason(ENG) == pump.HALTED
+        time.sleep(0.5)
+        assert starts.count == 1 and daemon.commit.counts(ENG)["queued"] == 3
+        assert daemon.holds.reason(ENG) == pump.HALTED and marker.is_symlink()
+
+
 # --- Every admitted submission runs at once under one scheduler -------------------------------------------
 # Each failed before the change: the pump ran one submission at a time, a call whose target's slot was busy held a
 # worker, and knightd had no scheduler.
@@ -3617,6 +3639,32 @@ def test_a_hold_for_a_decision_the_scheduler_could_not_record_is_logged_outside_
                                {"reason_code": "sched_unwritten", "failure_class": "infra_transient"})]
     runner._log_unwritten()
     assert len(locked) == 1
+
+
+def test_an_engagement_held_for_another_reason_keeps_its_first_reason_when_a_record_is_refused_under_a_halt(tmp_path):
+    """ The engagement is already held by an operator's pause,
+    which the scheduler has not been told of yet, its halt file is on disk, and the scheduler's record of its next
+    dispatch is refused. The pause stays its hold's reason, and no sched_unwritten event is noted or logged: the pump
+    puts `halted` in place of no other hold. A test owed, which passes on the code it was written for. It fails when
+    `placed and` is dropped from the halt branch of pump `_unwritten`, which then puts `halted` in place of the pause."""
+    holds = control.Holds()
+    recorder = RecordsAfterOneFailure()
+    runner = pump.Pump(recorder, holds, sched.Scheduler(1))  # type: ignore[arg-type]
+    sub = dataclasses.replace(_submission((tmp_path / "scope.yaml", tmp_path / "scope.pub")), sub_id="a" * 32)
+    rows = queue_rows.in_memory([queuestore.Row(
+        call_id="c" * 32, sub_id=sub.sub_id, idx=0, engagement=ENG, run_id="r1", lane="scout", tool="nmap", rank=None,
+        payload=queue_rows.document(ENG, "c" * 32, call("a.lab.test")), priority_class="P3", cost=0)])
+    holds.hold(ENG, control.DEFAULT_REASON)
+    _halt(ENG)
+    assert audit.halted(ENG)
+    runner.sched.add(sub, rows)
+    # The scheduler did try to record the dispatch, and that record was refused, so `_unwritten` ran.
+    assert recorder.dispatched == [""]
+    assert holds.reason(ENG) == control.DEFAULT_REASON
+    assert runner._unlogged == []
+    runner._log_unwritten()
+    assert _held_events() == []
+    assert audit.halt_path(ENG).is_file()
 
 
 def test_an_error_events_reason_code_is_one_of_the_closed_lists_of_pump_error_codes():

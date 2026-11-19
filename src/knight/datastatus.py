@@ -209,16 +209,28 @@ def _chain(engagement: str) -> Path:
         return records.home() / "audit" / f"{engagement}{CHAIN_SUFFIX}"
 
 
+def _unseen(note: str | None, what: str, why: str | None) -> str | None:
+    """The state's note, with the reason added when the state comes from a file that could not be looked at
+    (audit.marker_look, audit.halt_look) and not from a file seen, so the page never gives that state bare."""
+    if why is None:
+        return note
+    said = t(f"the {what} could not be looked at: {why}")
+    return said if note is None else f"{note}; {said}"
+
+
 def _state(engagement: str, now: datetime) -> tuple[str, str | None, int | None]:
     """The engagement's state, a note on it, and the whole days since its chain's first entry."""
     if _linked(_chain(engagement)):
         return "unknown", "the audit chain is a symbolic link; not read", None
     try:
         entries = audit.entries(engagement)
-        closed_marker = os.path.lexists(audit.closed_path(engagement))
-        halt_file = os.path.lexists(audit.halt_path(engagement))
     except (audit.AuditError, OSError, UnicodeDecodeError) as exc:
         return "unknown", t(f"the audit chain cannot be read: {exc}"), None
+    try:
+        closed_marker, marker_why = audit.marker_look(engagement)
+        halt_file, halt_why = audit.halt_look(engagement)
+    except (audit.AuditError, OSError) as exc:
+        return "unknown", t(f"the closed marker or the halt file cannot be looked up: {exc}"), None
     age = None
     if entries:
         try:
@@ -229,9 +241,10 @@ def _state(engagement: str, now: datetime) -> tuple[str, str | None, int | None]
     shut = audit.closed_entry(entries)
     note = None if entries else "no audit chain"
     if shut is not None or closed_marker:
-        return "closed", (f"closed at audit chain entry {shut.get('seq')}" if shut is not None else note), age
+        return "closed", (f"closed at audit chain entry {shut.get('seq')}" if shut is not None
+                          else _unseen(note, "closed marker", marker_why)), age
     if halt_file:
-        return "halted", note, age
+        return "halted", _unseen(note, "halt file", halt_why), age
     # Read without the operator's key, so a release the operator signed is not counted (audit.legal_hold).
     hold = audit.legal_hold(entries, None)
     if hold is not None:

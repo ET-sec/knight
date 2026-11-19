@@ -1184,3 +1184,60 @@ def test_a_chain_that_cannot_be_read_at_admission_is_refused_for_what_it_is(serv
         assert "submit again" in reason
     else:
         assert f"knight audit repair {kf.ENGAGEMENT}" in reason
+
+
+# --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
+# T3 of the plan. Failed first: admission's three reads asked closed_path(...).exists(), which follows a link, so a
+# marker that is a link to nowhere read as an open engagement.
+
+
+def test_a_closed_marker_that_is_a_link_to_nowhere_refuses_the_submission_unread_and_unrecorded(service, signed,
+                                                                                                monkeypatch):
+    marker = audit.closed_path(kf.ENGAGEMENT)
+    paths.private_dir(marker.parent)
+    asked: list[dict[str, Any]] = []
+    lands: list[bool] = []
+    real = scope.verify
+
+    def spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        asked.append(kwargs)
+        found = real(*args, **kwargs)
+        if lands:
+            # The close lands while the scope is verified, after the check that would have left it unread.
+            os.symlink(marker.parent / "nowhere", marker)
+        return found
+
+    monkeypatch.setattr(scope, "verify", spy)
+    handed: list[tuple[Any, ...]] = []
+    refuse = service.refuse
+    monkeypatch.setattr(service, "refuse", lambda *args: handed.append(args) or refuse(*args))
+    os.symlink(marker.parent / "nowhere", marker)
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    # engagement_refusal: refused closed.
+    assert codes(found) == ["closed"] and found["admitted"] == []
+    # _verify, through _closed: the scope of a closed engagement is not read.
+    assert asked == []
+    marker.unlink()
+    lands.append(True)
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert asked == [{"read_only": True}] and marker.is_symlink() and codes(found) == ["closed"]
+    # recordable: with the scope verified, the refusal of a closed engagement is not handed to the chain.
+    assert handed == []
+    assert stored() == [] and sched() == []
+
+
+# --- A5: a halt file that is a link to nowhere ------------------------------------------------------------------------
+# T15 of the plan, at admission. Failed first: engagement_refusal asked halt_path(...).exists(), which follows a link,
+# so a halt file that is a link to nowhere read as no halt.
+
+
+def test_a_halt_file_that_is_a_link_to_nowhere_refuses_the_submission_halted(service, signed):
+    halt = audit.halt_path(kf.ENGAGEMENT)
+    paths.private_dir(halt.parent)
+    os.symlink(halt.parent / "nowhere", halt)
+    assert halt.is_symlink() and not halt.exists()
+    found = admission.submit(request(signed, kf.calls(2)), CLIENT, service)
+    assert codes(found) == ["halted"] and found["admitted"] == [] and stored() == []
+    # Refused as a halt is: the refusal is recorded, and the link is left as it was.
+    assert [(d["op"], d["reason"]) for d in sched()] == [("refuse", "halted")]
+    assert halt.is_symlink()

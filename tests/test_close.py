@@ -6,9 +6,12 @@ beside it shows that closing one leaves the other whole.
 """
 
 import contextlib
+import errno
 import json
 import os
 import secrets
+import shutil
+import stat
 import threading
 import time
 import warnings
@@ -239,6 +242,232 @@ def test_close_refuses_on_an_engagement_not_halted(home, tmp_path, keys):
     with pytest.raises(audit.AuditError, match=f"engagement {ENGAGEMENT} is not halted; run: knight halt {ENGAGEMENT}"):
         closed(ENGAGEMENT, keys, verified)
     assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.engagement_dir(ENGAGEMENT))
+
+
+def not_a_halt(shape, tmp_path):
+    """Put at the halt file's name, or at the closed marker's, something knight halt never writes, with no halt run.
+    Returns the path and the refusal close gives for it."""
+    halt = audit.halt_path(ENGAGEMENT)
+    path = audit.closed_path(ENGAGEMENT) if shape == "marker_link_to_nowhere" else halt
+    paths.private_dir(path.parent)
+    linked = (f"the halt file of engagement {ENGAGEMENT} ({halt}) is a link or another file knight halt never writes, so "
+              f"close does not count it as a halt; run: knight halt {ENGAGEMENT}, which writes the file again by rename, "
+              "then close it once nothing runs")
+    if shape == "folder":
+        path.mkdir()
+        return path, (f"the halt file of engagement {ENGAGEMENT} ({halt}) is a folder, so close does not count it as a halt; "
+                      f"remove the folder and what it holds by hand, run: knight halt {ENGAGEMENT}, then close it once "
+                      "nothing runs")
+    if shape == "link_to_a_file":
+        target = tmp_path / "held.json"
+        target.write_text(json.dumps({"engagement": ENGAGEMENT, "halted": True}))
+        os.symlink(target, path)
+        return path, linked
+    os.symlink(path.parent / "nowhere", path)
+    if shape == "marker_link_to_nowhere":
+        return path, f"engagement {ENGAGEMENT} is not halted; run: knight halt {ENGAGEMENT}, then close it once nothing runs"
+    return path, linked
+
+
+@pytest.mark.parametrize("shape", ["link_to_nowhere", "link_to_a_file", "folder", "marker_link_to_nowhere"])
+def test_close_refuses_a_halt_it_cannot_count_as_a_halt(home, tmp_path, keys, idle_daemons, shape):
+    # Close is the one reader that goes on when the engagement reads as halted, and audit.halted
+    # counts a link to nowhere, a folder and a closed marker alone as halted so that every other reader refuses. Failed
+    # first: close took that answer, so with no halt run (no sweep, no guards dropped) it purged the engagement.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    path, said = not_a_halt(shape, tmp_path)
+    assert audit.halted(ENGAGEMENT)
+    before, stored_files = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.home())
+    with pytest.raises(audit.AuditError) as refused:
+        closed(ENGAGEMENT, keys, verified)
+    assert str(refused.value) == said
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.home()) == stored_files
+    assert stored_files and os.path.lexists(path)
+    assert os.path.lexists(audit.closed_path(ENGAGEMENT)) is (shape == "marker_link_to_nowhere")
+
+
+def test_close_refuses_a_halt_file_it_cannot_look_at(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # A halt file that cannot be looked at reads as halted (audit._there), so every other reader
+    # refuses; close counts only an ordinary file, and refuses this one in words of its own. No other test reaches
+    # that arm of _not_halted: with it turned into "counts as halted", close wrote the marker and purged the records.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halt = audit.halt_path(ENGAGEMENT)
+    real = os.lstat
+    refused_for: list[str] = []
+
+    def lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(halt):
+            refused_for.append(os.fspath(path))
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(close.os, "lstat", lstat)
+    assert audit.halted(ENGAGEMENT) and refused_for
+    before, stored_files = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.home())
+    with pytest.raises(audit.AuditError) as refused:
+        closed(ENGAGEMENT, keys, verified)
+    assert str(refused.value) == (f"the halt file of engagement {ENGAGEMENT} ({halt}) cannot be looked at "
+                                  f"({os.strerror(errno.EACCES)}), so close does not count it as a halt; put its folder "
+                                  f"right by hand, run: knight halt {ENGAGEMENT}, then close it once nothing runs")
+    monkeypatch.setattr(close.os, "lstat", real)
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.home()) == stored_files
+    assert stored_files and not os.path.lexists(halt) and not os.path.lexists(audit.closed_path(ENGAGEMENT))
+
+
+def _unreadable(halt: Path, how: str, monkeypatch) -> None:
+    """Make the ordinary halt file one close may not read: by its mode, or by a stand-in open that is refused."""
+    if how == "mode_000":
+        if os.geteuid() == 0:
+            pytest.skip("root reads a file of mode 000")
+        os.chmod(halt, 0)
+        return
+    real = os.open
+
+    def opening(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(halt):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(close.os, "open", opening)
+
+
+@pytest.mark.parametrize("how", ["mode_000", "open_refused"])
+def test_close_refuses_a_halt_file_it_may_not_read(home, tmp_path, keys, idle_daemons, monkeypatch, how):
+    # close counts a halt only once it can read the halt file,
+    # as resume must to lift it. Failed first: close judged by lstat alone, accepted a halt file of mode 000 and closed.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halted(ENGAGEMENT)
+    halt = audit.halt_path(ENGAGEMENT)
+    _unreadable(halt, how, monkeypatch)
+    before, stored_files = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.home())
+    with pytest.raises(audit.AuditError) as refused:
+        closed(ENGAGEMENT, keys, verified)
+    assert str(refused.value) == (f"the halt file of engagement {ENGAGEMENT} ({halt}) cannot be read "
+                                  f"({os.strerror(errno.EACCES)}), so close does not count it as a halt; run: knight "
+                                  f"halt {ENGAGEMENT}, which writes the file again by rename, then close it once nothing "
+                                  "runs")
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.home()) == stored_files
+    assert stored_files and not os.path.lexists(audit.closed_path(ENGAGEMENT))
+
+
+def _bad_halt(halt: Path, kind: str, tmp_path) -> None:
+    """Put `kind` at the halt file's name, where knight halt wrote an ordinary file."""
+    halt.unlink()
+    if kind == "link_to_nowhere":
+        os.symlink(halt.parent / "nowhere", halt)
+    elif kind == "link_loop":
+        os.symlink(halt, halt)
+    elif kind == "link_to_a_file":
+        target = tmp_path / "held.json"
+        target.write_text(json.dumps({"engagement": ENGAGEMENT, "halted": True}))
+        os.symlink(target, halt)
+    elif kind == "fifo":
+        os.mkfifo(halt, 0o600)
+    elif kind in ("folder", "folder_that_holds_files"):
+        halt.mkdir()
+        if kind == "folder_that_holds_files":
+            (halt / "one.txt").write_text("x")
+            (halt / "inner").mkdir()
+            (halt / "inner" / "two.txt").write_text("y")
+    else:
+        halt.write_text("{}")
+        os.chmod(halt, 0)
+
+
+BAD_HALTS = ["link_to_nowhere", "link_loop", "link_to_a_file", "fifo", "folder", "folder_that_holds_files", "mode_000"]
+
+
+@pytest.mark.parametrize("way", ["resume", "close"])
+@pytest.mark.parametrize("kind", BAD_HALTS)
+def test_from_every_bad_halt_file_the_steps_its_refusal_names_end_resumed_or_closed(home, tmp_path, keys, idle_daemons,
+                                                                                   kind, way):
+    # A halt file knight halt never writes reads halted, and close and resume
+    # refuse it. No dead end: each refusal names its next steps, and doing exactly those ends the engagement resumed,
+    # or closed. A folder is removed by hand with what it holds, as its words say; knight halt writes every other kind
+    # again by rename.
+    if kind == "mode_000" and os.geteuid() == 0:
+        pytest.skip("root reads a file of mode 000")
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halted(ENGAGEMENT)
+    halt = audit.halt_path(ENGAGEMENT)
+    _bad_halt(halt, kind, tmp_path)
+    assert audit.halted(ENGAGEMENT)
+
+    def lift():
+        return audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+
+    act = lift if way == "resume" else (lambda: closed(ENGAGEMENT, keys, verified))
+    with pytest.raises(audit.AuditError) as refused:
+        act()
+    said = str(refused.value)
+    assert f"knight halt {ENGAGEMENT}" in said, said
+    folder = kind.startswith("folder")
+    assert ("remove the folder and what it holds by hand" in said) is folder, said
+    if folder:
+        shutil.rmtree(halt)
+    audit.halt(ENGAGEMENT, "the way out", "operator")
+    assert stat.S_ISREG(os.lstat(halt).st_mode) and os.access(halt, os.R_OK)
+    if way == "resume":
+        lift()
+        assert not audit.halted(ENGAGEMENT) and not os.path.lexists(halt)
+    else:
+        out = closed(ENGAGEMENT, keys, verified)
+        assert out.entry["kind"] == "engagement_closed" and stat.S_ISREG(os.lstat(audit.closed_path(ENGAGEMENT)).st_mode)
+
+
+@pytest.mark.parametrize("swap", ["link_to_a_file", "fifo", "folder"])
+def test_close_refuses_a_halt_file_swapped_at_its_open_and_purges_nothing(home, tmp_path, keys, idle_daemons, monkeypatch, swap):
+    # For the three guards of close._unread: the halt file is an ordinary file at
+    # close's lstat, and at close's own open of it the name is swapped. A link to a real file is refused only by
+    # O_NOFOLLOW, a pipe only by O_NONBLOCK and the ordinary file check (without O_NONBLOCK the open waits, so the body
+    # runs under the alarm; without the check a pipe with no writer reads empty and counts as a halt), and a folder by
+    # the check or by the read it fails. Each is refused, and nothing is purged.
+    from test_audit import never_blocks
+
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halted(ENGAGEMENT)
+    halt = audit.halt_path(ENGAGEMENT)
+    real = os.open
+    swapped: list[str] = []
+
+    def opening(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(halt) and not swapped:
+            swapped.append(swap)
+            halt.unlink()
+            if swap == "link_to_a_file":
+                target = tmp_path / "held.json"
+                target.write_text(json.dumps({"engagement": ENGAGEMENT, "halted": True}))
+                os.symlink(target, halt)
+            elif swap == "fifo":
+                os.mkfifo(halt, 0o600)
+            else:
+                halt.mkdir()
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(close.os, "open", opening)
+    before, stored_files = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.home())
+    with never_blocks("close's open of a halt file swapped for a pipe"), pytest.raises(audit.AuditError) as refused:
+        closed(ENGAGEMENT, keys, verified)
+    monkeypatch.setattr(close.os, "open", real)
+    said = str(refused.value)
+    assert swapped == [swap]
+    assert said.startswith(f"the halt file of engagement {ENGAGEMENT} ({halt}) cannot be read ("), said
+    assert said.endswith(f"so close does not count it as a halt; run: knight halt {ENGAGEMENT}, which writes the file "
+                         "again by rename, then close it once nothing runs"), said
+    # The halt name holds what the test swapped in, so it is left out of both lists.
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before
+    assert [p for p in files_under(records.home()) if p != halt] == [p for p in stored_files if p != halt]
+    assert stored_files and not os.path.lexists(audit.closed_path(ENGAGEMENT))
 
 
 def test_a_close_cut_short_finishes_on_the_next_run(two, keys, monkeypatch):
@@ -919,3 +1148,68 @@ def test_a_renewal_racing_a_close_is_refused_in_the_closed_words_and_writes_no_r
     assert cred.revoked_reason.startswith(f"engagement {ENGAGEMENT} was closed at audit chain entry {shut['seq']}")
     after = kinds(ENGAGEMENT)[shut["seq"] + 1:]
     assert after == ["credential_revoke"]
+
+
+def _read_fails_after_the_first(halt: Path, monkeypatch) -> list[int]:
+    """Let the halt file open and give each open of it its first read, then fail that open's next read with EIO (a disk
+    error mid-file). Returns the descriptors of the reads that failed."""
+    real_open, real_read = os.open, os.read
+    reads: dict[int, int] = {}
+    failed: list[int] = []
+
+    def opening(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if os.fspath(path) == os.fspath(halt):
+            reads[fd] = 0
+        return fd
+
+    def reading(fd, n):
+        if fd in reads:
+            reads[fd] += 1
+            if reads[fd] > 1:
+                failed.append(fd)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_read(fd, n)
+
+    monkeypatch.setattr(close.os, "open", opening)
+    monkeypatch.setattr(close.os, "read", reading)
+    return failed
+
+
+def test_close_refuses_a_halt_file_whose_read_fails_after_it_opened(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # A5's mutation rerun at fe0a9c90, survivors close.py 302@c58346fc (the read loop's condition negated: one read
+    # and done) and 305@87a87cd0 (the read error's return deleted, or its `or` made `and`): no test made a read fail
+    # once the halt file had opened, so close counted a halt file it could not read to its end. Failed first on each.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    records.forget()
+    halted(ENGAGEMENT)
+    halt = audit.halt_path(ENGAGEMENT)
+    failed = _read_fails_after_the_first(halt, monkeypatch)
+    before, stored_files = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.home())
+    with pytest.raises(audit.AuditError) as refused:
+        closed(ENGAGEMENT, keys, verified)
+    assert str(refused.value) == (f"the halt file of engagement {ENGAGEMENT} ({halt}) cannot be read "
+                                  f"({os.strerror(errno.EIO)}), so close does not count it as a halt; run: knight "
+                                  f"halt {ENGAGEMENT}, which writes the file again by rename, then close it once nothing "
+                                  "runs")
+    assert len(failed) == 1
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.home()) == stored_files
+    assert stored_files and not os.path.lexists(audit.closed_path(ENGAGEMENT))
+
+
+@pytest.mark.parametrize("shape", ["ordinary", "folder", "read_fails"])
+def test_close_reads_of_the_halt_file_close_their_descriptor(home, idle_daemons, monkeypatch, shape):
+    # Each way out of close._unread closes what it opened (close.py 307@90c10e6b, os.close in its finally): the file
+    # read to its end, a folder that opens but is no ordinary file, and a read that fails. Failed first on 307.
+    halted(ENGAGEMENT)
+    halt = audit.halt_path(ENGAGEMENT)
+    if shape == "folder":
+        halt.unlink()
+        halt.mkdir(mode=0o700)
+    elif shape == "read_fails":
+        _read_fails_after_the_first(halt, monkeypatch)
+    before = len(os.listdir("/dev/fd"))
+    why = close._unread(halt)
+    assert len(os.listdir("/dev/fd")) == before
+    assert why == {"ordinary": None, "folder": "it is no longer an ordinary file", "read_fails": os.strerror(errno.EIO)}[shape]

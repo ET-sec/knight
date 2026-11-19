@@ -1380,3 +1380,60 @@ def test_a_pass_is_charged_for_the_lines_it_skipped(monkeypatch):
     assert taken[:30] == [[name] for name in names]
     assert sum(read) == 30 * 15 and not daemon.to_export
     assert all(eventlog.export_chain(name) == (0, 0, False, 0) for name in names)
+
+
+# --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
+# T9 and T10 of the plan. Each failed first: the restart and withdraw_unsealed_of asked closed_path(...).exists(),
+# which follows a link, so a marker that is a link to nowhere read as an open engagement.
+
+
+def marker_to_nowhere(engagement: str) -> Path:
+    marker = audit.closed_path(engagement)
+    paths.private_dir(marker.parent)
+    os.symlink(marker.parent / "nowhere", marker)
+    assert marker.is_symlink() and not marker.exists()
+    return marker
+
+
+def rows_as_stored(engagement: str) -> list[tuple[str, str, bytes | None]]:
+    reader = queuestore.SqliteQueue(queuestore.queue_path())
+    try:
+        return sorted((r.call_id, r.state, r.payload) for r in reader.rows(engagement))
+    finally:
+        reader.close()
+
+
+def test_a_restart_holds_an_engagement_whose_closed_marker_is_a_link_to_nowhere_halted_and_keeps_every_row(capsys):
+    """The marker alone purges nothing: the verified chain holds no engagement_closed, so every row stays as the dead
+    knightd left it, the leased and started ones as well, and the engagement is held halted with nothing written."""
+    dead_queue(SHUT, ("queued", "leased", "started", "done"))
+    audit.append(SHUT, "note", {"text": "the chain before its close"})
+    marker = marker_to_nowhere(SHUT)
+    chain, rows = audit.chain_path(SHUT).read_bytes(), rows_as_stored(SHUT)
+    daemon = knightd.start()
+    try:
+        assert daemon.holds.reason(SHUT) == "halted"
+    finally:
+        daemon.close()
+    assert rows_as_stored(SHUT) == rows and len(rows) == 4
+    assert audit.chain_path(SHUT).read_bytes() == chain and marker.is_symlink()
+    assert not [line for line in capsys.readouterr().err.splitlines() if SHUT in line and "purged" in line]
+
+
+def test_withdraw_unsealed_of_moves_no_row_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere(monkeypatch):
+    canary = {e: f"plain-{e}-{os.urandom(8).hex()}" for e in OLD}
+    docs = older_queue(canary)
+    marker = marker_to_nowhere("eng-old-shut")
+    commit = commitsvc.CommitService()
+    commit.start()
+    try:
+        asked: list[tuple[Any, ...]] = []
+        real = commit.withdraw
+        monkeypatch.setattr(commit, "withdraw", lambda *args: asked.append(args) or real(*args))
+        assert commit.unsealed()["eng-old-shut"] == [f"{4:032x}"]
+        knightd.withdraw_unsealed_of(commit, "eng-old-shut")
+    finally:
+        commit.stop()
+    assert asked == []
+    assert rows_as_stored("eng-old-shut") == [(f"{4:032x}", "queued", docs[f"{4:032x}"])]
+    assert not audit.chain_path("eng-old-shut").exists() and marker.is_symlink()

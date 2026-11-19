@@ -368,8 +368,10 @@ class Pump:
 
     @staticmethod
     def _halt_on_disk(engagement: str) -> bool:
-        """Whether the engagement's halt file or closed marker is on disk (audit.halted). A halt that cannot be read
-        counts as none here: the record that was not written is then what holds the engagement."""
+        """Whether the engagement's halt file or closed marker is on disk (audit.halted). A halt file or closed marker
+        that cannot be looked at counts as there (audit._there). Any error audit.halted raises counts as none here: an
+        id or a home it refuses, and an OSError from halt_path or closed_path when the halt or audit folder cannot be
+        listed (audit._one_case); the record that was not written then holds the engagement."""
         try:
             return audit.halted(engagement)
         except Exception:  # noqa: BLE001 - `_unwritten` runs under the scheduler's lock and raises nothing

@@ -2260,6 +2260,33 @@ def test_a_halt_file_refuses_new_calls(verified, home, docker, idle_daemons):
 
 
 @needs_opa
+@pytest.mark.parametrize("shape", ["link_to_nowhere", "link_loop"])
+def test_a_halt_file_that_is_a_link_it_cannot_follow_refuses_the_call_and_starts_nothing(verified, home, docker, shape):
+    # A5, T15 of the plan, failed first: audit.halted asked halt_path(...).exists(), which follows a link, so a halt
+    # file that is a link to nowhere or a link loop read as no halt and the call ran.
+    from knight import paths
+
+    # The engagement's evidence key is made first, as any earlier call makes it, so every entry the call writes is seen.
+    keystore.ensure("lab-001", scope=verified[0])
+    before = audit.read("lab-001")
+    assert [e["kind"] for e in before] == ["evidence_key"]
+    halt = audit.halt_path("lab-001")
+    paths.private_dir(halt.parent)
+    os.symlink(halt if shape == "link_loop" else halt.parent / "nowhere", halt)
+    assert halt.is_symlink() and not halt.exists()
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and "engagement halted by kill switch" in result.reasons, result.reasons
+    # Nothing started: no docker command, no guard of either kind, no image read, and no container followed.
+    assert docker.calls == [] and docker.guard_events == [] and docker.sources == []
+    assert docker.inspected == [] and docker.after == []
+    # The chain takes the refusal and nothing else, and the link is left as it was.
+    entries = audit.read("lab-001")
+    assert entries[:1] == before
+    assert [(e["kind"], e["data"]["status"], e["data"]["start_entry"]) for e in entries[1:]] == [("call", "refused", None)]
+    assert halt.is_symlink()
+
+
+@needs_opa
 def test_a_halt_during_the_tool_marks_the_call_halted(verified, home, docker, idle_daemons, monkeypatch):
     from knight import audit
 

@@ -2858,3 +2858,18 @@ def test_plan_key_for_a_closed_chain_without_a_key_gives_the_keystore_refusal_no
                                   "key, and passphrase custody makes one only with the operator there, never inside a "
                                   f"run; run: {records.migrate_command('lab-001')}")
     assert [entry["kind"] for entry in audit.read("lab-001")] == [audit.CLOSED]
+
+
+# --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------
+# T8 of the plan. Failed first: _plan_closed asked closed_path(...).exists(), which follows a link, so with the marker
+# a link to nowhere a recorded plan was read past the closed check.
+
+
+def test_a_plan_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is_refused_as_closed(home, tmp_path, capsys):
+    path = named(tmp_path / "x.plan", records.PLAN, b"{}")
+    marker = audit.closed_path("lab-001")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(marker.parent / "nowhere", marker)
+    records.forget()
+    assert refused_line(capsys, path) == "refuse: engagement lab-001 is closed; its plans cannot be read"
+    assert marker.is_symlink()

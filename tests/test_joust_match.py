@@ -1306,6 +1306,47 @@ def test_a_closed_engagement_takes_no_pull_entry(step):
         assert audit.read_text("lab-001") == held and audit.entries("lab-001")[-1]["seq"] == shut["seq"]
 
 
+def marked() -> str:
+    """The closed marker of lab-001 written alone, with no engagement_closed entry in its chain, and the words the
+    chain refuses an entry in then (audit.marker_refusal)."""
+    marker = audit.closed_path("lab-001")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("")
+    assert audit.closed_entry(audit.entries("lab-001")) is None
+    return (f"engagement lab-001 is closed ({marker}): it takes no call, no claim and no new key, whatever its audit "
+            "chain holds; reopening it needs a new engagement id")
+
+
+@needs_opa
+def test_an_engagement_with_a_closed_marker_alone_takes_no_verdict(step):
+    # A5: audit.not_closed refuses on the closed marker as well as on the engagement_closed entry. The marker alone:
+    # the verdict is refused in the marker's words and the chain is left byte for byte as it was. Failed first with
+    # the check taken out of write's append.
+    verdict = joust.judge(step, [], "Warning")
+    pull = pulled()
+    words = marked()
+    held = audit.read_text("lab-001")
+    with pytest.raises(audit.AuditError) as refused:
+        joust.write("lab-001", [verdict], pull)
+    assert str(refused.value) == words
+    assert audit.read_text("lab-001") == held
+
+
+@needs_opa
+def test_an_engagement_with_a_closed_marker_alone_takes_no_pull_entry(step):
+    # A5, as above, for the pull entry: with the marker alone, a file that would judge no step and one that would
+    # write a verdict are each refused in the marker's words before any pull entry, and the chain is left byte for
+    # byte as it was. Failed first with the check taken out of record_pull's append.
+    words = marked()
+    held = audit.read_text("lab-001")
+    far = {"cip": "192.0.2.10", "sip": "192.0.2.20"}
+    for seen in (alerts(line(inside(step), "Critical", **far), *edges(step)), alerts(line(inside(step), "Critical"), *edges(step))):
+        with pytest.raises(audit.AuditError) as refused:
+            joust.ingest("lab-001", seen, "Warning", "a" * 64, SCOPE_SHA256)
+        assert str(refused.value) == words
+        assert audit.read_text("lab-001") == held
+
+
 @needs_opa
 def test_a_pull_entry_is_refused_for_a_threshold_a_hash_or_alerts_out_of_shape_and_nothing_is_written(step):
     # The mutation run of the fix round: `ingest` and the command line check each of these before `record_pull` is
