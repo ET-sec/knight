@@ -76,7 +76,7 @@ MITRE ATT&CK (Adversarial Tactics, Techniques, and Common Knowledge) is a public
 - **Techniques** are how a goal is achieved, each with an id such as T1078 (Valid Accounts).
 - **Sub-techniques** are more specific variants, such as T1078.004 (Cloud Accounts).
 
-The Enterprise matrix has 15 tactics as of ATT&CK v19 (April 2026), which split the older Defense Evasion tactic into Stealth and Defense Impairment:
+The Enterprise matrix has 15 tactics as of ATT&CK v19 (April 2026), which split TA0005 into Stealth (formerly Defense Evasion) and the new TA0112 Defense Impairment:
 
 | Id | Tactic | The attacker is trying to |
 |----|--------|--------------------------|
@@ -162,7 +162,7 @@ After the fixes, a **retest** confirms each finding is closed with fresh evidenc
 - Penetration Testing Execution Standard (PTES): http://www.pentest-standard.org/
 - Open Worldwide Application Security Project (OWASP) Web Security Testing Guide: https://owasp.org/www-project-web-security-testing-guide/
 - MITRE ATT&CK, Enterprise tactics: https://attack.mitre.org/tactics/enterprise/
-- MITRE ATT&CK, April 2026 update (v19, Defense Evasion split into Stealth and Defense Impairment): https://attack.mitre.org/resources/updates/updates-april-2026/
+- MITRE ATT&CK, April 2026 update (v19), with TA0005 Stealth (formerly Defense Evasion) and the new TA0112 Defense Impairment: https://attack.mitre.org/resources/updates/updates-april-2026/
 - MITRE ATT&CK Navigator: https://mitre-attack.github.io/attack-navigator/
 - MITRE ATLAS: https://atlas.mitre.org/
 - Lockheed Martin, The Cyber Kill Chain: https://www.lockheedmartin.com/en-us/capabilities/cyber/cyber-kill-chain.html
