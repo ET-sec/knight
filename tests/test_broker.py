@@ -1560,7 +1560,7 @@ def test_the_broker_image_runs_no_shell_and_as_its_own_user():
     assert lines[0] == osint_from and re.fullmatch(
         r"FROM python:\S+@sha256:[0-9a-f]{64}", lines[0]
     )
-    assert "python -m compileall" in text
+    assert 'python -m compileall -q "$std"' in text
     for shell in (
         "/usr/bin/sh",
         "/usr/bin/bash",
@@ -1571,7 +1571,8 @@ def test_the_broker_image_runs_no_shell_and_as_its_own_user():
         "/bin/dash",
     ):
         assert shell in text
-    assert "/usr/local/bin/pip*" in text and "site-packages/pip " in text
+    assert "/usr/local/bin/pip*" in text and '"$pure/pip"' in text and '"$std/ensurepip"' in text
+    assert "sys.exit('pip remains in the image: '" in text
     assert "COPY --chmod=0555 serve.py /opt/knight/serve.py" in lines
     assert lines[-2:] == ["USER 65533:65533", 'ENTRYPOINT ["/opt/knight/serve.py"]']
     # A user no tool image uses, so a later guard rule can tell the broker from the tool.

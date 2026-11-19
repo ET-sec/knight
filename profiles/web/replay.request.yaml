@@ -4,7 +4,7 @@
 # Field reference: docs/tools/web.md.
 #
 # Built by Knight from replay/ (replay.py, standard library only, base image
-# by digest, pip and every shell removed). The tool connects only to
+# by digest, pip, ensurepip and every shell removed). The tool connects only to
 # {resolved_ip}, the address the gate approved, and the egress guard opens
 # that address on the one port the call names. It sends a fixed header list
 # (Host, User-Agent: knight-replay (authorized security test), Accept,

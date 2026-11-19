@@ -286,6 +286,7 @@ jobs:
           tests/test_broker.py
           tests/test_callback.py
           tests/test_check_images_arch.py
+          tests/test_check_python_cleanup.py
           tests/test_check_quickstart.py
           tests/test_check_repo_attack.py
           tests/test_check_repo_authorization.py

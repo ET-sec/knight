@@ -5901,6 +5901,152 @@ def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
     errors.extend(pins.dependabot_gaps(source))
 
 
+
+# The guard each Python image runs after removing pip and ensurepip and before the shells go, word for word in each one
+# (broker, crawler, lab/counter, lab/lure, osint and replay). It exits non-zero, naming what it found, while the
+# interpreter can still find pip or ensurepip, a pip command is left in /usr/local/bin, or a pip wheel or a pip
+# dist-info folder is left anywhere in the image's filesystem, / itself included, as the live probe walks it (ensurepip
+# bundles a wheel; a dist-info left alone makes importlib.metadata report pip installed), so a cleanup whose paths miss
+# fails the build.
+PIP_GUARD = (
+    """python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)]"""
+    """ + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys')"""
+    """ for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info')))"""
+    """ or (d == '/usr/local/bin' and f.startswith('pip')));"""
+    """ sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)\""""
+)
+# The whole cleanup each Python image runs, word for word, from reading the paths to removing the last shell: one with
+# compileall for the four images that compile the standard library (broker, crawler, osint, replay) and one without for
+# the lab's two. Any other shape of that RUN, such as a note after a continued line's `#`, or `exit 0 &&`, `set -n &&`
+# or `exec true &&` before the guard, fails tests/test_check_python_cleanup.py.
+_PATHS = ("""std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" """
+          """&& pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" """)
+_REMOVE = ("""rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && """ + PIP_GUARD
+           + " && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash")
+PYTHON_CLEANUP = _PATHS + "&& " + _REMOVE
+PYTHON_CLEANUP_COMPILED = _PATHS + """&& python -m compileall -q "$std" && """ + _REMOVE
+# A Python library path written by hand, such as /usr/local/lib/python3.12.
+PYTHON_LIB = re.compile(r"/usr/local/lib/python(\d+\.\d+)(?![\d.])")
+# The tag of a Python image names its minor first: 3.12-slim-trixie, 3.12.16, 3.12.
+PYTHON_TAG = re.compile(r"(\d+\.\d+)(?![\d])")
+# What may follow the guard in its RUN without discarding its exit status: nothing, or more commands joined by &&.
+DISCARDS = re.compile(r"[;|]|(?<!&)&(?!&)")
+
+
+def _python_minor(ref: str) -> str:
+    """The minor version the Python image `ref` names ("3.12" for python:3.12-slim-trixie), "?" for one whose tag names
+    none (python:3-slim, python:slim, python@sha256:...), or "" for an image that is not Python. An image is a Python
+    one when its repository's last part is `python`: Docker's official image under any registry or mirror."""
+    _, repository, tag, _ = pins.parse_image(ref)
+    if PurePosixPath(repository).name != "python":
+        return ""
+    m = PYTHON_TAG.match(tag)
+    return m.group(1) if m else "?"
+
+
+def _docker_instructions(text: str) -> Iterator[tuple[int, str]]:
+    """(line number, instruction) as Docker's parser reads them: continuation lines joined, and comment and empty lines
+    dropped inside a continued instruction too, so a guard written on a comment line is not one that runs."""
+    buf, start = "", 0
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not buf:
+            start = n
+        if line.endswith("\\"):
+            buf += line[:-1] + " "
+            continue
+        yield start, buf + line
+        buf = ""
+    if buf:
+        yield start, buf
+
+
+def _runs_guard(inst: str) -> bool:
+    """Whether the RUN `inst` runs PIP_GUARD so that its exit status fails the build: in the shell form, joined by && to
+    whatever comes before it and after it, with no ;, | or lone & after it to discard the status."""
+    i = inst.find(PIP_GUARD)
+    if i < 0:
+        return False
+    before, after = inst[:i].rstrip(), inst[i + len(PIP_GUARD):].strip()
+    if not (before.endswith("&&") or before.upper() == "RUN"):
+        return False
+    return not after or (after.startswith("&&") and not DISCARDS.search(after))
+
+
+def _carries_python(path: str) -> bool:
+    """Whether a COPY source path from a Python stage or image can bring its interpreter, pip or ensurepip along: the
+    root, /usr, or anything under /usr/local, where the official image keeps all three."""
+    path = posixpath.normpath("/" + path.strip("\"'").lstrip("/"))
+    return path in ("/", "/usr") or path == "/usr/local" or path.startswith("/usr/local/")
+
+
+def check_python_cleanup(errors: list[str], tree: facts.Tree | None = None, guarded_images: list[str] | None = None) -> None:
+    """In every stage built on a Python image, no RUN names a /usr/local/lib/pythonX.Y path by hand and no line names one
+    on another minor than the base's; and an image whose last stage is built on Python, or copies /, /usr or a path
+    under /usr/local from a Python stage or image, runs PIP_GUARD there, joined by &&, after its last RUN, ADD or COPY --from.
+
+    `rm -rf` of a path that does not exist exits 0, and so does `python -m compileall -q` of one, so one grouped
+    update by dependabot (a 3.15 base under cleanups written for python3.12) built green with pip and ensurepip in all
+    six Python images. A path on the base's own minor is refused too, since the next base move would leave
+    it behind; the cleanup reads its paths from sysconfig instead.
+
+    `guarded_images`, when given, gets each build file whose image needs the guard, so a test can hold the hand-written
+    list of Python images the per-image and live tests cover equal to what this check finds."""
+    source = tree or facts.Tree(ROOT)
+    for _, rel in pins.build_files(source):
+        global_args: dict[str, str | None] = {}
+        stage_args: dict[str, str | None] | None = None
+        stages: dict[str, tuple[str, bool]] = {}  # a stage's name or number to (its Python minor or "", guarded)
+        names: list[str] = []  # the current stage's number and name
+        minor, needs, guarded, count, start = "", False, False, 0, 0
+        for n, inst in _docker_instructions(source.path(rel).read_text(encoding="utf-8")):
+            words = inst.split()
+            verb = words[0].upper()
+            if verb == "ARG":
+                pins._arg_defaults(words[1:], global_args if stage_args is None else stage_args,
+                                   {} if stage_args is None else global_args)
+                continue
+            if verb == "FROM":
+                for name in names:
+                    stages[name] = (minor, guarded)
+                rest = [w for w in words[1:] if not w.startswith("--")]
+                ref = pins._resolve(rest[0], global_args) if rest else ""
+                minor, guarded = stages.get(ref.lower()) or (_python_minor(ref), False)
+                needs, names, start, stage_args = bool(minor), [str(count)], n, {}
+                count += 1
+                if len(rest) >= 3 and rest[1].upper() == "AS":
+                    names.append(rest[2].lower())
+                continue
+            if verb == "RUN":
+                guarded = _runs_guard(inst)
+            elif verb == "ADD":
+                guarded = False
+            elif verb == "COPY":
+                for src in pins._from_option(words[1:]):
+                    guarded = False
+                    copied = stages.get(src.lower())
+                    python = copied[0] if copied else _python_minor(pins._resolve(src, stage_args or {}))
+                    needs = needs or bool(python and any(_carries_python(w) for w in words[1:-1] if not w.startswith("--")))
+            if not minor:
+                continue
+            for path, named in dict.fromkeys((m.group(0), m.group(1)) for m in PYTHON_LIB.finditer(inst)):  # once each per line
+                if minor != "?" and named != minor:
+                    errors.append(f"{rel}:{n}: {path} under a python:{minor} base is a path this image does not have; "
+                                  "rm -rf and compileall of a missing path both exit 0, so a cleanup aimed there removes "
+                                  "neither pip nor ensurepip; read the path from sysconfig (stdlib, purelib)")
+                elif verb == "RUN":
+                    errors.append(f"{rel}:{n}: {path} names the standard library by its version; read it from "
+                                  "sysconfig (stdlib, purelib), so a base move cannot leave the cleanup behind")
+        if needs and guarded_images is not None:
+            guarded_images.append(rel)
+        if needs and not guarded:
+            base = ("is built on " + (f"python:{minor}" if minor != "?" else "a Python image whose tag names no minor")
+                    if minor else "copies from a Python stage or image")
+            errors.append(f"{rel}:{start}: the last stage {base} and does not run PIP_GUARD (scripts/check_repo.py), "
+                          "joined by &&, after its last RUN, ADD or COPY --from, so pip or ensurepip left in it builds green")
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -5990,6 +6136,7 @@ def run(args: argparse.Namespace) -> int:
     check_joust_blind(errors)
     check_quality_gates(errors)
     check_pins(errors)
+    check_python_cleanup(errors)
     check_sensors(errors)
     check_data_map(errors)
     for w in warnings:

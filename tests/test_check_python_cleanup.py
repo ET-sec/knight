@@ -1,0 +1,244 @@
+"""scripts/check_repo.py check_python_cleanup: every stage built on the official Python image reads its library paths from
+sysconfig, and the image's last stage, when it is one, runs PIP_GUARD.
+
+Each fixture under tests/fixtures/dockerfiles/python-cleanup/ is planted alone in a fresh repository as img/Dockerfile.
+`mismatch` is the update that broke it in small, a 3.15 base under a cleanup that still names python3.12: rm -rf and
+compileall of a missing path both exit 0, so the image built green with pip and ensurepip in it."""
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import gitrepo
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURES = REPO / "tests" / "fixtures" / "dockerfiles" / "python-cleanup"
+
+
+def load():
+    sys.path.insert(0, str(REPO / "scripts"))
+    try:
+        spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(REPO / "scripts"))
+    return mod
+
+
+@pytest.fixture(scope="module")
+def check_repo():
+    return load()
+
+
+def planted(tmp_path, monkeypatch, check_repo, name, folder="img"):
+    """The errors check_python_cleanup gives for a repository that holds only the fixture `name`, at folder/Dockerfile."""
+    root = gitrepo.init(tmp_path / "repo")
+    (root / folder).mkdir(parents=True)
+    (root / folder / "Dockerfile").write_text((FIXTURES / name / "Dockerfile").read_text())
+    gitrepo.stage(root, f"{folder}/Dockerfile")
+    monkeypatch.setattr(check_repo, "ROOT", root)
+    errors: list[str] = []
+    check_repo.check_python_cleanup(errors)
+    return errors
+
+
+MISSING = ("is a path this image does not have; rm -rf and compileall of a missing path both exit 0, so a cleanup "
+           "aimed there removes neither pip nor ensurepip; read the path from sysconfig (stdlib, purelib)")
+BY_HAND = ("names the standard library by its version; read it from sysconfig (stdlib, purelib), so a base move "
+           "cannot leave the cleanup behind")
+UNGUARDED = ("and does not run PIP_GUARD (scripts/check_repo.py), joined by &&, after its last RUN, ADD or COPY --from, "
+             "so pip or ensurepip left in it builds green")
+
+
+def test_a_cleanup_on_another_minor_than_its_base_is_refused(tmp_path, monkeypatch, check_repo):
+    # Failed before its check: check_repo had no check_python_cleanup, and that update's shape passed every check.
+    assert planted(tmp_path, monkeypatch, check_repo, "mismatch") == [
+        f"img/Dockerfile:4: /usr/local/lib/python3.12 under a python:3.15 base {MISSING}"]
+
+
+def test_a_cleanup_on_its_own_minor_written_by_hand_is_refused(tmp_path, monkeypatch, check_repo):
+    # Failed before its check: main's six Python images all had this shape.
+    assert planted(tmp_path, monkeypatch, check_repo, "literal-same") == [
+        f"img/Dockerfile:4: /usr/local/lib/python3.12 {BY_HAND}"]
+
+
+def test_a_python_image_without_the_guard_is_refused(tmp_path, monkeypatch, check_repo):
+    # Failed before its check. The paths come from sysconfig, so only the missing guard is named.
+    assert planted(tmp_path, monkeypatch, check_repo, "no-guard") == [
+        f"img/Dockerfile:2: the last stage is built on python:3.12 {UNGUARDED}"]
+
+
+def test_a_guard_that_no_longer_checks_ensurepip_is_not_the_guard(tmp_path, monkeypatch, check_repo):
+    # A check that matched only the guard's message passed this.
+    assert planted(tmp_path, monkeypatch, check_repo, "altered-guard") == [
+        f"img/Dockerfile:3: the last stage is built on python:3.12 {UNGUARDED}"]
+
+
+def test_a_python_base_whose_tag_names_no_minor_is_still_held_to_the_guard(tmp_path, monkeypatch, check_repo):
+    # Python:3-slim was read as no Python image, and passed.
+    assert planted(tmp_path, monkeypatch, check_repo, "no-minor-tag") == [
+        f"img/Dockerfile:2: the last stage is built on a Python image whose tag names no minor {UNGUARDED}"]
+
+
+def test_the_sysconfig_cleanup_with_the_guard_passes(tmp_path, monkeypatch, check_repo):
+    assert planted(tmp_path, monkeypatch, check_repo, "sysconfig") == []
+
+
+def test_a_builder_stage_is_checked_through_its_arg_and_its_name_and_asks_no_guard(tmp_path, monkeypatch, check_repo):
+    # The 3.15 path sits in a stage built from a named stage, itself built from the base build argument; the last stage
+    # is Alpine and copies one file, so no guard is asked of it.
+    assert planted(tmp_path, monkeypatch, check_repo, "builder-stage") == [
+        f"img/Dockerfile:7: /usr/local/lib/python3.15 under a python:3.12 base {MISSING}"]
+
+
+@pytest.mark.parametrize("folder", ["tests/live/images/x", "tests/fixtures/x"])
+def test_a_dockerfile_under_tests_is_not_an_image_the_check_reads(tmp_path, monkeypatch, check_repo, folder):
+    # The live fixtures pip-left and pip-kept break the rule on purpose; pins.build_files skips tests/, as for pins.
+    assert planted(tmp_path, monkeypatch, check_repo, "mismatch", folder) == []
+
+
+@pytest.mark.parametrize("ref, minor", [
+    ("python:3.12-slim-trixie@sha256:" + "a" * 64, "3.12"),
+    ("docker.io/library/python:3.15", "3.15"),
+    ("python:3.12.16", "3.12"),
+    ("public.ecr.aws/docker/library/python:3.12-slim-trixie", "3.12"),
+    ("python:3-slim-trixie", "?"),
+    ("python:slim", "?"),
+    ("python@sha256:" + "a" * 64, "?"),
+    ("library/pythonista:3.12", ""),
+    ("alpine:3.24.4", ""),
+])
+def test_only_the_official_python_image_names_a_minor(check_repo, ref, minor):
+    assert check_repo._python_minor(ref) == minor
+
+
+D312 = "python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"
+ALPINE = "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+
+
+def written(tmp_path, monkeypatch, check_repo, text):
+    """The errors check_python_cleanup gives for a repository whose one Dockerfile, img/Dockerfile, is `text`."""
+    root = gitrepo.init(tmp_path / "repo")
+    (root / "img").mkdir()
+    (root / "img" / "Dockerfile").write_text(text.replace("GUARD", check_repo.PIP_GUARD))
+    gitrepo.stage(root, "img/Dockerfile")
+    monkeypatch.setattr(check_repo, "ROOT", root)
+    errors: list[str] = []
+    check_repo.check_python_cleanup(errors)
+    return errors
+
+
+# The guard's text in a RUN counted however its exit status was used.
+@pytest.mark.parametrize("run", [
+    "RUN rm -rf x ; GUARD ; rm -f /bin/sh",
+    "RUN rm -rf x && GUARD || true",
+    "RUN rm -rf x && GUARD | cat",
+    "RUN rm -rf x && GUARD & rm -f /bin/sh",
+    "RUN rm -rf x || GUARD",
+    "RUN rm -rf x \\\n# && GUARD \\\n    && rm -f /bin/sh",
+    'RUN ["/bin/sh", "-c", "GUARD"]',
+])
+def test_a_guard_whose_exit_status_cannot_fail_the_build_is_not_counted(tmp_path, monkeypatch, check_repo, run):
+    assert written(tmp_path, monkeypatch, check_repo, f"FROM {D312}\n{run}\n") == [
+        f"img/Dockerfile:1: the last stage is built on python:3.12 {UNGUARDED}"]
+
+
+@pytest.mark.parametrize("run", ["RUN GUARD", "RUN rm -rf x && GUARD", "RUN rm -rf x && GUARD && rm -f /bin/sh",
+                                 "RUN rm -rf x \\\n    && GUARD \\\n    && rm -f /bin/sh"])
+def test_a_guard_joined_by_and_is_counted(tmp_path, monkeypatch, check_repo, run):
+    assert written(tmp_path, monkeypatch, check_repo, f"FROM {D312}\n{run}\n") == []
+
+
+# Files added after the guard, or a Python copied into another base.
+@pytest.mark.parametrize("text, line, base", [
+    (f"FROM {D312} AS b\nFROM {D312}\nRUN GUARD\nCOPY --from=b /usr/local /usr/local\n", 2, "is built on python:3.12"),
+    (f"FROM {D312}\nRUN GUARD\nRUN pip --version\n", 1, "is built on python:3.12"),
+    (f"FROM {D312}\nRUN GUARD\nADD x.tar /opt\n", 1, "is built on python:3.12"),
+    (f"FROM {D312} AS py\nFROM {ALPINE}\nCOPY --from=py /usr/local /usr/local\n", 2, "copies from a Python stage or image"),
+    (f"FROM {D312}\nFROM {ALPINE}\nCOPY --from=0 /usr/local /usr/local\n", 2, "copies from a Python stage or image"),
+    (f"FROM {ALPINE}\nCOPY --from={D312} /usr/local /usr/local\n", 1, "copies from a Python stage or image"),
+    (f"FROM {D312} AS py\nFROM {ALPINE}\nCOPY --from=py / /\n", 2, "copies from a Python stage or image"),
+    (f"FROM {D312} AS py\nFROM {ALPINE}\nCOPY --from=py /opt/x /usr/local/lib/python3.12/ /usr/local/\n", 2,
+     "copies from a Python stage or image"),
+    # A guard in an earlier stage is not the last stage's.
+    (f"FROM {D312} AS b\nRUN GUARD\nFROM {D312}\nRUN pip install x\n", 3, "is built on python:3.12"),
+])
+def test_files_added_after_the_guard_or_a_python_copied_into_another_base_need_the_guard_again(
+        tmp_path, monkeypatch, check_repo, text, line, base):
+    assert written(tmp_path, monkeypatch, check_repo, text) == [f"img/Dockerfile:{line}: the last stage {base} {UNGUARDED}"]
+
+
+def test_one_built_file_copied_out_of_a_python_builder_asks_no_guard(tmp_path, monkeypatch, check_repo):
+    text = f"FROM {D312} AS py\nFROM {ALPINE}\nCOPY --from=py /opt/app/report.txt /usr/share/report.txt\n"
+    assert written(tmp_path, monkeypatch, check_repo, text) == []
+
+
+def test_a_copy_from_the_build_context_after_the_guard_keeps_it(tmp_path, monkeypatch, check_repo):
+    # The six images copy their one script after the guard, as here.
+    assert written(tmp_path, monkeypatch, check_repo, f"FROM {D312}\nRUN GUARD\nCOPY --chmod=0555 serve.py /opt/x\n") == []
+
+
+def test_a_stage_built_from_a_guarded_stage_keeps_its_guard(tmp_path, monkeypatch, check_repo):
+    # This clean image was refused.
+    text = f"FROM {D312} AS Base\nRUN GUARD\nFROM base\nCOPY a /a\nUSER 65534:65534\n"
+    assert written(tmp_path, monkeypatch, check_repo, text) == []
+
+
+# The choices no mutant could tell apart.
+@pytest.mark.parametrize("text, expected", [
+    (f"FROM {D312}\nCOPY x /usr/local/lib/python3.12/site-packages/x\nRUN GUARD\n", []),
+    (f"FROM --platform=linux/amd64 {D312}\nRUN rm -rf /usr/local/lib/python3.15/x && GUARD\n",
+     [f"img/Dockerfile:2: /usr/local/lib/python3.15 under a python:3.12 base {MISSING}"]),
+    ("FROM python:3-slim\nRUN rm -rf /usr/local/lib/python3.12/x && GUARD\n",
+     [f"img/Dockerfile:2: /usr/local/lib/python3.12 {BY_HAND}"]),
+    (f"FROM {D312} AS Py\nFROM PY\nRUN rm -rf /usr/local/lib/python3.15/x && GUARD\n",
+     [f"img/Dockerfile:3: /usr/local/lib/python3.15 under a python:3.12 base {MISSING}"]),
+])
+def test_paths_platforms_and_stage_names(tmp_path, monkeypatch, check_repo, text, expected):
+    assert written(tmp_path, monkeypatch, check_repo, text) == expected
+
+
+def test_the_repository_passes(check_repo, monkeypatch):
+    monkeypatch.setattr(check_repo, "ROOT", REPO)
+    errors: list[str] = []
+    check_repo.check_python_cleanup(errors)
+    assert errors == []
+
+
+PYTHON_IMAGES = ("broker", "crawler", "lab/counter", "lab/lure", "osint", "replay")
+
+
+def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
+    # PYTHON_IMAGES is written by hand here and in tests/test_tools.py's live probe, so a
+    # seventh Python image would meet only the repository check. Held equal to what the check finds, it cannot be missed.
+    monkeypatch.setattr(check_repo, "ROOT", REPO)
+    found: list[str] = []
+    check_repo.check_python_cleanup([], guarded_images=found)
+    assert sorted(found) == sorted(f"{folder}/Dockerfile" for folder in PYTHON_IMAGES)
+
+
+# What runs before the cleanup in each image's one cleanup RUN: nothing, or the crawler's install joined by &&.
+BEFORE = {"crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && "}
+COMPILED = {"broker", "crawler", "osint", "replay"}
+
+
+@pytest.mark.parametrize("folder", PYTHON_IMAGES)
+def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder):
+    # The check counted a guard the shell never runs, after a `#` on a continued line, or
+    # after `exit 0 &&`, `set -n &&` or `exec true &&`. So each image's cleanup RUN, read as Docker reads it, is one
+    # allowed text whole: PYTHON_CLEANUP_COMPILED where the standard library is compiled, PYTHON_CLEANUP for the lab.
+    text = (REPO / folder / "Dockerfile").read_text()
+    runs = [inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst]
+    assert len(runs) == 1, folder
+    cleanup = check_repo.PYTHON_CLEANUP_COMPILED if folder in COMPILED else check_repo.PYTHON_CLEANUP
+    assert " ".join(runs[0].split()) == "RUN " + BEFORE.get(folder, "") + cleanup, folder
+
+
+@pytest.mark.parametrize("before", ["echo x # ", "exit 0 && ", "set -n && ", "exec true && ", "true ; "])
+def test_a_cleanup_run_with_anything_put_before_the_guard_is_not_the_allowed_text(check_repo, before):
+    # Each shape that was tried, planted in broker's own cleanup, in front of the guard: none equals the allowed text.
+    text = (REPO / "broker" / "Dockerfile").read_text().replace(check_repo.PIP_GUARD, before + check_repo.PIP_GUARD)
+    run = next(inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst)
+    assert " ".join(run.split()) != "RUN " + check_repo.PYTHON_CLEANUP_COMPILED

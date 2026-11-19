@@ -19,6 +19,7 @@ import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from knight import binding, cli, daemons, images, parse, profile, run, tools
+import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
@@ -420,20 +421,121 @@ def test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder(verified, home):
 
 
 def test_the_crawler_image_has_no_shell_and_no_pip():
+    # The paths come from sysconfig, ensurepip goes too, and the guard (check_repo.PIP_GUARD, held in every
+    # Python image by check_python_cleanup) fails the build if pip or ensurepip is left.
     text = (ROOT / "crawler" / "Dockerfile").read_text()
-    for gone in ("/usr/bin/sh", "/usr/bin/bash", "/usr/bin/dash", "site-packages/pip ", "/usr/local/bin/pip*"):
+    for gone in ("/usr/bin/sh", "/usr/bin/bash", "/usr/bin/dash", '"$pure/pip"', '"$std/ensurepip"', "/usr/local/bin/pip*",
+                 "sys.exit('pip remains in the image: '"):
         assert gone in text
 
 
+# Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
+# probe's own imports write no bytecode: what the six Python images must not hold. The whole filesystem is
+# walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
+PROBE = (
+    "import glob, importlib.util, json, os\n"
+    "shells = [p for p in ('/bin/sh', '/usr/bin/sh', '/usr/bin/bash', '/usr/bin/dash', '/usr/bin/rbash', '/bin/bash',"
+    " '/bin/dash') if os.path.exists(p)]\n"
+    "wheels, infos = [], []\n"
+    "for top, dirs, files in os.walk('/'):\n"
+    "    if top == '/':\n"
+    "        dirs[:] = [d for d in dirs if d not in ('proc', 'sys', 'dev')]\n"
+    "    wheels += [os.path.join(top, f) for f in files if f.startswith('pip-') and f.endswith('.whl')]\n"
+    "    infos += [os.path.join(top, d) for d in dirs if d.startswith('pip-') and d.endswith('.dist-info')]\n"
+    "print(json.dumps({'shells': shells, 'pip': importlib.util.find_spec('pip') is not None,"
+    " 'ensurepip': importlib.util.find_spec('ensurepip') is not None, 'commands': sorted(glob.glob('/usr/local/bin/pip*')),"
+    " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
+)
+CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
+# The six Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
+# The images whose cleanup compiles the standard library first (the lab's two do not).
+COMPILED = {"broker", "crawler", "osint", "replay"}
+
+
+def probed(tag: str) -> dict:
+    out = livelab.docker("run", "--rm", "--network", "none", "--user", "0:0", "--entrypoint", "/usr/local/bin/python", tag,
+                         "-B", "-c", PROBE)
+    assert out.returncode == 0, out.stderr[-1500:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def python_image(name: str) -> str:
+    """The tag of one of the six Python images, built as it is built for real: the crawler as the debut install's
+    image (images.ensure), Knight's own three by images.ready, and the lab's two by the lab's compose file, as the lab
+    job builds them (Q-B), under compose's own tags."""
+    if name == "crawler":
+        return images.ensure("crawler", daemon=daemons.lanes())
+    if name in ("broker", "osint", "replay"):
+        return images.ready(name, daemon=daemons.lanes())
+    from knight import lab
+    service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash"))
+    assert built.returncode == 0, built.stderr[-1500:]
+    return tag
+
+
 @live
-def test_the_built_crawler_image_has_no_shell_and_no_pip():
-    tag = images.ensure("crawler", daemon=daemons.lanes())
-    probe = livelab.docker(
-        "run", "--rm", "--entrypoint", "/usr/local/bin/python", tag, "-c",
-        "import importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/bash','/usr/bin/dash') if os.path.exists(p)], importlib.util.find_spec('pip'))",
-    )
-    assert probe.returncode == 0, probe.stderr
-    assert probe.stdout.strip() == "[] None"
+@pytest.mark.parametrize("name", PYTHON_IMAGES)
+def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(name):
+    # Failed before its change: ensurepip and its bundled pip-25.0.1 wheel were left in every image.
+    found = probed(python_image(name))
+    assert {k: found[k] for k in CLEAN} == CLEAN, (name, found)
+    # Both ways, so the lab's two (no compileall, PYTHONDONTWRITEBYTECODE=1) show the probe can say False.
+    assert found["compiled"] is (name in COMPILED), (name, found["compiled"])
+
+
+def built(folder: Path, tmp_path: Path, drop: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
+    """Build a copy of the live fixture `folder` (less any line holding `drop`) on the lanes daemon: the build and its tag."""
+    copy = tmp_path / folder.name
+    copy.mkdir()
+    text = (folder / "Dockerfile").read_text()
+    if drop:
+        lines = text.splitlines(keepends=True)
+        assert sum(drop in line for line in lines) == 1
+        text = "".join(line for line in lines if drop not in line)
+    (copy / "Dockerfile").write_text(text)
+    tag = f"knight-test-{folder.name}:{secrets.token_hex(6)}"
+    return livelab.docker("build", "--progress", "plain", "-t", tag, str(copy), timeout=600), tag
+
+
+PIP_LEFT = ROOT / "tests" / "live" / "images" / "pip-left"
+
+
+@live
+def test_a_cleanup_that_misses_fails_the_build_at_the_guard(tmp_path):
+    # The fixture's cleanup is aimed at python3.15 on a 3.12 base, as a grouped update once left six images.
+    out, tag = built(PIP_LEFT, tmp_path)
+    livelab.docker("rmi", "--force", tag)
+    assert out.returncode != 0, "the build passed with pip left in the image"
+    assert "pip remains in the image: pip, ensurepip, /usr/local/lib/python3.12/ensurepip/_bundled/pip-" in out.stdout + out.stderr, (out.stdout + out.stderr)[-2000:]
+
+
+@live
+def test_the_same_cleanup_without_the_guard_builds_green(tmp_path):
+    # So the guard line is what fails the build above: dropped, the cleanup that misses builds as it did then.
+    from test_check_python_cleanup import load
+    out, tag = built(PIP_LEFT, tmp_path, drop=load().PIP_GUARD)
+    try:
+        assert out.returncode == 0, (out.stdout + out.stderr)[-2000:]
+        assert probed(tag)["pip"] is True
+    finally:
+        livelab.docker("rmi", "--force", tag)
+
+
+@live
+def test_the_probe_sees_pip_ensurepip_its_wheel_and_a_shell_in_an_image_that_keeps_them(tmp_path):
+    out, tag = built(ROOT / "tests" / "live" / "images" / "pip-kept", tmp_path)
+    try:
+        assert out.returncode == 0, (out.stdout + out.stderr)[-2000:]
+        found = probed(tag)
+    finally:
+        livelab.docker("rmi", "--force", tag)
+    assert found["pip"] and found["ensurepip"] and found["commands"] and found["shells"] and found["infos"], found
+    assert any(w.endswith(".whl") and "/ensurepip/_bundled/pip-" in w for w in found["wheels"]), found
+    # Under /root, mode 700 in the base: the probe walks as root, so a wheel there is seen.
+    assert "/root/.cache/pip-0-py3-none-any.whl" in found["wheels"], found
+    assert found["compiled"] is False, found
 
 
 # --- the installed crawler image with no network: a crawl that reaches nothing exits 4 ----------------------------

@@ -8,8 +8,11 @@ label `knight.src`, which Knight checks before it reuses a local image. Knight
 refuses to build this folder while it holds `__pycache__`, `.dockerignore` or a
 symbolic link, so delete cached bytecode first.
 
-After the install the Dockerfile removes pip (the command and the package) and
-every shell (`sh`, `bash`, `dash`, `rbash`). `scrapling[fetchers]` brings the
+After the install the Dockerfile removes pip (the command and the package),
+ensurepip with the pip wheel it bundles, and every shell (`sh`, `bash`, `dash`,
+`rbash`), reading the library paths from Python's sysconfig. The build fails if
+Python can still find pip or ensurepip, a pip command is left in /usr/local/bin,
+or a pip wheel or a pip dist-info folder is left anywhere in the image. `scrapling[fetchers]` brings the
 playwright and patchright Python packages and their Node.js drivers, but no
 browser binaries are installed.
 
