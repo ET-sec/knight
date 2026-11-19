@@ -18,7 +18,7 @@
 # build of each package in a release branch, so when a fix lands the old
 # version disappears, this build fails loudly, and the pin is raised by hand
 # (docs/tools/scout.md, "Built images and their pins").
-FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS build
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
       openssl-dev=3.5.9-r1 libssh2-dev=1.11.1-r4 zlib-dev=1.4-r0
 COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
@@ -71,13 +71,13 @@ RUN allowed='' \
 # (src/knight/images.py, stage_wrapper) and its folder hash covers it. One
 # static binary from the standard library alone, built with the Go builder
 # naabu/Dockerfile pins, the same digest, so Dependabot moves one pin.
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS wrapper
+FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS wrapper
 WORKDIR /src
 COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
 RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
 
-FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
      "libcrypto3=3.5.9-r1", "libssl3=3.5.9-r1", "zlib=1.4-r0", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap

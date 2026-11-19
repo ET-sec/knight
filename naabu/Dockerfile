@@ -17,7 +17,7 @@
 # keeps only the newest build of each package in a release branch, so when a
 # fix lands the old version disappears, this build fails loudly, and the pin
 # is raised by hand (docs/tools/scout.md, "Built images and their pins").
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS build
+FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
 RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -65,13 +65,13 @@ RUN go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu \
 # (src/knight/images.py, stage_wrapper) and its folder hash covers it. One
 # static binary from the standard library alone, built on the same Go
 # builder digest as the naabu stage above.
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS wrapper
+FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS wrapper
 WORKDIR /src
 COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
 RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
 
-FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r1", "libssl3=3.5.9-r1", "zlib=1.4-r0"]
 COPY --from=build --chmod=0555 /out/naabu /usr/local/bin/naabu
 COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
