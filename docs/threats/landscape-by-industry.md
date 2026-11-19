@@ -53,7 +53,7 @@ Covers banking, insurance, payments and crypto.
 
 | Stage | Technique | ATT&CK id | Source |
 |-------|-----------|-----------|--------|
-| Initial access | Voice phishing, help desk impersonation | T1566.004, T1656 | [CISA AA23-320A](https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-320a) |
+| Initial access | Voice phishing, help desk impersonation | T1566.004, T1684.001 | [CISA AA23-320A](https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-320a) |
 | Initial access | Credential harvesting on lookalike SSO domains, AiTM capture of MFA codes | T1557, T1539 (mapping ours) | [GTIG January 2026](https://cloud.google.com/blog/topics/threat-intelligence/expansion-shinyhunters-saas-data-theft), [Push Security](https://pushsecurity.com/blog/scattered-lapsus-hunters) |
 | Persistence | Register an attacker-controlled MFA device; delete the enrollment notification email | T1098.005 (mapping ours) | [GTIG January 2026](https://cloud.google.com/blog/topics/threat-intelligence/expansion-shinyhunters-saas-data-theft) |
 | Credential access | MFA push fatigue | T1621 | [CISA AA23-320A](https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-320a) |
@@ -72,7 +72,7 @@ Covers banking, insurance, payments and crypto.
 
 | Technique | Lane | Profile | Notes |
 |-----------|------|---------|-------|
-| T1566.004, T1656 | None (out of scope) | P1 | Replaced by an assumed-breach start: an operator-provided test identity held as a vault handle, plus a written help desk process check recorded as evidence |
+| T1566.004, T1684.001 | None (out of scope) | P1 | Replaced by an assumed-breach start: an operator-provided test identity held as a vault handle, plus a written help desk process check recorded as evidence |
 | T1621, T1098.005 | identity; cloud-audit (SaaS configuration, proposed tools) | P1 | Read-only checks: number matching on, push rate limits, who may register MFA methods, alerting on new method registration |
 | T1528, T1550.001 | cloud-audit (SaaS configuration, proposed tools) | P1 | Read-only inventory of third-party OAuth grants with scopes and last use; user consent policy |
 | T1557, T1539 | identity | P1 | Token replay test using a planted canary session, to check whether sessions are bound to device or network |
@@ -269,7 +269,7 @@ Knight's own exposure: Grype scans every image Knight builds, and each pinned im
 
 | Sector | Top entry techniques | Lanes with current tools | Lanes with only proposed tools | First profile |
 |--------|----------------------|-------------|----------------|---------------|
-| Financial services | T1566.004, T1656, T1528, T1098.005 | identity | cloud-audit | P1 |
+| Financial services | T1566.004, T1684.001, T1528, T1098.005 | identity | cloud-audit | P1 |
 | Healthcare | T1190, T1133, T1189, T1204.004 | scout, infra, identity | emulate | P4 |
 | Government and defense supply chain | T1190, T1098.004, T1528 | scout, infra | emulate, re | P3 |
 | Retail | T1199, T1566.004, T1190 | scout, infra, web, identity | cloud-audit | P1, then P2 |
