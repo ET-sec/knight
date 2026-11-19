@@ -421,3 +421,74 @@ def test_real_lab_comes_up_isolated_and_goes_down():
     finally:
         lab.down()
     assert lab.status() == {}
+
+
+
+def _memory_live():
+    spec = importlib.util.spec_from_file_location("memory_live_outcomes", Path(__file__).resolve().parent / "live" / "test_memory_record_live.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Docker's State for case B as #261's lab-2 job printed it (job 135756994310, 17:54:49Z, flakes.md row 38): the kernel
+# took the shell with the tail, so the container ended 137. The 0 and 3 States are the same with the ExitCode the shell
+# gives when the kernel takes the tail alone.
+STATE_137 = ('{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":true,"Dead":false,"Pid":0,'
+             '"ExitCode":137,"Error":"","StartedAt":"2026-11-19T17:54:47.278704962Z","FinishedAt":"2026-11-19T17:54:49.694925531Z"}')
+STATE_0 = STATE_137.replace('"ExitCode":137', '"ExitCode":0')
+STATE_3 = STATE_137.replace('"ExitCode":137', '"ExitCode":3')
+KILLED = "tool exited with 137: killed by its memory limit (Docker recorded it)"
+
+
+def _recorded(code):
+    return f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"
+
+
+@pytest.mark.parametrize(("case", "state", "reason"), [
+    ("B", STATE_0, _recorded(0)),
+    ("B", STATE_137, KILLED),
+    ("C", STATE_3, _recorded(3)),
+    ("C", STATE_137, KILLED),
+])
+def test_memory_cases_b_and_c_accept_either_kill_and_the_call_fails_in_both(case, state, reason):
+    # Failed before its fix (flakes.md row 38): B asserted ExitCode 0 and C 3, and CI's
+    # lab-2 job twice saw the kernel kill B's shell too, 137, with the call failed closed under the memory-limit reason.
+    live = _memory_live()
+    assert live.outcome_problems(case, state, True, "failed", [reason], "tool_exit", None) == []
+
+
+@pytest.mark.parametrize(("case", "state", "oom", "status", "reasons", "failure", "assets", "wrong"), [
+    # A code with the other outcome's reason: code and reason are held together.
+    ("B", STATE_137, True, "failed", [_recorded(137)], "tool_exit", None, "none of case B"),
+    ("B", STATE_0, True, "failed", [KILLED], "tool_exit", None, "none of case B"),
+    ("C", STATE_3, True, "failed", [KILLED], "tool_exit", None, "none of case C"),
+    # B never accepts C's 3, and C never accepts B's 0.
+    ("B", STATE_3, True, "failed", [_recorded(3)], "tool_exit", None, "none of case B"),
+    ("C", STATE_0, True, "failed", [_recorded(0)], "tool_exit", None, "none of case C"),
+    # A third ExitCode.
+    ("B", STATE_137.replace('"ExitCode":137', '"ExitCode":1'), True, "failed", [_recorded(1)], "tool_exit", None, "none of case B"),
+    # The reader saw no out-of-memory kill.
+    ("B", STATE_0, False, "failed", [_recorded(0)], "tool_exit", None, "oom_killed is False"),
+    ("C", STATE_137, False, "failed", [KILLED], "tool_exit", None, "oom_killed is False"),
+    # The call done, or another failure class: never accepted.
+    ("B", STATE_0, True, "done", [_recorded(0)], "tool_exit", None, "ended done"),
+    ("C", STATE_137, True, "done", [KILLED], "tool_exit", None, "ended done"),
+    ("B", STATE_137, True, "failed", [KILLED], "timeout", None, "failure is 'timeout'"),
+    # A second reason beside the outcome's.
+    ("C", STATE_137, True, "failed", [KILLED, "and more"], "tool_exit", None, "none of case C"),
+    # Assets kept though the shell exited by itself.
+    ("C", STATE_3, True, "failed", [_recorded(3)], "tool_exit", [], "kept assets"),
+])
+def test_memory_cases_b_and_c_refuse_any_third_outcome(case, state, oom, status, reasons, failure, assets, wrong):
+    live = _memory_live()
+    problems = live.outcome_problems(case, state, oom, status, reasons, failure, assets)
+    assert problems and any(wrong in p for p in problems), problems
+
+
+def test_memory_case_a_keeps_its_one_outcome():
+    # A's pipe is all the shell runs, so it ends 137 under the memory-limit reason, and only so.
+    live = _memory_live()
+    assert live.OUTCOMES == {"A": ((137, KILLED),), "B": ((0, _recorded(0)), (137, KILLED)), "C": ((3, _recorded(3)), (137, KILLED))}
+    assert live.outcome_problems("A", STATE_137, True, "failed", [KILLED], "tool_exit", None) == []
+    assert live.outcome_problems("A", STATE_0, True, "failed", [_recorded(0)], "tool_exit", None) != []

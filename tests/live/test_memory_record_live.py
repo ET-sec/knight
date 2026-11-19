@@ -10,8 +10,8 @@ alpine shell under the probe profile's 64 MiB memory limit, and prints nmap's XM
 | Case | The shell runs | docker run exits | The call |
 |---|---|---|---|
 | A | a pipe whose last process the memory limit kills | 137 | failed, "killed by its memory limit (Docker recorded it)" |
-| B | the same pipe, then prints the scan and exits 0 | 0 | failed, the daemon recorded an out-of-memory kill |
-| C | as B, then exits 3 | 3 | failed, the daemon recorded an out-of-memory kill |
+| B | the same pipe, then prints the scan and exits 0 | 0, or 137 when the kernel kills the shell too | failed, the daemon recorded an out-of-memory kill; or, at 137, killed by its memory limit |
+| C | as B, then exits 3 | 3, or 137 when the kernel kills the shell too | failed, the daemon recorded an out-of-memory kill; or, at 137, killed by its memory limit |
 | control | prints the scan | 0 | done, with the scan's one port |
 
 Under runc (no `--runtime`) each test asserts the call's verdict and the record the reader made. The same four then
@@ -66,6 +66,45 @@ CASES: dict[str, tuple[str, int]] = {
 # The tool container's limits: those of the measurement, and of tests/test_runsc.py's memory test.
 PROBE_SECONDS = 120
 PROBE: dict[str, Any] = {"id": "oom.probe", "binary": "/bin/sh", "memory": "64m", "pids": 128, "timeout_seconds": PROBE_SECONDS, "capabilities": []}
+
+KILLED = "tool exited with 137: killed by its memory limit (Docker recorded it)"
+
+
+def recorded(code: int) -> str:
+    """The call's reason when the tool exited `code` and the daemon recorded an out-of-memory kill in its container."""
+    return f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"
+
+
+# Each over-limit case's accepted ends under runc: Docker's ExitCode and the call's one reason, held together, the call
+# failed in every one. Cases B and C run the pipe over the limit before the shell prints, and which process the kernel's
+# memory killer takes is the runner's choice: the tail alone, so the shell prints and exits 0 (B) or 3 (C), or the shell
+# with it, 137. CI's lab-2 job saw B end 137 twice (flakes.md row 38: #269's job 135561686533 and #261's job
+# 135756994310, oom_killed true), and C is B's pipe with `; exit 3`, so a killed shell ends it 137 too. So B and C each
+# accept exactly their own exit or the 137 pair, earlier decisions: B never 3, C never 0. A is exact.
+OUTCOMES: dict[str, tuple[tuple[int, str], ...]] = {
+    "A": ((137, KILLED),),
+    "B": ((0, recorded(0)), (137, KILLED)),
+    "C": ((3, recorded(3)), (137, KILLED)),
+}
+
+
+def outcome_problems(case: str, state: str, oom_killed: Any, status: str, reasons: list[str], failure: Any, assets: Any) -> list[str]:
+    """What is wrong with an over-limit case's end under runc, empty when OUTCOMES accepts it: Docker's State as docker
+    inspect printed it, the reader's oom_killed, and the call's status, reasons, the failure its record holds and its
+    assets, which are None whenever the shell lived to exit by itself."""
+    code = json.loads(state)["ExitCode"]
+    problems = []
+    if oom_killed is not True:
+        problems.append(f"the reader's oom_killed is {oom_killed!r}, not True")
+    if status != "failed":
+        problems.append(f"the call ended {status}, not failed")
+    if failure != "tool_exit":
+        problems.append(f"the record's failure is {failure!r}, not 'tool_exit'")
+    if not any(code == want and reasons == [why] for want, why in OUTCOMES[case]):
+        problems.append(f"ExitCode {code} with reasons {reasons} is none of case {case}'s outcomes {list(OUTCOMES[case])}")
+    if reasons != [KILLED] and assets is not None:
+        problems.append(f"the call kept assets {assets!r} though the shell exited by itself")
+    return problems
 
 
 class Probe(fakebackend.FakeBackend):
@@ -167,24 +206,17 @@ def _left(eng: str) -> list[str]:
 def test_dockers_record_of_a_memory_kill_decides_the_call_under_runc(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str) -> None:
     result, probe, states, eng = _call(tmp_path, monkeypatch, case, "runc", container.Docker(daemons.lanes()))
     _print(request, "runc", case, result, probe, states)
-    code = CASES[case][1]
     assert len(probe.outcomes) == 1 and len(states) == 1
     record = probe.outcomes[0].memory
     assert record is not None and record.oom_killed is (case != "control"), (record, states)
-    assert json.loads(states[0])["ExitCode"] == code
     assert result.record is not None
     failure = json.loads(sealed.text(result.record)).get("failure")
     if case == "control":
+        assert json.loads(states[0])["ExitCode"] == CASES[case][1]
         assert result.status == "done", result.reasons
         assert [a["port"] for a in run.assets(eng, "r1")] == [3000]
-    elif case == "A":
-        assert result.status == "failed"
-        assert result.reasons == ["tool exited with 137: killed by its memory limit (Docker recorded it)"]
-        assert failure == "tool_exit"
     else:
-        assert result.status == "failed"
-        assert result.reasons == [f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"]
-        assert failure == "tool_exit" and result.assets is None
+        assert outcome_problems(case, states[0], record.oom_killed, result.status, result.reasons, failure, result.assets) == [], states
     calls = [e["data"] for e in audit.read(eng) if e["kind"] == "call"]
     assert calls[-1]["status"] == result.status
     # Knight removed the tool container once it read the record.
