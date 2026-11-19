@@ -5422,6 +5422,472 @@ def _mypy_loosened(mypy: dict, errors: list[str]) -> None:
                           "it is held to the strict settings as they stand (docs/research/06-build-review.md)")
 
 
+# catalog/sensors.yaml declares each sensor the Joust reads, and check_sensors ties every row to its lab
+# service. The ceiling is the one a load test set: a row may hold less,
+# never more, so a wider sensor needs a change to this file as well as to the catalog.
+SENSORS_FILE = "catalog/sensors.yaml"
+LAB_COMPOSE = "lab/compose.yaml"
+SENSOR_KEYS = ("name", "status", "service", "dockerfile", "dockerfile_sha256", "image", "config", "config_sha256", "rules",
+               "rules_sha256", "profiles", "network_mode", "cap_add", "volumes", "security_opt", "environment", "privileged",
+               "docker_socket", "reads", "sends")
+SENSOR_STATUSES = ("test_only",)
+SENSOR_CAPS = frozenset({"BPF", "PERFMON", "SYS_RESOURCE", "SYS_PTRACE"})
+SENSOR_MOUNTS = ("/proc:/host/proc:ro", "/sys/kernel/tracing:/sys/kernel/tracing:ro")
+SENSOR_SECURITY_OPT = ["no-new-privileges:true", "apparmor=docker-default"]
+# A sensor starts under the test only joust profile alone, which lab.up(joust=True) names only after it refuses a
+# rootless daemon; under another profile as well, an up of that profile would start it with no such refusal.
+SENSOR_PROFILES = ["joust"]
+# The compose fields a sensor service must hold as its row does, the keys it may hold at all, and the fixed ones.
+SENSOR_FIELDS = ("profiles", "network_mode", "cap_add", "volumes", "security_opt", "environment")
+SENSOR_SERVICE_KEYS = frozenset({*SENSOR_FIELDS, "privileged", "build", "image", "pull_policy", "cap_drop", "mem_limit",
+                                 "pids_limit", "restart", "logging", "healthcheck"})
+# The healthcheck is held whole: healthy says only that Falco's process identifier (PID) 1 holds at least one bpf_link fd, not that every
+# probe attached nor that events flow. `$$` is compose's escape for `$`. PID 1 stays Falco: init, entrypoint and
+# command are off SENSOR_SERVICE_KEYS, and the image's CMD is held by the row's dockerfile_sha256.
+SENSOR_HEALTHCHECK: dict[str, object] = {
+    "test": ["CMD", "/bin/sh", "-c", "for f in /proc/1/fd/*; do case $$(readlink $$f) in anon_inode:bpf_link) exit 0;; "
+             "esac; done; exit 1"],
+    "interval": "5s", "timeout": "5s", "retries": 3, "start_period": "60s"}
+SENSOR_FIXED: dict[str, object] = {"pull_policy": "build", "cap_drop": ["ALL"], "restart": "no", "logging": {"driver": "none"},
+                                   "healthcheck": SENSOR_HEALTHCHECK}
+# The Falco config keys that load a plugin or another config file; config.d is where the image's container plugin
+# config sat. Each must be an empty list.
+FALCO_PLUGIN_KEYS = ("load_plugins", "plugins", "config_files")
+# The compose keys through which one service takes on another's settings, which docker compose config merges in
+# before anything starts: the check reads each service as written, so a lab service declares its own.
+LAB_INHERITS = {"extends": "another service's capabilities and host mounts",
+                "volumes_from": "another service's mounts, the sensor's host binds among them"}
+# Every lab service that is no sensor's holds only these keys, as the sensor holds only SENSOR_SERVICE_KEYS, so pid,
+# ipc, network_mode, userns_mode, cgroup, devices, secrets, configs, user and the like fail; and it drops every
+# capability and keeps no-new-privileges with AppArmor's and seccomp's defaults. Its volumes may be named volumes only.
+LAB_SERVICE_KEYS = frozenset({"image", "build", "pull_policy", "command", "profiles", "networks", "depends_on", "sysctls",
+                              "read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "healthcheck",
+                              "volumes"})
+LAB_SERVICE_FIXED: dict[str, object] = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
+# The lab's one network, exactly as lab/compose.yaml declares it: internal, so no lab service has a route off the lab,
+# and named knight-lab, the network lane containers join. Every lab service names it and no other, so none joins the
+# host's network, a second network, or the default network compose makes for a service that names none.
+LAB_NETWORKS: dict[str, object] = {"lab": {"name": "knight-lab", "internal": True}}
+LAB_NETWORK_RULE = "the lab holds one network, lab, named knight-lab and internal"
+# Another lab service builds from a folder under lab/: a string, or a mapping of context and dockerfile alone, each a
+# relative path of plain names, so no .., no absolute path, no home, variable or URL, and none of build's other keys
+# (network, privileged, ssh, secrets, additional_contexts, dockerfile_inline and the like).
+LAB_BUILD_KEYS = frozenset({"context", "dockerfile"})
+LAB_BUILD_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+LAB_BUILD_RULE = ("a lab service builds from a folder under lab/, a relative path with no .. in it, named as a string "
+                  "or as a mapping of context and dockerfile alone")
+# The IPv6 override lab.up names after LAB_COMPOSE (src/knight/lab.py ipv6_file), which compose merges over the lab
+# before anything starts. It is held to the shape it has, so no setting refused above reaches a lab service through it:
+# each service is one LAB_COMPOSE declares and gives its lab network an address and nothing else, and the lab network
+# gains its IPv6 settings alone.
+LAB_IPV6 = "lab/compose.ipv6.yaml"
+LAB_IPV6_ADDRESSES = frozenset({"ipv4_address", "ipv6_address"})
+LAB_IPV6_NETWORK_KEYS = frozenset({"internal", "enable_ipv6", "ipam"})
+LAB_IPV6_IPAM_KEYS = frozenset({"subnet", "ip_range", "gateway"})
+LAB_IPV6_RULE = ("the IPv6 override gives a lab service an address on lab and nothing else, and the lab network only "
+                 "internal true, enable_ipv6 true and an ipam config of subnet, ip_range and gateway")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+HOST_PATH = ("/", ".", "~", "$")
+
+
+def _node_line(text: str, *path: str | int) -> int:
+    """The line of the YAML node at `path` in `text`, a mapping entry by its key's line, or of the deepest part of
+    the path that exists; 1 when the text does not compose."""
+    try:
+        node = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return 1
+    line = 1
+    for step in path:
+        found = None
+        if isinstance(node, yaml.MappingNode) and isinstance(step, str):
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode) and key.value == step:
+                    found, line = value, key.start_mark.line + 1
+                    break
+        elif isinstance(node, yaml.SequenceNode) and isinstance(step, int) and step < len(node.value):
+            found = node.value[step]
+            line = found.start_mark.line + 1
+        if found is None:
+            break
+        node = found
+    return line
+
+
+def _host_mount(entry: object) -> str | None:
+    """A compose volume entry that binds a host path, as written, or None for a named or anonymous volume. A shape
+    compose would not take is reported as it stands."""
+    if isinstance(entry, str):
+        source, sep, _ = entry.partition(":")
+        return entry if sep and source.startswith(HOST_PATH) else None
+    if isinstance(entry, dict):
+        source = entry.get("source")
+        if entry.get("type") == "bind" or (isinstance(source, str) and source.startswith(HOST_PATH)):
+            return str(source)
+        return None
+    return repr(entry)
+
+
+def _sensor_row_problems(row: dict[str, object]) -> list[tuple[str, str]]:
+    """Each (key, problem) of a row whose keys are SENSOR_KEYS: a value of the wrong kind, or past the ceiling."""
+    found: list[tuple[str, str]] = []
+    for key in ("name", "service", "dockerfile", "image", "config", "rules", "reads", "sends"):
+        if not isinstance(row[key], str) or not row[key]:
+            found.append((key, f"{key} must be a non-empty string"))
+    if row["status"] not in SENSOR_STATUSES:
+        found.append(("status", f"status must be one of {', '.join(SENSOR_STATUSES)}"))
+    for key in ("dockerfile_sha256", "config_sha256", "rules_sha256"):
+        if not isinstance(row[key], str) or not SHA256_HEX.fullmatch(row[key]):
+            found.append((key, f"{key} must be a SHA-256 in lower case hex"))
+    if row["profiles"] != SENSOR_PROFILES:
+        found.append(("profiles", f"profiles is {row['profiles']!r}; a sensor starts under {SENSOR_PROFILES!r} alone, so "
+                                  "neither a plain lab up nor another profile's up starts it"))
+    if row["network_mode"] != "none":
+        found.append(("network_mode", f"network_mode is {row['network_mode']!r}; a sensor has no network (none)"))
+    caps = row["cap_add"]
+    if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
+        found.append(("cap_add", "cap_add must be a list of capability names"))
+    else:
+        beyond = [c for c in caps if c not in SENSOR_CAPS]
+        if beyond:
+            found.append(("cap_add", f"cap_add holds {', '.join(beyond)}, beyond the load test's set {', '.join(sorted(SENSOR_CAPS))}"))
+    mounts = row["volumes"]
+    if not isinstance(mounts, list):
+        found.append(("volumes", "volumes must be a list of host mounts"))
+    else:
+        beyond = [str(m) for m in mounts if m not in SENSOR_MOUNTS]
+        if beyond:
+            found.append(("volumes", f"volumes holds {', '.join(beyond)}, beyond the load test's read only mounts {', '.join(SENSOR_MOUNTS)}"))
+    if row["security_opt"] != SENSOR_SECURITY_OPT:
+        found.append(("security_opt", f"security_opt is {row['security_opt']!r}; a sensor runs with exactly {SENSOR_SECURITY_OPT!r}"))
+    environment = row["environment"]
+    if not isinstance(environment, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in environment.items()):
+        found.append(("environment", "environment must map names to strings"))
+    if row["privileged"] is not False:
+        found.append(("privileged", "privileged must be false; no sensor runs privileged"))
+    if row["docker_socket"] is not False:
+        found.append(("docker_socket", "docker_socket must be false; no sensor mounts a container socket"))
+    return found
+
+
+def _dockerfile_bases(text: str) -> list[tuple[int, str]]:
+    """Each FROM line's base image with its line, past any --platform style flag."""
+    bases = []
+    for n, line in enumerate(text.splitlines(), 1):
+        words = line.split()
+        if words and words[0].upper() == "FROM":
+            ref = next((w for w in words[1:] if not w.startswith("--")), "")
+            bases.append((n, ref))
+    return bases
+
+
+def _check_sensor_files(errors: list[str], row: dict[str, object], text: str, i: int, names: tuple[str, ...]) -> None:
+    """The row's Dockerfile builds from its image alone; the Dockerfile, the config and the rules each hash as the row
+    says, so a RUN, COPY or CMD that loads a plugin or another config needs a catalog change too; and the config loads
+    no plugin."""
+    name = row["name"]
+    dockerfile, image = str(row["dockerfile"]), row["image"]
+    if dockerfile not in names:
+        errors.append(f"{SENSORS_FILE}:{_node_line(text, 'sensors', i, 'dockerfile')}: {dockerfile}: missing or not tracked")
+    else:
+        bases = _dockerfile_bases((ROOT / dockerfile).read_text(encoding="utf-8"))
+        if not bases:
+            errors.append(f"{dockerfile}:1: no FROM line; {SENSORS_FILE} names {image} as {name}'s base")
+        for n, ref in bases:
+            if ref != image:
+                errors.append(f"{dockerfile}:{n}: the base image is {ref}, but {SENSORS_FILE} names {image} for {name}; "
+                              "a sensor builds from the one base its row names")
+    for file_key, hash_key in (("dockerfile", "dockerfile_sha256"), ("config", "config_sha256"), ("rules", "rules_sha256")):
+        path = str(row[file_key])
+        where = f"{SENSORS_FILE}:{_node_line(text, 'sensors', i, hash_key)}"
+        if path not in names:
+            if file_key == "dockerfile":
+                continue  # reported above
+            errors.append(f"{where}: {path}: missing or not tracked")
+            continue
+        digest = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+        if digest != row[hash_key]:
+            errors.append(f"{where}: {hash_key} is {row[hash_key]}, but {path} hashes to {digest}; a change to "
+                          f"{name}'s {file_key} needs its row moved here too, where a reviewer sees it")
+    config = str(row["config"])
+    if config in names:
+        config_text = (ROOT / config).read_text(encoding="utf-8")
+        try:
+            settings = yaml.safe_load(config_text)
+        except yaml.YAMLError as exc:
+            errors.append(f"{config}:1: cannot read it: {exc}")
+            return
+        for key in FALCO_PLUGIN_KEYS:
+            value = settings.get(key) if isinstance(settings, dict) else None
+            if value != []:
+                errors.append(f"{config}:{_node_line(config_text, key)}: {key} is {value!r}; the lab's Falco loads no "
+                              "plugin and no other config file, so it must be []")
+
+
+def _check_sensor_service(errors: list[str], row: dict[str, object], service: object, ctext: str) -> None:
+    """The compose service holds what its row declares, the fixed settings, and no other key."""
+    name = str(row["service"])
+    line = _node_line(ctext, "services", name)
+    where = f"{LAB_COMPOSE}:{line}: service {name}"
+    if not isinstance(service, dict):
+        errors.append(f"{SENSORS_FILE}: sensor {row['name']} names service {name}, which {LAB_COMPOSE} does not hold")
+        return
+    for key in sorted(set(map(str, service)) - SENSOR_SERVICE_KEYS):
+        errors.append(f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, key)}: service {name} sets {key}, which a "
+                      f"sensor service may not hold; it holds only {', '.join(sorted(SENSOR_SERVICE_KEYS))}")
+    for key in SENSOR_FIELDS:
+        if service.get(key) != row[key]:
+            errors.append(f"{where} {key} is {service.get(key)!r}, but its row in {SENSORS_FILE} says {row[key]!r}")
+    if service.get("privileged", False) != row["privileged"]:
+        errors.append(f"{where} privileged is {service.get('privileged')!r}, but its row in {SENSORS_FILE} says {row['privileged']!r}")
+    for key, want in SENSOR_FIXED.items():
+        if service.get(key) != want:
+            errors.append(f"{where} {key} is {service.get(key)!r}; a sensor service holds {want!r}")
+    if service.get("profiles") != SENSOR_PROFILES:
+        errors.append(f"{where} profiles is {service.get('profiles')!r}; a sensor service starts under "
+                      f"{SENSOR_PROFILES!r} alone")
+    for key in ("mem_limit", "pids_limit"):
+        if key not in service:
+            errors.append(f"{where} has no {key}; a sensor service is held to a memory and a process limit")
+    build = service.get("build")
+    if not isinstance(build, str) or f"lab/{build}/Dockerfile" != row["dockerfile"]:
+        errors.append(f"{where} build is {build!r}, but its row in {SENSORS_FILE} names {row['dockerfile']}")
+
+
+def _check_lab_top_level(errors: list[str], compose: dict[str, object], ctext: str) -> set[str]:
+    """The top level networks are exactly LAB_NETWORKS; no top level volume of the lab sets driver_opts, which can
+    bind a host path into any service that names the volume; and no top level secret or config is read from a host
+    file. Returns the names of the networks the file declares, which bound the ones a service may join."""
+    networks = compose.get("networks")
+    if not isinstance(networks, dict):
+        errors.append(f"{LAB_COMPOSE}:{_node_line(ctext, 'networks')}: top level networks is {networks!r}; {LAB_NETWORK_RULE}")
+        networks = {}
+    for entry, spec in networks.items():
+        at = f"{LAB_COMPOSE}:{_node_line(ctext, 'networks', str(entry))}: top level network {entry}"
+        want = LAB_NETWORKS.get(str(entry))
+        if want is None:
+            errors.append(f"{at} is not the lab's; {LAB_NETWORK_RULE}, so no service joins another")
+        elif spec != want:
+            errors.append(f"{at} is {spec!r}; it must be exactly {want!r}: {LAB_NETWORK_RULE}")
+    for entry in sorted(set(LAB_NETWORKS) - set(map(str, networks))):
+        errors.append(f"{LAB_COMPOSE}:{_node_line(ctext, 'networks')}: top level networks has no network {entry}; {LAB_NETWORK_RULE}")
+    for kind in ("volumes", "secrets", "configs"):
+        entries = compose.get(kind)
+        if entries is None:
+            continue
+        if not isinstance(entries, dict):
+            errors.append(f"{LAB_COMPOSE}:{_node_line(ctext, kind)}: top level {kind} is not a map")
+            continue
+        for entry, spec in entries.items():
+            at = f"{LAB_COMPOSE}:{_node_line(ctext, kind, str(entry))}: top level {kind} entry {entry}"
+            if not isinstance(spec, dict):
+                continue
+            if kind == "volumes" and "driver_opts" in spec:
+                errors.append(f"{at} sets driver_opts {spec['driver_opts']!r}, which can bind a host path into a lab "
+                              "service; a lab volume is a plain named volume")
+            if kind != "volumes" and "file" in spec:
+                errors.append(f"{at} reads the host file {spec['file']}; no lab {kind[:-1]} comes from a host file")
+    return set(map(str, networks))
+
+
+def _ipv6_ipam(ipam: object) -> bool:
+    """`ipam` is a config list alone, each entry a mapping of LAB_IPV6_IPAM_KEYS to strings: no driver, no options."""
+    if not isinstance(ipam, dict) or set(map(str, ipam)) != {"config"} or not isinstance(ipam["config"], list):
+        return False
+    return all(isinstance(entry, dict) and set(map(str, entry)) <= LAB_IPV6_IPAM_KEYS
+               and all(isinstance(value, str) for value in entry.values()) for entry in ipam["config"])
+
+
+def _check_lab_ipv6(errors: list[str], names: tuple[str, ...], services: dict[object, object]) -> None:
+    """LAB_IPV6 holds only services and networks; each service is one LAB_COMPOSE declares and holds only networks:
+    {lab: {ipv4_address and or ipv6_address}}; and its one network, lab, holds only LAB_IPV6_NETWORK_KEYS, internal and
+    enable_ipv6 true and ipam a config of addresses."""
+    if LAB_IPV6 not in names:
+        errors.append(f"{LAB_IPV6}: missing or not tracked; lab.up names it after {LAB_COMPOSE}, so the lab does not "
+                      "start without it")
+        return
+    otext = (ROOT / LAB_IPV6).read_text(encoding="utf-8")
+    try:
+        doc = yaml.safe_load(otext)
+    except yaml.YAMLError as exc:
+        errors.append(f"{LAB_IPV6}:1: cannot read it: {exc}")
+        return
+    if not isinstance(doc, dict):
+        errors.append(f"{LAB_IPV6}:1: holds no map; {LAB_IPV6_RULE}")
+        return
+    for key in sorted(set(map(str, doc)) - {"services", "networks"}):
+        errors.append(f"{LAB_IPV6}:{_node_line(otext, key)}: sets {key}; {LAB_IPV6_RULE}")
+    for kind in ("services", "networks"):
+        if not isinstance(doc.get(kind) or {}, dict):
+            errors.append(f"{LAB_IPV6}:{_node_line(otext, kind)}: {kind} is not a map; {LAB_IPV6_RULE}")
+    over = doc.get("services") or {}
+    for name, spec in over.items() if isinstance(over, dict) else ():
+        at = f"{LAB_IPV6}:{_node_line(otext, 'services', str(name))}: service {name}"
+        if name not in services:
+            errors.append(f"{at} is not one {LAB_COMPOSE} holds; {LAB_IPV6_RULE}")
+            continue
+        if not isinstance(spec, dict):
+            errors.append(f"{at} is {spec!r}; {LAB_IPV6_RULE}")
+            continue
+        for key in sorted(set(map(str, spec)) - {"networks"}):
+            errors.append(f"{LAB_IPV6}:{_node_line(otext, 'services', str(name), key)}: service {name} sets {key}; {LAB_IPV6_RULE}")
+        if "networks" not in spec:
+            continue
+        joined = spec["networks"]
+        at = f"{LAB_IPV6}:{_node_line(otext, 'services', str(name), 'networks')}: service {name}"
+        if not isinstance(joined, dict):
+            errors.append(f"{at} networks is {joined!r}; {LAB_IPV6_RULE}")
+            continue
+        for network in sorted(set(map(str, joined)) - {"lab"}):
+            errors.append(f"{at} joins network {network}; {LAB_IPV6_RULE}")
+        if "lab" not in joined:
+            continue
+        address = joined["lab"]
+        if not isinstance(address, dict) or not address:
+            errors.append(f"{at} gives lab {address!r}; {LAB_IPV6_RULE}")
+            continue
+        # Each key is held to the two addresses first, whatever its value, so a key with a list or a number is refused
+        # by name here and not only for its value.
+        for key, value in sorted(address.items(), key=lambda item: str(item[0])):
+            if str(key) not in LAB_IPV6_ADDRESSES:
+                errors.append(f"{at} gives lab {key}; {LAB_IPV6_RULE}")
+            elif not isinstance(value, str):
+                errors.append(f"{at} gives lab {key} {value!r}; {LAB_IPV6_RULE}")
+    networks = doc.get("networks") or {}
+    for entry, spec in networks.items() if isinstance(networks, dict) else ():
+        at = f"{LAB_IPV6}:{_node_line(otext, 'networks', str(entry))}: network {entry}"
+        if entry != "lab":
+            errors.append(f"{at} is not the lab's; {LAB_IPV6_RULE}")
+            continue
+        if not isinstance(spec, dict):
+            errors.append(f"{at} is {spec!r}; {LAB_IPV6_RULE}")
+            continue
+        for key in sorted(set(map(str, spec)) - LAB_IPV6_NETWORK_KEYS):
+            errors.append(f"{at} sets {key}; {LAB_IPV6_RULE}")
+        for key in ("internal", "enable_ipv6"):
+            if key in spec and spec[key] is not True:
+                errors.append(f"{at} {key} is {spec[key]!r}; {LAB_IPV6_RULE}")
+        if "ipam" in spec and not _ipv6_ipam(spec["ipam"]):
+            errors.append(f"{at} ipam is {spec['ipam']!r}; {LAB_IPV6_RULE}")
+
+
+def check_sensors(errors: list[str]) -> None:
+    """catalog/sensors.yaml holds one top-level key, `sensors`, a list of rows of SENSOR_KEYS within the load test's
+    ceiling; each row's lab service, Dockerfile, config and rule match it; the config loads no plugin; and no other
+    lab service holds a key past LAB_SERVICE_KEYS (a capability, privileged, the host's namespaces, a device, extends
+    or volumes_from among them), loosens LAB_SERVICE_FIXED, mounts a host path, joins a network the file does not
+    declare or none, or builds from anything but a folder under lab/; the compose file includes no other, declares
+    exactly the one internal lab network and binds no host path through a top level volume, secret or config; and its
+    IPv6 override, which compose merges over it, gives the lab's services addresses and the lab network its IPv6
+    settings and nothing else (decision 7)."""
+    names = tracked.files(ROOT)
+    for need in (SENSORS_FILE, LAB_COMPOSE):
+        if need not in names:
+            errors.append(f"{need}: missing or not tracked; check_sensors holds the lab's sensors to {SENSORS_FILE} (M4 part 3)")
+            return
+    text = (ROOT / SENSORS_FILE).read_text(encoding="utf-8")
+    ctext = (ROOT / LAB_COMPOSE).read_text(encoding="utf-8")
+    try:
+        doc = yaml.safe_load(text)
+        compose = yaml.safe_load(ctext)
+    except yaml.YAMLError as exc:
+        errors.append(f"{SENSORS_FILE}: cannot read it or {LAB_COMPOSE}: {exc}")
+        return
+    rows = doc.get("sensors") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or set(doc) != {"sensors"} or not isinstance(rows, list) or not rows:
+        held = sorted(map(str, doc)) if isinstance(doc, dict) else type(doc).__name__
+        errors.append(f"{SENSORS_FILE}:1: holds one top-level key, sensors, a non-empty list of rows; it holds {held}")
+        return
+    services = compose.get("services") if isinstance(compose, dict) else None
+    if not isinstance(services, dict):
+        errors.append(f"{LAB_COMPOSE}:1: holds no services map")
+        return
+    if "include" in compose:
+        errors.append(f"{LAB_COMPOSE}:{_node_line(ctext, 'include')}: sets include; this check reads the lab from "
+                      f"{LAB_COMPOSE} whole and {LAB_IPV6}, which compose merges over it, and an included file's "
+                      "services would go unchecked")
+    declared = _check_lab_top_level(errors, compose, ctext)
+    _check_lab_ipv6(errors, names, services)
+    # A row's own service is held to the row, even when the row is malformed and so fails on its own.
+    held_by_rows = {row["service"] for row in rows if isinstance(row, dict) and isinstance(row.get("service"), str)}
+    for i, row in enumerate(rows):
+        start = f"{SENSORS_FILE}:{_node_line(text, 'sensors', i)}"
+        if not isinstance(row, dict) or set(map(str, row)) != set(SENSOR_KEYS):
+            keys = set(map(str, row)) if isinstance(row, dict) else set()
+            missing, extra = sorted(set(SENSOR_KEYS) - keys), sorted(keys - set(SENSOR_KEYS))
+            errors.append(f"{start}: a sensor row holds exactly the keys {', '.join(SENSOR_KEYS)}; "
+                          f"this one lacks {missing} and has {extra} besides")
+            continue
+        problems = _sensor_row_problems(row)
+        errors.extend(f"{SENSORS_FILE}:{_node_line(text, 'sensors', i, key)}: sensor {row['name']}: {why}" for key, why in problems)
+        if any(key in ("name", "service", "dockerfile", "image", "config", "rules") for key, _ in problems):
+            continue
+        _check_sensor_files(errors, row, text, i, names)
+        _check_sensor_service(errors, row, services.get(row["service"]), ctext)
+    for name, service in services.items():
+        if name in held_by_rows or not isinstance(service, dict):
+            continue
+        _check_lab_service(errors, str(name), service, ctext, declared)
+
+
+def _lab_folder(value: object) -> bool:
+    """`value` is a relative path of plain names, so it stays under the folder it is read from."""
+    return isinstance(value, str) and all(LAB_BUILD_PART.fullmatch(part) for part in value.split("/"))
+
+
+def _check_lab_build(errors: list[str], at: str, build: object) -> None:
+    """Another lab service's build names a folder under lab/, as a string or as context and dockerfile alone."""
+    if not isinstance(build, dict):
+        if not _lab_folder(build):
+            errors.append(f"{at} build is {build!r}; {LAB_BUILD_RULE}")
+        return
+    for key in sorted(set(map(str, build)) - LAB_BUILD_KEYS):
+        errors.append(f"{at} build sets {key}; {LAB_BUILD_RULE}")
+    if "context" not in build:
+        errors.append(f"{at} build names no context; {LAB_BUILD_RULE}")
+    for key in sorted(LAB_BUILD_KEYS & set(map(str, build))):
+        if not _lab_folder(build[key]):
+            errors.append(f"{at} build {key} is {build[key]!r}; {LAB_BUILD_RULE}")
+
+
+def _check_lab_service(errors: list[str], name: str, service: dict[str, object], ctext: str, declared: set[str]) -> None:
+    """A lab service that is no sensor's holds only LAB_SERVICE_KEYS, the fixed values of LAB_SERVICE_FIXED, no host
+    mount, and networks the top level declares, at least one; its build names a folder under lab/."""
+    where = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name)}: service {name}"
+    for key in map(str, service):
+        if key in LAB_SERVICE_KEYS:
+            continue
+        at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, key)}: service {name}"
+        if key == "cap_add":
+            errors.append(f"{at} holds cap_add {service['cap_add']!r}; only a sensor declared in {SENSORS_FILE} may add a capability")
+        elif key == "privileged":
+            errors.append(f"{at} sets privileged; no lab service holds that key, so none runs privileged")
+        elif key in LAB_INHERITS:
+            errors.append(f"{at} sets {key}, which would bring in {LAB_INHERITS[key]} unseen by this check; "
+                          "a lab service declares its own")
+        else:
+            errors.append(f"{at} sets {key}, which a lab service may not hold; it holds only {', '.join(sorted(LAB_SERVICE_KEYS))}")
+    for key, want in LAB_SERVICE_FIXED.items():
+        if service.get(key) != want:
+            errors.append(f"{where} {key} is {service.get(key)!r}; a lab service holds exactly {want!r}")
+    volumes = service.get("volumes") or []
+    for entry in volumes if isinstance(volumes, list) else [volumes]:
+        source = _host_mount(entry)
+        if source is not None:
+            errors.append(f"{where} mounts {source} from the host; only a sensor declared in {SENSORS_FILE} may hold a host mount")
+    networks = service.get("networks")
+    at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'networks')}: service {name}"
+    if not networks or not isinstance(networks, (list, dict)):
+        errors.append(f"{at} holds networks {networks!r}; compose joins a service that names none to a default network "
+                      f"that is not internal, so a lab service names lab: {LAB_NETWORK_RULE}")
+    else:
+        for joined in map(str, networks):
+            if joined not in declared:
+                errors.append(f"{at} joins network {joined}, which the top level networks do not declare; {LAB_NETWORK_RULE}")
+    if "build" in service:
+        _check_lab_build(errors, f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'build')}: service {name}", service["build"])
+
+
 def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
     """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
     every release binary a workflow downloads is checked by SHA-256, every pip install in a workflow or a
@@ -5524,6 +5990,7 @@ def run(args: argparse.Namespace) -> int:
     check_joust_blind(errors)
     check_quality_gates(errors)
     check_pins(errors)
+    check_sensors(errors)
     check_data_map(errors)
     for w in warnings:
         print("warning:", w)

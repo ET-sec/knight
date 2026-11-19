@@ -1,0 +1,32 @@
+# The lab Falco's whole config, copied into the image at build (lab/falco/Dockerfile). It is the load
+# test's run 3 config with the lab's rule, its alerts written as JSON to a file and standard output off.
+# catalog/sensors.yaml holds its SHA-256, so any change here needs a catalog change a reviewer sees.
+#
+# No config.d and no plugin: with the container plugin loaded, Falco opens each container's own files on its event
+# thread, and the lab's rule reads no container field. No web server and no reload: the service has no network, and
+# the config and the rule are fixed at build.
+config_files: []
+rules_files:
+  - /etc/falco/knight_lab_rules.yaml
+watch_config_files: false
+engine:
+  kind: modern_ebpf
+load_plugins: []
+plugins: []
+priority: debug
+json_output: true
+# One JSON object per line, appended to a file in the container's writable layer; the file goes away with the
+# container, and lab.alerts copies it out.
+file_output:
+  enabled: true
+  keep_alive: false
+  filename: /var/lib/knight/alerts.json
+stdout_output:
+  enabled: false
+syslog_output:
+  enabled: false
+webserver:
+  enabled: false
+log_stderr: true
+log_syslog: false
+log_level: info

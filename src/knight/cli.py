@@ -3502,7 +3502,9 @@ def _lab_status(args: argparse.Namespace) -> int:
         return 1
     for name, health in sorted(services.items()):
         print(f"{t(name)}: {t(health)}")
-    return 0 if all(h == "healthy" for h in services.values()) else 1
+    # Falco alone, even healthy, is no lab up: at least one other service must be listed.
+    others = [name for name in services if name != lab.FALCO]
+    return 0 if others and all(h == "healthy" for h in services.values()) else 1
 
 
 def _doctor(args: argparse.Namespace) -> int:

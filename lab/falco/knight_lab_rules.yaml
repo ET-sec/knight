@@ -1,0 +1,14 @@
+# The lab's one Falco rule (decision 6). Falco's default rules do not fire on a plain accepted
+# connection, so a scan of the lab would raise nothing to score. This rule fires once for each TCP connection Juice
+# Shop accepts on its port from another address, and prints both addresses, which land in output_fields as fd.cip
+# and fd.sip, the keys the Joust's parser reads (parse.FALCO_ADDRESS_KEYS). It reads no container field, since the
+# lab's Falco loads no plugin. A connection from the server's own address, Juice Shop's healthcheck among them,
+# writes nothing. catalog/sensors.yaml holds this file's SHA-256.
+- rule: Knight lab connection accepted on Juice Shop
+  desc: A TCP connection accepted on Juice Shop's port 3000 in the lab, from an address other than the server's own.
+  condition: >
+    evt.type in (accept, accept4) and evt.dir = < and fd.l4proto = tcp and fd.sport = 3000
+    and fd.cip != val(fd.sip)
+  output: Knight lab connection accepted on Juice Shop (client=%fd.cip server=%fd.sip port=%fd.sport)
+  priority: NOTICE
+  tags: [knight_lab]

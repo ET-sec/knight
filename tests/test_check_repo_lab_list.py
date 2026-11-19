@@ -1144,9 +1144,61 @@ def _both_joust(doc):
         _joust(doc["jobs"][name])
 
 
+def _before(job):
+    """Undo part 3's four edits to one lab job (or a pinned shape held as {"steps": [...]}), the exact inverse of
+    _joust, asserting that each edit is there as _joust makes it: the joust switch in the live step's env, the Falco
+    step right after the stop of the capture witness, the alert file on the upload step's path, and the joust profile
+    in the take-down."""
+    steps = job["steps"]
+    env = _live_step(steps)["env"]
+    assert env.get("KNIGHT_JOUST_TESTS") == "1", env
+    _live_step(steps)["env"] = {k: v for k, v in env.items() if k != "KNIGHT_JOUST_TESTS"}
+    stop = _named(steps, "Stop the capture witness")
+    falco = steps[steps.index(stop) + 1]
+    assert falco == {"name": FALCO_STEP_NAME, "if": "failure()", "run": FALCO_RUN}, falco
+    steps.remove(falco)
+    assert not any(s.get("name") == FALCO_STEP_NAME for s in steps), steps
+    up = next(s for s in steps if "upload-artifact" in str(s.get("uses", "")))
+    assert up["with"]["path"].endswith(FALCO_ALERTS), up
+    up["with"]["path"] = up["with"]["path"][: -len(FALCO_ALERTS)]
+    down = _named(steps, "Take the lab down")
+    assert TAKE_DOWN_JOUST in down["run"] and TAKE_DOWN_BEFORE not in down["run"], down
+    down["run"] = down["run"].replace(TAKE_DOWN_JOUST, TAKE_DOWN_BEFORE)
+
+
+def _from_before(fn):
+    """Part 3 switches ci.yml's lab jobs to the joust shape. The tests below were written for lab and lab-2 on
+    LAB_STEPS_BEFORE_JOUST, so each puts both jobs back on that shape, then makes its own edit."""
+    def edit(doc):
+        for name in ("lab", "lab-2"):
+            _before(doc["jobs"][name])
+        fn(doc)
+    return edit
+
+
+def test_before_is_the_exact_inverse_of_joust():
+    # On the pinned shape before the joust, _before(_joust(x)) is x; on ci.yml's real jobs, which part 3 switches to
+    # the joust shape, _joust(_before(job)) is the job; and _before of LAB_STEPS is LAB_STEPS_BEFORE_JOUST.
+    mod = _module(REPO)
+    shape = {"steps": copy.deepcopy(mod.LAB_STEPS_BEFORE_JOUST)}
+    _joust(shape)
+    _before(shape)
+    assert shape["steps"] == mod.LAB_STEPS_BEFORE_JOUST
+    joust = {"steps": copy.deepcopy(mod.LAB_STEPS)}
+    _before(joust)
+    assert joust["steps"] == mod.LAB_STEPS_BEFORE_JOUST
+    doc = yaml.safe_load((REPO / CI).read_text())
+    for name in ("lab", "lab-2"):
+        job = copy.deepcopy(doc["jobs"][name])
+        _before(job)
+        assert job != doc["jobs"][name]
+        _joust(job)
+        assert job == doc["jobs"][name], name
+
+
 def test_the_joust_shape_in_both_lab_jobs_passes(lab_list):
     # Part 3's four edits made to lab and lab-2 alike give the joust shape, LAB_STEPS, in both: accepted.
-    assert lab_list.edit(_both_joust) == []
+    assert lab_list.edit(_from_before(_both_joust)) == []
 
 
 @pytest.mark.parametrize("joust_job", ["lab", "lab-2"])
@@ -1154,7 +1206,7 @@ def test_lab_jobs_on_different_shapes_are_refused(lab_list, joust_job):
     # Each job alone equals a pinned shape, but lab on one and lab-2 on the other is refused, in both orders, naming
     # both jobs and the shape each holds.
     other = "lab-2" if joust_job == "lab" else "lab"
-    errors = lab_list.edit(lambda d: _joust(d["jobs"][joust_job]))
+    errors = lab_list.edit(_from_before(lambda d: _joust(d["jobs"][joust_job])))
     assert len(errors) == 1, errors
     assert "hold different pinned shapes" in errors[0], errors
     assert f"{joust_job} holds LAB_STEPS," in errors[0] or f"{joust_job} holds LAB_STEPS)" in errors[0], errors
@@ -1233,7 +1285,7 @@ def test_a_hybrid_of_the_two_shapes_is_refused(lab_list, hybrid, job, other_shap
         if other_shape == "joust":
             _joust(doc["jobs"][other])
 
-    errors = lab_list.edit(edit)
+    errors = lab_list.edit(_from_before(edit))
     assert errors, hybrid
     assert any(e.startswith(f"{CI}: the {job} job") and ("pinned lab step" in e or "steps, not" in e) for e in errors), errors
     assert not any(e.startswith(f"{CI}: the {other} job") for e in errors), errors
@@ -1274,7 +1326,7 @@ def test_a_job_on_neither_shape_names_both_in_its_error(lab_list):
         doc["jobs"]["lab-2"]["steps"].append({"run": "true"})
         _named(doc["jobs"]["lab"]["steps"], "Stop the capture witness")["run"] = "echo stopped"
 
-    errors = lab_list.edit(extra)
+    errors = lab_list.edit(_from_before(extra))
     count = [e for e in errors if "the lab-2 job has" in e]
     differ = [e for e in errors if "the lab job's step" in e]
     assert len(count) == 1 and "LAB_STEPS)" in count[0] and "LAB_STEPS_BEFORE_JOUST)" in count[0], errors
@@ -1289,7 +1341,7 @@ def test_a_lab_job_on_neither_length_gives_each_shape_s_whole_count(lab_list):
         doc["jobs"]["lab"]["steps"].append({"run": "true"})
         doc["jobs"]["lab"]["steps"].append({"run": "true"})
 
-    errors = lab_list.edit(extra)
+    errors = lab_list.edit(_from_before(extra))
     count = [e for e in errors if "the lab job has" in e]
     assert len(count) == 1, errors
     assert "the lab job has 17 steps, not 16 (LAB_STEPS) or 15 (LAB_STEPS_BEFORE_JOUST);" in count[0], errors
@@ -1309,7 +1361,7 @@ def test_a_lab_n_that_keeps_the_lab_only_steps_is_refused(lab_list, shape):
         next(s for s in steps if "upload-artifact" in str(s.get("uses", "")))["with"] = up2["with"]
         doc["jobs"]["lab-2"]["steps"] = steps
 
-    errors = lab_list.edit(copy_lab)
+    errors = lab_list.edit(_from_before(copy_lab))
     assert len(errors) == 1 and errors[0].startswith(f"{CI}: the lab-2 job has"), errors
 
 
@@ -1327,7 +1379,7 @@ def test_a_lab_n_step_mismatch_names_the_step_s_place_in_the_pinned_shape(lab_li
         down = _named(doc["jobs"]["lab-2"]["steps"], "Take the lab down")
         down["run"] = down["run"] + " --volumes"
 
-    errors = lab_list.edit(edit)
+    errors = lab_list.edit(_from_before(edit))
     assert len(errors) == 1, errors
     assert f"the lab-2 job's step {local} differs from the pinned lab step {pinned} of {constant} (" in errors[0], errors
     assert getattr(_module(REPO), constant)[pinned - 1]["name"] == "Take the lab down"
@@ -1342,8 +1394,9 @@ def test_a_lab_job_that_cannot_be_read_names_both_shapes(lab_list):
 
 
 # --- The docker-restart rule and the joust-shape rule together (#261 merged with the docker restart fix, part a): each
-# rule holds under the other's world, and the restart rule runs before the shape rule. ci.yml as it is holds both lab
-# jobs on LAB_STEPS_BEFORE_JOUST with the old pair; _joust moves a job to LAB_STEPS, _set_restart_pair sets its pair.
+# rule holds under the other's world, and the restart rule runs before the shape rule. Each case starts from both lab
+# jobs on LAB_STEPS_BEFORE_JOUST (_from_before; ci.yml itself is on LAB_STEPS); _joust moves a job to
+# LAB_STEPS, and _set_restart_pair sets its pair whatever pair ci.yml holds.
 
 RESTART_ACROSS = "every lab job uses the same docker-restart form"
 RESTART_WITHIN = "both keep the old docker restart or both take the new one"
@@ -1353,7 +1406,7 @@ SHAPES_ACROSS = "hold different pinned shapes"
 def test_both_jobs_before_the_joust_on_the_new_restart_pair_pass(lab_list):
     # (a) The shape before the joust takes the new pair as the joust shape does: _lab_normalize reads it as the old.
     mod = _module(REPO)
-    errors = lab_list.edit(lambda d: _both(d, lambda j: _set_restart_pair(mod, j, "new", "new")))
+    errors = lab_list.edit(_from_before(lambda d: _both(d, lambda j: _set_restart_pair(mod, j, "new", "new"))))
     assert errors == [], errors
 
 
@@ -1365,7 +1418,7 @@ def test_mixed_shapes_on_the_new_restart_pair_are_refused_by_the_shape_rule_alon
         _both(doc, lambda j: _set_restart_pair(mod, j, "new", "new"))
         _joust(doc["jobs"]["lab"])
 
-    errors = lab_list.edit(edit)
+    errors = lab_list.edit(_from_before(edit))
     assert len(errors) == 1, errors
     assert SHAPES_ACROSS in errors[0], errors
 
@@ -1379,7 +1432,7 @@ def test_mixed_restart_pairs_on_the_joust_shape_are_refused_by_the_restart_rule_
         _set_restart_pair(mod, doc["jobs"]["lab"], "old", "old")
         _set_restart_pair(mod, doc["jobs"]["lab-2"], "new", "new")
 
-    errors = lab_list.edit(edit)
+    errors = lab_list.edit(_from_before(edit))
     assert len(errors) == 1, errors
     assert RESTART_ACROSS in errors[0], errors
 
@@ -1392,7 +1445,7 @@ def test_both_jobs_on_the_joust_shape_and_the_new_restart_pair_pass(lab_list):
         _both_joust(doc)
         _both(doc, lambda j: _set_restart_pair(mod, j, "new", "new"))
 
-    errors = lab_list.edit(edit)
+    errors = lab_list.edit(_from_before(edit))
     assert errors == [], errors
 
 
@@ -1408,7 +1461,7 @@ def test_mixed_shapes_and_mixed_restart_pairs_give_both_errors_restart_first(lab
         _set_restart_pair(mod, doc["jobs"]["lab"], "old", "old")
         _set_restart_pair(mod, doc["jobs"]["lab-2"], "new", "new")
 
-    errors = lab_list.edit(edit)
+    errors = lab_list.edit(_from_before(edit))
     assert len(errors) == 2, errors
     assert RESTART_ACROSS in errors[0], errors
     assert SHAPES_ACROSS in errors[1], errors
@@ -1417,6 +1470,6 @@ def test_mixed_shapes_and_mixed_restart_pairs_give_both_errors_restart_first(lab
 def test_one_job_mixed_inside_itself_before_the_joust_is_refused_by_the_restart_rule(lab_list):
     # (f) Both jobs before the joust; in lab the gVisor step is new and the address step old: the within-job error.
     mod = _module(REPO)
-    errors = lab_list.edit(lambda d: _set_restart_pair(mod, d["jobs"]["lab"], "new", "old"))
+    errors = lab_list.edit(_from_before(lambda d: _set_restart_pair(mod, d["jobs"]["lab"], "new", "old")))
     assert any("the lab job" in e and RESTART_WITHIN in e for e in errors), errors
     assert not any(SHAPES_ACROSS in e for e in errors), errors

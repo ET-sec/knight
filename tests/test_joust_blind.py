@@ -280,7 +280,7 @@ def test_the_threat_model_names_the_evasion_trainer_row_and_every_test_it_cites_
     for part in ("`joust_verdict`", "audit chain", "nothing that plans", "`check_joust_blind`", "`knight joust show`",
                  "by hand", "cannot prevent", "source address", "NAT", "`invisible`"):
         assert part in answer, part
-    assert status.startswith("Built and tested on fixtures; the live sensor is a later pull request")
+    assert status.startswith("Built and tested on fixtures; the lab's Falco is the live sensor, test only")
     cited = set(re.findall(r"`(test_[a-z0-9_]+)`", row))
     match, blind = top_level_tests("test_joust_match.py"), top_level_tests("test_joust_blind.py")
     assert cited and cited <= match | blind, sorted(cited - match - blind)

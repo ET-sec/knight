@@ -166,6 +166,41 @@ services:
       retries: 3
       start_period: 10s
 
+  # The Joust's sensor: Falco, watching the kernel the lab shares through its eBPF probe. It starts only
+  # with the `joust` profile, which lab.up(joust=True) names for the live Joust test alone; `knight lab up` never
+  # starts it, and lab.up refuses the profile on a rootless daemon. Its settings are the load test's run 3 set and
+  # nothing more: four capabilities, the host's /proc and tracing folder read only, AppArmor's default profile, no
+  # network at all. catalog/sensors.yaml declares them, and scripts/check_repo.py (check_sensors) fails when this
+  # service and that row differ. It loads no plugin and sends nothing: alerts go to a file in its own writable layer,
+  # which lab.alerts copies out, and the file goes away with the container.
+  falco:
+    profiles: [joust]
+    build: falco
+    image: knight-lab-falco:local
+    pull_policy: build
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [BPF, PERFMON, SYS_RESOURCE, SYS_PTRACE]
+    security_opt: ["no-new-privileges:true", "apparmor=docker-default"]
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys/kernel/tracing:/sys/kernel/tracing:ro
+    environment:
+      HOST_ROOT: /host
+    mem_limit: 512m
+    pids_limit: 128
+    restart: "no"
+    logging:
+      driver: none
+    healthcheck:
+      # Healthy while Falco's PID 1 holds at least one bpf_link fd. That is all it says: not that every probe
+      # attached, and not that events flow. scripts/check_repo.py holds this whole block (SENSOR_FIXED).
+      test: ["CMD", "/bin/sh", "-c", "for f in /proc/1/fd/*; do case $$(readlink $$f) in anon_inode:bpf_link) exit 0;; esac; done; exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
 networks:
   lab:
     name: knight-lab

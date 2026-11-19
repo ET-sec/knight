@@ -709,6 +709,20 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='falco-alerts-temp',
+        cls='D',
+        where='temp: a knight-falco- folder, then the path lab.alerts is given, written owner only',
+        holds=("the lab's Falco alert file, copied out of its container: one record for each connection the lab target"
+               " accepted, with both addresses and the port, in plaintext"),
+        cap=('none on the temp copy, which docker compose cp writes whole before its size is checked; then'
+             ' parse.FALCO_MAX_INPUT at the given path'),
+        lifetime='the temp folder is removed when the copy ends; the copy at the given path is the caller\'s to remove',
+        gap="LIMITATIONS: The lab's Falco alert file lands whole before its size is checked",
+        sites=(
+            ('src/knight/lab.py', 'alerts'),
+        ),
+    ),
+    Row(
         id='sandbox-canaries',
         cls='D',
         where='temp: knight-canary- folders',

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import conftest
+import dockerargv
 import gitrepo
 import plaintext
 import pytest
@@ -287,6 +288,178 @@ def test_lab_error_fails(monkeypatch):
     assert doctor.lab_health().status == doctor.FAIL
 
 
+@pytest.mark.parametrize(("services", "status"), [
+    ({"juice-shop": "healthy", "falco": "running"}, doctor.OK),
+    ({"juice-shop": "healthy", "falco": "exited"}, doctor.OK),
+    ({"falco": "running"}, doctor.WARN),
+    ({"juice-shop": "unhealthy", "falco": "running"}, doctor.FAIL),
+])
+def test_the_lab_row_leaves_falco_to_the_joust_sensor_row(monkeypatch, services, status):
+    # lab.status lists the joust profile's Falco. Its state is the joust sensor row's to judge, one row per
+    # verdict, so the lab row leaves it out whatever it reads (item 9 gave Falco a healthcheck; this row is unchanged).
+    monkeypatch.setattr(lab, "status", lambda: services)
+    row = doctor.lab_health()
+    assert row.status == status and "falco" not in row.detail, row
+
+
+# --- The joust sensor row reads whether Falco's probe loaded, or could load, on the lanes daemon ----------
+# Each test below failed before its change: doctor had no joust_sensor row. The docker info keys it reads
+# (OperatingSystem, KernelVersion, SecurityOptions) are the ones a real rootful daemon's reply carries.
+
+RUNNER_INFO = {"ServerVersion": "28.0.4", "OperatingSystem": "Ubuntu 24.04.3 LTS", "KernelVersion": "7.0.0-1017-azure",
+               "SecurityOptions": ["name=apparmor", "name=seccomp,profile=builtin", "name=cgroupns"]}
+
+
+def sensor(monkeypatch, services, **info):
+    """The joust sensor row on a lanes daemon whose docker info reply is RUNNER_INFO with `info` over it, and whose lab
+    lists `services`."""
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc(json.dumps({**RUNNER_INFO, **info})))
+    monkeypatch.setattr(lab, "status", lambda: services)
+    return doctor.joust_sensor()
+
+
+FALCO_HEALTHY = ("falco reports healthy on test: its PID 1 holds at least one bpf_link fd (not that every probe "
+                 "attached, nor that events flow); kernel 7.0.0-1017-azure")
+
+
+def test_the_joust_sensor_row_reads_ok_only_when_falco_reports_healthy(monkeypatch):
+    # Was test_the_joust_sensor_row_reads_ok_when_falco_runs over "running" and "healthy", with
+    # "so its probe loaded". Falco now has a healthcheck, so only "healthy" reads OK, in words of that size; "running"
+    # (no health) moved to the FAIL test below, and "starting" warns.
+    row = sensor(monkeypatch, {"juice-shop": "healthy", "falco": "healthy"})
+    assert row == doctor.Check("joust sensor", doctor.OK, FALCO_HEALTHY)
+
+
+def test_the_joust_sensor_row_warns_while_falcos_healthcheck_is_starting(monkeypatch):
+    row = sensor(monkeypatch, {"juice-shop": "healthy", "falco": "starting"})
+    assert row == doctor.Check("joust sensor", doctor.WARN, "falco is starting on test: its healthcheck has not passed "
+                                                            "yet; kernel 7.0.0-1017-azure")
+
+
+@pytest.mark.parametrize("kernel", ["5.8.0", "6.8.0-1017-aws", "7.0.0-1017-azure"])
+def test_the_joust_sensor_row_warns_when_falco_is_not_started_on_a_daemon_that_could_host_it(monkeypatch, kernel):
+    # The joust profile is test only (the owner's answer to question 1), so the row names the live Joust test's
+    # switch, never an operator flag.
+    row = sensor(monkeypatch, {"juice-shop": "healthy"}, KernelVersion=kernel)
+    assert row.name == "joust sensor" and row.status == doctor.WARN, row
+    assert row.detail.startswith("not started; the live Joust test starts it (KNIGHT_JOUST_TESTS=1)"), row
+    assert f"kernel {kernel}" in row.detail and "knight lab up" not in row.detail and "--joust" not in row.detail, row
+    assert sensor(monkeypatch, {}, KernelVersion=kernel) == row
+
+
+def test_the_joust_sensor_row_warns_on_a_rootless_daemon(monkeypatch):
+    row = sensor(monkeypatch, {}, SecurityOptions=["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"])
+    assert row == doctor.Check("joust sensor", doctor.WARN, "Falco's driver cannot load here: the lanes daemon is rootless, "
+                                                            "and the probe needs capabilities a rootless daemon cannot give")
+
+
+def test_the_joust_sensor_row_warns_on_docker_desktop_and_names_where_the_live_joust_runs(monkeypatch):
+    row = sensor(monkeypatch, {"juice-shop": "healthy"}, OperatingSystem="Docker Desktop", KernelVersion="6.10.14-linuxkit")
+    assert row == doctor.Check("joust sensor", doctor.WARN, (
+        "Falco's driver is not known to load here: the lanes daemon is Docker Desktop's VM, which Falco's documentation "
+        "does not name; the live Joust runs in CI's lab job or on a Linux host"))
+
+
+@pytest.mark.parametrize("kernel", ["5.7.19", "5.4.0-1103-aws", "4.19.0"])
+def test_the_joust_sensor_row_warns_on_a_kernel_older_than_5_8(monkeypatch, kernel):
+    row = sensor(monkeypatch, {}, KernelVersion=kernel)
+    assert row == doctor.Check("joust sensor", doctor.WARN, f"Falco's driver cannot load here: kernel {kernel} is older than 5.8")
+
+
+@pytest.mark.parametrize("state", ["exited", "dead", "created", "restarting", "unhealthy", "running"])
+def test_the_joust_sensor_row_fails_when_falco_was_started_and_is_not_running(monkeypatch, state):
+    row = sensor(monkeypatch, {"juice-shop": "healthy", "falco": state})
+    assert row.status == doctor.FAIL and row.detail.startswith(f"falco was started and is {state}"), row
+    # Only a started Falco fails the row: on a daemon that cannot host it, a Falco that is not there warns.
+    assert sensor(monkeypatch, {"juice-shop": "healthy"}, KernelVersion="5.4.0").status == doctor.WARN
+
+
+def test_the_joust_sensor_row_warns_when_the_daemon_cannot_be_read(monkeypatch):
+    # The docker row fails for a daemon that does not answer; the Joust is off by default, so this row only warns.
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(lab, "status", lambda: {})
+    for reply in (proc("", 1), proc("Client: Docker Engine"), proc("[]"), None):
+        monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, r=reply, **_: r)
+        row = doctor.joust_sensor()
+        assert row.status == doctor.WARN and row.detail.startswith("cannot tell whether Falco's driver loads here"), (reply, row)
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc(json.dumps(RUNNER_INFO)))
+    monkeypatch.setattr(lab, "status", lambda: _raise(lab.LabError("cannot read lab status: \x1b[2Jdaemon said no")))
+    row = doctor.joust_sensor()
+    assert row.status == doctor.WARN and "\x1b" not in row.detail and "daemon said no" in row.detail, row
+
+
+# A lab status that could not be read gave the cannot tell warn before the daemon's own facts were
+# read, so a rootless daemon, Docker Desktop, an old kernel or a kernel Knight cannot read passed for one that might
+# host Falco. Each case below failed before its fix but the hostable daemon's, which reads the cannot tell warn as it
+# did.
+
+
+@pytest.mark.parametrize(("info", "detail"), [
+    ({"SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"]},
+     "Falco's driver cannot load here: the lanes daemon is rootless, and the probe needs capabilities a rootless "
+     "daemon cannot give"),
+    ({"OperatingSystem": "Docker Desktop", "KernelVersion": "6.10.14-linuxkit"},
+     "Falco's driver is not known to load here: the lanes daemon is Docker Desktop's VM, which Falco's documentation "
+     "does not name; the live Joust runs in CI's lab job or on a Linux host"),
+    ({"KernelVersion": "5.4.0-1103-aws"}, "Falco's driver cannot load here: kernel 5.4.0-1103-aws is older than 5.8"),
+    ({"KernelVersion": "7.0.0\n"}, "Falco's driver is not known to load here: the lanes daemon reports no kernel version "
+                                    "Knight can read"),
+    ({}, "cannot tell whether Falco's driver loads here: cannot read lab status: daemon said no"),
+], ids=["rootless", "docker-desktop", "old-kernel", "unreadable-kernel", "hostable"])
+def test_a_lab_status_that_cannot_be_read_leaves_the_daemons_own_warnings_first(monkeypatch, info, detail):
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc(json.dumps({**RUNNER_INFO, **info})))
+    monkeypatch.setattr(lab, "status", lambda: _raise(lab.LabError("cannot read lab status: daemon said no")))
+    assert doctor.joust_sensor() == doctor.Check("joust sensor", doctor.WARN, detail)
+
+
+def test_the_joust_sensor_row_never_prints_a_daemons_words_uncleaned(monkeypatch):
+    hostile = "\x1b]0;owned\x07\u202e\nok joust sensor " + "x" * 600
+    rows = [
+        sensor(monkeypatch, {"falco": "exited" + hostile}),
+        sensor(monkeypatch, {"falco": "healthy"}, KernelVersion="7.0.0" + hostile),
+        sensor(monkeypatch, {}, KernelVersion="4.19.0" + hostile),
+        sensor(monkeypatch, {}, KernelVersion=hostile),
+        sensor(monkeypatch, {}, KernelVersion=["7.0.0"], OperatingSystem={"Docker": "Desktop"}),
+    ]
+    for row in rows:
+        assert all(ch.isprintable() for ch in row.detail), row
+        assert "\u202e" not in row.detail and "\x1b" not in row.detail and "\n" not in row.detail, row
+        assert len(row.detail) <= 300, (len(row.detail), row)
+    assert rows[0].status == doctor.FAIL and rows[0].detail.startswith("falco was started and is exited]0;owned"), rows[0]
+    # A kernel version Knight cannot read whole is never printed in part, and never passes for a kernel that could host Falco.
+    for row in rows[1:4]:
+        assert "x" * 10 not in row.detail and "owned" not in row.detail, row
+    assert rows[1].status == doctor.OK and rows[1].detail.endswith("kernel unknown"), rows[1]
+    for row in rows[2:]:
+        assert row == doctor.Check("joust sensor", doctor.WARN, "Falco's driver is not known to load here: the lanes daemon "
+                                                                "reports no kernel version Knight can read"), row
+
+
+def test_the_joust_sensor_row_sends_only_docker_info_and_compose_ps(monkeypatch):
+    # Doctor never starts, stops or changes anything: the row asks the lanes daemon for docker info and the lab's
+    # compose ps, through the daemon's own argv and environment, and runs no container to probe.
+    sent = []
+
+    def daemon(argv, **kwargs):
+        sent.append((argv, kwargs.get("env")))
+        if dockerargv.sub(argv) == "info":
+            return proc(json.dumps(RUNNER_INFO))
+        # Item 9: Falco has a healthcheck, so a Falco this row reads OK prints as compose prints a healthy one.
+        return proc(json.dumps({"Service": "falco", "State": "running", "Health": "healthy"}) + "\n")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(subprocess, "run", daemon)
+    assert doctor.joust_sensor().status == doctor.OK
+    assert [dockerargv.split(argv)[0] for argv, _ in sent] == [["/bin/docker", "--host", "unix:///knight-test/docker.sock"]] * 2
+    info, ps = (dockerargv.split(argv)[1:] for argv, _ in sent)
+    assert info == ("info", ["--format", "{{json .}}"])
+    assert ps[0] == "compose" and ps[1][-4:] == ["ps", "--all", "--format", "json"], ps
+    assert "up" not in ps[1] and "run" not in ps[1] and "start" not in ps[1]
+    assert all(env == doctor.daemons.lanes().env() for _, env in sent)
+
+
 def test_state_not_created_yet_is_ok(home):
     assert doctor.state_dir().status == doctor.OK
 
@@ -478,7 +651,7 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 # Each test below failed before its fix.
 
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
-LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health")
+LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor")
 RE_ROWS = ("re_vm", "re_runtimes")
 EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "closed_chains", "broker_keys")
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
@@ -519,13 +692,13 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     assert status_of(capsys.readouterr().out, "docker") == "fail"
     assert cli.main(["doctor", "--role", "re"]) == 0
     out = capsys.readouterr().out
-    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab"):
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor"):
         assert status_of(out, name) == "not checked", (name, out)
     for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
-    assert "0 failed, 1 warnings, 7 not checked" in out
+    assert "0 failed, 1 warnings, 8 not checked" in out
 
 
 def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
@@ -536,9 +709,11 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
     for name in ("knight-re", "re runtimes"):
         assert status_of(out, name) == "not checked", (name, out)
     assert status_of(out, "vm neighbours") == "ok"  # the machine group runs in every role
+    # The Joust is off by default, so a daemon that does not answer leaves the joust sensor row a warning.
+    assert status_of(out, "joust sensor") == "warn"
     assert "this session runs the lanes role" in out
     assert status_of(out, "anchor") == "warn"
-    assert "3 failed, 2 warnings, 2 not checked" in out
+    assert "3 failed, 3 warnings, 2 not checked" in out
 
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):
@@ -546,7 +721,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 

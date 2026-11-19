@@ -29,7 +29,7 @@ from typing import Any
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
-from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, supply, tools, trust
+from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, parse, passkey, ranges, scope, supply, tools, trust
 from knight import opa as installed_opa
 from knight import audit, deadman, eventlog, intake, keystore, knightd, observe, osint, paths, records
 from knight.gate import RULE_FILES, colon_refusal, repo_root
@@ -59,6 +59,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (LANES, "image scans", "image_scans"),
     (LANES, "tools", "tools_installed"),
     (LANES, "lab", "lab_health"),
+    (LANES, "joust sensor", "joust_sensor"),
     (MACHINE, "state", "state_dir"),
     (MACHINE, "event log", "event_log"),
     (MACHINE, "heartbeat", "heartbeat"),
@@ -341,7 +342,8 @@ def lab_health() -> Check:
     if not lab.compose_file().exists():
         return Check("lab", FAIL, f"{lab.compose_file()} is missing")
     try:
-        services = lab.status()
+        # The joust sensor row judges Falco, one row per verdict, so this row leaves it out.
+        services = {name: h for name, h in lab.status().items() if name != lab.FALCO}
     except lab.LabError as exc:
         return Check("lab", FAIL, str(exc))
     if not services:
@@ -350,6 +352,92 @@ def lab_health() -> Check:
     if bad:
         return Check("lab", FAIL, ", ".join(f"{n} is {h}" for n, h in sorted(bad.items())))
     return Check("lab", OK, f"{', '.join(sorted(services))} healthy at juice-shop.lab.test")
+
+
+# Falco's modern probe, built on the Berkeley Packet Filter (BPF), needs BPF Type Format (BTF) and the BPF ring buffer,
+# which every kernel from 5.8 has.
+FALCO_KERNEL = (5, 8)
+# A kernel version as docker info reports one; anything else from a daemon is never printed, even in part.
+KERNEL_VERSION = re.compile(r"[0-9A-Za-z._+~-]{1,64}")
+# How much of a container state from compose ps the row prints, once cleaned.
+STATE_CHARS = 64
+# Falco's healthcheck (lab/compose.yaml, held whole by check_sensors) reads healthy while its process identifier (PID) 1 holds at least one
+# bpf_link fd: not that every probe attached, nor that events flow. starting is its start period; any other state,
+# running with no health among them, fails the row.
+FALCO_HEALTHY = "healthy"
+FALCO_STARTING = "starting"
+
+
+def _kernel(info: dict[str, Any]) -> tuple[str | None, tuple[int, int] | None]:
+    """The KernelVersion a docker info reply gives, whole and clean, with its major and minor; None for either part
+    Knight cannot read."""
+    found = info.get("KernelVersion")
+    if not isinstance(found, str) or not KERNEL_VERSION.fullmatch(found):
+        return None, None
+    numbers = re.match(r"(\d+)\.(\d+)", found)
+    return found, (int(numbers.group(1)), int(numbers.group(2))) if numbers else None
+
+
+def joust_sensor(daemon: daemons.Daemon | None = None) -> Check:
+    """Whether Falco, the Joust's sensor, reports healthy on the lanes daemon, or `daemon`: its PID 1 holds at least one
+    bpf_link fd, no more; or, when it is not started, whether that daemon could load the probe at all.
+
+    It reads docker info, as the rootless runtime row does, and the lab's services, as the lab row does, and starts
+    nothing: the joust profile is test only, started by the live Joust test. A daemon that cannot host Falco is a
+    warning, never a failure, since the Joust is off by default; a Falco still in its healthcheck's start period warns;
+    the row fails only when Falco was started and is neither healthy nor starting. Every word taken from the daemon is cleaned and bounded before it is printed, and a kernel version is
+    printed only whole.
+    """
+    name = "joust sensor"
+    unread = "cannot tell whether Falco's driver loads here"
+    try:
+        daemon = daemon or daemons.lanes()
+        argv = daemon.argv("info", "--format", "{{json .}}")
+    except daemons.DaemonError:
+        return Check(name, WARN, f"{unread}: cannot ask the Docker daemon")
+    proc = _run(argv, 20, env=daemon.env())
+    if proc is None or proc.returncode != 0:
+        return Check(name, WARN, f"{unread}: the Docker daemon {daemon.name} is not answering")
+    try:
+        info = json.loads(proc.stdout)
+    except ValueError:
+        info = None
+    if not isinstance(info, dict):
+        return Check(name, WARN, f"{unread}: the Docker daemon's reply to docker info is not a JSON object")
+    version, numbers = _kernel(info)
+    # Decided from docker info alone, so a lab status that cannot be read never hides a daemon that cannot host Falco.
+    cannot = _cannot_host(info, version, numbers)
+    try:
+        state = lab.status().get(lab.FALCO)
+    except lab.LabError as exc:
+        return Check(name, WARN, cannot or f"{unread}: {parse.clean(str(exc)) or 'cannot read lab status'}")
+    kernel = f"kernel {version or 'unknown'}"
+    if state == FALCO_HEALTHY:
+        return Check(name, OK, f"falco reports healthy on {daemon.name}: its PID 1 holds at least one bpf_link fd (not "
+                               f"that every probe attached, nor that events flow); {kernel}")
+    if state == FALCO_STARTING:
+        return Check(name, WARN, f"falco is starting on {daemon.name}: its healthcheck has not passed yet; {kernel}")
+    if state is not None:
+        said = (parse.clean(str(state)) or "unknown")[:STATE_CHARS]
+        return Check(name, FAIL, f"falco was started and is {said}; `knight lab down` removes it")
+    if cannot:
+        return Check(name, WARN, cannot)
+    return Check(name, WARN, f"not started; the live Joust test starts it (KNIGHT_JOUST_TESTS=1); this daemon could host "
+                             f"it: rootful, kernel {version}, not Docker Desktop")
+
+
+def _cannot_host(info: dict[str, Any], version: str | None, numbers: tuple[int, int] | None) -> str | None:
+    """Why the daemon a docker info reply describes cannot load Falco's probe, or is not known to; None when it could."""
+    if daemons.rootless_from_info(info):
+        return "Falco's driver cannot load here: the lanes daemon is rootless, and the probe needs capabilities a rootless daemon cannot give"
+    if info.get("OperatingSystem") == "Docker Desktop":
+        return ("Falco's driver is not known to load here: the lanes daemon is Docker Desktop's VM, which Falco's "
+                "documentation does not name; the live Joust runs in CI's lab job or on a Linux host")
+    if version is None or numbers is None:
+        return "Falco's driver is not known to load here: the lanes daemon reports no kernel version Knight can read"
+    if numbers < FALCO_KERNEL:
+        return f"Falco's driver cannot load here: kernel {version} is older than 5.8"
+    return None
 
 
 def _private(path: Path) -> bool:

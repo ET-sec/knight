@@ -30,6 +30,11 @@ install_seconds = 284
 "tests/live/test_witness_live.py" = 71.101
 "tests/live/test_ipv6_live.py" = 66.097
 "tests/live/test_broker_live.py" = 20.375
+# A PROJECTION, not a CI measurement: the lab job's live step now sets KNIGHT_JOUST_TESTS, so the module's two live
+# tests start Falco under the joust profile (its image pull and its probe load), run one knight scan against the lab
+# and pull the alert file, then run the walls canary. Projected from a short lab scan's share of tests/test_m3_exit.py
+# plus Falco's pull and start; replaced after the lab job's first run that sets the switch.
+"tests/live/test_joust_live.py" = 180.0
 "tests/live/test_tools_install_live.py" = 19.441
 "tests/test_wrapper_live.py" = 47.703
 

@@ -47,6 +47,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [concepts/](concepts/README.md) | Primers on networking, web, identity, artificial intelligence (AI), Model Context Protocol (MCP) and red team methodology |
 | [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
 | [tool-freshness.md](tool-freshness.md) | How stale pins and known vulnerabilities in pinned tools are found, and how an update reaches `main` with no automatic merge |
+| [joust.md](joust.md) | The Joust: what each verdict means, how a pull of a sensor's alerts judges a step, and what the lab's Falco can and cannot see |
 | [witness.md](witness.md) | The capture witness: an independent measurement of what crossed the lab's wire in the continuous integration (CI) lab job, judged against the audit chain; its three assertions, CI steps, controls, limits and how to read a failure |
 | [events.md](events.md) | The event logs `knightd` writes: where they are, the one schema, the heartbeat, the audit export and why no event is evidence |
 | [data-status.md](data-status.md) | `knight data status`: per engagement and per data class, how much Knight keeps on this machine and where, read by stat alone |

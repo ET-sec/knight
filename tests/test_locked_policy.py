@@ -1175,8 +1175,8 @@ def test_an_import_from_another_data_root_in_gate_rego_is_a_finding(locked, tmp_
 # opa test loads every data file under the three folders at the data root, hidden ones and .tar.gz bundles too, so a
 # data file the gate never loads can add to what the tests see, even at data.catalog.tools, which gate.rego may read.
 OTHER_FILE_MSG = ("is a file under policy/, catalog/ and examples/scope/ other than the Rego files under policy/,"
-                  " policy/locked.txt and the data files catalog/tools.yaml, catalog/verification.yaml and"
-                  " examples/scope/lab.yaml; opa test loads every data file and bundle there, so another one could"
+                  " policy/locked.txt and the data files catalog/sensors.yaml, catalog/tools.yaml,"
+                  " catalog/verification.yaml and examples/scope/lab.yaml; opa test loads every data file and bundle there, so another one could"
                   " change what the tests see and the gate never loads; to keep it there, add its path to DATA_FILES"
                   " in scripts/locked_policy.py, and to TOP_KEYS with its one top-level key when the gate never loads"
                   " it")

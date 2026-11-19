@@ -508,6 +508,15 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: removed when the process exits
 - Written by: `src/knight/confine.py` `_empty_docker_config`
 
+### falco-alerts-temp
+
+- Where: `temp: a knight-falco- folder, then the path lab.alerts is given, written owner only`
+- Holds: the lab's Falco alert file, copied out of its container: one record for each connection the lab target accepted, with both addresses and the port, in plaintext
+- Cap: none on the temp copy, which docker compose cp writes whole before its size is checked; then parse.FALCO_MAX_INPUT at the given path
+- Lifetime: the temp folder is removed when the copy ends; the copy at the given path is the caller's to remove
+- Gap: LIMITATIONS: The lab's Falco alert file lands whole before its size is checked
+- Written by: `src/knight/lab.py` `alerts`
+
 ### sandbox-canaries
 
 - Where: `temp: knight-canary- folders`

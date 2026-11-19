@@ -14,7 +14,11 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | OWASP | Open Worldwide Application Security Project, the foundation that publishes the Top 10 list of web application risks a report's findings cite |
 | OSINT | Open source intelligence: facts read from public sources, the work of Knight's OSINT lane |
 | Squire | A separate defender project (an agent that works like a security operations center analyst) that Knight can be scored against; any detection tool can take its place |
-| Joust | Comparing what Knight did with what the defender detected, step by step |
+| Joust | Comparing what Knight did with what the defender detected, step by step ([joust.md](joust.md)) |
+| Joust pull | One read of a sensor's alert file by `knight joust ingest`, recorded as a `joust_pull` entry in the audit chain before any verdict it writes |
+| Joust verdict | One step's result in a pull, a `joust_verdict` entry: `alerted`, `logged_silent` or `invisible`, with its fidelity and the counts a status alone would hide |
+| Sensor | A defender's tool that watches the lab from outside Knight's calls and writes the alerts the Joust reads; the lab's one sensor is Falco, declared in `catalog/sensors.yaml` |
+| BPF | Berkeley Packet Filter, the kernel's way to run small checked programs on kernel events; Falco's modern extended BPF (eBPF) probe watches system calls through it |
 | Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
 | Harness | The code loop that takes the selected job, checks it, runs the tool, and stores the result. The only code that runs tools |
 | Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |

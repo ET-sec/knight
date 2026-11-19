@@ -1,0 +1,64 @@
+# The sensors the Joust reads, and what each may hold.
+#
+# A sensor watches the lab from outside Knight's calls and writes alerts the
+# Joust scores each step against. Each row names its lab service and declares
+# every privilege that service holds. scripts/check_repo.py (check_sensors)
+# fails when the row's shape is off, when the base image differs from the
+# Dockerfile's, when any of the three hashes differs from its tracked file,
+# when the compose service's settings differ from the row, when the row
+# reaches past the load test's set (the four capabilities and two read only
+# mounts below, no network, AppArmor's default profile, no Docker socket,
+# never privileged), when its profiles are anything but [joust], when the
+# lab's Falco config names a plugin, and when another lab service holds a
+# key past a short allow list (a capability, privileged, the host's
+# namespaces, a device, extends or volumes_from among them), loosens
+# cap_drop ALL or no-new-privileges, mounts a host path, joins a network
+# the file does not declare or none, or builds from anything but a folder
+# under lab/, or the compose file includes another, declares any network
+# but the one internal lab network, knight-lab, or binds a host path
+# through a top level volume, secret or config, or lab/compose.ipv6.yaml,
+# which compose merges over the lab, sets anything but the services'
+# addresses and the lab network's IPv6 settings. /catalog/ is under
+# CODEOWNERS, so a privilege change to a sensor needs a change here that a
+# reviewer sees. The policy gate never reads this file (gate.RULE_FILES), and
+# the one top-level key keeps it apart from tools.yaml's `catalog` key
+# wherever the whole folder is loaded.
+#
+# Each row has:
+#   name           the sensor.
+#   status         test_only: only a live test starts it (lab.up(joust=True)).
+#   service        its service in lab/compose.yaml.
+#   dockerfile     the Dockerfile that builds it; its one FROM line is image,
+#                  and dockerfile_sha256 that file's SHA-256, so a RUN, COPY or
+#                  CMD that changes what Falco loads needs a change here too.
+#   image          the base image, by tag and manifest list digest.
+#   config         its config file, and config_sha256 that file's SHA-256.
+#   rules          its rule file, and rules_sha256 that file's SHA-256.
+#   profiles, network_mode, cap_add, volumes, security_opt, environment,
+#   privileged     the compose service's own values, which must equal these.
+#   docker_socket  false: no sensor mounts a container socket.
+#   reads, sends   what it reads and what it sends, in plain words.
+sensors:
+  - name: falco
+    status: test_only
+    service: falco
+    dockerfile: lab/falco/Dockerfile
+    dockerfile_sha256: a69747e674cfab66e0d44275df4e2b714926af3b649c5f62daef32df7138bde5
+    image: falcosecurity/falco:0.45.2@sha256:1562a643953f938e02f47319b5214d93a235f11f646d60e9b8a516fd5a64698e
+    config: lab/falco/falco.yaml
+    config_sha256: 382e4cfcfbdd0b7a8779adcfe15ffcb337c990a91eabbc720ab7115111ad200c
+    rules: lab/falco/knight_lab_rules.yaml
+    rules_sha256: fce682a930615ee15d159222f8b18bb00b8a59b019f5219bf021ad68d65d65bf
+    profiles: [joust]
+    network_mode: none
+    cap_add: [BPF, PERFMON, SYS_RESOURCE, SYS_PTRACE]
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys/kernel/tracing:/sys/kernel/tracing:ro
+    security_opt: ["no-new-privileges:true", "apparmor=docker-default"]
+    environment:
+      HOST_ROOT: /host
+    privileged: false
+    docker_socket: false
+    reads: the system calls of the kernel the lab runs on, through its eBPF probe, and the host's /proc and tracing folder read only
+    sends: nothing; it has no network, and its alerts go to a file in its own container that lab.alerts copies out

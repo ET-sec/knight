@@ -22,9 +22,9 @@ since each lets the tests see a rule or data the gate never loads:
 - a Rego file under TESTED outside policy/;
 - any file under TESTED other than the Rego files under policy/, policy/locked.txt and the data files DATA_FILES,
   refused by its name, since opa test also loads hidden files and .tar.gz bundles there;
-- in catalog/verification.yaml and examples/scope/lab.yaml, which the tests load and the gate does not (TOP_KEYS),
-  a column-zero line other than a blank line, a comment and the one line of the file's top-level key, and a line
-  break other than a line feed or a carriage return before one;
+- in catalog/sensors.yaml, catalog/verification.yaml and examples/scope/lab.yaml, which the tests load and the gate
+  does not (TOP_KEYS), a column-zero line other than a blank line, a comment and the one line of the file's top-level
+  key, and a line break other than a line feed or a carriage return before one;
 - in RULE_FILES, a line that names data without .scope or .catalog.tools right after it, the two roots the gate
   loads (ROOTS), and an import other than rego.v1 or one from those two roots;
 - another file in the package of policy/gate.rego, a rule head whose name a dot follows, and a package that is a
@@ -159,11 +159,11 @@ RULE_IMPORT = re.compile(r"import[ \t]+(?:rego\.v1|data\.(?:scope|catalog\.tools
 # The data files under TESTED, which a test holds equal to what git tracks there beside the Rego files under policy/
 # and LOCKED. opa test loads every data file under TESTED at the data root, hidden ones and .tar.gz bundles too, so
 # any other file there is refused by its name, unread.
-DATA_FILES = ("catalog/tools.yaml", "catalog/verification.yaml", "examples/scope/lab.yaml")
+DATA_FILES = ("catalog/sensors.yaml", "catalog/tools.yaml", "catalog/verification.yaml", "examples/scope/lab.yaml")
 # The data files opa test loads and the gate never does, each with the one top-level key it may hold. Every line at
 # column zero but that key's line, a blank line and a comment is refused, so the file adds nothing under data beside
 # its key. catalog/tools.yaml, which the gate loads too, is left to scripts/check_repo.py.
-TOP_KEYS = {"catalog/verification.yaml": "verification", "examples/scope/lab.yaml": "scope"}
+TOP_KEYS = {"catalog/sensors.yaml": "sensors", "catalog/verification.yaml": "verification", "examples/scope/lab.yaml": "scope"}
 # YAML ends a line at a carriage return, at U+0085 and at U+2028 and U+2029 as well as at a line feed.
 BREAKS = ("\r", "\x85", "\u2028", "\u2029")
 # The bare names of the built-ins of OPA 1.22.0, the release src/knight/opa.py pins, the names in the output of

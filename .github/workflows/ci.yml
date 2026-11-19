@@ -82,6 +82,7 @@ jobs:
           tests/test_check_repo_anchor.py
           tests/test_check_repo_docker.py
           tests/test_check_repo_models.py
+          tests/test_check_repo_sensors.py
           tests/test_check_repo_shards.py
           tests/test_check_repo_tracked.py
           tests/test_ci.py
@@ -172,6 +173,7 @@ jobs:
           tests/live/test_guard_counts_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_isolation_live.py
+          tests/live/test_joust_live.py
           tests/live/test_memory_record_live.py
           tests/live/test_witness_live.py
           tests/property/test_decide_properties.py
@@ -501,6 +503,11 @@ jobs:
   # lure, decoy and sink, then gVisor's own kernel, capabilities and limits
   # (the same tests run on the Mac against knight-re). Docker is
   # preinstalled on the runner; runsc is added beside runc, which stays the default.
+  # The live step also sets KNIGHT_JOUST_TESTS (Decision 11), so tests/live/test_joust_live.py
+  # starts Falco under the joust profile and runs the live Joust test and the walls canary
+  # against the runner's own kernel. The take-down names the joust profile beside the others,
+  # and a failed job keeps Falco's whole alert file in the capture artifact. No job, action
+  # or required check is added for it; check_lab_list holds lab-2 to the same steps.
   lab:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -660,6 +667,7 @@ jobs:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
           KNIGHT_EXPECT_LAB_IPV6: "1"
+          KNIGHT_JOUST_TESTS: "1"
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -rs tests/test_lab.py
@@ -672,6 +680,7 @@ jobs:
           tests/live/test_witness_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_broker_live.py
+          tests/live/test_joust_live.py
           tests/live/test_tools_install_live.py
           tests/test_wrapper_live.py
           --durations=15
@@ -689,6 +698,16 @@ jobs:
           sudo cat "$dir/tcpdump.log"
           if sudo grep -Eq '^[1-9][0-9]* packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi
           if ! sudo grep -Eq '^0 packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi
+      # The live Joust test copies Falco's whole alert file into its own pytest folder before it removes the Falco
+      # service, since the lab is down by the end of the live step. When the job failed, this step copies that file out
+      # of pytest's temporary root, which it names as pytest does, and the artifact below keeps it. A job whose live
+      # tests never started Falco finds no file and keeps none.
+      - name: Copy Falco's alert file out when the job failed
+        if: failure()
+        run: |
+          root="$(python -c 'import getpass, pathlib, tempfile; print(pathlib.Path(tempfile.gettempdir(), "pytest-of-" + getpass.getuser()))')"
+          mkdir -p "$RUNNER_TEMP/joust"
+          find "$root" -name falco-alerts.json -type f -exec cp {} "$RUNNER_TEMP/joust/" \; || true
       # The capture is kept only when the job failed, so a red run can be read packet by packet.
       - name: Keep the capture when the job failed
         if: failure()
@@ -698,6 +717,7 @@ jobs:
           path: |
             /var/lib/knight-witness/lab.pcap
             /var/lib/knight-witness/tcpdump.log
+            ${{ runner.temp }}/joust/falco-alerts.json
           if-no-files-found: ignore
       - name: gVisor runtime tests
         env:
@@ -738,7 +758,7 @@ jobs:
           grep -Eq '^chain intact: [1-9][0-9]* entries$' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }
       - name: Take the lab down
         if: always()
-        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans
+        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
 
   # The second lab job: it runs the M5 live tests, and for now the existing live modules
   # no doc ties to the lab job, so the required lab job stays under its minute budget. check_lab_list
@@ -904,6 +924,7 @@ jobs:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
           KNIGHT_EXPECT_LAB_IPV6: "1"
+          KNIGHT_JOUST_TESTS: "1"
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -rs tests/test_audit.py
@@ -929,6 +950,16 @@ jobs:
           sudo cat "$dir/tcpdump.log"
           if sudo grep -Eq '^[1-9][0-9]* packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi
           if ! sudo grep -Eq '^0 packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi
+      # The live Joust test copies Falco's whole alert file into its own pytest folder before it removes the Falco
+      # service, since the lab is down by the end of the live step. When the job failed, this step copies that file out
+      # of pytest's temporary root, which it names as pytest does, and the artifact below keeps it. A job whose live
+      # tests never started Falco finds no file and keeps none.
+      - name: Copy Falco's alert file out when the job failed
+        if: failure()
+        run: |
+          root="$(python -c 'import getpass, pathlib, tempfile; print(pathlib.Path(tempfile.gettempdir(), "pytest-of-" + getpass.getuser()))')"
+          mkdir -p "$RUNNER_TEMP/joust"
+          find "$root" -name falco-alerts.json -type f -exec cp {} "$RUNNER_TEMP/joust/" \; || true
       # The capture is kept only when the job failed, so a red run can be read packet by packet.
       - name: Keep the capture when the job failed
         if: failure()
@@ -938,10 +969,11 @@ jobs:
           path: |
             /var/lib/knight-witness/lab.pcap
             /var/lib/knight-witness/tcpdump.log
+            ${{ runner.temp }}/joust/falco-alerts.json
           if-no-files-found: ignore
       - name: Take the lab down
         if: always()
-        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans
+        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
 
   repo-checks:
     runs-on: ubuntu-24.04
