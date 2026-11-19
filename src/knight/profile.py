@@ -125,6 +125,16 @@ CREDENTIAL_DELIVERIES = ("stdin",)
 # module's imports need, and tests/test_check_repo_attack.py holds the two equal.
 ATTACK_ID = re.compile(r"T[0-9]{4}(\.[0-9]{3})?")
 MAX_ATTACK_IDS = 16
+# A MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS) technique id, AML.T and four
+# digits, or a sub-technique id with a dot and three more (AML.T0051, AML.T0051.001); an ATLAS tactic (AML.TA0002) is
+# not one. ATT&CK has no technique for prompt injection, so an ai or mcp profile names its ATLAS ids under `atlas`,
+# and only a profile of a lane in ATLAS_LANES may. Profile.atlas hands the list to a call's `call` entry
+# and run record as atlas_ids, and to nothing that reads attack_ids: the Joust and the ATT&CK Navigator layer never
+# see it. scripts/check_repo.py check_attack_ids keeps the same three values, and tests/test_check_repo_attack.py
+# holds them equal.
+ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
+MAX_ATLAS_IDS = 16
+ATLAS_LANES = frozenset({"ai", "mcp"})
 
 
 class ProfileError(Exception):
@@ -155,9 +165,19 @@ class Profile:
         """The MITRE ATT&CK technique ids the profile's `attack` list names, in file order, or none when it names none.
 
         validate refuses a list out of shape and takes a profile with none; scripts/check_repo.py check_attack_ids
-        requires a valid one on every tracked profile.
+        requires a valid one on every tracked profile outside ATLAS_LANES, and of an ai or mcp profile this list, an
+        `atlas` list or both.
         """
         found = self.data.get("attack")
+        return tuple(found) if isinstance(found, list) else ()
+
+    @property
+    def atlas(self) -> tuple[str, ...]:
+        """The MITRE ATLAS technique ids the profile's `atlas` list names, in file order, or none when it names none.
+
+        validate refuses a list out of shape, and any `atlas` list on a profile of a lane outside ATLAS_LANES.
+        """
+        found = self.data.get("atlas")
         return tuple(found) if isinstance(found, list) else ()
 
     @property
@@ -454,6 +474,11 @@ def validate(data: Any, lane: str, tool: str) -> None:
         _validate_output(data["output"], "parser" in data, f"{lane}/{tool}")
     if "attack" in data:
         _validate_attack(data["attack"])
+    if "atlas" in data:
+        # The lane the profile is loaded under decides, and it equals the file's own lane by the check above.
+        if lane not in ATLAS_LANES:
+            raise ProfileError("atlas names MITRE ATLAS ids, which only an ai or mcp profile may carry")
+        _validate_atlas(data["atlas"])
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
@@ -499,6 +524,20 @@ def _validate_attack(ids: Any) -> None:
         and len(set(ids)) == len(ids)
     ):
         raise ProfileError(f"attack must be a list of 1 to {MAX_ATTACK_IDS} MITRE ATT&CK technique ids, each such as T1046 or T1595.002, none named twice")
+
+
+def _validate_atlas(ids: Any) -> None:
+    """`atlas`: a list of 1 to MAX_ATLAS_IDS strings, each a full match of ATLAS_ID, none twice.
+
+    The refusal is fixed words and quotes nothing from the list, which may hold any text.
+    """
+    if not (
+        isinstance(ids, list)
+        and 1 <= len(ids) <= MAX_ATLAS_IDS
+        and all(isinstance(i, str) and ATLAS_ID.fullmatch(i) for i in ids)
+        and len(set(ids)) == len(ids)
+    ):
+        raise ProfileError(f"atlas must be a list of 1 to {MAX_ATLAS_IDS} MITRE ATLAS technique ids, each such as AML.T0051 or AML.T0051.001, none named twice")
 
 
 def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:

@@ -9358,3 +9358,82 @@ def test_docker_runs_own_exit_never_ends_a_call_done_whatever_its_record_says(ve
         run.assets("lab-001", "r1")
     entry = _call_entry()
     assert entry["status"] == "failed" and entry["reasons"] == result.reasons
+
+
+# --- a call to a profile with ATLAS ids carries them as atlas_ids ------------------------------
+# The first test and the profile-names-two case failed before their fix: no call entry or run record carried a
+# profile's ATLAS ids; the no-key tests pin the shape that must not change. No shipped profile
+# names one on main (only an ai or mcp profile may), so these give the loaded nmap profile ATLAS ids through
+# Profile.atlas. The key exists only when the profile names an id, so every
+# other entry and record keeps the shape the parity pair and tests/test_unstopped_line.py's key sets hold.
+ATLAS_IDS = ("AML.T0051.000", "AML.T0051.001")
+
+
+def _nmap_names_atlas(monkeypatch, ids=ATLAS_IDS) -> None:
+    monkeypatch.setattr(profile.Profile, "atlas", property(lambda self: ids if self.data.get("tool") == "nmap" else ()))
+
+
+def _record_and_entry(result) -> tuple[dict, dict]:
+    entry = audit.read("lab-001")[-1]
+    assert entry["kind"] == "call" and entry["data"]["record"] == result.record.name
+    return json.loads(sealed.text(result.record)), entry["data"]
+
+
+@needs_opa
+def test_a_call_to_a_profile_with_atlas_ids_carries_them_in_its_entry_and_its_record(verified, home, docker, monkeypatch):
+    _nmap_names_atlas(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record, entry = _record_and_entry(result)
+    assert record["atlas_ids"] == entry["atlas_ids"] == list(ATLAS_IDS)
+    # The ATT&CK ids stay as they were: the Joust and the Navigator layer read attack_ids alone.
+    assert record["attack_ids"] == entry["attack_ids"] == ["T1046", "T1595.001"]
+
+
+@needs_opa
+def test_a_call_to_a_profile_with_no_atlas_ids_carries_no_atlas_key(verified, home, docker):
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record, entry = _record_and_entry(result)
+    assert "atlas_ids" not in record and "atlas_ids" not in entry
+    # Nor does a call refused before its profile is read: it never had a field it never knew.
+    refused = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
+    assert refused.status == "refused", refused.reasons
+    record, entry = _record_and_entry(refused)
+    assert "atlas_ids" not in record and "atlas_ids" not in entry
+
+
+@needs_opa
+@pytest.mark.parametrize("names", [(), ATLAS_IDS], ids=["profile-names-none", "profile-names-two"])
+def test_a_calls_own_document_or_inputs_never_set_its_atlas_ids(verified, home, docker, monkeypatch, names):
+    # One source only: prof.atlas of the loaded profile. An atlas_ids key planted in the
+    # call's own document or in its inputs reaches neither the entry nor the record.
+    _nmap_names_atlas(monkeypatch, names)
+    planted = ["AML.T0099.999"]
+    # A key of the call's own document: the call runs, so the planted list had every chance to reach `extra`.
+    ran = run.execute(dict(SCAN, atlas_ids=planted), verified[0], verified[2])
+    assert ran.status == "done", ran.reasons
+    held_ran = _record_and_entry(ran)
+    # A key of its inputs: the input check refuses an input the profile does not declare, before `extra` exists, so it
+    # is that check which holds this half, and the refused call carries no ATLAS ids at all.
+    refused = run.execute(dict(SCAN, inputs={**SCAN["inputs"], "atlas_ids": planted}), verified[0], verified[2])
+    assert refused.status == "refused" and refused.reasons == ["unknown input 'atlas_ids'; this profile takes port_profile, ports"], refused.reasons
+    held_refused = _record_and_entry(refused)
+    for (record, entry), expected in ((held_ran, list(names) or None), (held_refused, None)):
+        for held in (record, entry):
+            assert held.get("atlas_ids") == expected, (expected, held.get("atlas_ids"))
+            # The run record keeps the call's own document whole under `call`, as it keeps every call; outside it the
+            # planted id is nowhere.
+            assert "AML.T0099.999" not in json.dumps({k: v for k, v in held.items() if k != "call"}), sorted(held)
+
+
+@needs_opa
+def test_a_call_the_gate_refuses_after_its_profile_loaded_carries_the_same_atlas_ids_in_its_entry_and_its_record(verified, home, docker, monkeypatch):
+    # The gate refuses a target the scope does not list after the profile is read and `extra` is built, so its record
+    # and its entry both carry the profile's ATLAS ids, as they carry its ATT&CK ids.
+    _nmap_names_atlas(monkeypatch)
+    result = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ['target "keycloak.lab.test" is not in scope'], result.reasons
+    record, entry = _record_and_entry(result)
+    assert record["atlas_ids"] == entry["atlas_ids"] == list(ATLAS_IDS)
+    assert record["attack_ids"] == entry["attack_ids"] == ["T1046", "T1595.001"]

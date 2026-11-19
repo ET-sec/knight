@@ -154,7 +154,9 @@ Order matters, and every step fails closed:
    refused before it was known. The source address is also null for a
    call that committed when its guard's address could not be read; the
    commit's `call_started` entry then holds why in `source.reason`, in
-   fixed words. Refusals are
+   fixed words. The call entry and the run record also carry `atlas_ids`,
+   an ai or mcp profile's MITRE ATLAS ids, only when the profile names one
+   and the call got past reading it. Refusals are
    recorded too, with the gate's reasons. A decoy refusal gate.ask made
    without the policy's answer (gate._decoy_hold) also carries
    `gate_no_answer`, which says why the gate's decision is absent and
@@ -786,6 +788,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "daemon": extra.get("daemon"),
             "start_entry": extra.get("start_entry"),
             "attack_ids": extra.get("attack_ids"),
+            # Only a call to a profile that names ATLAS ids carries them, so every other entry keeps its shape.
+            **({"atlas_ids": extra["atlas_ids"]} if extra.get("atlas_ids") else {}),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
             # Only a decoy refusal the gate gave no answer about carries why its decision is absent (gate.Decision.no_answer).
@@ -1466,6 +1470,11 @@ def _execute(
     # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
     # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
     extra["attack_ids"] = list(prof.attack)
+    # Its MITRE ATLAS ids (an ai or mcp profile's, profile.ATLAS_LANES), from the loaded profile alone, only when it names
+    # one: the run record takes `extra` whole, so a key set for every call would change every record's shape. Nothing
+    # that reads attack_ids (the Joust, the ATT&CK Navigator layer) reads this.
+    if prof.atlas:
+        extra["atlas_ids"] = list(prof.atlas)
     if dry_run:
         return Result("dry_run", call, argv=template)
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or

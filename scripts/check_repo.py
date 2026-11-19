@@ -605,32 +605,76 @@ def check_profiles(errors: list[str]) -> None:
 # that module's imports need, so they are written again here, and tests/test_check_repo_attack.py holds the two equal.
 ATTACK_ID = re.compile(r"T[0-9]{4}(\.[0-9]{3})?")
 MAX_ATTACK_IDS = 16
+# A MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS) technique id (AML.T0051,
+# AML.T0051.001), the most an `atlas` list may name, and the lanes whose profiles may name one: profile.py's three
+# values, written again here for the same reason and held equal by the same test file.
+ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
+MAX_ATLAS_IDS = 16
+ATLAS_LANES = frozenset({"ai", "mcp"})
+
+
+def _attack_error(at: str, ids: object) -> str | None:
+    """The one error for a present `attack` list out of shape, or None for a valid one."""
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ATTACK_IDS:
+        return f"profiles: {at} attack must be a list of 1 to {MAX_ATTACK_IDS} technique ids"
+    bad = [i for i in ids if not (isinstance(i, str) and ATTACK_ID.fullmatch(i))]
+    if bad:
+        return f"profiles: {at} attack holds {bad[0]!r}, which is not a technique id such as T1046 or T1595.002"
+    twice = next((i for n, i in enumerate(ids) if i in ids[:n]), None)
+    if twice is not None:
+        return f"profiles: {at} attack names {twice} twice"
+    return None
+
+
+def _atlas_error(at: str, ids: object) -> str | None:
+    """The one error for a present `atlas` list out of shape, or None for a valid one. It quotes nothing from the list."""
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ATLAS_IDS:
+        return f"profiles: {at} atlas must be a list of 1 to {MAX_ATLAS_IDS} ATLAS technique ids"
+    if not all(isinstance(i, str) and ATLAS_ID.fullmatch(i) for i in ids):
+        return f"profiles: {at} atlas holds an id that is not an ATLAS technique id such as AML.T0051 or AML.T0051.001"
+    if len(set(ids)) != len(ids):
+        return f"profiles: {at} atlas names one id twice"
+    return None
 
 
 def check_attack_ids(errors: list[str]) -> None:
-    """Every tracked profile names the technique ids its tool tries under `attack`: a list of 1 to MAX_ATTACK_IDS
-    strings, each an ATTACK_ID, none twice. One error per profile, naming the file.
+    """Every tracked profile names the technique ids its tool tries, by the lane of the folder it sits in.
 
-    The profile loader refuses a list out of this shape but takes a profile with none (src/knight/profile.py
-    validate), so this check is what requires one on each shipped profile.
+    A profile outside ATLAS_LANES names them under `attack`: a list of 1 to MAX_ATTACK_IDS strings, each an ATTACK_ID,
+    none twice, and names no `atlas` list. A profile of the ai or mcp lane, whose prompt injection techniques ATT&CK does
+    not name, names them under `attack`, under `atlas` (1 to MAX_ATLAS_IDS ATLAS_IDs, none twice) or both.
+    One error per rule a profile breaks, naming the file.
+
+    The profile loader refuses a list out of shape and an `atlas` list outside ATLAS_LANES but takes a profile with
+    neither list (src/knight/profile.py validate), so this check is what requires one on each shipped profile.
     """
     for f in under(ROOT / "profiles", "*/*.yaml"):
         at = f.relative_to(ROOT).as_posix()
+        lane = f.parent.name
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or "attack" not in data:
-            errors.append(f"profiles: {at} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack")
+        if not isinstance(data, dict):
+            if lane in ATLAS_LANES:
+                errors.append(f"profiles: {at} names no technique ids; list the MITRE ATT&CK ids its tool tries under attack, or its MITRE ATLAS ids under atlas")
+            else:
+                errors.append(f"profiles: {at} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack")
             continue
-        ids = data["attack"]
-        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ATTACK_IDS:
-            errors.append(f"profiles: {at} attack must be a list of 1 to {MAX_ATTACK_IDS} technique ids")
+        if lane not in ATLAS_LANES:
+            if "atlas" in data:
+                errors.append(f"profiles: {at} names atlas ids, which only an ai or mcp profile may carry; list its MITRE ATT&CK ids under attack")
+            if "attack" not in data:
+                errors.append(f"profiles: {at} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack")
+                continue
+            found = _attack_error(at, data["attack"])
+            if found:
+                errors.append(found)
             continue
-        bad = [i for i in ids if not (isinstance(i, str) and ATTACK_ID.fullmatch(i))]
-        if bad:
-            errors.append(f"profiles: {at} attack holds {bad[0]!r}, which is not a technique id such as T1046 or T1595.002")
+        if "attack" not in data and "atlas" not in data:
+            errors.append(f"profiles: {at} names no technique ids; list the MITRE ATT&CK ids its tool tries under attack, or its MITRE ATLAS ids under atlas")
             continue
-        twice = next((i for n, i in enumerate(ids) if i in ids[:n]), None)
-        if twice is not None:
-            errors.append(f"profiles: {at} attack names {twice} twice")
+        for found in (_attack_error(at, data["attack"]) if "attack" in data else None,
+                      _atlas_error(at, data["atlas"]) if "atlas" in data else None):
+            if found:
+                errors.append(found)
 
 
 def _key_places(node: object, at: str = "") -> Iterator[tuple[str, str]]:

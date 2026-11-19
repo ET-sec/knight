@@ -503,3 +503,81 @@ def test_the_attack_id_pattern_equals_the_one_check_repo_enforces():
         assert defender().ATTACK_ID.fullmatch(good)
     for bad in ("T12", "t1046", "T1046.1", "T1046.0011", " T1046", "T1046\n"):
         assert defender().ATTACK_ID.fullmatch(bad) is None
+
+
+# --- a call's MITRE ATLAS ids never reach what reads its ATT&CK ids ----------------------------
+# A call to a profile that names ATLAS ids carries them as atlas_ids in its `call` entry and run record.
+# Everything that reads a call's technique ids reads attack_ids alone: a Joust step (joust.steps, joust.STEP_FIELDS,
+# joust._attack_ids), a Joust verdict and its `knight joust show` line (cli._joust_show), the Navigator layer
+# (defender._ids) and the activity log (defender.log_rows). These pin that. They pinned behaviour that was already right and passed when written; each is
+# shown to bite in the commit message, by the mutant of those readers that makes it fail. No shipped profile names ATLAS
+# ids on main (only an ai or mcp profile may), so the loaded nmap profile gets them here through Profile.atlas.
+ATLAS = ("AML.T0051.000", "AML.T0051.001")
+
+
+def _one_atlas_step(verified, monkeypatch) -> dict:  # noqa: F811 - the fixture's value
+    """One committed nmap call whose profile names ATLAS ids, and its Joust step; the call entry is checked to carry
+    them, so no pin below passes for want of an ATLAS id to keep out."""
+    monkeypatch.setattr(profile.Profile, "atlas", property(lambda self: ATLAS if self.data.get("tool") == "nmap" else ()))
+    committed(verified)
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    assert calls[-1]["atlas_ids"] == list(ATLAS) and calls[-1]["attack_ids"] == NMAP_IDS
+    (one,) = steps()
+    return one
+
+
+@needs_opa
+def test_a_joust_step_of_a_call_with_atlas_ids_names_its_attack_ids_alone(verified, home, docker, clock, monkeypatch):  # noqa: F811
+    one = _one_atlas_step(verified, monkeypatch)
+    assert one["attack_ids"] == NMAP_IDS
+    assert "atlas_ids" not in one and "AML." not in json.dumps(one)
+
+
+@needs_opa
+def test_a_verdict_of_a_call_with_atlas_ids_holds_its_attack_ids_alone(verified, home, docker, clock, monkeypatch):  # noqa: F811
+    one = _one_atlas_step(verified, monkeypatch)
+    (written,) = pull(judged(one, "Warning"))
+    assert written["data"]["attack_ids"] == NMAP_IDS
+    assert "atlas_ids" not in written["data"] and "AML." not in json.dumps(written)
+
+
+@needs_opa
+def test_the_joust_show_line_of_a_call_with_atlas_ids_prints_its_attack_ids_alone(verified, home, docker, clock, monkeypatch, capsys):  # noqa: F811
+    one = _one_atlas_step(verified, monkeypatch)
+    pull(judged(one, "Warning"))
+    capsys.readouterr()
+    assert cli.main(["joust", "show", ENGAGEMENT]) == 0
+    out = capsys.readouterr().out
+    assert "T1046, T1595.001" in out and "AML." not in out
+
+
+@needs_opa
+def test_the_layer_of_a_call_with_atlas_ids_holds_its_attack_ids_alone_and_drops_none(verified, home, docker, clock, monkeypatch, tmp_path, capsys):  # noqa: F811
+    one = _one_atlas_step(verified, monkeypatch)
+    pull(judged(one, "Warning"))
+    code, captured, out = navigator(tmp_path, capsys)
+    assert code == 0, captured.err
+    assert [t["techniqueID"] for t in layer_of(out)["techniques"]] == NMAP_IDS
+    assert "AML." not in out.read_text(encoding="utf-8")
+    # An ATLAS id the reader took in would be counted as an id that is not a technique id; none is.
+    assert "2 techniques from 1 steps with a verdict" in captured.out
+    assert "and 0 ids that are not technique ids" in captured.out
+
+
+def test_the_defender_reader_takes_a_call_entrys_attack_ids_alone():
+    call = {"kind": "call", "data": {"attack_ids": ["T1046"], "atlas_ids": list(ATLAS)}}
+    assert defender()._ids(call) == ({"T1046"}, 0)
+
+
+@needs_opa
+def test_the_activity_log_row_of_a_call_with_atlas_ids_holds_its_attack_ids_alone(verified, home, docker, clock, monkeypatch):  # noqa: F811
+    # log_rows is a third reader of a call's technique ids, and none of the pins above held it.
+    _one_atlas_step(verified, monkeypatch)
+    d = defender()
+    entries = audit.entries(ENGAGEMENT)
+    built = d.log_rows(entries, d.head(entries))
+    (row,) = built.rows
+    assert row[d.LOG_COLUMNS.index("technique_ids")] == "T1046 T1595.001"
+    # An ATLAS id the reader took in would be counted as one left out; none is.
+    assert built.dropped_ids == 0
+    assert "AML." not in d.log_csv(built.rows).decode("utf-8")

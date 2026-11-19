@@ -798,11 +798,19 @@ def test_a_profile_exposes_its_attack_ids_in_file_order(tmp_path):
 
 @pytest.mark.parametrize("name", SHIPPED)
 def test_every_shipped_profile_loads_with_a_valid_attack_id_list(name):
+    # The lane rule of scripts/check_repo.py check_attack_ids: a profile outside the ai and
+    # mcp lanes names ATT&CK ids; an ai or mcp profile names ATT&CK ids, ATLAS ids or both, each list valid when named.
     lane, tool, *rest = name.split("/")
-    ids = profile.load(lane, tool, catalog_profile=rest[0] if rest else None).attack
-    assert type(ids) is tuple and 1 <= len(ids) <= 16, ids
+    loaded = profile.load(lane, tool, catalog_profile=rest[0] if rest else None)
+    ids, atlas = loaded.attack, loaded.atlas
+    if lane in profile.ATLAS_LANES and not ids:
+        assert type(atlas) is tuple and 1 <= len(atlas) <= 16, atlas
+    else:
+        assert type(ids) is tuple and 1 <= len(ids) <= 16, ids
     assert all(isinstance(i, str) and re.fullmatch(ATTACK_ID, i) for i in ids), ids
-    assert len(set(ids)) == len(ids), ids
+    assert all(isinstance(i, str) and re.fullmatch(ATLAS_ID, i) for i in atlas), atlas
+    assert len(set(ids)) == len(ids) and len(set(atlas)) == len(atlas), (ids, atlas)
+    assert not atlas or lane in profile.ATLAS_LANES, atlas
 
 
 # validate holds a present `attack` list to the repo check's pattern and cap, so
@@ -852,3 +860,104 @@ def test_validate_takes_an_attack_list_up_to_its_cap_and_a_profile_with_none():
     absent = {k: v for k, v in NMAP_DATA.items() if k != "attack"}
     profile.validate(absent, "scout", "nmap")
     assert profile.Profile(absent).attack == ()
+
+
+# --- a profile's MITRE ATLAS ids ------------------------------------------------------------
+# The tests below failed before their fix: validate read no `atlas` key, so a scout profile could carry one, a malformed
+# id went through, and Profile had no atlas. ATT&CK has no prompt injection technique, so an ai or mcp profile names its
+# ATLAS ids under `atlas`; every other lane keeps ATT&CK ids alone. Each refusal quotes nothing it read.
+ATLAS_ID = r"AML\.T[0-9]{4}(\.[0-9]{3})?"
+ATLAS_REFUSAL = "atlas must be a list of 1 to 16 MITRE ATLAS technique ids, each such as AML.T0051 or AML.T0051.001, none named twice"
+ATLAS_LANE_REFUSAL = "atlas names MITRE ATLAS ids, which only an ai or mcp profile may carry"
+
+
+def _in_lane(lane: str, **extra) -> dict:
+    """nmap's shipped profile moved to `lane`, with `extra` keys: validate reads no lane-specific key of it."""
+    return {**NMAP_DATA, "lane": lane, **extra}
+
+
+@pytest.mark.parametrize("lane", ["ai", "mcp"])
+def test_an_ai_or_mcp_profile_names_atlas_ids_alone_or_beside_attack_ids(lane):
+    ids = ["AML.T0051.000", "AML.T0051.001", "AML.T0054"]
+    profile.validate(_in_lane(lane, atlas=ids), lane, "nmap")
+    assert profile.Profile(_in_lane(lane, atlas=ids)).atlas == tuple(ids)
+    alone = {k: v for k, v in _in_lane(lane, atlas=ids).items() if k != "attack"}
+    profile.validate(alone, lane, "nmap")
+    assert profile.Profile(alone).attack == () and profile.Profile(alone).atlas == tuple(ids)
+    # A profile with no atlas key loads with no ATLAS ids, whatever its lane.
+    assert profile.Profile(_in_lane(lane)).atlas == () and profile.Profile(NMAP_DATA).atlas == ()
+
+
+@pytest.mark.parametrize("atlas", [["AML.T0051.001"], [], None], ids=["one-id", "empty", "null"])
+@pytest.mark.parametrize("lane", ["scout", "web", "cicd"])
+def test_a_profile_outside_the_ai_and_mcp_lanes_that_names_atlas_is_refused(tmp_path, lane, atlas):
+    # Any `atlas` key, an empty or a null one too, is refused by the lane words, never the shape words: the author is
+    # told to take the key off, not to fix the list.
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(_in_lane(lane, atlas=atlas), lane, "nmap")
+    assert str(refused.value) == ATLAS_LANE_REFUSAL
+    # The loader refuses the same file under that lane, so no call to it is ever made.
+    folder = tmp_path / "profiles" / lane
+    folder.mkdir(parents=True)
+    (folder / "nmap.yaml").write_text(yaml.safe_dump(_in_lane(lane, atlas=atlas)), encoding="utf-8")
+    with pytest.raises(profile.ProfileError, match=f"^{re.escape(ATLAS_LANE_REFUSAL)}$"):
+        profile.load(lane, "nmap", root=tmp_path)
+
+
+def test_an_ai_profile_file_loaded_under_the_scout_lane_is_refused(tmp_path):
+    # The lane a profile is loaded under decides, never the lane its file names: an ai profile with ATLAS ids copied
+    # into profiles/scout/ is refused there, by the lane check, and its ATLAS ids never reach a scout call.
+    folder = tmp_path / "profiles" / "scout"
+    folder.mkdir(parents=True)
+    (folder / "nmap.yaml").write_text(yaml.safe_dump(_in_lane("ai", atlas=["AML.T0051.001"])), encoding="utf-8")
+    with pytest.raises(profile.ProfileError):
+        profile.load("scout", "nmap", root=tmp_path)
+    # Its lane key rewritten to scout, the file is refused by the ATLAS lane check itself.
+    (folder / "nmap.yaml").write_text(yaml.safe_dump(_in_lane("scout", atlas=["AML.T0051.001"])), encoding="utf-8")
+    with pytest.raises(profile.ProfileError, match=f"^{re.escape(ATLAS_LANE_REFUSAL)}$"):
+        profile.load("scout", "nmap", root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "atlas",
+    [
+        ["AML.T0051\n"],
+        ["AML.T００５１"],
+        ["AML.T0051."],
+        ["AML.TA0002"],
+        ["AML.T51"],
+        ["AML.T0051.1"],
+        ["aml.t0051"],
+        ["T0051.000"],
+        [" AML.T0051"],
+        ["AML.T0051\x1b[2J" + "A" * 1_000_000],
+        ["AML.T0051", 7],
+        ["AML.T0051", True],
+        [f"AML.T{1000 + n}" for n in range(17)],
+        ["AML.T0051", "AML.T0054", "AML.T0051"],
+        [],
+        None,
+        "AML.T0051",
+        {"AML.T0051": 1},
+    ],
+    ids=["newline", "non-ascii-digits", "trailing-dot", "tactic", "short", "short-sub", "lower-case", "no-prefix",
+         "leading-space", "long-escape", "non-string", "bool", "seventeen", "repeat", "empty", "null", "a-string",
+         "a-mapping"],
+)
+def test_validate_refuses_an_atlas_list_out_of_shape(tmp_path, atlas):
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(_in_lane("ai", atlas=atlas), "ai", "nmap")
+    assert str(refused.value) == ATLAS_REFUSAL
+    folder = tmp_path / "profiles" / "ai"
+    folder.mkdir(parents=True)
+    (folder / "nmap.yaml").write_text(yaml.safe_dump(_in_lane("ai", atlas=atlas)), encoding="utf-8")
+    with pytest.raises(profile.ProfileError, match=f"^{re.escape(ATLAS_REFUSAL)}$"):
+        profile.load("ai", "nmap", root=tmp_path)
+
+
+def test_validate_takes_an_atlas_list_up_to_its_cap():
+    assert profile.MAX_ATLAS_IDS == 16 and profile.ATLAS_ID.pattern == ATLAS_ID
+    assert profile.ATLAS_LANES == frozenset({"ai", "mcp"})
+    full = [f"AML.T{1000 + n}" for n in range(profile.MAX_ATLAS_IDS - 1)] + ["AML.T0051.001"]
+    profile.validate(_in_lane("mcp", atlas=full), "mcp", "nmap")
+    assert profile.Profile(_in_lane("mcp", atlas=full)).atlas == tuple(full)

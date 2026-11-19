@@ -1,10 +1,13 @@
-"""scripts/check_repo.py requires a valid list of MITRE ATT&CK technique ids on every profile.
+"""scripts/check_repo.py requires a valid list of technique ids on every profile, by the lane of its folder.
 
-`check_attack_ids` fails, with one error naming the file, on a tracked profile
-whose `attack` key is missing, is not a list of 1 to 16 strings, holds an id
-that is not a technique or sub-technique id such as T1046 or T1595.002, or
-names one id twice. The profile loader takes a profile with no `attack` key,
-so this check is what holds every shipped profile to it.
+Outside the ai and mcp lanes, `check_attack_ids` fails, with one error naming the
+file, on a tracked profile whose `attack` key is missing, is not a list of 1 to
+16 strings, holds an id that is not a technique or sub-technique id such as
+T1046 or T1595.002, or names one id twice, and on one that names an `atlas`
+list at all. An ai or mcp profile names a valid `attack` list, a valid `atlas`
+list of MITRE ATLAS ids, or both, and is failed with neither. The profile loader
+takes a profile with neither list, so this check is what holds every shipped
+profile to the rule.
 """
 
 import importlib.util
@@ -52,6 +55,7 @@ def tree(tmp_path, monkeypatch):
         return errors_of(mod)
 
     plant.mod = mod
+    plant.root = tmp_path
     return plant
 
 
@@ -94,3 +98,126 @@ def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():
     mod = load()
     assert (mod.ATTACK_ID.pattern, mod.ATTACK_ID.flags) == (profile.ATTACK_ID.pattern, profile.ATTACK_ID.flags)
     assert mod.MAX_ATTACK_IDS == profile.MAX_ATTACK_IDS == 16
+
+
+# --- MITRE ATLAS ids: an ai or mcp profile names ATT&CK ids or ATLAS ids; every other lane ATT&CK ids --------
+# The tests below failed before their fix: check_attack_ids read no `atlas` key and held every lane to `attack` alone,
+# so a scout profile could carry ATLAS ids and an ai profile with ATLAS ids alone was refused (the lane rule).
+# The folder a profile sits in is the lane it loads under. The atlas refusals quote nothing from the list.
+NONE_AI = "names no technique ids; list the MITRE ATT&CK ids its tool tries under attack, or its MITRE ATLAS ids under atlas"
+ATLAS_LANE = "names atlas ids, which only an ai or mcp profile may carry; list its MITRE ATT&CK ids under attack"
+ATLAS_SHAPE = "atlas must be a list of 1 to 16 ATLAS technique ids"
+ATLAS_BAD = "atlas holds an id that is not an ATLAS technique id such as AML.T0051 or AML.T0051.001"
+ATLAS_TWICE = "atlas names one id twice"
+
+
+def put(tree, lane: str, keep_attack: bool = True, key_lane: str | None = None, **extra) -> tuple[str, list[str]]:
+    """nmap's shipped profile written as profiles/<lane>/nmap.yaml, its lane key `key_lane` (the folder's lane when
+    None), with `extra` keys; the checker's errors for the tree."""
+    data = yaml.safe_load((tree.root / NMAP).read_text(encoding="utf-8"))
+    if not keep_attack:
+        data.pop("attack")
+    data.update(lane=key_lane or lane, **extra)
+    rel = f"profiles/{lane}/nmap.yaml"
+    (tree.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tree.root / rel).write_text(yaml.safe_dump(data), encoding="utf-8")
+    gitrepo.stage(tree.root, rel)
+    return rel, errors_of(tree.mod)
+
+
+def test_a_scout_profile_that_names_atlas_ids_is_refused(tree):
+    rel, errors = put(tree, "scout", atlas=["AML.T0051.001"])
+    assert errors == [f"profiles: {rel} {ATLAS_LANE}"]
+    # With its attack list gone too, both rules speak: ATT&CK ids are still required outside ai and mcp.
+    rel, errors = put(tree, "scout", keep_attack=False, atlas=["AML.T0051.001"])
+    assert errors == [f"profiles: {rel} {ATLAS_LANE}",
+                      f"profiles: {rel} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack"]
+
+
+def test_an_ai_profile_file_in_the_scout_folder_is_held_to_the_scout_rule(tree):
+    # An ai profile with ATLAS ids alone, its own lane key still ai, copied into profiles/scout/: the checker judges it
+    # by the folder it sits in, the lane it loads under, never by the lane key the file names (finding A:
+    # this test planted a scout-keyed file before, so a checker that trusted the file's key passed it).
+    rel, errors = put(tree, "scout", keep_attack=False, key_lane="ai", atlas=["AML.T0051.001"])
+    assert yaml.safe_load((tree.root / rel).read_text(encoding="utf-8"))["lane"] == "ai"
+    assert errors == [f"profiles: {rel} {ATLAS_LANE}",
+                      f"profiles: {rel} names no attack ids; list the MITRE ATT&CK technique ids its tool tries under attack"]
+
+
+@pytest.mark.parametrize("atlas", [[], None], ids=["empty", "null"])
+def test_a_scout_profile_with_an_empty_or_null_atlas_key_is_refused(tree, atlas):
+    # The loader refuses any `atlas` key outside ai and mcp, whatever it holds, and so does the checker (finding D).
+    rel, errors = put(tree, "scout", atlas=atlas)
+    assert errors == [f"profiles: {rel} {ATLAS_LANE}"]
+
+
+def test_an_ai_profile_with_sixteen_atlas_ids_passes(tree):
+    full = [f"AML.T{1000 + n}" for n in range(15)] + ["AML.T0051.001"]
+    assert put(tree, "ai", keep_attack=False, atlas=full)[1] == []
+
+
+@pytest.mark.parametrize("lane", ["ai", "mcp"])
+def test_an_ai_or_mcp_profile_with_a_malformed_attack_list_and_no_atlas_list_is_refused(tree, lane):
+    # A shipped ai profile that the loader refuses must not get through the checker either.
+    rel, errors = put(tree, lane, attack=["T1046", "t1046"])
+    assert errors == [f"profiles: {rel} attack holds 't1046', which is not a technique id such as T1046 or T1595.002"]
+
+
+@pytest.mark.parametrize("lane", ["ai", "mcp"])
+def test_an_ai_or_mcp_profile_with_valid_atlas_ids_and_a_malformed_attack_list_is_refused(tree, lane):
+    # Both lists are checked when both are named: valid ATLAS ids do not excuse a bad ATT&CK list (finding C).
+    rel, errors = put(tree, lane, attack=["T1046", "t1046"], atlas=["AML.T0051.001"])
+    assert errors == [f"profiles: {rel} attack holds 't1046', which is not a technique id such as T1046 or T1595.002"]
+
+
+@pytest.mark.parametrize("lane", ["ai", "mcp"])
+def test_an_ai_or_mcp_profile_that_is_not_a_mapping_gets_the_words_that_name_both_lists(tree, lane):
+    # Such a file got the ATT&CK-only words, though an ai author may have no ATT&CK id to give.
+    rel = f"profiles/{lane}/nmap.yaml"
+    (tree.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tree.root / rel).write_text("- not\n- a mapping\n", encoding="utf-8")
+    gitrepo.stage(tree.root, rel)
+    assert errors_of(tree.mod) == [f"profiles: {rel} {NONE_AI}"]
+
+
+@pytest.mark.parametrize("lane", ["ai", "mcp"])
+def test_an_ai_or_mcp_profile_with_atlas_ids_alone_or_attack_ids_alone_or_both_passes(tree, lane):
+    assert put(tree, lane, keep_attack=False, atlas=["AML.T0051.000", "AML.T0051.001"])[1] == []
+    assert put(tree, lane)[1] == []
+    assert put(tree, lane, atlas=["AML.T0051.001"])[1] == []
+
+
+@pytest.mark.parametrize("lane", ["ai", "mcp"])
+def test_an_ai_or_mcp_profile_with_neither_list_is_refused(tree, lane):
+    rel, errors = put(tree, lane, keep_attack=False)
+    assert errors == [f"profiles: {rel} {NONE_AI}"]
+
+
+@pytest.mark.parametrize("atlas", [[], None, "AML.T0051", {"AML.T0051": 1}, [f"AML.T{1000 + n}" for n in range(17)]],
+                         ids=["empty", "null", "a_string", "a_mapping", "seventeen"])
+def test_the_checker_names_an_atlas_list_out_of_shape(tree, atlas):
+    rel, errors = put(tree, "ai", keep_attack=False, atlas=atlas)
+    assert errors == [f"profiles: {rel} {ATLAS_SHAPE}"]
+
+
+@pytest.mark.parametrize("bad", ["AML.T0051\n", "AML.T\uff10\uff10\uff15\uff11", "AML.T0051.", "AML.TA0002", "AML.T51",
+                                 "AML.T0051.1", "aml.t0051", "T0051.000", " AML.T0051", 51, None])
+@pytest.mark.parametrize("keep_attack", [False, True], ids=["atlas-alone", "beside-attack"])
+def test_the_checker_names_a_malformed_atlas_id_and_quotes_none(tree, bad, keep_attack):
+    # Beside a valid attack list too (finding C): valid ATT&CK ids do not excuse a bad ATLAS list.
+    rel, errors = put(tree, "ai", keep_attack=keep_attack, atlas=["AML.T0054", bad])
+    assert errors == [f"profiles: {rel} {ATLAS_BAD}"]
+
+
+def test_the_checker_names_an_atlas_id_twice(tree):
+    rel, errors = put(tree, "mcp", keep_attack=False, atlas=["AML.T0051", "AML.T0054", "AML.T0051"])
+    assert errors == [f"profiles: {rel} {ATLAS_TWICE}"]
+
+
+def test_the_checker_and_the_loader_hold_one_atlas_pattern_cap_and_lane_set():
+    from knight import profile
+
+    mod = load()
+    assert (mod.ATLAS_ID.pattern, mod.ATLAS_ID.flags) == (profile.ATLAS_ID.pattern, profile.ATLAS_ID.flags)
+    assert mod.MAX_ATLAS_IDS == profile.MAX_ATLAS_IDS == 16
+    assert mod.ATLAS_LANES == profile.ATLAS_LANES == frozenset({"ai", "mcp"})
