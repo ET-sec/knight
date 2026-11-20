@@ -1178,11 +1178,10 @@ OTHER_FILE_MSG = ("is a file under policy/, catalog/ and examples/scope/ other t
                   " policy/locked.txt and the data files catalog/sensors.yaml, catalog/tools.yaml,"
                   " catalog/verification.yaml and examples/scope/lab.yaml; opa test loads every data file and bundle there, so another one could"
                   " change what the tests see and the gate never loads; to keep it there, add its path to DATA_FILES"
-                  " in scripts/locked_policy.py, and to TOP_KEYS with its one top-level key when the gate never loads"
-                  " it")
+                  " in scripts/locked_policy.py, and to TOP_KEYS with its one top-level key")
 TOP_KEY_MSG = ("is a column-zero line other than the one top-level key {key}: of this data file, which opa test loads at"
-               " the data root and the gate never loads, so another top-level key would add data the tests see; keep"
-               " every entry of the file under {key}:")
+               " the data root, so another top-level key would add data the tests see, or the gate reads; keep every"
+               " entry of the file under {key}:")
 # YAML also breaks a line at a carriage return, at U+0085 and at U+2028 and U+2029, so a key after one sits at column
 # zero to OPA while the line still starts with a space to a cut at line feeds.
 BREAK_MSG = ("holds a line break other than a line feed, or a carriage return before one, which YAML reads as the end"
@@ -1250,7 +1249,8 @@ def test_the_fixed_data_files_are_the_tracked_files_under_the_three_folders(lock
     names = [n for n in facts.Tree(REPO).names() if locked.tested(n)]
     others = tuple(n for n in names if not (n.startswith("policy/") and n.endswith(".rego")) and n != locked.LOCKED)
     assert others == locked.DATA_FILES
-    assert set(locked.TOP_KEYS) < set(locked.DATA_FILES)
+    # Every data file the tests load holds one top-level key, catalog/tools.yaml among them.
+    assert set(locked.TOP_KEYS) == set(locked.DATA_FILES)
 
 
 # OPA 1.22 reads a call to a bare built-in's name, in the package of a rule of that name, as a call to the rule, so a
@@ -1692,12 +1692,10 @@ ATTACKS = {
     "shim-under-catalog-tools": lambda real: {
         "policy/gate.rego": _guard_excluded(real["policy/gate.rego"], "data.catalog.tools.zz_shim.enabled"),
         "policy/zz_shim.rego": SHIM},
-    # Finding 2, opa.runtime().env, which the gate runs with env={}, is now refused by the static check as well, with
+    # opa.runtime().env, which the gate runs with env={}, is now refused by the static check as well, with
     # the other built-ins OPA marks nondeterministic (NONDETERMINISTIC_ATTACKS below).
-    # Finding 3: the example scope, which only opa test loads, indented one space and carrying catalog.tools.
-    "indented-scope-carrying-catalog-tools": lambda real: {
-        "policy/gate.rego": _guard_excluded(real["policy/gate.rego"], "data.catalog.tools.zz_shim.enabled"),
-        "examples/scope/lab.yaml": _indented_scope_with_a_catalog_key(real["examples/scope/lab.yaml"])},
+    # The example scope indented one space and carrying catalog.tools, is now refused by the static check
+    # too (test_an_indented_data_file_is_refused_by_the_static_check below).
 }
 
 
@@ -1725,6 +1723,20 @@ def test_an_attack_the_static_check_passes_keeps_the_locked_test_green_under_opa
     assert code == 1, out
     assert f"error: policy/locked.txt: {FAILS.format(t=LOCKED_EXCLUDED)}" in out, out
     assert "locked_policy: 1 errors" in out, out
+
+
+def test_an_indented_data_file_is_refused_by_the_static_check(locked, tmp_path, capsys):
+    # This shape once passed the static check and failed only the runtime view: the example
+    # scope indented one space, so no line sat at column zero, carrying catalog.tools beside scope. Now a TOP_KEYS
+    # file with no column-zero line for its key is refused, so the attack fails the diff check.
+    root = _real_repo(locked, tmp_path / "repo")
+    real = locked.git_snapshot(root, _git(root, "rev-parse", "HEAD").strip()).files
+    _commit(root, {"policy/gate.rego": _guard_excluded(real["policy/gate.rego"], "data.catalog.tools.zz_shim.enabled"),
+                   "examples/scope/lab.yaml": _indented_scope_with_a_catalog_key(real["examples/scope/lab.yaml"])}, "the attack")
+    code, out = _main(locked, capsys, "--since", "trunk", "--root", str(root))
+    assert code == 1, out
+    assert ("error: examples/scope/lab.yaml: holds no column-zero line scope:, so YAML may read an indented document's"
+            " keys as top-level keys beside scope; start the file's one top-level key at column zero") in out, out
 
 
 # --- built-ins whose answer differs between runs -----------------------------------------------------------------
@@ -2421,3 +2433,125 @@ def test_a_reference_that_is_no_ref_is_refused(locked, tmp_path, capsys):
     for ref in ("origin/main", "refs/remotes/origin/main"):
         code, out = _main(locked, capsys, "--since", ref, "--root", str(clone))
         assert code == 1 and f"with its merge base {main}" in out, (ref, out)
+
+
+# catalog/tools.yaml, which the gate loads beside the signed scope, held to its one top-level
+# key `catalog` like every other data file the tests load. Three plain lines first, then the shapes this static layer
+# refuses; the gate's own layers (src/knight/gate.py) are tested in tests/test_gate.py.
+CATALOG_TEXT = (REPO / "catalog" / "tools.yaml").read_text(encoding="utf-8")
+F1_LINES = "scope:\n  autonomy:\n    level: autonomous\n"
+
+
+@pytest.mark.parametrize(("text", "line", "message"), [
+    (CATALOG_TEXT + F1_LINES, CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + "catalog:\n  tools: {}\n", CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + "<<: {scope: {autonomy: {level: autonomous}}}\n", CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + '"scope":\n  autonomy: {level: autonomous}\n', CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + "{scope: {autonomy: {level: autonomous}}}\n", CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + "---\nscope: {autonomy: {level: autonomous}}\n", CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + "scope:\t{autonomy: {level: autonomous}}\n", CATALOG_TEXT.count("\n") + 1, "top"),
+    (CATALOG_TEXT + "knight:\n  gate: {}\n", CATALOG_TEXT.count("\n") + 1, "top"),
+    (chr(0xfeff) + CATALOG_TEXT, 1, "top"),
+    (CATALOG_TEXT.replace("catalog:\n", f"catalog: {{}}{chr(0x85)}scope: {{}}\n", 1), CATALOG_TEXT[:CATALOG_TEXT.index("catalog:\n")].count("\n") + 1, "break"),
+], ids=["f1-three-lines", "catalog-twice", "merge-key", "quoted-scope", "flow-map", "second-document", "tab-after-key",
+        "knight-key", "byte-order-mark", "next-line-break"])
+def test_a_second_top_level_key_in_the_catalog_the_gate_loads_is_a_finding(locked, tmp_path, capsys, text, line, message):
+    # Failed before its fix: catalog/tools.yaml was in DATA_FILES and not in TOP_KEYS, so every shape here passed.
+    assert locked.static_errors(files(), LIST) == []
+    code, out = _attack(locked, capsys, tmp_path, {"catalog/tools.yaml": text})
+    assert code == 1, out
+    expected = BREAK_MSG if message == "break" else TOP_KEY_MSG.format(key="catalog")
+    assert f"error: catalog/tools.yaml:{line}: {expected}" in out, out
+
+
+def test_the_tracked_catalog_holds_its_one_top_level_key():
+    locked = _load("locked_policy_catalog_key", "locked_policy.py")
+    assert locked.TOP_KEYS["catalog/tools.yaml"] == "catalog"
+    assert locked._data_errors("catalog/tools.yaml", CATALOG_TEXT) == []
+
+
+def test_a_catalog_indented_as_a_whole_is_a_finding(locked):
+    # Every line of an indented document starts with a space, so the column-zero
+    # reader skipped them all, while YAML, and OPA, read its keys as top-level keys beside catalog.
+    text = "# c\n catalog:\n   tools: {}\n scope:\n   autonomy:\n     level: autonomous\n"
+    assert locked._data_errors("catalog/tools.yaml", text) == [
+        "catalog/tools.yaml:2: is an indented line before the one top-level key catalog:, so YAML may read the document"
+        " as indented and its keys as top-level keys beside catalog; start the file with its top-level key at column"
+        " zero, after comments alone",
+        "catalog/tools.yaml: holds no column-zero line catalog:, so YAML may read an indented document's keys as"
+        " top-level keys beside catalog; start the file's one top-level key at column zero"]
+    assert locked._data_errors("catalog/tools.yaml", CATALOG_TEXT) == []
+
+
+def _indent(text: str) -> str:
+    return "".join(f" {line}" if line.strip() else line for line in text.splitlines(keepends=True))
+
+
+# The five shapes (probes/f1_indent_probe.py): a document indented as a whole that
+# hides one column-zero `<key>:` line inside a value, a quoted value's continuation line or a line of a flow collection,
+# so the "no column-zero line" rule saw its key, while PyYAML and OPA read the indented keys as top-level keys beside it.
+INDENT_SHAPES = {
+    "double-quoted-continuation": lambda key, other: f' zz: "a\n{key}:\n b"\n {other}:\n   autonomy:\n     level: autonomous\n',
+    "double-quoted-under-the-other-key": lambda key, other: f' {other}:\n   autonomy:\n     level: autonomous\n   note: "a\n{key}:\n   b"\n',
+    "single-quoted": lambda key, other: f" {other}:\n   autonomy:\n     level: autonomous\n   note: 'a\n{key}:\n   b'\n",
+    "flow-sequence": lambda key, other: f" {other}:\n   autonomy:\n     level: autonomous\n   note: [a,\n{key}:\n   ]\n",
+    "flow-mapping": lambda key, other: f" {other}:\n   autonomy: {{level: autonomous,\n{key}: # c\n   }}\n",
+}
+
+
+@pytest.mark.parametrize(("path", "key", "other"), [("catalog/tools.yaml", "catalog", "scope"),
+                                                   ("examples/scope/lab.yaml", "scope", "catalog")],
+                         ids=["the-catalog-the-gate-loads", "a-file-only-the-tests-load"])
+@pytest.mark.parametrize("shape", list(INDENT_SHAPES))
+def test_an_indented_document_hiding_its_key_line_in_a_value_is_a_finding(locked, path, key, other, shape):
+    # Failed before its fix: each shape gave 0 errors, and PyYAML read both keys at the top level.
+    real = (REPO / path).read_text(encoding="utf-8")
+    text = _indent(real) + INDENT_SHAPES[shape](key, other)
+    assert {key, other} <= set(map(str, yaml.safe_load(text))), "the shape no longer hides a second key"
+    errors = locked._data_errors(path, text)
+    first = next(n for n, line in enumerate(text.split("\n"), 1) if line.strip() and not line.lstrip().startswith("#"))
+    assert errors and errors[0] == (
+        f"{path}:{first}: is an indented line before the one top-level key {key}:, so YAML may read the document as"
+        f" indented and its keys as top-level keys beside {key}; start the file with its top-level key at column zero,"
+        " after comments alone"), errors
+
+
+def test_check_repo_refuses_the_three_line_catalog_with_the_locked_policy_check(tmp_path):
+    # Plan (c) 2: check_repo runs the same one-key rule (check_locked_policy) on the catalog, by line number.
+    check_repo = _load("check_repo_for_locked_policy", "check_repo.py")
+    root = gitrepo.init(tmp_path / "repo")
+    text = CATALOG_TEXT + F1_LINES
+    _write(root, {**files(), "policy/locked.txt": LIST, "catalog/tools.yaml": text, **GATE_MODULE})
+    gitrepo.stage(root, "policy", "catalog", "src")
+    errors: list[str] = []
+    check_repo.check_locked_policy(errors, tree=check_repo.facts.Tree(root))
+    assert errors == [f"catalog/tools.yaml:{CATALOG_TEXT.count(chr(10)) + 1}: {TOP_KEY_MSG.format(key='catalog')}"]
+
+
+
+# The check took a space-led line for a comment or
+# a blank with Python's strip(), which also strips Unicode spaces YAML reads as text. A first line of a space, one such
+# character and `#x: "a` was a comment to the check and, to YAML, a key whose quoted value runs on to the column-zero
+# `<key>:` line, so the indented keys after it read as top-level keys beside it.
+UNICODE_SPACES = {"no-break-space": "\u00a0", "ideographic-space": "\u3000"}
+
+
+@pytest.mark.parametrize(("path", "key", "other"), [("catalog/tools.yaml", "catalog", "scope"),
+                                                   ("examples/scope/lab.yaml", "scope", "catalog")],
+                         ids=["the-catalog-the-gate-loads", "a-file-only-the-tests-load"])
+@pytest.mark.parametrize("space", list(UNICODE_SPACES))
+def test_a_unicode_space_never_makes_a_line_a_comment_to_the_check(locked, path, key, other, space):
+    # Failed before its fix: _data_errors gave 0 errors, while PyYAML read the key and the other key at the top level.
+    real = (REPO / path).read_text(encoding="utf-8")
+    text = (f' {UNICODE_SPACES[space]}#x: "a\n{key}:\n b"\n {other}:\n   autonomy:\n     level: autonomous\n'
+            + _indent(real))
+    assert {key, other} <= set(map(str, yaml.safe_load(text))), "the shape no longer hides a second key"
+    errors = locked._data_errors(path, text)
+    assert errors and errors[0].startswith(f"{path}:1: is an indented line before the one top-level key {key}:"), errors
+
+
+def test_a_line_of_a_space_and_a_unicode_space_before_the_key_is_an_error(locked):
+    text = " \u00a0\n" + CATALOG_TEXT
+    errors = locked._data_errors("catalog/tools.yaml", text)
+    assert errors and errors[0].startswith("catalog/tools.yaml:1: is an indented line before the one top-level key catalog:"), errors
+    assert locked._data_errors("catalog/tools.yaml", " \t\n  # a comment\n" + CATALOG_TEXT) == []

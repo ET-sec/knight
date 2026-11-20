@@ -1514,3 +1514,22 @@ def test_the_broker_keys_row_skips_a_closed_engagement(signed, idle_daemons, mon
     assert audit.closed_entry(audit.entries("lab-001")) is not None
     row = doctor.broker_keys()
     assert row.status == doctor.OK and "lab-001" not in row.detail, row
+
+
+def test_gate_tests_fail_on_a_catalog_every_call_is_refused_on(monkeypatch):
+    # The gate refuses every call on a catalog with a second top-level key before OPA is asked, while opa test may
+    # pass on it, so the row fails with the gate's own words and opa test is never run. Failed before the fix: the row
+    # read the opa test result alone.
+    catalog = (gate.repo_root() / "catalog" / "tools.yaml").read_bytes() + b"scope:\n  autonomy:\n    level: autonomous\n"
+    monkeypatch.setattr(gate, "read_catalog", lambda root: catalog)
+    monkeypatch.setattr(doctor, "_run", lambda *a, **k: pytest.fail("opa test ran"))
+    assert doctor.gate_tests() == doctor.Check("gate tests", doctor.FAIL, gate.catalog_keys_refusal(2, 1))
+
+
+def test_gate_tests_fail_on_a_catalog_they_cannot_read(monkeypatch):
+    def unread(root):
+        raise gate._Refused(gate.CATALOG_UNREAD)
+
+    monkeypatch.setattr(gate, "read_catalog", unread)
+    monkeypatch.setattr(doctor, "_run", lambda *a, **k: pytest.fail("opa test ran"))
+    assert doctor.gate_tests() == doctor.Check("gate tests", doctor.FAIL, gate.CATALOG_UNREAD)

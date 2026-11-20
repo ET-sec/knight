@@ -16,11 +16,22 @@ may have steered into it, and the refusal is an ordinary one, counted as any
 gate refusal is. An OPA that is missing or fails its checks still raises
 opa.OpaError, a ScopeError, before any question is asked.
 
+OPA merges every data document it loads at one root, so the gate holds what
+it loads to what it means to give (where a `scope:` key
+in catalog/tools.yaml merged into the signed scope). Two layers, each a plain
+refusal with the gate up, counted as an untracked rule file is: before OPA is
+asked, the catalog's bytes, read once, must be one YAML mapping whose one
+top-level key is `catalog` (_catalog_refusal), and OPA reads a private copy of
+those same bytes; and the one evaluation reads back what OPA loaded, whose
+data roots must be exactly ROOTS and whose scope must equal the scope.json
+Knight wrote (_read_back).
+
 A call that reaches a flagged decoy is held whether or not the gate answers
 (fail-open D3, decision 0039's note of 2026-11-15). On every return of ask
 that is not the policy's answer (a root holding a colon, a rule file git does
-not track, no answer with the health question answered or not, and an error
-raised by opa.argv, the call's question or the health question), _decoy_hold
+not track, a catalog or a load the two layers refuse, no answer with the
+health question answered or not, and an error raised by opa.argv, the call's
+question or the health question), _decoy_hold
 matches the call against the scope's flagged_decoys. A match, or a match it
 cannot make, is refused with stop_lane, no failure class and the reason in
 no_answer, so its lane classes it decoy and stops. Every other call keeps the
@@ -29,11 +40,15 @@ infra_transient or counted refusal described above, or raises the error.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import ipaddress
+import itertools
 import json
+import os
 import re
+import stat
 import subprocess
 import tempfile
 import types
@@ -41,12 +56,46 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from knight import addresses, failure, opa
 
 # The only files the gate loads, relative to its root. Loading a whole folder would let one planted rule file in the
 # gate's package change every decision, so each file is named here and must be one git tracks.
 RULE_FILES = ("policy/gate.rego", "catalog/tools.yaml")
 CATALOG = "catalog/tools.yaml"
+
+# The one top-level key the catalog may hold. OPA merges every data document at one root, so any other top-level key
+# in catalog/tools.yaml would land beside, or inside, the signed scope: a `scope:` key there
+# added `autonomy: {level: autonomous}` to a scope that signs none. ask holds the catalog's bytes to this one key before
+# OPA sees them (_catalog_refusal), and then asks OPA what it loaded (ROOTS and the scope read back, _evaluate).
+CATALOG_KEY = "catalog"
+# The most bytes of catalog/tools.yaml the gate reads; today's file is about 26 KiB.
+CATALOG_MAX = 1024 * 1024
+# The data roots OPA holds when it has loaded what the gate gave it: the catalog's key, the rules' package
+# (knight.gate) and the signed scope. Any other root is data the gate did not hand it.
+ROOTS = frozenset({CATALOG_KEY, "knight", "scope"})
+# The refusals of a catalog or a load that is not what Knight checked. Each is a plain refusal with the gate up, as an
+# untracked rule file is: the words are fixed, with counts and never the file's own text.
+CATALOG_UNREAD = "gate error: cannot read catalog/tools.yaml as a regular file"
+CATALOG_TOO_LARGE = f"gate error: catalog/tools.yaml is larger than {CATALOG_MAX} bytes"
+CATALOG_NOT_YAML = "gate error: catalog/tools.yaml is not one YAML document Knight can read"
+CATALOG_NOT_MAPPING = "gate error: catalog/tools.yaml must be a mapping with the one top-level key catalog"
+LOADED_ROOTS = "gate error: OPA loaded data under a root the gate did not give it"
+LOADED_SCOPE = "gate error: the scope OPA loaded is not the signed scope Knight gave it"
+# What OPA is asked: the gate's decision, and what it loaded, read back in the same evaluation.
+QUERY = '{"decision": data.knight.gate, "scope": data.scope, "roots": object.keys(data)}'
+# The pre-check's verdict on catalog bytes, by their SHA-256 alone, inside this process: parsing the catalog costs tens
+# of milliseconds, paid once per content.
+_CHECKED: dict[str, str | None] = {}
+_CHECKED_MAX = 16
+
+
+def catalog_keys_refusal(count: int, others: int) -> str:
+    """The refusal of a catalog mapping with `count` top-level keys, `others` of them not the one key catalog."""
+    return (f"gate error: catalog/tools.yaml must hold the one top-level key catalog; it holds {count} top-level "
+            f"key{'s' if count != 1 else ''}, {others} of them not catalog")
+
 
 # How long `opa` gets to answer one question, the health question included, so a gate that hangs refuses a call
 # within twice this. One `opa eval` takes well under a second.
@@ -96,6 +145,11 @@ HEALTH_ANSWER = Decision(False, ["call is outside the engagement window"], run_w
 
 class _NoAnswer(Exception):
     """`opa` gave no decision for the question, for the reason given."""
+
+
+class _Refused(Exception):
+    """A plain refusal with the gate up, for the fixed reason given: the catalog cannot be read as a regular file
+    (read_catalog), or what OPA loaded is not what Knight gave it (_read_back)."""
 
 
 # What a no-answer refusal adds when the health question failed too.
@@ -384,22 +438,87 @@ def colon_refusal(root: Path) -> str | None:
     return None
 
 
-def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_scope: dict[str, Any], catalog: bytes | None = None) -> Decision:
-    """One question to `opa`, read into a Decision. Raises _NoAnswer when it times out, fails or prints no decision.
+def read_catalog(root: Path) -> bytes:
+    """The bytes of catalog/tools.yaml under `root`, read once: opened without following a link and without waiting,
+    looked at through the open file, and read up to CATALOG_MAX and one byte more. Raises _Refused otherwise."""
+    try:
+        fd = os.open(root / CATALOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise _Refused(CATALOG_UNREAD) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _Refused(CATALOG_UNREAD)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read(CATALOG_MAX + 1)
+    except OSError as exc:
+        raise _Refused(CATALOG_UNREAD) from exc
+    finally:
+        os.close(fd)
+
+
+def _catalog_refusal(data: bytes) -> str | None:
+    """Why the gate may not hand OPA the catalog `data`, or None: it must be one YAML mapping whose one top-level key is
+    the text catalog. The verdict is kept by the bytes' SHA-256 alone."""
+    digest = hashlib.sha256(data).hexdigest()
+    if digest in _CHECKED:
+        return _CHECKED[digest]
+    # The verdict is returned from this call's own reading, never read back from the cache, so a clear made by another
+    # thread between the store and the return cannot lose it.
+    why = _catalog_shape(data)
+    if len(_CHECKED) >= _CHECKED_MAX:
+        _CHECKED.clear()
+    _CHECKED[digest] = why
+    return why
+
+
+def _catalog_shape(data: bytes) -> str | None:
+    """The catalog's top level, read as YAML nodes and never built into values, so a value of any type costs nothing
+    here: the key must be a text scalar `catalog` (plain, quoted or tagged !!str, as OPA reads each), alone. A merge key, a second key, a key OPA would read as
+    another text, a second document and anything PyYAML cannot read are refused, whatever OPA would make of them."""
+    if len(data) > CATALOG_MAX:
+        return CATALOG_TOO_LARGE
+    try:
+        documents = list(itertools.islice(yaml.compose_all(data, Loader=yaml.SafeLoader), 2))
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return CATALOG_NOT_YAML
+    if len(documents) != 1:
+        return CATALOG_NOT_YAML
+    top = documents[0]
+    if not isinstance(top, yaml.MappingNode):
+        return CATALOG_NOT_MAPPING
+    keys = [key for key, _value in top.value]
+    others = sum(1 for key in keys if not (isinstance(key, yaml.ScalarNode) and key.tag == "tag:yaml.org,2002:str" and key.value == CATALOG_KEY))
+    if len(keys) != 1 or others:
+        return catalog_keys_refusal(len(keys), others)
+    return None
+
+
+def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_scope: dict[str, Any], catalog: bytes) -> Decision:
+    """One question to `opa`, read into a Decision. Raises _NoAnswer when it times out, fails or prints no decision, and
+    _Refused when what OPA loaded is not what Knight gave it.
 
     `command` is opa.argv(), the checked binary; ask resolves it once, so the call and the health question run the
-    same file. `catalog` is the bytes of catalog/tools.yaml the caller already read; OPA then loads those from the
-    private folder in place of the file under `root`.
+    same file. `catalog` is the bytes of catalog/tools.yaml the caller read once and checked (_catalog_refusal), which
+    ask and healthy always pass: this function never reads the file under `root`. OPA loads those bytes from the
+    private folder, so the bytes checked are the bytes it reads.
+
+    OPA merges every data document at one root, so the same evaluation reads back what it loaded: the roots must be
+    exactly ROOTS, and the scope must equal, value for value, the scope.json Knight wrote, parsed back. That is OPA's
+    own word on the signed scope and on the roots: it holds against anything another data source, a rule package
+    named scope or a YAML reader's difference adds at a new root or under scope. It does not see what is added under
+    catalog or knight by a data file other than the catalog; the catalog's own bytes are held to its one key by the
+    pre-check, and RULE_FILES names every file OPA loads.
     """
     with tempfile.TemporaryDirectory() as tmp:
         data_file = Path(tmp) / "scope.json"
         input_file = Path(tmp) / "input.json"
-        data_file.write_text(json.dumps({"scope": verified_scope}), encoding="utf-8")
+        written = json.dumps({"scope": verified_scope})
+        data_file.write_text(written, encoding="utf-8")
         input_file.write_text(json.dumps(call), encoding="utf-8")
         loads = []
         for rel in RULE_FILES:
             path = root / rel
-            if rel == CATALOG and catalog is not None:
+            if rel == CATALOG:
                 path = Path(tmp) / "tools.yaml"
                 path.write_bytes(catalog)
             loads += ["-d", str(path)]
@@ -410,7 +529,7 @@ def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_sco
                     *loads,
                     "-d", str(data_file),
                     "-i", str(input_file),
-                    "data.knight.gate",
+                    QUERY,
                 ],
                 capture_output=True,
                 text=True,
@@ -427,9 +546,15 @@ def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_sco
     if proc.returncode != 0:
         raise _NoAnswer(f"gate error: {proc.stderr.strip() or 'no output'}")
     try:
-        value = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+        loaded = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise _NoAnswer("gate returned no decision") from exc
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("roots"), list):
+        raise _NoAnswer("gate returned no decision")
+    problem = _read_back(loaded, written)
+    if problem is not None:
+        raise _Refused(problem)
+    value = loaded.get("decision")
     if not isinstance(value, dict):
         raise _NoAnswer("gate returned no decision")
     basis = value.get("approval_basis")
@@ -443,11 +568,27 @@ def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_sco
     )
 
 
-def healthy(command: list[str], root: Path) -> bool:
-    """True when the OPA `command` runs gives the fixed health question its pinned answer, in full."""
+def _read_back(loaded: dict[str, Any], written: str) -> str | None:
+    """Why what OPA reports it loaded is not what Knight gave it, or None: its data roots must be exactly ROOTS, and its
+    scope must equal the scope.json Knight wrote, `written`, parsed back (so a key json.dumps made text compares
+    equal)."""
+    roots = loaded["roots"]
+    if len(roots) != len(ROOTS) or set(map(str, roots)) != ROOTS:
+        return LOADED_ROOTS
+    if loaded.get("scope") != json.loads(written)["scope"]:
+        return LOADED_SCOPE
+    return None
+
+
+def healthy(command: list[str], root: Path, catalog: bytes | None = None) -> bool:
+    """True when the OPA `command` runs gives the fixed health question its pinned answer, in full, on the catalog
+    `catalog` (or the one under `root`) that passes _catalog_refusal, with what OPA loaded read back as ask reads it."""
     try:
-        return _evaluate(command, root, HEALTH_CALL, HEALTH_SCOPE) == HEALTH_ANSWER
-    except _NoAnswer:
+        data = read_catalog(root) if catalog is None else catalog
+        if _catalog_refusal(data) is not None:
+            return False
+        return _evaluate(command, root, HEALTH_CALL, HEALTH_SCOPE, data) == HEALTH_ANSWER
+    except (_NoAnswer, _Refused):
         return False
 
 
@@ -478,10 +619,23 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
         refusal = _untracked(root)
         if refusal is not None:
             return _decoy_hold(call, verified_scope, refusal) or Decision(False, [refusal])
+    # The catalog's bytes, read once after the tracked check, held to the one top-level key before OPA sees them; the
+    # same bytes go to OPA for the call and for the health question. A catalog that is not so is a plain refusal with
+    # the gate up, as an untracked rule file is: not transient, and counted.
+    try:
+        data = read_catalog(root) if catalog is None else catalog
+    except _Refused as exc:
+        return _decoy_hold(call, verified_scope, str(exc)) or Decision(False, [str(exc)])
+    refusal = _catalog_refusal(data)
+    if refusal is not None:
+        return _decoy_hold(call, verified_scope, refusal) or Decision(False, [refusal])
     try:
         # Resolved once, so the call and the health question run the same checked file (opa.verified).
         command = opa.argv()
-        return _evaluate(command, root, call, verified_scope, catalog)
+        return _evaluate(command, root, call, verified_scope, data)
+    except _Refused as exc:
+        # OPA loaded something other than what Knight gave it: the same plain refusal, never the health path.
+        return _decoy_hold(call, verified_scope, str(exc)) or Decision(False, [str(exc)])
     except _NoAnswer as exc:
         why = str(exc)
     except Exception as exc:
@@ -492,7 +646,7 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
             raise
         return held
     try:
-        up = healthy(command, root)
+        up = healthy(command, root, data)
     except Exception as exc:
         # The health question raised in place of answering, so it was not answered: the same for a decoy call.
         held = _decoy_hold(call, verified_scope, f"{why}; gate error: {type(exc).__name__}", down=True)

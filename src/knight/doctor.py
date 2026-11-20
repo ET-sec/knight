@@ -129,7 +129,8 @@ def gate_tests(root: Path | None = None) -> Check:
     refusal = colon_refusal(root)
     if refusal is not None:
         return Check("gate tests", FAIL, refusal)
-    # The same tracked check gate.ask runs, so doctor never reports ok for a root where every call is refused.
+    # The colon, tracked and catalog checks gate.ask runs before OPA, so doctor never reports ok for a root where every
+    # call is refused for one of them.
     if gate._installed_bundle(root):
         # setup.py built the bundle and it has no git, so the files on disk are its listing.
         names = frozenset(p.relative_to(root).as_posix() for folder in ("policy", "examples/scope")
@@ -138,6 +139,14 @@ def gate_tests(root: Path | None = None) -> Check:
         names, refusal = gate._tracked(root)
         if refusal is not None:
             return Check("gate tests", FAIL, refusal)
+    # The same catalog check gate.ask runs before OPA: a catalog that is not one mapping with the one top-level
+    # key catalog refuses every call, while opa test may still pass on it, so the row fails here with the gate's words.
+    try:
+        refusal = gate._catalog_refusal(gate.read_catalog(root))
+    except gate._Refused as exc:
+        refusal = str(exc)
+    if refusal is not None:
+        return Check("gate tests", FAIL, refusal)
     # Every file goes in by name: the rule files from gate.RULE_FILES, the policy tests and the example scope the tests
     # load at data.scope, each one git tracks. A file planted beside them, a test included, never runs here.
     try:

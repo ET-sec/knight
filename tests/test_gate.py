@@ -20,7 +20,7 @@ import pytest
 from fakedns import World
 from opabin import needs_opa
 
-from knight import audit, cli, control, credential, dispatch, gate, opa, run, scope
+from knight import audit, cli, control, credential, dispatch, failure, gate, opa, run, scope
 from test_check_repo_catalog import CLOUD_RANGE_IDS
 from test_run import SCAN, docker, home, listed_documentation_range, listed_v6_range, off_lab_scope, quiet_host, scanned_at, signed_off_lab, verified  # noqa: F401 - fixtures
 
@@ -366,7 +366,7 @@ def no_answer(monkeypatch, healthy=True):
 
     monkeypatch.setattr(opa, "argv", lambda *a: ["/nonexistent/opa", *a])
     monkeypatch.setattr(gate, "_evaluate", evaluate)
-    monkeypatch.setattr(gate, "healthy", lambda command, root: healthy)
+    monkeypatch.setattr(gate, "healthy", lambda command, root, catalog=None: healthy)
 
 
 def decoy_scope(decoys=(DECOY,), excluded=(), resolved=None):
@@ -962,3 +962,367 @@ def test_knight_run_of_one_decoy_call_says_when_the_gate_is_down(tmp_path, home,
     out = capsys.readouterr().out
     assert out.startswith(f"refused\n  - {DECOY_WORDS[0]}\n")
     assert (OPERATOR_DOWN in out) is not healthy
+
+
+# --- The catalog may not overlay the signed scope --------------------------------------------
+# OPA merges every data document at one root, so a top-level `scope:` key in catalog/tools.yaml merged into the signed
+# scope: three lines of it turned the policy tests' scope, which signs no autonomy, autonomous, and the planned
+# metasploit call below went from "needs a signed approval" to allowed. The gate now refuses such a catalog before OPA
+# sees it (the pre-check, _catalog_refusal) and reads back from OPA what it loaded (_read_back: the roots and the
+# scope). Each layer is shown alone, and each refusal is a plain one with the gate up. The call and scope are those that
+# showed the hole, with a window around the test's own clock.
+# No name the fix added to gate.py is read when this module is collected, so at a gate without them each test fails
+# alone.
+F1_CALL = {"args_sha256": "aaa", "engagement": "lab-001", "exec_sha256": "eee", "lane": "infra", "profile": "check",
+           "run_id": "r1", "target": "juice-shop", "tool": "metasploit", "planned": True}
+F1_SCOPE = {
+    "authorization": {
+        "address_proofs": {"10.20.0.5": {"attested": True, "strength": "attested_private"},
+                           "203.0.113.10": {"bound": "address", "method": "reverse_zone", "strength": "address_bound", "verified": True}},
+        "authority_check": {"confirmed": True, "entry": 1},
+        "domain_proofs": {name: {"method": "dns", "strength": "validated", "verified": True}
+                          for name in ("10.20.0.0/24", "2001:db8::/64", "cafe", "dvwa", "juice-shop", "keycloak", "tunnel")},
+        "letter_sha256": "f00d", "mode": "letter", "signature_verified": True,
+    },
+    "capture": ["10.20.0.0/24"], "engagement": "lab-001", "excluded": ["tunnel", "10.20.0.16/28"], "flagged_decoys": ["keycloak"],
+    "halted": False, "operator": "operator-1", "standing_approvals": [], "targets": ["juice-shop", "keycloak", "10.20.0.0/24"],
+    "techniques": ["infra/exploit", "infra/scan", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify"],
+    "window": {"start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"},
+}
+F1_LINES = b"scope:\n  autonomy:\n    level: autonomous\n"
+F1_SIGNED = "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+# The refusal's whole words for the three lines, written out once so a change to them is seen here.
+F1_TWO_KEYS = "gate error: catalog/tools.yaml must hold the one top-level key catalog; it holds 2 top-level keys, 1 of them not catalog"
+F1_DECOY_WORDS = ['target "keycloak" is flagged as a decoy, lane stops']
+
+
+def f1_catalog(extra: bytes = F1_LINES) -> bytes:
+    return (REPO / "catalog" / "tools.yaml").read_bytes() + extra
+
+
+def f1_scope() -> dict:
+    return json.loads(json.dumps(F1_SCOPE))
+
+
+def f1_ask(catalog: bytes | None, **call) -> gate.Decision:
+    return gate.ask(dict(F1_CALL, **call), f1_scope(), REPO, catalog=catalog)
+
+
+def opa_started(monkeypatch) -> list[list[str]]:
+    """A stand-in for subprocess.run that records every `opa eval` it is asked to start and runs everything else."""
+    started: list[list[str]] = []
+    real = subprocess.run
+
+    def spy(argv, *args, **kwargs):
+        if "eval" in argv:
+            started.append(list(argv))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(gate.subprocess, "run", spy)
+    return started
+
+
+def linked_catalog_root(tmp_path, monkeypatch) -> Path:
+    """A root whose catalog/tools.yaml is a link, with the tracked check stood aside so the catalog read is what meets it."""
+    root = tmp_path / "root"
+    (root / "catalog").mkdir(parents=True)
+    (tmp_path / "real.yaml").write_bytes(b"catalog: {}\n")
+    (root / "catalog" / "tools.yaml").symlink_to(tmp_path / "real.yaml")
+    monkeypatch.setattr(gate, "_untracked", lambda root: None)
+    return root
+
+
+@needs_opa
+def test_f1_the_clean_catalog_still_needs_a_signed_approval():
+    decision = f1_ask(None)
+    assert (decision.allow, decision.approval_basis, decision.failure_class) == (False, "none", None)
+    assert F1_SIGNED in decision.reasons, decision.reasons
+
+
+@needs_opa
+def test_f1_the_three_line_catalog_is_refused_with_the_gate_up():
+    # Failed before its fix: this call was allowed, with basis autonomous.
+    decision = f1_ask(f1_catalog())
+    assert (decision.allow, decision.approval_basis, decision.stop_lane) == (False, "none", False)
+    assert decision.reasons == [F1_TWO_KEYS]
+    assert decision.failure_class is None and decision.no_answer is None
+
+
+def test_f1_the_pre_check_alone_refuses_before_opa_starts(monkeypatch):
+    # The read-back is never reached: OPA is not started at all.
+    started = opa_started(monkeypatch)
+    monkeypatch.setattr(opa, "argv", lambda *args: ["/nonexistent/opa", *args])
+    decision = f1_ask(f1_catalog())
+    assert decision.reasons == [F1_TWO_KEYS] and started == []
+
+
+@needs_opa
+def test_f1_the_read_back_alone_refuses_the_overlay(monkeypatch):
+    # The pre-check stood aside: the altered bytes reach the real OPA, and OPA's own word on what it loaded refuses.
+    monkeypatch.setattr(gate, "_catalog_refusal", lambda data: None)
+    decision = f1_ask(f1_catalog())
+    assert (decision.allow, decision.reasons, decision.failure_class) == (False, [gate.LOADED_SCOPE], None)
+    with pytest.raises(gate._Refused, match=gate.LOADED_SCOPE):
+        gate._evaluate(opa.argv(), REPO, dict(F1_CALL), f1_scope(), f1_catalog())
+
+
+@needs_opa
+def test_f1_with_both_layers_stood_aside_opa_allows_the_call(monkeypatch):
+    # The control for the two tests above: with the pre-check and the read-back both stood aside, the same bytes make
+    # the gate allow the call autonomously, as at main. So each layer is what refuses it.
+    monkeypatch.setattr(gate, "_catalog_refusal", lambda data: None)
+    monkeypatch.setattr(gate, "_read_back", lambda loaded, written: None)
+    decision = f1_ask(f1_catalog())
+    assert (decision.allow, decision.approval_basis) == (True, "autonomous"), decision.reasons
+    assert f1_ask(None).allow is False
+
+
+@needs_opa
+@pytest.mark.parametrize("path", ["pre-check", "read-back", "unread"])
+def test_f1_each_new_refusal_still_stops_a_decoy_calls_lane(tmp_path, monkeypatch, path):
+    # Plan (c) 5: every new refusal made without the policy's answer passes _decoy_hold, so a decoy call stops its lane.
+    catalog: bytes | None = f1_catalog()
+    root = REPO
+    if path == "read-back":
+        monkeypatch.setattr(gate, "_catalog_refusal", lambda data: None)
+    if path == "unread":
+        catalog, root = None, linked_catalog_root(tmp_path, monkeypatch)
+    why = {"pre-check": F1_TWO_KEYS, "read-back": "LOADED_SCOPE", "unread": "CATALOG_UNREAD"}[path]
+    why = getattr(gate, why) if why.isupper() else why
+    decoy = gate.ask(dict(F1_CALL, target="keycloak"), f1_scope(), root, catalog=catalog)
+    assert (decoy.allow, decoy.stop_lane, decoy.reasons, decoy.no_answer, decoy.failure_class) == (False, True, F1_DECOY_WORDS, why, None)
+    other = gate.ask(dict(F1_CALL), f1_scope(), root, catalog=catalog)
+    assert other == gate.Decision(False, [why])
+
+
+@needs_opa
+def test_f1_the_catalog_is_read_once_and_the_health_question_gets_the_same_bytes(monkeypatch):
+    # One read for the call, the same bytes for the health question; never a second read between check and load.
+    reads: list[Path] = []
+    real_read = gate.read_catalog
+    monkeypatch.setattr(gate, "read_catalog", lambda root: reads.append(root) or real_read(root))
+    seen: list[tuple[bool, bytes]] = []
+    real = gate._evaluate
+
+    def evaluate(command, root, call, verified_scope, catalog):
+        seen.append((call is gate.HEALTH_CALL, catalog))
+        if call is not gate.HEALTH_CALL:
+            raise gate._NoAnswer("x")
+        return real(command, root, call, verified_scope, catalog)
+
+    monkeypatch.setattr(gate, "_evaluate", evaluate)
+    assert f1_ask(None) == gate.Decision(False, ["x"])
+    tracked = (REPO / "catalog" / "tools.yaml").read_bytes()
+    assert reads == [REPO] and seen == [(False, tracked), (True, tracked)]
+    reads.clear(), seen.clear()
+    given = f1_catalog(b"# bytes the caller hashed, not the file under the root\n")
+    assert f1_ask(given) == gate.Decision(False, ["x"])
+    assert reads == [] and seen == [(False, given), (True, given)]
+
+
+@pytest.mark.parametrize("extra", [
+    F1_LINES,
+    b"catalog:\n  tools: {}\n",
+    b"<<: {scope: {autonomy: {level: autonomous}}}\n",
+    b'"scope":\n  autonomy: {level: autonomous}\n',
+    b"{scope: {autonomy: {level: autonomous}}}\n",
+    b"---\nscope: {autonomy: {level: autonomous}}\n",
+    b"scope:\t{autonomy: {level: autonomous}}\n",
+    b"knight:\n  gate: {}\n",
+    b"knight:\n  zz: {}\n",
+    b"\xc2\x85scope:\n  autonomy: {level: autonomous}\n",
+    b"foo: 1\n",
+    b"1: x\nnull: y\n2026-01-01: z\n",
+], ids=["f1-three-lines", "catalog-twice", "merge-key", "quoted-scope", "flow-map", "second-document", "tab-after-key",
+        "knight-rule-path", "knight-beside-the-rules", "next-line-break", "foo-key", "mixed-type-keys"])
+def test_f1_the_pre_check_refuses_every_shape_of_a_second_top_level_key(extra):
+    why = gate._catalog_refusal(f1_catalog(extra))
+    assert why is not None and why.startswith("gate error: catalog/tools.yaml ")
+    assert "autonomy" not in why and "scope" not in why  # the words are fixed: never the file's own text
+
+
+@pytest.mark.parametrize(("data", "keys", "others"), [
+    (f1_catalog(), 2, 1),
+    (f1_catalog(b"catalog:\n  tools: {}\n"), 2, 0),
+    (f1_catalog(b"1: x\nnull: y\n2026-01-01: z\n"), 4, 3),
+    (b"scope: {autonomy: {level: autonomous}}\n", 1, 1),
+    (b"!x catalog: {}\n", 1, 1),
+    (b"{}\n", 0, 0),
+], ids=["three-lines", "catalog-twice", "mixed-type-keys", "one-key-not-catalog", "tagged-key", "empty-mapping"])
+def test_f1_the_pre_check_counts_the_keys_in_fixed_words(data, keys, others):
+    assert gate._catalog_refusal(data) == gate.catalog_keys_refusal(keys, others)
+
+
+def test_f1_the_refusal_words_are_these():
+    assert gate.catalog_keys_refusal(2, 1) == F1_TWO_KEYS
+    assert gate.catalog_keys_refusal(1, 1) == ("gate error: catalog/tools.yaml must hold the one top-level key catalog; "
+                                               "it holds 1 top-level key, 1 of them not catalog")
+
+
+@pytest.mark.parametrize(("data", "why"), [
+    (b"\xef\xbb\xbf" + (REPO / "catalog" / "tools.yaml").read_bytes(), None),
+    (b"- catalog\n", "CATALOG_NOT_MAPPING"),
+    (b"catalog: [\n", "CATALOG_NOT_YAML"),
+    (b"", "CATALOG_NOT_YAML"),
+    (b"catalog: " + b"[" * 5000 + b"]" * 5000 + b"\n", "CATALOG_NOT_YAML"),
+    ((REPO / "catalog" / "tools.yaml").read_bytes(), None),
+], ids=["byte-order-mark", "list", "not-yaml", "empty", "nested-past-the-recursion-limit", "tracked"])
+def test_f1_the_pre_check_on_other_shapes(data, why):
+    assert gate._catalog_refusal(data) == (why and getattr(gate, why))
+
+
+def test_f1_the_pre_check_refuses_a_catalog_over_the_cap():
+    assert gate._catalog_refusal(b"catalog: {}\n" + b"#" * gate.CATALOG_MAX) == gate.CATALOG_TOO_LARGE
+
+
+def test_f1_the_pre_check_keeps_its_verdict_by_the_bytes_hash_alone(monkeypatch):
+    seen: list[bytes] = []
+    real = gate._catalog_shape
+    monkeypatch.setattr(gate, "_catalog_shape", lambda data: seen.append(data) or real(data))
+    monkeypatch.setattr(gate, "_CHECKED", {})
+    data = f1_catalog(b"# a comment\n")
+    copy = bytes(bytearray(data))
+    assert copy is not data and gate._catalog_refusal(data) is None and gate._catalog_refusal(copy) is None
+    assert len(seen) == 1
+    # Two catalogs of one length with different verdicts: a key on the length, or on the object, would mix them.
+    clean, altered = f1_catalog(b"# zz: 1\n"), f1_catalog(b"zz: 1\n# ")
+    assert len(clean) == len(altered)
+    assert gate._catalog_refusal(clean) is None and gate._catalog_refusal(altered) is not None
+    assert len(seen) == 3
+
+
+def test_f1_the_pre_check_cache_is_bounded(monkeypatch):
+    monkeypatch.setattr(gate, "_CHECKED", {})
+    monkeypatch.setattr(gate, "_CHECKED_MAX", 2)
+    for n, size in ((1, 1), (2, 2), (3, 1)):
+        gate._catalog_refusal(f"catalog: {{}}\n# {n}\n".encode())
+        assert len(gate._CHECKED) == size
+
+
+def test_f1_the_catalog_file_is_read_without_following_a_link_or_waiting(tmp_path, monkeypatch):
+    root = linked_catalog_root(tmp_path, monkeypatch)
+    fds = len(os.listdir("/proc/self/fd"))
+    with pytest.raises(gate._Refused, match=gate.CATALOG_UNREAD):
+        gate.read_catalog(root)
+    (root / "catalog" / "tools.yaml").unlink()
+    (root / "catalog" / "tools.yaml").mkdir()
+    with pytest.raises(gate._Refused, match=gate.CATALOG_UNREAD):
+        gate.read_catalog(root)
+    (root / "catalog" / "tools.yaml").rmdir()
+    os.mkfifo(root / "catalog" / "tools.yaml")
+    with pytest.raises(gate._Refused, match=gate.CATALOG_UNREAD):
+        gate.read_catalog(root)  # opened without waiting for a writer, then refused as no regular file
+    (root / "catalog" / "tools.yaml").unlink()
+    (root / "catalog" / "tools.yaml").write_bytes(b"catalog: {}\n" + b"#" * gate.CATALOG_MAX)
+    data = gate.read_catalog(root)
+    assert len(data) == gate.CATALOG_MAX + 1 and gate._catalog_refusal(data) == gate.CATALOG_TOO_LARGE
+    assert len(os.listdir("/proc/self/fd")) == fds  # every read, refused or not, closed its file
+
+
+def test_f1_ask_refuses_a_catalog_it_cannot_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(opa, "argv", lambda *a: pytest.fail("OPA asked"))
+    assert gate.ask(dict(F1_CALL), f1_scope(), linked_catalog_root(tmp_path, monkeypatch)) == gate.Decision(False, [gate.CATALOG_UNREAD])
+
+
+@needs_opa
+def test_f1_the_read_back_never_refuses_a_scope_of_every_value_type():
+    # A false refusal here would stop every call of an engagement: the read-back compares OPA's scope with scope.json
+    # as written, parsed back, so a float, a large whole number, text that is not ASCII, empty lists and maps and null
+    # all compare equal, and so do a number key and a tuple json.dumps turns into text and a list.
+    scope = f1_scope()
+    scope["x_types"] = {"float": 1.5, "whole_float": 2.0, "tiny": 1e-300, "large": 2**70, "negative": -7, "text": "naïve ✓ 東京",
+                        "empty_list": [], "empty_map": {}, "null": None, "nested": [[{"a": [None, True, False]}]]}
+    scope["x_ports"] = {80: "http", 443: ("https", 1)}
+    decision = gate.ask(dict(F1_CALL), scope, REPO)
+    assert gate.LOADED_SCOPE not in decision.reasons and gate.LOADED_ROOTS not in decision.reasons
+    assert F1_SIGNED in decision.reasons, decision.reasons
+
+
+@needs_opa
+def test_f1_the_roots_check_refuses_a_data_root_the_gate_did_not_give(monkeypatch, tmp_path):
+    (tmp_path / "extra.json").write_text(json.dumps({"other": {"x": 1}}), encoding="utf-8")
+    monkeypatch.setattr(gate, "RULE_FILES", (*gate.RULE_FILES, str(tmp_path / "extra.json")))
+    with pytest.raises(gate._Refused, match=gate.LOADED_ROOTS):
+        gate._evaluate(opa.argv(), REPO, dict(F1_CALL), f1_scope(), f1_catalog(b""))
+
+
+@needs_opa
+def test_f1_the_roots_check_refuses_a_root_swapped_at_the_same_count(monkeypatch):
+    # Three roots, but other in place of catalog: the set, not only the count, is held.
+    with pytest.raises(gate._Refused, match=gate.LOADED_ROOTS):
+        gate._evaluate(opa.argv(), REPO, dict(F1_CALL), f1_scope(), b"other: {}\n")
+
+
+@needs_opa
+def test_f1_a_rule_package_named_scope_is_refused_by_the_scope_read_back(monkeypatch, tmp_path):
+    (tmp_path / "scope.rego").write_text('package scope\n\nautonomy := {"level": "autonomous"}\n', encoding="utf-8")
+    monkeypatch.setattr(gate, "RULE_FILES", (*gate.RULE_FILES, str(tmp_path / "scope.rego")))
+    with pytest.raises(gate._Refused, match=gate.LOADED_SCOPE):
+        gate._evaluate(opa.argv(), REPO, dict(F1_CALL), f1_scope(), f1_catalog(b""))
+
+
+def test_f1_an_answer_without_the_read_back_is_no_answer(monkeypatch, tmp_path):
+    # An OPA that prints a decision but not what it loaded gives no answer: the read-back is never skipped.
+    fake_opa(monkeypatch, tmp_path, "echo '{\"result\": [{\"expressions\": [{\"value\": {\"decision\": {\"allow\": true}}}]}]}'\n")
+    decision = f1_ask(None)
+    assert decision.allow is False and decision.failure_class == failure.INFRA_TRANSIENT
+    assert decision.reasons == ["gate returned no decision" + gate.DOWN]
+
+
+@needs_opa
+def test_f1_the_health_question_reads_the_same_checks(monkeypatch, tmp_path):
+    command = opa.argv()
+    assert gate.healthy(command, REPO) is True
+    assert gate.healthy(command, REPO, f1_catalog()) is False
+    # A shape only the pre-check refuses (the read-back passes a key beside the rules' package), and a load only the
+    # read-back refuses, with a clean catalog: each alone makes the health question False, and neither raises.
+    assert gate.healthy(command, REPO, f1_catalog(b"knight:\n  zz: {}\n")) is False
+    (tmp_path / "scope.rego").write_text('package scope\n\nautonomy := {"level": "autonomous"}\n', encoding="utf-8")
+    monkeypatch.setattr(gate, "RULE_FILES", (*gate.RULE_FILES, str(tmp_path / "scope.rego")))
+    assert gate.healthy(command, REPO) is False
+
+
+@pytest.mark.parametrize("fails", ["fstat", "read"])
+def test_f1_a_catalog_that_opens_and_then_cannot_be_looked_at_or_read_is_a_plain_refusal(monkeypatch, fails):
+    # A mutant no test caught, with a statement deleted: after a good open, an
+    # OSError from fstat or from the read is refused as CATALOG_UNREAD, the file is closed, and ask gives the plain
+    # refusal with no OPA started. With the raise deleted, read_catalog returned None and ask raised TypeError.
+    opened: list[int] = []
+    real_open, real_fstat, real_fdopen = gate.os.open, gate.os.fstat, gate.os.fdopen
+
+    def spy_open(path, flags, *args):
+        fd = real_open(path, flags, *args)
+        if str(path).endswith(gate.CATALOG):
+            opened.append(fd)
+        return fd
+
+    def broken_fstat(fd):
+        if fails == "fstat" and fd in opened:
+            raise OSError(5, "Input/output error")
+        return real_fstat(fd)
+
+    class Unreadable:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            raise OSError(5, "Input/output error")
+
+    def broken_fdopen(fd, *args, **kwargs):
+        if fails == "read" and fd in opened:
+            return Unreadable()
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(gate.os, "open", spy_open)
+    monkeypatch.setattr(gate.os, "fstat", broken_fstat)
+    monkeypatch.setattr(gate.os, "fdopen", broken_fdopen)
+    fds = len(os.listdir("/proc/self/fd"))
+    with pytest.raises(gate._Refused, match=gate.CATALOG_UNREAD):
+        gate.read_catalog(REPO)
+    assert len(opened) == 1 and len(os.listdir("/proc/self/fd")) == fds  # the catalog's file was closed
+    monkeypatch.setattr(opa, "argv", lambda *a: pytest.fail("OPA asked"))
+    assert gate.ask(dict(F1_CALL), f1_scope(), REPO) == gate.Decision(False, [gate.CATALOG_UNREAD])
+    assert len(os.listdir("/proc/self/fd")) == fds

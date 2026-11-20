@@ -17,14 +17,17 @@ policy/gate.rego, a deleted block or file and a second definition are.
 The rule side of a pair is read from policy/gate.rego alone, the policy file the gate loads (RULE_FILES). opa test,
 in CI and in the pre-commit hook, loads every Rego and data file under policy/, catalog/ and examples/scope/
 (TESTED), while the gate loads RULE_FILES, catalog/tools.yaml and the signed scope alone. Each of these is refused,
-since each lets the tests see a rule or data the gate never loads:
+since each lets the tests see a rule or data the gate never loads, or adds data the gate reads beside the signed
+scope:
 
 - a Rego file under TESTED outside policy/;
 - any file under TESTED other than the Rego files under policy/, policy/locked.txt and the data files DATA_FILES,
   refused by its name, since opa test also loads hidden files and .tar.gz bundles there;
-- in catalog/sensors.yaml, catalog/verification.yaml and examples/scope/lab.yaml, which the tests load and the gate
-  does not (TOP_KEYS), a column-zero line other than a blank line, a comment and the one line of the file's top-level
-  key, and a line break other than a line feed or a carriage return before one;
+- in each data file the tests load (TOP_KEYS: catalog/sensors.yaml, catalog/tools.yaml, catalog/verification.yaml and
+  examples/scope/lab.yaml), a column-zero line other than a blank line, a comment and the one line of the file's
+  top-level key, and a line break other than a line feed or a carriage return before one. OPA merges every data file
+  at one root, so a second key in one could add to another file's data: in catalog/tools.yaml, which the gate loads
+  beside the signed scope, a `scope:` key added to the signed scope itself;
 - in RULE_FILES, a line that names data without .scope or .catalog.tools right after it, the two roots the gate
   loads (ROOTS), and an import other than rego.v1 or one from those two roots;
 - another file in the package of policy/gate.rego, a rule head whose name a dot follows, and a package that is a
@@ -160,10 +163,12 @@ RULE_IMPORT = re.compile(r"import[ \t]+(?:rego\.v1|data\.(?:scope|catalog\.tools
 # and LOCKED. opa test loads every data file under TESTED at the data root, hidden ones and .tar.gz bundles too, so
 # any other file there is refused by its name, unread.
 DATA_FILES = ("catalog/sensors.yaml", "catalog/tools.yaml", "catalog/verification.yaml", "examples/scope/lab.yaml")
-# The data files opa test loads and the gate never does, each with the one top-level key it may hold. Every line at
-# column zero but that key's line, a blank line and a comment is refused, so the file adds nothing under data beside
-# its key. catalog/tools.yaml, which the gate loads too, is left to scripts/check_repo.py.
-TOP_KEYS = {"catalog/sensors.yaml": "sensors", "catalog/verification.yaml": "verification", "examples/scope/lab.yaml": "scope"}
+# Every data file opa test loads, each with the one top-level key it may hold. Every line at column zero but that key's
+# line, a blank line and a comment is refused, so the file adds nothing under data beside its key. catalog/tools.yaml
+# is the one the gate loads too, beside the signed scope: a `scope:` key there merged into the signed scope, and
+# src/knight/gate.py holds the bytes it hands OPA to the same one key at run time.
+TOP_KEYS = {"catalog/sensors.yaml": "sensors", "catalog/tools.yaml": "catalog", "catalog/verification.yaml": "verification",
+            "examples/scope/lab.yaml": "scope"}
 # YAML ends a line at a carriage return, at U+0085 and at U+2028 and U+2029 as well as at a line feed.
 BREAKS = ("\r", "\x85", "\u2028", "\u2029")
 # The bare names of the built-ins of OPA 1.22.0, the release src/knight/opa.py pins, the names in the output of
@@ -606,26 +611,41 @@ def _data_errors(path: str, text: str) -> list[str]:
                 f" data files {', '.join(DATA_FILES[:-1])} and {DATA_FILES[-1]}; opa test loads every data file and"
                 " bundle there, so another one could change what the tests see and the gate never loads; to keep it"
                 " there, add its path to DATA_FILES in scripts/locked_policy.py, and to TOP_KEYS with its one"
-                " top-level key when the gate never loads it"]
+                " top-level key"]
     key = TOP_KEYS.get(path)
     if key is None:
         return []
     errors: list[str] = []
-    seen = False
+    seen = indented = False
     for n, line in enumerate(text.split("\n"), 1):
         line = line.removesuffix("\r")
         if any(mark in line for mark in BREAKS):
             errors.append(f"{shown(path)}:{n}: holds a line break other than a line feed, or a carriage return before"
                           " one, which YAML reads as the end of a line; end each line of this data file with a line"
                           " feed")
-        elif not line or line[0] in " #":
+        # Blank or a comment as YAML reads it: only the space and the tab are stripped, never a Unicode space, which YAML
+        # reads as text (for example, " <U+00A0>#x: \"a" is a key whose quoted value runs on to a column-zero line).
+        elif not line or line[0] == "#" or (line[0] == " " and (seen or indented or not line.strip(" \t") or line.lstrip(" \t").startswith("#"))):
             continue
+        elif line[0] == " ":
+            indented = True
+            # Before the key's own line, only blanks and comments: an indented line there makes YAML read the document
+            # as indented, and a column-zero `{key}:` hidden later inside a quoted value or a flow collection would then
+            # satisfy the check below while YAML reads the indented keys as top-level keys beside it.
+            errors.append(f"{shown(path)}:{n}: is an indented line before the one top-level key {key}:, so YAML may read"
+                          f" the document as indented and its keys as top-level keys beside {key}; start the file with"
+                          f" its top-level key at column zero, after comments alone")
         elif not seen and re.fullmatch(rf"{key}:[ \t]*(?:#.*)?", line):
             seen = True
         else:
             errors.append(f"{shown(path)}:{n}: is a column-zero line other than the one top-level key {key}: of this"
-                          " data file, which opa test loads at the data root and the gate never loads, so another"
-                          f" top-level key would add data the tests see; keep every entry of the file under {key}:")
+                          " data file, which opa test loads at the data root, so another top-level key would add data"
+                          f" the tests see, or the gate reads; keep every entry of the file under {key}:")
+    if not seen:
+        # A document indented as a whole has no column-zero line at all, and YAML still reads its keys as top-level
+        # keys, so the one key's own line must be there.
+        errors.append(f"{shown(path)}: holds no column-zero line {key}:, so YAML may read an indented document's keys"
+                      f" as top-level keys beside {key}; start the file's one top-level key at column zero")
     return errors
 
 

@@ -2654,7 +2654,6 @@ LOCKED_ROWS = (
     "rewritten into a date bomb",
     "from that pull request's own checkout",
     "parses `RULE_FILES` from `src/knight/gate.py` with `ast`",
-    "can hold a top-level key other than `catalog`",
     "reads Rego with its own cut of the text",
     "OPA's nondeterministic flag leaves out built-ins",
 )
@@ -2850,22 +2849,10 @@ def test_rule_files_is_parsed_with_ast_so_a_setattr_globals_or_exec_is_not_seen(
         assert locked.gate_rule_files(f"{text}\n{seen}\n".encode("utf-8")) is None, seen
 
 
-def test_the_catalog_file_takes_any_top_level_key(monkeypatch):
-    """Known gaps row: catalog/tools.yaml is a data file with no rule on its top-level keys, so a `scope:` key beside
-    `catalog:` is no finding."""
-    _locked_row(LOCKED_ROWS[5], "`catalog/tools.yaml`", "`scope:`", "reads only its `catalog` key",
-                "can add keys the signed scope leaves out", "not yet scheduled")
-    locked = _locked_policy(monkeypatch)
-    assert "catalog/tools.yaml" in locked.DATA_FILES and "catalog/tools.yaml" not in locked.TOP_KEYS
-    text = (ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8")
-    assert locked._data_errors("catalog/tools.yaml", text + "scope:\n  halted: false\n") == [], (
-        "the catalog's top-level keys are checked now: close the row")
-
-
 def test_the_locked_policy_check_asks_opa_for_its_version_and_its_tests_alone():
     """Known gaps row: the check reads Rego with its own cut and asks OPA only `version` and `test`, never
     `opa parse`."""
-    _locked_row(LOCKED_ROWS[6], "only for its version and for the test run", "`opa parse --format json`",
+    _locked_row(LOCKED_ROWS[5], "only for its version and for the test run", "`opa parse --format json`",
                 "follow-up pull request")
     source = (ROOT / "scripts" / "locked_policy.py").read_text(encoding="utf-8")
     verbs = re.findall(r'_opa\(binary, folder, "[^"]*", "([a-z]+)"', source)
@@ -2878,7 +2865,7 @@ def test_the_built_ins_refused_beside_the_nondeterministic_ones_are_a_list_of_kn
     """Known gaps row: OPA's nondeterministic flag is incomplete, so the check refuses every time built-in but two and
     the two x509 checks by a list of its own, which could miss a built-in a later OPA release adds; the pins of the bare and the
     nondeterministic built-ins move with each OPA bump."""
-    _locked_row(LOCKED_ROWS[7], "The flag is incomplete", "a list that is Knight's own",
+    _locked_row(LOCKED_ROWS[6], "The flag is incomplete", "a list that is Knight's own",
                 "every `time` built-in but `time.parse_rfc3339_ns` and `time.now_ns`",
                 "`crypto.x509.parse_and_verify_certificates` and `crypto.x509.parse_and_verify_certificates_with_options`",
                 "could miss a built-in a later OPA release adds",
