@@ -5,6 +5,15 @@
 # job holds the pull request's files to main's rules: main's scripts/audit_workflows.py and main's pinned zizmor. It
 # runs again when the pull request is edited, since moving it to another base branch is an edited event.
 #
+# It holds the locked policy check the same way: a pull request that rewrites
+# scripts/locked_policy.py, or deletes the CI steps that run it, passes its own check, so main's copy runs here with
+# --merge on the merge commit, judged against its first parent, the main GitHub merged it into. It reads git objects
+# alone: the diff of each locked test and its rule, the static check of the list against the tests and rules that
+# exist, src/knight/gate.py's RULE_FILES parsed with ast, and the git attributes the merge commit sets. It runs no
+# policy, so no opa and no runtime view, which would run the pull request's Rego with main's trust; that half stays in
+# ci.yml's policy job. The merge commit is fetched with --depth=2 so its first parent is in the clone, and python runs
+# main's script by its path, so main's scripts/ folder is first on the path and its tracked.py is the one imported.
+#
 # Nothing from the pull request runs. The job fetches main's commit with plain git, checks it out and builds its
 # venv, and only then fetches the pull request's merge commit, so the last step has main's script and its Python even
 # when the merge commit cannot be fetched. scripts/audit_workflows.py lists the merge commit's files with git ls-tree
@@ -89,7 +98,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           for try in 1 2 3 4 5 6; do
-            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY:?}" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"; then
+            if git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch -q --no-tags --depth=2 "https://github.com/${GITHUB_REPOSITORY:?}" "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr"; then
               head="$(git cat-file commit refs/guard/pr | sed -n '/^$/q;s/^parent //p' | sed -n 2p)"
               if [ "$head" = "${PR_HEAD:?}" ]; then break; fi
               echo "refs/pull/$PR_NUMBER/merge merges $head, not the head commit $PR_HEAD (try $try of 6)" >&2
@@ -103,6 +112,10 @@ jobs:
         timeout-minutes: 10
         run: |
           "$RUNNER_TEMP/guard/bin/python" scripts/audit_workflows.py --commit refs/guard/pr --into "$RUNNER_TEMP/pr"
+      - name: Main's locked policy check on the merge commit, read from git
+        timeout-minutes: 10
+        run: |
+          "$RUNNER_TEMP/guard/bin/python" scripts/locked_policy.py --merge refs/guard/pr
       - name: Main's zizmor, offline, on the pull request's .github without this file
         timeout-minutes: 10
         run: |

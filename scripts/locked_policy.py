@@ -2,6 +2,17 @@
 
 python scripts/locked_policy.py --since refs/remotes/origin/main [--root <folder>]
 python scripts/locked_policy.py --runtime-view --opa <the checked OPA release> [--root <folder>]
+python scripts/locked_policy.py --merge <the ref of a merge commit> [--root <folder>]
+
+--merge is how the workflow guard runs main's copy of this script on a pull request (.github/workflows/
+workflow-guard.yml): it judges the merge commit against its first parent, the main GitHub merged it into, from git
+objects alone. It prints the merge commit and both parents, then the findings of diff_errors (a locked test and its
+rule changed together) and of static_errors of the merge commit (a list that names a test or a rule that is gone,
+which the diff alone passes when one pull request renames a test away and a later one changes its rule), the RULE_FILES
+binding of src/knight/gate.py at the merge commit, parsed with ast, and the git attributes the merge commit sets. It
+checks nothing out and runs no policy: no opa and no runtime view, since that would run the pull request's Rego with
+main's trust. A reference that names no one ref, a commit that is not a merge of two, a first parent the clone does
+not hold and a first parent with no policy/locked.txt exit 2.
 
 policy/locked.txt pairs each locked policy test with the rule it covers, one pair a line, as
 `<test package>.<test name> | <rule package>.<rule name>`, or with ` | <anchor>` after it when the rule has many
@@ -269,9 +280,12 @@ ENTRY = re.compile(rb"(\d{6}) (blob|tree|commit) ([0-9a-f]{40,64}) +(-|\d+)\t(.+
 HEX = re.compile(r"[0-9a-f]{40,64}")
 # The full name of one ref, as git rev-parse --symbolic-full-name gives it: refs/, then no space and no line break.
 FULL_REF = re.compile(r"refs/[!-~]+")
-AMBIGUOUS = ("the reference given to --since names no one ref alone: it names none, or more than one, such as a tag"
+# The words for a reference that names no one ref alone, filled with the mode's flag and the full name the workflows
+# give it, so a reader of a --merge fault is never sent to --since.
+AMBIGUOUS = ("the reference given to {flag} names no one ref alone: it names none, or more than one, such as a tag"
              " and a remote branch of the same name; give the full name of one ref that no other ref shares, such as"
-             " refs/remotes/origin/main")
+             " {example}")
+EXAMPLE = {"--since": "refs/remotes/origin/main", "--merge": "refs/guard/pr"}
 UNLOCK = ("To change both, unlock first: a pull request that removes the pair from policy/locked.txt and changes no"
           " other file under policy/, then the change in a second pull request, then a third that adds the pair back")
 FORMAT = ("each pair line is `<test package>.<test name> | <rule package>.<rule name>`, with ` | <anchor>` after it"
@@ -913,17 +927,17 @@ def _commit(root: Path, what: str, *args: str) -> str:
     return out
 
 
-def _full_name(root: Path, ref: str) -> str:
+def _full_name(root: Path, ref: str, flag: str) -> str:
     """The full name of the one ref `ref` names, from git rev-parse --symbolic-full-name, which gives a name only when
     exactly one of the names git tries for `ref` exists: `ref` itself, then refs/, refs/tags/, refs/heads/ and
     refs/remotes/ before it, and refs/remotes/<ref>/HEAD. git counts the rest only while core.warnAmbiguousRefs is
     true, so the command line sets it, which wins over the environment and every configuration file. GitError when it
-    names none or more than one."""
-    out = _git(root, "resolving the reference given to --since", "-c", "core.warnAmbiguousRefs=true", "rev-parse",
+    names none or more than one; `flag`, --since or --merge, is the mode whose reference it is, named in each fault."""
+    out = _git(root, f"resolving the reference given to {flag}", "-c", "core.warnAmbiguousRefs=true", "rev-parse",
                "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", ref)
     full = out.decode("ascii", "replace").strip()
     if not FULL_REF.fullmatch(full):
-        raise GitError(AMBIGUOUS)
+        raise GitError(AMBIGUOUS.format(flag=flag, example=EXAMPLE[flag]))
     return full
 
 
@@ -936,9 +950,9 @@ def merge_base(root: Path, ref: str) -> tuple[str, str]:
     compared with itself. A commit hash or an expression names no ref and is refused as well."""
     if ref.startswith("-"):
         raise GitError("the reference given to --since starts with '-', which git would read as an option")
-    full = _full_name(root, ref)
-    if _full_name(root, full) != full:
-        raise GitError(AMBIGUOUS)
+    full = _full_name(root, ref, "--since")
+    if _full_name(root, full, "--since") != full:
+        raise GitError(AMBIGUOUS.format(flag="--since", example=EXAMPLE["--since"]))
     since = _commit(root, "resolving the reference given to --since", "rev-parse", "--verify", "--quiet",
                     "--end-of-options", f"{full}^{{commit}}")
     head = _commit(root, "resolving HEAD", "rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}")
@@ -1285,6 +1299,67 @@ def runtime_view(root: Path, opa: str) -> int:
     return 1 if findings else 0
 
 
+def merge_commits(root: Path, ref: str) -> tuple[str, str, str]:
+    """The merge commit `ref` names, its first parent and its second parent. `ref` must name one ref alone, as
+    --since holds it (_full_name), and that commit must have exactly two parents, and the clone must hold the first:
+    the workflow guard fetches a pull request's merge commit with --depth=2 for it. Each fault is a GitError, never a
+    quiet pass. The first parent is the main GitHub merged the pull request into, which its author cannot choose."""
+    if not ref:
+        raise GitError("--merge was given no reference, so there is no merge commit to judge")
+    if ref.startswith("-"):
+        raise GitError("the reference given to --merge starts with '-', which git would read as an option")
+    full = _full_name(root, ref, "--merge")
+    if _full_name(root, full, "--merge") != full:
+        raise GitError(AMBIGUOUS.format(flag="--merge", example=EXAMPLE["--merge"]))
+    merge = _commit(root, "resolving the reference given to --merge", "rev-parse", "--verify", "--quiet",
+                    "--end-of-options", f"{full}^{{commit}}")
+    raw = _git(root, "reading the merge commit", "cat-file", "commit", merge).decode("utf-8", "replace")
+    parents = []
+    for line in raw.split("\n"):
+        if not line:
+            break
+        if line.startswith("parent "):
+            parents.append(line.removeprefix("parent "))
+    if len(parents) != 2 or not all(HEX.fullmatch(p) for p in parents):
+        raise GitError(f"the commit given to --merge has {len(parents)} parents, not the two of a merge commit")
+    try:
+        _git(root, "finding the merge commit's first parent", "cat-file", "-e", f"{parents[0]}^{{commit}}")
+    except GitError:
+        raise GitError("the clone does not hold the merge commit's first parent; fetch the merge commit with"
+                       " --depth=2") from None
+    return merge, parents[0], parents[1]
+
+
+def merge_errors(root: Path, merge: str, base_rev: str) -> list[str]:
+    """Every finding of the merge commit `merge` against its first parent `base_rev`, read from git objects alone and
+    judged by this script, so a pull request that rewrites scripts/locked_policy.py is still judged by the caller's
+    copy: diff_errors (a locked test and its rule changed together), static_errors of the merge commit (a list that
+    names a test or a rule that is gone, which diff_errors alone passes when one pull request renames a test away and
+    a later one changes its rule), the one RULE_FILES binding of GATE_MODULE (gate_rule_files, parsed with ast and
+    never run) and the git attributes of every file the checks read, from the merge commit. Raises GitError for a base
+    with no LOCKED, which diff_errors would otherwise pass in silence. Never checks anything out and runs no policy:
+    no opa, no runtime view."""
+    base = git_snapshot(root, base_rev)
+    if base.locked is None:
+        raise GitError(f"the merge commit's first parent holds no {LOCKED}, so there is no list to judge it against")
+    head = git_snapshot(root, merge)
+    findings = diff_errors(base, head)
+    if head.locked is None:
+        findings.append(f"{LOCKED}: the merge commit holds none; it pairs each locked policy test with the rule it"
+                        " covers (decision 0003)")
+    else:
+        findings += static_errors(head.files, head.locked)
+    try:
+        module = _git(root, f"reading {GATE_MODULE} at the merge commit", "cat-file", "blob", f"{merge}:{GATE_MODULE}")
+    except GitError:
+        module = None
+    if module is None or gate_rule_files(module) != GATE_FILES:
+        findings.append(f"{GATE_MODULE}: {RULE_FILES_MSG}")
+    named = {*head.files, *GATE_FILES, *([LOCKED] if head.locked is not None else [])}
+    findings += attribute_errors(root, sorted(named), merge)
+    return findings
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     mode = ap.add_mutually_exclusive_group(required=True)
@@ -1292,6 +1367,9 @@ def main(argv: list[str] | None = None) -> int:
                                                          " alone, such as refs/remotes/origin/main"))
     mode.add_argument("--runtime-view", action="store_true",
                       help="run the locked tests of HEAD with the files the gate loads and an empty environment")
+    mode.add_argument("--merge", metavar="REF", help=("judge the merge commit REF names against its first parent, from"
+                                                       " git objects alone: how the workflow guard runs main's copy of"
+                                                       " this script on a pull request"))
     ap.add_argument("--opa", metavar="PATH", help="the checked OPA release --runtime-view runs")
     ap.add_argument("--root", type=Path, default=ROOT, help="the repository, by default this script's")
     a = ap.parse_args(argv)
@@ -1301,6 +1379,19 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--opa goes with --runtime-view alone")
     if a.runtime_view:
         return runtime_view(a.root, a.opa)
+    if a.merge is not None:
+        try:
+            merge, first, second = merge_commits(a.root, a.merge)
+            print(f"locked_policy: the merge commit {merge}, its first parent {first} (the base) and its second parent"
+                  f" {second}")
+            findings = merge_errors(a.root, merge, first)
+        except GitError as err:
+            print(f"locked_policy: {err}", file=sys.stderr)
+            return 2
+        for finding in findings:
+            print("error:", finding)
+        print(f"locked_policy: {len(findings)} errors")
+        return 1 if findings else 0
     if not a.since:
         print("locked_policy: no pull request is in play (--since is empty), so there is no merge base to compare")
         return 0

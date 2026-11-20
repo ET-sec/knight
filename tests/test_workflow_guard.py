@@ -107,21 +107,39 @@ def test_no_action_runs_and_every_step_is_a_shell_step():
     for step in steps:
         assert set(step) <= {"name", "env", "run", "if", "timeout-minutes"}, step
     # The collision step runs after a failed step too, so the guard's failure is still the last check it reports.
-    assert [s.get("if") for s in steps] == [None] * 6 + ["${{ !cancelled() }}"]
+    assert [s.get("if") for s in steps] == [None] * 7 + ["${{ !cancelled() }}"]
 
 
 def test_the_token_is_in_the_two_fetch_steps_and_the_collision_steps_env_alone_and_no_secret_is_read():
     text = GUARD.read_text(encoding="utf-8")
     assert "secrets." not in text
     steps = _job()["steps"]
-    assert [i for i, s in enumerate(steps) if "github.token" in str(s)] == [0, 3, 6]
+    assert [i for i, s in enumerate(steps) if "github.token" in str(s)] == [0, 3, 7]
     assert steps[0]["env"] == {"GH_TOKEN": "${{ github.token }}"}
     assert steps[3]["env"] == {"GH_TOKEN": "${{ github.token }}",
                                "PR_NUMBER": "${{ github.event.pull_request.number }}",
                                "PR_HEAD": "${{ github.event.pull_request.head.sha }}"}
-    assert steps[6]["env"] == {"GH_TOKEN": "${{ github.token }}",
+    assert steps[7]["env"] == {"GH_TOKEN": "${{ github.token }}",
                                "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
                                "GUARD_STATUS": "${{ job.status }}"}
+
+
+def test_main_s_locked_policy_check_runs_on_the_merge_commit_after_main_s_rules_and_before_the_collision_step():
+    # Main's scripts/locked_policy.py with --merge on the merge commit, by main's venv Python and by its
+    # path, so main's scripts/ is first on the path; no token, no env, its own time limit; and the merge commit is
+    # fetched with --depth=2 so its first parent, the base it is judged against, is in the clone. Failed before the
+    # step was added: the guard ran no locked policy check.
+    steps = _job()["steps"]
+    names = [s["name"] for s in steps]
+    at = names.index("Main's locked policy check on the merge commit, read from git")
+    assert names[at - 1] == "Main's rules on every file of the merge commit, written out as data"
+    assert at < names.index("No other workflow or app posts a check under a required check's name on the head commit")
+    step = steps[at]
+    assert step == {"name": "Main's locked policy check on the merge commit, read from git", "timeout-minutes": 10,
+                    "run": '"$RUNNER_TEMP/guard/bin/python" scripts/locked_policy.py --merge refs/guard/pr\n'}
+    fetch = next(s for s in steps if s["name"].startswith("Fetch the pull request's merge commit"))
+    assert "--depth=2" in fetch["run"] and "--depth=1" not in fetch["run"]
+    assert "+refs/pull/${PR_NUMBER:?}/merge:refs/guard/pr" in fetch["run"]
 
 
 def test_no_run_line_holds_an_expression():
@@ -267,12 +285,14 @@ def test_the_audit_is_mains_script_on_the_merge_commits_files():
 
 def test_the_last_step_is_mains_collision_script():
     runs = _runs()
-    assert runs[6] == '"$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py\n'
-    assert [r for r in runs if "bin/python" in r] == [runs[4], runs[6]]
+    assert runs[-1] == '"$RUNNER_TEMP/guard/bin/python" scripts/guard_checks.py\n'
+    # Main's venv Python runs three of main's scripts, each by its path: the audit, the locked policy check and this.
+    assert [r for r in runs if "bin/python" in r] == [runs[4], runs[5], runs[-1]]
+    assert "scripts/audit_workflows.py" in runs[4] and "scripts/locked_policy.py --merge" in runs[5]
 
 
 def test_zizmor_reads_the_pull_requests_github_folder_without_this_file_alone():
-    assert _runs()[5] == (
+    assert _runs()[6] == (
         'mkdir "$RUNNER_TEMP/zizmor-input"\n'
         'cp -R "$RUNNER_TEMP/pr/.github" "$RUNNER_TEMP/zizmor-input/.github"\n'
         'rm "$RUNNER_TEMP/zizmor-input/.github/workflows/workflow-guard.yml"\n'

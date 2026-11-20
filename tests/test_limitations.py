@@ -2652,7 +2652,7 @@ LOCKED_ROWS = (
     "so two pull requests can change a test and then its rule",
     "keyed on an input no locked test sets",
     "rewritten into a date bomb",
-    "from that pull request's own checkout",
+    "runtime view judges a pull request from that pull request's own checkout",
     "parses `RULE_FILES` from `src/knight/gate.py` with `ast`",
     "reads Rego with its own cut of the text",
     "OPA's nondeterministic flag leaves out built-ins",
@@ -2808,17 +2808,21 @@ def test_a_date_bomb_in_the_one_body_of_a_clock_rule_passes_and_a_second_body_is
     assert errors and all("names the built-in time.now_ns" in e for e in errors), errors
 
 
-def test_the_locked_policy_steps_run_from_the_pull_requests_own_checkout_and_no_guard_holds_them(monkeypatch):
-    """Known gaps row: the two CI steps run scripts/locked_policy.py from the checkout, and neither the workflow guard
-    nor the workflow audit names the script, so a pull request that deletes both passes its own check."""
-    _locked_row(LOCKED_ROWS[3], "`--since refs/remotes/origin/main` in the `secrets` job", "`--runtime-view` in the `policy` job",
-                "the workflow guard holds none of them", "deletes the steps and the script together")
+def test_the_guard_runs_mains_locked_policy_merge_and_the_runtime_view_stays_in_the_pull_requests_checkout(monkeypatch):
+    """Known gaps row: the workflow guard runs main's
+    scripts/locked_policy.py --merge on the merge commit, and the runtime view, which runs Rego, still runs from the
+    pull request's own checkout in the policy job, so a pull request that rewrites or deletes that step passes it."""
+    _locked_row(LOCKED_ROWS[3], "`scripts/locked_policy.py --merge`", "`--runtime-view` in the `policy` job",
+                "the pull request's Rego with main's trust", "rewrites the runtime view, or deletes its step")
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     runs = {step.get("run") for job in workflow["jobs"].values() for step in job.get("steps", [])
             if str(step.get("run", "")).startswith("python3 scripts/locked_policy.py")}
     assert runs == {RUNTIME_STEP["run"], SINCE_STEP["run"]}, runs
-    for path in (".github/workflows/workflow-guard.yml", "scripts/audit_workflows.py", "scripts/guard_checks.py"):
-        assert "locked_policy" not in (ROOT / path).read_text(encoding="utf-8"), f"{path} holds the steps now: close the row"
+    # The guard runs main's --merge and never the runtime view; the row stays while that is so.
+    guard = (ROOT / ".github" / "workflows" / "workflow-guard.yml").read_text(encoding="utf-8")
+    assert '"$RUNNER_TEMP/guard/bin/python" scripts/locked_policy.py --merge refs/guard/pr' in guard
+    runs_opa = re.search(r"(^|[\s/\"])opa(-[0-9.]+)?[\"]?\s+(test|eval|run)\b", guard, re.M)
+    assert "--runtime-view" not in guard and runs_opa is None, "the guard runs the runtime view now: close the row"
 
 
 def test_rule_files_is_parsed_with_ast_so_a_setattr_globals_or_exec_is_not_seen(monkeypatch):

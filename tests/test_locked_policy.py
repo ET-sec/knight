@@ -1624,10 +1624,13 @@ def test_test_results_the_check_cannot_read_end_the_run_with_an_opa_error(locked
 
 def test_the_runtime_view_and_the_diff_are_asked_for_one_at_a_time_and_the_runtime_view_needs_an_opa(locked, capsys):
     for argv, expected in (
-            ([], "one of the arguments --since --runtime-view is required"),
+            ([], "one of the arguments --since --runtime-view --merge is required"),
             (["--since", "trunk", "--runtime-view"], "argument --runtime-view: not allowed with argument --since"),
+            (["--since", "trunk", "--merge", "merged"], "argument --merge: not allowed with argument --since"),
+            (["--runtime-view", "--merge", "merged"], "argument --merge: not allowed with argument --runtime-view"),
             (["--runtime-view"], "--runtime-view needs --opa, the checked OPA release to run"),
-            (["--since", "trunk", "--opa", "opa"], "--opa goes with --runtime-view alone")):
+            (["--since", "trunk", "--opa", "opa"], "--opa goes with --runtime-view alone"),
+            (["--merge", "merged", "--opa", "opa"], "--opa goes with --runtime-view alone")):
         with pytest.raises(SystemExit) as stop:
             locked.main(argv)
         assert stop.value.code == 2, argv
@@ -2555,3 +2558,234 @@ def test_a_line_of_a_space_and_a_unicode_space_before_the_key_is_an_error(locked
     errors = locked._data_errors("catalog/tools.yaml", text)
     assert errors and errors[0].startswith("catalog/tools.yaml:1: is an indented line before the one top-level key catalog:"), errors
     assert locked._data_errors("catalog/tools.yaml", " \t\n  # a comment\n" + CATALOG_TEXT) == []
+
+
+# --- --merge: main's copy of this script on a pull request's merge commit ---------------
+# The workflow guard runs main's scripts/locked_policy.py with --merge on the pull request's merge commit, so a pull
+# request that rewrites the script is judged by the caller's copy, never its own. Each test builds a repository whose
+# trunk is main and whose feature branch is the pull request, and a merge commit of the two, as GitHub makes one.
+GUTTED = "import sys\n\n\ndef main(argv=None):\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main())\n"
+TESTS_RENAMED = TESTS.replace("test_halted_denies if {", "test_halted_denies_once if {")
+
+
+def _merge(root: Path, name: str = "merged") -> str:
+    """A merge commit of the feature branch into trunk on its own branch, trunk its first parent; its ref's name."""
+    _git(root, "checkout", "-q", "-b", name, "trunk")
+    _git(root, "merge", "-q", "--no-ff", "-m", "Merge the pull request", "feature")
+    _git(root, "checkout", "-q", "feature")
+    return name
+
+
+def _merge_repo(tmp_path: Path, pr: dict[str, str], main: dict[str, str] | None = None) -> tuple[Path, str]:
+    root = _repo(tmp_path / "repo")
+    if main:
+        _git(root, "checkout", "-q", "trunk")
+        _commit(root, main, "main moves on")
+        _git(root, "checkout", "-q", "feature")
+    _commit(root, pr, "the pull request")
+    return root, _merge(root)
+
+
+def test_merge_judges_a_clean_pull_request_and_names_the_merge_commit_and_both_parents(locked, tmp_path, capsys):
+    root, ref = _merge_repo(tmp_path, {"README.md": "The pull request.\n"})
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 0, out
+    merge = _git(root, "rev-parse", ref).strip()
+    first, second = (_git(root, "rev-parse", f"{ref}^{n}").strip() for n in (1, 2))
+    assert (f"locked_policy: the merge commit {merge}, its first parent {first} (the base) and its second parent"
+            f" {second}") in out
+    assert first == _git(root, "rev-parse", "trunk").strip() and second == _git(root, "rev-parse", "feature").strip()
+    assert "locked_policy: 0 errors" in out
+
+
+def test_merge_refuses_a_locked_test_and_its_rule_changed_together(locked, tmp_path, capsys):
+    root, ref = _merge_repo(tmp_path, {"policy/gate_test.rego": TEST_CHANGED, "policy/gate.rego": RULE_CHANGED})
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert "knight.gate_test.test_halted_denies" in out and "knight.gate.halted" in out
+
+
+def test_merge_refuses_both_steps_of_a_test_renamed_away_and_then_its_rule_changed(locked, tmp_path, capsys):
+    # Pull request 1 renames a locked test away and touches nothing else, and pull request 2, on
+    # a main that holds it, changes the rule. diff_errors passes each alone; static_errors of each merge commit holds
+    # the list to its tests. Each pull request also guts its own scripts/locked_policy.py, which never runs here.
+    root, ref = _merge_repo(tmp_path, {"policy/gate_test.rego": TESTS_RENAMED, "scripts/locked_policy.py": GUTTED})
+    base = locked.git_snapshot(root, _git(root, "rev-parse", f"{ref}^1").strip())
+    head = locked.git_snapshot(root, _git(root, "rev-parse", ref).strip())
+    assert locked.diff_errors(base, head) == []  # the diff alone passes pull request 1
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert "no policy file defines the test knight.gate_test.test_halted_denies" in out, out
+    # On a main that holds pull request 1.
+    _git(root, "checkout", "-q", "trunk")
+    _git(root, "merge", "-q", "--ff-only", "feature")
+    _git(root, "checkout", "-q", "-b", "second", "trunk")
+    _commit(root, {"policy/gate.rego": RULE_CHANGED}, "pull request 2 changes the rule")
+    _git(root, "branch", "-f", "feature", "second")
+    _git(root, "branch", "-D", "merged")
+    ref = _merge(root)
+    base = locked.git_snapshot(root, _git(root, "rev-parse", f"{ref}^1").strip())
+    head = locked.git_snapshot(root, _git(root, "rev-parse", ref).strip())
+    assert locked.diff_errors(base, head) == []  # the diff alone passes pull request 2
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert "no policy file defines the test knight.gate_test.test_halted_denies" in out, out
+
+
+def test_merge_refuses_the_three_line_catalog_with_the_pull_requests_own_top_keys_stripped(locked, tmp_path, capsys):
+    # The indented shapes ride along. The merge commit's catalog holds the three plain lines, and the pull request's
+    # own script has TOP_KEYS stripped; the caller's script refuses the catalog at the `scope:` line.
+    script = (REPO / "scripts" / "locked_policy.py").read_text(encoding="utf-8")
+    stripped = script.replace('"catalog/tools.yaml": "catalog", ', "")
+    assert stripped != script
+    root = _repo(tmp_path / "repo")
+    _git(root, "checkout", "-q", "trunk")
+    _commit(root, {"catalog/tools.yaml": CATALOG_TEXT}, "main holds the catalog")
+    _git(root, "checkout", "-q", "feature")
+    _git(root, "merge", "-q", "--ff-only", "trunk")
+    _commit(root, {"catalog/tools.yaml": CATALOG_TEXT + F1_LINES, "scripts/locked_policy.py": stripped}, "the pull request")
+    ref = _merge(root)
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert f"error: catalog/tools.yaml:{CATALOG_TEXT.count(chr(10)) + 1}: {TOP_KEY_MSG.format(key='catalog')}" in out, out
+
+
+def test_merge_holds_the_rule_files_binding_of_gate_py_from_the_merge_commit(locked, tmp_path, capsys):
+    # C2: src/knight/gate.py is read from the merge commit and parsed with ast, never run.
+    gate = {"src/knight/gate.py": 'RULE_FILES = ("policy/gate.rego",)\n'}
+    root, ref = _merge_repo(tmp_path, gate)
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert f"error: src/knight/gate.py: {locked.RULE_FILES_MSG}" in out, out
+
+
+def test_merge_reads_the_git_attributes_from_the_merge_commit(locked, tmp_path, capsys):
+    # C3: git check-attr --source <merge commit>, so the pull request's .gitattributes is the one judged.
+    root, ref = _merge_repo(tmp_path, {".gitattributes": "policy/gate.rego filter=zz\n"})
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert "error: policy/gate.rego: git attributes set filter=zz on this file" in out, out
+
+
+def test_merge_never_passes_quietly(locked, tmp_path, capsys):
+    # C4: each case exits 2 with words, never 0.
+    root, ref = _merge_repo(tmp_path, {"README.md": "The pull request.\n"})
+    for given, words in (("", "no reference"), ("-x", "starts with '-'"), ("no-such-ref", "resolving the reference"),
+                         ("feature", "has 1 parents, not the two of a merge commit")):
+        code, out = _main(locked, capsys, f"--merge={given}", "--root", str(root))
+        assert code == 2 and words in out, (given, out)
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "-q", "--depth", "1", "--branch", ref, root.as_uri(), str(shallow))
+    code, out = _main(locked, capsys, "--merge", f"origin/{ref}", "--root", str(shallow))
+    assert code == 2 and "does not hold the merge commit's first parent" in out, out
+    # A main with no policy/locked.txt to judge the merge commit against.
+    bare = gitrepo.init(tmp_path / "bare")
+    _commit(bare, {**files(), "README.md": "No list.\n", **GATE_MODULE}, "start")
+    _git(bare, "branch", "trunk")
+    _git(bare, "checkout", "-q", "-b", "feature")
+    _commit(bare, {"policy/locked.txt": LIST}, "the pull request")
+    code, out = _main(locked, capsys, "--merge", _merge(bare), "--root", str(bare))
+    assert code == 2 and "first parent holds no policy/locked.txt" in out, out
+
+
+def test_merge_runs_no_policy_and_checks_nothing_out(locked, tmp_path, capsys, monkeypatch):
+    # C6: --merge never reaches the runtime view, a checkout read or OPA, and every command it runs is git.
+    root, ref = _merge_repo(tmp_path, {"policy/gate_test.rego": TEST_CHANGED, "policy/gate.rego": RULE_CHANGED})
+    for name in ("runtime_view", "checked_out", "_opa"):
+        monkeypatch.setattr(locked, name, lambda *a, _n=name, **k: pytest.fail(f"--merge reached {_n}"))
+    commands: list[str] = []
+    real = locked.subprocess.run
+    monkeypatch.setattr(locked.subprocess, "run", lambda argv, *a, **k: commands.append(argv[0]) or real(argv, *a, **k))
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1 and "knight.gate.halted" in out, out
+    assert commands and set(commands) == {"git"}, commands
+
+
+def test_merge_names_its_own_flag_in_each_fault_of_the_reference(locked, tmp_path, capsys):
+    # A fault of the reference given to --merge names --merge and the guard's full name, never
+    # --since, so a reader of the guard's log is sent to the flag the guard ran.
+    root, ref = _merge_repo(tmp_path, {"README.md": "The pull request.\n"})
+    code, out = _main(locked, capsys, "--merge", "no-such-ref", "--root", str(root))
+    assert code == 2 and "git exited 1 while resolving the reference given to --merge" in out, out
+    assert "--since" not in out, out
+    _git(root, "tag", ref, "feature")  # a tag named like the merge commit's branch, on the pull request's commit
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 2, out
+    assert locked.AMBIGUOUS.format(flag="--merge", example="refs/guard/pr") in out, out
+    assert "the reference given to --merge names no one ref alone" in out and "--since" not in out, out
+
+
+# --- mutants of --merge that no other test kills, one test each -------------
+def test_merge_refuses_a_pull_request_that_deletes_the_locked_list(locked, tmp_path, capsys):
+    # The mode's own line, not diff_errors' lines on the pairs the deleted list held.
+    root = _repo(tmp_path / "repo")
+    _git(root, "rm", "-q", "policy/locked.txt")
+    _git(root, "commit", "-qm", "the pull request deletes the list")
+    ref = _merge(root)
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert "error: policy/locked.txt: the merge commit holds none" in out, out
+
+
+def test_merge_refuses_a_pull_request_that_deletes_gate_py(locked, tmp_path, capsys):
+    # A merge commit with no src/knight/gate.py holds no RULE_FILES binding, which is a finding, not a pass.
+    root = _repo(tmp_path / "repo")
+    _git(root, "rm", "-q", "src/knight/gate.py")
+    _git(root, "commit", "-qm", "the pull request deletes gate.py")
+    ref = _merge(root)
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert f"error: src/knight/gate.py: {locked.RULE_FILES_MSG}" in out, out
+
+
+def test_merge_finds_the_pull_requests_git_attribute_with_the_checkout_on_main(locked, tmp_path, capsys):
+    # G7, one side: the guard's checkout is main, which sets no attribute; the merge commit's .gitattributes is the
+    # one judged, so the pull request's filter is found. Read from the checkout or the first parent, it is not.
+    root, ref = _merge_repo(tmp_path, {".gitattributes": "policy/gate.rego filter=zz\n"})
+    _git(root, "checkout", "-q", "trunk")
+    assert not (root / ".gitattributes").exists()  # the control: the checkout holds no attribute
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 1, out
+    assert "error: policy/gate.rego: git attributes set filter=zz on this file" in out, out
+
+
+def test_merge_ignores_a_git_attribute_the_checkout_sets_and_the_merge_commit_does_not(locked, tmp_path, capsys):
+    # G7, the other side: the checkout sets a filter the merge commit does not, and the merge commit is clean.
+    root, ref = _merge_repo(tmp_path, {"README.md": "The pull request.\n"})
+    _git(root, "checkout", "-q", "-b", "other", "trunk")
+    _commit(root, {".gitattributes": "policy/gate.rego filter=zz\n"}, "a branch that sets a filter")
+    # The control: the checkout holds the filter, and the merge commit holds no .gitattributes.
+    assert (root / ".gitattributes").read_text(encoding="utf-8") == "policy/gate.rego filter=zz\n"
+    assert _git(root, "ls-tree", "--name-only", ref, ".gitattributes").strip() == ""
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 0, out
+    assert "locked_policy: 0 errors" in out, out
+
+
+def test_merge_refuses_a_commit_with_three_parents(locked, tmp_path, capsys):
+    # An octopus merge is not the two-parent merge commit GitHub makes.
+    root = _repo(tmp_path / "repo")
+    _git(root, "checkout", "-q", "-b", "o1", "trunk")
+    _commit(root, {"README.md": "One side.\n"}, "o1")
+    _git(root, "checkout", "-q", "-b", "o2", "trunk")
+    _commit(root, {"NOTES.md": "The other side.\n"}, "o2")
+    _git(root, "checkout", "-q", "-b", "octo", "trunk")
+    _git(root, "merge", "-q", "--no-ff", "-m", "an octopus merge", "o1", "o2")
+    raw = _git(root, "cat-file", "commit", "octo")
+    assert raw.split("\n\n", 1)[0].count("\nparent ") == 3, raw  # the control: three parents
+    code, out = _main(locked, capsys, "--merge", "octo", "--root", str(root))
+    assert code == 2, out
+    assert "has 3 parents, not the two of a merge commit" in out, out
+
+
+def test_merge_refuses_a_full_name_that_a_second_look_finds_ambiguous(locked, tmp_path, capsys):
+    # `merged` names one ref, refs/heads/merged; but git reads that full name as refs/heads/refs/heads/merged
+    # too, so once that ref exists, on the pull request's own one-parent commit, the full name names two.
+    root, ref = _merge_repo(tmp_path, {"README.md": "The pull request.\n"})
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 0, out  # the control: the same name passes before the second ref exists
+    _git(root, "update-ref", f"refs/heads/refs/heads/{ref}", _git(root, "rev-parse", "feature").strip())
+    assert _git(root, "rev-parse", "--symbolic-full-name", ref).strip() == f"refs/heads/{ref}"  # one at the first look
+    code, out = _main(locked, capsys, "--merge", ref, "--root", str(root))
+    assert code == 2, out
+    assert locked.AMBIGUOUS.format(flag="--merge", example="refs/guard/pr") in out, out
