@@ -71,6 +71,12 @@ boot() {
   # lsof's exit status says whether every selector matched, so read its output instead.
   if [ -n "$(lsof -nP -t -iTCP:60022 -iUDP:60022 2>/dev/null)" ]; then die "something already uses port 60022 (lsof -nP -iTCP:60022 -iUDP:60022)"; fi
   if desktop_running; then die "Docker Desktop is running; quit it first (both VMs do not fit in memory)"; fi
+  # knight-net does not fit beside knight-re either (decision 0020, as amended): any Lima host agent whose pidfile is
+  # knight-net's, under any Lima home, matched by fields as agents matches this instance's.
+  if ps -axo pid=,command= | awk '$2 ~ /(^|\/)limactl$/ && $3 == "hostagent" { for (i = 4; i < NF; i++)
+      if ($i == "--pidfile" && $(i + 1) ~ /\/knight-net\/ha\.pid$/) found = 1 } END { exit !found }'; then
+    die "knight-net is running; vm/knight-net.sh stop first (both VMs do not fit in memory)"
+  fi
   dir=$(instance_dir)
   lima_home=$(cd "$LIMA_HOME" && pwd -P)
   # Lima merges these into every instance it starts; knight-re's config is its own file only.

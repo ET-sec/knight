@@ -40,6 +40,7 @@ docs/tool-freshness.md describes both files.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -49,11 +50,12 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, daemons, observe, parse, supply
+from knight import approval, audit, confine, daemons, observe, parse, supply
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -285,7 +287,13 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
     On knight-re every build is refused: `bake` is the path that will make images there, and nothing calls it yet, so
     `ensure` and `ready` make no image on knight-re until a caller is wired.
+
+    On knight-net every build is refused too, an install's included, before Docker is asked anything that builds
+    (decision 0020, as amended): its images are made on the lanes daemon, exported by `knight net images export` and
+    loaded by vm/knight-net.sh build. An image already there under the tag with the matching label is used.
     """
+    if installing and daemon.on_knight_net:
+        raise ImageError(_net_refusal(name))
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
         raise ImageError("plain image builds on knight-re are refused, and no image is made there until the bake path has a caller; docs/runtime.md section 7")
@@ -304,8 +312,16 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     # An install always builds: an image already under the tag with the matching label may have been built or tagged
     # by anyone who can reach the daemon, and the install records the id it is about to vouch for.
     if installing or not _labelled(wanted, full, daemon=daemon):
+        if daemon.on_knight_net:
+            # knight-net has no internet and BuildKit fetches whatever a hostile registry names; only the load path fills it.
+            raise ImageError(_net_refusal(name))
         _build(name, root, full, wanted, daemon, env, lock=lock, artifacts=artifacts)
     return wanted
+
+
+def _net_refusal(name: str) -> str:
+    """Why an image named for build folder `name` is not built on knight-net, and where its images come from."""
+    return f"image builds on knight-net are refused: its images come from knight net images export on the lanes daemon, loaded by vm/knight-net.sh build (decision 0020, as amended); {name} was not built there"
 
 
 def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str], *, lock: bytes | None = None,
@@ -494,7 +510,11 @@ def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: 
     hash or SourceMoved is raised. The Dockerfile `bake_refusal` checks is read from that copy, and the copy is the
     build context, so an edit saved after the check, a RUN or an ADD line among them, is never built under the
     checked hash: one that reached the copy refuses with SourceMoved, and one after it is not read.
+
+    On knight-net a bake is refused before anything is read, as every build there is (`ready`).
     """
+    if daemon.on_knight_net:
+        raise ImageError(_net_refusal(name))
     full = source_sha256(name, root)
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was baked or run, so run the call again, and sign it again if it needs a signature")
@@ -897,3 +917,299 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
     if engagement is not None:
         audit.append(engagement, WAIVER, {"image": wanted, "image_id": found_id, "findings": len(found), "scanned": rec.get("scanned"),
                                           "expires": applied["expires"], "reason": applied["reason"], "waiver_sha256": applied["sha256"]})
+
+
+# --- the images knight-net loads (D-new 3) -------------------------------------------------------
+# knight-net builds nothing and fetches nothing while it runs, so every image a call there can run is made ready on the
+# lanes daemon, saved to a folder by `knight net images export`, and loaded by vm/knight-net.sh build, which checks
+# each tar against the manifest line written here before it loads it.
+
+# The manifest's name in the export folder, as vm/knight-net.sh load reads it.
+NET_MANIFEST = "manifest"
+# A tar's name as vm/knight-net.sh load accepts it: one plain file name ending in .tar.
+NET_TAR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.tar")
+
+
+@dataclass(frozen=True)
+class NetRow:
+    """One manifest line: the tar's SHA-256 and file name, the image it holds and that image's id."""
+
+    sha256: str
+    file: str
+    image: str
+    image_id: str
+
+    def line(self) -> str:
+        return f"{self.sha256}  {self.file}  {self.image_id}\n"
+
+
+def net_images(root: Path | None = None) -> list[tuple[str, str]]:
+    """Every image a call on knight-net can run, read from the profiles: ("build", folder) for one Knight builds,
+    ("image", reference) for one pinned by digest. Each web profile's, the resolver's (binding.RESOLVER) for a web
+    profile with no resolve_argv of its own, and the egress guard's, each once, in that order."""
+    # Imported here: binding imports this module, and profile is read only for the export.
+    from knight import binding, profile
+
+    found: list[tuple[str, str]] = []
+
+    def add(prof: profile.Profile) -> None:
+        entry = ("build", prof.data["build"]) if "build" in prof.data else ("image", prof.data["image"])
+        if entry not in found:
+            found.append(entry)
+
+    folder = (root or repo_root()) / "profiles" / "web"
+    for path in sorted(folder.glob("*.yaml")):
+        tool, _, rest = path.name.removesuffix(".yaml").partition(".")
+        prof = profile.load("web", tool, root, rest or None)
+        add(prof)
+        if "resolve_argv" not in prof.data:
+            add(profile.load(*binding.RESOLVER, root))
+    if ("build", "guard") not in found:
+        found.append(("build", "guard"))
+    return found
+
+
+def net_images_folder() -> Path:
+    """Where `knight net images export` writes by default and vm/knight-net.sh build reads: beside LIMA_HOME, in its
+    resolved parent, as the load derives it, since Lima reads every folder under LIMA_HOME as an instance. ImageError,
+    naming the folder, when that parent is /, missing, not the user's own or writable by its group or by everyone, as
+    the load refuses it."""
+    parent = confine.lima_home().resolve().parent
+    folder = parent / "knight-net-images"
+    problem = _parent_problem(parent)
+    if problem:
+        raise ImageError(f"{folder} is refused: {problem}")
+    return folder
+
+
+def _parent_problem(parent: Path) -> str | None:
+    """Why LIMA_HOME's resolved parent may not hold the export folder, or None."""
+    if parent == parent.parent:
+        return f"LIMA_HOME's parent is {parent}, the top of the disk"
+    try:
+        st = parent.stat()
+    except OSError as exc:
+        return f"cannot read LIMA_HOME's parent {parent}: {exc.strerror}"
+    if st.st_uid != os.geteuid():
+        return f"LIMA_HOME's parent {parent} is not yours"
+    # Another account that may write the parent could make the export folder there first.
+    if st.st_mode & 0o022:
+        return f"LIMA_HOME's parent {parent} is writable by its group or by everyone"
+    return None
+
+
+def _folder_problem(folder: Path) -> str | None:
+    """Why the export folder that exists at `folder` may not be written or read, or None: the build trusts the manifest
+    in it, so nobody but the operator may have placed it or be able to change what it holds."""
+    try:
+        st = os.lstat(folder)
+    except OSError as exc:
+        return f"cannot read it: {exc.strerror}"
+    if stat.S_ISLNK(st.st_mode):
+        return "it is a symbolic link"
+    if not stat.S_ISDIR(st.st_mode):
+        return "it is not a folder"
+    if st.st_uid != os.geteuid():
+        return "it is not yours"
+    if st.st_mode & 0o022:
+        return "it is writable by its group or by everyone"
+    return None
+
+
+def _file_problem(path: Path) -> str | None:
+    """Why the manifest or a tar that exists at `path` may not be trusted, or None: the build trusts the manifest, and
+    hashes each tar in one pass and loads it in the next, so each is held as the folder is, the operator's own file
+    that nobody else may change. A path that is not a plain file is left to the caller's word for a missing one."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return f"cannot read it: {exc.strerror}"
+    if stat.S_ISLNK(st.st_mode):
+        return "it is a symbolic link"
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid != os.geteuid():
+        return "it is not yours"
+    if st.st_mode & 0o022:
+        return "it is writable by its group or by everyone"
+    return None
+
+
+def _inside(folder: Path, home: Path) -> bool:
+    """True when `folder` is the resolved `home` or lies under it, by its text or on the disk: any folder on the way to
+    `folder` that exists and is `home` itself under another spelling counts, such as a name in another case on a disk
+    that folds case, or a path through a firmlink or a bind, which resolving does not undo. ImageError, naming
+    LIMA_HOME, when `home` cannot be read, since no folder on the way can then be told apart from it."""
+    resolved = folder.resolve()
+    if resolved.is_relative_to(home):
+        return True
+    try:
+        mark = os.stat(home)
+    except OSError as exc:
+        raise ImageError(f"{folder} is refused: cannot read LIMA_HOME {home}: {exc.strerror}, so the export cannot tell "
+                         "whether the folder is inside it") from exc
+    for step in (resolved, *resolved.parents):
+        try:
+            if os.path.samestat(os.stat(step), mark):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _net_file(image: str) -> str:
+    """The tar's file name for `image`: its reference with every character a file name may not hold made a hyphen."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "-", image).lstrip("._-") + ".tar"
+    if not NET_TAR.fullmatch(name):
+        raise ImageError(f"no tar file name can be made for {image}")
+    return name
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def net_refs(root: Path | None = None) -> dict[str, str]:
+    """The tar file name `export_net` gives each image of `net_images`, and the image it holds as a call names it: a
+    build folder's tag at the hash its folder and the machine lock give now, as `ensure` names it, and a pinned image's
+    reference. No daemon is asked, so doctor maps knight-net's manifest back to the images a call runs."""
+    refs: dict[str, str] = {}
+    for kind, name in net_images(root):
+        if kind == "build":
+            try:
+                lock = supply.effective_lock(name, root)
+            except supply.LockError as exc:
+                raise NotInstalled(supply.untrusted(exc)) from exc
+            ref = f"knight-{name}:{source_sha256(name, root, lock=lock)[:16]}"
+        else:
+            ref = name
+        refs[_net_file(ref)] = ref
+    return refs
+
+
+def read_net_manifest(folder: Path | None = None) -> list[tuple[str, str, str]]:
+    """Each line of the manifest in `folder` as (SHA-256, tar file, image id), read as vm/knight-net.sh load reads it;
+    ImageError when the folder is a link, not a folder or not only the operator's, when the manifest is missing,
+    empty, or holds a line the load would refuse, and when the manifest or a tar it names that is there is a link, not
+    the operator's or writable by its group or by everyone. A tar that is not there is left to the load."""
+    folder = folder or net_images_folder()
+    if os.path.lexists(folder):
+        problem = _folder_problem(folder)
+        if problem:
+            raise ImageError(f"{folder} is refused: {problem}")
+    manifest = folder / NET_MANIFEST
+    if not manifest.is_symlink() and not manifest.is_file():
+        raise ImageError(f"{manifest} is missing; run knight net images export, then vm/knight-net.sh build")
+    problem = _file_problem(manifest)
+    if problem:
+        raise ImageError(f"{manifest} is refused: {problem}")
+    try:
+        text = manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ImageError(f"cannot read {manifest}: {exc}") from exc
+    rows: list[tuple[str, str, str]] = []
+    for line in text.splitlines():
+        fields = line.split()
+        if (len(fields) != 3 or not re.fullmatch(r"[0-9a-f]{64}", fields[0]) or not NET_TAR.fullmatch(fields[1])
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[2])):
+            raise ImageError(f"{manifest} holds a line vm/knight-net.sh build refuses: {(parse.clean(line) or '')[:120]!r}")
+        tar = folder / fields[1]
+        problem = _file_problem(tar) if os.path.lexists(tar) else None
+        if problem:
+            raise ImageError(f"{tar} is refused: {problem}")
+        rows.append((fields[0], fields[1], fields[2]))
+    if not rows:
+        raise ImageError(f"{manifest} names no image; run knight net images export, then vm/knight-net.sh build")
+    return rows
+
+
+def export_net(folder: Path | None = None, *, daemon: daemons.Daemon, root: Path | None = None) -> list[NetRow]:
+    """Save every image of `net_images` from the lanes `daemon` into `folder`, then write its manifest; the rows.
+
+    Each image is made ready as a call would make it first (`ensure`): Knight's own folders are built when the daemon
+    lacks them, a third-party tool not installed refuses with NotInstalled, and a pinned image must already be on the
+    daemon, since nothing is pulled here. Only then is anything saved, so a refusal writes no tar and no manifest.
+    Each tar is saved by `docker save` through `daemon`, owner-only, and its image's id is read before and after the
+    save, so a tag moved meanwhile refuses. The manifest replaces the old one last, owner-only. Refused on knight-net
+    and knight-re, whose images are not the lanes daemon's, for a folder inside LIMA_HOME, which Lima would list as a
+    broken instance, checked again once the folder is made, for a LIMA_HOME it cannot read, and for a folder that is
+    a link, not a folder, or not only the operator's to write.
+    """
+    # Imported here: paths imports anchor, which the image functions above never need.
+    from knight import paths
+
+    if daemon.on_knight_net or daemon.on_knight_re:
+        raise ImageError(f"knight net images export runs on the lanes daemon only, not {daemon.name} at {daemon.host}")
+    folder = folder or net_images_folder()
+    home = confine.lima_home().resolve()
+    inside = f"{folder} is inside LIMA_HOME {home}, where Lima reads every folder as an instance; name a folder outside it"
+    if _inside(folder, home):
+        raise ImageError(inside)
+    wanted: list[str] = []
+    for kind, name in net_images(root):
+        if kind == "build":
+            wanted.append(ensure(name, root, daemon=daemon))
+        elif image_id(name, daemon=daemon) is None:
+            raise ImageError(f"{name} is not on the lanes daemon {daemon.name}, and knight net images export pulls nothing; pull it at its digest first")
+        else:
+            wanted.append(name)
+    if folder.is_symlink():
+        raise ImageError(f"{folder} is a symbolic link; name a real folder for the export")
+    # The folders the mkdir below makes, the leaf first: the folder and every missing one above it.
+    made: list[Path] = []
+    for step in (folder, *folder.parents):
+        if os.path.lexists(step):
+            break
+        made.append(step)
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ImageError(f"cannot make the export folder {folder}: {exc}") from exc
+    # A folder that was already there is taken only when it is the operator's alone, as the load and doctor take it.
+    problem = _folder_problem(folder)
+    if problem:
+        raise ImageError(f"{folder} is refused: {problem}")
+    # Checked again now the folder is there, before any tar or the manifest is written: a folder on the way may have
+    # become a link into LIMA_HOME since the first check. Every empty folder this export made is removed, the leaf
+    # first, since Lima would list one there as a broken instance.
+    if _inside(folder, home):
+        for step in made:
+            with contextlib.suppress(OSError):
+                step.rmdir()
+        raise ImageError(inside)
+    env = daemon.env()
+    rows: list[NetRow] = []
+    for image in wanted:
+        before = image_id(image, daemon=daemon)
+        if before is None:
+            raise ImageError(f"the lanes daemon {daemon.name} has no image {image} after it was made ready")
+        fd, name = tempfile.mkstemp(dir=folder, prefix=".export-", suffix=".tar")
+        os.close(fd)
+        tmp = Path(name)
+        try:
+            try:
+                # No observe.in_flight here: an export runs outside any call.
+                proc = subprocess.run(daemon.argv("save", "--output", str(tmp), image), capture_output=True, text=True,
+                                      errors="replace", timeout=BUILD_SECONDS, check=False, env=env)
+            except subprocess.TimeoutExpired as exc:
+                raise ImageError(f"docker save {image} took longer than {BUILD_SECONDS} seconds") from exc
+            if proc.returncode != 0:
+                lines = proc.stderr.strip().splitlines()
+                raise ImageError(f"docker save {image} failed: {(parse.clean(lines[-1]) if lines else None) or 'no reason given'}")
+            os.chmod(tmp, 0o600)
+            sha = _sha256_file(tmp)
+            after = image_id(image, daemon=daemon)
+            if after != before:
+                raise ImageError(f"{image} moved from {before[:19]} to {str(after)[:19]} while it was saved; export again")
+            file = _net_file(image)
+            os.replace(tmp, folder / file)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        rows.append(NetRow(sha256=sha, file=file, image=image, image_id=before))
+    paths.replace_private(folder / NET_MANIFEST, "".join(row.line() for row in rows).encode())
+    return rows

@@ -388,6 +388,24 @@ def test_a_merged_slice_list_that_cannot_be_read_is_an_error(monkeypatch, tmp_pa
     assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors
 
 
+# A milestone and its pull requests are entries too, so the list can name "M3b pull
+# request 1a". Failed before its fix: SLICE_ID read only N.M and `NX` ids, so the whole list was refused as unreadable.
+@pytest.mark.parametrize("entry", ["M3b pull request 1a", "M3b", "M12 pull request 2"])
+def test_a_milestone_slice_entry_reads_as_a_slice(monkeypatch, tmp_path, entry):
+    registry = f'merged_slices: ["1.7", "{entry}"]\nfacts: {{}}\n'
+    errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7 the gate is off.\n"}, registry))
+    assert len(errors) == 1 and errors[0].startswith("docs/x.md:1: speaks of slice 1.7 as still to come"), errors
+
+
+# Passes before and after: only the one milestone shape is added, so every other spelling is still refused.
+@pytest.mark.parametrize("entry", ["m3b pull request 1a", "M pull request 1", "M3B pull request 1", "M3b PR 1a",
+                                   "Mx3 pull request 1"])
+def test_a_milestone_entry_in_any_other_shape_is_still_refused(monkeypatch, tmp_path, entry):
+    registry = f'merged_slices: ["1.7", "{entry}"]\nfacts: {{}}\n'
+    errors = stale(monkeypatch, planted(tmp_path, {"docs/x.md": "Until slice 1.7.\n"}, registry))
+    assert len(errors) == 1 and errors[0].startswith("facts.yaml: merged_slices"), errors
+
+
 # scripts/acronyms.py: an acronym a branch adds is spelled out on first use. Each test below failed before its fix:
 # scripts/acronyms.py did not exist, and nothing read the acronyms a change added (AGENTS.md, writing rules).
 

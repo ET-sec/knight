@@ -446,8 +446,9 @@ class FakeBackend:
     `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them, and `gateways`
     maps a lab subnet, written as `subnets` writes it, to the gateway the daemon reports for it; a subnet it does not
     name reports none. `egress_labelled` says whether knight-egress carries guard.FALLBACK_LABEL. `daemon`,
-    `daemon_id`, `rootless`, `version` and `runtimes` are what the fake daemon says about itself, `runtimes` in docker
-    info's own shape (read through daemons.runtimes_from_info, as Docker's are), and `down`, when set, is why it does
+    `daemon_id`, `rootless`, `version`, `runtimes` and `desktop` are what the fake daemon says about itself, `runtimes`
+    in docker info's own shape (read through daemons.runtimes_from_info, as Docker's are), `desktop` whether its reply
+    names Docker Desktop's daemon (container.docker_desktop), and `down`, when set, is why it does
     not answer. `image_ids` maps an image to the id the daemon gives it, None for one it lacks, and an id that is not
     sha256:<64 hexadecimal characters> raises images.ImageError as Docker's does; any other image has the id
     `fake_image_id` makes from its name. `id_reads` keeps each image whose id was asked, with how many
@@ -467,8 +468,10 @@ class FakeBackend:
         egress: list[str] | None = None,
         runtimes: dict[str, Any] | None = None,
         gateways: dict[str, str] | None = None,
+        desktop: bool = False,
     ) -> None:
         self.names = dict(names or {})
+        self.desktop = desktop
         self.default_address = default_address
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
         self.gateways = dict(gateways or {})
@@ -563,7 +566,7 @@ class FakeBackend:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.down}")
         return {
             "name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless, "version": self.version,
-            "runtimes": daemons.runtimes_from_info({"Runtimes": self.runtimes}),
+            "runtimes": daemons.runtimes_from_info({"Runtimes": self.runtimes}), "desktop": self.desktop,
         }
 
     def run(

@@ -44,7 +44,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from knight import gate, opa
+from knight import daemons, gate, opa
 
 SEED = 20261026
 CASES = 5000
@@ -170,6 +170,15 @@ def base_scope() -> dict[str, Any]:
         "capture": ["10.20.30.0/24", "fd00:20:30::/120"],
         "standing_approvals": [],
     }
+
+
+def asked(call: dict[str, Any], sc: dict[str, Any]) -> dict[str, Any]:
+    """A target-lane case as the run loop's first ask hands it to the gate, with no draw from rng. The scope names
+    knight-net as its web daemon, as an engagement that runs exploit class web work does (decision 0020, as amended),
+    and the call carries the daemon that scope plans for its lane and the carried addresses of an IPv6 target and
+    answer."""
+    sc["web_daemon"] = "knight-net"
+    return {"input": gate.with_carried(call | {"daemon": daemons.planned_role(call["lane"], sc)}), "scope": sc, "now_ns": NOW_NS}
 
 
 def base_call(rng: random.Random) -> dict[str, Any]:
@@ -390,8 +399,7 @@ def case(rng: random.Random) -> dict[str, Any]:
     weights = [w for _, w in MUTATIONS]
     for f in rng.choices(funcs, weights, k=rng.choice([0, 1, 1, 2, 2, 3])):
         f(rng, sc, call)
-    # The carried addresses of an IPv6 target and answer, as gate.ask adds them; no draw from rng.
-    return {"input": gate.with_carried(call), "scope": sc, "now_ns": NOW_NS}
+    return asked(call, sc)
 
 
 def cases(seed: int = SEED, count: int = CASES) -> Iterator[dict[str, Any]]:
@@ -648,7 +656,7 @@ def special_case(rng: random.Random) -> dict[str, Any]:
         sc["authorization"]["domain_proofs"] = {canonical_entry: proof for canonical_entry in {e.lower().rstrip(".") for e in sc["targets"]}}
         sc["authorization"]["address_proofs"] = {answer.lower(): {"attested": rng.random() < 0.9}}
     call: dict[str, Any] = {"engagement": "lab-001", "run_id": "run-1", "lane": "scout", "tool": "nmap", "target": name, "resolved_address": answer}
-    return {"input": gate.with_carried(call), "scope": sc, "now_ns": NOW_NS}
+    return asked(call, sc)
 
 
 def special_cases(seed: int = SEED, count: int = SPECIAL_CASES) -> Iterator[dict[str, Any]]:
@@ -788,7 +796,7 @@ def authority_case(rng: random.Random, roe: random.Random | None = None, callbac
         check = _authority_check(callback) if callback is not None else dict(CONFIRMED)
         if check is not None:
             sc["authorization"]["authority_check"] = check
-    return {"input": gate.with_carried(call), "scope": sc, "now_ns": NOW_NS}
+    return asked(call, sc)
 
 
 def authority_cases(seed: int = SEED, count: int = AUTHORITY_CASES) -> Iterator[dict[str, Any]]:

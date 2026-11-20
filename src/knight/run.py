@@ -197,6 +197,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -206,6 +207,7 @@ import secrets
 import stat
 import shlex
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -215,7 +217,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, confine, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -344,6 +346,10 @@ class Result:
     # Set only when the caller's `held` callback said stop before the call's first chain write (execute): nothing
     # recorded the call, and the dispatcher hands it back to the caller not run.
     held_back: bool = False
+    # What a call that ended unstopped on knight-net's daemon may have left there, as the lines the terminal of knight
+    # run prints (net_left_standing). Set by write_record; the record and the chain hold `unstopped`, `cleanup` and the
+    # daemon already, so neither gains a field.
+    standing: list[str] = field(default_factory=list)
     # Why the call's daemon did not confirm its containers were removed, as the record's `cleanup` says it, for the
     # terminal to print beneath the status (write_record sets it). The record and the chain entry carry it already.
     cleanup: str | None = None
@@ -650,7 +656,22 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     disk with its evidence. When the call is `unstopped`, the refusal also names the containers in `may_run` and the
     daemon they may still run on, and the `knight halt` command that reaches them: Knight halts nothing by itself,
     and the call's open start still leads the next halt to that daemon.
+
+    An `unstopped` call on knight-net's daemon marks that daemon spent in its stamp first (mark_net_spent), so no later
+    call runs there until it is recreated; a mark that cannot be written adds its reason to the call's. Either way the
+    call's `standing` says on the terminal what may still stand there and that the daemon takes no further call.
     """
+    daemon = extra.get("daemon")
+    unmarked = None
+    if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
+            and daemons.Daemon(daemon["name"], daemon["host"]).on_knight_net:
+        unmarked = mark_net_spent(str(daemon.get("id")), result.call["engagement"], SPENT_UNSTOPPED.format(engagement=result.call["engagement"]))
+        if unmarked:
+            result.reasons = [*result.reasons, unmarked]
+        # The record's cleanup text is printed just above these lines by the terminal's own cleanup lines
+        # (cli._cleanup_lines, from Result.cleanup), as for a call on any daemon, so the standing lines leave it out.
+        # A call that is never recorded prints it through unrecorded, which gives every line net_left_standing gives.
+        result.standing = net_left_standing(daemon, None)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     call = {k: v for k, v in result.call.items() if k != "approval"}
     body = {
@@ -685,7 +706,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     try:
         _record_call(result, extra, path, record_sha256)
     except audit.AuditError as exc:
-        raise audit.AuditError(unrecorded(result.call["engagement"], extra, path, exc, may_run)) from exc
+        raise audit.AuditError(unrecorded(result.call["engagement"], extra, path, exc, may_run, unmarked=unmarked is not None,
+                                          reasons=result.reasons)) from exc
     return path
 
 
@@ -726,18 +748,41 @@ def pause_check(engagement: str, run_id: str, public_key: Path | None) -> tuple[
     ), commit.halts(chain)
 
 
-def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.AuditError, may_run: list[str] | None) -> str:
-    """Why a call's `call` entry was not written, what stands on disk, and, for a call that may still run, how to stop it."""
+def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.AuditError, may_run: list[str] | None,
+               unmarked: bool = False, reasons: list[str] | None = None) -> str:
+    """Why a call's `call` entry was not written, what stands on disk, and, for a call that may still run, how to stop it.
+
+    `unmarked` is True when the call's knight-net daemon could not be marked spent (mark_net_spent). `reasons` are the
+    call's own: a refusal because knight-net's rows failed gives them, the mark's failure among them when it had one,
+    and names the daemon and the recreate, since its `call` entry was the means that refuses the next call when the
+    mark is unwritten."""
     said = f"the audit chain took no entry for this call: {exc}; its run record {record} and its evidence stand"
+    daemon = extra.get("daemon") if isinstance(extra.get("daemon"), dict) else {}
+    if reasons and isinstance(reasons[0], str) and reasons[0].startswith(NET_ROWS_FAILED) and _ran_on_knight_net(daemon):
+        return (f"{said}. It was refused: {'; '.join(reasons)}. Without this entry only the daemon's spent mark, when it "
+                f"was written, refuses its next call; before any further call on knight-net's daemon {daemon.get('id')}, "
+                f"{NET_RECREATE}")
     if not extra.get("unstopped"):
         return said
-    daemon = extra.get("daemon") if isinstance(extra.get("daemon"), dict) else {}
     where = f"the Docker daemon {daemon.get('name')} at {daemon.get('host')}" if daemon else "its Docker daemon"
     names = f" ({' or '.join(may_run)})" if may_run else ""
-    return (
+    halt = (
         f"{said}. A container of this call may still run on {where}{names}, and Knight halts nothing by itself; "
         f"to stop it, run: knight halt {shlex.quote(engagement)} --reason 'a call may still run'"
     )
+    if not _ran_on_knight_net(daemon):
+        return halt
+    # On knight-net's daemon the call's start refuses the daemon's next call (net_chain_refusal), and this error is all
+    # the terminal prints of the call, so it gives each line net_left_standing gives a call recorded: the record's
+    # cleanup text, the daemon, and that a guard or container may still stand and the daemon takes no further call.
+    lines = net_left_standing(daemon, extra.get("cleanup"))
+    if unmarked and type(extra.get("start_entry")) is not int:
+        # A call that wrote no start, as one whose name lookup raised UnstoppedError before its commit, leaves the
+        # chain nothing to refuse by, so with its mark unwritten nothing refuses this engagement's next call there.
+        lines[-1] = (f"warning: a guard or container of this call may still stand on knight-net's daemon {daemon.get('id')}, "
+                     "and Knight could not record that this daemon is spent, so nothing refuses the next call of this "
+                     f"engagement on it; before any further call, {NET_RECREATE}")
+    return f"{halt}. {'. '.join(lines)}"
 
 
 def one_outcome(start: int) -> Callable[[list[dict[str, Any]]], str | None]:
@@ -778,6 +823,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "record": path.name,
             "record_sha256": record_sha256,
             "rootful_override": extra.get("rootful_override", False),
+            # Only a call on knight-net carries the basis it ran on, so every other call's entry keeps its shape.
+            **({"isolation_basis": extra["isolation_basis"]} if extra.get("isolation_basis") else {}),
             "plan": extra.get("plan"),
             "claim_refused": extra.get("claim_refused", False),
             # A refusal at a flagged decoy stops its lane; refusals that only follow a stopped lane are marked too.
@@ -924,18 +971,395 @@ def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
 
 
-def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful: bool) -> tuple[str | None, bool]:
+def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful: bool, basis: str | None = None) -> tuple[str | None, bool]:
     """Why this profile may not run on the daemon `ident` describes, or None, and whether the operator's override let it run.
 
     Decision 0007: only exploit and capture class work needs a rootless runtime, so recon, scan, analyze and verify
     work runs on a rootful daemon, Docker Desktop's included, and never counts as overridden. `ident` is what
     Backend.identity read from the daemon the call's containers run on, so the answer is never the shell's daemon's.
+
+    `basis` is the call's isolation basis (isolation_basis). confined_vm_runc on knight-net's daemon stands in for a
+    rootless runtime (decision 0020, as amended): root in knight-net's VM is root in a VM whose rows passed inside this
+    call, so the work runs with no override and none is recorded. A basis on any other daemon, and ci_stand_in
+    anywhere, changes nothing.
     """
+    if basis == CONFINED_VM_RUNC and daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
+        return None, False
     if prof.tool_class not in GATED_CLASSES or ident.get("rootless") is True:
         return None, False
     if allow_rootful:
         return None, True
     return f"{prof.tool_class} class work needs a rootless runtime: the Docker daemon {ident['name']} at {ident['host']} is rootful", False
+
+
+# What a call on knight-net ran on (its record's and its call entry's isolation_basis), and how a call there is refused.
+# confined_vm_runc: on macOS, every knight-net row of confine.net_problems passed inside this call. ci_stand_in: off
+# macOS, where there is no knight-net, beside the CI runner's root owned marker alone (ci.marker_path), so CI runs the
+# same pipeline on its own daemon and the record says so. On macOS a marker never makes a stand-in.
+CONFINED_VM_RUNC = "confined_vm_runc"
+CI_STAND_IN = "ci_stand_in"
+NET_ROWS_FAILED = "knight-net's confinement rows failed inside this call, so no call runs on it (decision 0020, as amended)"
+NET_DESKTOP = "Docker Desktop's daemon never runs knight-net's work (decision 0020, as amended)"
+NET_OFF_MACOS = "knight-net runs only on macOS in this version; this host has no knight-net"
+NET_OFF_LAB = "knight-net has no route off the lab before M3b pull request 13"
+
+
+def on_macos() -> bool:
+    """Whether this host is macOS, the one platform knight-net runs on in this version."""
+    return sys.platform == "darwin"
+
+
+def isolation_basis() -> tuple[str | None, str | None]:
+    """The isolation basis of a call on knight-net's daemon, asked inside the call, and None; or None and why it is refused.
+
+    On macOS, confined_vm_runc when confine.net_problems names no problem, and a refusal naming each one otherwise; a
+    reader that raises refuses too, so a row that cannot be read never passes. Off macOS, ci_stand_in beside the CI
+    runner's marker that anchor.root_owned_problem passes, and NET_OFF_MACOS otherwise, the rows never read.
+    """
+    if on_macos():
+        try:
+            problems = confine.net_problems()
+        except Exception as exc:  # noqa: BLE001 - fail closed: a row that cannot be read is a row that failed
+            problems = [f"{type(exc).__name__}: {exc}"]
+        if not problems:
+            return CONFINED_VM_RUNC, None
+        named = [parse.clean(p) or "a row with no words" for p in problems]
+        return None, f"{NET_ROWS_FAILED}: {'; '.join(named)}"
+    # Imported here: ci imports this module (as supply.py does).
+    from knight import ci
+
+    try:
+        problem = anchor.root_owned_problem(ci.marker_path())
+    except OSError:
+        problem = "no marker"
+    if problem is None:
+        return CI_STAND_IN, None
+    return None, NET_OFF_MACOS
+
+
+# One knight-net daemon serves one engagement, and none after an unstopped call or a failed row (decision 0020, as
+# amended: knight-net is recreated per engagement, and on any doctor failure or unstopped mark). The run loop keeps one
+# stamp per daemon id under the Knight home's knight-net folder, owner-only: the engagement the daemon served and, once
+# it is spent, why. A recreate gives a new daemon id and so a new stamp. The guest can report any id it likes, so the
+# stamp catches the operator's mistakes; the profile on the Mac carries the boundary.
+NET_STAMPS = "knight-net"
+NET_STAMP_KEYS = frozenset({"daemon_id", "engagement", "spent"})
+# The most bytes of a stamp the run loop reads: 64 KiB (kibibytes). A stamp is under 300 bytes.
+NET_STAMP_MAX = 64 * 1024
+# How a stamp is opened: never through a link, never waiting on a first-in, first-out pipe, never taking a terminal.
+NET_STAMP_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
+SPENT_UNSTOPPED = "a call of engagement {engagement} may still run on it"
+SPENT_ROWS = "its confinement rows failed inside a call of engagement {engagement}"
+
+
+class NetStampError(Exception):
+    """A knight-net stamp that is there and cannot be read or written; its text is the call's refusal."""
+
+
+def net_stamp_path(daemon_id: str) -> Path:
+    """Where the stamp of knight-net's daemon `daemon_id` lives. An id holds letters, digits, hyphens and colons alone
+    (container.DAEMON_ID), so a colon written as an underscore names one file for each id."""
+    return paths.home() / NET_STAMPS / f"daemon-{daemon_id.replace(':', '_')}.json"
+
+
+def read_net_stamp(daemon_id: str) -> dict[str, Any] | None:
+    """The stamp of knight-net's daemon `daemon_id`, or None when it has none.
+
+    Fail closed: a stamp that is there and is not a regular file of this user that no one else may read or write, is
+    over NET_STAMP_MAX bytes, is not JSON, or does not hold exactly a stamp's keys for this id raises NetStampError.
+    """
+    where = f"for daemon {daemon_id}"
+    try:
+        if not container.DAEMON_ID.fullmatch(daemon_id):
+            raise ValueError("the daemon id is not one Docker gives")
+        path = net_stamp_path(daemon_id)
+        where = f"{path} for daemon {daemon_id}"
+        try:
+            fd = os.open(path, NET_STAMP_OPEN)
+        except FileNotFoundError:
+            return None
+        try:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode):
+                raise ValueError("it is not a regular file")
+            if found.st_uid != os.geteuid() or stat.S_IMODE(found.st_mode) & 0o077:
+                raise ValueError(f"it is not owner-only and owned by user {os.geteuid()}")
+            raw = os.read(fd, NET_STAMP_MAX + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > NET_STAMP_MAX:
+            raise ValueError(f"it is over {NET_STAMP_MAX} bytes")
+        doc = json.loads(raw)
+        if not (isinstance(doc, dict) and set(doc) == NET_STAMP_KEYS and doc["daemon_id"] == daemon_id
+                and isinstance(doc["engagement"], str) and paths.safe_id(doc["engagement"])
+                and (doc["spent"] is None or (isinstance(doc["spent"], str) and doc["spent"]))):
+            raise ValueError(f"it does not hold {', '.join(sorted(NET_STAMP_KEYS))} for this daemon, each of its kind")
+    except (OSError, ValueError, RecursionError, anchor.AnchorError) as exc:
+        raise NetStampError(f"knight-net's stamp {where} cannot be read, so which engagement it served is unknown: {exc}; {NET_RECREATE}") from None
+    return doc
+
+
+def net_stamp_refusal(daemon_id: str, engagement: str) -> str | None:
+    """Why a call of `engagement` may not run on knight-net's daemon `daemon_id`, by its stamp, or None.
+
+    A spent daemon refuses every call; a daemon that served another engagement refuses this one; a stamp that cannot
+    be read refuses (read_net_stamp). A daemon with no stamp, or one that serves this engagement, refuses nothing.
+    """
+    try:
+        found = read_net_stamp(daemon_id)
+    except NetStampError as exc:
+        return str(exc)
+    if found is None:
+        return None
+    if found["spent"]:
+        return f"knight-net's daemon {daemon_id} is marked for recreate: {found['spent']}; {NET_RECREATE} before its next call"
+    if found["engagement"] != engagement:
+        return f"knight-net's daemon {daemon_id} served engagement {found['engagement']}; {NET_RECREATE} before engagement {engagement}"
+    return None
+
+
+def _net_stamp_bytes(daemon_id: str, engagement: str, spent: str | None) -> bytes:
+    return json.dumps({"daemon_id": daemon_id, "engagement": engagement, "spent": spent}, sort_keys=True).encode("utf-8")
+
+
+def bind_net_stamp(daemon_id: str, engagement: str) -> tuple[str, str] | None:
+    """Bind knight-net's daemon `daemon_id` to `engagement` when its stamp names none yet, and give None, or why the
+    call is refused with its class.
+
+    The stamp is created new and never overwritten (paths.write_private), so of two engagements racing to a fresh
+    daemon one binds it and the other is refused, policy, by the stamp it then reads. A stamp that cannot be written
+    refuses as Knight's own state, infra_fatal.
+    """
+    try:
+        path = net_stamp_path(daemon_id)
+        paths.private_dir(path.parent)
+        paths.write_private(path, _net_stamp_bytes(daemon_id, engagement, None))
+    except FileExistsError:
+        stamped = net_stamp_refusal(daemon_id, engagement)
+        return (stamped, failure.POLICY) if stamped else None
+    except (OSError, anchor.AnchorError) as exc:
+        return (f"knight-net's stamp for daemon {daemon_id} cannot be written, so the daemon cannot be bound to engagement "
+                f"{engagement}: {exc}; {NET_RECREATE}"), failure.INFRA_FATAL
+    return None
+
+
+def mark_net_spent(daemon_id: str, engagement: str, why: str) -> str | None:
+    """Mark knight-net's daemon `daemon_id` spent for `why`, so every later call on it is refused until it is recreated,
+    and give None, or why the mark could not be written.
+
+    The stamp keeps the engagement it names and the first reason it was spent for; one that cannot be read is
+    replaced by a spent stamp of `engagement`, which refuses at least as much.
+    """
+    try:
+        found = read_net_stamp(daemon_id)
+    except NetStampError:
+        found = None
+    if found is not None and found["spent"]:
+        return None
+    served = found["engagement"] if found is not None else engagement
+    try:
+        path = net_stamp_path(daemon_id)
+        paths.private_dir(path.parent)
+        paths.replace_private(path, _net_stamp_bytes(daemon_id, served, why))
+    except (OSError, anchor.AnchorError) as exc:
+        return f"knight-net's daemon {daemon_id} could not be marked for recreate: {exc}; {NET_RECREATE} before its next call"
+    return None
+
+
+def net_left_standing(daemon: dict[str, Any], cleanup: Any) -> list[str]:
+    """The lines the terminal of knight run prints for a call that ended unstopped on knight-net's daemon `daemon`, its
+    `daemon` field: the record's `cleanup` text when it has one, the daemon, and that a guard or container of the call
+    may still stand and that this daemon takes no further call until it is recreated. That holds whether or not the
+    spent mark was written: the chain's `call` entry refuses the next call on this daemon id (net_chain_refusal). The
+    call's status and its exit stay as they are."""
+    said = str(daemon.get("id"))
+    return [
+        *([f"cleanup: {cleanup}"] if cleanup else []),
+        f"daemon: {daemon['name']} at {daemon['host']}, daemon id {said}",
+        f"warning: a guard or container of this call may still stand on knight-net's daemon {said}, and this daemon takes "
+        f"no further call until it is recreated; {NET_RECREATE}",
+    ]
+
+
+def _ran_on_knight_net(daemon: Any) -> bool:
+    """Whether a `call` entry's `daemon` field names knight-net's daemon, read as daemons.Daemon(name, host).on_knight_net
+    reads it. A field that is not a name and a host, as on every entry written before the field, names no daemon."""
+    if not (isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str)):
+        return False
+    try:
+        return daemons.Daemon(daemon["name"], daemon["host"]).on_knight_net
+    except (daemons.DaemonError, ValueError):
+        # A host Knight could not reach a daemon by: only its name can say it was knight-net's.
+        return bool(daemon["name"] == daemons.KNIGHT_NET)
+
+
+def _spent_by(data: dict[str, Any]) -> tuple[str, str, str] | None:
+    """What a `call` entry's data says that marks its daemon spent, as (what it records of a matched daemon, what it
+    records of an unmatched one, the spent mark's template), or None. Two calls mark it (decision 0020, as amended): an
+    unstopped one, and one refused because the daemon's confinement rows failed, whose first reason says so."""
+    if data.get("unstopped") is True:
+        return ("a call on it whose container or guard may still stand",
+                "a call on knight-net's daemon whose container or guard may still stand", SPENT_UNSTOPPED)
+    reasons = data.get("reasons")
+    if isinstance(reasons, list) and reasons and isinstance(reasons[0], str) and reasons[0].startswith(NET_ROWS_FAILED):
+        return ("that its confinement rows failed inside a call",
+                "that knight-net's daemon's confinement rows failed inside a call", SPENT_ROWS)
+    return None
+
+
+def net_chain_refusal(daemon_id: str, engagement: str) -> tuple[str, str, str | None] | None:
+    """Why a call of `engagement` may not run on knight-net's daemon `daemon_id`, by the engagement's verified audit
+    chain, with the refusal's class and, when an entry names this daemon, the spent mark its stamp should carry; or
+    None. It writes nothing.
+
+    The stamp's spent mark can fail to be written, and then the stamp alone lets the next call run on a daemon whose
+    container or guard may still stand, or whose confinement rows failed. The chain's `call` entry of that call says
+    `unstopped`, or gives the failed rows as its first reason, and names its daemon whether or not the mark was
+    written, and a later process reads it as this one does, so the refusal holds until the daemon is recreated and
+    reports a new id; a release by knight reconcile does not clear it, and neither do rows that pass again (decision
+    0020, as amended). The caller retries the mark (_execute).
+
+    A call whose `call` entry was never written either, as when one full disk refuses the mark and the entry, leaves
+    its start: a start on knight-net's daemon that no outcome names and whose lease no live process holds refuses as
+    an unstopped call does, with the same mark. A `slot_release` or a halt does not clear it.
+
+    Such a knight-net entry with no daemon id that is a string cannot be matched, so it refuses every knight-net call of
+    the engagement, with no mark to retry. Entries that name no knight-net daemon, on the ordinary daemon or written
+    before the field, refuse nothing here. Fail closed: a chain that cannot be read and verified refuses, in its own
+    class, with no mark to retry.
+    """
+    try:
+        chain = audit.entries(engagement)
+    except (audit.AuditError, UnicodeDecodeError) as exc:
+        return (f"the audit chain of engagement {engagement} cannot be read and verified, so whether a call may still run "
+                f"on knight-net's daemon {daemon_id} cannot be checked, and no call runs on it: {exc}"), failure.of_error(exc, failure.POLICY), None
+    refused = _net_entry_refusal(chain, daemon_id, engagement)
+    if refused:
+        return refused
+    # A start on knight-net's daemon that no outcome names, and whose lease no live process holds: its call's outcome,
+    # and with it any `unstopped`, was never written, as when one full disk fails the mark, the run record and the call
+    # entry together, or the process died after its commit. Its container or guard may still stand, so it marks the
+    # daemon spent as an unstopped call does. A call still running holds its lease and refuses nothing. A call that
+    # ends between the chain read and the lease probe wrote its outcome before it dropped its lease, so the chain is
+    # read once more for the starts whose lease was found free.
+    unanswered = {seq: data for seq, data in _unanswered_net_starts(chain).items() if not _lease_held(engagement, data.get("call_id"))}
+    if unanswered:
+        try:
+            unanswered = {seq: data for seq, data in _unanswered_net_starts(audit.entries(engagement)).items() if seq in unanswered}
+        except (audit.AuditError, UnicodeDecodeError) as exc:
+            return (f"the audit chain of engagement {engagement} cannot be read and verified, so whether a call may still run "
+                    f"on knight-net's daemon {daemon_id} cannot be checked, and no call runs on it: {exc}"), failure.of_error(exc, failure.POLICY), None
+    return _net_start_refusal(unanswered, daemon_id, engagement)
+
+
+def net_commit_refusal(chain: list[dict[str, Any]], daemon_id: str, engagement: str) -> tuple[str, str] | None:
+    """net_chain_refusal's check once more, on the chain a call's commit verified under the chain's write lock
+    (commit_call), with the refusal's class; or None. It writes nothing, so the call refused here leaves the spent
+    mark to the next call's check.
+
+    While knight reconcile settles an open start it holds that start's lease, so the check before the claim reads the
+    start as a live call's and lets the call through; reconcile then abandons it. Here the `call` entries refuse as
+    there, and so does a start on knight-net's daemon that an abandoned `call` entry names and no other outcome does:
+    its process is gone, so no lease is asked. A start that no outcome names at all is left to the check before the
+    claim, since only the lease probe tells it from a call still running."""
+    refused = _net_entry_refusal(chain, daemon_id, engagement)
+    if refused is None:
+        abandoned = {entry["data"]["start_entry"] for entry in chain
+                     if entry.get("kind") == "call" and isinstance(entry.get("data"), dict)
+                     and entry["data"].get("status") == reconcile.ABANDONED and type(entry["data"].get("start_entry")) is int}
+        starts = {seq: data for seq, data in _unanswered_net_starts(chain).items() if seq in abandoned}
+        refused = _net_start_refusal(starts, daemon_id, engagement)
+    return (refused[0], refused[1]) if refused else None
+
+
+def _net_entry_refusal(chain: list[dict[str, Any]], daemon_id: str, engagement: str) -> tuple[str, str, str | None] | None:
+    """Why a call may not run on knight-net's daemon `daemon_id` by a `call` entry of `chain` that marks a knight-net
+    daemon spent (_spent_by), as net_chain_refusal gives it; or None."""
+    for entry in chain:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict):
+            continue
+        spent = _spent_by(data)
+        daemon = data.get("daemon")
+        if spent is None or not _ran_on_knight_net(daemon):
+            continue
+        matched, unmatched, mark = spent
+        found = daemon.get("id")
+        if not isinstance(found, str):
+            said = "missing" if "id" not in daemon else "not a string"
+            return (f"knight-net's daemon {daemon_id} takes no call of engagement {engagement}: audit chain entry {entry.get('seq')} "
+                    f"records {unmatched}, and its daemon id is {said}, so Knight cannot match it against this daemon or "
+                    f"vouch for it"), failure.POLICY, None
+        if found == daemon_id:
+            return (f"knight-net's daemon {daemon_id} takes no further call: audit chain entry {entry.get('seq')} records "
+                    f"{matched}; {NET_RECREATE} before its next call"), failure.POLICY, mark.format(engagement=engagement)
+    return None
+
+
+def _net_start_refusal(starts: dict[int, dict[str, Any]], daemon_id: str, engagement: str) -> tuple[str, str, str | None] | None:
+    """Why a call may not run on knight-net's daemon `daemon_id` by one of `starts`, knight-net starts whose outcome
+    was never written (_unanswered_net_starts), as net_chain_refusal gives it; or None."""
+    for seq, data in sorted(starts.items()):
+        found = data["daemon"].get("id")
+        if not isinstance(found, str):
+            said = "missing" if "id" not in data["daemon"] else "not a string"
+            return (f"knight-net's daemon {daemon_id} takes no call of engagement {engagement}: audit chain entry {seq} "
+                    f"records the start of a call on knight-net's daemon whose outcome was never written, so its container "
+                    f"or guard may still stand, and its daemon id is {said}, so Knight cannot match it against this daemon "
+                    f"or vouch for it"), failure.POLICY, None
+        if found == daemon_id:
+            return (f"knight-net's daemon {daemon_id} takes no further call: audit chain entry {seq} records the start of a "
+                    f"call on it whose outcome was never written, so its container or guard may still stand; "
+                    f"{NET_RECREATE} before its next call"), failure.POLICY, SPENT_UNSTOPPED.format(engagement=engagement)
+    return None
+
+
+def _unanswered_net_starts(chain: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """The data of each call start in `chain` that names knight-net's daemon and that no `call` or `osint_query` entry
+    names as its start, by the start's seq. A `slot_release` or a halt does not answer a start here: neither says what
+    the call left standing. Nor does a `call` entry knight reconcile wrote as abandoned: it says only that the outcome
+    is unknown, so the call may have left its guard or container on the daemon, and only a recreated daemon (a new id)
+    takes the next call."""
+    starts: dict[int, dict[str, Any]] = {}
+    for entry in chain:
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        kind = entry.get("kind")
+        if kind == audit.CALL_STARTED and type(entry.get("seq")) is int and _ran_on_knight_net(data.get("daemon")):
+            starts[entry["seq"]] = data
+        elif kind == "call" and data.get("status") == reconcile.ABANDONED:
+            continue
+        elif kind in ("call", reconcile.OSINT_QUERY) and type(data.get("start_entry")) is int:
+            starts.pop(data["start_entry"], None)
+    return starts
+
+
+def _lease_held(engagement: str, call_id: Any) -> bool:
+    """Whether a live process holds the lease of call `call_id` of `engagement` (reconcile.lease), asked without
+    taking it and without writing. A call id that names no lease, a lease file that is gone, and one that cannot be
+    opened all read as free, so the start they belong to refuses (fail closed)."""
+    try:
+        path = reconcile.lease_path(engagement, call_id) if isinstance(call_id, str) else None
+    except reconcile.ReconcileError:
+        path = None
+    if path is None:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        # Closing the file drops the lock this probe may have taken.
+        os.close(fd)
+    return False
 
 
 # The runtime Docker runs each isolation class under: runc's is the one a call that names no runtime gets on a daemon
@@ -1331,7 +1755,7 @@ def _execute(
         raise RunError(f"per_target {per_target!r} must be a whole number from 1")
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", "daemon", *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
     _refuse_a_call_too_deep_to_record(call)
     try:
         # The plan reference is the harness's business; the gate never sees it.
@@ -1669,7 +2093,8 @@ def _execute(
                     return refuse([waiting], failure.POLICY)
         # A call bound to this thread (observe.bind, knightd's pump) is named in its qualify stage, its opa eval in flight.
         with observe.stage("qualify"), observe.in_flight("opa eval"):
-            verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
+            # The daemon the signed scope plans for the call's lane, read with no Docker command (decision 0020, as amended).
+            verdict = gate.ask({**call, **gate_class, "daemon": daemons.planned_role(call["lane"], verified_scope)}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         try:
@@ -1681,9 +2106,11 @@ def _execute(
             return refuse([str(exc)], failure.TARGET_CAUSED)
         # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
         # container of this call goes to that one daemon. The network comes before the images, since only a lab
-        # name needs the list scan's image; it asks the daemon nothing but a lab address's subnets.
+        # name needs the list scan's image; it asks the daemon nothing but a lab address's subnets. The daemon is the
+        # one the signed scope names for the call's lane: knight-net for a web call when its web_daemon says so, and
+        # never the lanes daemon in its place when knight-net's socket is not there (daemons.for_call).
         try:
-            box = container.backend()
+            box = container.backend(daemons.for_call(call["lane"], verified_scope))
             network = network_for(target, box)
         except (RunError, daemons.DaemonError) as exc:
             # The backend or its daemon could not be reached or named: Knight's own, so no run credential counts it.
@@ -1812,6 +2239,51 @@ def _execute(
             extra["failure"] = "harness"
             unavailable.record = write_record(unavailable, extra, may_run)
             return unavailable
+        # A call on knight-net's daemon, by name or socket, runs only on the basis judged here, inside the call, on the
+        # same reply and before the run stop, the claim and the start (decision 0020, as amended). Docker Desktop behind
+        # its socket, and knight-net with no confinement under it, are Knight's own state, which no target caused, and
+        # stop the run, since every later call would meet them too. A target off the lab is the scope's, so policy.
+        if daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
+            # Fail closed: a reply that does not say it is not Docker Desktop is refused as Docker Desktop.
+            if ident.get("desktop") is not False:
+                extra["failure"] = "harness"
+                return refuse([NET_DESKTOP], failure.INFRA_FATAL, run_wide=True)
+            if network != lab.NETWORK:
+                return refuse([NET_OFF_LAB], failure.POLICY, run_wide=True)
+            # One daemon serves one engagement, and a spent one none: asked before the rows, so a daemon this
+            # engagement may not use is never read. A stamp that cannot be read refuses.
+            stamped = net_stamp_refusal(ident["id"], call["engagement"])
+            if stamped:
+                return refuse([stamped], failure.POLICY, run_wide=True)
+            # The chain holds what the stamp's mark may not: an earlier call of this engagement on this daemon that ended
+            # unstopped, or was refused for a failed row, each of which marks it spent. That mark may not have been
+            # written, so it is tried again here. Written or not, this call is refused: the chain refuses it, and a mark
+            # still missing is said beside that, as the call that could not write it said.
+            chained = net_chain_refusal(ident["id"], call["engagement"])
+            if chained:
+                reason, cls, mark = chained
+                unmarked = mark_net_spent(ident["id"], call["engagement"], mark) if mark else None
+                return refuse([reason, *([unmarked] if unmarked else [])], cls, run_wide=True)
+            basis, refused_basis = isolation_basis()
+            if refused_basis:
+                extra["failure"] = "harness"
+                reasons = [refused_basis]
+                if refused_basis.startswith(NET_ROWS_FAILED):
+                    # A failed row marks the daemon for recreate (decision 0020, as amended). When the mark cannot be
+                    # written, the second means is this refusal's own call entry: it names the daemon and gives the
+                    # failed rows as its first reason, so net_chain_refusal refuses this engagement's next call on the
+                    # daemon even once its rows pass, and that call retries the mark. It covers this engagement only:
+                    # this call bound no stamp, so on a daemon no stamp names yet, another engagement's call is not
+                    # refused once its rows pass (LIMITATIONS.md).
+                    unmarked = mark_net_spent(ident["id"], call["engagement"], SPENT_ROWS.format(engagement=call["engagement"]))
+                    reasons += [unmarked] if unmarked else []
+                return refuse(reasons, failure.INFRA_FATAL, run_wide=True)
+            bound = bind_net_stamp(ident["id"], call["engagement"])
+            if bound:
+                if bound[1] == failure.INFRA_FATAL:
+                    extra["failure"] = "harness"
+                return refuse([bound[0]], bound[1], run_wide=True)
+            extra["isolation_basis"] = basis
         # A run paused or stopped while this call was checked or its image built: no claim, no approval spent.
         halted_why = run_stopped() if run_stopped else None
         if halted_why:
@@ -1906,7 +2378,7 @@ def _execute(
                 return refuse([early.reason], failure.POLICY)
             # The plan record this check read stays out of the call's record: only a commit that went through names a
             # plan entry (commit_call), so a call refused later never reads as the work that held that rank.
-        refused, overridden = rootless_refusal(prof, ident, allow_rootful)
+        refused, overridden = rootless_refusal(prof, ident, allow_rootful, basis=extra.get("isolation_basis"))
         if refused:
             return refuse([refused], failure.POLICY)
         if overridden:
@@ -1961,7 +2433,8 @@ def _execute(
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
         verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
         with observe.in_flight("opa eval"):
-            verdict = gate.ask({**call, **gate_class}, verified_scope, catalog=catalog_raw)
+            # Now the daemon the call's identity names by its socket, the one its containers run on.
+            verdict = gate.ask({**call, **gate_class, "daemon": daemons.role(daemons.Daemon(ident["name"], ident["host"]))}, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         if family == 6 and network != lab.NETWORK:
@@ -2017,6 +2490,13 @@ def _execute(
                         # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                         extra["claim_refused"] = True
                     return verdict.reason
+                # knight-net's chain check once more, on this verified chain under its lock: an entry written since the
+                # check before the claim, as knight reconcile's abandon of a start whose lease it held, still refuses.
+                if daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
+                    late = net_commit_refusal(entries, ident["id"], call["engagement"])
+                    if late:
+                        classed.append(late[1])
+                        return late[0]
                 # The caller's hold, asked once more now the check has passed and before the start is built: a pause
                 # that landed while this append waited for the lock hands the call back, with nothing written for it.
                 if holding(under_lock=True):

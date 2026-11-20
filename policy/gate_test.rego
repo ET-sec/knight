@@ -461,7 +461,8 @@ standing := object.union(scope, {
 	"autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
 })
 
-zap_active := object.union(zap, {"profile": "active", "planned": true, "exec_sha256": "eee"})
+# Exploit class web work runs on knight-net only (gate_daemon_test.rego), so the call names that daemon.
+zap_active := object.union(zap, {"profile": "active", "planned": true, "exec_sha256": "eee", "daemon": "knight-net"})
 
 test_standing_approval_allows_listed_profile if allowed_with(zap_active, standing)
 

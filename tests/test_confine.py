@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -321,3 +322,374 @@ def test_lsof_finding_nothing_is_not_an_error(monkeypatch):
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 1, "", ""))
     assert confine.listener_problems({"hostAgentPID": os.getpid(), "dir": "/x"}) == []
     assert confine.ssh_masters({"hostAgentPID": os.getpid(), "dir": "/x"}) == []
+
+
+# knight-net: the same template with the rootless daemon's socket forward (vm/knight-net.yaml), read by the same
+# readers under its own name. Every test above reads knight-re by the default name and must pass unchanged.
+NET_GOOD = copy.deepcopy(GOOD)
+NET_GOOD["dir"] = "/Volumes/CyberLab/vms/knight-net"
+NET_GOOD["config"]["portForwards"][0].update(guestSocket="/run/user/501/docker.sock",
+                                             hostSocket="/Volumes/CyberLab/vms/knight-net/sock/docker.sock")
+
+
+def net_with_socket(guest):
+    inst = copy.deepcopy(NET_GOOD)
+    inst["config"]["portForwards"][0]["guestSocket"] = guest
+    return inst
+
+
+@pytest.mark.parametrize("guest", [
+    "/var/run/docker.sock", "/run/user/{{.UID}}/docker.sock", "/run/user//docker.sock", "/run/user/501/docker.sock.x",
+    "/run/user/501/../0/docker.sock", "/run/user/501/docker.sock\n", "/run/user/50a/docker.sock", "/run/docker.sock",
+])
+def test_knight_net_accepts_only_the_rootless_socket_forward_and_knight_re_only_the_rootful_one(guest):
+    assert (confine.NAME, confine.NET) == ("knight-re", "knight-net")
+    assert confine.config_problems(NET_GOOD, name=confine.NET) == []
+    assert confine.config_problems(GOOD, name=confine.NAME) == confine.config_problems(GOOD) == []
+    # knight-re keeps its one rootful socket, and refuses the rootless one.
+    assert any("forwarded to the host (/run/user/501/docker.sock)" in p for p in confine.config_problems(NET_GOOD))
+    # knight-net takes the rootless socket of one numeric user in full, and nothing else.
+    problems = confine.config_problems(net_with_socket(guest), name=confine.NET)
+    assert any(f"forwarded to the host ({guest})" in p for p in problems), problems
+    with pytest.raises(confine.ConfineError, match="no confinement rule for instance 'kali'"):
+        confine.config_problems(GOOD, name="kali")
+
+
+def test_knight_net_keeps_every_other_config_rule_of_knight_re(lima_home):
+    for cfg, phrase in [({"mounts": [{"location": "~"}]}, "mounted"), ({"hostResolver": {"enabled": True}}, "host resolver"),
+                        ({"ssh": {"localPort": 41022}}, "not pinned"), ({"vmType": "qemu"}, "not vz")]:
+        inst = copy.deepcopy(NET_GOOD)
+        inst["config"].update(cfg)
+        assert any(phrase in p for p in confine.config_problems(inst, name=confine.NET))
+    (lima_home / "_config" / "override.yaml").write_text("mounts: [{location: '~'}]\n")
+    assert any("override.yaml" in p for p in confine.config_problems(NET_GOOD, name=confine.NET))
+
+
+NET_INFO = {"Runtimes": {"runc": {"path": "runc"}, "io.containerd.runc.v2": {"path": "runc"}},
+            "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"],
+            "CgroupVersion": "2", "LoggingDriver": "none", "OperatingSystem": "Ubuntu 24.04.3 LTS", "Name": "lima-knight-net"}
+
+
+@pytest.mark.parametrize(("change", "phrase"), [
+    ({"SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"]}, "not rootless"),
+    ({"SecurityOptions": ["name=seccomp,profile=/etc/docker/rootless.json"]}, "not rootless"),
+    ({"SecurityOptions": None}, "not rootless"),
+    ({"CgroupVersion": "1"}, "cgroup version 1, not 2"),
+    ({"CgroupVersion": None}, "cgroup version None, not 2"),
+    ({"LoggingDriver": "json-file"}, "container logs are on (json-file)"),
+    ({"LoggingDriver": None}, "container logs are on (None)"),
+    ({"Runtimes": {"runc": {}, "runsc": {"path": "/usr/bin/runsc", "runtimeArgs": ["--platform=systrap"]}}}, "runsc is registered"),
+    ({"Runtimes": {"runc": {}, "fast": {"path": "/usr/local/bin/runsc"}}}, "runsc is registered"),
+    ({"Runtimes": ["runc", "runsc"]}, "no runtime table"),
+])
+def test_net_runtime_problems_wants_rootless_cgroup_two_logs_off_and_no_runsc(change, phrase):
+    assert confine.net_runtime_problems(NET_INFO) == []
+    problems = confine.net_runtime_problems({**NET_INFO, **change})
+    assert any(phrase in p for p in problems), problems
+    # The twins disagree on purpose: knight-re's provisioned daemon fails knight-net's rule, and knight-net's fails knight-re's.
+    assert confine.net_runtime_problems(INFO)
+    assert confine.runtime_problems(NET_INFO)
+    assert confine.net_runtime_problems([NET_INFO]) == ["the daemon answered docker info with something other than a JSON object"]
+
+
+@pytest.mark.parametrize("change", [{"OperatingSystem": "Docker Desktop", "Name": "docker-desktop"},
+                                    {"OperatingSystem": "Docker Desktop"}, {"Name": "docker-desktop"},
+                                    {"OperatingSystem": "docker desktop 4.49"}])
+def test_a_docker_desktop_daemon_is_a_problem_for_knight_net(change):
+    problems = confine.net_runtime_problems({**NET_INFO, **change})
+    assert problems == ["the daemon is Docker Desktop's, which never runs knight-net's work (decision 0020, as amended)"]
+
+
+NET_INST = {"name": "knight-net", "status": "Running", "dir": "/x/knight-net", "hostAgentPID": 4343, "config": {}}
+
+
+@pytest.fixture
+def net_confined(monkeypatch, real_net_problems):
+    """A knight-net that passes every reader; each test breaks one. Calls are kept by reader, with their name argument."""
+    seen = []
+    monkeypatch.setattr(confine.sys, "platform", "darwin")
+    monkeypatch.setattr(confine, "instance", lambda name=confine.NAME: seen.append(("instance", name)) or (NET_INST if name == confine.NET else None))
+    for reader in ("config_problems", "host_agent_problems"):
+        monkeypatch.setattr(confine, reader, lambda inst, name=confine.NAME, _r=reader: seen.append((_r, name)) or [])
+    for reader in ("profile_problems", "master_problems", "listener_problems", "log_problems"):
+        monkeypatch.setattr(confine, reader, lambda inst, _r=reader: seen.append((_r, inst["dir"])) or [])
+    monkeypatch.setattr(confine, "host_agent_profile", lambda inst: "run")
+    monkeypatch.setattr(confine, "guest_alive", lambda inst: True)
+    monkeypatch.setattr(confine, "docker_desktop_vm_running", lambda: False)
+    monkeypatch.setattr(confine, "host_agent_running", lambda name: seen.append(("host_agent_running", name)) or False)
+    monkeypatch.setattr(confine, "filevault_on", lambda: True)
+    monkeypatch.setattr(confine, "docker_info", lambda name=confine.NAME, daemon=None: seen.append(("docker_info", name)) or NET_INFO)
+    return monkeypatch, seen
+
+
+def _raises(exc):
+    def reader(*a, **k):
+        raise exc
+    return reader
+
+
+@pytest.mark.parametrize(("reader", "value", "phrase"), [
+    ("config_problems", ["host folders are mounted"], "host folders are mounted"),
+    ("host_agent_problems", ["process 4343 is not this instance's limactl host agent"], "not this instance's"),
+    ("host_agent_profile", "none", "not sandboxed"),
+    ("host_agent_profile", "build", "build profile"),
+    ("host_agent_profile", "unknown", "cannot be identified"),
+    ("host_agent_profile", _raises(confine.ConfineError("the host agent is not running")), "the host agent is not running"),
+    ("profile_problems", ["it can start a shell"], "it can start a shell"),
+    ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
+    ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
+    ("listener_problems", _raises(confine.ConfineError("could not list the host agent's sockets (lsof failed or timed out)")), "lsof failed"),
+    ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
+    ("guest_alive", False, "the guest does not answer"),
+    ("filevault_on", None, "FileVault is not on"),
+    ("filevault_on", False, "FileVault is not on"),
+    ("docker_info", {**NET_INFO, "CgroupVersion": "1"}, "cgroup version 1, not 2"),
+    ("docker_info", _raises(confine.ConfineError("the Docker daemon inside knight-net is not answering on its forwarded socket")), "not answering"),
+    ("instance", lambda name=confine.NAME: None, "knight-net is not created"),
+    ("instance", lambda name=confine.NAME: {**NET_INST, "status": "Stopped"}, "knight-net is stopped, not running"),
+    ("instance", _raises(confine.ConfineError("limactl is not installed or did not answer")), "limactl is not installed"),
+])
+def test_net_problems_names_each_failed_reader_and_is_empty_only_when_every_one_passes(net_confined, reader, value, phrase):
+    monkeypatch, seen = net_confined
+    assert confine.net_problems() == []
+    # Every reader asked about knight-net, by its name or its folder, and knight-re's host agent by knight-re's name.
+    assert ("instance", confine.NET) in seen and ("config_problems", confine.NET) in seen
+    assert ("host_agent_problems", confine.NET) in seen and ("docker_info", confine.NET) in seen
+    assert ("host_agent_running", confine.NAME) in seen
+    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "master_problems", "listener_problems", "log_problems"}
+    monkeypatch.setattr(confine, reader, value if callable(value) else (lambda *a, _v=value, **k: _v))
+    problems = confine.net_problems()
+    assert any(phrase in p for p in problems), problems
+
+
+def test_net_problems_off_macos_is_one_fixed_problem(net_confined):
+    monkeypatch, seen = net_confined
+    monkeypatch.setattr(confine.sys, "platform", "linux")
+    assert confine.net_problems() == ["not macOS"]
+    assert seen == []
+
+
+def test_a_reader_that_cannot_look_still_lets_the_others_be_named(net_confined):
+    monkeypatch, _ = net_confined
+    monkeypatch.setattr(confine, "listener_problems", _raises(confine.ConfineError("could not list the host agent's sockets (lsof failed or timed out)")))
+    monkeypatch.setattr(confine, "filevault_on", lambda: False)
+    problems = confine.net_problems()
+    assert any("lsof failed" in p for p in problems) and any("FileVault" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(("reader", "phrase"), [
+    ("host_agent_running", "knight-re's host agent runs beside knight-net"),
+    ("docker_desktop_vm_running", "Docker Desktop's VM runs beside knight-net"),
+])
+def test_net_problems_fails_while_knight_re_or_docker_desktops_vm_runs(net_confined, reader, phrase):
+    monkeypatch, _ = net_confined
+    monkeypatch.setattr(confine, reader, lambda *a, **k: True)
+    problems = confine.net_problems()
+    assert any(phrase in p for p in problems), problems
+
+
+def test_a_unit_test_that_stands_in_no_knight_net_row_fails_when_it_reaches_net_problems(monkeypatch):
+    # Failed before its change: confine.net_problems stood for every unit test, so a knight-net call
+    # that stood in no rows ran limactl, lsof, pgrep and docker info against the guest's daemon. Off macOS here, so the
+    # real function, before the change, answers at once and reads nothing.
+    monkeypatch.setattr(confine.sys, "platform", "linux")
+    with pytest.raises(pytest.fail.Exception, match=r"^a test reached for knight-net's VM and its daemon through confine\.net_problems\(\); "):
+        confine.net_problems()
+
+
+def test_knight_res_host_agent_is_found_by_its_pidfile_under_any_lima_home(monkeypatch):
+    seen = []
+
+    def run(argv, timeout=20):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "4242\n", "")
+    monkeypatch.setattr(confine, "_run", run)
+    assert confine.host_agent_running(confine.NAME) is True
+    assert seen == [[confine.PGREP, "-f", r"(^|/)limactl hostagent .*--pidfile .*/knight-re/ha\.pid( |$)"]]
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 1, "", ""))
+    assert confine.host_agent_running(confine.NAME) is False
+    # A pgrep that cannot look must fail the check, never read as "not running".
+    for broken in (None, subprocess.CompletedProcess([], 2, "", "pgrep: bad")):
+        monkeypatch.setattr(confine, "_run", lambda argv, timeout=20, _b=broken: _b)
+        with pytest.raises(confine.ConfineError, match="could not tell whether knight-re's host agent runs"):
+            confine.host_agent_running(confine.NAME)
+
+
+def _host_agent_pattern(monkeypatch, name):
+    """The pattern host_agent_running hands pgrep for `name`, as pgrep receives it."""
+    seen = []
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: seen.append(argv) or subprocess.CompletedProcess(argv, 1, "", ""))
+    assert confine.host_agent_running(name) is False
+    [[pgrep, flag, pattern]] = seen
+    assert (pgrep, flag) == (confine.PGREP, "-f")
+    return pattern
+
+
+def _host_agent_line(home, name, tail=" --socket /x/ha.sock"):
+    return f"/opt/homebrew/bin/limactl hostagent --pidfile {home}/{name}/ha.pid{tail} {name}"
+
+
+@pytest.mark.parametrize("home", ["/Volumes/Cyber Lab/vms", "/Volumes/CyberLab/vms"], ids=["space", "default"])
+def test_the_host_agent_pattern_matches_a_pidfile_under_a_lima_home_with_or_without_a_space(monkeypatch, home):
+    # Failed before its change: the pidfile path in the pattern was [^ ]*, so a Lima home with a space
+    # in it never matched, and the other instance's host agent read as not running beside this one.
+    for name, other in ((confine.NAME, confine.NET), (confine.NET, confine.NAME)):
+        pattern = _host_agent_pattern(monkeypatch, name)
+        assert re.search(pattern, _host_agent_line(home, name))
+        assert re.search(pattern, _host_agent_line(home, name, tail=""))
+        assert not re.search(pattern, _host_agent_line(home, other))
+        assert not re.search(pattern, _host_agent_line(home, "x" + name).replace(f" x{name}", f" {name}"))
+        assert not re.search(pattern, _host_agent_line(home, name, tail=".old"))
+
+
+def test_docker_info_for_knight_net_asks_the_daemon_it_is_given_with_the_placeholder_environment(monkeypatch, tmp_path):
+    from knight import daemons
+
+    net = daemons.Daemon("knight-net", f"unix://{tmp_path}/knight-net/sock/docker.sock")
+    seen = []
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else None)
+
+    class Proc:
+        returncode, stdout, stderr = 0, b'{"ServerVersion": "28.5.1"}', b""
+
+    monkeypatch.setattr(daemons, "bounded", lambda argv, seconds, caps, stop, env: seen.append((argv, env)) or Proc())
+    assert confine.docker_info(confine.NET, net) == {"ServerVersion": "28.5.1"}
+    # The daemon VM root controls never gets the operator's settings, whichever Daemon names it.
+    assert seen == [(["/usr/bin/docker", "--host", net.host, "info", "--format", "{{json .}}"], confine.docker_env())]
+    with pytest.raises(confine.ConfineError, match="^the Docker daemon inside knight-net is not answering on its forwarded socket$"):
+        confine.docker_info(confine.NET)
+
+
+# --- lines no test held ----------------------------------------------
+# Each test below kills a mutant the boundary mutation run left alive in confine.py; the line it guards is named in it.
+
+
+def test_instance_reads_limactls_reply_and_raises_when_limactl_cannot_answer(monkeypatch):
+    # confine.py:93 (the limactl call deleted): instance() itself had no test, so a NameError there went unseen.
+    seen = []
+    reply = json.dumps({"name": "knight-net", "status": "Running", "dir": "/x/knight-net"})
+
+    def run(argv, timeout=20):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, f"\n{reply}\n", "")
+    monkeypatch.setattr(confine, "_run", run)
+    assert confine.instance(confine.NET) == json.loads(reply)
+    assert seen == [["limactl", "list", "--json", "knight-net"]]
+    for rc, out in ((0, ""), (0, "\n  \n"), (1, reply)):
+        monkeypatch.setattr(confine, "_run", lambda argv, timeout=20, _rc=rc, _out=out: subprocess.CompletedProcess(argv, _rc, _out, ""))
+        assert confine.instance(confine.NET) is None
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: None)
+    with pytest.raises(confine.ConfineError, match="^limactl is not installed or did not answer$"):
+        confine.instance()
+
+
+def test_a_host_agent_carrying_an_extra_variable_names_it_and_this_instances_wrapper(monkeypatch, tmp_path):
+    # confine.py:227 (the problem deleted): with it gone a host agent started with the caller's environment passes.
+    pidfile = tmp_path.resolve() / "ha.pid"
+    argv = ["/opt/lima/bin/limactl", "hostagent", "--pidfile", str(pidfile), "knight-net"]
+    clean = {"HOME": "/Users/op", "PATH": "/usr/bin:/bin", "LIMA_HOME": "/Volumes/CyberLab/vms", "TMPDIR": "/tmp/x"}
+    inst = {"hostAgentPID": 4343, "dir": str(tmp_path)}
+    monkeypatch.setattr(confine, "_procargs", lambda pid: (argv, clean))
+    assert confine.host_agent_problems(inst, confine.NET) == []
+    monkeypatch.setattr(confine, "_procargs", lambda pid: (argv, {**clean, "DOCKER_HOST": "tcp://203.0.113.5:2375"}))
+    assert confine.host_agent_problems(inst, confine.NET) == [
+        "the host agent carries the caller's environment (DOCKER_HOST); start it with vm/knight-net.sh"]
+
+
+def test_docker_info_asks_the_named_instances_daemon_unless_the_caller_names_one(monkeypatch, tmp_path):
+    # confine.py:417 (and to or), :419 (== to !=) and :420 (deleted): asked about knight-net with no daemon named, the
+    # knight-net daemon is the one asked and knight-re's never is; a daemon the caller names is the one asked.
+    from knight import daemons
+
+    vms = {confine.NAME: daemons.Daemon(confine.NAME, f"unix://{tmp_path}/re.sock"),
+           confine.NET: daemons.Daemon(confine.NET, f"unix://{tmp_path}/net.sock")}
+    other = daemons.Daemon("other", f"unix://{tmp_path}/other.sock")
+    looked, hosts = [], []
+    monkeypatch.setattr(daemons, "knight_re", lambda: looked.append(confine.NAME) or vms[confine.NAME])
+    monkeypatch.setattr(daemons, "knight_net", lambda: looked.append(confine.NET) or vms[confine.NET])
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else None)
+
+    class Proc:
+        returncode, stdout, stderr = 0, b'{"ServerVersion": "28.5.1"}', b""
+
+    monkeypatch.setattr(daemons, "bounded", lambda argv, seconds, caps, stop, env: hosts.append(argv[2]) or Proc())
+    for name in (confine.NET, confine.NAME):
+        del looked[:], hosts[:]
+        assert confine.docker_info(name) == {"ServerVersion": "28.5.1"}
+        assert looked == [name] and hosts == [vms[name].host]
+        del looked[:], hosts[:]
+        assert confine.docker_info(name, other) == {"ServerVersion": "28.5.1"}
+        assert looked == [] and hosts == [other.host]
+
+
+def test_an_unknown_instance_name_raises_before_any_pgrep_runs(monkeypatch):
+    # confine.py:486 (the raise deleted): the guard keeps a name with no rule out of pgrep's pattern.
+    seen = []
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: seen.append(argv) or subprocess.CompletedProcess(argv, 1, "", ""))
+    with pytest.raises(confine.ConfineError, match=r"^no confinement rule for instance 'knight-x\|\.\*'$"):
+        confine.host_agent_running("knight-x|.*")
+    assert seen == []
+
+
+def test_a_pgrep_match_with_no_output_reads_as_running(monkeypatch):
+    # pgrep's exit 0 means a match, so a match whose output is
+    # empty reads as running. Failed before it: the old line also wanted output, so this read as not running.
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 0, "", ""))
+    assert confine.host_agent_running(confine.NAME) is True
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 0, " \n", ""))
+    assert confine.host_agent_running(confine.NET) is True
+
+
+@pytest.mark.parametrize(("reader", "words"), [
+    ("host_agent_problems", "cannot read process 4343"),
+    ("host_agent_running", "could not tell whether knight-re's host agent runs (pgrep failed)"),
+])
+def test_a_host_agent_reader_that_raises_puts_its_words_in_net_problems(net_confined, reader, words):
+    # confine.py:544 (host_agent_problems) and :567 (host_agent_running), each append deleted: a check that could not
+    # be made was swallowed, and an empty net_problems grants the confined basis.
+    monkeypatch, _ = net_confined
+    assert confine.net_problems() == []
+    monkeypatch.setattr(confine, reader, _raises(confine.ConfineError(words)))
+    assert confine.net_problems() == [words]
+
+
+# The real reader, kept before any fixture stands in for it.
+REAL_DESKTOP_VM_RUNNING = confine.docker_desktop_vm_running
+DESKTOP_PGREP = [confine.PGREP, "-f", "com.docker.virtualization|com.docker.hyperkit|com.docker.krun"]
+
+
+def _desktop_pgrep(answer):
+    def run(argv, timeout=20):
+        assert argv == DESKTOP_PGREP, argv
+        return answer
+    return run
+
+
+@pytest.mark.parametrize("answer", [
+    None,
+    subprocess.CompletedProcess(DESKTOP_PGREP, 2, "", "pgrep: bad pattern"),
+    subprocess.CompletedProcess(DESKTOP_PGREP, 127, "", "pgrep: not found"),
+], ids=["no-answer", "exit-2", "exit-127"])
+def test_a_desktop_vm_pgrep_that_cannot_look_puts_a_problem_naming_docker_desktops_vm_in_net_problems(net_confined, answer):
+    # Failed before its change: docker_desktop_vm_running read a pgrep that could not look as "not
+    # running", so net_problems came back empty and granted the confined basis with Docker Desktop's VM unchecked.
+    monkeypatch, _ = net_confined
+    monkeypatch.setattr(confine, "docker_desktop_vm_running", REAL_DESKTOP_VM_RUNNING)
+    monkeypatch.setattr(confine, "_run", _desktop_pgrep(subprocess.CompletedProcess(DESKTOP_PGREP, 1, "", "")))
+    assert confine.docker_desktop_vm_running() is False
+    assert confine.net_problems() == []
+    monkeypatch.setattr(confine, "_run", _desktop_pgrep(answer))
+    with pytest.raises(confine.ConfineError, match=r"^could not tell whether Docker Desktop's VM runs \(pgrep failed\)$"):
+        confine.docker_desktop_vm_running()
+    assert confine.net_problems() == ["could not tell whether Docker Desktop's VM runs (pgrep failed)"]
+
+
+def test_a_desktop_vm_pgrep_match_with_no_output_reads_as_running(net_confined):
+    # The same shape as host_agent_running: pgrep's exit 0 means a match. Failed before its change: the
+    # old line also wanted output, so a match with none read as not running.
+    monkeypatch, _ = net_confined
+    monkeypatch.setattr(confine, "docker_desktop_vm_running", REAL_DESKTOP_VM_RUNNING)
+    for out in ("", " \n", "4242\n"):
+        monkeypatch.setattr(confine, "_run", _desktop_pgrep(subprocess.CompletedProcess(DESKTOP_PGREP, 0, out, "")))
+        assert confine.docker_desktop_vm_running() is True
+        assert confine.net_problems() == ["Docker Desktop's VM runs beside knight-net; quit it (both do not fit in memory)"]

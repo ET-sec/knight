@@ -102,7 +102,7 @@ test_a_staging_only_tool_runs_on_a_staging_row_and_still_needs_every_other_check
 	D(g.with_approval(g.signoff), g.scope, msf_marked) == {target_msg("metasploit", "juice-shop", "juice-shop")}
 }
 
-zap_call(p) := object.union(g.recon, {"lane": "web", "tool": "zap", "profile": p})
+zap_call(p) := object.union(g.recon, {"lane": "web", "tool": "zap", "profile": p, "daemon": "knight-net"})
 
 zap_baseline := object.union(zap_call("baseline"), {"egress_port": 3000})
 
@@ -305,7 +305,7 @@ test_a_scope_with_no_environments_changes_no_decision if {
 # production to it.
 staging_tools := ["smugglex", "web-cache-vulnerability-scanner"]
 
-web_call(t) := {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": t, "target": "juice-shop", "args_sha256": "aaa", "exec_sha256": "eee"}
+web_call(t) := {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": t, "target": "juice-shop", "args_sha256": "aaa", "exec_sha256": "eee", "daemon": "knight-net"}
 
 web_signed(t) := object.union(web_call(t), {"approval": object.union(object.remove(g.signoff, ["profile"]), {"lane": "web", "tool": t})})
 

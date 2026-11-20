@@ -778,7 +778,7 @@ def sweep(
 ) -> list[dict[str, Any]]:
     """Kill this engagement's containers, or one lane's, on every daemon that may run them; one row per daemon. Never raises.
 
-    The daemons are the lanes daemon, knight-re when its socket is there, and every daemon an open claim or an open
+    The daemons are the lanes daemon, knight-re and knight-net each when its socket is there, and every daemon an open claim or an open
     call start in `entries` (read from the chain when not given) records, matched by socket. A recorded socket that
     is not an absolute `unix://` path is never dialled, so a line planted in the chain cannot make a halt reach out.
     Each daemon gets a thread: asked who it is, its guards told to drop all traffic when `guards` is set, then its
@@ -812,7 +812,14 @@ def sweep(
     if found is not None:
         # knight-re's own entry wins its socket, whatever reached it first, so it is dialled with its own environment.
         targets[found.host] = found
-    # Read once and never allowed to raise: the lanes daemon and knight-re above are swept whatever the chain holds.
+    try:
+        net = daemons.knight_net()
+    except OSError:
+        net = None
+    if net is not None:
+        # As knight-re's: knight-net's own entry wins its socket. Its calls run guards, so its guards are dropped too.
+        targets[net.host] = net
+    # Read once and never allowed to raise: the lanes daemon and the VMs above are swept whatever the chain holds.
     work, _ = _recorded(entries)
     for _, recorded in work:
         host, name = recorded["host"], recorded["name"]

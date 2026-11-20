@@ -2241,7 +2241,31 @@ def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, mon
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified, **k: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
     plan.make("lab-001", signed(tmp_path, keys), keys[1])
     exec_sha256 = binding.exec_sha256("scout", "naabu", None, {"port_profile": "top100"})
-    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True, "exec_sha256": exec_sha256}, True)]
+    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True, "exec_sha256": exec_sha256, "daemon": "lanes"}, True)]
+
+
+@needs_opa
+def test_plan_asks_the_gate_with_the_scopes_web_daemon(home, tmp_path, keys, monkeypatch, capsys):
+    # The preflight and knight gate check hand the gate the daemon the signed scope plans for each
+    # call's lane, as the run loop's first ask does, so a plan and a check read as the run will. Failed before the
+    # change: no ask named a daemon, and knight gate check passed a caller's own value through.
+    scan("top100")
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc, *a, **k: seen.append((call["lane"], call.get("daemon"))) or real(call, sc, *a, **k))
+    plan.make("lab-001", signed(tmp_path, keys, web_daemon="knight-net"), keys[1])
+    assert ("web", "knight-net") in seen and all(daemon == ("knight-net" if lane == "web" else "lanes") for lane, daemon in seen)
+    seen.clear()
+    plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert ("web", "lanes") in seen and all(daemon == "lanes" for _, daemon in seen)
+    call = tmp_path / "call.json"
+    inputs = {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}
+    call.write_text(json.dumps({"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "zap", "profile": "baseline", "target": TARGET, "inputs": inputs, "daemon": "knight-re"}))
+    seen.clear()
+    assert cli.main(["gate", "check", "--scope", str(signed(tmp_path, keys, web_daemon="knight-net")), "--pub", str(keys[1]), "--call", str(call)]) == 0
+    assert cli.main(["gate", "check", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--call", str(call)]) == 0
+    assert seen == [("web", "knight-net"), ("web", "lanes")]
+    assert capsys.readouterr().out.splitlines()[-2:] == ["allow", "allow"]
 
 
 def test_a_gate_opa_that_cannot_be_named_stops_the_plan(home, tmp_path, keys, monkeypatch):

@@ -9,7 +9,7 @@ import yaml
 from opabin import needs_opa
 
 import planfile
-from knight import audit, binding, cli, decision, estimate, gate, opa, plan, profile, records, scope
+from knight import audit, binding, cli, daemons, decision, estimate, gate, opa, plan, profile, records, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 from test_plan import crawled, scan
 
@@ -347,7 +347,10 @@ def approval_of(c, **scope_fields):
             "signature",
             "exploit class under autonomy level standing",
         ),
-        (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}}, "autonomous", "autonomous"),
+        (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}, "web_daemon": "knight-net"}, "autonomous", "autonomous"),
+        # Exploit class web work runs only on knight-net, so under a scope that does not name it no approval lets it run.
+        (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}}, "refused", "runs only on knight-net"),
+        (ZAP_ACTIVE, {"web_daemon": "lanes"}, "refused", "runs only on knight-net"),
         # The gate names a standing approval before the autonomous level.
         (
             JWT_LIVE,
@@ -484,6 +487,7 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
         (JWT_OFFLINE, {}),
         (ZAP_BASELINE, {}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}}),
+        (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}, "web_daemon": "knight-net"}),
         (TSHARK, {}),
         (TSHARK, {"capture": [TARGET], "autonomy": {"level": "autonomous"}}),
         (TSHARK, {"capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}, "autonomy": {"level": "autonomous"}}),
@@ -499,6 +503,8 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
     call |= {"exec_sha256": c["exec_sha256"]} if c.get("exec_sha256") else {}
     # The run loop hands the gate a one-port profile's port; the gate check here does the same.
     call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
+    # The daemon the signed scope plans for the candidate's lane, as the planner's preflight names it.
+    call["daemon"] = daemons.planned_role(c["lane"], verified)
     decision = gate.ask(call, verified)
     basis = approval_of(c, **fields)["basis"]
     if basis in ("none", "standing", "autonomous"):

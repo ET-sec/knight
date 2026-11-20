@@ -20,9 +20,9 @@ import pytest
 from fakedns import World
 from opabin import needs_opa
 
-from knight import audit, cli, control, credential, dispatch, failure, gate, opa, run, scope
+from knight import audit, cli, control, credential, daemons, dispatch, failure, gate, opa, run, scope
 from test_check_repo_catalog import CLOUD_RANGE_IDS
-from test_run import SCAN, docker, home, listed_documentation_range, listed_v6_range, off_lab_scope, quiet_host, scanned_at, signed_off_lab, verified  # noqa: F401 - fixtures
+from test_run import SCAN, ZAP_SCAN, docker, home, listed_documentation_range, listed_v6_range, off_lab_scope, quiet_host, scanned_at, signed_off_lab, verified  # noqa: F401 - fixtures
 
 REPO = Path(__file__).resolve().parents[1]
 CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
@@ -185,6 +185,43 @@ def test_ask_refuses_a_staging_only_tool_on_a_production_target(verified):  # no
     staging = dict(verified[0], environments=[{"target": "juice-shop.lab.test", "environment": "staging"}])
     allowed = gate.ask(dict(SCAN), staging, catalog=marked)
     assert allowed.allow and allowed.reasons == []
+
+
+@needs_opa
+def test_a_catalog_line_naming_web_daemon_refuses_the_call_and_never_moves_the_harness(verified):  # noqa: F811 - fixture
+    # A top-level `scope:` in catalog/tools.yaml
+    # would merge into the scope the gate reads at OPA's data root, so the gate refuses any top-level key but
+    # catalog before OPA is asked, and a line naming web_daemon never reaches the scope. The daemon the harness picks
+    # comes from the signed scope alone (daemons.planned_role), and the policy's own web_daemon rule still refuses a
+    # call whose daemon is not the one the signed scope names.
+    catalog = (REPO / gate.CATALOG).read_bytes()
+    assert b"\nscope:" not in catalog and b"web_daemon" not in catalog
+    one_key_more = gate.catalog_keys_refusal(2, 1)
+    signed = verified[0]
+    assert "web_daemon" not in signed
+    # A signed scope that names no web_daemon: the harness plans lanes, and a catalog line naming knight-net is
+    # refused before OPA.
+    call = dict(ZAP_SCAN, daemon=daemons.planned_role("web", signed), egress_port=3000)
+    assert call["daemon"] == "lanes"
+    assert gate.ask(dict(call), signed, catalog=catalog).allow
+    refused = gate.ask(dict(call), signed, catalog=catalog + b"\nscope:\n  web_daemon: knight-net\n")
+    assert not refused.allow and refused.reasons == [one_key_more]
+    assert daemons.planned_role("web", signed) == "lanes" and "web_daemon" not in signed
+    # A signed scope that names knight-net: the harness plans knight-net, and a catalog line naming lanes is refused
+    # before OPA in the same words.
+    net = dict(signed, web_daemon="knight-net")
+    on_net = dict(ZAP_SCAN, daemon=daemons.planned_role("web", net), egress_port=3000)
+    assert on_net["daemon"] == "knight-net"
+    assert gate.ask(dict(on_net), net, catalog=catalog).allow
+    clash = gate.ask(dict(on_net), net, catalog=catalog + b"\nscope:\n  web_daemon: lanes\n")
+    assert not clash.allow and clash.reasons == [one_key_more]
+    assert daemons.planned_role("web", net) == "knight-net" and net["web_daemon"] == "knight-net"
+    # The policy's own rule, asked directly on the clean catalog: a web call that reports lanes under a signed scope
+    # naming knight-net is refused run-wide, in the rule's sentence.
+    on_lanes = dict(ZAP_SCAN, daemon="lanes", egress_port=3000)
+    wrong = gate.ask(dict(on_lanes), net, catalog=catalog)
+    assert not wrong.allow and wrong.run_wide
+    assert wrong.reasons == ["the scope names knight-net as the web daemon of engagement lab-001, and the harness reports daemon lanes"]
 
 
 # Slice 1.6: the gate's answer when OPA fails.

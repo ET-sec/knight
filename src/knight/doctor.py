@@ -6,9 +6,10 @@ real work that does not block a look around. Doctor never starts, stops or
 changes anything.
 
 Rows run by role. The machine rows run in every role; the lanes rows
-need the lanes Docker daemon and the re rows need knight-re, so a session names
-the role it runs, and a row outside it prints "not checked" and never fails the
-exit code. The default role, all, runs every row.
+need the lanes Docker daemon, the re rows need knight-re and the net rows need
+knight-net, so a session names the role it runs, and a row outside it prints
+"not checked" and never fails the exit code. The default role, all, runs every
+row.
 """
 
 from __future__ import annotations
@@ -41,11 +42,11 @@ SKIP = "skip"
 # forwards a container's DNS out through the daemon's host side.
 MOBY_FLOOR = daemons.MOBY_FLOOR
 
-ROLES = ("all", "lanes", "re")
-MACHINE, LANES, RE = "machine", "lanes", "re"
+ROLES = ("all", "lanes", "re", "net")
+MACHINE, LANES, RE, NET = "machine", "lanes", "re", "net"
 # Every row once, in the order doctor prints them: its group, the row's printed name, and the function's name in this
 # module. run_all reads each function from the module when it runs, so a test can stand one in. The machine group runs in
-# every role; a lanes or re row runs when the role is all or its own. signing_key joins the machine group when --key names
+# every role; a lanes, re or net row runs when the role is all or its own. signing_key joins the machine group when --key names
 # a file (run_all).
 ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "python", "python"),
@@ -71,6 +72,9 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "vm neighbours", "vm_neighbours"),
     (RE, "knight-re", "re_vm"),
     (RE, "re runtimes", "re_runtimes"),
+    (NET, "knight-net", "net_vm"),
+    (NET, "net runtimes", "net_runtimes"),
+    (NET, "net images", "net_images_loaded"),
     (MACHINE, "custody", "custody"),
     (MACHINE, "backups", "backups"),
     (MACHINE, "evidence", "evidence_sealed"),
@@ -696,8 +700,11 @@ def re_vm() -> Check:
         return Check("knight-re", FAIL, "; ".join(problems) + "; restart it with vm/knight-re.sh start")
     if not confine.guest_alive(inst):
         return Check("knight-re", FAIL, "limactl says it runs but the guest does not answer; vm/knight-re.sh stop, then start")
-    if confine.docker_desktop_vm_running():
-        return Check("knight-re", FAIL, "Docker Desktop's VM runs beside knight-re; quit it (both do not fit in memory)")
+    try:
+        if confine.docker_desktop_vm_running():
+            return Check("knight-re", FAIL, "Docker Desktop's VM runs beside knight-re; quit it (both do not fit in memory)")
+    except confine.ConfineError as exc:
+        return Check("knight-re", FAIL, str(exc))
     if confine.filevault_on() is not True:
         return Check("knight-re", FAIL, "FileVault is not on; artifact calls need it")
     return Check("knight-re", OK, RE_VM_OK)
@@ -721,25 +728,164 @@ def re_runtimes() -> Check:
     return Check("re runtimes", OK, f"[{', '.join(names)}], runsc systrap, logs off, docker {info.get('ServerVersion', 'unknown')}")
 
 
-def vm_neighbours() -> Check:
-    """knight-re and Docker Desktop's VM both running: they do not fit in memory together (docs/runtime.md).
+NET_VM_OK = ("basis confined_vm_runc: no mounts, no forward but the Docker socket, one listener (SSH on 127.0.0.1), "
+             "no agent, no IP route, no DNS, no home files, clean environment, guest alive, Docker Desktop's VM and "
+             "knight-re off, FileVault on")
 
-    `re_vm` fails on the same pair, but a lanes session skips `re_vm`, so the machine group keeps a row of its own
-    that every role runs. It only lists the instance; it starts nothing.
+
+def _net_instance() -> Check | None:
+    """None when knight-net is created, its config passes and it runs; otherwise the check that says why its rows
+    cannot pass. Not created, stopped or unreadable is a warning, as for knight-re: a session that never uses knight-net
+    is not failed by it, and every call of a scope naming knight-net is refused until it runs."""
+    if sys.platform != "darwin":
+        # Not ok: this row looked at nothing, and `--role net` must not pass on a host that has no knight-net.
+        return Check("knight-net", SKIP, "not macOS; web calls of a scope naming knight-net need the knight-net VM, "
+                                         "which is built for macOS hosts")
+    try:
+        inst = confine.instance(confine.NET)
+    except confine.ConfineError as exc:
+        return Check("knight-net", WARN, f"{exc}; calls of a scope naming knight-net are refused until knight-net runs")
+    if inst is None:
+        return Check("knight-net", WARN, "not created; vm/knight-net.sh create, build, then start (calls of a scope "
+                                         "naming knight-net are refused until then)")
+    problems = confine.config_problems(inst, confine.NET)
+    if problems:
+        return Check("knight-net", FAIL, "; ".join(problems))
+    if inst.get("status") != "Running":
+        return Check("knight-net", WARN, f"{str(inst.get('status', 'unknown')).lower()}; {confine.NET_START} runs it confined")
+    return None
+
+
+def net_vm() -> Check:
+    """The VM a web call of a knight-net scope runs in, confined as knight-re is (basis confined_vm_runc).
+
+    It reads the confinement half of `confine.net_problems`, the very list a knight-net call checks before it runs
+    (decision 0020, as amended), so doctor and the call never disagree: the config, the live host agent and its
+    profile, the ssh master, the listeners, the logs, the guest, Docker Desktop's VM and knight-re's host agent off,
+    and FileVault.
+    """
+    early = _net_instance()
+    if early is not None:
+        return early
+    problems = confine._net_vm_problems()
+    if problems:
+        return Check("knight-net", FAIL, "; ".join(problems))
+    return Check("knight-net", OK, NET_VM_OK)
+
+
+def net_runtimes() -> Check:
+    """knight-net's daemon, the runtime half of `confine.net_problems`: rootless, cgroup version 2, logs off, no runsc
+    registered, and not Docker Desktop's. It is the daemon's own word, which VM root controls."""
+    early = _net_instance()
+    if early is not None and early.status == SKIP:
+        return Check("net runtimes", SKIP, early.detail)
+    if early is not None:
+        return Check("net runtimes", early.status if early.status != FAIL else WARN, "skipped: knight-net is not usable")
+    try:
+        info = confine.docker_info(confine.NET)
+    except confine.ConfineError as exc:
+        return Check("net runtimes", FAIL, str(exc))
+    problems = confine.net_runtime_problems(info)
+    if problems:
+        return Check("net runtimes", FAIL, "; ".join(problems))
+    names = sorted(info.get("Runtimes") or {})
+    return Check("net runtimes", OK, f"[{', '.join(names)}], rootless, cgroup 2, logs off, no runsc, "
+                                     f"docker {info.get('ServerVersion', 'unknown')}")
+
+
+def net_images_loaded() -> Check:
+    """Each image knight-net's manifest records is on knight-net's daemon, under the name a call runs it by, with the
+    id knight net images export recorded: what vm/knight-net.sh build loaded is what the export saved.
+
+    Each manifest line is mapped back to its image by its tar's name (images.net_refs). A line naming no image a call
+    runs now, an image a call runs that the manifest does not hold, an image knight-net does not have and one whose id
+    there is another each fail. It asks knight-net's daemon for ids alone, which is the guest's own word.
+
+    The manifest is read beside LIMA_HOME (images.net_images_folder). An export folder still under LIMA_HOME, where
+    Lima reads it as a broken instance, is named at the row's end and makes an ok a warning; it is never read.
+    """
+    check = _net_images_check()
+    old = confine.lima_home() / "knight-net-images"
+    if check.status == SKIP or not (old.exists() or old.is_symlink()):
+        return check
+    note = f"an old export folder {old} is under LIMA_HOME, where Lima reads it as a broken instance; delete it"
+    return Check(check.name, WARN if check.status == OK else check.status, f"{check.detail}; {note}")
+
+
+def _net_images_check() -> Check:
+    """The net images row, without its word on an old export folder."""
+    name = "net images"
+    early = _net_instance()
+    if early is not None and early.status == SKIP:
+        return Check(name, SKIP, early.detail)
+    if early is not None:
+        return Check(name, early.status if early.status != FAIL else WARN, "skipped: knight-net is not usable")
+    daemon = daemons.knight_net()
+    if daemon is None:
+        return Check(name, FAIL, f"knight-net's Docker socket {daemons.knight_net_socket()} is not there")
+    try:
+        rows = images.read_net_manifest()
+        refs = images.net_refs()
+    except images.ImageError as exc:
+        return Check(name, FAIL, str(exc))
+    reload = "; run knight net images export, then vm/knight-net.sh build"
+    problems = []
+    for _, file, recorded in rows:
+        ref = refs.pop(file, None)
+        if ref is None:
+            problems.append(f"the manifest's {file} names no image a knight-net call runs now{reload}")
+            continue
+        try:
+            found = images.image_id(ref, daemon=daemon)
+        except daemons.DaemonError as exc:
+            return Check(name, FAIL, str(exc))
+        if found is None:
+            problems.append(f"{ref} is not on knight-net{reload}")
+        elif found != recorded:
+            problems.append(f"{ref} is {found[:19]} on knight-net, and knight net images export recorded {recorded[:19]}{reload}")
+    problems += [f"{ref} is not in knight-net's manifest{reload}" for ref in refs.values()]
+    if problems:
+        return Check(name, FAIL, "; ".join(problems))
+    return Check(name, OK, f"{len(rows)} images, each under the name a call runs it by with the id knight net images export recorded")
+
+
+def vm_neighbours() -> Check:
+    """Any two of Docker Desktop's VM, knight-re and knight-net running: no two fit in memory together (docs/runtime.md).
+
+    `re_vm` and `net_vm` fail on their own pairs, but a session skips the rows outside its role, so the machine group
+    keeps a row of its own that every role runs. An instance that cannot be read never hides a pair the other two make.
+    It only lists the instances; it starts nothing.
     """
     if sys.platform != "darwin":
-        return Check("vm neighbours", SKIP, "not macOS; knight-re and Docker Desktop's VM are macOS neighbours")
+        return Check("vm neighbours", SKIP, "not macOS; Docker Desktop's VM, knight-re and knight-net are macOS neighbours")
     if shutil.which("limactl") is None:
-        return Check("vm neighbours", OK, "limactl is not installed, so no knight-re runs on this machine")
-    try:
-        inst = confine.instance()
-    except confine.ConfineError as exc:
-        return Check("vm neighbours", WARN, f"{exc}; cannot tell whether knight-re runs beside Docker Desktop's VM")
-    if inst is None or inst.get("status") != "Running":
-        return Check("vm neighbours", OK, "knight-re is not running")
-    if confine.docker_desktop_vm_running():
-        return Check("vm neighbours", FAIL, "Docker Desktop's VM runs beside knight-re; quit one of them (both do not fit in memory)")
-    return Check("vm neighbours", OK, "knight-re runs alone; Docker Desktop's VM is off")
+        return Check("vm neighbours", OK, "limactl is not installed, so neither knight-re nor knight-net runs on this machine")
+    running, unread = [], []
+    for name in (confine.NAME, confine.NET):
+        try:
+            inst = confine.instance(name)
+        except confine.ConfineError as exc:
+            unread.append(f"{name}: {exc}")
+            continue
+        if inst is not None and inst.get("status") == "Running":
+            running.append(name)
+    if running or unread:
+        try:
+            if confine.docker_desktop_vm_running():
+                running.insert(0, "Docker Desktop's VM")
+        except confine.ConfineError as exc:
+            unread.insert(0, str(exc))
+    if len(running) == 3:
+        return Check("vm neighbours", FAIL, f"{running[0]}, {running[1]} and {running[2]} all run; quit two of them "
+                                            "(no two fit in memory)")
+    if len(running) == 2:
+        return Check("vm neighbours", FAIL, f"{running[0]} runs beside {running[1]}; quit one of them (both do not fit in memory)")
+    if unread:
+        return Check("vm neighbours", WARN, f"{'; '.join(unread)}; cannot tell whether two of Docker Desktop's VM, "
+                                            "knight-re and knight-net run together")
+    if running:
+        return Check("vm neighbours", OK, f"{running[0]} runs alone; Docker Desktop's VM is off")
+    return Check("vm neighbours", OK, "neither knight-re nor knight-net is running")
 
 
 def tools_installed(root: Path | None = None, daemon: daemons.Daemon | None = None) -> Check:

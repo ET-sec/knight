@@ -50,11 +50,15 @@ does that over DNS over HTTPS before the commit (run.py, decision 0023).
 A spec also names its isolation class, the profile's: runc, gvisor or vm
 (decision 0020). A class outside those three is refused, vm is refused as
 unavailable, since no backend runs one yet, and a gvisor spec runs only in
-mode `none`, since the egress guard's rules fail under runsc (`class_refusal`,
-which check_isolation and the run loop share). A gvisor spec is judged on the
-backend's own daemon before anything is asked or started
-(`check_runtime`, daemons.runtime_refusal) and runs with `--runtime runsc`;
-a runc spec names no runtime, so its docker argv is what it always was.
+mode `none`, since a guard's rules live in the network namespace and a
+gVisor tool's frames and loopback never pass through it (`class_refusal`,
+which check_isolation and the run loop share; decision 0020, as amended).
+A gvisor spec is judged on the backend's own daemon before anything is
+asked or started (`check_runtime`, daemons.runtime_refusal) and runs with
+`--runtime runsc`; a runc spec names no runtime, so its docker argv is what
+it always was. container_argv refuses a runtime on any network but `none`
+as a second stop under the class rule, and scripts/check_repo.py
+`check_runsc_network` holds every call site to the same rule in source.
 
 One Docker backend serves one call, on one daemon (daemons.py): every
 docker command of the call names it with `--host`, the timeout kill and the
@@ -263,20 +267,26 @@ class Isolation:
     max_output: int | None = None
 
 
+# Why a gVisor tool never runs behind a guard (decision 0020, as amended): the reason is structural, so no fix to the
+# guard's rules lifts it. class_refusal and container_argv both give it.
+UNGUARDED_GVISOR = ("a guard's rules live in the network namespace, and a gVisor tool's frames and loopback never pass through it,"
+                    " so a gVisor tool behind a guard would be an unguarded tool")
+
+
 def class_refusal(isolation: object, mode: object) -> str | None:
     """Why a spec of isolation class `isolation` in mode `mode` never runs, or None: the rule check_isolation and the run loop share.
 
     A class outside profile.ISOLATION_CLASSES is never run as runc. vm is unavailable, since no backend runs one yet,
     and a call that needs it is refused, never run under a weaker class. gvisor runs only in mode none, with no network
-    (decision 0020): the egress guard's iptables rules fail under runsc, so a guarded or resolve spec of that class is
-    refused before its address is read.
+    (decision 0020, as amended): a guard's rules live in the network namespace, and a gVisor tool's frames and loopback
+    never pass through it, so a guarded or resolve spec of that class is refused before its address is read.
     """
     if not isinstance(isolation, str) or isolation not in profile.ISOLATION_CLASSES:
         return f"isolation class {isolation!r} is not one of {', '.join(map(repr, profile.ISOLATION_CLASSES))}"
     if isolation == "vm":
         return daemons.VM_UNAVAILABLE
     if isolation == "gvisor" and mode != NONE:
-        return f"isolation gvisor runs only in mode {NONE!r}, with no network: the egress guard's rules fail under runsc, so a {mode!r} spec is refused"
+        return f"isolation gvisor runs only in mode {NONE!r}, with no network: {UNGUARDED_GVISOR}; a {mode!r} spec is refused (decision 0020, as amended)"
     return None
 
 
@@ -544,8 +554,9 @@ class Backend(Protocol):
 
     def identity(self) -> dict[str, Any]:
         """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, `rootless`,
-        the Docker Engine `version` it reports, or None, and the `runtimes` it registers, each with its path and
-        arguments as daemons.runtimes_from_info keeps them.
+        the Docker Engine `version` it reports, or None, the `runtimes` it registers, each with its path and
+        arguments as daemons.runtimes_from_info keeps them, and `desktop`, whether the reply names Docker Desktop's
+        daemon (docker_desktop).
 
         Raises daemons.DaemonTimeout, a daemons.DaemonError, when the daemon does not answer within INFO_SECONDS, and
         daemons.DaemonError when it does not answer otherwise or answers with something Knight cannot record.
@@ -667,6 +678,16 @@ class Backend(Protocol):
         ...
 
 
+def docker_desktop(info: dict[str, Any]) -> bool:
+    """Whether a docker info reply names Docker Desktop's daemon, in its `OperatingSystem` or its `Name`, in any case.
+
+    The same two fields confine.net_runtime_problems reads for doctor's knight-net rows, so the run loop refuses Docker
+    Desktop behind knight-net's socket on every host, off macOS too, from the reply identity already holds.
+    """
+    named = f"{info.get('OperatingSystem') or ''} {info.get('Name') or ''}".lower()
+    return "docker desktop" in named or "docker-desktop" in named
+
+
 def backend(daemon: daemons.Daemon | None = None) -> Backend:
     """The backend for one call, on `daemon` or the lanes daemon, named once here so every command of the call reaches it."""
     return Docker(daemon or daemons.lanes())
@@ -758,6 +779,10 @@ def container_argv(
     call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None, wrapped: bool = False,
     stdin: bool = False,
 ) -> list[str]:
+    if runtime is not None and network != NONE:
+        # A second stop under class_refusal, whatever spec reached here: the one runtime Knight names is gVisor's, and
+        # it never runs on a network (scripts/check_repo.py check_runsc_network reads every call site for the same rule).
+        raise RunError(f"runtime {runtime!r} runs only on network {NONE!r}: {UNGUARDED_GVISOR}; network {network!r} is refused (decision 0020, as amended)")
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
@@ -1057,7 +1082,7 @@ class Docker:
         if not isinstance(found, str) or not DAEMON_ID.fullmatch(found):
             raise daemons.DaemonError(f"{where} reported an id Knight cannot record")
         return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "version": daemons.engine_version(info),
-                "runtimes": daemons.runtimes_from_info(info)}
+                "runtimes": daemons.runtimes_from_info(info), "desktop": docker_desktop(info)}
 
     def _kill(self, name: str) -> str | None:
         """Kill one container by name: None once the daemon confirms it does not run, else why Knight cannot say so.
@@ -1260,10 +1285,14 @@ class Docker:
                         window_cut, timeout = window_cut or cut < timeout, cut
             if not why:
                 wrap = wrapped(prof, isolation)
+                if guarded and isolation.isolation == "gvisor":
+                    raise RunError(UNGUARDED_GVISOR)
+                # The network and the runtime hang on the same `guarded` test, which check_runsc_network reads: a
+                # guarded or resolve gvisor spec never gets here, since check_isolation refused it above by class.
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                    runtime="runsc" if isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None,
+                    runtime="runsc" if not guarded and isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None,
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
                 keep = isolation.max_output or MAX_OUTPUT

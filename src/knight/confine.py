@@ -1,4 +1,4 @@
-"""The `knight-re` VM's confinement, read from outside the VM.
+"""The `knight-re` and `knight-net` VMs' confinement, read from outside the VM.
 
 Every artifact call runs in the `knight-re` Lima VM (06-build-review). The
 VM has no host mounts and no port forwards, and the whole limactl process tree,
@@ -10,6 +10,13 @@ or changing anything, whether that is what is running now: the config, and also 
 live host agent (its identity, listeners, environment and sandbox), because the
 2026-10-23 escape hunt found a forward the config check passed. Recipe and residual
 risks: docs/runtime.md.
+
+knight-net (decision 0020, as amended) is built from knight-re's template and runs under
+the same sandbox profiles, so every reader takes the instance name, defaulting to
+knight-re, and gives knight-re exactly the answers it gave before. What differs is
+knight-net's own: its Docker socket forward reaches the rootless daemon, its daemon must
+be rootless with no runsc (`net_runtime_problems`), and `net_problems` is the one list
+doctor's knight-net rows and a knight-net call both read.
 """
 
 from __future__ import annotations
@@ -21,16 +28,26 @@ import json
 import os
 import platform
 import shutil
+import re
 import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from knight.daemons import Daemon
 
 NAME = "knight-re"
+NET = "knight-net"
 SSH_PORT = 60022
 # How long doctor gives knight-re's daemon to answer docker info.
 DOCKER_INFO_SECONDS = 20
 DOCKER_SOCKET = "/var/run/docker.sock"
+# The one Docker socket forward each instance may hold, matched in full: knight-re's rootful daemon, and knight-net's
+# rootless one, under one numeric user's runtime folder (vm/knight-net.yaml).
+_GUEST_SOCKET = {NAME: re.compile(re.escape(DOCKER_SOCKET)), NET: re.compile(r"/run/user/[0-9]+/docker\.sock")}
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 # By absolute path: a check whose tool cannot run must fail, never read as "nothing found".
 LSOF, PGREP = "/usr/sbin/lsof", "/usr/bin/pgrep"
@@ -71,9 +88,9 @@ def _run(argv: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]
         return None
 
 
-def instance() -> dict | None:
-    """`limactl list --json knight-re`, or None when the instance does not exist."""
-    proc = _run(["limactl", "list", "--json", NAME])
+def instance(name: str = NAME) -> dict | None:
+    """`limactl list --json <name>`, or None when the instance does not exist."""
+    proc = _run(["limactl", "list", "--json", name])
     if proc is None:
         raise ConfineError("limactl is not installed or did not answer")
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
@@ -94,8 +111,12 @@ def _ignores_every_listener(rule: dict) -> bool:
             and rule.get("proto") == "any")
 
 
-def config_problems(inst: dict) -> list[str]:
-    """What in the instance's own config would give the guest a way to the host."""
+def config_problems(inst: dict, name: str = NAME) -> list[str]:
+    """What in the instance's own config would give the guest a way to the host. Only the Docker socket forward
+    differs by instance; an instance with no rule of its own is an error, never read as one that passes."""
+    if name not in _GUEST_SOCKET:
+        raise ConfineError(f"no confinement rule for instance {name!r}")
+    guest_socket = _GUEST_SOCKET[name]
     cfg = inst.get("config") or {}
     problems = [why for key, why in _OFF.items() if cfg.get(key)]
     if cfg.get("vmType") != "vz":
@@ -130,7 +151,7 @@ def config_problems(inst: dict) -> list[str]:
             problems.append(f"a reverse socket forward exposes a Mac socket to the guest ({rule.get('hostSocket')})")
         elif rule.get("ignore"):
             continue
-        elif rule.get("guestSocket") == DOCKER_SOCKET and rule.get("hostSocket"):
+        elif isinstance(rule.get("guestSocket"), str) and guest_socket.fullmatch(rule["guestSocket"]) and rule.get("hostSocket"):
             continue
         else:
             problems.append(f"a guest port is forwarded to the host ({rule.get('guestSocket') or rule.get('guestPortRange') or rule.get('guestPort')})")
@@ -190,8 +211,8 @@ def _procargs(pid: int) -> tuple[list[str], dict[str, str]]:
     return argv, env
 
 
-def host_agent_problems(inst: dict) -> list[str]:
-    """Is hostAgentPID this instance's limactl host agent, started by vm/knight-re.sh with a clean environment?"""
+def host_agent_problems(inst: dict, name: str = NAME) -> list[str]:
+    """Is hostAgentPID this instance's limactl host agent, started by its wrapper (vm/<name>.sh) with a clean environment?"""
     pid = int(inst.get("hostAgentPID") or 0)
     if pid <= 0:
         return ["the host agent is not running"]
@@ -203,7 +224,7 @@ def host_agent_problems(inst: dict) -> list[str]:
         problems.append(f"process {pid} is not this instance's limactl host agent")
     extra = sorted(set(env) - HOST_AGENT_ENV)
     if extra:
-        problems.append(f"the host agent carries the caller's environment ({', '.join(extra)}); start it with vm/knight-re.sh")
+        problems.append(f"the host agent carries the caller's environment ({', '.join(extra)}); start it with vm/{name}.sh")
     return problems
 
 
@@ -380,17 +401,23 @@ def docker_env() -> dict[str, str]:
             "DOCKER_CONFIG": _empty_docker_config()}
 
 
-def docker_info() -> dict:
-    """What knight-re's daemon reports about itself, asked through the Daemon a halt also uses (daemons.py).
+def docker_info(name: str = NAME, daemon: Daemon | None = None) -> dict:
+    """What a VM's daemon reports about itself, asked through the Daemon a halt also uses (daemons.py): the named
+    instance's own, knight-re's or knight-net's at its forwarded socket, or the one the caller names. An instance whose
+    socket is not there, or one with no daemon of its own, reads as not answering, which fails closed.
 
     Read through the same bounded reader and cap as a call's own docker info (container.Docker.identity): VM root
-    answers here, so a reply past the cap, or one that is not a JSON object, is a ConfineError, never a traceback.
+    answers here, so a reply past the cap, or one that is not a JSON object, is a ConfineError, never a traceback. It
+    runs with docker_env() whichever Daemon names it, so a daemon VM root controls never gets the operator's settings.
     """
     # Imported here: daemons reads this module's names when it loads, and container imports daemons.
     from knight import container, daemons
 
-    down = "the Docker daemon inside knight-re is not answering on its forwarded socket"
-    daemon = daemons.knight_re()
+    down = f"the Docker daemon inside {name} is not answering on its forwarded socket"
+    if daemon is None and name == NAME:
+        daemon = daemons.knight_re()
+    elif daemon is None and name == NET:
+        daemon = daemons.knight_net()
     if daemon is None:
         raise ConfineError(down)
     try:
@@ -398,13 +425,13 @@ def docker_info() -> dict:
     except daemons.DaemonError as exc:
         raise ConfineError(str(exc)) from exc
     try:
-        proc = daemons.bounded(argv, DOCKER_INFO_SECONDS, (container.MAX_INFO + 1, container.MAX_INFO), lambda p: p.kill(), daemon.env())
+        proc = daemons.bounded(argv, DOCKER_INFO_SECONDS, (container.MAX_INFO + 1, container.MAX_INFO), lambda p: p.kill(), docker_env())
     except subprocess.TimeoutExpired as exc:
         raise ConfineError(f"{down}: docker info did not finish in {DOCKER_INFO_SECONDS} seconds") from exc
     except OSError as exc:
         raise ConfineError(f"{down}: {exc}") from exc
     if len(proc.stdout) > container.MAX_INFO:
-        raise ConfineError(f"the Docker daemon inside knight-re answered docker info with more than {container.MAX_INFO} bytes")
+        raise ConfineError(f"the Docker daemon inside {name} answered docker info with more than {container.MAX_INFO} bytes")
     if proc.returncode != 0:
         raise ConfineError(f"{down}: {daemons.reason(proc, 'docker info')}")
     try:
@@ -412,7 +439,7 @@ def docker_info() -> dict:
     except ValueError:
         info = None
     if not isinstance(info, dict):
-        raise ConfineError("the Docker daemon inside knight-re answered docker info with something other than a JSON object")
+        raise ConfineError(f"the Docker daemon inside {name} answered docker info with something other than a JSON object")
     return info
 
 
@@ -441,8 +468,11 @@ def runtime_problems(info: dict) -> list[str]:
 
 
 def docker_desktop_vm_running() -> bool:
+    """Whether Docker Desktop's VM runs. A pgrep that cannot look raises, never reads as not running."""
     proc = _run([PGREP, "-f", "com.docker.virtualization|com.docker.hyperkit|com.docker.krun"])
-    return bool(proc and proc.returncode == 0 and proc.stdout.strip())
+    if proc is None or proc.returncode not in (0, 1):
+        raise ConfineError("could not tell whether Docker Desktop's VM runs (pgrep failed)")
+    return proc.returncode == 0
 
 
 def filevault_on() -> bool | None:
@@ -450,3 +480,113 @@ def filevault_on() -> bool | None:
     if proc is None or proc.returncode != 0:
         return None
     return "FileVault is On" in proc.stdout
+
+
+def host_agent_running(name: str) -> bool:
+    """Whether a Lima host agent whose pidfile is `<name>/ha.pid` runs, under any Lima home: the fields the wrappers'
+    neighbour refusal matches (vm/knight-net.sh `boot`). A pgrep that cannot look raises, never reads as not running."""
+    if name not in _GUEST_SOCKET:
+        raise ConfineError(f"no confinement rule for instance {name!r}")
+    # The name goes into pgrep's pattern as written: both instance names are letters and a hyphen.
+    proc = _run([PGREP, "-f", rf"(^|/)limactl hostagent .*--pidfile .*/{name}/ha\.pid( |$)"])
+    if proc is None or proc.returncode not in (0, 1):
+        raise ConfineError(f"could not tell whether {name}'s host agent runs (pgrep failed)")
+    return proc.returncode == 0
+
+
+def net_runtime_problems(info: object) -> list[str]:
+    """What knight-net's daemon says about itself, against what vm/provision-net.sh provisions: rootless (decision
+    0007's default), cgroup version 2, container logs off, no runsc registered, and not Docker Desktop's daemon.
+
+    knight-re's twin, `runtime_problems`, wants the opposite on two points (runsc registered, rootful), so neither
+    daemon passes the other's rule. This is the daemon's own word, and VM root controls the daemon: it catches drift
+    and mistakes, never a compromised guest, which is why knight-net is recreated per engagement (decision 0020).
+    """
+    # Imported here: daemons reads this module's names when it loads.
+    from knight import daemons
+
+    if not isinstance(info, dict):
+        return ["the daemon answered docker info with something other than a JSON object"]
+    named = f"{info.get('OperatingSystem') or ''} {info.get('Name') or ''}".lower()
+    if "docker desktop" in named or "docker-desktop" in named:
+        return ["the daemon is Docker Desktop's, which never runs knight-net's work (decision 0020, as amended)"]
+    problems = []
+    if not daemons.rootless_from_info(info):
+        problems.append("the daemon is not rootless; knight-net's daemon runs rootless (decision 0007)")
+    if str(info.get("CgroupVersion")) != "2":
+        problems.append(f"the daemon reports cgroup version {info.get('CgroupVersion')}, not 2, so the tool's limits may not hold")
+    if (info.get("LoggingDriver") or "") != "none":
+        problems.append(f"container logs are on ({info.get('LoggingDriver')}); every container must run with logs off")
+    runtimes = info.get("Runtimes")
+    if not isinstance(runtimes, dict):
+        problems.append("the daemon reports no runtime table")
+    elif any(n == "runsc" or (isinstance(e, dict) and "runsc" in str(e.get("path") or "")) for n, e in runtimes.items()):
+        problems.append("runsc is registered; knight-net registers no runsc (decision 0020, as amended)")
+    return problems
+
+
+NET_START = "vm/knight-net.sh start"
+
+
+def _net_vm_problems() -> list[str]:
+    """knight-net's confinement, in doctor's order: the instance, its config, its host agent and profile, the ssh
+    master, the listeners, the logs, the guest, its neighbours and FileVault. Each reader that cannot look is named
+    as a problem, and the readers after it still run, so one list names every failure."""
+    try:
+        inst = instance(NET)
+    except ConfineError as exc:
+        return [str(exc)]
+    if inst is None:
+        return ["knight-net is not created; vm/knight-net.sh create, build, then start"]
+    problems = config_problems(inst, NET)
+    if inst.get("status") != "Running":
+        return [*problems, f"knight-net is {str(inst.get('status', 'unknown')).lower()}, not running; {NET_START} runs it confined"]
+    try:
+        problems += host_agent_problems(inst, NET)
+    except ConfineError as exc:
+        problems.append(str(exc))
+    try:
+        profile = host_agent_profile(inst)
+    except ConfineError as exc:
+        problems.append(str(exc))
+    else:
+        if profile != "run":
+            why = {"none": "its host agent is not sandboxed, so the guest can reach the host and the internet",
+                   "build": f"it runs under the build profile, which allows the internet; restart it with {NET_START}"}
+            problems.append(why.get(profile, "the host agent's sandbox profile cannot be identified"))
+    for reader in (profile_problems, master_problems, listener_problems, log_problems):
+        try:
+            problems += reader(inst)
+        except ConfineError as exc:
+            problems.append(str(exc))
+    if not guest_alive(inst):
+        problems.append("limactl says knight-net runs but the guest does not answer; vm/knight-net.sh stop, then start")
+    try:
+        if docker_desktop_vm_running():
+            problems.append("Docker Desktop's VM runs beside knight-net; quit it (both do not fit in memory)")
+    except ConfineError as exc:
+        problems.append(str(exc))
+    try:
+        if host_agent_running(NAME):
+            problems.append("knight-re's host agent runs beside knight-net; vm/knight-re.sh stop (both do not fit in memory)")
+    except ConfineError as exc:
+        problems.append(str(exc))
+    if filevault_on() is not True:
+        problems.append("FileVault is not on; knight-net's calls need it")
+    return problems
+
+
+def net_problems() -> list[str]:
+    """Every reason knight-net cannot run a call now, empty only when every reader passes: the confinement doctor's
+    `knight-net` row reads, then its daemon against `net_runtime_problems`. The same list is doctor's two knight-net
+    rows and the check a knight-net call makes before it runs (decision 0020, as amended). Off macOS there is no
+    knight-net, and the one problem says so. It reads and never starts or changes anything.
+    """
+    if sys.platform != "darwin":
+        return ["not macOS"]
+    problems = _net_vm_problems()
+    try:
+        problems += net_runtime_problems(docker_info(NET))
+    except ConfineError as exc:
+        problems.append(str(exc))
+    return problems

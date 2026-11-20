@@ -334,6 +334,10 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
         return out | {"basis": "refused", "why": f"the catalog does not let lane {c['lane']} run {c['tool']} (status {tool.get('status')})"}
     if cls not in FREE_CLASSES + GATED_CLASSES:
         return out | {"basis": "refused", "why": "the catalog gives this candidate no class, so the gate refuses it"}
+    # The gate's daemon rule: exploit class web work runs only on knight-net, which a call reaches only when the
+    # signed scope names it as its web_daemon (decision 0020, as amended), so no signature lets it run under any other.
+    if cls == "exploit" and c["lane"] == "web" and sc.get("web_daemon") != "knight-net":
+        return out | {"basis": "refused", "why": "exploit class web work runs only on knight-net, and the scope does not name knight-net as its web_daemon"}
     if cls == "capture" and not any(_matches(c["target"], s) for s in sc.get("capture") or []):
         return out | {"basis": "refused", "why": "capture needs a segment listed under capture in the scope, and none holds this target"}
     if uncovered:

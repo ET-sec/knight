@@ -533,13 +533,31 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: removed when the demo ends
 - Written by: `src/knight/demo.py` `_copy`, `src/knight/demo.py` `run`
 
+### knight-net-stamps
+
+- Where: `H/knight-net/daemon-<daemon id>.json, one per knight-net daemon a call has used`
+- Holds: the engagement knight-net's daemon serves, and whether it is spent and the first reason it was spent for
+- Cap: run.NET_STAMP_MAX
+- Lifetime: kept: a recreate of knight-net gives a new daemon id and a new stamp, and nothing removes the old one
+- Gap: method 1
+- Written by: `src/knight/run.py` `bind_net_stamp`, `src/knight/run.py` `mark_net_spent`
+
+### knight-net-image-export
+
+- Where: `operator path: the folder knight net images export names, by default knight-net-images beside LIMA_HOME`
+- Holds: one docker save tar of each image knight-net runs, and the manifest vm/knight-net.sh load checks them against
+- Cap: none
+- Lifetime: kept: each export replaces the tars it saves and then the manifest
+- Gap: method 1
+- Written by: `src/knight/images.py` `export_net`
+
 ### read-only-opens
 
 - Where: `not a write: reads a file through os.open flags held in a name, which the check counts as a write`
 - Holds: nothing written; each site only reads
 - Cap: nothing written
 - Lifetime: nothing written
-- Written by: `src/knight/admission.py` `file_problem`, `src/knight/control.py` `_flag_bytes`, `src/knight/deadman.py` `read_state`, `src/knight/eventlog.py` `_cursor`, `src/knight/eventlog.py` `behind`, `src/knight/eventlog.py` `export_chain`, `src/knight/observe.py` `_read_one`, `src/knight/observe.py` `_read_record`, `src/knight/schedjournal.py` `_unpacked`, `src/knight/trust.py` `_read`
+- Written by: `src/knight/admission.py` `file_problem`, `src/knight/control.py` `_flag_bytes`, `src/knight/deadman.py` `read_state`, `src/knight/eventlog.py` `_cursor`, `src/knight/eventlog.py` `behind`, `src/knight/eventlog.py` `export_chain`, `src/knight/observe.py` `_read_one`, `src/knight/observe.py` `_read_record`, `src/knight/run.py` `read_net_stamp`, `src/knight/schedjournal.py` `_unpacked`, `src/knight/trust.py` `_read`
 
 ### not-a-file
 

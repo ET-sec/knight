@@ -8,7 +8,7 @@ DOCKER_HOST, DOCKER_CONTEXT or its config's current context, and a halt, a
 lane stop or a timeout kill would reach whatever daemon that named, not the
 one the call's containers run on (06-build-review).
 
-Two daemons can be named:
+Three daemons can be named:
 
 - The lanes daemon runs the web, scout and osint lanes, their guards, the
   images they are built from and the lab. It is the docker context that
@@ -25,8 +25,17 @@ Two daemons can be named:
   lima-knight-re) is refused, since the lanes, their images and the lab
   never run there, and any Daemon at that socket gets knight-re's
   environment and no image build.
+- knight-net, the VM a web call runs in when its engagement's signed scope
+  names it (decision 0020, as amended), is never configured either: its
+  socket is the one Lima forwards into knight-net's instance folder under the
+  same LIMA_HOME, and it is known by that socket as knight-re is by its own.
+  Any Daemon there gets the same placeholder environment, no image is built
+  there (its images come from `knight net images export` on the lanes daemon
+  and are loaded by vm/knight-net.sh build), and a lanes context that
+  reaches it is refused. A halt and a reconcile sweep it when its socket is
+  there, and drop its guards, since its calls run guards.
 
-`--host` and not `--context`: knight-re's commands carry a DOCKER_CONFIG
+`--host` and not `--context`: knight-re's and knight-net's commands carry a DOCKER_CONFIG
 with one placeholder auth and nothing else (decision 0020 point 4), which
 has no context store, so `--context knight-re` could not resolve there;
 `--host` also beats DOCKER_HOST and DOCKER_CONTEXT, and a socket is
@@ -38,7 +47,7 @@ DOCKER_, BUILDX_, BUILDKIT_ and COMPOSE_ variable but DOCKER_CONFIG, which
 holds the operator's context store and the compose and buildx plugins.
 COMPOSE_PROFILES=injection would otherwise start the lab's hostile services
 on a plain `knight lab up`, and BUILDX_BUILDER would send builds to another
-builder. knight-re's commands run with confine.docker_env() alone.
+builder. knight-re's and knight-net's commands run with confine.docker_env() alone.
 
 `running` is the one `docker ps` a halt, a lane stop and a guard drop read:
 a daemon that does not answer raises instead of listing nothing, and only
@@ -71,6 +80,11 @@ from typing import IO, Any
 from knight import confine, parse, paths
 
 KNIGHT_RE = confine.NAME
+KNIGHT_NET = confine.NET
+# The role of a daemon that is neither VM's: the lanes daemon, or any other one a chain recorded (role).
+LANES = "lanes"
+# The one lane a signed scope may send to knight-net (planned_role).
+WEB = "web"
 # Docker's own rule for a context name (docker/cli, cli/context/store/store.go).
 CONTEXT_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]+")
 KEYS = ("context",)
@@ -161,7 +175,7 @@ class UnconfirmedError(DaemonError):
 class Daemon:
     """One Docker daemon, by the name Knight knows it by and the local socket every command to it names."""
 
-    name: str  # the docker context's name, or "knight-re"
+    name: str  # the docker context's name, "knight-re" or "knight-net"
     host: str  # a unix:// socket, the only endpoint form Knight accepts
 
     def __post_init__(self) -> None:
@@ -177,12 +191,32 @@ class Daemon:
         """Whether this is knight-re's daemon, by its name or by its socket, asked each time since the socket comes and goes."""
         return self.name == KNIGHT_RE or is_knight_re(self.host)
 
+    @property
+    def on_knight_net(self) -> bool:
+        """Whether this is knight-net's daemon, by its name or by its socket, asked each time as on_knight_re is."""
+        return self.name == KNIGHT_NET or is_knight_net(self.host)
+
     def env(self) -> dict[str, str]:
         """The environment every command to this daemon runs with; the shell's Docker variables never reach one."""
-        if self.on_knight_re:
+        if self.on_knight_re or self.on_knight_net:
             # Keyed on the socket too: a daemon VM root controls never gets the operator's DOCKER_CONFIG, whatever named it.
             return confine.docker_env()
         return lanes_env()
+
+
+def role(daemon: Daemon) -> str:
+    """Which of Knight's three daemons `daemon` is: "knight-net", "knight-re" or "lanes".
+
+    By socket first, so a daemon at a VM's socket is that VM's whatever named it, then by name. Every daemon that is
+    neither VM's reads "lanes", the lanes daemon or any other one a chain recorded.
+    """
+    if is_knight_net(daemon.host):
+        return KNIGHT_NET
+    if is_knight_re(daemon.host):
+        return KNIGHT_RE
+    if daemon.name in (KNIGHT_NET, KNIGHT_RE):
+        return daemon.name
+    return LANES
 
 
 def docker() -> str:
@@ -253,6 +287,9 @@ def lanes(path: Path | None = None) -> Daemon:
         found = _inspect(name, lanes_env(), f"cannot read docker context {name!r} named in {path}")
     if found.on_knight_re:
         raise DaemonError(f"docker context {found.name!r} reaches knight-re's daemon at {found.host}; the lanes, their images and the lab never run on knight-re (decision 0020), so name the lanes daemon's context in [docker] context in {path}")
+    if found.on_knight_net:
+        # knight-net is reached only through knight_net(), by the call routing and knight lab up --net, never as the lanes daemon.
+        raise DaemonError(f"docker context {found.name!r} reaches knight-net's daemon at {found.host}; the lanes, their images and the lab never run on knight-net through a lanes context (decision 0020, as amended), so name the lanes daemon's context in [docker] context in {path}")
     return found
 
 
@@ -326,7 +363,8 @@ def runtime_refusal(ident: dict[str, Any], isolation: object) -> str | None:
     """Why the daemon `ident` describes (Backend.identity) cannot run a call of class `isolation`, or None when it can.
 
     runc needs no runtime entry. vm is unavailable: no backend runs one yet. gvisor needs a runsc runtime registered
-    on a rootful daemon, since runsc does not run under a rootless one (gVisor issue 12575). On knight-re's daemon,
+    on a rootful daemon, since runsc does not run under a rootless one (gVisor issue 12575), and is refused on knight-net,
+    known by its name or its socket, whatever it registers: knight-net registers no runsc. On knight-re's daemon,
     known by its name or its socket, the entry must be exactly the one knight-re provisions (confine.RUNSC): VM root
     can rewrite its daemon.json, and a denylist passes what it does not name. On any other daemon the entry's path must
     name a runsc binary and its arguments must hold no flag RUNSC_UNSAFE names, no host network and no TESTONLY flag.
@@ -339,6 +377,9 @@ def runtime_refusal(ident: dict[str, Any], isolation: object) -> str | None:
     if isolation != "gvisor":
         return f"isolation class {isolation!r} is not one Knight knows a runtime for"
     name, host = ident.get("name"), ident.get("host")
+    if name == KNIGHT_NET or (isinstance(host, str) and is_knight_net(host)):
+        # A runsc entry knight-net reports is drift or the guest's word: none is provisioned there.
+        return f"{GVISOR_UNAVAILABLE}: knight-net registers no runsc (decision 0020, as amended)"
     where = f"the Docker daemon {name} at {host}"
     runtimes = ident.get("runtimes")
     entry = runtimes.get("runsc") if isinstance(runtimes, dict) else None
@@ -668,9 +709,14 @@ def knight_re_socket() -> Path:
 
 def is_knight_re(host: str) -> bool:
     """Whether `host` is knight-re's socket however it is spelt: the same file when both exist, else the same resolved path."""
+    return _is_socket(host, knight_re_socket())
+
+
+def _is_socket(host: str, sock: Path) -> bool:
+    """Whether `host` is the socket `sock` however it is spelt: the same file when both exist, else the same resolved path."""
     if not host.startswith("unix://"):
         return False
-    path, sock = host.removeprefix("unix://"), knight_re_socket()
+    path = host.removeprefix("unix://")
     try:
         if os.path.samefile(path, sock):
             return True
@@ -684,3 +730,43 @@ def knight_re() -> Daemon | None:
     """knight-re's daemon, at the socket Lima forwards into its instance folder, or None when that socket is not there."""
     sock = knight_re_socket()
     return Daemon(KNIGHT_RE, f"unix://{sock}") if sock.exists() else None
+
+
+def knight_net_socket() -> Path:
+    """Where Lima forwards knight-net's docker socket, under the same LIMA_HOME as knight-re's."""
+    return confine.lima_home() / KNIGHT_NET / "sock" / "docker.sock"
+
+
+def is_knight_net(host: str) -> bool:
+    """Whether `host` is knight-net's socket however it is spelt, read as is_knight_re reads knight-re's."""
+    return _is_socket(host, knight_net_socket())
+
+
+def knight_net() -> Daemon | None:
+    """knight-net's daemon, at the socket Lima forwards into its instance folder, or None when that socket is not there."""
+    sock = knight_net_socket()
+    return Daemon(KNIGHT_NET, f"unix://{sock}") if sock.exists() else None
+
+
+def planned_role(lane: str, scope: dict[str, Any]) -> str:
+    """The daemon a call of `lane` runs on under the signed `scope`: "knight-net" or "lanes", read with no Docker command.
+
+    A web call runs on knight-net when the scope names it as `web_daemon` (decision 0020, as amended); every other
+    call, and every call of a scope with no `web_daemon`, runs on the lanes daemon. The gate's first ask needs this
+    before any daemon is reached, so it comes from the signed scope and the lane alone.
+    """
+    return KNIGHT_NET if lane == WEB and scope.get("web_daemon") == KNIGHT_NET else LANES
+
+
+def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
+    """The daemon a call of `lane` under the signed `scope` runs on, resolved to its socket now.
+
+    knight-net's when planned_role names it, refused when its socket is not there: a web call of a knight-net
+    engagement never falls back to the lanes daemon. The lanes daemon otherwise.
+    """
+    if planned_role(lane, scope) == KNIGHT_NET:
+        found = knight_net()
+        if found is None:
+            raise DaemonError(f"knight-net is not running: its socket {knight_net_socket()} is not there; vm/knight-net.sh start")
+        return found
+    return lanes()

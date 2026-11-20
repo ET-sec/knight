@@ -491,6 +491,143 @@ def test_a_sweep_reaches_knight_res_socket_as_knight_re_whatever_named_it_first(
     assert [d.name for d in seen if d.host == host] == ["knight-re"]
 
 
+# --- knight-net, a third daemon known by its socket ----------------------
+# Each test below failed before the change: no knight-net name existed in daemons.py.
+
+
+@pytest.fixture
+def net_socket(monkeypatch, tmp_path):
+    """knight-net's forwarded socket under a LIMA_HOME of the test's own, and a second spelling of the same path."""
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    (tmp_path / "alias").symlink_to(tmp_path / "vms")
+    return sock, tmp_path / "alias" / "knight-net" / "sock" / "docker.sock"
+
+
+def test_a_daemon_at_knight_nets_socket_is_knight_net_whatever_its_name(net_socket, monkeypatch):
+    # A daemon VM root controls is known by where it is, so one at knight-net's socket under any name gets knight-net's
+    # environment and role; only knight-net's name or socket makes one, and neither makes it knight-re.
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    for sock in net_socket:
+        other = daemons.Daemon("lima-knight-net", f"unix://{sock}")
+        assert other.on_knight_net and not other.on_knight_re
+        assert other.env() == confine.docker_env() and daemons.role(other) == "knight-net"
+    named = daemons.Daemon("knight-net", "unix:///run/knight-test/elsewhere.sock")
+    assert named.on_knight_net and named.env() == confine.docker_env() and daemons.role(named) == "knight-net"
+    lanes = daemons.Daemon("desktop-linux", "unix:///run/knight-test/desktop.sock")
+    assert not lanes.on_knight_net and daemons.role(lanes) == "lanes" and lanes.env() == daemons.lanes_env()
+    assert daemons.role(daemons.Daemon("knight-re", "unix:///x/knight-re/sock/docker.sock")) == "knight-re"
+
+
+def test_the_role_of_a_daemon_at_knight_res_socket_is_knight_re_whatever_its_name(monkeypatch, tmp_path):
+    # Named apart from main's test above: under one name this definition replaced that one, which then never ran.
+    # With the return in daemons.py deleted: the test above named knight-re's
+    # daemon by its name alone, so a daemon at knight-re's socket under another name read as the lanes daemon unseen.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    sock = tmp_path / "vms" / "knight-re" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    (tmp_path / "alias").symlink_to(tmp_path / "vms")
+    for where in (sock, tmp_path / "alias" / "knight-re" / "sock" / "docker.sock"):
+        for name in ("lima-knight-re", "desktop-linux", "lanes"):
+            assert daemons.role(daemons.Daemon(name, f"unix://{where}")) == "knight-re"
+
+
+def test_a_unit_test_reaches_no_knight_net_unless_it_asks_for_real_knight_net(net_socket):
+    # Failed before its change: tests/conftest.py held knight-re to None for every unit test but left
+    # daemons.knight_net real, so a unit test that found knight-net's socket under LIMA_HOME, as the owner's Mac has it
+    # while knight-net runs, got the real Daemon there and could send it docker commands.
+    assert daemons.knight_net() is None
+
+
+def test_knight_net_is_reached_with_the_placeholder_config(monkeypatch, tmp_path, real_knight_net):
+    # Decision 0020 point 4 holds for knight-net too: its daemon is whatever VM root makes it, so every docker command
+    # to it carries one placeholder auth and no Docker variable, at the socket Lima forwards under LIMA_HOME.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path))
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent.sock")
+    assert daemons.knight_net() is None
+    sock = tmp_path / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    net = daemons.knight_net()
+    assert net == daemons.Daemon("knight-net", f"unix://{sock}") and daemons.knight_net_socket() == sock
+    assert net.env() == confine.docker_env()
+    assert set(net.env()) == {"PATH", "HOME", "DOCKER_CONFIG"}
+    assert daemons.is_knight_net(net.host) and not daemons.is_knight_re(net.host)
+
+
+@pytest.mark.parametrize("spelling", ["same", "alias"])
+@pytest.mark.parametrize("named", [True, False])
+def test_a_lanes_context_that_reaches_knight_nets_socket_is_refused(operator, net_socket, spelling, named):
+    # A context such as lima-knight-net, current or named in knight.toml, would make knight-net the lanes daemon: every
+    # lanes call, image build and lab command would reach the daemon VM root controls through a path no gate rule reads.
+    sock = net_socket[0] if spelling == "same" else net_socket[1]
+    operator('[docker]\ncontext = "lima-knight-net"\n' if named else None, Inspect("lima-knight-net", f"unix://{sock}"))
+    with pytest.raises(daemons.DaemonError, match=r"^docker context 'lima-knight-net' reaches knight-net's daemon at unix://.*docker\.sock; the lanes, their images and the lab never run on knight-net through a lanes context \(decision 0020, as amended\), so name the lanes daemon's context in \[docker\] context in .*knight\.toml$"):
+        daemons.lanes()
+
+
+@pytest.mark.parametrize("by", ["socket", "name"])
+def test_gvisor_on_knight_net_is_refused(net_socket, by):
+    # knight-net registers no runsc (decision 0020, as amended): a runsc entry it reports is drift or a guest's word, so
+    # even knight-re's exact entry on a rootful daemon is refused there.
+    where = {"host": f"unix://{net_socket[1]}", "name": "lima-knight-net"} if by == "socket" else {"host": HOST, "name": "knight-net"}
+    why = "isolation gvisor unavailable: knight-net registers no runsc (decision 0020, as amended)"
+    assert daemons.runtime_refusal(ident(RUNSC_ENTRY, rootless=False, **where), "gvisor") == why
+    assert daemons.runtime_refusal(ident(None, rootless=True, **where), "gvisor") == why
+    assert daemons.runtime_refusal(ident(None, rootless=True, **where), "runc") is None
+
+
+def test_a_sweep_reaches_knight_net_and_drops_its_guards(net_socket, monkeypatch, real_sweep, real_knight_net):
+    # knight-net's calls run guards, so a halt drops them and kills the call's containers there, as it does on the
+    # lanes daemon; only knight-re, which runs no guard, is skipped for the drop. knight_net() wins its socket.
+    host = f"unix://{net_socket[0]}"
+    desktop = fakebackend.FakeBackend(daemon=daemons.Daemon("desktop-linux", "unix:///knight-test/desktop.sock"), daemon_id="desktop-1")
+    net = fakebackend.FakeBackend(daemon=daemons.Daemon("knight-net", host), daemon_id="net-1")
+    fakebackend.install(monkeypatch, desktop, net)
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: desktop.daemon)
+    guard_box, tool_box = net.place("lab-001", "web", role="guard"), net.place("lab-001", "web")
+    rows = {r["host"]: r for r in audit.sweep("lab-001", entries=[])}
+    assert rows[host]["name"] == "knight-net" and rows[host]["reached"] is True and rows[host]["id"] == "net-1"
+    assert rows[host]["guards_dropped"] == [guard_box.id] and guard_box.dropped
+    assert sorted(rows[host]["killed"]) == sorted([guard_box.id, tool_box.id])
+
+
+def test_planned_role_reads_the_signed_scope_alone_and_only_a_web_call_goes_to_knight_net(monkeypatch):
+    # The gate's first ask needs the daemon before any Docker command runs, so the role comes from the signed scope and
+    # the lane alone. An absent web_daemon reads lanes, and no lane but web ever reads knight-net.
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: pytest.fail("planned_role asked for the lanes daemon"))
+    net, plain = {"engagement": "lab-001", "web_daemon": "knight-net"}, {"engagement": "lab-001"}
+    assert daemons.planned_role("web", net) == "knight-net"
+    for lane in ("scout", "osint", "infra", "identity", "artifact"):
+        assert daemons.planned_role(lane, net) == "lanes"
+    for lane in ("web", "scout"):
+        assert daemons.planned_role(lane, plain) == "lanes"
+        assert daemons.planned_role(lane, {**plain, "web_daemon": "lanes"}) == "lanes"
+
+
+def test_for_call_gives_knight_net_for_a_web_call_under_its_scope_and_lanes_for_every_other(net_socket, monkeypatch, real_knight_net):
+    lanes = daemons.Daemon("desktop-linux", "unix:///knight-test/desktop.sock")
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: lanes)
+    net = {"engagement": "lab-001", "web_daemon": "knight-net"}
+    assert daemons.for_call("web", net) == daemons.Daemon("knight-net", f"unix://{net_socket[0]}")
+    assert daemons.for_call("scout", net) == lanes
+    assert daemons.for_call("web", {"engagement": "lab-001"}) == lanes
+
+
+def test_for_call_refuses_a_knight_net_scope_when_knight_nets_socket_is_not_there(monkeypatch, tmp_path, real_knight_net):
+    # Never the lanes daemon in its place: a web call of a knight-net engagement runs on knight-net or not at all.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: pytest.fail("a knight-net call fell back to the lanes daemon"))
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    with pytest.raises(daemons.DaemonError) as refused:
+        daemons.for_call("web", {"engagement": "lab-001", "web_daemon": "knight-net"})
+    assert str(refused.value) == f"knight-net is not running: its socket {sock} is not there; vm/knight-net.sh start"
+
+
 def test_created_lists_with_all_and_a_status_filter(monkeypatch):
     # Slice 1.6: a halt listed containers with docker ps -q alone, which leaves out one docker run has made and not
     # yet started. daemons.created asks with -a and status=created, on the daemon's own socket, within PS_SECONDS,

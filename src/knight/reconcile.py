@@ -364,7 +364,7 @@ def _orphans(engagement: str, report: Report) -> None:
 
 
 def _daemons(entries: list[dict[str, Any]], report: Report) -> list[daemons.Daemon]:
-    """The lanes daemon, knight-re when its socket is there, and every daemon a start in the chain recorded, by socket."""
+    """The lanes daemon, knight-re and knight-net each when its socket is there, and every daemon a start recorded, by socket."""
     found: dict[str, daemons.Daemon] = {}
     try:
         lanes = daemons.lanes()
@@ -377,6 +377,12 @@ def _daemons(entries: list[dict[str, Any]], report: Report) -> list[daemons.Daem
         knight_re = None
     if knight_re is not None:
         found[knight_re.host] = knight_re
+    try:
+        knight_net = daemons.knight_net()
+    except OSError:
+        knight_net = None
+    if knight_net is not None:
+        found[knight_net.host] = knight_net
     for e in entries:
         recorded = e["data"].get("daemon") if e.get("kind") == audit.CALL_STARTED and isinstance(e.get("data"), dict) else None
         if isinstance(recorded, dict) and isinstance(recorded.get("name"), str) and isinstance(recorded.get("host"), str):

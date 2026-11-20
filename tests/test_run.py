@@ -118,6 +118,7 @@ def daemon_state(code):
     if code == 125:
         return 1, b""
     return 0, dockerinfo.state(code)
+
 # The address FakeDocker gives a guard on knight-egress, apart from the one it gives on knight-lab.
 EGRESS_SOURCE = {4: "172.19.0.250", 6: "fd00:db8:1::250"}
 
@@ -722,6 +723,21 @@ def test_a_callers_embedded_field_never_reaches_the_record(verified, home, docke
     assert dry.status == "dry_run" and not forged.keys() & dry.call.keys()
 
 
+def test_a_callers_daemon_never_reaches_the_record(verified, home, docker, monkeypatch):
+    # The daemon is the harness's to name: the gate's ask names the one the signed scope plans, and the stored call and
+    # its record keep no caller's claim about where the call ran.
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
+    result = run.execute(dict(SCAN, daemon="knight-net"), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["recorded"]
+    (seen,) = asked
+    assert seen["daemon"] == daemons.planned_role(SCAN["lane"], verified[0])
+    assert "daemon" not in result.call
+    assert "daemon" not in sealed.body(result.record)["call"]
+    dry = run.execute(dict(SCAN, daemon="knight-net"), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run" and "daemon" not in dry.call
+
+
 def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, tmp_path, monkeypatch):
     # Slice 3.3: the gate judges the class the profile names against the catalog minimum, so both asks, before and
     # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
@@ -735,17 +751,22 @@ def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, t
     asked = []
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(True, []))
     # The run loop refuses a gvisor call on a guarded spec before the name lookup; with the class rule and
-    # the runtime judge both answering None the call goes on, so both asks are seen, and the class reaches the tool's spec.
+    # the runtime judge both answering None the call goes on, so both asks are seen, and the class reaches the tool's
+    # spec, where the backend's runtime judge reads it.
+    judged = []
     monkeypatch.setattr(container, "class_refusal", lambda isolation, mode: None)
-    monkeypatch.setattr(daemons, "runtime_refusal", lambda ident, isolation: None)
+    monkeypatch.setattr(daemons, "runtime_refusal", lambda ident, isolation: judged.append(isolation))
     result = run.execute(dict(SCAN, isolation="vm"), verified[0], verified[2])
     assert len(asked) == 2 and "resolved_address" in asked[1], asked
     assert [seen["isolation"] for seen in asked] == ["gvisor", "gvisor"]
+    assert "gvisor" in judged
     assert "isolation" not in result.call
     assert "isolation" not in sealed.body(result.record)["call"]
-    resolve_cmd, tool_cmd = docker.calls
-    assert dockerargv.args(tool_cmd).count("--runtime") == 1 and tool_cmd[tool_cmd.index("--runtime") + 1] == "runsc"
+    # Even with the class rule stood in by None, a gVisor tool never runs behind a guard (decision 0020, as amended): the
+    # backend refuses the guarded tool before its docker run, so it never runs under runc in its place.
+    (resolve_cmd,) = docker.calls
     assert "--runtime" not in resolve_cmd
+    assert result.reasons == [container.UNGUARDED_GVISOR], result.reasons
 
 
 def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, docker, monkeypatch):
@@ -1650,6 +1671,29 @@ def test_run_calls_dry_run_prints_a_refused_calls_reasons_without_echoing_the_fi
     assert all(f"  {line}\n" in block for line in reasons)
     assert out.endswith("dry run: 2 calls, 1 allowed, 1 refused; nothing ran and nothing was written\n")
     assert marker not in out
+    assert audit.entries("lab-001") == [] and docker.calls == []
+
+
+@needs_opa
+def test_run_calls_dry_run_under_a_knight_net_scope_asks_the_gate_with_the_planned_daemon(net_scope, home, docker, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: the dry run asked the gate with no daemon, so under a scope
+    # naming knight-net as the web daemon a ZAP baseline call read refuse ("the harness reports daemon unnamed") and the
+    # dry run exited 2, where the run loop's first ask names the planned daemon and allows it. The dry run now asks as
+    # the run loop does: knight-net for the web call, the lanes daemon for the scout call.
+    from knight import gate
+
+    real_ask, named = gate.ask, []
+    monkeypatch.setattr(gate, "ask", lambda call, s, **k: named.append(call.get("daemon")) or real_ask(call, s, **k))
+    path = tmp_path / "calls.jsonl"
+    path.write_text("".join(json.dumps(c) + "\n" for c in (ZAP_SCAN, SCAN)))
+    assert cli.main(["run", "--scope", str(tmp_path / "net.yaml"), "--pub", str(net_scope[1]), "--calls", str(path), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert _dry_block(out, 0).startswith("web/zap/baseline on juice-shop.lab.test\n")
+    assert "  gate, before the name lookup: allow\n" in _dry_block(out, 0)
+    assert "  gate, before the name lookup: allow\n" in _dry_block(out, 1)
+    assert "daemon unnamed" not in out
+    assert out.endswith("dry run: 2 calls, 2 allowed, 0 refused; nothing ran and nothing was written\n")
+    assert named == ["knight-net", "lanes"]
     assert audit.entries("lab-001") == [] and docker.calls == []
 
 
@@ -4750,7 +4794,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
             return []
 
     box = Recorder()
-    monkeypatch.setattr(container, "backend", lambda: box)
+    monkeypatch.setattr(container, "backend", lambda daemon=None: box)
     fakebackend.installed(tag="img-{folder}")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -4783,7 +4827,8 @@ def test_a_kill_at_the_timeout_goes_to_the_daemon_the_tool_ran_on(verified, home
     # call's backend is built on a daemon that is not the lanes daemon, so a kill or a guard sent to daemons.lanes()
     # would show here (on the lanes daemon both sent the same argv).
     other = daemons.Daemon("other", "unix:///knight-test/other.sock")
-    monkeypatch.setattr(run.container, "backend", lambda daemon=None: run.container.Docker(daemon or other))
+    # The run loop names the lanes daemon it picked (daemons.for_call); that one, or none, is the other daemon here.
+    monkeypatch.setattr(run.container, "backend", lambda daemon=None: run.container.Docker(other if daemon in (None, daemons.lanes()) else daemon))
     seen, start, stop = [], run.guard.start, run.guard.stop
     monkeypatch.setattr(run.guard, "start", lambda *a, daemon, **k: seen.append(("start", daemon)) or start(*a, daemon=daemon, **k))
     monkeypatch.setattr(run.guard, "stop", lambda name, *, daemon: seen.append(("stop", daemon)) or stop(name, daemon=daemon))
@@ -5153,7 +5198,9 @@ def _isolated_naabu(monkeypatch, isolation):
     monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "naabu" else real_read(lane, tool, root, catalog_profile))
 
 
-GUARDED_GVISOR = "isolation gvisor runs only in mode 'none', with no network: the egress guard's rules fail under runsc, so a 'guarded' spec is refused"
+GUARDED_GVISOR = ("isolation gvisor runs only in mode 'none', with no network: a guard's rules live in the network namespace, and a gVisor"
+                  " tool's frames and loopback never pass through it, so a gVisor tool behind a guard would be an unguarded tool;"
+                  " a 'guarded' spec is refused (decision 0020, as amended)")
 VM_UNAVAILABLE = "isolation vm unavailable: Knight runs no virtual machine backend yet, so a call that needs one is refused and never run under a weaker class"
 
 
@@ -7990,7 +8037,8 @@ def test_an_answer_inside_the_egress_network_of_the_calls_own_daemon_is_refused_
     # knight-egress subnet read there holds the zone's answer, the bridge's gateway on the Docker host.
     pinned = daemons.Daemon("pinned", "unix:///knight-test/pinned.sock")
     real = container.backend
-    monkeypatch.setattr(container, "backend", lambda daemon=None: real(daemon or pinned))
+    # The run loop names the lanes daemon it picked (daemons.for_call); that one, or none, is the pinned daemon here.
+    monkeypatch.setattr(container, "backend", lambda daemon=None: real(pinned if daemon in (None, daemons.lanes()) else daemon))
     read = []
     monkeypatch.setattr(container.Docker, "egress_subnets", lambda self: read.append(self.daemon) or [run.ipaddress.ip_network("172.19.0.0/16")])
     result = run.execute(dict(OFF_LAB), off_lab_scope("172.16.0.0/12"), Path("unused.pub"), prover=world_of("172.19.0.1").prover())
@@ -9105,6 +9153,1717 @@ def test_an_empty_input_member_no_control_header_can_carry_never_starts_the_tool
     assert result.reasons == [f"the input members cannot go to the in-image wrapper: inputs: input wordlist is 0 bytes, outside 1..{wire.MAX_INPUT}"]
     assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
     assert fake.runs == [] and fake.events == []
+
+
+# --- A signed scope routes its engagement's web calls to knight-net ------------------------------
+# Each test below failed before the change: every call took the lanes daemon, whatever the scope named.
+
+
+@pytest.fixture
+def net_scope(tmp_path):
+    """The lab scope with web_daemon knight-net, signed and verified: (verified scope, public key)."""
+    path = tmp_path / "net.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["web_daemon"] = "knight-net"
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "net.key", tmp_path / "net.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+def _two_daemons(monkeypatch, tmp_path, net_up=True):
+    """The lanes daemon's fake and knight-net's, at its socket under a LIMA_HOME of the test's own, each answering ZAP and nmap.
+    The real daemons.knight_net finds that socket; tests/conftest.py holds it to None in every other unit test."""
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    monkeypatch.setattr(daemons, "knight_net", conftest.REAL_KNIGHT_NET)
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    if net_up:
+        sock.parent.mkdir(parents=True)
+        sock.touch()
+    names = {"juice-shop.lab.test": "172.18.0.2"}
+    lanes = fakebackend.FakeBackend(names=names)
+    net = fakebackend.FakeBackend(names=names, daemon=daemons.Daemon("knight-net", f"unix://{sock}"), daemon_id="net-1")
+    fakebackend.install(monkeypatch, lanes, net)
+    for fake in (lanes, net):
+        fake.answers = {"zap.baseline": lambda r: ZAP_JUICE_SHOP.read_bytes(), "nmap.service_scan": lambda r: NMAP_XML}
+    return lanes, net, sock
+
+
+@needs_opa
+def test_a_web_call_under_a_knight_net_scope_runs_on_knight_net_and_a_scout_call_stays_on_lanes(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    # knight-net's rows pass, so the call gets its basis and runs.
+    _net_rows(monkeypatch)
+    web = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert web.status == "done", web.reasons
+    record = json.loads(sealed.text(web.record))
+    assert record["daemon"]["host"] == f"unix://{sock}" and record["daemon"]["id"] == "net-1"
+    assert [r.profile_id for r in net.tools] == ["zap.baseline"] and lanes.runs == []
+    scout = run.execute(dict(SCAN), *net_scope)
+    assert scout.status == "done", scout.reasons
+    record = json.loads(sealed.text(scout.record))
+    assert record["daemon"]["host"] == lanes.daemon.host and record["daemon"]["id"] == "test-daemon"
+    assert [r.profile_id for r in lanes.tools] == ["nmap.service_scan"] and len(net.tools) == 1
+    entries = {e["data"]["run_id"]: e["data"] for e in audit.read("lab-001") if e["kind"] == "call"}
+    assert entries["z1"]["daemon"]["host"] == f"unix://{sock}" and entries["r1"]["daemon"]["host"] == lanes.daemon.host
+
+
+@needs_opa
+def test_a_knight_net_scope_with_no_knight_net_socket_refuses_the_call_before_any_claim(net_scope, home, tmp_path, monkeypatch):
+    # Never the lanes daemon in knight-net's place: the call is refused as Knight's own, so no run credential counts it.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path, net_up=False)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "refused"
+    assert result.reasons == [f"knight-net is not running: its socket {sock} is not there; vm/knight-net.sh start"]
+    assert result.failure_class == failure.INFRA_TRANSIENT
+    assert lanes.runs == lanes.events == net.runs == net.events == []
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "call_started" not in kinds and kinds.count("call") == 1
+
+
+# --- A call on knight-net carries its isolation basis, or is refused before any claim -------------
+# Each test below failed before the change, except the two marked as pins: no call carried a basis, and nothing refused
+# a call on knight-net's daemon for a failed row, a Docker Desktop daemon, a host with no knight-net or a target off the lab.
+
+ROW_HOST_AGENT = "it runs under the build profile, which allows the internet; restart it with vm/knight-net.sh start"
+ROW_FILEVAULT = "FileVault is not on; knight-net's calls need it"
+ROWS_FAILED = "knight-net's confinement rows failed inside this call, so no call runs on it (decision 0020, as amended)"
+NET_DESKTOP = "Docker Desktop's daemon never runs knight-net's work (decision 0020, as amended)"
+NET_OFF_MACOS = "knight-net runs only on macOS in this version; this host has no knight-net"
+NET_OFF_LAB = "knight-net has no route off the lab before M3b pull request 13"
+
+
+def _net_rows(monkeypatch, macos=True, problems=()):
+    """Stand in for the platform and for confine.net_problems, so no test reads limactl or this machine's VMs. The list
+    it returns gets one entry each time the rows are read."""
+    from knight import confine
+
+    asked: list[bool] = []
+    monkeypatch.setattr(run, "on_macos", lambda: macos, raising=False)
+    monkeypatch.setattr(confine, "net_problems", lambda: asked.append(True) or list(problems))
+    return asked
+
+
+def _ci_marker(monkeypatch, tmp_path, state):
+    """The CI runner marker at a path of the test's own: absent, a file the user owns, or one a stand-in calls root's."""
+    from knight import anchor, ci
+
+    path = tmp_path / "etc-knight" / ci.CI_MARKER
+    if state != "absent":
+        path.parent.mkdir()
+        path.write_text("0" * 64)
+    monkeypatch.setattr(ci, "marker_path", lambda: path)
+    if state == "root":
+        real = anchor.root_owned_problem
+        monkeypatch.setattr(anchor, "root_owned_problem", lambda p, owner=None: None if p == path else real(p, owner))
+    return path
+
+
+def _refused_on_net(result, reasons, cls, net):
+    """A knight-net call refused after its identity and before any claim, start or container, for the whole run."""
+    assert result.status == "refused" and result.reasons == reasons
+    assert result.failure_class == cls and result.run_wide is True
+    assert net.runs == [] and net.events == []
+    record = json.loads(sealed.text(result.record))
+    assert "isolation_basis" not in record and record["daemon"]["id"] == "net-1"
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "call_started" not in kinds and _claims() == []
+    assert "isolation_basis" not in _calls()[-1]
+
+
+@needs_opa
+def test_a_knight_net_call_records_confined_vm_runc_when_every_row_passes(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+    bases = []
+    real = run.rootless_refusal
+    monkeypatch.setattr(run, "rootless_refusal", lambda prof, ident, allow_rootful, **k: bases.append(k.get("basis")) or real(prof, ident, allow_rootful, **k))
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "done", result.reasons
+    # The rows are read once, inside this call, and the rootless rule is told the basis they gave.
+    assert asked == [True] and bases == ["confined_vm_runc"]
+    assert json.loads(sealed.text(result.record))["isolation_basis"] == "confined_vm_runc"
+    (entry,) = _calls()
+    assert entry["isolation_basis"] == "confined_vm_runc" and entry["rootful_override"] is False
+    assert [r.profile_id for r in net.tools] == ["zap.baseline"] and lanes.runs == []
+
+
+@needs_opa
+def test_a_knight_net_call_whose_row_fails_is_refused_before_any_claim_and_names_the_row(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch, problems=[ROW_HOST_AGENT, ROW_FILEVAULT])
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    _refused_on_net(result, [f"{ROWS_FAILED}: {ROW_HOST_AGENT}; {ROW_FILEVAULT}"], failure.INFRA_FATAL, net)
+    assert asked == [True] and _failure(result) == "harness"
+    assert lanes.runs == lanes.events == []
+
+
+@needs_opa
+def test_a_row_that_cannot_be_read_refuses_the_call(net_scope, home, tmp_path, monkeypatch):
+    # Fail closed: a reader that raises gives no basis, and the call is refused in the reader's words.
+    from knight import confine
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+
+    def broken():
+        raise OSError("lsof could not run")
+
+    monkeypatch.setattr(confine, "net_problems", broken)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    _refused_on_net(result, [f"{ROWS_FAILED}: OSError: lsof could not run"], failure.INFRA_FATAL, net)
+
+
+@needs_opa
+@pytest.mark.parametrize("marker", ["absent", "user", "root"])
+def test_off_macos_knight_net_is_a_stand_in_only_beside_the_root_owned_ci_marker(net_scope, home, tmp_path, monkeypatch, marker):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, marker)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    # Off macOS there is no knight-net, so its rows are never read.
+    assert asked == []
+    if marker != "root":
+        _refused_on_net(result, [NET_OFF_MACOS], failure.INFRA_FATAL, net)
+        assert _failure(result) == "harness"
+        return
+    assert result.status == "done", result.reasons
+    assert json.loads(sealed.text(result.record))["isolation_basis"] == "ci_stand_in"
+    (entry,) = _calls()
+    assert entry["isolation_basis"] == "ci_stand_in"
+
+
+@needs_opa
+def test_on_macos_a_ci_marker_never_makes_a_stand_in(net_scope, home, tmp_path, monkeypatch):
+    # On macOS a call on knight-net gets confined_vm_runc or is refused, whatever marker
+    # is there, so a root-owned marker on the owner's Mac never stands in for a failed row.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch, problems=[ROW_FILEVAULT])
+    _ci_marker(monkeypatch, tmp_path, "root")
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    _refused_on_net(result, [f"{ROWS_FAILED}: {ROW_FILEVAULT}"], failure.INFRA_FATAL, net)
+    assert asked == [True]
+
+
+@needs_opa
+@pytest.mark.parametrize("reply", ["desktop", "no desktop key", "desktop None"])
+def test_a_docker_desktop_daemon_behind_knight_nets_socket_is_refused(net_scope, home, tmp_path, monkeypatch, reply):
+    # The daemon's own reply names Docker Desktop, so it is refused before any row is read, even when every row passes.
+    # A reply that does not say the daemon is not Docker Desktop's, with no desktop key or a None
+    # there, is refused the same way (fail closed). A pin: the fake always answered False before, so a check that
+    # refused only a true flag passed every test.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    if reply == "desktop":
+        net.desktop = True
+    elif reply == "desktop None":
+        net.desktop = None
+    else:
+        answer = net.identity
+        monkeypatch.setattr(net, "identity", lambda: {k: v for k, v in answer().items() if k != "desktop"})
+    asked = _net_rows(monkeypatch)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    _refused_on_net(result, [NET_DESKTOP], failure.INFRA_FATAL, net)
+    assert asked == [] and _failure(result) == "harness"
+
+
+@needs_opa
+def test_a_knight_net_call_off_the_lab_is_refused(home, tmp_path, monkeypatch, quiet_host):
+    # A name off the lab under a scope naming knight-net: refused before its lookup, so no resolver is asked.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+    world = world_of("203.0.113.7")
+    result = run.execute(dict(ZAP_SCAN, target=NAME), {**off_lab_scope(), "web_daemon": "knight-net"}, Path("unused.pub"), prover=world.prover())
+    _refused_on_net(result, [NET_OFF_LAB], failure.POLICY, net)
+    assert world.queries() == 0 and asked == []
+
+
+EXPLOIT_PROFILE = profile.Profile(dict(profile.load("scout", "nmap").data, **{"class": "exploit"}))
+NET_IDENT = {"name": "knight-net", "host": "unix:///knight-test/knight-net.sock", "id": "net-1", "rootless": False}
+ROOTFUL_NET = "exploit class work needs a rootless runtime: the Docker daemon knight-net at unix:///knight-test/knight-net.sock is rootful"
+
+
+def test_exploit_class_with_confined_vm_runc_needs_no_rootful_override_on_a_rootful_daemon():
+    # C1: on knight-net, confined_vm_runc lets exploit class work run on a rootful daemon with no override, and no
+    # override is recorded even when the operator gave one.
+    assert run.rootless_refusal(EXPLOIT_PROFILE, NET_IDENT, False, basis="confined_vm_runc") == (None, False)
+    assert run.rootless_refusal(EXPLOIT_PROFILE, NET_IDENT, True, basis="confined_vm_runc") == (None, False)
+    # A stand-in is no confinement: the runner's rootful daemon still needs the operator's override.
+    assert run.rootless_refusal(EXPLOIT_PROFILE, NET_IDENT, False, basis="ci_stand_in") == (ROOTFUL_NET, False)
+    assert run.rootless_refusal(EXPLOIT_PROFILE, NET_IDENT, True, basis="ci_stand_in") == (None, True)
+    assert run.rootless_refusal(EXPLOIT_PROFILE, NET_IDENT, False) == (ROOTFUL_NET, False)
+
+
+@pytest.mark.parametrize("daemon", [("test", dockerinfo.HOST), ("knight-re", "unix:///knight-test/knight-re.sock")])
+@pytest.mark.parametrize("basis", [None, "confined_vm_runc", "ci_stand_in"])
+@pytest.mark.parametrize("allow_rootful", [False, True])
+def test_rootless_refusal_is_unchanged_on_every_other_daemon(daemon, basis, allow_rootful):
+    # A pin: a basis counts only on knight-net's daemon, so on the lanes daemon and on knight-re the answer is the one the
+    # rule gave before the basis existed (the cases of test_only_exploit_and_capture_work_asks_for_rootless).
+    ident = {"name": daemon[0], "host": daemon[1], "id": "test-daemon", "rootless": False}
+    want = (None, True) if allow_rootful else (f"exploit class work needs a rootless runtime: the Docker daemon {daemon[0]} at {daemon[1]} is rootful", False)
+    assert run.rootless_refusal(EXPLOIT_PROFILE, ident, allow_rootful, **({"basis": basis} if basis else {})) == want
+
+
+@needs_opa
+def test_a_lanes_call_carries_no_isolation_basis_and_its_call_entry_keeps_its_shape(verified, home, tmp_path, monkeypatch):
+    # A pin: a call on the lanes daemon reads no knight-net row and writes no basis, so every runner golden holds.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert "isolation_basis" not in json.loads(sealed.text(result.record))
+    (entry,) = _calls()
+    assert set(entry) == {
+        "call_id", "status", "run_id", "lane", "tool", "profile", "target", "resolved_address", "args_sha256", "reasons", "evidence_sha256",
+        "record", "record_sha256", "rootful_override", "plan", "claim_refused", "decoy", "lane_stopped", "run_stopped", "approval_basis",
+        "daemon", "start_entry", "source_address", "attack_ids",
+    }
+    assert asked == [] and net.runs == [] and [r.profile_id for r in lanes.tools] == ["zap.baseline"]
+
+
+# --- One knight-net daemon id serves one engagement, and a spent one serves none ------------------
+# Each test below failed before the change: no stamp bound a knight-net daemon to an engagement, so a second engagement,
+# a call after an unstopped one and a call beside a stamp that cannot be read all ran.
+
+RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
+
+
+def _net_scope_of(tmp_path, engagement):
+    """The lab scope for `engagement` with web_daemon knight-net, signed and verified: (verified scope, public key)."""
+    path = tmp_path / f"net-{engagement}.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["web_daemon"] = "knight-net"
+    doc["scope"]["engagement"] = engagement
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / f"{engagement}.key", tmp_path / f"{engagement}.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+def _stamp(home, daemon_id):
+    """The stamp of knight-net's daemon `daemon_id` in the test's Knight home, as JSON, or None when there is none."""
+    path = home / "knight-net" / f"daemon-{daemon_id.replace(':', '_')}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _refused_by_stamp(result, reason, net, engagement="lab-001"):
+    """A knight-net call refused by its daemon's stamp: policy, for the whole run, before any claim or container, and
+    the refusal's call entry names knight-net's daemon and carries no basis."""
+    assert result.status == "refused" and result.reasons == [reason]
+    assert result.failure_class == failure.POLICY and result.run_wide is True
+    record = json.loads(sealed.text(result.record))
+    assert "isolation_basis" not in record and record["daemon"]["id"] == net.daemon_id
+    entry = [e["data"] for e in audit.read(engagement) if e["kind"] == "call"][-1]
+    assert entry["status"] == "refused" and entry["start_entry"] is None and "isolation_basis" not in entry
+
+
+@needs_opa
+def test_a_second_engagement_on_the_same_knight_net_daemon_is_refused_until_it_is_recreated(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+    first = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert first.status == "done", first.reasons
+    # The first knight-net call of an engagement binds the daemon id to it, owner-only.
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+    path = home / "knight-net" / "daemon-net-1.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # The same engagement's next call on the same daemon runs.
+    again = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
+    assert again.status == "done", again.reasons
+    other_scope = _net_scope_of(tmp_path, "lab-002")
+    ran = len(net.tools)
+    for run_id in ("y1", "y2"):
+        other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id=run_id), *other_scope)
+        _refused_by_stamp(other, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+        assert "call_started" not in [e["kind"] for e in audit.read("lab-002")]
+    # Refused before the rows are read and before any container, and the stamp still names the first engagement.
+    assert asked == [True, True] and len(net.tools) == ran
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+    # A scout call under the knight-net scope stays on the lanes daemon and writes no stamp of its own.
+    scout = run.execute(dict(SCAN, engagement="lab-002"), *other_scope)
+    assert scout.status == "done", scout.reasons
+    assert sorted(p.name for p in (home / "knight-net").iterdir()) == ["daemon-net-1.json"]
+
+
+@needs_opa
+def test_of_two_engagements_racing_to_a_fresh_knight_net_daemon_the_one_that_binds_second_is_refused(home, tmp_path, monkeypatch):
+    # lab-002's call finds no stamp on daemon net-1,
+    # then lab-001 binds it before lab-002's bind runs. lab-002's bind finds the file there, reads lab-001's stamp and is
+    # refused, so it never runs on a daemon another engagement just bound.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+    real = run.net_stamp_refusal
+    seen = []
+    winner = {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+
+    def raced(daemon_id, engagement):
+        seen.append((daemon_id, engagement))
+        if len(seen) > 1:
+            return real(daemon_id, engagement)
+        folder = home / "knight-net"
+        folder.mkdir(mode=0o700, parents=True)
+        (folder / "daemon-net-1.json").write_text(json.dumps(winner))
+        (folder / "daemon-net-1.json").chmod(0o600)
+        return None
+
+    monkeypatch.setattr(run, "net_stamp_refusal", raced)
+    result = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
+    _refused_by_stamp(result, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+    # The first ask let the call through to its rows and its bind; the bind's own read refused it.
+    assert seen == [("net-1", "lab-002"), ("net-1", "lab-002")] and asked == [True]
+    assert _stamp(home, "net-1") == winner
+    assert net.runs == [] and net.events == [] and lanes.runs == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-002")]
+    assert list(_claims_of("lab-002")) == []
+
+
+def _claims_of(engagement):
+    """Every claim the chain of `engagement` holds."""
+    from knight import decision
+
+    return decision.claims(audit.read(engagement))
+
+
+@needs_opa
+def test_an_unstopped_knight_net_call_marks_its_daemon_for_recreate(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+
+    def scan(r):
+        # The tool's guard sticks, so the call may still run on knight-net's daemon.
+        net.remove_fails = RM_STALLED
+        return ZAP_JUICE_SHOP.read_bytes()
+
+    net.answers = {"zap.baseline": scan}
+    first = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert first.status == "done" and _calls()[-1]["unstopped"] is True
+    why = "a call of engagement lab-001 may still run on it"
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": why}
+    # A spent daemon refuses every later call, its own engagement's too, before its rows are read.
+    net.remove_fails = None
+    ran = len(net.tools)
+    later = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
+    _refused_by_stamp(later, f"knight-net's daemon net-1 is marked for recreate: {why}; {RECREATE} before its next call", net)
+    assert asked == [True] and len(net.tools) == ran
+
+
+@needs_opa
+def test_a_failed_row_marks_the_knight_net_daemon_for_recreate(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch, problems=[ROW_FILEVAULT])
+    first = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert first.status == "refused" and first.reasons == [f"{ROWS_FAILED}: {ROW_FILEVAULT}"]
+    why = "its confinement rows failed inside a call of engagement lab-001"
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": why}
+    # The rows pass again, and the daemon stays spent until it is recreated.
+    asked = _net_rows(monkeypatch)
+    later = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
+    _refused_by_stamp(later, f"knight-net's daemon net-1 is marked for recreate: {why}; {RECREATE} before its next call", net)
+    assert asked == [] and net.tools == []
+
+
+@needs_opa
+def test_a_new_daemon_id_after_a_recreate_serves_the_next_engagement(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    assert run.execute(dict(ZAP_SCAN), *net_scope).status == "done"
+    other_scope = _net_scope_of(tmp_path, "lab-002")
+    refused = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *other_scope)
+    assert refused.status == "refused"
+    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, which serves lab-002.
+    net.daemon_id = "net-2"
+    served = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y2"), *other_scope)
+    assert served.status == "done", served.reasons
+    assert _stamp(home, "net-2") == {"daemon_id": "net-2", "engagement": "lab-002", "spent": None}
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+    # And the first engagement, which the old daemon served, is now refused on the new one.
+    back = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
+    _refused_by_stamp(back, f"knight-net's daemon net-2 served engagement lab-002; {RECREATE} before engagement lab-001", net)
+
+
+NOT_A_STAMP ="it does not hold daemon_id, engagement, spent for this daemon, each of its kind"
+
+
+@needs_opa
+@pytest.mark.parametrize("kind", ["not json", "wrong shape", "other daemon", "not owner-only", "a link", "a folder", "too large"])
+def test_a_stamp_that_cannot_be_read_refuses_the_call(net_scope, home, tmp_path, monkeypatch, kind):
+    # Fail closed: a stamp that is there and cannot be read, or does not hold what a stamp holds, refuses the call.
+    # Each planted stamp is owner-only unless its defect is its mode, so each kind reaches its own check
+    # and is refused in that check's words. Failed before its change: every file was written at 0644, so the mode check
+    # refused all four content kinds first and the JSON, shape, daemon id and size checks were never reached.
+    import errno
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    asked = _net_rows(monkeypatch)
+    folder = home / "knight-net"
+    folder.mkdir(parents=True)
+    path = folder / "daemon-net-1.json"
+    good = {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+    why = {
+        "not json": "Expecting",
+        "wrong shape": NOT_A_STAMP,
+        "other daemon": NOT_A_STAMP,
+        "not owner-only": f"it is not owner-only and owned by user {os.geteuid()}",
+        "a link": f"[Errno {errno.ELOOP}] {os.strerror(errno.ELOOP)}",
+        "a folder": "it is not a regular file",
+        "too large": f"it is over {run.NET_STAMP_MAX} bytes",
+    }[kind]
+    if kind == "not json":
+        path.write_text("{")
+    elif kind == "wrong shape":
+        path.write_text(json.dumps({**good, "spent": False}))
+    elif kind == "other daemon":
+        path.write_text(json.dumps({**good, "daemon_id": "net-9"}))
+    elif kind == "not owner-only":
+        path.write_text(json.dumps(good))
+        path.chmod(0o644)
+    elif kind == "a link":
+        (tmp_path / "elsewhere.json").write_text(json.dumps(good))
+        path.symlink_to(tmp_path / "elsewhere.json")
+    elif kind == "a folder":
+        path.mkdir()
+    else:
+        path.write_text(json.dumps({**good, "spent": "x" * 70000}))
+    for planted in (path, tmp_path / "elsewhere.json"):
+        if kind != "not owner-only" and planted.is_file() and not planted.is_symlink():
+            planted.chmod(0o600)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "refused" and len(result.reasons) == 1
+    head =f"knight-net's stamp {path} for daemon net-1 cannot be read, so which engagement it served is unknown: "
+    assert result.reasons[0].startswith(head)
+    assert result.reasons[0].endswith(f"; {RECREATE}")
+    assert result.reasons[0][len(head):].startswith(why), result.reasons[0]
+    assert result.failure_class == failure.POLICY and result.run_wide is True
+    assert asked == [] and net.runs == [] and net.events == [] and _claims() == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+@needs_opa
+def test_a_stamp_that_cannot_be_written_refuses_the_call_as_knights_own(net_scope, home, tmp_path, monkeypatch):
+    # Fail closed: a daemon whose first call cannot bind it to its engagement runs nothing.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    folder = home / "knight-net"
+    folder.mkdir(parents=True)
+    folder.chmod(0o500)
+    try:
+        result = run.execute(dict(ZAP_SCAN), *net_scope)
+    finally:
+        folder.chmod(0o700)
+    assert result.status == "refused" and len(result.reasons) == 1
+    assert result.reasons[0].startswith("knight-net's stamp for daemon net-1 cannot be written, so the daemon cannot be bound to engagement lab-001: ")
+    assert result.failure_class == failure.INFRA_FATAL and result.run_wide is True and _failure(result) == "harness"
+    assert net.runs == [] and net.events == [] and _claims() == [] and list(folder.iterdir()) == []
+
+
+# --- Both gate asks name the daemon the call runs on ---------------------------------------------
+# Failed before the change: neither ask named a daemon, so the gate could not hold web work to knight-net.
+
+
+@needs_opa
+def test_the_gate_sees_the_scope_daemon_at_the_first_ask_and_the_socket_daemon_at_the_second(net_scope, verified, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    asked = []
+    real = run.gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(call.get("daemon", "none")) or real(call, s, **k))
+    # Under a scope naming knight-net a web call plans knight-net and runs on its socket; a scout call plans and runs on
+    # the lanes daemon. A caller's own daemon value never reaches the gate.
+    web = run.execute(dict(ZAP_SCAN, daemon="lanes"), *net_scope)
+    assert web.status == "done", web.reasons
+    scout = run.execute(dict(SCAN, daemon="knight-net"), *net_scope)
+    assert scout.status == "done", scout.reasons
+    assert asked == ["knight-net", "knight-net", "lanes", "lanes"]
+    # The second ask names the daemon the call's identity names by socket, whatever the first ask planned: a web call
+    # of a lanes scope that reached knight-net's socket reads lanes, then knight-net.
+    asked.clear()
+    monkeypatch.setattr(daemons, "for_call", lambda lane, verified_scope: net.daemon)
+    routed = run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2])
+    assert routed.status == "done", routed.reasons
+    assert asked == ["lanes", "knight-net"]
+    assert json.loads(sealed.text(routed.record))["daemon"]["host"] == f"unix://{sock}"
+
+
+# --- run.py knight-net isolation refusals the boundary mutation left uncovered ------
+# Each kills a named run.py mutation survivor; the per-line map is in M3b-pr1/builder/status.md. on_macos had no test
+# of its own (run.on_macos was always stood in by _net_rows), so its sys.platform check, and the sys import it needs,
+# went unexercised; the net-stamp error and mark paths below were reached only on their success side.
+
+
+def test_on_macos_is_true_only_on_darwin(monkeypatch):
+    # run.py:196 (import sys) and run.py:897 (== -> !=, and the return deleted): the first test that reads on_macos.
+    monkeypatch.setattr(run.sys, "platform", "darwin")
+    assert run.on_macos() is True
+    monkeypatch.setattr(run.sys, "platform", "linux")
+    assert run.on_macos() is False
+
+
+def test_read_net_stamp_refuses_a_daemon_id_docker_would_not_give(home, monkeypatch):
+    # run.py:963 (the raise) and run.py:960 (the `where` it is reported with): a daemon id that fails
+    # container.DAEMON_ID is a NetStampError, not read as a path.
+    with pytest.raises(run.NetStampError) as caught:
+        run.read_net_stamp("not a daemon id")
+    assert "for daemon not a daemon id" in str(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["good", "a folder", "too large"])
+def test_read_net_stamp_closes_the_stamps_descriptor_whatever_it_read(home, monkeypatch, kind):
+    # The descriptor read_net_stamp opens is closed after a good stamp, after one that is not a regular file and after
+    # one over NET_STAMP_MAX bytes.
+    import errno
+
+    good = {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+    path = run.net_stamp_path("net-1")
+    path.parent.mkdir(parents=True)
+    if kind == "a folder":
+        path.mkdir()
+    else:
+        path.write_text(json.dumps(good if kind == "good" else {**good, "spent": "x" * 70000}))
+        path.chmod(0o600)
+    opened = []
+    real_open = os.open
+
+    def recording_open(file, flags, *a, **k):
+        fd = real_open(file, flags, *a, **k)
+        if os.fspath(file) == os.fspath(path):
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(run.os, "open", recording_open)
+    if kind == "good":
+        assert run.read_net_stamp("net-1") == good
+    else:
+        with pytest.raises(run.NetStampError, match="it is not a regular file" if kind == "a folder" else f"it is over {run.NET_STAMP_MAX} bytes"):
+            run.read_net_stamp("net-1")
+    assert len(opened) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(opened[0])
+    assert closed.value.errno == errno.EBADF
+
+
+def test_mark_net_spent_writes_a_spent_stamp_when_the_old_one_cannot_be_read(home, monkeypatch):
+    # run.py:1045 (found = None): a stamp that cannot be read is replaced by a spent one, not left unbound.
+    def unreadable(_daemon_id):
+        raise run.NetStampError("the stamp cannot be read")
+
+    monkeypatch.setattr(run, "read_net_stamp", unreadable)
+    assert run.mark_net_spent("net-1", "lab-001", "a reason") is None
+    assert run.net_stamp_path("net-1").exists()
+
+
+def test_mark_net_spent_keeps_the_first_reason_on_an_already_spent_daemon(home, monkeypatch):
+    # run.py:1047 (the early return): a second mark leaves the first reason in place, it does not overwrite it.
+    assert run.bind_net_stamp("net-1", "lab-001") is None
+    assert run.mark_net_spent("net-1", "lab-001", "first reason") is None
+    assert run.mark_net_spent("net-1", "lab-001", "second reason") is None
+    assert _stamp(home, "net-1")["spent"] == "first reason"
+
+
+def test_mark_net_spent_returns_the_reason_when_the_stamp_cannot_be_written(home, monkeypatch):
+    # run.py:1054 (the error return): a write that fails is surfaced as the call's reason, not swallowed as success.
+    def cannot_write(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(run.paths, "replace_private", cannot_write)
+    reason = run.mark_net_spent("net-1", "lab-001", "a reason")
+    assert reason is not None and "could not be marked for recreate" in reason
+
+
+@needs_opa
+def test_an_unstopped_knight_net_call_whose_mark_cannot_be_written_names_it(net_scope, home, tmp_path, monkeypatch):
+    # run.py:599 (result.reasons gains the mark failure): an unstopped knight-net call whose daemon cannot be marked
+    # for recreate carries that failure in its own reasons.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+
+    def scan(_r):
+        net.remove_fails = RM_STALLED  # the tool guard sticks, so the call is unstopped
+        return ZAP_JUICE_SHOP.read_bytes()
+
+    net.answers = {"zap.baseline": scan}
+    could_not_mark = "knight-net's daemon net-1 could not be marked for recreate: boom; recreate it"
+    monkeypatch.setattr(run, "mark_net_spent", lambda *_a, **_k: could_not_mark)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "done" and _calls()[-1]["unstopped"] is True
+    assert could_not_mark in result.reasons
+
+
+@needs_opa
+def test_a_failed_row_whose_recreate_mark_cannot_be_written_names_it(net_scope, home, tmp_path, monkeypatch):
+    # run.py:1933 (reasons gains the mark failure): when a confinement row fails and the daemon cannot be marked for
+    # recreate, the refusal carries both the failed row and the mark failure.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, problems=[ROW_FILEVAULT])
+    could_not_mark = "knight-net's daemon net-1 could not be marked for recreate: boom; recreate it"
+    monkeypatch.setattr(run, "mark_net_spent", lambda *_a, **_k: could_not_mark)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "refused"
+    assert f"{ROWS_FAILED}: {ROW_FILEVAULT}" in result.reasons and could_not_mark in result.reasons
+
+
+# --- An unstopped knight-net call whose spent mark could not be written leaves its daemon taking no call ----
+# Each test below failed before the change, at 472855e5 and at e7920429, and the lines and the case marked as pins held
+# then too: the stamp was the one check, so when its spent mark could not be written the daemon kept taking calls
+# (another target, the same target at two per target, any target after knight reconcile) while the first call's guard
+# may still stand. The refusal now also stands on the engagement's verified audit chain, whose `call` entry carries
+# `unstopped` and the daemon, and which is written whether or not the stamp is.
+
+SECOND_TARGET = "dvwa.lab.test"
+NET_CHILD = Path(__file__).resolve().parent / "net_call_child.py"
+
+
+def _chain_refused(seq, daemon_id="net-1"):
+    return (f"knight-net's daemon {daemon_id} takes no further call: audit chain entry {seq} records a call on it whose "
+            f"container or guard may still stand; {RECREATE} before its next call")
+
+
+@pytest.fixture
+def two_target_net_scope(tmp_path):
+    """The lab scope with web_daemon knight-net and a second lab target, signed: (scope file, verified scope, public key)."""
+    path = tmp_path / "net2.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["web_daemon"] = "knight-net"
+    doc["scope"]["targets"] = ["juice-shop.lab.test", SECOND_TARGET]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "net2.key", tmp_path / "net2.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, scope.verify(path, public), public
+
+
+@pytest.fixture
+def stamp_folder(home):
+    """The Knight home's knight-net stamp folder, made writable again when the test ends so its files can be removed."""
+    folder = home / "knight-net"
+    yield folder
+    if folder.exists():
+        folder.chmod(0o700)
+
+
+def _net_two_targets(monkeypatch, tmp_path):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    for fake in (lanes, net):
+        fake.names[SECOND_TARGET] = "172.18.0.3"
+    _net_rows(monkeypatch)
+    return lanes, net, sock
+
+
+def _unmarked_call(net, folder, sc, public, per_target=1, **kw):
+    """One knight-net call that ends unstopped with its spent mark unwritten: its tool guard's removal is not confirmed,
+    and inside the tool, after the call's bind wrote the stamp, the stamp folder is made read-only. Gives its `call` entry."""
+
+    def scan(_r):
+        net.remove_fails = RM_STALLED
+        folder.chmod(0o555)
+        return ZAP_JUICE_SHOP.read_bytes()
+
+    net.answers["zap.baseline"] = scan
+    first = run.execute(dict(ZAP_SCAN, **kw), sc, public, per_target=per_target)
+    net.remove_fails = None
+    net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert first.status == "done" and entry["data"]["unstopped"] is True, first.reasons
+    assert any(r.startswith(f"knight-net's daemon {net.daemon_id} could not be marked for recreate: ") for r in first.reasons)
+    assert _stamp(folder.parent, net.daemon_id)["spent"] is None
+    return entry
+
+
+def _spent_nothing(before, result, net, ran):
+    """A call refused before its claim: no tool ran and the chain gained only its `call` entry, so it spent no plan
+    rank, no approval and no address slot."""
+    assert result.status == "refused" and len(net.tools) == ran
+    assert [e["kind"] for e in audit.read("lab-001")[before:]] == ["call"]
+    record = json.loads(sealed.text(result.record))
+    assert record["start_entry"] is None and "isolation_basis" not in record
+
+
+@needs_opa
+def test_an_unmarked_knight_net_daemon_takes_no_further_call_until_it_is_recreated(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch):
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    first = _unmarked_call(net, stamp_folder, sc, public)
+    claims, spends = len(_claims()), len(_spends())
+    # The shown run's later calls, each of which ran: the same target at two per target, and another target. Each is
+    # refused by the chain, for the whole run, before its claim, naming the first call's entry.
+    for call, kw in ((dict(ZAP_SCAN, run_id="z2"), {"per_target": 2}), (dict(ZAP_SCAN, run_id="z3", target=SECOND_TARGET), {})):
+        before, ran = len(audit.read("lab-001")), len(net.tools)
+        later = run.execute(call, sc, public, **kw)
+        _still_unmarked(later, _chain_refused(first["seq"]))
+        assert later.failure_class == failure.POLICY and later.run_wide is True
+        _spent_nothing(before, later, net, ran)
+    assert (len(_claims()), len(_spends())) == (claims, spends)
+    # Another engagement stays refused by the stamp the first call bound, which names lab-001 (pin).
+    other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
+    _refused_by_stamp(other, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id, and the same target at two per
+    # target runs on it, its slot free since no refused call took one.
+    net.daemon_id = "net-2"
+    stamp_folder.chmod(0o700)
+    recreated = run.execute(dict(ZAP_SCAN, run_id="z4"), sc, public, per_target=2)
+    assert recreated.status == "done", recreated.reasons
+    assert json.loads(sealed.text(recreated.record))["daemon"]["id"] == "net-2"
+
+
+@needs_opa
+def test_a_call_the_chain_refuses_on_an_unmarked_knight_net_daemon_spends_no_approval(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch):
+    # The calls the test above refuses carry no approval, so it spends none by construction. A call
+    # with a signed approval is refused by the chain after its approval verifies and before its commit, so its nonce
+    # stays unspent in the chain and the ledger, and the same approval runs the call on the recreated daemon.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    first = _unmarked_call(net, stamp_folder, sc, public)
+    call = dict(ZAP_SCAN, run_id="z2")
+    dry = run.execute(dict(call), sc, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    signed = approval.sign(dry.call, "operator-1", tmp_path / "net2.key")
+    spends, ran = len(_spends()), len(net.tools)
+    assert spends == 0
+    later = run.execute(dict(call), sc, public, approval_doc=signed, per_target=2)
+    _still_unmarked(later, _chain_refused(first["seq"]))
+    assert len(_spends()) == spends and len(net.tools) == ran
+    assert signed["nonce"] not in json.dumps(audit.read("lab-001"))
+    net.daemon_id = "net-2"
+    stamp_folder.chmod(0o700)
+    recreated = run.execute(dict(call), sc, public, approval_doc=signed, per_target=2)
+    assert recreated.status == "done", recreated.reasons
+    assert [s["data"]["nonce"] for s in _spends()] == [signed["nonce"]], _spends()
+
+
+@needs_opa
+def test_knight_reconcile_does_not_clear_an_unmarked_knight_net_daemon(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys):
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    first = _unmarked_call(net, stamp_folder, sc, public)
+    # Reconcile confirms the guard gone and releases the first call's start, as it did in the shown run.
+    assert cli.main(["reconcile", "lab-001"]) == 0, capsys.readouterr()
+    assert audit.open_starts(audit.entries("lab-001")) == []
+    # A released start is no recreated daemon: every target stays refused on net-1.
+    for n, target in enumerate(("juice-shop.lab.test", SECOND_TARGET)):
+        before, ran = len(audit.read("lab-001")), len(net.tools)
+        later = run.execute(dict(ZAP_SCAN, run_id=f"z{n + 2}", target=target), sc, public)
+        _still_unmarked(later, _chain_refused(first["seq"]))
+        _spent_nothing(before, later, net, ran)
+    net.daemon_id = "net-2"
+    stamp_folder.chmod(0o700)
+    recreated = run.execute(dict(ZAP_SCAN, run_id="z9"), sc, public)
+    assert recreated.status == "done", recreated.reasons
+
+
+@needs_opa
+@pytest.mark.parametrize("later", ["another target", "same target at two per target", "after knight reconcile", "recreated daemon"])
+def test_an_unmarked_knight_net_daemon_refuses_a_later_knight_run_started_as_a_new_program(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys, later):
+    # A new program, never a fork: the child sets up its own stand-in daemons, never saw the first call and holds
+    # nothing of this process, so what refuses it is on disk, in the chain. Each of the shown run's three later calls
+    # is refused there, and a recreated daemon's new id runs.
+    from childenv import child_env
+    from knight import opa
+
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    path, sc, public = two_target_net_scope
+    first = _unmarked_call(net, stamp_folder, sc, public)
+    call = dict(ZAP_SCAN, run_id="z2", **({"target": SECOND_TARGET} if later == "another target" else {}))
+    more = {"same target at two per target": ["net-1", "2"], "recreated daemon": ["net-2", "2"]}.get(later, [])
+    if later == "after knight reconcile":
+        # Reconcile confirms the guard gone and releases the first call's start, so its address is free again.
+        assert cli.main(["reconcile", "lab-001"]) == 0, capsys.readouterr()
+        assert audit.open_starts(audit.entries("lab-001")) == []
+    if later == "recreated daemon":
+        stamp_folder.chmod(0o700)
+    call_file = tmp_path / "call-z2.json"
+    call_file.write_text(json.dumps(call))
+    proc = subprocess.run([sys.executable, str(NET_CHILD), str(opa.path()), str(path), str(public), str(call_file), *more],
+                          env=child_env(home, LIMA_HOME=str(tmp_path / "vms")), stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=300, check=False, cwd=tmp_path)
+    assert proc.returncode == 0 and proc.stderr == "", proc.stderr
+    said = json.loads(proc.stdout.splitlines()[-1])
+    assert said["knight"] == str(ROOT / "src" / "knight" / "__init__.py")
+    assert said["stderr"] == "", said
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert entry["run_id"] == "z2", entry
+    if later == "recreated daemon":
+        # vm/knight-net.sh delete, create, build and start: the new id runs, its batch exit 0 (pin, the case that ran
+        # before the change too).
+        assert said["code"] == 0 and said["ran"] == ["zap.baseline"], said
+        assert said["stdout"].splitlines()[0].split()[:4] == ["0", "done", "zap", "juice-shop.lab.test"], said
+        assert entry["status"] == "done" and entry["daemon"]["id"] == "net-2", entry
+        return
+    assert said["ran"] == [] and said["code"] == 2, said
+    # The child retried the spent mark into the still read-only stamp folder, and its reasons say the mark is still missing.
+    assert entry["status"] == "refused" and entry["start_entry"] is None
+    assert len(entry["reasons"]) == 2 and entry["reasons"][0] == _chain_refused(first["seq"]) and _could_not_mark(entry["reasons"][1]), entry
+    out = said["stdout"].splitlines()
+    if more:
+        # A batch prints one row a call, its reasons joined.
+        assert out[0].split()[:4] == ["0", "refused", "zap", "juice-shop.lab.test"], said
+        assert out[0].endswith(f"juice-shop.lab.test  {'; '.join(entry['reasons'])}"), said
+    else:
+        assert out[:3] == ["refused", *[f"  - {r}" for r in entry["reasons"]]], said
+    assert len(net.tools) == 1 and _stamp(home, "net-1")["spent"] is None
+
+
+@needs_opa
+@pytest.mark.parametrize("error", ["broken", "lock held"])
+def test_a_chain_that_cannot_be_read_refuses_a_knight_net_call(net_scope, stamp_folder, home, tmp_path, monkeypatch, error):
+    # Fail closed: the chain is read once the call knows its daemon, and a read that raises there refuses the call, in
+    # the chain's own class (a lock that stayed held is Knight's, never counted).
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    asked = []
+    real_identity, real_entries = net.identity, audit.entries
+    monkeypatch.setattr(net, "identity", lambda: asked.append(True) or real_identity())
+
+    def entries(engagement):
+        # The first chain read after the call asked its daemon raises; every other read is the real one.
+        if asked == [True]:
+            asked.append(False)
+            raise audit.AuditError("line 2 does not chain") if error == "broken" else audit.LockTimeout("the chain lock stayed held")
+        return real_entries(engagement)
+
+    monkeypatch.setattr(audit, "entries", entries)
+    before = len(audit.read("lab-001"))
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    said = "line 2 does not chain" if error == "broken" else "the chain lock stayed held"
+    assert result.reasons == [f"the audit chain of engagement lab-001 cannot be read and verified, so whether a call may still run "
+                              f"on knight-net's daemon net-1 cannot be checked, and no call runs on it: {said}"]
+    assert result.failure_class == (failure.POLICY if error == "broken" else failure.INFRA_TRANSIENT) and result.run_wide is True
+    assert net.tools == [] and net.runs == [] and asked == [True, False]
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")[before:]] and _claims() == []
+
+
+@needs_opa
+@pytest.mark.parametrize(("daemon_id", "said"), [(None, "missing"), (7, "not a string")], ids=["missing", "not a string"])
+def test_an_unstopped_knight_net_entry_with_no_usable_daemon_id_refuses_every_knight_net_call(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, daemon_id, said):
+    # An entry that says its call ran on knight-net's daemon and carries no id Knight can match cannot be matched against
+    # any daemon, so Knight cannot vouch for this one, a recreated daemon's new id included. Written by the real chain
+    # writer, its daemon's id taken out or made a number on the way in, since this tree's identity check gives none.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    real_append = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == "call" and data.get("unstopped"):
+            data = {**data, "daemon": {key: v for key, v in data["daemon"].items() if key != "id"} | ({"id": daemon_id} if daemon_id is not None else {})}
+        return real_append(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", append)
+    first = _unmarked_call(net, stamp_folder, sc, public)
+    assert ("id" in first["data"]["daemon"]) is (daemon_id is not None)
+    for daemon in ("net-1", "net-2"):
+        net.daemon_id = daemon
+        before, ran = len(audit.read("lab-001")), len(net.tools)
+        later = run.execute(dict(ZAP_SCAN, run_id=f"z-{daemon}", target=SECOND_TARGET), sc, public)
+        assert later.reasons == [
+            f"knight-net's daemon {daemon} takes no call of engagement lab-001: audit chain entry {first['seq']} records a call on "
+            f"knight-net's daemon whose container or guard may still stand, and its daemon id is {said}, so Knight cannot match "
+            f"it against this daemon or vouch for it"
+        ]
+        assert later.failure_class == failure.POLICY and later.run_wide is True
+        _spent_nothing(before, later, net, ran)
+    # Another engagement's chain holds no such entry, so it runs on the recreated daemon (runtime.md).
+    stamp_folder.chmod(0o700)
+    other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
+    assert other.status == "done", other.reasons
+
+
+@needs_opa
+@pytest.mark.parametrize("earlier", ["ordinary daemon", "no daemon field"])
+def test_an_unstopped_entry_that_is_no_knight_net_call_refuses_no_knight_net_call(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, earlier):
+    # Scoped so failing closed never locks an engagement out: an unstopped call on the ordinary daemon, and an entry
+    # with no daemon field (it predates the field), are no knight-net calls, and a knight-net call runs beside them.
+    # The knight-net call that then ends unmarked is the one a later call is refused by, and the reason names it.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    # The ordinary daemon reports knight-net's id, so the scout entry's id matches this daemon and only
+    # its name and host, which name no knight-net daemon, keep it from refusing the knight-net calls below.
+    lanes.daemon_id = net.daemon_id
+    if earlier == "no daemon field":
+        real_append = audit.append
+
+        def append(engagement, kind, data, *a, **k):
+            if kind == "call" and data.get("lane") == "scout":
+                data = {key: v for key, v in data.items() if key != "daemon"}
+            return real_append(engagement, kind, data, *a, **k)
+
+        monkeypatch.setattr(audit, "append", append)
+
+    def scan(_r):
+        lanes.remove_fails = RM_STALLED
+        return NMAP_XML
+
+    lanes.answers["nmap.service_scan"] = scan
+    scout = run.execute(dict(SCAN), sc, public)
+    lanes.remove_fails = None
+    ordinary = _calls()[-1]
+    assert scout.status == "done" and ordinary["unstopped"] is True, scout.reasons
+    assert ("daemon" in ordinary) is (earlier == "ordinary daemon")
+    if earlier == "ordinary daemon":
+        assert ordinary["daemon"]["id"] == "net-1" and ordinary["daemon"]["name"] != "knight-net", ordinary["daemon"]
+    # The scout call's start still holds the address, so the knight-net calls on the same target run at two per target
+    # (pin: this knight-net call ran before the change too).
+    web = run.execute(dict(ZAP_SCAN), sc, public, per_target=2)
+    assert web.status == "done", web.reasons
+    marked = _unmarked_call(net, stamp_folder, sc, public, run_id="z2", per_target=2)
+    later = run.execute(dict(ZAP_SCAN, run_id="z3"), sc, public, per_target=3)
+    _still_unmarked(later, _chain_refused(marked["seq"]))
+
+
+# --- The retry: the next call on a daemon the chain refuses writes the spent mark again ---------------------
+# Each test below failed before the change, at 9c1c4e94, except
+# test_a_failed_row_whose_mark_cannot_be_written_does_not_refuse_another_engagement, a pin that passes at every
+# commit: a call the chain refused wrote no mark, so the stamp stayed unspent and the terminal never said the mark was
+# still missing; and a call whose confinement rows failed, with its mark unwritten, left nothing that refused the next
+# call once the rows passed again.
+
+SPENT_UNSTOPPED_LAB = "a call of engagement lab-001 may still run on it"
+SPENT_ROWS_LAB = "its confinement rows failed inside a call of engagement lab-001"
+
+
+def _could_not_mark(reason, daemon_id="net-1"):
+    """Whether `reason` is mark_net_spent's own failure for `daemon_id`, whatever the operating system's error said."""
+    return (reason.startswith(f"knight-net's daemon {daemon_id} could not be marked for recreate: ")
+            and reason.endswith(f"; {RECREATE} before its next call"))
+
+
+def _still_unmarked(result, chained):
+    """A call the chain refused whose retried mark still could not be written: the chain's reason, then the mark's."""
+    assert len(result.reasons) == 2 and result.reasons[0] == chained and _could_not_mark(result.reasons[1]), result.reasons
+
+
+def _rows_chain_refused(seq, daemon_id="net-1"):
+    return (f"knight-net's daemon {daemon_id} takes no further call: audit chain entry {seq} records that its confinement "
+            f"rows failed inside a call; {RECREATE} before its next call")
+
+
+@needs_opa
+@pytest.mark.parametrize("writable", [True, False], ids=["mark now written", "mark still unwritten"])
+def test_the_next_call_on_an_unmarked_knight_net_daemon_retries_the_mark_and_is_still_refused(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, writable):
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    first = _unmarked_call(net, stamp_folder, sc, public)
+    if writable:
+        stamp_folder.chmod(0o700)
+    before, ran = len(audit.read("lab-001")), len(net.tools)
+    later = run.execute(dict(ZAP_SCAN, run_id="z2", target=SECOND_TARGET), sc, public)
+    # Refused by the chain either way, before its claim: a mark written now does not let this call run.
+    assert later.failure_class == failure.POLICY and later.run_wide is True
+    _spent_nothing(before, later, net, ran)
+    if not writable:
+        _still_unmarked(later, _chain_refused(first["seq"]))
+        assert _stamp(home, "net-1")["spent"] is None
+        return
+    assert later.reasons == [_chain_refused(first["seq"])]
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": SPENT_UNSTOPPED_LAB}
+    # From here the stamp, the fast path, refuses first.
+    again = run.execute(dict(ZAP_SCAN, run_id="z3"), sc, public)
+    _refused_by_stamp(again, f"knight-net's daemon net-1 is marked for recreate: {SPENT_UNSTOPPED_LAB}; {RECREATE} before its next call", net)
+
+
+@needs_opa
+@pytest.mark.parametrize("writable", [True, False], ids=["mark now written", "mark still unwritten"])
+def test_a_failed_row_whose_mark_cannot_be_written_leaves_its_daemon_taking_no_further_call(net_scope, home, tmp_path, monkeypatch, writable):
+    # SPENT_ROWS's second means: the refused call's own chain entry, which names the daemon and gives the failed rows as
+    # its first reason. The rows are read again on every call, but rows that pass again do not undo a failed one
+    # (decision 0020, as amended: recreated on any doctor failure), so the next call is refused and retries the mark.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    real_replace = run.paths.replace_private
+    failing = [True]
+
+    def replace(path, data, *a, **k):
+        if failing[0] and Path(path) == run.net_stamp_path("net-1"):
+            raise OSError("the volume is read-only")
+        return real_replace(path, data, *a, **k)
+
+    monkeypatch.setattr(run.paths, "replace_private", replace)
+    _net_rows(monkeypatch, problems=[ROW_FILEVAULT])
+    first = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert first.status == "refused" and len(first.reasons) == 2, first.reasons
+    assert first.reasons[0] == f"{ROWS_FAILED}: {ROW_FILEVAULT}" and _could_not_mark(first.reasons[1])
+    assert _stamp(home, "net-1") is None
+    entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    # The rows pass again, as once FileVault is turned on.
+    _net_rows(monkeypatch)
+    failing[0] = not writable
+    before = len(audit.read("lab-001"))
+    later = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
+    assert later.status == "refused", later.reasons
+    assert later.failure_class == failure.POLICY and later.run_wide is True
+    assert net.tools == [] and net.runs == [] and _claims() == []
+    assert [e["kind"] for e in audit.read("lab-001")[before:]] == ["call"]
+    if not writable:
+        _still_unmarked(later, _rows_chain_refused(entry["seq"]))
+        assert _stamp(home, "net-1") is None
+        return
+    assert later.reasons == [_rows_chain_refused(entry["seq"])]
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": SPENT_ROWS_LAB}
+    again = run.execute(dict(ZAP_SCAN, run_id="z3"), *net_scope)
+    _refused_by_stamp(again, f"knight-net's daemon net-1 is marked for recreate: {SPENT_ROWS_LAB}; {RECREATE} before its next call", net)
+    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id and runs.
+    net.daemon_id = "net-2"
+    recreated = run.execute(dict(ZAP_SCAN, run_id="z4"), *net_scope)
+    assert recreated.status == "done", recreated.reasons
+
+
+@needs_opa
+def test_a_failed_row_whose_mark_cannot_be_written_does_not_refuse_another_engagement(net_scope, home, tmp_path, monkeypatch):
+    # A pin of the gap LIMITATIONS.md names: a call refused for its rows binds no stamp, so with the
+    # mark unwritten nothing on disk names the daemon, and another engagement's chain holds no entry of it. Once the
+    # mark can be written and the rows pass, the other engagement's first call binds the daemon and runs.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    real_replace = run.paths.replace_private
+    failing = [True]
+
+    def replace(path, data, *a, **k):
+        if failing[0] and Path(path) == run.net_stamp_path("net-1"):
+            raise OSError("the volume is read-only")
+        return real_replace(path, data, *a, **k)
+
+    monkeypatch.setattr(run.paths, "replace_private", replace)
+    _net_rows(monkeypatch, problems=[ROW_FILEVAULT])
+    first = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert first.reasons[0] == f"{ROWS_FAILED}: {ROW_FILEVAULT}" and _could_not_mark(first.reasons[1]), first.reasons
+    assert _stamp(home, "net-1") is None
+    _net_rows(monkeypatch)
+    failing[0] = False
+    other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
+    assert other.status == "done", other.reasons
+    assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-002", "spent": None}
+
+
+# --- The terminal: an unstopped knight-net call says what may still stand and that its daemon takes no call --
+# Each test below failed before the change, except the lines marked as pins and two tests: the terminal of knight run
+# printed the status, the mark failure when there was one, the evidence and the record, and nothing of the record's
+# cleanup text, the daemon, or that the daemon takes no further call until it is recreated.
+# test_a_batch_that_holds_an_osint_lookup_prints_its_rows_and_its_counts failed first only at 15c3e182, and
+# test_a_failed_knight_net_call_whose_kill_was_not_confirmed_and_whose_mark_is_unwritten_refuses_the_next_call failed
+# first only at e7920429, where it guards the mutant whose chain refusal reads only done entries. The exit status of
+# every call is today's: a done call exits 0 whatever it left standing, until the owner picks its exit (LIMITATIONS.md).
+
+
+def _net_cli(path, public, tmp_path, call, *more):
+    """knight run --call on `call`, through the command line, as an operator runs it."""
+    name = tmp_path / f"call-{call['run_id']}.json"
+    name.write_text(json.dumps(call))
+    return cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(name), *more])
+
+
+def _standing(sock, cleanup=None, daemon_id="net-1"):
+    """The lines the terminal prints for a call that ended unstopped on knight-net's daemon `daemon_id`."""
+    return [
+        *([f"cleanup: {cleanup}"] if cleanup else []),
+        f"daemon: knight-net at unix://{sock}, daemon id {daemon_id}",
+        f"warning: a guard or container of this call may still stand on knight-net's daemon {daemon_id}, and this daemon "
+        f"takes no further call until it is recreated; {RECREATE}",
+    ]
+
+
+def _cleaned(cleanup):
+    """The terminal's own cleanup lines for a call whose daemon did not confirm its containers were removed, as
+    cli._cleanup_lines words them on main for a call on any daemon; a knight-net call's standing lines follow them."""
+    return [f"the call finished, but its daemon did not confirm its containers were removed: {cleanup}",
+            "a container of this call may still run; once this command has ended, knight reconcile lab-001 removes it, or "
+            "knight halt lab-001 --reason 'a call may still run' stops the engagement and kills it"]
+
+
+def _one_record(run_id, status):
+    (path,) = records.run_dir("lab-001", run_id).glob(f"*-{status}.json")
+    return path, json.loads(sealed.text(path))
+
+
+@needs_opa
+@pytest.mark.parametrize("writable", [False, True], ids=["mark unwritten", "mark written"])
+def test_an_unstopped_knight_net_call_says_on_its_terminal_what_may_still_stand_and_that_its_daemon_takes_no_further_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys, writable):
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    path, _, public = two_target_net_scope
+
+    def scan(_r):
+        net.remove_fails = RM_STALLED
+        if not writable:
+            stamp_folder.chmod(0o555)
+        return ZAP_JUICE_SHOP.read_bytes()
+
+    net.answers["zap.baseline"] = scan
+    capsys.readouterr()
+    code = _net_cli(path, public, tmp_path, dict(ZAP_SCAN))
+    out, err = capsys.readouterr()
+    net.remove_fails = None
+    net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    # The exit status of a done call is today's, whatever it left standing (pin): the owner picks whether that changes.
+    assert code == 0 and err == "", err
+    record_path, record = _one_record("z1", "done")
+    first = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    entry = first["data"]
+    # The call stays done and its findings are kept: the record and the chain entry are what they were (pin).
+    assert record["status"] == entry["status"] == "done" and record["unstopped"] is entry["unstopped"] is True
+    assert record["alerts"] and record["cleanup"] == entry["cleanup"]
+    assert record["cleanup"].startswith("egress guard ") and record["cleanup"].endswith(f" may not have been removed: {RM_STALLED}")
+    assert len(record["reasons"]) == (0 if writable else 1) and all(_could_not_mark(r) for r in record["reasons"])
+    lines = out.splitlines()
+    shown = len(record["reasons"])
+    assert lines[:1 + shown] == ["done", *[f"  - {r}" for r in record["reasons"]]], out
+    # The record's cleanup text, once, in the terminal's own cleanup lines, then the daemon and in plain words what may
+    # still stand and that the daemon takes no further call until it is recreated, with the command.
+    assert lines[1 + shown:5 + shown] == [f"  - {line}" for line in [*_cleaned(record["cleanup"]), *_standing(sock)]], out
+    assert lines[5 + shown:] == [f"evidence: {record['evidence_sha256']}", f"record: {record_path}"], out
+    # A refused later call: exit 2 as today. A mark written makes the stamp, the fast path, refuse it; a mark still
+    # unwritten leaves it to the chain, whose reason names the earlier call's entry (a pin).
+    assert _net_cli(path, public, tmp_path, dict(ZAP_SCAN, run_id="z2", target=SECOND_TARGET)) == 2
+    later = capsys.readouterr().out.splitlines()
+    if writable:
+        assert later[:2] == ["refused", f"  - knight-net's daemon net-1 is marked for recreate: {SPENT_UNSTOPPED_LAB}; {RECREATE} before its next call"], later
+    else:
+        assert later[:2] == ["refused", f"  - {_chain_refused(first['seq'])}"], later
+    # A refused call left nothing standing, so it prints none of the lines above.
+    assert not any(line.startswith(("cleanup: ", "daemon: ", "warning: ")) for line in later), later
+    assert len(net.tools) == 1
+
+
+@needs_opa
+def test_a_knight_net_call_whose_kill_was_not_confirmed_says_its_daemon_takes_no_further_call(net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys):
+    # A tool that never finished and whose kill knight-net's daemon did not confirm fails, exit 1 as today (pin), and
+    # its reason says its container may still run. It has no cleanup text, so the terminal adds the daemon and the
+    # warning alone.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.hang = lambda r: not r.resolving
+    net.kill_fails = STALLED
+    capsys.readouterr()
+    code = _net_cli(tmp_path / "net.yaml", net_scope[1], tmp_path, dict(ZAP_SCAN))
+    out, err = capsys.readouterr()
+    assert code == 1 and err == "", err
+    record_path, record = _one_record("z1", "failed")
+    assert record["unstopped"] is True and "cleanup" not in record
+    lines = out.splitlines()
+    assert lines[:1 + len(record["reasons"])] == ["failed", *[f"  - {r}" for r in record["reasons"]]], out
+    assert any(r.endswith("may still run") for r in record["reasons"]), record["reasons"]
+    assert lines[1 + len(record["reasons"]):] == [*[f"  - {line}" for line in _standing(sock)], f"record: {record_path}"], out
+
+
+@needs_opa
+def test_a_failed_knight_net_call_whose_kill_was_not_confirmed_and_whose_mark_is_unwritten_refuses_the_next_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch):
+    # Every other chain refusal starts from a done call, so a refusal that read only done entries passed
+    # them. A tool that never finished, whose kill knight-net's daemon did not confirm and whose spent mark could not be
+    # written, fails unstopped, and its entry refuses the next call on another target, which retries the mark.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+
+    def hang(r):
+        # Inside the tool, after the call's bind wrote the stamp, the stamp folder is made read-only.
+        if r.resolving:
+            return False
+        stamp_folder.chmod(0o555)
+        return True
+
+    net.hang = hang
+    net.kill_fails = STALLED
+    first = run.execute(dict(ZAP_SCAN), sc, public)
+    net.hang = lambda r: False
+    net.kill_fails = None
+    entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert first.status == entry["data"]["status"] == "failed" and entry["data"]["unstopped"] is True, first.reasons
+    assert any(_could_not_mark(r) for r in first.reasons) and _stamp(home, "net-1")["spent"] is None, first.reasons
+    before, ran = len(audit.read("lab-001")), len(net.tools)
+    later = run.execute(dict(ZAP_SCAN, run_id="z2", target=SECOND_TARGET), sc, public)
+    _still_unmarked(later, _chain_refused(entry["seq"]))
+    assert later.failure_class == failure.POLICY and later.run_wide is True
+    _spent_nothing(before, later, net, ran)
+
+
+@needs_opa
+def test_an_unstopped_knight_net_call_in_a_batch_says_so_beneath_its_row(two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys):
+    # knight run --calls prints one row a call: an unstopped knight-net call's row gets the same lines beneath it, and
+    # the batch exits 0 as today when every call is done (pin).
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    path, _, public = two_target_net_scope
+
+    def scan(_r):
+        net.remove_fails = RM_STALLED
+        return ZAP_JUICE_SHOP.read_bytes()
+
+    net.answers["zap.baseline"] = scan
+    calls = tmp_path / "calls.json"
+    calls.write_text(json.dumps([dict(ZAP_SCAN)]))
+    capsys.readouterr()
+    code = cli.main(["run", "--scope", str(path), "--pub", str(public), "--calls", str(calls), "--workers", "1"])
+    out, err = capsys.readouterr()
+    net.remove_fails = None
+    assert code == 0, (out, err)
+    _, record = _one_record("z1", "done")
+    lines = out.splitlines()
+    assert lines[0].split()[:4] == ["0", "done", "zap", "juice-shop.lab.test"], out
+    assert lines[1:5] == [f"       {line}" for line in [*_cleaned(record["cleanup"]), *_standing(sock)]], out
+    assert lines[5] == "1 done, 0 refused, 0 failed, 0 halted", out
+
+
+def test_a_batch_that_holds_an_osint_lookup_prints_its_rows_and_its_counts(verified, home, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: dispatch.execute_many gives an osint lookup its own osint.Result, which has
+    # no `standing`, and the batch printer read r.standing of every row, so a batch holding a lookup raised
+    # AttributeError after its first row and exited 1 in place of 0, with no counts.
+    from knight import dispatch
+
+    lookup = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "target": "example.com"}
+    calls = [dict(SCAN), lookup]
+    given = dispatch.Results([run.Result("done", dict(SCAN)), osint.Result("done", dict(lookup))])
+    monkeypatch.setattr(dispatch, "execute_many", lambda *a, **k: given)
+    calls_file = tmp_path / "calls-osint.json"
+    calls_file.write_text(json.dumps(calls))
+    capsys.readouterr()
+    code = cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(calls_file)])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    lines = out.splitlines()
+    assert [line.split()[:4] for line in lines[:2]] == [["0", "done", "nmap", "juice-shop.lab.test"], ["1", "done", "crtsh", "example.com"]], out
+    assert lines[2:] == ["2 done, 0 refused, 0 failed, 0 halted"], out
+
+
+# --- A knight-net call whose mark and whose own call entry were both never written ----------
+# Each test below failed before its fix, at 32103409: the chain refusal read only `call` entries, so a knight-net call
+# that ended unstopped with its spent mark, and then its own `call` entry, both refused (one full disk does both) left
+# only its start in the chain, and the next call on that daemon ran while the first call's guard may still stand.
+
+
+def _start_refused(seq, daemon_id="net-1"):
+    return (f"knight-net's daemon {daemon_id} takes no further call: audit chain entry {seq} records the start of a call on "
+            f"it whose outcome was never written, so its container or guard may still stand; {RECREATE} before its next call")
+
+
+def _outcome_unwritten(net, folder, sc, public, monkeypatch, start_id=True):
+    """One knight-net call that ends unstopped with neither its spent mark nor its `call` entry written: its guard's
+    removal is not confirmed, the stamp folder is made read-only inside the tool, and the chain refuses the outcome
+    entry. Gives its start entry and the error knight run raised. With `start_id` False the caller has made the start's
+    daemon id unusable on its way into the chain."""
+    real_append = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == "call" and data.get("unstopped"):
+            raise audit.AuditError("the volume is full")
+        return real_append(engagement, kind, data, *a, **k)
+
+    def scan(_r):
+        net.remove_fails = RM_STALLED
+        folder.chmod(0o555)
+        return ZAP_JUICE_SHOP.read_bytes()
+
+    monkeypatch.setattr(audit, "append", append)
+    net.answers["zap.baseline"] = scan
+    with pytest.raises(audit.AuditError) as raised:
+        run.execute(dict(ZAP_SCAN), sc, public)
+    monkeypatch.setattr(audit, "append", real_append)
+    net.remove_fails = None
+    net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    chain = audit.read("lab-001")
+    assert [e["kind"] for e in chain if e["kind"] == "call"] == []
+    (start,) = [e for e in chain if e["kind"] == audit.CALL_STARTED]
+    assert (start["data"]["daemon"].get("id") == net.daemon_id) is start_id
+    assert _stamp(folder.parent, net.daemon_id)["spent"] is None
+    return start, str(raised.value)
+
+
+@needs_opa
+def test_a_knight_net_call_whose_mark_and_call_entry_were_never_written_leaves_its_daemon_taking_no_further_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch):
+    from childenv import child_env
+    from knight import opa, reconcile
+
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    path, sc, public = two_target_net_scope
+    start, _ = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
+    # While a live process holds the start's lease, as a call still running does, the start is that call's own and
+    # refuses nothing: a later call on the same target at two per target runs beside it.
+    with reconcile.lease("lab-001", start["data"]["call_id"]):
+        live = run.execute(dict(ZAP_SCAN, run_id="z2"), sc, public, per_target=2)
+    assert live.status == "done", live.reasons
+    # Its lease free, the start refuses the next call on another target, for the whole run and before its claim, and
+    # that call retries the mark into the still read-only folder.
+    before, ran = len(audit.read("lab-001")), len(net.tools)
+    later = run.execute(dict(ZAP_SCAN, run_id="z3", target=SECOND_TARGET), sc, public)
+    _still_unmarked(later, _start_refused(start["seq"]))
+    assert later.failure_class == failure.POLICY and later.run_wide is True
+    _spent_nothing(before, later, net, ran)
+    # A new program that never saw the first call is refused by the same start.
+    call_file = tmp_path / "call-z4.json"
+    call_file.write_text(json.dumps(dict(ZAP_SCAN, run_id="z4", target=SECOND_TARGET)))
+    proc = subprocess.run([sys.executable, str(NET_CHILD), str(opa.path()), str(path), str(public), str(call_file)],
+                          env=child_env(home, LIMA_HOME=str(tmp_path / "vms")), stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=300, check=False, cwd=tmp_path)
+    assert proc.returncode == 0 and proc.stderr == "", proc.stderr
+    said = json.loads(proc.stdout.splitlines()[-1])
+    assert said["ran"] == [] and said["code"] == 2, said
+    assert said["stdout"].splitlines()[:2] == ["refused", f"  - {_start_refused(start['seq'])}"], said
+    # The stamp folder written again, the next refusal writes the mark, and from there the stamp refuses first.
+    stamp_folder.chmod(0o700)
+    marked = run.execute(dict(ZAP_SCAN, run_id="z5", target=SECOND_TARGET), sc, public)
+    assert marked.reasons == [_start_refused(start["seq"])]
+    assert _stamp(home, "net-1")["spent"] == SPENT_UNSTOPPED_LAB
+    # vm/knight-net.sh delete, create, build and start: the new daemon reports a new id and runs.
+    net.daemon_id = "net-2"
+    recreated = run.execute(dict(ZAP_SCAN, run_id="z6"), sc, public, per_target=2)
+    assert recreated.status == "done", recreated.reasons
+
+
+@needs_opa
+def test_a_lease_file_left_by_a_process_that_ended_counts_as_free_so_the_unanswered_start_still_refuses(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch):
+    # _lease_held made to answer "held" once its lock attempt succeeds passed every test,
+    # since each of them left no lease file at all. A process that dies mid-call leaves its lease file in place with no
+    # lock on it (reconcile.lease removes the file only on return), so that file must read as free and the start it
+    # belongs to must still refuse the next call on its daemon.
+    from knight import paths, reconcile
+
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    start, _ = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
+    left = reconcile.lease_path("lab-001", start["data"]["call_id"])
+    paths.private_dir(left.parent)
+    left.write_bytes(b"")
+    left.chmod(0o600)
+    assert left.exists() and run._lease_held("lab-001", start["data"]["call_id"]) is False
+    before, ran = len(audit.read("lab-001")), len(net.tools)
+    later = run.execute(dict(ZAP_SCAN, run_id="z3", target=SECOND_TARGET), sc, public)
+    _still_unmarked(later, _start_refused(start["seq"]))
+    assert later.failure_class == failure.POLICY
+    _spent_nothing(before, later, net, ran)
+
+
+@needs_opa
+def test_a_knight_net_call_whose_call_entry_was_never_written_says_its_daemon_takes_no_further_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys):
+    # The error of an unstopped call the chain took no entry for named knight halt and nothing of the recreate, and
+    # it is all the terminal of such a call prints: it now says the daemon takes no further call until it is recreated,
+    # with the command, as an unstopped knight-net call's own terminal does. It says each line that
+    # terminal prints (net_left_standing), the record's cleanup text and the guard among them; at 80d97b33 it gave
+    # neither.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    # What the call gave its run record, which no chain entry names, so it is read as the call entry was asked for.
+    asked, real_record_call = [], run._record_call
+    monkeypatch.setattr(run, "_record_call", lambda result, extra, *a: (asked.append(dict(extra)), real_record_call(result, extra, *a)))
+    _, said = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
+    (record,) = asked
+    assert record["unstopped"] is True and type(record["start_entry"]) is int, record
+    assert record["cleanup"].startswith("egress guard ") and record["cleanup"].endswith(f" may not have been removed: {RM_STALLED}")
+    assert said.startswith("the audit chain took no entry for this call: the volume is full; its run record "), said
+    assert said.endswith(f"A container of this call may still run on the Docker daemon knight-net at unix://{sock}, and Knight "
+                         f"halts nothing by itself; to stop it, run: knight halt lab-001 --reason 'a call may still run'. "
+                         + ". ".join(_standing(sock, record["cleanup"]))), said
+
+
+# --- And more --------------------------------------------------------------------------------------
+# Each test below failed before its fix, except where it says it is a pin.
+
+
+def _net_child(home, tmp_path, path, public, call, *more):
+    """A later `knight run --call` on `call` in a new program (tests/net_call_child.py), never a fork: what it said."""
+    from childenv import child_env
+    from knight import opa
+
+    call_file = tmp_path / f"call-{call['run_id']}.json"
+    call_file.write_text(json.dumps(call))
+    proc = subprocess.run([sys.executable, str(NET_CHILD), str(opa.path()), str(path), str(public), str(call_file), *more],
+                          env=child_env(home, LIMA_HOME=str(tmp_path / "vms")), stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=300, check=False, cwd=tmp_path)
+    assert proc.returncode == 0 and proc.stderr == "", proc.stderr
+    said = json.loads(proc.stdout.splitlines()[-1])
+    assert said["knight"] == str(ROOT / "src" / "knight" / "__init__.py")
+    return said
+
+
+@needs_opa
+@pytest.mark.parametrize("where", ["this process", "a new program"])
+def test_knight_reconcile_abandoning_an_unwritten_knight_net_outcome_leaves_its_daemon_taking_no_further_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys, where):
+    # A knight-net call that ended unstopped with neither its mark nor its `call` entry written leaves only its start.
+    # knight reconcile, the documented step for an open start, then confirms the kill and abandons it with no
+    # `unstopped`. Before the fix that abandon answered the start, so the next call on the unrecreated daemon ran. Each
+    # case fails first on its own: the new program's never runs a call in this process first.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    path, sc, public = two_target_net_scope
+    start, _ = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
+    capsys.readouterr()
+    assert cli.main(["reconcile", "lab-001"]) == 0
+    assert "abandoned; its claim and its address are free" in capsys.readouterr().out
+    (abandoned,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert abandoned["status"] == "abandoned" and abandoned["start_entry"] == start["seq"] and "unstopped" not in abandoned
+    assert audit.open_starts(audit.entries("lab-001")) == []
+    if where == "this process":
+        # The same target, and another target: each is refused by the start, for the whole run and before its claim,
+        # and retries the mark into the still read-only folder.
+        for n, target in enumerate(("juice-shop.lab.test", SECOND_TARGET)):
+            before, ran = len(audit.read("lab-001")), len(net.tools)
+            later = run.execute(dict(ZAP_SCAN, run_id=f"z{n + 2}", target=target), sc, public)
+            _still_unmarked(later, _start_refused(start["seq"]))
+            assert later.failure_class == failure.POLICY and later.run_wide is True
+            _spent_nothing(before, later, net, ran)
+    else:
+        # A new program that never saw the first call or the reconcile is refused by the same start.
+        said = _net_child(home, tmp_path, path, public, dict(ZAP_SCAN, run_id="z4", target=SECOND_TARGET))
+        assert said["ran"] == [] and said["code"] == 2, said
+        assert said["stdout"].splitlines()[:2] == ["refused", f"  - {_start_refused(start['seq'])}"], said
+    assert len(net.tools) == 1 and _stamp(home, "net-1")["spent"] is None
+    # vm/knight-net.sh delete, create, build and start: the new id runs.
+    stamp_folder.chmod(0o700)
+    if where == "this process":
+        net.daemon_id = "net-2"
+        recreated = run.execute(dict(ZAP_SCAN, run_id="z5"), sc, public)
+        assert recreated.status == "done", recreated.reasons
+    else:
+        said = _net_child(home, tmp_path, path, public, dict(ZAP_SCAN, run_id="z6"), "net-2")
+        assert said["code"] == 0 and said["ran"] == ["zap.baseline"], said
+
+
+def _lookup_unrecorded(net, folder, sc, public, monkeypatch, writable):
+    """One knight-net call whose lab name lookup finishes while its guard's removal is not confirmed, so run.resolve
+    raises container.UnstoppedError before the call's commit and no start is written; the chain refuses its `call`
+    entry, and unless `writable` the stamp folder is made read-only inside the lookup, after the bind. Gives what the
+    call gave its run record and the error knight run raised."""
+    asked, real_append, real_record_call = [], audit.append, run._record_call
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == "call" and data.get("unstopped"):
+            raise audit.AuditError("the volume is full")
+        return real_append(engagement, kind, data, *a, **k)
+
+    def lookup(r):
+        if r.resolving:
+            net.remove_fails = RM_STALLED
+            if not writable:
+                folder.chmod(0o555)
+
+    monkeypatch.setattr(audit, "append", append)
+    monkeypatch.setattr(run, "_record_call", lambda result, extra, *a: (asked.append(dict(extra)), real_record_call(result, extra, *a)))
+    net.on_tool = lookup
+    with pytest.raises(audit.AuditError) as raised:
+        run.execute(dict(ZAP_SCAN), sc, public)
+    monkeypatch.setattr(audit, "append", real_append)
+    monkeypatch.setattr(run, "_record_call", real_record_call)
+    net.on_tool, net.remove_fails = None, None
+    (record,) = asked
+    assert record["unstopped"] is True and record.get("start_entry") is None and net.tools == [], record
+    assert [e["kind"] for e in audit.read("lab-001") if e["kind"] in ("call", audit.CALL_STARTED)] == []
+    return record, str(raised.value)
+
+
+@needs_opa
+@pytest.mark.parametrize("writable", [False, True], ids=["mark unwritten", "mark written"])
+def test_an_unrecorded_knight_net_lookup_says_whether_anything_refuses_its_daemons_next_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, writable):
+    # A lookup that raises UnstoppedError writes no start, so with its `call` entry refused only the spent mark is
+    # left to refuse the daemon's next call. When that mark could not be written either, the error said the daemon
+    # takes no further call, and nothing refused it: this case failed at d1469938. The other is a pin: with the mark
+    # written the stamp refuses, and the error says so.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    record, said = _lookup_unrecorded(net, stamp_folder, sc, public, monkeypatch, writable)
+    # A lookup's guard text is the call's failure reason, so its record has no `cleanup` line.
+    assert record.get("cleanup") is None, record
+    lines = _standing(sock)
+    if not writable:
+        lines[-1] = ("warning: a guard or container of this call may still stand on knight-net's daemon net-1, and Knight "
+                     "could not record that this daemon is spent, so nothing refuses the next call of this engagement on "
+                     f"it; before any further call, {RECREATE}")
+    assert said.startswith("the audit chain took no entry for this call: the volume is full; its run record "), said
+    assert re.search(rf"\. A container of this call may still run on the Docker daemon knight-net at unix://{re.escape(str(sock))} "
+                     r"\(knight-\w+-1-resolve or knight-\w+-1-resolve-guard\), and Knight halts nothing by itself; ", said), said
+    assert said.endswith("to stop it, run: knight halt lab-001 --reason 'a call may still run'. " + ". ".join(lines)), said
+    # What the error says is what the next call of this engagement on that daemon meets.
+    later = run.execute(dict(ZAP_SCAN, run_id="z2"), sc, public)
+    if writable:
+        assert _stamp(home, "net-1")["spent"] == SPENT_UNSTOPPED_LAB
+        assert later.status == "refused" and later.reasons == [
+            f"knight-net's daemon net-1 is marked for recreate: {SPENT_UNSTOPPED_LAB}; {RECREATE} before its next call"]
+        assert net.tools == []
+    else:
+        # LIMITATIONS.md, "An unstopped knight-net lookup whose mark and call entry are unwritten refuses nothing".
+        assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+        assert later.status == "done", later.reasons
+        assert [r.profile_id for r in net.tools] == ["zap.baseline"]
+        # Another engagement is still refused: the stamp the call bound before its lookup names the first.
+        other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
+        _refused_by_stamp(other, f"knight-net's daemon net-1 served engagement lab-001; {RECREATE} before engagement lab-002", net, "lab-002")
+        assert len(net.tools) == 1
+
+
+@needs_opa
+@pytest.mark.parametrize("writable", [False, True], ids=["mark unwritten", "mark written"])
+def test_an_unrecorded_refusal_for_failed_knight_net_rows_names_its_daemon_and_the_recreate(
+        net_scope, stamp_folder, home, tmp_path, monkeypatch, writable):
+    # A call refused because knight-net's rows failed has its spent mark and its own `call` entry as the two means that
+    # refuse the daemon's next call. With that entry refused, its error was all the terminal printed, and it named
+    # neither the daemon nor the recreate: each case failed at 36a91b23.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    real_append = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == "call" and (data.get("reasons") or [""])[0].startswith(ROWS_FAILED):
+            raise audit.AuditError("the volume is full")
+        return real_append(engagement, kind, data, *a, **k)
+
+    stamp_folder.mkdir(mode=0o700, exist_ok=True)
+    if not writable:
+        stamp_folder.chmod(0o555)
+    monkeypatch.setattr(audit, "append", append)
+    _net_rows(monkeypatch, problems=[ROW_FILEVAULT])
+    with pytest.raises(audit.AuditError) as raised:
+        run.execute(dict(ZAP_SCAN), *net_scope)
+    monkeypatch.setattr(audit, "append", real_append)
+    said = str(raised.value)
+    assert [e["kind"] for e in audit.read("lab-001") if e["kind"] in ("call", audit.CALL_STARTED)] == []
+    assert said.startswith("the audit chain took no entry for this call: the volume is full; its run record "), said
+    assert " and its evidence stand. It was refused: " in said and ". Without this entry " in said, said
+    refused, rest = said.split(" and its evidence stand. It was refused: ", 1)[1].split(". Without this entry ", 1)
+    assert refused.startswith(f"{ROWS_FAILED}: {ROW_FILEVAULT}"), said
+    if writable:
+        assert refused == f"{ROWS_FAILED}: {ROW_FILEVAULT}", said
+    else:
+        assert _could_not_mark(refused.split(f"{ROWS_FAILED}: {ROW_FILEVAULT}; ", 1)[1]), said
+    assert rest == (f"only the daemon's spent mark, when it was written, refuses its next call; before any further call "
+                    f"on knight-net's daemon net-1, {RECREATE}"), said
+    # What the next call of this engagement meets once the rows pass again.
+    _net_rows(monkeypatch)
+    stamp_folder.chmod(0o700)
+    later = run.execute(dict(ZAP_SCAN, run_id="z2"), *net_scope)
+    if writable:
+        _refused_by_stamp(later, f"knight-net's daemon net-1 is marked for recreate: {SPENT_ROWS_LAB}; {RECREATE} before its next call", net)
+    else:
+        # LIMITATIONS.md, "Failed knight-net rows whose mark is unwritten refuse only their own engagement": with the
+        # entry unwritten too, they refuse not even that.
+        assert _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+        assert later.status == "done", later.reasons
+
+
+@needs_opa
+def test_a_knight_net_call_checked_while_knight_reconcile_holds_an_open_starts_lease_is_refused_at_its_commit(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys):
+    # While knight reconcile settles an open start it holds that start's lease, so the check before the claim reads the
+    # start as a live call's and lets the next call through. Reconcile then abandons the start with the kill confirmed.
+    # Before the fix, at 0efd551a, that call committed and ran on the unrecreated daemon; now the commit's check, under
+    # the chain's write lock, reads the abandon and refuses it before its start and its tool.
+    import contextlib
+
+    from knight import reconcile
+
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    start, _ = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
+    settling = contextlib.ExitStack()
+    assert settling.enter_context(reconcile.try_lease("lab-001", start["data"]["call_id"])) is True
+    settled = []
+
+    def reconcile_settles(r):
+        # Inside the later call's name lookup: after its check before the claim, before its commit.
+        if r.resolving and not settled:
+            settling.close()
+            capsys.readouterr()
+            settled.append(cli.main(["reconcile", "lab-001"]))
+            out = capsys.readouterr().out
+            # It abandons the open start, and leaves alone the later call's lookup, whose process holds its lease.
+            assert f"entry {start['seq']} (web/zap run z1): call {start['data']['call_id']} abandoned; its claim and its address are free" in out
+            assert out.rstrip().endswith("is live, its process holds its lease; left alone"), out
+
+    net.on_tool = reconcile_settles
+    before = [e["kind"] for e in audit.read("lab-001")]
+    later = run.execute(dict(ZAP_SCAN, run_id="z2"), sc, public, per_target=2)
+    net.on_tool = None
+    assert settled == [1]
+    assert later.status == "refused" and later.reasons == [_start_refused(start["seq"])], later.reasons
+    assert later.failure_class == failure.POLICY
+    # No start and no tool: the call's own refusal entry follows reconcile's abandon.
+    assert [e["kind"] for e in audit.read("lab-001")] == [*before, "call", "call"]
+    assert len(net.tools) == 1 and audit.open_starts(audit.entries("lab-001")) == []
+    # The next call is refused before its claim, as in every other case.
+    again = run.execute(dict(ZAP_SCAN, run_id="z3"), sc, public)
+    _still_unmarked(again, _start_refused(start["seq"]))
+
+
+@needs_opa
+@pytest.mark.parametrize("error", ["broken", "locked"])
+def test_a_chain_that_cannot_be_read_again_for_an_open_knight_net_start_refuses_the_call(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, error):
+    # A pin of a branch no test reached before: an open start whose lease is free sends net_chain_refusal back to the
+    # chain once more, and a read that raises there refuses the call in the chain's own class, with no mark, no claim,
+    # no start and no tool. It passes at every commit since the branch was written.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
+    # The folder written again, so a mark this refusal wrote would show.
+    stamp_folder.chmod(0o700)
+    asked = []
+    real_identity, real_entries = net.identity, audit.entries
+    monkeypatch.setattr(net, "identity", lambda: asked.append("identity") or real_identity())
+
+    def entries(engagement):
+        # The first chain read after the call asked its daemon is the real one; the next raises.
+        if asked == ["identity"]:
+            asked.append("first read")
+        elif asked == ["identity", "first read"]:
+            asked.append("second read")
+            raise audit.AuditError("line 3 does not chain") if error == "broken" else audit.LockTimeout("the chain lock stayed held")
+        return real_entries(engagement)
+
+    monkeypatch.setattr(audit, "entries", entries)
+    before, ran, runs = len(audit.read("lab-001")), len(net.tools), len(net.runs)
+    later = run.execute(dict(ZAP_SCAN, run_id="z2", target=SECOND_TARGET), sc, public)
+    said = "line 3 does not chain" if error == "broken" else "the chain lock stayed held"
+    assert later.reasons == [f"the audit chain of engagement lab-001 cannot be read and verified, so whether a call may still run "
+                             f"on knight-net's daemon net-1 cannot be checked, and no call runs on it: {said}"]
+    assert later.failure_class == (failure.POLICY if error == "broken" else failure.INFRA_TRANSIENT) and later.run_wide is True
+    assert asked == ["identity", "first read", "second read"]
+    _spent_nothing(before, later, net, ran)
+    assert len(net.runs) == runs and _stamp(home, "net-1") == {"daemon_id": "net-1", "engagement": "lab-001", "spent": None}
+
+
+@needs_opa
+@pytest.mark.parametrize(("daemon_id", "said"), [(None, "missing"), (7, "not a string")], ids=["missing", "not a string"])
+def test_an_open_knight_net_start_with_no_usable_daemon_id_refuses_every_knight_net_call_of_its_engagement(
+        two_target_net_scope, stamp_folder, home, tmp_path, monkeypatch, daemon_id, said):
+    # A pin of a branch no test reached before: a start on knight-net's daemon whose outcome was never written and whose
+    # daemon id is missing or is not a string cannot be matched, so it refuses every knight-net call of its engagement,
+    # on the same daemon and on a recreated one, with no mark. Another engagement runs on the recreated daemon. It
+    # passes at every commit since the branch was written. The start is written by the real chain writer, its daemon's
+    # id taken out or made a number once the commit's check has filled it in.
+    lanes, net, sock = _net_two_targets(monkeypatch, tmp_path)
+    _, sc, public = two_target_net_scope
+    real_append = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == audit.CALL_STARTED and "check" in k:
+            inner = k["check"]
+
+            def check(entries):
+                refused = inner(entries)
+                if refused is None:
+                    data["daemon"] = {key: v for key, v in data["daemon"].items() if key != "id"} | ({"id": daemon_id} if daemon_id is not None else {})
+                return refused
+
+            k = {**k, "check": check}
+        return real_append(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", append)
+    start, _ = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch, start_id=False)
+    monkeypatch.setattr(audit, "append", real_append)
+    assert ("id" in start["data"]["daemon"]) is (daemon_id is not None)
+    stamp_folder.chmod(0o700)
+    for daemon in ("net-1", "net-2"):
+        net.daemon_id = daemon
+        before, ran = len(audit.read("lab-001")), len(net.tools)
+        later = run.execute(dict(ZAP_SCAN, run_id=f"z-{daemon}", target=SECOND_TARGET), sc, public)
+        assert later.reasons == [
+            f"knight-net's daemon {daemon} takes no call of engagement lab-001: audit chain entry {start['seq']} records the "
+            f"start of a call on knight-net's daemon whose outcome was never written, so its container or guard may still "
+            f"stand, and its daemon id is {said}, so Knight cannot match it against this daemon or vouch for it"
+        ]
+        assert later.failure_class == failure.POLICY and later.run_wide is True
+        _spent_nothing(before, later, net, ran)
+    # No mark: the stamp of net-1 is unspent and no stamp names net-2.
+    assert _stamp(home, "net-1")["spent"] is None and _stamp(home, "net-2") is None
+    # Another engagement's chain holds no such start, so it runs on the recreated daemon.
+    other = run.execute(dict(ZAP_SCAN, engagement="lab-002", run_id="y1"), *_net_scope_of(tmp_path, "lab-002"))
+    assert other.status == "done", other.reasons
 
 
 # --- Docker's record of a memory kill decides the call ---------------------------------------

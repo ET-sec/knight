@@ -295,6 +295,16 @@ def test_a_caller_cannot_choose_a_call_id(service, signed):
     assert not set(again["admitted"]) & set(found["admitted"]) and chosen not in again["admitted"]
 
 
+def test_a_callers_daemon_is_not_stored(service, signed):
+    # The daemon is the harness's to name, as cli.py `_check` and run.py hold, so the queue keeps no caller's claim
+    # about where a call runs.
+    batch = kf.calls(2)
+    batch[0] |= {"daemon": "knight-net"}
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == []
+    assert opened(stored()[0]) == kf.calls(1)[0]
+
+
 def test_admission_never_asks_the_gate(service, signed, monkeypatch, tmp_path):
     def never(*args, **kwargs):
         raise AssertionError("admission reached the gate, a call, the dispatcher, a signature check or the ledger")

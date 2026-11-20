@@ -533,9 +533,9 @@ def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
     names = [c.name for c in doctor.run_all()]
     # 10b: the resolver list and anchors every hostname call off the lab reads are checked too.
     assert names[-1] == "broker_keys" and "resolvers" in names
-    # GA-257: every row is in the table once, under one of the three groups, and the key row comes last in every role.
+    # GA-257: every row is in the table once, under one of the four groups, and the key row comes last in every role.
     assert len({name for _, _, name in doctor.ROWS}) == len(doctor.ROWS)
-    assert {group for group, _, _ in doctor.ROWS} == {doctor.MACHINE, doctor.LANES, doctor.RE}
+    assert {group for group, _, _ in doctor.ROWS} == {doctor.MACHINE, doctor.LANES, doctor.RE, doctor.NET}
     for role in doctor.ROLES:
         assert doctor.run_all(tmp_path / "k", role)[-1].name == "signing key"
     with pytest.raises(ValueError):
@@ -653,11 +653,12 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor")
 RE_ROWS = ("re_vm", "re_runtimes")
+NET_ROWS = ("net_vm", "net_runtimes", "net_images_loaded")
 EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "closed_chains", "broker_keys")
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
 
 
 def _raise(exc):
@@ -692,13 +693,13 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     assert status_of(capsys.readouterr().out, "docker") == "fail"
     assert cli.main(["doctor", "--role", "re"]) == 0
     out = capsys.readouterr().out
-    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor"):
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-net", "net runtimes", "net images"):
         assert status_of(out, name) == "not checked", (name, out)
     for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
-    assert "0 failed, 1 warnings, 8 not checked" in out
+    assert "0 failed, 1 warnings, 11 not checked" in out
 
 
 def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
@@ -706,22 +707,22 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("docker", "rootless runtime", "lab"):
         assert status_of(out, name) == "fail", (name, out)
-    for name in ("knight-re", "re runtimes"):
+    for name in ("knight-re", "re runtimes", "knight-net", "net runtimes", "net images"):
         assert status_of(out, name) == "not checked", (name, out)
     assert status_of(out, "vm neighbours") == "ok"  # the machine group runs in every role
     # The Joust is off by default, so a daemon that does not answer leaves the joust sensor row a warning.
     assert status_of(out, "joust sensor") == "warn"
     assert "this session runs the lanes role" in out
     assert status_of(out, "anchor") == "warn"
-    assert "3 failed, 3 warnings, 2 not checked" in out
+    assert "3 failed, 3 warnings, 5 not checked" in out
 
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):
     """`all`, the default, runs every row in today's order, the vm neighbours row after passkeys, and skips none."""
-    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
+    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + NET_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "net_vm", "net_runtimes", "net_images_loaded", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -735,14 +736,15 @@ def test_a_skipped_row_prints_not_checked_and_is_counted(monkeypatch, capsys):
     assert "0 failed, 1 warnings, 1 not checked" in out
 
 
-@pytest.mark.parametrize("role", ["all", "lanes", "re"])
+@pytest.mark.parametrize("role", ["all", "lanes", "re", "net"])
 def test_vm_neighbours_fails_in_every_role_when_both_vms_run(monkeypatch, role):
     # Only re_vm noticed Docker Desktop's VM beside knight-re, and a lanes session skips re_vm; both do not fit in memory.
-    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
-        monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
+    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS + NET_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
+        monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     monkeypatch.setattr(doctor.sys, "platform", "darwin")
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
-    monkeypatch.setattr(doctor.confine, "instance", lambda: INST)
+    # knight-re as the instance stand-in names it; knight-net is never created here.
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: INST if name == doctor.confine.NAME else None)
     monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: True)
     rows = {c.name: c for c in doctor.run_all(role=role)}
     assert rows["vm neighbours"].status == doctor.FAIL and "Docker Desktop" in rows["vm neighbours"].detail, rows
@@ -750,9 +752,9 @@ def test_vm_neighbours_fails_in_every_role_when_both_vms_run(monkeypatch, role):
     assert doctor.vm_neighbours().status == doctor.OK
     # Docker Desktop alone, with knight-re stopped or never created, is the lanes session as designed.
     monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: True)
-    monkeypatch.setattr(doctor.confine, "instance", lambda: {**INST, "status": "Stopped"})
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**INST, "status": "Stopped"} if name == doctor.confine.NAME else None)
     assert doctor.vm_neighbours().status == doctor.OK
-    monkeypatch.setattr(doctor.confine, "instance", lambda: None)
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: None)
     assert doctor.vm_neighbours().status == doctor.OK
 
 
@@ -763,6 +765,371 @@ def test_re_rows_are_skipped_off_macOS_not_ok(monkeypatch):
     assert row.status == doctor.SKIP and "not macOS" in row.detail, row
     assert doctor.re_runtimes().status == doctor.SKIP
     assert doctor.vm_neighbours().status == doctor.SKIP
+
+
+# --- knight doctor --role net reads knight-net's confinement and its rootless daemon ------------
+# Each test below failed before its change: doctor had no net role and no knight-net row, and vm neighbours read knight-re
+# alone.
+
+NET_INST = {"name": "knight-net", "status": "Running", "dir": "/x/knight-net", "hostAgentPID": 4343, "config": {}}
+NET_INFO = {"Runtimes": {"runc": {"path": "runc"}, "io.containerd.runc.v2": {"path": "runc"}},
+            "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"],
+            "CgroupVersion": "2", "LoggingDriver": "none", "OperatingSystem": "Ubuntu 24.04.3 LTS", "Name": "lima-knight-net",
+            "ServerVersion": "29.0.1"}
+
+
+@pytest.fixture
+def net_confined(monkeypatch, real_net_problems):
+    """A knight-net that passes every confine reader, with a rootless daemon; each test breaks one. Only knight-net is
+    created, and the stand-ins sit on the confine module, so doctor's rows reach them through the same functions a
+    knight-net call's own check runs (confine.net_problems)."""
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: NET_INST if name == doctor.confine.NET else None)
+    for name in ("config_problems", "host_agent_problems", "profile_problems", "master_problems",
+                 "listener_problems", "log_problems"):
+        monkeypatch.setattr(doctor.confine, name, lambda *a, **k: [])
+    monkeypatch.setattr(doctor.confine, "host_agent_profile", lambda inst: "run")
+    monkeypatch.setattr(doctor.confine, "guest_alive", lambda inst: True)
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: False)
+    monkeypatch.setattr(doctor.confine, "host_agent_running", lambda name: False)
+    monkeypatch.setattr(doctor.confine, "filevault_on", lambda: True)
+    monkeypatch.setattr(doctor.confine, "docker_info", lambda name=doctor.confine.NAME, daemon=None: NET_INFO if name == doctor.confine.NET else _raise(AssertionError(name)))
+    return monkeypatch
+
+
+def test_role_net_runs_the_machine_rows_and_the_three_knight_net_rows_only(no_daemon, capsys):
+    assert "net" in doctor.ROLES
+    assert [(group, name) for group, name, _ in doctor.ROWS if group == doctor.NET] == [(doctor.NET, "knight-net"), (doctor.NET, "net runtimes"), (doctor.NET, "net images")]
+    assert cli.main(["doctor", "--role", "net"]) == 0
+    out = capsys.readouterr().out
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-re", "re runtimes"):
+        assert status_of(out, name) == "not checked", (name, out)
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-net", "net runtimes", "net images", "custody", "backups", "evidence"):
+        assert status_of(out, name) == "ok", (name, out)
+    assert "this session runs the net role" in out
+    assert status_of(out, "anchor") == "warn"
+    assert "0 failed, 1 warnings, 10 not checked" in out
+
+
+@pytest.mark.parametrize(("reader", "value", "phrase"), [
+    ("config_problems", ["host folders are mounted"], "host folders are mounted"),
+    ("host_agent_problems", ["process 4343 is not this instance's limactl host agent"], "not this instance's"),
+    ("host_agent_profile", "none", "not sandboxed"),
+    ("host_agent_profile", "build", "build profile"),
+    ("host_agent_profile", "unknown", "cannot be identified"),
+    ("profile_problems", ["it can start a shell"], "start a shell"),
+    ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
+    ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
+    ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
+    ("guest_alive", False, "the guest does not answer"),
+    ("docker_desktop_vm_running", True, "Docker Desktop's VM runs beside knight-net"),
+    ("host_agent_running", True, "knight-re's host agent runs beside knight-net"),
+    ("filevault_on", None, "FileVault is not on"),
+    ("filevault_on", False, "FileVault is not on"),
+])
+def test_net_vm_reads_ok_only_when_every_confine_reader_passes(net_confined, reader, value, phrase):
+    assert doctor.net_vm() == doctor.Check("knight-net", doctor.OK, doctor.NET_VM_OK)
+    assert doctor.NET_VM_OK.startswith("basis confined_vm_runc: ")
+    net_confined.setattr(doctor.confine, reader, lambda *a, _v=value, **k: _v)
+    check = doctor.net_vm()
+    assert check.name == "knight-net" and check.status == doctor.FAIL and phrase in check.detail, check
+    # The two rows read the list a knight-net call checks before it runs, and nothing else: together they name it whole.
+    runtimes = doctor.net_runtimes()
+    assert runtimes.status == (doctor.WARN if reader == "config_problems" else doctor.OK), runtimes
+    assert check.detail == "; ".join(doctor.confine.net_problems())
+
+
+@pytest.mark.parametrize(("platform", "instance", "status", "phrase"), [
+    ("linux", NET_INST, doctor.SKIP, "not macOS"),
+    ("darwin", None, doctor.WARN, "not created; vm/knight-net.sh create, build, then start"),
+    ("darwin", {**NET_INST, "status": "Stopped"}, doctor.WARN, "stopped; vm/knight-net.sh start"),
+    ("darwin", _raise, doctor.WARN, "limactl is not installed or did not answer"),
+])
+def test_net_rows_look_at_nothing_off_macos_and_warn_until_knight_net_runs(net_confined, platform, instance, status, phrase):
+    net_confined.setattr(doctor.sys, "platform", platform)
+    if instance is _raise:
+        net_confined.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: _raise(doctor.confine.ConfineError("limactl is not installed or did not answer")))
+    else:
+        net_confined.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME, _i=instance: _i if name == doctor.confine.NET else None)
+    vm, runtimes = doctor.net_vm(), doctor.net_runtimes()
+    assert vm.status == status and phrase in vm.detail, vm
+    assert runtimes.status == status, runtimes
+    # A knight-net config that opens a way to the Mac fails, running or not, and the runtime row waits for it.
+    if platform == "darwin" and instance is not _raise:
+        net_confined.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**NET_INST, "status": "Stopped"} if name == doctor.confine.NET else None)
+        net_confined.setattr(doctor.confine, "config_problems", lambda inst, name=doctor.confine.NAME: ["host folders are mounted"] if name == doctor.confine.NET else [])
+        assert doctor.net_vm() == doctor.Check("knight-net", doctor.FAIL, "host folders are mounted")
+        assert doctor.net_runtimes() == doctor.Check("net runtimes", doctor.WARN, "skipped: knight-net is not usable")
+
+
+@pytest.mark.parametrize(("change", "phrase"), [
+    ({"SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"]}, "not rootless"),
+    ({"Runtimes": {"runc": {}, "runsc": {"path": "/usr/bin/runsc", "runtimeArgs": ["--platform=systrap"]}}}, "runsc is registered"),
+    ({"Runtimes": {"runc": {}, "fast": {"path": "/usr/local/bin/runsc"}}}, "runsc is registered"),
+    ({"OperatingSystem": "Docker Desktop", "Name": "docker-desktop"}, "Docker Desktop's"),
+    ({"CgroupVersion": "1"}, "cgroup version 1, not 2"),
+    ({"LoggingDriver": "json-file"}, "container logs are on (json-file)"),
+])
+def test_net_runtimes_fails_a_rootful_daemon_one_that_registers_runsc_and_docker_desktop(net_confined, change, phrase):
+    check = doctor.net_runtimes()
+    assert check.name == "net runtimes" and check.status == doctor.OK, check
+    assert "rootless" in check.detail and "no runsc" in check.detail and "docker 29.0.1" in check.detail, check
+    info = {**NET_INFO, **change}
+    net_confined.setattr(doctor.confine, "docker_info", lambda name=doctor.confine.NAME, daemon=None: info if name == doctor.confine.NET else _raise(AssertionError(name)))
+    check = doctor.net_runtimes()
+    assert check.status == doctor.FAIL and phrase in check.detail, check
+    assert check.detail == "; ".join(doctor.confine.net_runtime_problems(info))
+    # The confinement row is the other half: a daemon's own word never fails it.
+    assert doctor.net_vm().status == doctor.OK
+    net_confined.setattr(doctor.confine, "docker_info", lambda name=doctor.confine.NAME, daemon=None: _raise(doctor.confine.ConfineError("the Docker daemon inside knight-net is not answering on its forwarded socket")))
+    check = doctor.net_runtimes()
+    assert check.status == doctor.FAIL and "not answering" in check.detail, check
+
+
+# vm/knight-net.sh build checks each tar's SHA-256 before it loads it, and nothing read back what the
+# load left on knight-net's daemon, so a tar whose image did not keep its id, or a tag a later load moved, ran unnoticed.
+# The net images row maps each manifest line back to the image a call runs (images.net_refs) and asks knight-net for that
+# image's id. Each test below failed before its change: doctor had no net images row.
+
+def _net_loaded(net_confined, tmp_path, change=None):
+    """knight-net's manifest beside LIMA_HOME as knight net images export writes it for the images the profiles name
+    now, and knight-net's daemon holding each under its name with the recorded id; `change` breaks one. Returns the refs."""
+    net_confined.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    refs = doctor.images.net_refs()
+    ids = {ref: "sha256:" + hashlib.sha256(ref.encode()).hexdigest() for ref in refs.values()}
+    lines = [f"{'a' * 64}  {file}  {ids[ref]}" for file, ref in refs.items()]
+    first = next(iter(refs.values()))
+    on_net = dict(ids)
+    if change == "moved":
+        on_net[first] = "sha256:" + "b" * 64
+    elif change == "absent":
+        on_net[first] = None
+    elif change == "stale line":
+        lines.append(f"{'a' * 64}  knight-zap-0123456789abcdef.tar  sha256:{'c' * 64}")
+    elif change == "missing line":
+        lines.pop(0)
+    folder = tmp_path / "knight-net-images"
+    folder.mkdir(parents=True)
+    if change != "no manifest":
+        (folder / "manifest").write_text("".join(f"{line}\n" for line in lines))
+    net = object()
+    net_confined.setattr(doctor.daemons, "knight_net", lambda: None if change == "no socket" else net)
+
+    def image_id(wanted, *, daemon):
+        assert daemon is net, "the net images row asked a daemon other than knight-net's"
+        if change == "daemon error":
+            raise doctor.daemons.DaemonError("the Docker daemon knight-net did not answer")
+        return on_net[wanted]
+
+    net_confined.setattr(doctor.images, "image_id", image_id)
+    return refs
+
+
+def test_net_images_reads_ok_when_each_manifest_image_is_on_knight_net_with_its_recorded_id(net_confined, home, tmp_path):
+    refs = _net_loaded(net_confined, tmp_path)
+    assert refs and all(ref.startswith("knight-") for ref in refs.values())
+    check = doctor.net_images_loaded()
+    assert check == doctor.Check("net images", doctor.OK, f"{len(refs)} images, each under the name a call runs it by "
+                                                         "with the id knight net images export recorded"), check
+
+
+@pytest.mark.parametrize(("change", "phrase"), [
+    ("moved", "on knight-net, and knight net images export recorded sha256:"),
+    ("absent", "is not on knight-net"),
+    ("stale line", "the manifest's knight-zap-0123456789abcdef.tar names no image a knight-net call runs now"),
+    ("missing line", "is not in knight-net's manifest"),
+    ("no manifest", "manifest is missing"),
+    ("no socket", "knight-net's Docker socket"),
+    ("daemon error", "the Docker daemon knight-net did not answer"),
+])
+def test_net_images_fails_a_loaded_image_whose_id_is_not_the_one_the_export_recorded(net_confined, home, tmp_path, change, phrase):
+    _net_loaded(net_confined, tmp_path, change)
+    check = doctor.net_images_loaded()
+    assert check.name == "net images" and check.status == doctor.FAIL and phrase in check.detail, check
+    # The confinement and runtime rows read other things, and a manifest never fails them.
+    assert doctor.net_vm().status == doctor.OK and doctor.net_runtimes().status == doctor.OK
+
+
+# The export folder moved beside LIMA_HOME, where Lima never reads it as an instance. Each test below
+# failed before its change: the row read LIMA_HOME/knight-net-images, and said nothing of a folder left there.
+
+OLD_FOLDER = "where Lima reads it as a broken instance; delete it"
+
+
+def test_net_images_warns_of_an_old_export_folder_left_under_lima_home(net_confined, home, tmp_path):
+    refs = _net_loaded(net_confined, tmp_path)
+    old = tmp_path / "vms" / "knight-net-images"
+    old.mkdir(parents=True)
+    (old / "manifest").write_text("not read\n")
+    check = doctor.net_images_loaded()
+    assert check == doctor.Check("net images", doctor.WARN, f"{len(refs)} images, each under the name a call runs it by "
+                                 "with the id knight net images export recorded; an old export folder "
+                                 f"{old} is under LIMA_HOME, {OLD_FOLDER}"), check
+
+
+def test_net_images_names_an_old_export_folder_beside_a_failure(net_confined, home, tmp_path):
+    _net_loaded(net_confined, tmp_path, "no manifest")
+    old = tmp_path / "vms" / "knight-net-images"
+    old.mkdir(parents=True)
+    # The old folder's manifest is never read in place of the new one's.
+    (old / "manifest").write_text("".join(f"{'a' * 64}  {file}  sha256:{'b' * 64}\n" for file in doctor.images.net_refs()))
+    check = doctor.net_images_loaded()
+    assert check.status == doctor.FAIL, check
+    assert f"{tmp_path.resolve() / 'knight-net-images' / 'manifest'} is missing" in check.detail, check
+    assert check.detail.endswith(f"; an old export folder {old} is under LIMA_HOME, {OLD_FOLDER}"), check
+
+
+@pytest.mark.parametrize(("lima_home", "reason"), [("/usr", "is /, the top of the disk"), ("/usr/bin", "is not yours")])
+def test_net_images_refuses_a_lima_home_whose_parent_is_the_top_of_the_disk_or_not_yours(net_confined, home, tmp_path, lima_home, reason):
+    if lima_home != "/usr" and os.geteuid() == 0:
+        pytest.skip("root owns /usr")
+    _net_loaded(net_confined, tmp_path)
+    net_confined.setenv("LIMA_HOME", lima_home)
+    folder = Path(lima_home).resolve().parent / "knight-net-images"
+    check = doctor.net_images_loaded()
+    assert check.name == "net images" and check.status == doctor.FAIL, check
+    assert check.detail.startswith(f"{folder} is refused: LIMA_HOME's parent ") and reason in check.detail, check
+
+
+@pytest.mark.parametrize(("kind", "reason"), [("link", "it is a symbolic link"),
+                                              ("775", "it is writable by its group or by everyone"),
+                                              ("parent", "LIMA_HOME's parent ")])
+def test_net_images_fails_an_export_folder_or_parent_that_is_not_only_the_operators(net_confined, home, tmp_path, kind, reason):
+    # Whoever can write the export folder can swap its manifest and tars together, and the row would
+    # check knight-net against that same manifest. Failed before its change: the row read such a folder as ok.
+    _net_loaded(net_confined, tmp_path)
+    folder = tmp_path / "knight-net-images"
+    if kind == "link":
+        folder.rename(tmp_path / "real-images")
+        folder.symlink_to(tmp_path / "real-images")
+    elif kind == "parent":
+        tmp_path.chmod(0o777)
+    else:
+        folder.chmod(int(kind, 8))
+    check = doctor.net_images_loaded()
+    try:
+        assert check.name == "net images" and check.status == doctor.FAIL, check
+        assert check.detail.startswith(f"{tmp_path.resolve() / 'knight-net-images'} is refused: {reason}"), check
+    finally:
+        tmp_path.chmod(0o700)
+
+
+# The row held the export folder to the operator but not the files in
+# it, so a 755 folder holding a 666 manifest read as ok, while vm/knight-net.sh build now refuses it. The manifest and
+# each tar it names are held as the folder is. Each test below failed before its change: the row read every such file
+# as ok, and named a link "missing".
+
+@pytest.mark.parametrize("which", ["manifest", "tar"])
+@pytest.mark.parametrize(("kind", "reason"), [("link", "it is a symbolic link"), ("foreign", "it is not yours"),
+                                              ("666", "it is writable by its group or by everyone"),
+                                              ("664", "it is writable by its group or by everyone"),
+                                              ("646", "it is writable by its group or by everyone")])
+def test_net_images_fails_a_manifest_or_tar_that_is_a_link_or_not_only_the_operators(net_confined, home, tmp_path, which, kind, reason):
+    refs = _net_loaded(net_confined, tmp_path)
+    folder = tmp_path / "knight-net-images"
+    folder.chmod(0o755)
+    manifest = folder / "manifest"
+    # A tar the export wrote, as the build leaves it, for the manifest's first line; the row reads it as ok.
+    tar = folder / next(iter(refs))
+    tar.write_bytes(b"tar\n")
+    for p in (manifest, tar):
+        p.chmod(0o644)
+    assert doctor.net_images_loaded().status == doctor.OK
+    target = manifest if which == "manifest" else tar
+    if kind == "link":
+        target.rename(tmp_path / f"real-{target.name}")
+        target.symlink_to(tmp_path / f"real-{target.name}")
+    elif kind == "foreign":
+        real, want = os.lstat, tmp_path.resolve() / "knight-net-images" / target.name
+
+        def lstat(path, *args, **kw):
+            st = real(path, *args, **kw)
+            if isinstance(path, (str, os.PathLike)) and Path(path) == want:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.geteuid() + 1, *tuple(st)[5:10]))
+            return st
+
+        net_confined.setattr(os, "lstat", lstat)
+    else:
+        target.chmod(int(kind, 8))
+    check = doctor.net_images_loaded()
+    assert check == doctor.Check("net images", doctor.FAIL, f"{tmp_path.resolve() / 'knight-net-images' / target.name} "
+                                                           f"is refused: {reason}"), check
+
+
+def test_net_images_waits_for_knight_net_as_the_runtime_row_does(net_confined, home, tmp_path):
+    _net_loaded(net_confined, tmp_path)
+    net_confined.setattr(doctor.sys, "platform", "linux")
+    assert doctor.net_images_loaded().status == doctor.SKIP
+    net_confined.setattr(doctor.sys, "platform", "darwin")
+    net_confined.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**NET_INST, "status": "Stopped"} if name == doctor.confine.NET else None)
+    assert doctor.net_images_loaded() == doctor.Check("net images", doctor.WARN, "skipped: knight-net is not usable")
+
+
+@pytest.mark.parametrize(("running", "desktop", "status", "phrase"), [
+    ({"knight-re", "knight-net"}, False, doctor.FAIL, "knight-re runs beside knight-net"),
+    ({"knight-net"}, True, doctor.FAIL, "Docker Desktop's VM runs beside knight-net"),
+    ({"knight-re"}, True, doctor.FAIL, "Docker Desktop's VM runs beside knight-re"),
+    ({"knight-re", "knight-net"}, True, doctor.FAIL, "Docker Desktop's VM, knight-re and knight-net all run"),
+    ({"knight-net"}, False, doctor.OK, "knight-net runs alone"),
+    ({"knight-re"}, False, doctor.OK, "knight-re runs alone"),
+    (set(), True, doctor.OK, "neither knight-re nor knight-net is running"),
+    (set(), False, doctor.OK, "neither knight-re nor knight-net is running"),
+])
+def test_vm_neighbours_fails_when_knight_re_and_knight_net_both_run(monkeypatch, running, desktop, status, phrase):
+    # No two of Docker Desktop's VM, knight-re and knight-net fit in memory together (5 GiB each).
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**INST, "status": "Running" if name in running else "Stopped"})
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: desktop)
+    check = doctor.vm_neighbours()
+    assert check.name == "vm neighbours" and check.status == status and phrase in check.detail, check
+
+
+def test_vm_neighbours_still_fails_on_a_pair_when_one_instance_cannot_be_read(monkeypatch):
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: True)
+
+    def instance(name=doctor.confine.NAME):
+        if name == doctor.confine.NET:
+            raise doctor.confine.ConfineError("limactl is not installed or did not answer")
+        return INST
+    monkeypatch.setattr(doctor.confine, "instance", instance)
+    check = doctor.vm_neighbours()
+    assert check.status == doctor.FAIL and "Docker Desktop's VM runs beside knight-re" in check.detail, check
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: False)
+    check = doctor.vm_neighbours()
+    assert check.status == doctor.WARN and "knight-net: limactl is not installed or did not answer" in check.detail, check
+    assert "cannot tell whether" in check.detail, check
+
+
+DESKTOP_UNREAD = "could not tell whether Docker Desktop's VM runs (pgrep failed)"
+
+
+def test_knight_re_fails_as_a_check_that_could_not_be_made_when_the_desktop_vm_reader_raises(confined):
+    # Failed before its change: re_vm let the reader's ConfineError out, and before the reader raised it
+    # read a pgrep that could not look as "not running", so the row passed.
+    confined.setattr(doctor.confine, "docker_desktop_vm_running", lambda: _raise(doctor.confine.ConfineError(DESKTOP_UNREAD)))
+    assert doctor.re_vm() == doctor.Check("knight-re", doctor.FAIL, DESKTOP_UNREAD)
+
+
+@pytest.mark.parametrize(("running", "status", "phrase"), [
+    ({"knight-re"}, doctor.WARN, "cannot tell whether two of Docker Desktop's VM, knight-re and knight-net run together"),
+    ({"knight-net"}, doctor.WARN, "cannot tell whether two of Docker Desktop's VM, knight-re and knight-net run together"),
+    ({"knight-re", "knight-net"}, doctor.FAIL, "knight-re runs beside knight-net"),
+])
+def test_vm_neighbours_names_a_desktop_vm_reader_that_raises_as_a_check_that_could_not_be_made(monkeypatch, running, status, phrase):
+    # Failed before its change: vm_neighbours let the reader's ConfineError out. It never reads as
+    # "Docker Desktop's VM is off", and a pair the two instances make still fails.
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**INST, "status": "Running" if name in running else "Stopped"})
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: _raise(doctor.confine.ConfineError(DESKTOP_UNREAD)))
+    check = doctor.vm_neighbours()
+    assert check.name == "vm neighbours" and check.status == status and phrase in check.detail, check
+    assert "is off" not in check.detail and "runs alone" not in check.detail, check
+    if status == doctor.WARN:
+        assert check.detail.startswith(f"{DESKTOP_UNREAD}; "), check
 
 
 def test_an_unknown_role_is_refused(capsys):
@@ -1514,6 +1881,48 @@ def test_the_broker_keys_row_skips_a_closed_engagement(signed, idle_daemons, mon
     assert audit.closed_entry(audit.entries("lab-001")) is not None
     row = doctor.broker_keys()
     assert row.status == doctor.OK and "lab-001" not in row.detail, row
+
+
+# --- Mutation coverage for the knight-net doctor rows and vm neighbours ------------------------
+# Each test below pins detail or status a surviving mutant changed.
+
+
+def test_net_runtimes_skip_detail_names_why_it_was_skipped(net_confined):
+    # 642: off macOS the net runtimes row carries the knight-net SKIP reason, not the generic skipped line.
+    net_confined.setattr(doctor.sys, "platform", "linux")
+    check = doctor.net_runtimes()
+    assert check.status == doctor.SKIP and "not macOS" in check.detail, check
+
+
+def test_net_runtimes_ok_detail_lists_the_registered_runtimes(net_confined):
+    # 652: the OK detail names the daemon's runtimes, sorted, not an empty list.
+    check = doctor.net_runtimes()
+    assert check.status == doctor.OK
+    assert check.detail.startswith("[" + ", ".join(sorted(NET_INFO["Runtimes"])) + "],"), check
+
+
+def test_net_images_skip_detail_names_why_it_was_skipped(net_confined):
+    # 668: off macOS the net images row carries the knight-net SKIP reason.
+    net_confined.setattr(doctor.sys, "platform", "linux")
+    check = doctor.net_images_loaded()
+    assert check.status == doctor.SKIP and "not macOS" in check.detail, check
+
+
+def test_net_images_waits_with_a_warning_when_the_config_fails(net_confined):
+    # 670: a knight-net whose config fails leaves the net images row waiting (warn), not failing.
+    net_confined.setattr(doctor.confine, "config_problems",
+                         lambda inst, name=doctor.confine.NAME: ["host folders are mounted"] if name == doctor.confine.NET else [])
+    assert doctor.net_images_loaded() == doctor.Check("net images", doctor.WARN, "skipped: knight-net is not usable")
+
+
+def test_vm_neighbours_is_ok_and_reads_nothing_when_limactl_is_absent(monkeypatch):
+    # 710: with limactl not installed, vm neighbours reports neither VM runs and looks at no instance.
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
+    monkeypatch.setattr(doctor.confine, "instance",
+                        lambda name=doctor.confine.NAME: _raise(AssertionError("no instance is read when limactl is absent")))
+    assert doctor.vm_neighbours() == doctor.Check(
+        "vm neighbours", doctor.OK, "limactl is not installed, so neither knight-re nor knight-net runs on this machine")
 
 
 def test_gate_tests_fail_on_a_catalog_every_call_is_refused_on(monkeypatch):

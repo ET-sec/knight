@@ -274,6 +274,7 @@ jobs:
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_advisor_attacks.py
           tests/live/test_broker_live.py
+          tests/live/test_net_isolation_live.py
           tests/property/test_gate_properties.py
           tests/test_addresses.py
           tests/test_admission.py
@@ -295,6 +296,7 @@ jobs:
           tests/test_check_repo_parsers.py
           tests/test_check_repo_supply.py
           tests/test_check_repo_workflow_audit.py
+          tests/test_cli_dry_run.py
           tests/test_cli_sched.py
           tests/test_conftest_import_guard.py
           tests/test_conftest_umask.py
@@ -344,6 +346,7 @@ jobs:
           tests/test_trust.py
           tests/test_unstopped_line.py
           tests/test_verify.py
+          tests/test_vm_wrappers.py
           tests/test_witness.py
           tests/test_workflow_guard.py
 

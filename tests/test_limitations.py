@@ -2243,6 +2243,113 @@ def test_facts_lists_slice_3_6_pull_request_3b_as_merged() -> None:
         assert not closed.startswith("Slice 3.6 pull request 3b"), gap
 
 
+def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
+    """knight-net is built for a Mac alone, off macOS a knight-net call runs only on the
+    CI runner's stand-in, marked ci_stand_in, and the rootless daemon's measurements wait for the owner's run on the
+    Mac. Two rows say so, and facts.yaml lists this pull request as merged."""
+    from knight import run
+
+    gap, effect, closed = _row_with(_gap_rows(), "knight-net runs only on a Mac")
+    for phrase in ("macOS", "`web_daemon: knight-net`", "`confined_vm_runc`", "`ci_stand_in`",
+                   "root owned marker", "rootful override", "refused", "test evidence", "no knight-net VM",
+                   "`isolation_basis`", "M3b pull request 13"):
+        assert phrase in effect, phrase
+    assert "decision 0020" in closed and "Editions" in closed, closed
+    assert run.CONFINED_VM_RUNC == "confined_vm_runc" and run.CI_STAND_IN == "ci_stand_in"
+    assert run.NET_OFF_MACOS.startswith("knight-net runs only on macOS")
+    gap, effect, closed = _row_with(_gap_rows(), "knight-net's rootless daemon is not yet measured")
+    for phrase in ("rootless", "cgroup", "`--memory`", "`--pids-limit`", "`--cpus`", "guard", "broker",
+                   "`tests/live/test_net_isolation_live.py`", "is made rootful", "`docs/runtime.md`"):
+        assert phrase in effect, phrase
+    assert "`KNIGHT_NET_TESTS=1`" in closed and "section 9" in closed, closed
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    assert "M3b pull request 1a" in merged and "M3b" not in merged
+
+
+def test_limitations_says_knight_nets_gateway_answers_the_guests_name_questions() -> None:
+    """Lima's host agent holds a DNS stub at knight-net's gateway that answers the guest. One
+    row says what it answers, and names residual R12."""
+    gap, effect, closed = _row_with(_gap_rows(), "knight-net's gateway answers the guest's name questions")
+    assert (
+        "The host agent's DNS stub at the gateway answers the guest. For every name but Lima's own two it gives no "
+        "record: \"no such name\" for an IPv4 question and an empty answer for an IPv6 one. It answers Lima's two names "
+        "with addresses of the VM's own network. It asks macOS nothing that succeeds, and the Mac's hosts file cannot be "
+        "read through it (measured 2026-11-14)."
+    ) in effect, effect
+    for phrase in ("192.168.5.2 port 53", "mDNSResponder", "`vm/probes/no-udp.sh`", "section 12 of `docs/runtime.md`"):
+        assert phrase in effect, phrase
+    assert "residual R12" in closed and "`docs/runtime.md`" in closed, closed
+
+
+def test_limitations_says_a_done_knight_net_call_whose_cleanup_is_incomplete_exits_0() -> None:
+    """The exit status of a done call that ended unstopped stays as it is, and the
+    choice of its exit goes to the owner. One row says so, lays out both options and says the call stays done."""
+    gap, effect, closed = _row_with(_gap_rows(), "A done knight-net call whose cleanup is incomplete exits 0")
+    for sentence in (
+        "A knight-net call whose tool finished while its guard or container may still stand ends `done`, its findings "
+        "kept, and `knight run` exits 0 for it, as for any done call.",
+        "Its terminal prints the record's `cleanup` text and the daemon, and says that this daemon takes no further "
+        "call until it is recreated; its record and its `call` entry carry `unstopped` and `cleanup`.",
+        # The error of such a call whose `call` entry was not written gives the same lines.
+        "When its `call` entry cannot be written, `knight run` prints an error in their place that names `knight halt` "
+        "and gives the same lines.",
+        "A script that reads only the exit status sees success.",
+        "Two exits are laid out for the owner: exit 0 with those lines, as today, or an exit of its own for a call that "
+        "is done with its cleanup incomplete, whose results are valid while its daemon needs a recreate.",
+        "Whichever is picked, the call stays `done` and its findings are kept and shown.",
+    ):
+        assert sentence in effect, sentence
+    assert closed == "The owner's choice of that exit status; until then a done call whose cleanup is incomplete exits 0", closed
+
+
+def test_limitations_says_failed_knight_net_rows_whose_mark_is_unwritten_refuse_only_their_own_engagement() -> None:
+    """A call refused for knight-net's rows binds no stamp, so when its spent mark cannot be
+    written the only means left is its engagement's chain. One row says another engagement then runs on the daemon,
+    and what closes it."""
+    gap, effect, closed = _row_with(_gap_rows(), "Failed knight-net rows whose mark is unwritten refuse only their own engagement")
+    for sentence in (
+        "A call refused for its rows never binds the daemon, so on a daemon no stamp names yet a mark that cannot be "
+        "written, as when `$KNIGHT_HOME/knight-net/` cannot be written, leaves no stamp at all.",
+        "Another engagement's chain holds no such entry, so once the folder can be written and the rows pass, that "
+        "engagement's first call binds the daemon and runs on it, though decision 0020 asks for a recreate after any "
+        "failed row.",
+        "When a later call of the first engagement comes first, it writes the mark, and the stamp then refuses the "
+        "other engagement.",
+        # With the refused call's own entry unwritten too, no means is left.
+        "When the refused call's own `call` entry cannot be written either, as on a full disk, nothing refuses the next "
+        "call of any engagement on that daemon once the rows pass; the error `knight run` prints for the call gives its "
+        "reasons and names the daemon and the recreate.",
+    ):
+        assert sentence in effect, sentence
+    # The whole column, so it names a stamp that can be built: one bound before the rows are read.
+    assert closed == (
+        "A stamp bound to the engagement before the rows are read, so a call whose stamp cannot be written is refused "
+        "before its rows, and a failed row whose mark cannot be written still leaves a stamp that refuses another "
+        "engagement; until then recreate knight-net after any failed row"
+    ), closed
+
+
+def test_limitations_says_an_unstopped_knight_net_lookup_whose_mark_and_call_entry_are_unwritten_refuses_nothing() -> None:
+    """A lookup that fails unstopped before the commit writes no start, so with its mark and
+    its `call` entry both unwritten nothing refuses its engagement's next call on the daemon. One row says so, what
+    the error says, and what closes it."""
+    gap, effect, closed = _row_with(_gap_rows(), "An unstopped knight-net lookup whose mark and call entry are unwritten refuses nothing")
+    for sentence in (
+        "A knight-net call whose lab name lookup finishes while the lookup's guard removal is not confirmed fails "
+        "before its commit, so the audit chain holds no start of it.",
+        "When its spent mark cannot be written, as when `$KNIGHT_HOME/knight-net/` cannot be written, and its `call` "
+        "entry cannot be written either, as on a full disk, nothing records that the daemon is spent, and the next "
+        "call of that engagement on the daemon runs.",
+        "A call of another engagement is still refused, since the stamp names the first.",
+        "The error `knight run` prints for the call says that nothing refuses the next call of the engagement on that "
+        "daemon, and to recreate it before any further call.",
+        "Section 12 of `docs/runtime.md` says what refuses a spent daemon",
+    ):
+        assert sentence in effect, sentence
+    assert closed == ("A chain entry written before the lookup that the chain check reads; until then recreate knight-net "
+                      "when that error is printed"), closed
+
+
 
 
 

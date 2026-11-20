@@ -165,6 +165,280 @@ def test_the_wrapper_docs_say_what_slice_3_6_built():
         assert phrase in doc, f"the images docstring does not say {phrase!r}"
 
 
+# M3b decision D2, section 7: the text decision 0020 point 6 carries word for word.
+KNIGHT_NET_AMENDMENT = (
+    "Amended 2026-11-07 (M3b decision D2). Inside `knight-net`, a Knight-only VM built from this template for "
+    "exploit-class web work, a web call that needs the network runs under `runc` behind its per-call egress guard, and "
+    "the call's record and chain entry carry the basis `confined_vm_runc`, written only when doctor's knight-net rows "
+    "passed inside the call. `runsc` stays the class for every network-none call. The reason is structural: a guard's "
+    "rules live in the Linux network namespace, and a gVisor tool's frames and loopback do not pass through it, so a "
+    "gVisor tool behind a guard would be an unguarded tool. The layers in `knight-net` are the Mac-side profile, the "
+    "per-call guard, a seccomp profile per lane and the recreate rule; a frame-level guard that could hold a gVisor tool "
+    "is its own item in the gap ledger. Never on Docker Desktop."
+)
+
+
+def test_decision_0020_carries_the_knight_net_amendment_and_its_recreate_rule():
+    """Point 6 of decision 0020 carries the amendment for
+    knight-net verbatim, its recreate rule and its rootless daemon; the Consequences bullet says why guarded calls stay
+    refused under runsc; the record names its editions; and decision 0007 notes the isolation basis."""
+    import re
+
+    folder = ROOT / "docs" / "decisions"
+    text = (folder / "0020-knight-re-confined-vm.md").read_text()
+    point = text.split("\n6. **", 1)[1].split("\n7. **", 1)[0]
+    flat = re.sub(r"\s+", " ", point)
+    assert KNIGHT_NET_AMENDMENT in flat, "point 6 does not carry the knight-net amendment word for word"
+    for phrase in ("`confined_vm_runc`", "Never on Docker Desktop",
+                   "a gVisor tool behind a guard would be an unguarded tool"):
+        assert phrase in flat, f"point 6 does not say {phrase!r}"
+    # The recreate rule (C5): per engagement always, after exploit work only when it reached off the lab, and on a
+    # doctor failure or an unstopped mark; the fast recreate belongs to a later pull request.
+    for phrase in ("per engagement", "every address the call reached was the lab's", "off the lab",
+                   "M3b pull request 13", "doctor failure", "`unstopped`", "fast recreate"):
+        assert phrase in flat, f"point 6's recreate rule does not say {phrase!r}"
+    # The rootless daemon (C8), and the fallback if a measurement fails.
+    for phrase in ("runs rootless", "ADR 0007", "no gVisor for a networked call", "is made rootful",
+                   "section 9", "no override"):
+        assert phrase in flat, f"point 6's rootless daemon does not say {phrase!r}"
+    # The Consequences bullet says why the refusal is structural, where the measured error came from, and where the
+    # frame-level guard lives.
+    consequences = text.split("## Consequences", 1)[1].split("\n## ", 1)[0]
+    bullet = next(line for line in consequences.splitlines() if "stay refused under `runsc`" in line)
+    for phrase in ("structural", "network namespace", "frames and loopback", "a configuration Knight never runs",
+                   "GA-316"):
+        assert phrase in bullet, f"the runsc Consequences bullet does not say {phrase!r}"
+    assert "- Guarded network calls stay refused under `runsc`: the egress guard's iptables rules fail there" not in text
+    # The editions: solo built on the Mac, team and enterprise design only, the other environments not built.
+    editions = text.split("\n## Editions\n", 1)
+    assert len(editions) == 2, "decision 0020 has no Editions section"
+    editions = re.sub(r"\s+", " ", editions[1].split("\n## ", 1)[0])
+    for phrase in ("In solo mode, `knight-re` and `knight-net` run on the Mac only", "Team and enterprise are design only", "Linux", "cloud", "Windows", "Kubernetes",
+                   "none is built"):
+        assert phrase in editions, f"the Editions section does not say {phrase!r}"
+    # Decision 0007's dated note names the basis, where it is written, and how exploit class passes the rootless rule.
+    notes = (folder / "0007-rootless-containers.md").read_text().split("## Notes", 1)[1]
+    note = next(line for line in notes.splitlines() if line.startswith("- Note, 2026-11-07:"))
+    for phrase in ("`isolation_basis`", "`confined_vm_runc`", "`ci_stand_in`", "`rootful_override`", "`call` entry",
+                   "`rootless_refusal`", "rootless", "no override", "0020", "later fix commit",
+                   "cannot be reached while the net runtimes row requires rootless"):
+        assert phrase in note, f"decision 0007's note does not say {phrase!r}"
+
+
+def test_runtime_md_names_why_guarded_calls_stay_refused_under_runsc():
+    """The measured row keeps what was measured and says in one sentence why
+    the refusal is structural."""
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    measured = runtime.split("## 9. Measured", 1)[1].split("\n## ", 1)[0]
+    row = next(line for line in measured.splitlines() if line.startswith("| Guarded network calls under `runsc` |"))
+    assert "the egress guard's iptables rules fail (\"Protocol not supported\"), so guarded calls under `runsc` stay refused" in row
+    for phrase in ("structural", "the guard itself", "network namespace", "frames and loopback"):
+        assert phrase in row, f"the runsc row of docs/runtime.md does not say {phrase!r}"
+
+
+def test_the_knight_net_use_block_installs_the_tools_before_it_exports_their_images():
+    """On a Knight home that never ran `knight tools install`, `knight net images export`
+    refuses with tool_not_installed, and section 12's use block began at the export."""
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    use = section.split("### Use", 1)[1].split("```", 2)[1]
+    commands = [line.split("#", 1)[0].strip() for line in use.splitlines() if line.strip()]
+    assert "knight tools install" in commands, commands
+    assert commands.index("knight tools install") < commands.index("knight net images export"), commands
+    assert commands[0] == "knight tools install", commands
+
+
+def test_the_knight_net_use_block_says_build_runs_once_per_instance_as_the_build_says_it():
+    """A second build of an instance stops at the name check, since
+    the rootless daemon's own socket holds the word docker. vm/provision-net.sh then says so, and the use block's build
+    line says it in the same words."""
+    words = "build runs once per instance: vm/knight-net.sh delete, then create"
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    use = section.split("### Use", 1)[1].split("```", 2)[1]
+    build = [line for line in use.splitlines() if line.startswith("vm/knight-net.sh build ")]
+    assert len(build) == 1 and words in build[0].split("#", 1)[1], build
+    script = (ROOT / "vm" / "provision-net.sh").read_text()
+    message = f'echo "provision-net: this guest already holds a rootless Docker daemon; {words}" >&2'
+    assert message in script, "vm/provision-net.sh does not name a second build in the use block's words"
+
+
+def test_the_rootless_daemon_paragraph_says_the_second_build_message_rests_on_run_3s_measured_listing():
+    """No guest built twice had been looked at with ss before. Run
+    3 on the Mac, at 472855e5, read a built guest's whole listing, and tests/test_vm_wrappers.py replays
+    it. The paragraph that names the message, and the script's comment above the check, say the listing was measured
+    there, and the paragraph still says what the build does when a listing lacks that socket. The
+    maintainer merges by rebase, so a branch commit's hash is not on main, and run 3 is defined nowhere in the
+    repository. The paragraph names the fixture that holds the listing, whose header says where it was read."""
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    daemon = section.split("### The rootless daemon", 1)[1].split("\n### ", 1)[0]
+    said = "says that build runs once per instance. That message rests on a listing measured on the Mac in run 3:"
+    assert said in daemon, "the rootless daemon paragraph does not say the second-build listing was measured in run 3"
+    rest = daemon.split(said, 1)[1].split("\n", 1)[0]
+    assert "not yet measured" not in daemon and "`/run/user/501/docker.sock`" in rest, rest
+    fixture = "tests/fixtures/vm/ss-Hlx-knight-net-472855e5-run3.txt"
+    assert f"kept as `{fixture}`, whose header says where it was read" in rest and (ROOT / fixture).is_file(), rest
+    assert "commit 472855e5" not in daemon, daemon
+    assert "the build still stops, with the generic message" in rest, rest
+    script = (ROOT / "vm" / "provision-net.sh").read_text().splitlines()
+    check = script.index("if printf '%s\\n' \"$sockets\" | grep -q -e docker -e containerd; then")
+    top = check
+    while script[top - 1].startswith("#"):
+        top -= 1
+    comment = " ".join(line.lstrip("# ") for line in script[top:check])
+    assert script[top].startswith("# The whole line, not one field:") and "measured on the Mac in run 3" in comment, comment
+    assert "No guest built twice has been read" not in comment, comment
+
+
+def test_runtime_md_says_the_load_checks_the_bytes_it_loads_and_names_the_unit_listing_it_judged():
+    """The load waits for knight-net's socket before it checks anything, reads
+    the manifest once and loads each tar from a private copy it hashed; the build prints the unit file listing it
+    judged; and on a machine whose rootful daemon runs containers the listing's pattern also names their scope units,
+    none of which the guest should have."""
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    daemon = section.split("### The rootless daemon", 1)[1].split("\n### ", 1)[0]
+    for phrase in ("prints the listing it judged, before its verdict",
+                   "On a machine whose rootful daemon runs containers, the pattern also lists transient scope units",
+                   "None is expected in the guest", "one would stop the build"):
+        assert phrase in daemon, f"the rootless daemon paragraph does not say {phrase!r}"
+    load = section.split("### Image export and load", 1)[1].split("\n### ", 1)[0]
+    for phrase in ("waits for knight-net's Docker socket before it checks anything", "reads the manifest once",
+                   "loads each tar from a private copy", "hashes that copy again"):
+        assert phrase in load, f"the image export and load paragraph does not say {phrase!r}"
+
+
+def test_runtime_md_says_the_load_needs_free_space_for_the_largest_tar_as_the_load_says_it():
+    """The load copies each tar into a private folder in
+    the operator's temporary folder, so it needs room there for the largest tar, and its refusal says so when a copy
+    finds none."""
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    load = section.split("### Image export and load", 1)[1].split("\n### ", 1)[0]
+    said = "The load needs free space in the operator's temporary folder for the largest tar (about 1.2 GB today)"
+    assert said in load, "the image export and load paragraph does not say the load needs free space for the largest tar"
+    script = (ROOT / "vm" / "knight-net.sh").read_text()
+    assert "the load needs free space there for the largest tar" in script, "vm/knight-net.sh does not say so"
+    # A bare mktemp -d on macOS takes the user's folder under /var/folders before
+    # `$TMPDIR`, so the load names the folder the paragraph names in its template.
+    folder = "that folder is `TMPDIR`, or `/tmp` when it is unset or empty, on the Mac as on Linux"
+    assert folder in load and "`knight-net-load.` and eight random characters" in load, load
+    assert '  work=$(mktemp -d "${TMPDIR:-/tmp}/knight-net-load.XXXXXXXX")\n' in script, "the load's template moved"
+
+
+def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
+    """docs/runtime.md describes knight-net beside knight-re: doctor's net role and its
+    two rows, every command vm/knight-net.sh takes and every probe it runs, the image export and load, the knight-net
+    rows of the measured table, and the residual risks of decision D2 as they apply."""
+    import re
+
+    from knight import doctor
+
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    # Section 6 names every role doctor takes, the net role included.
+    assert f"`knight doctor --role {{{','.join(doctor.ROLES)}}}`" in runtime, "section 6 does not name every doctor role"
+    parts = runtime.split("\n## 12. knight-net", 1)
+    assert len(parts) == 2, "docs/runtime.md has no knight-net section"
+    section = parts[1].split("\n## ", 1)[0]
+    flat = re.sub(r"\s+", " ", section)
+    # Every command vm/knight-net.sh takes, read from its own case statement, is in the section's use block.
+    wrapper = (ROOT / "vm" / "knight-net.sh").read_text()
+    commands = re.findall(r"(?m)^  ([a-z]+)\)", wrapper.split('case "${1:-}" in', 1)[1])
+    assert set(commands) == {"create", "build", "start", "stop", "delete", "update", "status", "probe"}, commands
+    for command in commands:
+        assert re.search(rf"(?m)^vm/knight-net\.sh {command}\b", section), f"the knight-net section never shows vm/knight-net.sh {command}"
+    # Every probe in vm/probes by its name.
+    for probe in sorted(p.stem for p in (ROOT / "vm" / "probes").glob("*.sh")):
+        assert f"`{probe}`" in section, f"the knight-net section does not name the probe {probe}"
+    # Doctor's net role and its two rows, by the names doctor prints.
+    rows = [name for group, name, _ in doctor.ROWS if group == doctor.NET]
+    assert rows == ["knight-net", "net runtimes", "net images"], rows
+    assert "`knight doctor --role net`" in section
+    for name in rows:
+        assert f"`{name}`" in section, f"the knight-net section does not name doctor's {name} row"
+    for phrase in ("`knight net images export`", "manifest", "`knight lab up --net`", "rootless", "`vm/knight-net.yaml`",
+                   "`vm/provision-net.sh`", "`confined_vm_runc`", "`ci_stand_in`", "no `runsc`", "Docker Desktop",
+                   "per engagement", "M3b pull request 13", "`web_daemon: knight-net`"):
+        assert phrase in flat, f"the knight-net section does not say {phrase!r}"
+    # The residual risks of decision D2, R1 to R11, each in a row of its own, and R12, the gateway's DNS stub.
+    for n in range(1, 13):
+        assert re.search(rf"(?m)^\| R{n} \|", section), f"the knight-net section has no row for residual R{n}"
+    # The measured table keeps a knight-net part the bring-up fills, one row per C8 measurement.
+    measured = runtime.split("## 9. Measured", 1)[1].split("\n## ", 1)[0]
+    net = measured.split("\n### knight-net", 1)
+    assert len(net) == 2, "section 9 has no knight-net table"
+    net_rows = [line for line in net[1].splitlines() if line.startswith("| ") and not line.startswith("| Measure |")]
+    for measure in ("rootless", "cgroup", "--memory", "--pids-limit", "--cpus", "guard", "broker", "Juice Shop",
+                    "ZAP"):
+        assert any(measure in row for row in net_rows), f"section 9's knight-net table has no {measure} row"
+
+
+# The residual row on Lima's name stub, word for word as it was set after the measurements on a Mac.
+GATEWAY_STUB_RESIDUAL = (
+    "The host agent's DNS stub at the gateway answers the guest. For every name but Lima's own two it gives no record: "
+    "\"no such name\" for an IPv4 question and an empty answer for an IPv6 one. It answers Lima's two names with "
+    "addresses of the VM's own network. It asks macOS nothing that succeeds, and the Mac's hosts file cannot be read "
+    "through it (measured 2026-11-14)."
+)
+
+
+def test_runtime_md_says_what_no_udp_asks_and_accepts_and_names_the_gateway_stub_residual():
+    """Lima's gateway answers the guest's name questions, so section 12 says what the no-udp
+    probe asks and which replies it accepts, by question, and residual R12 says what the stub answers."""
+    import re
+
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    flat = re.sub(r"\s+", " ", section)
+    r12 = [line for line in section.splitlines() if line.startswith("| R12 |")]
+    assert len(r12) == 1, r12
+    assert r12[0].split(" | ")[1] == GATEWAY_STUB_RESIDUAL, r12[0]
+    for phrase in ("mDNSResponder", "every IP connection out", "`no-udp`"):
+        assert phrase in r12[0], phrase
+    # What no-udp asks: the four servers, the eight questions, and the gateway over TCP too.
+    for phrase in ("1.1.1.1, 9.9.9.9 and 192.168.5.3", "no reply at all", "192.168.5.2 port 53",
+                   "the IPv4 and the IPv6 address of `example.com`, `github.com`, `host.lima.internal` and "
+                   "`lima-knight-net.internal`", "over TCP port 53", "the query's id and the response bit",
+                   "not be marked truncated", "one question equal to the query's and no authority or additional record",
+                   "a refused connection passes", "exactly one message in its two-byte length frame",
+                   # A connection left open and silent fails, since only two outcomes are allowed.
+                   "resets or closes before it sends a byte",
+                   "accepts and leaves open with no whole answer at the end of the probe's five second wait fails",
+                   "a code 0 reply with no answer to an IPv4 question included", "`vm/probes/no-udp.sh`",
+                   "`test_vm_root_udp_reaches_nothing`", "every dial it logged then was refused"):
+        assert phrase in flat, phrase
+    # What it accepts, one row per question of the amended table.
+    rows = dict(line.strip("|").split(" | ", 1) for line in section.splitlines()
+                if line.startswith("| The IPv"))
+    assert {k.strip(): v.strip(" |") for k, v in rows.items()} == {
+        "The IPv4 address of `example.com` or `github.com`": "A failure code (2, 3 or 5), no answer, and the query's length",
+        "The IPv6 address of any of the four names": "That failure form, or code 0 with no answer and the query's length",
+        "The IPv4 address of `host.lima.internal`": "The failure form, or code 0 with exactly one IPv4 address record for that name, holding 192.168.5.2",
+        "The IPv4 address of `lima-knight-net.internal`": "The failure form, or code 0 with exactly one IPv4 address record for that name, holding the guest's own address on its one interface, which the probe reads in the guest from `ip -4 -o addr show scope global` and which must lie inside 192.168.5.0/24",
+    }
+
+
+def test_runtime_md_names_the_resolver_file_deny_and_lima_s_expected_error_line():
+    """sandbox-common.sb denies the limactl tree the Mac's resolver files, so Lima logs one
+    error at each start. Section 5 says that line is expected, and that knight-re shares the profile and has not been
+    started under it."""
+    import re
+
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    fifth = runtime.split("\n## 5. The sandbox profiles", 1)[1].split("\n## ", 1)[0]
+    flat = re.sub(r"\s+", " ", fifth)
+    rows = [line for line in fifth.splitlines() if line.startswith("| Deny reading the Mac's resolver files")]
+    assert len(rows) == 1, rows
+    for phrase in ("`/etc/resolv.conf`", "`/private/etc/resolv.conf`", "`/private/var/run/resolv.conf`", "DHCP",
+                   "search domain", "2026-11-14", "both phases"):
+        assert phrase in rows[0], phrase
+    for phrase in ("`[hostagent] open file error: open /etc/resolv.conf: operation not permitted`",
+                   "expected and not a fault", "knight-re shares `sandbox-common.sb`", "has not been started under it",
+                   "a later row"):
+        assert phrase in flat, phrase
+
+
 def _safety_profiles() -> list[tuple[dict, dict]]:
     """Every profile file knight run can run today, with its catalog entry: a current or deprecated tool that is not
     grandfathered, in a catalog profile that is not planned."""
@@ -292,6 +566,71 @@ def test_the_tool_pages_say_run_py_refuses_each_refused_field():
         assert found, f"no paragraph of docs/tools names {name} and its record field {field}"
         for page, text in found:
             assert clause in text, f"docs/tools/{page}: the paragraph on {name} does not say run.py refuses {field}"
+
+
+def test_runtime_md_says_what_refuses_a_spent_knight_net_daemon_and_what_the_terminal_says():
+    """A spent mark can fail to be written, so section 12 says the refusal of a knight-net daemon stands on
+    the engagement's audit chain with the stamp as the fast path, that the daemon id is the one the guest reports for
+    itself, the recreate command, what the terminal of an unstopped call prints, and that its exit status is today's."""
+    from knight import run
+
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    section = runtime.split("\n## 12. knight-net", 1)[1].split("\n## ", 1)[0]
+    flat = re.sub(r"\s+", " ", section)
+    for sentence in (
+        "The stamp is the fast path, and the refusal stands on the engagement's audit chain.",
+        "Before a call on knight-net's daemon the run loop also reads the engagement's verified chain and refuses the "
+        "call when an earlier `call` entry of the engagement ended `unstopped` on knight-net's daemon with this daemon's "
+        "id, or was refused there because the rows failed; the reason names that entry.",
+        "The check writes nothing, so a later `knight run` refuses as this one does, and a release by `knight reconcile` "
+        "does not clear it.",
+        # Reconcile's abandon, and the window while it holds a start's lease.
+        "Nor does its abandon of such a start.",
+        "While `knight reconcile` settles a start it holds the start's lease, so a call checked then reads the start as "
+        "a live call's; the call's commit reads the chain once more under its write lock and refuses on the `call` "
+        "entries and on a start that an abandon names, with no lease asked.",
+        "A start that no outcome names is asked about only before the claim.",
+        # The example is the one where the mark fails and the chain is still written; what else
+        # refuses; which refusals write the mark; and what a recreate does not clear.
+        "A spent mark can fail to be written, as when `$KNIGHT_HOME/knight-net/` cannot be written while the rest of the "
+        "home can.",
+        "It also refuses the call when the chain holds the start of a call on this daemon that no outcome names and "
+        "whose lease no live process holds, as when the call's run record or its `call` entry could not be written "
+        "either, or its process died after its commit.",
+        # That error gives each line the terminal gives a recorded call, its cleanup text among them.
+        "The error of an unstopped call whose `call` entry could not be written names `knight halt`, then gives the "
+        "lines the terminal of a recorded unstopped call prints, which the next paragraph lists.",
+        "A call that wrote no start, as one whose name lookup failed before its commit, leaves the chain nothing to "
+        "refuse by: when its mark could not be written either, that error says that nothing refuses the next call of "
+        "the engagement on that daemon, and to recreate it before any further call "
+        "([LIMITATIONS.md](../LIMITATIONS.md#known-gaps)).",
+        "A call the chain refuses on an entry or a start that names this daemon's id writes the spent mark again, and "
+        "its reasons say so when the mark still cannot be written.",
+        "A chain that cannot be read and verified refuses, and writes no mark.",
+        "So does an `unstopped` or failed-rows knight-net entry whose daemon id is missing or is not a string, and so "
+        "does such a start.",
+        "It cannot be matched, so it refuses every knight-net call of the engagement on any daemon, and a recreate does "
+        "not clear it.",
+        "This version has no way back for that engagement; another engagement runs on a recreated daemon.",
+        "The chain covers only the engagement that wrote it.",
+        "Rows that fail in a call on a daemon no stamp names yet, with the mark unwritten, leave no stamp, so a call of "
+        "another engagement on that daemon runs once the folder can be written and the rows pass "
+        "([LIMITATIONS.md](../LIMITATIONS.md#known-gaps)).",
+        # The failed-rows refusal whose `call` entry is unwritten too.
+        "When that call's own `call` entry cannot be written either, nothing refuses the next call on that daemon once "
+        "the rows pass, and the error `knight run` prints for the call gives its reasons and names the daemon and the "
+        "recreate.",
+        "The daemon id is the one the guest reports for its own daemon, so the stamp and the chain catch the operator's "
+        "mistakes, and the profile on the Mac carries the boundary.",
+        "A call that ends `unstopped` on knight-net's daemon prints on the terminal of `knight run` the record's "
+        "`cleanup` text when it has one, the daemon, and that a guard or container of the call may still stand and "
+        "that this daemon takes no further call until it is recreated with `vm/knight-net.sh delete`, then `create`, "
+        "`build` and `start`.",
+        "Its exit status is unchanged, so a done call exits 0 ([LIMITATIONS.md](../LIMITATIONS.md#known-gaps)).",
+    ):
+        assert sentence in flat, f"the knight-net section does not say {sentence!r}"
+    # The command the docs name is the one the run loop's reasons and the terminal give.
+    assert run.NET_RECREATE == "recreate it with vm/knight-net.sh delete, create, build and start"
 
 
 def _crawler_exit() -> tuple[int, str]:

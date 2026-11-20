@@ -42,6 +42,11 @@
 ; limactl lists LIMA_HOME to find its instances: names only, never the other VMs' files.
 (allow file-read* (literal (param "LIMA_HOME")))
 (allow file-read* (subpath (string-append (param "LIMA_HOME") "/_config")) (subpath (param "INSTANCE_DIR")))
+; The Mac's resolver files: Lima's DHCP hands the Mac's DNS search domain to the guest from them.
+; Found 2026-11-14 on knight-net's first bring-up; measured passing in both phases (a full
+; build and start). Lima then logs one "open /etc/resolv.conf: operation not permitted" per start.
+; (FINDINGS.md D4, explore/x10-D4-deny-line-both-phases.txt)
+(deny file-read* (literal "/private/var/run/resolv.conf") (literal "/etc/resolv.conf") (literal "/private/etc/resolv.conf"))
 
 ; Writes only into this instance's folder: no LaunchAgents, no shell rc files, no other
 ; program's sockets in the shared temp folder, and not Lima's shared settings, which Lima

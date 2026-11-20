@@ -1,6 +1,7 @@
 """images.ensure on a Docker daemon that stops answering, and the local scan record and waiver it reads."""
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -1633,6 +1634,45 @@ def test_a_plain_build_on_knight_re_still_refuses(tmp_path, monkeypatch):
         images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
 
 
+NET_DAEMON = "unix:///x/knight-net/sock/docker.sock"
+NET_REFUSED = (r"^image builds on knight-net are refused: its images come from knight net images export on the lanes daemon, "
+               r"loaded by vm/knight-net\.sh build \(decision 0020, as amended\); box was not built there$")
+
+
+def test_every_build_on_knight_net_is_refused_and_names_the_export(tmp_path, monkeypatch):
+    # knight-net runs under the run profile with no internet, and BuildKit fetches what a hostile registry names, so no
+    # image is ever built there: neither one a call finds missing, nor an install, nor a bake. An image the build
+    # phase loaded, under its tag and label, is used as it is (D-new 3).
+    _bake_box(tmp_path)
+    full = images.source_sha256("box", tmp_path)
+    net = daemons.Daemon("knight-net", NET_DAEMON)
+    seen = []
+    loaded = []
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        seen.append(args)
+        assert kw.get("env") == net.env(), f"docker {args} ran without knight-net's placeholder environment"
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{loaded[0]}\n", "") if loaded else subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    with pytest.raises(images.ImageError, match=NET_REFUSED):
+        images.ready("box", tmp_path, daemon=net)
+    assert [a[:2] for a in seen] == [["image", "inspect"]]
+    seen.clear()
+    with pytest.raises(images.ImageError, match=NET_REFUSED):
+        images.ready("box", tmp_path, daemon=net, installing=True)
+    with pytest.raises(images.ImageError, match=NET_REFUSED):
+        images.bake("box", tmp_path, daemon=net)
+    assert seen == []
+    loaded.append(full)
+    assert images.ready("box", tmp_path, daemon=net) == f"knight-box:{full[:16]}"
+    assert not [a for a in seen if a[0] in ("build", "pull", "load")]
+
+
 def test_a_bake_whose_base_is_not_on_the_daemon_fetches_nothing(tmp_path, monkeypatch):
     _bake_box(tmp_path)
     seen, daemon = _re_daemon(monkeypatch, base_present=False)
@@ -2312,3 +2352,647 @@ def test_the_build_and_the_image_id_inspect_keep_their_options_inside_the_wrappe
         "capture_output": True, "text": True, "errors": "replace", "timeout": daemons.INSPECT_SECONDS, "check": False}
     assert set(seen["build"]) == set(seen["inspect"]) - {"errors"} == {"capture_output", "text", "timeout", "check",
                                                                         "env"}
+
+
+# --- The images knight-net loads, exported from the lanes daemon (D-new 3) ---------------------
+# Both tests below failed before their change: images.py had no net_images and no export_net, and knight net took no
+# images export.
+
+def _net_profile_images():
+    """What the profiles name, read straight from the files: each web profile's image, and the resolver's."""
+    named = []
+    for path in sorted((REPO / "profiles" / "web").glob("*.yaml")) + [REPO / "profiles" / "scout" / "nmap.yaml"]:
+        doc = yaml.safe_load(path.read_text())
+        named.append(("build", doc["build"]) if "build" in doc else ("image", doc["image"]))
+    return named
+
+
+def test_the_net_image_list_is_every_web_profiles_image_the_guard_and_the_resolver():
+    listed = images.net_images()
+    assert len(listed) == len(set(listed))
+    assert set(listed) == {*_net_profile_images(), ("build", "guard")}
+    # The debut web tools, the replay that confirms a finding, nmap that resolves a lab name, and the egress guard.
+    assert {name for kind, name in listed if kind == "build"} >= {"zap", "crawler", "replay", "nmap", "guard"}
+    # No scout or osint image reaches knight-net: only web calls run there.
+    assert not {name for _, name in listed} & {"naabu", "osint"}
+
+
+def _lanes_holds(monkeypatch, names, saved):
+    """The lanes daemon holding each repository folder's image under its tag and label, with an id of its own;
+    `docker save` writes a tar naming the image to the path it is given. Returns tag -> image id."""
+    full = {images.tag(n): images.source_sha256(n) for n in names}
+    ids = {tag: fakebackend.fake_image_id(f"{tag.split(':')[0]}:fake") for tag in full}
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        host = dockerargv.split(cmd)[0][1:]
+        assert host == ["--host", "unix:///knight-test/docker.sock"], f"docker {args} ran off the lanes daemon"
+        assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
+            return subprocess.CompletedProcess(cmd, 0, ids[args[4]] + "\n", "")
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, full[args[4]] + "\n", "")
+        if args[:2] == ["save", "--output"]:
+            Path(args[2]).write_bytes(f"tar of {args[3]}\n".encode())
+            saved.append(args[3])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    return ids
+
+
+# What vm/knight-net.sh load accepts of one manifest line, as its own checks read it.
+NET_MANIFEST_LINE = re.compile(r"(?P<sha>[0-9a-f]{64})  (?P<file>[A-Za-z0-9][A-Za-z0-9._-]*\.tar)  (?P<id>sha256:[0-9a-f]{64})")
+
+
+def test_export_writes_one_manifest_line_per_tar_with_its_sha256_and_image_id(tmp_path, monkeypatch, capsys):
+    from knight import cli
+
+    _lima_home(monkeypatch, tmp_path)
+    names = [name for kind, name in images.net_images() if kind == "build"]
+    saved = []
+    ids = _lanes_holds(monkeypatch, names, saved)
+    fakebackend.installed()
+    assert cli.main(["net", "images", "export"]) == 0
+    # Beside LIMA_HOME, never in it.
+    folder = tmp_path / "knight-net-images"
+    assert list((tmp_path / "vms").iterdir()) == []
+    assert f"{folder / 'manifest'}" in capsys.readouterr().out
+    assert sorted(saved) == sorted(ids)
+    lines = (folder / "manifest").read_text().splitlines()
+    assert len(lines) == len(names)
+    by_tag = {}
+    for line in lines:
+        m = NET_MANIFEST_LINE.fullmatch(line)
+        assert m, f"vm/knight-net.sh load would refuse {line!r}"
+        tar = folder / m["file"]
+        assert tar.is_file() and not tar.is_symlink()
+        assert hashlib.sha256(tar.read_bytes()).hexdigest() == m["sha"]
+        tag = tar.read_text().removeprefix("tar of ").strip()
+        assert m["id"] == ids[tag]
+        by_tag[tag] = m["file"]
+    assert set(by_tag) == set(ids)
+    # Doctor's net images row maps each tar back to the image a call runs, asking no daemon, and the
+    # map is the one the export wrote. Failed before its change: images.py had no net_refs.
+    assert {file: tag for tag, file in by_tag.items()} == images.net_refs()
+    # Owner only: the folder, the manifest and every tar, and nothing half written is left beside them.
+    assert (folder.stat().st_mode & 0o777) == 0o700
+    assert all((p.stat().st_mode & 0o077) == 0 for p in folder.iterdir())
+    assert sorted(p.name for p in folder.iterdir()) == sorted(["manifest", *by_tag.values()])
+    # --to names another folder.
+    other = tmp_path / "elsewhere"
+    assert cli.main(["net", "images", "export", "--to", str(other)]) == 0
+    assert (other / "manifest").read_text().splitlines() == lines
+
+
+def test_export_refuses_an_uninstalled_tool_and_writes_no_manifest(tmp_path, monkeypatch, capsys):
+    from knight import cli
+
+    _lima_home(monkeypatch, tmp_path)
+    names = [name for kind, name in images.net_images() if kind == "build"]
+    saved = []
+    _lanes_holds(monkeypatch, names, saved)
+    fakebackend.installed()
+    fakebackend.uninstalled("zap")
+    with pytest.raises(images.NotInstalled):
+        images.export_net(tmp_path / "out", daemon=daemons.lanes())
+    assert not (tmp_path / "out" / "manifest").exists()
+    assert cli.main(["net", "images", "export", "--to", str(tmp_path / "out")]) == 2
+    assert "knight tools install" in capsys.readouterr().err
+
+
+def test_export_runs_on_the_lanes_daemon_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    for daemon in (daemons.Daemon("knight-net", NET_DAEMON), daemons.Daemon("knight-re", RE_DAEMON)):
+        with pytest.raises(images.ImageError, match=rf"^knight net images export runs on the lanes daemon only, not {daemon.name}"):
+            images.export_net(tmp_path / "out", daemon=daemon)
+    assert not (tmp_path / "out").exists()
+
+
+# --- Mutation coverage for the net image helpers and export_net --------------------------------
+# Each test below pins behaviour a surviving mutant changed; none needs a real Docker daemon.
+
+
+PINNED = "registry.example/app@sha256:" + "a" * 64
+
+
+def test_installing_on_knight_net_refuses_before_reading_the_folder(tmp_path):
+    # 273: an install on knight-net is refused by name, before the folder is hashed.
+    net = daemons.Daemon("knight-net", NET_DAEMON)
+    with pytest.raises(images.ImageError, match=r"box was not built there"):
+        images.ready("box", tmp_path, daemon=net, installing=True)
+
+
+def test_net_row_is_frozen():
+    # 706: a manifest row is immutable.
+    row = images.NetRow(sha256="a" * 64, file="x.tar", image="img", image_id="sha256:" + "b" * 64)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        row.sha256 = "c" * 64
+
+
+@pytest.mark.parametrize("image", ["///", "...", "@@@", ""])
+def test_net_file_refuses_an_image_with_no_usable_name(image):
+    # 754: a reference that cannot become a valid tar file name is refused.
+    with pytest.raises(images.ImageError, match=r"no tar file name can be made"):
+        images._net_file(image)
+
+
+def test_net_refs_refuses_an_untrusted_lock(monkeypatch):
+    # 776: a build folder whose machine lock cannot be trusted refuses with NotInstalled.
+    monkeypatch.setattr(images, "net_images", lambda root=None: [("build", "nmap")])
+
+    def untrusted(name, root=None):
+        raise supply.LockError("the machine lock is not owner-only")
+
+    monkeypatch.setattr(images.supply, "effective_lock", untrusted)
+    with pytest.raises(images.NotInstalled):
+        images.net_refs()
+
+
+def test_net_refs_keeps_a_pinned_image_as_itself(monkeypatch):
+    # 779: a pinned image is recorded by its own reference.
+    monkeypatch.setattr(images, "net_images", lambda root=None: [("image", PINNED)])
+    assert images.net_refs() == {images._net_file(PINNED): PINNED}
+
+
+def test_read_net_manifest_refuses_a_file_it_cannot_decode(tmp_path):
+    # 793: a manifest that is not valid UTF-8 is a readable-error.
+    folder = tmp_path / "images"
+    folder.mkdir(parents=True)
+    (folder / "manifest").write_bytes(b"\xff\xfe not utf8\n")
+    with pytest.raises(images.ImageError, match=r"cannot read .*manifest"):
+        images.read_net_manifest(folder)
+
+
+@pytest.mark.parametrize(("line", "match"), [
+    # A bad first field, with a valid tar and id: the quoted line proves the message is the line, not a fallback.
+    (f"xyzbad  knight-zap-1.tar  sha256:{'b' * 64}", r"holds a line vm/knight-net\.sh build refuses: .*xyzbad"),
+    # A bad tar name, with a valid digest and id.
+    (f"{'a' * 64}  bad*tar  sha256:{'b' * 64}", r"holds a line vm/knight-net\.sh build refuses:"),
+])
+def test_read_net_manifest_refuses_a_malformed_line(tmp_path, line, match):
+    # 797, 798, 799: a line that is not "<sha>  <tar>  <id>" is refused, quoting the line.
+    folder = tmp_path / "images"
+    folder.mkdir(parents=True)
+    (folder / "manifest").write_text(line + "\n")
+    with pytest.raises(images.ImageError, match=match):
+        images.read_net_manifest(folder)
+
+
+def test_read_net_manifest_refuses_an_empty_manifest(tmp_path):
+    # 802: a manifest with no lines names no image.
+    folder = tmp_path / "images"
+    folder.mkdir(parents=True)
+    (folder / "manifest").write_text("")
+    with pytest.raises(images.ImageError, match=r"names no image"):
+        images.read_net_manifest(folder)
+
+
+def _lima_home(monkeypatch, tmp_path) -> Path:
+    """LIMA_HOME at tmp_path/vms, made, since the export refuses every folder while it cannot read LIMA_HOME."""
+    home = tmp_path / "vms"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    return home
+
+
+def _export_one(monkeypatch, tmp_path, run, image_id=lambda ref, *, daemon: IMAGE_ID):
+    """export_net driven over a single pinned image, with `run` the only docker command and `image_id` faked."""
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images, "net_images", lambda root=None: [("image", PINNED)])
+    monkeypatch.setattr(images, "image_id", image_id)
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", run)
+
+
+def test_export_defaults_to_the_net_images_folder(tmp_path, monkeypatch):
+    # 821: with no folder given, export writes under the default net images folder.
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images, "net_images", lambda root=None: [])
+    assert images.export_net(daemon=daemons.lanes()) == []
+    assert (images.net_images_folder() / images.NET_MANIFEST).exists()
+    assert (tmp_path / "knight-net-images" / images.NET_MANIFEST).exists()
+
+
+# --- the export folder sits beside LIMA_HOME -----------------------------------------------------
+# Lima reads every folder under LIMA_HOME as an instance, so the export folder there listed as a broken one. Each test
+# below failed before its change: the folder was LIMA_HOME/knight-net-images, as given, and nothing was refused.
+
+def test_the_net_images_folder_sits_beside_the_resolved_lima_home(tmp_path, monkeypatch):
+    real = tmp_path / "volume" / "vms"
+    real.mkdir(parents=True)
+    (tmp_path / "links").mkdir()
+    link = tmp_path / "links" / "vms"
+    link.symlink_to(real)
+    monkeypatch.setenv("LIMA_HOME", str(link))
+    folder = images.net_images_folder()
+    assert folder == real.resolve().parent / "knight-net-images"
+    assert not folder.is_relative_to(real.resolve()) and not folder.is_relative_to(link)
+    with pytest.raises(images.ImageError, match=re.escape(str(folder / images.NET_MANIFEST)) + " is missing"):
+        images.read_net_manifest()
+
+
+def test_the_net_images_folder_is_refused_when_lima_homes_parent_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "closed" / "vms"))
+    folder = tmp_path.resolve() / "closed" / "knight-net-images"
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(folder))} is refused: cannot read LIMA_HOME's parent "):
+        images.net_images_folder()
+
+
+def _bad_parent(lima_home: str) -> str:
+    """The folder a LIMA_HOME whose parent is / or another user's would give, and skip as root, who owns /usr."""
+    if lima_home != "/usr" and os.geteuid() == 0:
+        pytest.skip("root owns /usr")
+    return str(Path(lima_home).resolve().parent / "knight-net-images")
+
+
+@pytest.mark.parametrize(("lima_home", "reason"), [("/usr", "is /, the top of the disk"), ("/usr/bin", "is not yours")])
+def test_export_and_the_manifest_read_refuse_a_lima_home_whose_parent_is_the_top_of_the_disk_or_not_yours(
+        tmp_path, monkeypatch, capsys, lima_home, reason):
+    from knight import cli
+
+    folder = _bad_parent(lima_home)
+    monkeypatch.setenv("LIMA_HOME", lima_home)
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(folder)} is refused: LIMA_HOME's parent .*{reason}"):
+        images.net_images_folder()
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(folder)} is refused: "):
+        images.export_net(daemon=daemons.lanes())
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(folder)} is refused: "):
+        images.read_net_manifest()
+    assert cli.main(["net", "images", "export"]) == 2
+    assert f"refuse: {folder} is refused: " in capsys.readouterr().err
+    assert not Path(folder).exists()
+
+
+@pytest.mark.parametrize("inside", ["", "knight-net-images", "knight-net/deeper", "../vms/out"])
+def test_export_refuses_a_folder_inside_lima_home(tmp_path, monkeypatch, capsys, inside):
+    from knight import cli
+
+    home = tmp_path / "vms"
+    home.mkdir()
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    to = home / inside if inside else home
+    with pytest.raises(images.ImageError, match=r" is inside LIMA_HOME .*, where Lima reads every folder as an instance; "):
+        images.export_net(to, daemon=daemons.lanes())
+    assert cli.main(["net", "images", "export", "--to", str(to)]) == 2
+    assert "is inside LIMA_HOME" in capsys.readouterr().err
+    assert list(home.iterdir()) == []
+
+
+def test_export_refuses_a_link_that_leads_inside_lima_home(tmp_path, monkeypatch):
+    home = tmp_path / "vms"
+    home.mkdir()
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    link = tmp_path / "peek"
+    link.symlink_to(home)
+    with pytest.raises(images.ImageError, match=r" is inside LIMA_HOME "):
+        images.export_net(link / "knight-net-images", daemon=daemons.lanes())
+    assert list(home.iterdir()) == []
+
+
+# The refusal compared path text, so on the Mac a spelling of LIMA_HOME that resolving does not undo,
+# such as /Volumes/cyberlab/VMS on a disk that folds case or a path through the /System/Volumes/Data firmlink, passed
+# it. It now compares each existing folder on the way with LIMA_HOME on the disk. Both tests below that run here failed
+# before that change: the export went on to read the profiles.
+
+@pytest.mark.parametrize("inside", ["", "knight-net-images", "knight-net-images/deeper"])
+def test_export_refuses_a_second_path_to_lima_home_that_its_text_does_not_show(tmp_path, monkeypatch, inside):
+    home = tmp_path / "vms"
+    home.mkdir()
+    # A folder the disk reports as LIMA_HOME itself, as a firmlink or a bind shows it, under a name of its own.
+    alias = tmp_path / "data" / "vms"
+    alias.mkdir(parents=True)
+    real_stat = os.stat
+
+    def stat(path, *args, **kw):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == alias:
+            return real_stat(home, *args, **kw)
+        return real_stat(path, *args, **kw)
+
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    monkeypatch.setattr(os, "stat", stat)
+    to = alias / inside if inside else alias
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(to))} is inside LIMA_HOME {re.escape(str(home.resolve()))}, "):
+        images.export_net(to, daemon=daemons.lanes())
+    assert list(alias.iterdir()) == [] and list(home.iterdir()) == []
+
+
+def test_export_refuses_lima_home_spelled_in_another_case_on_a_disk_that_folds_case(tmp_path, monkeypatch):
+    home = tmp_path / "vms"
+    home.mkdir()
+    if not (tmp_path / "VMS").exists():
+        pytest.skip("this disk tells VMS from vms, as the Mac's CyberLab volume does not")
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    with pytest.raises(images.ImageError, match=r" is inside LIMA_HOME "):
+        images.export_net(tmp_path / "VMS" / "knight-net-images", daemon=daemons.lanes())
+    assert list(home.iterdir()) == []
+
+
+def test_export_takes_a_folder_beside_lima_home_that_the_disk_shows_apart(tmp_path, monkeypatch):
+    # The disk check refuses only LIMA_HOME itself: a folder beside it, whose own parent is LIMA_HOME's, is taken.
+    home = tmp_path / "vms"
+    home.mkdir()
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    monkeypatch.setattr(images, "net_images", lambda root=None: [])
+    assert images.export_net(tmp_path / "beside", daemon=daemons.lanes()) == []
+    assert (tmp_path / "beside" / images.NET_MANIFEST).exists()
+
+
+# The disk check took any --to when LIMA_HOME could not be read, so on a disk that folds
+# case a --to that is LIMA_HOME in another case passed it whenever the volume's folder was out of reach; and it ran once,
+# before the folder was made, so a parent swapped for a link into LIMA_HOME afterwards took the export. Both tests below
+# failed before their change: the first export read the profiles, and the second wrote its manifest inside LIMA_HOME.
+
+def test_export_refuses_a_to_when_lima_home_cannot_be_read(tmp_path, monkeypatch, capsys):
+    from knight import cli
+
+    home = tmp_path / "vms"
+    monkeypatch.setenv("LIMA_HOME", str(home))
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran"))
+    # LIMA_HOME in another case: one folder on the Mac's volume, which folds case, and two names here.
+    to = tmp_path / "VMS"
+    said = rf"^{re.escape(str(to))} is refused: cannot read LIMA_HOME {re.escape(str(home.resolve()))}: "
+    with pytest.raises(images.ImageError, match=said):
+        images.export_net(to, daemon=daemons.lanes())
+    assert cli.main(["net", "images", "export", "--to", str(to)]) == 2
+    assert f"cannot read LIMA_HOME {home.resolve()}: " in capsys.readouterr().err
+    assert not to.exists() and not home.exists()
+
+
+# The refusal removed only the leaf it made, so with two levels under the swapped parent the
+# folder between them stayed in LIMA_HOME for Lima to list. The two level case failed before that change.
+@pytest.mark.parametrize("below", ["images", "deep/images"])
+def test_export_refuses_a_to_whose_parent_turns_into_a_link_into_lima_home_before_the_write(tmp_path, monkeypatch, below):
+    _export_one(monkeypatch, tmp_path, _save_ok)
+    home = tmp_path / "vms"
+    parent = tmp_path / "out"
+    to = parent / below
+
+    def swap(root=None):
+        # After the first check, which found no parent and nothing of LIMA_HOME on the way to the folder.
+        parent.symlink_to(home)
+        return [("image", PINNED)]
+
+    monkeypatch.setattr(images, "net_images", swap)
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(to))} is inside LIMA_HOME {re.escape(str(home.resolve()))}, "):
+        images.export_net(to, daemon=daemons.lanes())
+    # No tar and no manifest, and the folder the export made in LIMA_HOME, which Lima would list, is gone again.
+    assert parent.is_symlink() and list(home.iterdir()) == []
+
+
+# No test had an empty folder that was there before the
+# export, so a cleanup that walked on past the first folder it found also removed folders the export never made.
+@pytest.mark.parametrize("below", ["kept", "kept/images"])
+def test_a_refused_export_leaves_an_empty_folder_that_was_there_before_it(tmp_path, monkeypatch, below):
+    _export_one(monkeypatch, tmp_path, _save_ok)
+    home = tmp_path / "vms"
+    # Empty, and LIMA_HOME's own before the export starts: the --to itself, or a folder above it. Its mode is set, so the
+    # export's own check of a folder others may write never decides the case, whatever the umask.
+    (home / "kept").mkdir()
+    (home / "kept").chmod(0o755)
+    parent = tmp_path / "out"
+    to = parent / below
+
+    def swap(root=None):
+        parent.symlink_to(home)
+        return [("image", PINNED)]
+
+    monkeypatch.setattr(images, "net_images", swap)
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(to))} is inside LIMA_HOME {re.escape(str(home.resolve()))}, "):
+        images.export_net(to, daemon=daemons.lanes())
+    assert sorted(p.name for p in home.iterdir()) == ["kept"] and list((home / "kept").iterdir()) == []
+
+
+# The parent check took a parent the operator owns but others may write, and nothing checked the export
+# folder itself, so another account could make knight-net-images there before the first export, or own it and swap its
+# manifest and tars together afterwards, and the build would trust the manifest it found. Each test below failed
+# before that change: the parent was taken, and the folder was written to or read from.
+
+def _foreign(monkeypatch, folder: Path) -> None:
+    """lstat reports `folder` as another user's, as one another account made first would be."""
+    real = os.lstat
+
+    def lstat(path, *args, **kw):
+        st = real(path, *args, **kw)
+        if isinstance(path, (str, os.PathLike)) and Path(path) == folder:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.geteuid() + 1, *tuple(st)[5:10]))
+        return st
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o775, 0o757, 0o1777], ids=oct)
+def test_the_export_folder_is_refused_when_lima_homes_parent_is_writable_by_others(tmp_path, monkeypatch, mode):
+    parent = tmp_path / "open"
+    (parent / "vms").mkdir(parents=True)
+    parent.chmod(mode)
+    folder = parent.resolve() / "knight-net-images"
+    monkeypatch.setenv("LIMA_HOME", str(parent / "vms"))
+    monkeypatch.setattr(images, "net_images", lambda root=None: pytest.fail("the export read the profiles"))
+    said = rf"^{re.escape(str(folder))} is refused: LIMA_HOME's parent {re.escape(str(parent.resolve()))} is writable by its group or by everyone$"
+    for call in (images.net_images_folder, lambda: images.export_net(daemon=daemons.lanes()), images.read_net_manifest):
+        with pytest.raises(images.ImageError, match=said):
+            call()
+    assert not folder.exists()
+
+
+def _export_folder(tmp_path, monkeypatch, kind: str) -> Path:
+    """The default export folder beside LIMA_HOME, holding a manifest, made into `kind`."""
+    _lima_home(monkeypatch, tmp_path)
+    folder = tmp_path / "knight-net-images"
+    real = tmp_path / "elsewhere" if kind == "link" else folder
+    real.mkdir(parents=True)
+    (real / images.NET_MANIFEST).write_text(f"{'a' * 64}  knight-zap-0123456789abcdef.tar  sha256:{'b' * 64}\n")
+    if kind == "link":
+        folder.symlink_to(real)
+    elif kind == "foreign":
+        _foreign(monkeypatch, folder)
+    elif kind != "mine":
+        real.chmod(int(kind, 8))
+    return folder
+
+
+EXPORT_FOLDER_REFUSED = [("link", "it is a symbolic link"), ("foreign", "it is not yours"),
+                         ("770", "it is writable by its group or by everyone"),
+                         ("707", "it is writable by its group or by everyone"),
+                         ("777", "it is writable by its group or by everyone")]
+
+
+@pytest.mark.parametrize(("kind", "reason"), EXPORT_FOLDER_REFUSED)
+def test_the_manifest_read_refuses_an_export_folder_that_is_a_link_or_not_only_yours(tmp_path, monkeypatch, kind, reason):
+    folder = _export_folder(tmp_path, monkeypatch, kind)
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(folder))} is refused: {reason}$"):
+        images.read_net_manifest()
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(folder))} is refused: {reason}$"):
+        images.read_net_manifest(folder)
+
+
+@pytest.mark.parametrize(("kind", "reason"), [kind for kind in EXPORT_FOLDER_REFUSED if kind[0] != "link"])
+def test_the_export_refuses_an_existing_folder_that_is_not_only_yours(tmp_path, monkeypatch, kind, reason):
+    folder = _export_folder(tmp_path, monkeypatch, kind)
+    before = (folder / images.NET_MANIFEST).read_text()
+    _export_one(monkeypatch, tmp_path, _save_ok)
+    with pytest.raises(images.ImageError, match=rf"^{re.escape(str(folder))} is refused: {reason}$"):
+        images.export_net(daemon=daemons.lanes())
+    # Nothing is saved into it, and its manifest is left as it was.
+    assert sorted(p.name for p in folder.iterdir()) == [images.NET_MANIFEST]
+    assert (folder / images.NET_MANIFEST).read_text() == before
+
+
+def test_the_manifest_read_refuses_an_export_folder_that_is_a_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    (tmp_path / "knight-net-images").write_text("not a folder\n")
+    with pytest.raises(images.ImageError, match=r"knight-net-images is refused: it is not a folder$"):
+        images.read_net_manifest()
+
+
+def test_the_export_and_the_manifest_read_take_a_folder_only_the_operator_can_write(tmp_path, monkeypatch):
+    folder = _export_folder(tmp_path, monkeypatch, "mine")
+    folder.chmod(0o755)
+    assert images.read_net_manifest() == [("a" * 64, "knight-zap-0123456789abcdef.tar", "sha256:" + "b" * 64)]
+    _export_one(monkeypatch, tmp_path, _save_ok)
+    assert [row.image for row in images.export_net(daemon=daemons.lanes())] == [PINNED]
+    # A missing folder still reads as a missing manifest, with the export to run.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "other" / "vms"))
+    (tmp_path / "other").mkdir()
+    with pytest.raises(images.ImageError, match=r"manifest is missing; run knight net images export"):
+        images.read_net_manifest()
+
+
+def test_export_refuses_a_pinned_image_the_daemon_lacks(tmp_path, monkeypatch):
+    # 827: a pinned image not on the lanes daemon refuses before anything is saved.
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images, "net_images", lambda root=None: [("image", PINNED)])
+    monkeypatch.setattr(images, "image_id", lambda ref, *, daemon: None)
+    with pytest.raises(images.ImageError, match=r"is not on the lanes daemon"):
+        images.export_net(tmp_path / "out", daemon=daemons.lanes())
+    assert not (tmp_path / "out").exists()
+
+
+def _save_ok(cmd, **kw):
+    args = dockerargv.args(cmd)
+    if args[:2] == ["save", "--output"]:
+        Path(args[2]).write_bytes(b"tar")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    raise AssertionError(args)
+
+
+def test_export_saves_a_pinned_image_the_daemon_holds(tmp_path, monkeypatch):
+    # 829: a pinned image that is present is saved and recorded.
+    _export_one(monkeypatch, tmp_path, _save_ok)
+    rows = images.export_net(tmp_path / "out", daemon=daemons.lanes())
+    assert [r.image for r in rows] == [PINNED]
+    assert (tmp_path / "out" / images._net_file(PINNED)).is_file()
+
+
+def test_export_refuses_a_folder_that_is_a_symbolic_link(tmp_path, monkeypatch):
+    # 831: the export folder may not be a symbolic link.
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images, "net_images", lambda root=None: [])
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(images.ImageError, match=r"is a symbolic link"):
+        images.export_net(link, daemon=daemons.lanes())
+
+
+def test_export_reports_an_export_folder_it_cannot_make(tmp_path, monkeypatch):
+    # 835: a folder the export cannot create is an ImageError.
+    _lima_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(images, "net_images", lambda root=None: [])
+    afile = tmp_path / "afile"
+    afile.write_text("x")
+    with pytest.raises(images.ImageError, match=r"cannot make the export folder"):
+        images.export_net(afile, daemon=daemons.lanes())
+
+
+def test_export_refuses_an_image_the_daemon_loses_after_it_is_ready(tmp_path, monkeypatch):
+    # 841: an image whose id cannot be read before the save is refused.
+    state = {"n": 0}
+
+    def image_id(ref, *, daemon):
+        state["n"] += 1
+        return None if state["n"] >= 2 else IMAGE_ID
+
+    _export_one(monkeypatch, tmp_path, _save_ok, image_id=image_id)
+    with pytest.raises(images.ImageError, match=r"has no image .* after it was made ready"):
+        images.export_net(tmp_path / "out", daemon=daemons.lanes())
+
+
+def test_export_closes_the_temp_file_descriptor(tmp_path, monkeypatch):
+    # 843: the mkstemp file descriptor is closed; a successful export leaks none.
+    _export_one(monkeypatch, tmp_path, _save_ok)
+    before = len(os.listdir("/proc/self/fd"))
+    images.export_net(tmp_path / "out", daemon=daemons.lanes())
+    after = len(os.listdir("/proc/self/fd"))
+    assert after <= before
+
+
+def test_export_saves_captured_as_text_without_check(tmp_path, monkeypatch):
+    # 848, 849: docker save runs with output captured as text, errors replaced, and check off.
+    seen = []
+
+    def run(cmd, **kw):
+        if dockerargv.args(cmd)[:2] == ["save", "--output"]:
+            seen.append(kw)
+            return _save_ok(cmd, **kw)
+        raise AssertionError(dockerargv.args(cmd))
+
+    _export_one(monkeypatch, tmp_path, run)
+    images.export_net(tmp_path / "out", daemon=daemons.lanes())
+    assert seen
+    for kw in seen:
+        assert kw["capture_output"] is True and kw["text"] is True
+        assert kw["errors"] == "replace" and kw["check"] is False
+
+
+def test_export_reports_a_save_that_times_out(tmp_path, monkeypatch):
+    # 851: a docker save that does not finish in time is an ImageError.
+    def run(cmd, **kw):
+        if dockerargv.args(cmd)[:2] == ["save", "--output"]:
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        raise AssertionError(dockerargv.args(cmd))
+
+    _export_one(monkeypatch, tmp_path, run)
+    with pytest.raises(images.ImageError, match=r"docker save .* took longer than \d+ seconds"):
+        images.export_net(tmp_path / "out", daemon=daemons.lanes())
+
+
+def test_export_reports_a_save_that_fails(tmp_path, monkeypatch):
+    # 853, 854, 863, 864: a docker save that exits non-zero is an ImageError with the daemon's reason, and leaves no
+    # half-written temp file behind.
+    def run(cmd, **kw):
+        if dockerargv.args(cmd)[:2] == ["save", "--output"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "Error response from daemon: disk full boom\n")
+        raise AssertionError(dockerargv.args(cmd))
+
+    _export_one(monkeypatch, tmp_path, run)
+    out = tmp_path / "out"
+    with pytest.raises(images.ImageError, match=r"docker save .* failed: .*disk full boom"):
+        images.export_net(out, daemon=daemons.lanes())
+    assert not list(out.glob(".export-*"))
+
+
+def test_export_refuses_an_image_that_moves_while_it_is_saved(tmp_path, monkeypatch):
+    # 859: an image whose id changes between the save's start and end is refused.
+    state = {"n": 0}
+
+    def image_id(ref, *, daemon):
+        state["n"] += 1
+        return OTHER_ID if state["n"] >= 3 else IMAGE_ID
+
+    _export_one(monkeypatch, tmp_path, _save_ok, image_id=image_id)
+    with pytest.raises(images.ImageError, match=r"moved from .* while it was saved"):
+        images.export_net(tmp_path / "out", daemon=daemons.lanes())

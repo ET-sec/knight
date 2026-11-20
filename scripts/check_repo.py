@@ -3761,9 +3761,11 @@ def check_test_isolation(errors: list[str], tree: facts.Tree | None = None) -> N
                for file, key in sorted(set(MODULE_WRITERS) - written)]
 
 
-# A slice id as the plans write it (1.7, 3.7a, 3A), and its pull requests (pull
-# request (PR) 2). A number followed by ".digit" is the next slice, as in "pull request 2 and 1.7".
-SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z])\b"
+# A slice id as the plans write it (1.7, 3.7a, 3A), or a milestone id (M3b) whose pull requests one plan holds, and
+# its pull requests (pull request (PR) 2). A number followed by ".digit"
+# is the next slice, as in "pull request 2 and 1.7". A milestone id serves merged_slices entries such as "M3b pull
+# request 1a" (M3b decision D-new 8); STALE_SLICE reads slice ids only, so no doc line is read as a milestone to come.
+SLICE_ID = r"(\d+\.\d+[a-z]?|\d+[A-Z]|M\d+[a-z]?)\b"
 _PR_NUM = r"\d+[a-z]?\b(?!\.\d)"
 _PR_LIST = rf"(?:(?i:pull\s+requests?)\s+(?:\(PRs?\)\s*)?|PRs?\s*){_PR_NUM}(?:(?:,\s*|,?\s+and\s+){_PR_NUM})*"
 SLICE_PR = rf"(?:,?\s+({_PR_LIST}))?"
@@ -3819,7 +3821,8 @@ def check_stale_slices(errors: list[str], tree: facts.Tree | None = None) -> Non
     if not isinstance(merged, list) or not merged or not all(
             isinstance(e, str) and SLICE_ENTRY.fullmatch(e) for e in merged):
         errors.append("facts.yaml: merged_slices must be a non-empty list of slice ids, each a slice such as \"1.7\" "
-                      "or one of its pull requests such as \"3.7a pull request 2\"")
+                      "or one of its pull requests such as \"3.7a pull request 2\", or a milestone pull request such as "
+                      "\"M3b pull request 1a\"")
         return
     done = set(merged)
     partly = {e.split(" ", 1)[0] for e in merged if " " in e}
@@ -4661,6 +4664,55 @@ def _starts_with_a_log(node: ast.AST) -> bool:
     if words[0] != "run" and (isinstance(words[0], str) or not {"--rm", "-d"} & {w for w in words[1:] if isinstance(w, str)}):
         return False
     return "--log-driver=none" not in words and not any(words[i:i + 2] == ["--log-driver", "none"] for i in range(len(words) - 1))
+
+
+def check_runsc_network(errors: list[str]) -> None:
+    """No container_argv call under src/knight passes a runtime with a network that may not be `NONE` (decision 0020, as amended).
+
+    A guard's rules live in the network namespace, and a gVisor tool's frames and loopback never pass through it, so a
+    gVisor tool behind a guard would be an unguarded tool. container_argv refuses that at run time; this holds every call
+    site to it in source. A call with a `runtime` keyword that is present and not None passes the name `NONE` as its
+    network (third positional argument or `network=`), or computes the runtime as `<value> if not guarded else None`,
+    the `not guarded` alone or joined to other tests by `and`. A call whose keywords are spread from a mapping (`**`)
+    cannot be read, so it fails too.
+    """
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        for line in sorted({node.lineno for node in ast.walk(tree) if _runsc_behind_a_guard(node)}):
+            errors.append(f"{name}:{line}: passes a runtime to container_argv with a network that may not be NONE: a gVisor tool behind a"
+                          " guard would be an unguarded tool, so a runtime call passes NONE as its network or computes its runtime"
+                          " under a `not guarded` test, with None otherwise (decision 0020, as amended)")
+
+
+def _runsc_behind_a_guard(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if not ((isinstance(func, ast.Name) and func.id == "container_argv") or (isinstance(func, ast.Attribute) and func.attr == "container_argv")):
+        return False
+    if any(k.arg is None for k in node.keywords):
+        return True
+    runtime = next((k.value for k in node.keywords if k.arg == "runtime"), None)
+    if runtime is None or (isinstance(runtime, ast.Constant) and runtime.value is None):
+        return False
+    positional = node.args[:3]
+    if len(positional) == 3 and not any(isinstance(a, ast.Starred) for a in positional):
+        network: ast.AST | None = positional[2]
+    else:
+        network = next((k.value for k in node.keywords if k.arg == "network"), None)
+    if (isinstance(network, ast.Name) and network.id == "NONE") or (isinstance(network, ast.Attribute) and network.attr == "NONE"):
+        return False
+    return not _under_not_guarded(runtime)
+
+
+def _under_not_guarded(value: ast.AST) -> bool:
+    def not_guarded(test: ast.AST) -> bool:
+        return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name) and test.operand.id == "guarded"
+
+    if not (isinstance(value, ast.IfExp) and isinstance(value.orelse, ast.Constant) and value.orelse.value is None):
+        return False
+    test = value.test
+    return not_guarded(test) or (isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and any(not_guarded(v) for v in test.values))
 
 
 # The folders under $KNIGHT_HOME that hold records, evidence, loot, reports and plans; only src/knight/records.py names
@@ -6141,6 +6193,7 @@ def run(args: argparse.Namespace) -> int:
     check_opa_calls(errors)
     check_opa_versions(errors)
     check_container_logs(errors)
+    check_runsc_network(errors)
     check_evidence_paths(errors)
     check_go_sources(errors)
     check_home_reads(errors)

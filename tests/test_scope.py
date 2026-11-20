@@ -890,3 +890,29 @@ def test_an_unquoted_date_in_a_unique_list_is_refused_with_the_quote_timestamps_
     out = capsys.readouterr()
     assert out.out == "" and out.err.startswith("refuse: scope holds a value that is not plain text") and "quote timestamps" in out.err
     assert not scope.signature_path(lab).exists()
+
+
+# A signed scope names the daemon its web calls run on (decision 0020, as amended). The key is
+# signed like every other one, so nothing a target, a tool or a model writes can move an engagement off knight-net.
+@pytest.mark.parametrize("daemon", ["lanes", "knight-net"])
+def test_a_scope_naming_web_daemon_knight_net_verifies_and_any_other_value_is_refused(lab, keys, daemon):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["web_daemon"] = daemon
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["web_daemon"] == daemon
+    # The value is under the signature: changing it after signing breaks the signature.
+    doc["scope"]["web_daemon"] = "lanes" if daemon == "knight-net" else "knight-net"
+    lab.write_text(yaml.safe_dump(doc))
+    with pytest.raises(scope.ScopeError, match="does not match"):
+        scope.verify(lab, keys[1])
+    for bad in ("knight-re", "Knight-net", "knight_net", "", None, True, ["knight-net"], {"web": "knight-net"}):
+        doc["scope"]["web_daemon"] = bad
+        problems = schema.check_scope(doc)
+        assert problems and all("scope.web_daemon" in p for p in problems), (bad, problems)
+    doc["scope"]["web_daemon"] = "knight-re"
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema") as refused:
+        scope.verify(lab, keys[1])
+    assert "web_daemon" in str(refused.value)

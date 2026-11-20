@@ -31,6 +31,12 @@ The escape hunt of 2026-10-23, live probes against the first version, showed ele
 
 6. **ADR 0007 gains the `confined_vm` basis.** Exploit and capture class may run on a rootful daemon only inside a Knight-only VM that passes `re_vm`, and only under `runsc` (systrap) registered exactly as provisioned. The basis is written to the run record the way `rootful_override` is today.
 
+   Amended 2026-11-07 (M3b decision D2). Inside `knight-net`, a Knight-only VM built from this template for exploit-class web work, a web call that needs the network runs under `runc` behind its per-call egress guard, and the call's record and chain entry carry the basis `confined_vm_runc`, written only when doctor's knight-net rows passed inside the call. `runsc` stays the class for every network-none call. The reason is structural: a guard's rules live in the Linux network namespace, and a gVisor tool's frames and loopback do not pass through it, so a gVisor tool behind a guard would be an unguarded tool. The layers in `knight-net` are the Mac-side profile, the per-call guard, a seccomp profile per lane and the recreate rule; a frame-level guard that could hold a gVisor tool is its own item in the gap ledger. Never on Docker Desktop.
+
+   The recreate rule for `knight-net` (2026-11-07, M3b decision D2). `knight-net` is recreated per engagement always, as point 7 says for `knight-re`. After an exploit-class call it is not recreated when every address the call reached was the lab's, since no hostile party answered the call; it is recreated when any address the call reached was off the lab, which no call can reach before M3b pull request 13; and it is recreated after any doctor failure and after any call marked `unstopped`. Point 7's recreate after every exploit-class call stays the rule for `knight-re`. A recreate today is delete, create and a full build under the build profile; the fast recreate is M3b pull request 13's.
+
+   The daemon in `knight-net` (2026-11-07, M3b decision D2). `knight-net`'s Docker daemon runs rootless, the default of ADR 0007. The daemon in `knight-re` is rootful for one reason, that `runsc` does not run under rootless Docker (see the Context), and `knight-net` runs no gVisor for a networked call, so that reason does not apply there. If a measurement on the rootless daemon fails and cannot be fixed inside the VM, the measurement and its failure text are recorded in [runtime.md](../runtime.md#9-measured) section 9, and the daemon is made rootful by a later fix commit that switches `vm/provision-net.sh` to rootful and changes `confine.net_runtime_problems` and doctor's net runtimes row to expect rootful; only then does the basis `confined_vm_runc` let exploit class run there with no override.
+
 7. **Recreated, never repaired.** `knight-re` is recreated from the pinned image per engagement and after every exploit-class call, whether it succeeded or not, because an escape can let its call finish normally and nothing the guest reports about itself is proof. Its disk is never opened or checked by Mac tools; a VM that did not shut down cleanly is booted and lets its own file system recover, or is recreated.
 
 8. **The fuzz minimum stays `runsc`.** AFL++ persistent mode under `runsc` measured 25.3% of `runc`, a borderline pass of the 25% bar. It is measured again on Xpdf in Phase 5; below 25% the minimum becomes `runc` inside `knight-re` with per-lane seccomp and network none, and slice 8.5 moves up.
@@ -38,6 +44,12 @@ The escape hunt of 2026-10-23, live probes against the first version, showed ele
 9. **Any Linux host that runs Knight's VMs runs a kernel with the PwnEscape fix** (CVE-2026-99999), and doctor checks the host kernel there. The macOS host is not affected: the guest's packets are handled in Lima's process on the Mac, which is inside the profile.
 
 10. **Fallback, not triggered:** had the boundary failed, network-none artifact calls would have moved to the `vm` class (Apple `container`, one VM per call).
+
+## Editions
+
+One codebase, three setup modes ([decision 0011](0011-editions-one-package-three-modes.md)). In solo mode, `knight-re` and `knight-net` run on the Mac only: they are Lima VMs on macOS, and a continuous integration runner stands in for `knight-net` in tests alone. Team and enterprise are design only, not built.
+
+M3b decision D2, section 9, fixes what holds in every environment: a host that holds one engagement's work and is recreated per engagement, a Docker daemon of Knight's own that runs rootless where the environment allows it and is never Docker Desktop's, one guard per networked call under `runc`, an egress boundary outside the guest that guest root cannot reach, a seccomp profile per lane, and the basis written in every call's record. Each environment supplies its own boundary and its own doctor rows: a Linux host with KVM, a cloud instance behind its security group, a Windows host with a Hyper-V VM on its own virtual switch, and Kubernetes behind a default-deny network policy. Of those, none is built or measured, and Knight runs no exploit-class work in any of them until each has its own template, doctor rows, live tests and escape hunt.
 
 ## Alternatives considered
 
@@ -52,7 +64,7 @@ The escape hunt of 2026-10-23, live probes against the first version, showed ele
 ## Consequences
 
 - The guest has no route to the Mac's services, the LAN or the internet while artifact calls run, and no DNS; tools that need the network do not run in `knight-re`.
-- Guarded network calls stay refused under `runsc`: the egress guard's iptables rules fail there ("Protocol not supported").
+- Guarded network calls stay refused under `runsc`, and the reason is structural: a guard's rules live in the network namespace, and a gVisor tool's frames and loopback never pass through it, so no guard covers a gVisor tool. The error measured on 2026-10-23 ("Protocol not supported") came from a guard run under `runsc` itself, a configuration Knight never runs, since every guard runs under `runc`. A frame-level guard that could hold a gVisor tool is its own gap ledger item (GA-316).
 - macOS updates can change what the profile needs. A boot that fails after an update is debugged with the denial log in [runtime.md](../runtime.md#5-the-sandbox-profiles), and the live tests run before artifact calls resume.
 - `localhost` in a sandbox network filter means every address the Mac owns. The profile cannot narrow port 60022 to `127.0.0.1`, so the wrapper and doctor refuse when anything but the host agent uses that port.
 - Starting the VM with `limactl` by hand starts it unconfined. Doctor catches it, but only when doctor runs; the wrapper is the only supported way in.

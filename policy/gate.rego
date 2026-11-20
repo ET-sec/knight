@@ -51,6 +51,7 @@ checks_but_approval if {
 	in_window
 	autonomy_sound
 	isolation_ok
+	daemon_ok
 	ipv6_loopback_ok
 	ipv6_space_ok
 	carried_ok
@@ -172,6 +173,56 @@ isolation_names_known if {
 }
 
 isolation_ok if isolation_rank[call_isolation] >= isolation_rank[isolation_floor]
+
+# The daemon the call runs on (decision 0020, as amended). The harness names it
+# in `daemon`, one of lanes, knight-net and knight-re: at the first ask the one
+# the signed scope plans for the call's lane, read with no Docker command, and
+# at the second the one the call's identity names by its socket. Web exploit
+# class work, and every web call of an engagement whose scope names knight-net
+# as its web_daemon, runs only on knight-net, and no other lane runs there. A
+# call that names no daemon reads "unnamed", which no rule wants, and only a
+# daemon the call names can be one the gate does not know, so an OSINT ask,
+# which names none, is judged as before. The scope and the harness are
+# Knight's own, so every refusal here is run-wide.
+known_daemons := {"lanes", "knight-net", "knight-re"}
+
+call_daemon := object.get(input, "daemon", "unnamed")
+
+profile_text := object.get(input, "profile", "no profile")
+
+daemon_known if not "daemon" in object.keys(input)
+
+daemon_known if input.daemon in known_daemons
+
+web_exploit if {
+	input.lane == "web"
+	call_class == "exploit"
+}
+
+scope_names_net if {
+	input.lane == "web"
+	object.get(data.scope, "web_daemon", "lanes") == "knight-net"
+}
+
+daemon_wanted := "knight-net" if web_exploit
+
+daemon_wanted := "knight-net" if scope_names_net
+
+net_off_web if {
+	call_daemon == "knight-net"
+	input.lane != "web"
+}
+
+daemon_ok if {
+	daemon_known
+	not daemon_wanted
+	not net_off_web
+}
+
+daemon_ok if {
+	daemon_known
+	call_daemon == daemon_wanted
+}
 
 free_classes := {"recon", "scan", "analyze", "verify"}
 
@@ -1786,6 +1837,30 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	web_exploit
+	call_daemon != "knight-net"
+	msg := sprintf("%s/%s is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [input.tool, profile_text, call_daemon])
+}
+
+deny contains msg if {
+	scope_names_net
+	call_daemon != "knight-net"
+	msg := sprintf("the scope names knight-net as the web daemon of engagement %s, and the harness reports daemon %s", [input.engagement, call_daemon])
+}
+
+deny contains msg if {
+	not osint_call
+	net_off_web
+	msg := sprintf("lane %s never runs on knight-net, which runs web work only", [input.lane])
+}
+
+deny contains msg if {
+	not osint_call
+	not daemon_known
+	msg := sprintf("daemon %v is not one of lanes, knight-net and knight-re", [input.daemon])
+}
+
+deny contains msg if {
 	tool_runnable
 	not tools[input.tool].profiles
 	object.get(input, "profile", "") != ""
@@ -1941,6 +2016,13 @@ run_wide if not autonomy_sound
 run_wide if {
 	not osint_call
 	not isolation_ok
+}
+
+# The daemon comes from the signed scope and the harness's own reading of the
+# call's socket, so no target caused a daemon refusal (decision 0020, as amended).
+run_wide if {
+	not osint_call
+	not daemon_ok
 }
 
 # A wide IPv6 target is the scope's own, so the refusal is the run's.

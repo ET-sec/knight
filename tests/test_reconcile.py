@@ -26,7 +26,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import audit, cli, commit, container, daemons, decision, failure, guard, profile, records, run, scope
+from knight import audit, cli, commit, container, daemons, decision, failure, guard, profile, reconcile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -551,6 +551,42 @@ def test_crash_point_6_death_inside_reconcile_after_the_kill_is_finished_by_the_
     assert len(calls) == 1 and calls[0]["data"]["status"] == "abandoned" and "unstopped" not in calls[0]["data"]
     assert calls[0]["data"]["containers_removed"] == [] and calls[0]["data"]["start_entry"] == start["seq"]
     assert audit.open_starts(_entries()) == [] and _leases() == []
+
+
+def test_reconcile_lists_knight_net_when_its_socket_is_there(fake, capsys, monkeypatch, tmp_path, real_knight_net):
+    # knight-net is a third daemon, so an orphan a dead process left there, with no start in the
+    # chain to name its daemon, is found by knight-net's socket alone, as knight-re's is. Failed before the change: no
+    # knight-net name existed, so reconcile never asked knight-net and the orphan ran on.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    host = f"unix://{sock}"
+    found = [(d.name, d.host) for d in reconcile._daemons([], reconcile.Report(ENGAGEMENT))]
+    assert found == [("test", DAEMON["host"])]
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    found = [(d.name, d.host) for d in reconcile._daemons([], reconcile.Report(ENGAGEMENT))]
+    assert found == [("test", DAEMON["host"]), ("knight-net", host)]
+    net = fakebackend.FakeBackend(daemon=daemons.Daemon("knight-net", host), daemon_id="net-1")
+    fakebackend.install(monkeypatch, fake, net)
+    orphan = secrets.token_hex(16)
+    box = net.place(ENGAGEMENT, "web", role="guard", call_id=orphan)
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    last = _entries()[-1]
+    assert last["kind"] == "orphan_killed" and box.state == "removed"
+    assert last["data"]["calls"] == [{"daemon": {"name": "knight-net", "host": host}, "call_id": orphan, "containers": [box.id]}]
+
+
+def test_daemons_skips_knight_net_when_its_socket_cannot_be_read(fake, monkeypatch, tmp_path, real_knight_net):
+    # reconcile.py 383: a knight-net instance volume that cannot be read is left out, not crashed on.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+
+    def boom():
+        raise OSError("the knight-net instance volume cannot be read")
+
+    monkeypatch.setattr(reconcile.daemons, "knight_net", boom)
+    found = [(d.name, d.host) for d in reconcile._daemons([], reconcile.Report(ENGAGEMENT))]
+    assert found == [("test", DAEMON["host"])]
 
 
 # --- A tool's container runs without --rm, so a crash between its wait and its removal leaves it exited ---------

@@ -1,0 +1,44 @@
+# A built guest's whole ss -Hlx, read on the Mac in run 3 of #191's proof at head 472855e5, the rootless daemon up and
+# the guest user's uid 501: lines 14 to 53, the 40 lines under "$ ss -Hlx (whole listing)", of
+# notes/milestone-maps-2026-11-05/M3b-pr1/mac-proof-2026-11-14/r3-472855e5/06-guest-reads.txt, byte for byte. The fake
+# ss in tests/test_vm_wrappers.py replays them as the listing a second build of one instance reads.
+u_str LISTEN 0      4096                  /run/systemd/resolve/io.systemd.Resolve 3061 * 0
+u_str LISTEN 0      4096          /run/systemd/resolve/io.systemd.Resolve.Monitor 3062 * 0
+u_str LISTEN 0      4096                            /run/user/501/systemd/private 7660 * 0
+u_str LISTEN 0      4096                                        /run/user/501/bus 7668 * 0
+u_str LISTEN 0      4096                            /run/user/501/gnupg/S.dirmngr 7669 * 0
+u_str LISTEN 0      4096                  /run/user/501/gnupg/S.gpg-agent.browser 7671 * 0
+u_str LISTEN 0      4096                    /run/user/501/gnupg/S.gpg-agent.extra 7673 * 0
+u_str LISTEN 0      4096                          /run/user/501/gnupg/S.gpg-agent 7675 * 0
+u_str LISTEN 0      4096                            /run/user/501/gnupg/S.keyboxd 7677 * 0
+u_str LISTEN 0      4096                          /run/user/501/pk-debconf-socket 7679 * 0
+u_str LISTEN 0      4096                 /run/user/501/snapd-session-agent.socket 7681 * 0
+u_str LISTEN 0      4096                      /run/user/501/gnupg/S.gpg-agent.ssh 7693 * 0
+u_str LISTEN 0      4096   /run/user/501/dockerd-rootless/gvisortapvsock/tap.sock 8583 * 0
+u_str LISTEN 0      4096                  /run/user/501/dockerd-rootless/api.sock 7786 * 0
+u_str LISTEN 0      4096                  /run/user/501/dockerd-rootless/.bp.sock 8597 * 0
+u_str LISTEN 0      4096                                /run/user/501/docker.sock 8177 * 0
+u_str LISTEN 0      4096    /run/user/501/docker/containerd/containerd.sock.ttrpc 8866 * 0
+u_str LISTEN 0      4096          /run/user/501/docker/containerd/containerd.sock 8867 * 0
+u_str LISTEN 0      4096    /run/user/501/docker/containerd/containerd-debug.sock 8868 * 0
+u_dgr UNCONN 0      0                                                           * 8383 * 0
+u_str LISTEN 0      4096            /run/user/501/docker/extensions/callback.sock 7007 * 0
+u_str LISTEN 0      4096                        /run/user/501/docker/metrics.sock 9884 * 0
+u_str LISTEN 0      4096        /run/user/501/docker/libnetwork/a5b1f5001ca7.sock 9020 * 0
+u_str LISTEN 0      4096                              /run/dbus/system_bus_socket 9236 * 0
+u_str LISTEN 0      4096                                /run/lxd-installer.socket 9239 * 0
+u_str LISTEN 0      4096                                        /run/snapd.socket 9241 * 0
+u_str LISTEN 0      4096                                   /run/snapd-snap.socket 9243 * 0
+u_str LISTEN 0      4096                                       /run/uuidd/request 8244 * 0
+u_str LISTEN 0      4096                           /run/systemd/io.systemd.sysext 2484 * 0
+u_str LISTEN 0      4096                                     /run/systemd/private 5179 * 0
+u_str LISTEN 0      4096               /run/systemd/userdb/io.systemd.DynamicUser 5181 * 0
+u_str LISTEN 0      4096                       /run/systemd/io.systemd.ManagedOOM 5182 * 0
+u_str LISTEN 0      4096                                 /run/lvm/lvmpolld.socket 5196 * 0
+u_dgr UNCONN 0      0                                 /run/systemd/journal/syslog 5199 * 0
+u_str LISTEN 0      4096                               /run/systemd/fsck.progress 5201 * 0
+u_str LISTEN 0      4096                              /run/systemd/journal/stdout 5207 * 0
+u_seq LISTEN 0      4096                                        /run/udev/control 5211 * 0
+u_str LISTEN 0      4096                  /run/systemd/journal/io.systemd.journal 4273 * 0
+u_str LISTEN 0      4096                    @/org/kernel/linux/storage/multipathd 5198 * 0
+u_str LISTEN 0      4096                             @ISCSIADM_ABSTRACT_NAMESPACE 9238 * 0

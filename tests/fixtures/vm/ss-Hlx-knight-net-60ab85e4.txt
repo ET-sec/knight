@@ -1,0 +1,35 @@
+# The real guest's ss -Hlx, printed by vm/provision-net.sh after its asserts and rm -f at #191 60ab85e4: an exploration
+# build on the Mac, 2026-11-14 about 13:14 Eastern Standard Time, Ubuntu 24.04 arm64 cloud image under Lima 2.2.1, the guest user's uid 501.
+# Lines 230 to 260 of that build's log (mac-proof-2026-11-14/explore/x11-build-raw.txt), byte for byte; the fake ss in
+# tests/test_vm_wrappers.py prints them as the listing a guest really has.
+u_dgr UNCONN 0      0                                                    * 9500  * 0
+u_dgr UNCONN 0      0                         /run/user/501/systemd/notify 7116  * 0
+u_str LISTEN 0      4096                     /run/user/501/systemd/private 7119  * 0
+u_str LISTEN 0      4096                                 /run/user/501/bus 7140  * 0
+u_str LISTEN 0      4096                     /run/user/501/gnupg/S.dirmngr 10099 * 0
+u_str LISTEN 0      4096           /run/user/501/gnupg/S.gpg-agent.browser 10101 * 0
+u_str LISTEN 0      4096             /run/user/501/gnupg/S.gpg-agent.extra 10103 * 0
+u_str LISTEN 0      4096                   /run/user/501/gnupg/S.gpg-agent 10105 * 0
+u_str LISTEN 0      4096                     /run/user/501/gnupg/S.keyboxd 10107 * 0
+u_str LISTEN 0      4096                   /run/user/501/pk-debconf-socket 10109 * 0
+u_str LISTEN 0      4096          /run/user/501/snapd-session-agent.socket 10111 * 0
+u_str LISTEN 0      4096               /run/user/501/gnupg/S.gpg-agent.ssh 10124 * 0
+u_str LISTEN 0      4096                    /run/systemd/io.systemd.sysext 4481  * 0
+u_str LISTEN 0      4096           /run/systemd/resolve/io.systemd.Resolve 8063  * 0
+u_str LISTEN 0      4096   /run/systemd/resolve/io.systemd.Resolve.Monitor 8064  * 0
+u_str LISTEN 0      4096                       /run/dbus/system_bus_socket 6542  * 0
+u_str LISTEN 0      4096                         /run/lxd-installer.socket 6545  * 0
+u_str LISTEN 0      4096                                 /run/snapd.socket 6547  * 0
+u_str LISTEN 0      4096                            /run/snapd-snap.socket 6549  * 0
+u_str LISTEN 0      4096                                /run/uuidd/request 6555  * 0
+u_str LISTEN 0      4096                              /run/systemd/private 1916  * 0
+u_str LISTEN 0      4096        /run/systemd/userdb/io.systemd.DynamicUser 1918  * 0
+u_str LISTEN 0      4096                /run/systemd/io.systemd.ManagedOOM 1919  * 0
+u_str LISTEN 0      4096                          /run/lvm/lvmpolld.socket 1934  * 0
+u_dgr UNCONN 0      0                          /run/systemd/journal/syslog 1937  * 0
+u_str LISTEN 0      4096                        /run/systemd/fsck.progress 1939  * 0
+u_str LISTEN 0      4096                       /run/systemd/journal/stdout 1945  * 0
+u_seq LISTEN 0      4096                                 /run/udev/control 1949  * 0
+u_str LISTEN 0      4096           /run/systemd/journal/io.systemd.journal 3239  * 0
+u_str LISTEN 0      4096             @/org/kernel/linux/storage/multipathd 1936  * 0
+u_str LISTEN 0      4096                      @ISCSIADM_ABSTRACT_NAMESPACE 6544  * 0

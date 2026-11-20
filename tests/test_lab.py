@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import importlib.util
 import ipaddress
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -15,9 +17,10 @@ import pytest
 import yaml
 
 import dockerargv
+import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import cli, lab, parse
+from knight import anchor, audit, ci, cli, daemons, images, lab, output, parse
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -792,6 +795,823 @@ def test_real_lab_comes_up_isolated_and_goes_down():
         lab.down()
     assert lab.status() == {}
 
+
+# --- knight lab up --net starts Juice Shop inside knight-net, with plain docker commands -------
+# knight-net's daemon gets Knight's placeholder DOCKER_CONFIG, which holds no compose plugin, so the lab there is one
+# network and one container read from lab/compose.yaml. Each test below failed before
+# its change: lab.py had no up_net, down_net or status_net, and knight lab took no --net.
+
+NET_CONTAINER = "knight-lab-juice-shop-1"
+JUICE_SHOP_IMAGE = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text())["services"]["juice-shop"]["image"]
+
+
+class NetDocker:
+    """knight-net's daemon as the docker command line reaches it: answers by subcommand, every argv and env kept."""
+
+    def __init__(self, network=None, container=None, probes=(0,), refuse_ipv6=False, image=JUICE_SHOP_IMAGE):
+        # network: None when the daemon has no knight-lab network, else what its inspect prints ("true true").
+        # container: None when Juice Shop's container is not there, else its state, running `image`.
+        self.network, self.container, self.refuse_ipv6, self.image = network, container, refuse_ipv6, image
+        self.probes = list(probes)
+        self.calls, self.hosts, self.envs = [], [], []
+
+    def __call__(self, argv, **kwargs):
+        globals_, _, _ = dockerargv.split(argv)
+        args = dockerargv.args(argv)
+        self.calls.append(args)
+        self.hosts.append(globals_[1:])
+        self.envs.append(kwargs.get("env"))
+        # A command read through daemons.bounded is waited on with its time limit, and dockercli.Process fails a wait
+        # with none; one read through subprocess.run names its limit here.
+        assert "timeout" not in kwargs or kwargs["timeout"], f"docker {args} has no time limit"
+        ok = subprocess.CompletedProcess(argv, 0, "", "")
+        if args[:2] == ["network", "inspect"]:
+            if self.network is None:
+                return subprocess.CompletedProcess(argv, 1, "", "Error response from daemon: network knight-lab not found\n")
+            return subprocess.CompletedProcess(argv, 0, f"{self.network}\n", "")
+        if args[:2] == ["network", "create"]:
+            if self.refuse_ipv6 and "--ipv6" in args:
+                return subprocess.CompletedProcess(argv, 1, "", f"{V6_REFUSED}\n")
+            self.network = "true " + ("true" if "--ipv6" in args else "false")
+            return ok
+        if args[:2] == ["container", "inspect"]:
+            if self.container is None:
+                return subprocess.CompletedProcess(argv, 1, "", f"Error: No such container: {NET_CONTAINER}\n")
+            # Its state and image, as {{.State.Status}} {{.Config.Image}} prints them.
+            return subprocess.CompletedProcess(argv, 0, f"{self.container} {self.image}\n", "")
+        if args[0] == "run":
+            self.container, self.image = "running", args[-1]
+            return subprocess.CompletedProcess(argv, 0, "f" * 64 + "\n", "")
+        if args[0] == "exec":
+            return subprocess.CompletedProcess(argv, self.probes.pop(0) if self.probes else 0, "", "")
+        if args[:2] in (["container", "rm"], ["network", "rm"]):
+            return ok
+        raise AssertionError(f"unexpected docker {args}")
+
+
+class Hung(dockercli.Process):
+    """A docker command that never ends: its wait runs out at the time limit the bounded reader gives it."""
+
+    def wait(self, timeout=None):
+        super().wait(timeout)
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+
+def answer(monkeypatch, run, hung=lambda args: False):
+    """Answer each docker command with what the subprocess.run fake `run` returns, through the Popen daemons.bounded
+    reads (dockercli.popen_from); a command whose arguments `hung` names never ends.
+
+    subprocess.run answers from the same fake as the real one would, its bytes read as strict UTF-8 text, so a reply
+    read anywhere but the bounded reader meets the same bytes with no cap, and the cap tests below fail on it.
+    """
+    popen = dockercli.popen_from(run)
+
+    def bounded_popen(cmd, **kwargs):
+        if Path(str(cmd[0])).name == "docker" and hung(dockerargv.args(list(cmd))):
+            return Hung(list(cmd), b"", b"", 0)
+        return popen(cmd, **kwargs)
+
+    def text_run(cmd, **kwargs):
+        if Path(str(cmd[0])).name != "docker":
+            return dockercli.REAL_RUN(cmd, **kwargs)
+        if hung(dockerargv.args(list(cmd))):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        done = run(list(cmd), **kwargs)
+        out, err = (x.decode("utf-8") if isinstance(x, bytes) else x for x in (done.stdout, done.stderr))
+        return subprocess.CompletedProcess(cmd, done.returncode, out, err)
+
+    monkeypatch.setattr(subprocess, "Popen", bounded_popen)
+    monkeypatch.setattr(subprocess, "run", text_run)
+
+
+@pytest.fixture
+def net(tmp_path, monkeypatch, real_knight_net):
+    """knight-net's socket under a LIMA_HOME of the test's own, and a fake docker behind it; returns (socket, install)."""
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(lab.time, "sleep", lambda seconds: None)
+
+    def install(**kwargs):
+        fake = NetDocker(**kwargs)
+        answer(monkeypatch, fake)
+        return fake
+    return sock, install
+
+
+def _juice_shop(root=None):
+    doc = yaml.safe_load(lab.compose_file(root).read_text())
+    six = yaml.safe_load(lab.ipv6_file(root).read_text())
+    return doc["services"]["juice-shop"], six
+
+
+def test_lab_up_net_names_knight_nets_socket_and_the_placeholder_environment(net, capsys):
+    sock, install = net
+    fake = install()
+    assert cli.main(["lab", "up", "--net"]) == 0
+    out = capsys.readouterr().out
+    assert "lab is up on knight-net" in out and "juice-shop.lab.test:3000" in out
+    assert fake.calls and all(host == ["--host", f"unix://{sock}"] for host in fake.hosts)
+    # Every command gets knight-net's environment: PATH, HOME and a config folder holding one placeholder auth, never
+    # the operator's DOCKER_CONFIG, so no registry credential reaches a daemon VM root controls.
+    for env in fake.envs:
+        assert set(env) == {"PATH", "HOME", "DOCKER_CONFIG"}
+        assert json.loads((Path(env["DOCKER_CONFIG"]) / "config.json").read_text()) == {"auths": {"knight.invalid": {}}}
+    fake.calls.clear()
+    assert cli.main(["lab", "status", "--net"]) == 0
+    assert "juice-shop: healthy" in capsys.readouterr().out
+    assert cli.main(["lab", "down", "--net"]) == 0
+    assert "lab is down on knight-net" in capsys.readouterr().out
+    assert all(host == ["--host", f"unix://{sock}"] for host in fake.hosts)
+
+
+def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
+    sock, install = net
+    fake = install()
+    sock.unlink()
+    assert cli.main(["lab", "up", "--net"]) == 2
+    assert f"knight-net is not running: its socket {sock} is not there; vm/knight-net.sh start" in capsys.readouterr().err
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("flag", ["--injection", "--verify"])
+def test_lab_up_net_refuses_the_injection_and_verify_profiles(net, capsys, flag):
+    # Their services are built by compose from lab/lure, and knight-net builds no image (D-new 11).
+    _, install = net
+    fake = install()
+    assert cli.main(["lab", "up", "--net", flag]) == 2
+    err = capsys.readouterr().err
+    assert "knight lab up --net starts Juice Shop alone" in err and flag.removeprefix("--") in err
+    assert fake.calls == []
+
+
+def _planted(tmp_path, change):
+    root = tmp_path / "repo"
+    (root / "lab").mkdir(parents=True)
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    change(doc)
+    (root / "lab" / "compose.yaml").write_text(yaml.safe_dump(doc))
+    shutil.copy(lab.ipv6_file(), root / "lab" / "compose.ipv6.yaml")
+    return root
+
+
+@pytest.mark.parametrize(("change", "named"), [
+    (lambda d: d["services"]["juice-shop"].update(volumes=["/:/host"]), "volumes"),
+    (lambda d: d["services"]["juice-shop"].update(ports=["3000:3000"]), "ports"),
+    (lambda d: d["services"]["juice-shop"].update(privileged=True), "privileged"),
+    (lambda d: d["services"]["juice-shop"]["healthcheck"].update(disable=True), "disable"),
+    (lambda d: d["services"]["juice-shop"]["networks"]["lab"].update(ipv4_address="192.0.2.10"), "ipv4_address"),
+    (lambda d: d["services"]["juice-shop"]["networks"].update(other={}), "other"),
+    (lambda d: d["networks"]["lab"].update(internal=False), "internal"),
+    (lambda d: d["services"]["juice-shop"].update(image="bkimminich/juice-shop:v20.3.0"), "digest"),
+    (lambda d: d["services"]["juice-shop"]["healthcheck"].update(test=["CMD-SHELL", "true"]), "CMD"),
+])
+def test_up_net_reads_every_key_of_the_juice_shop_service_and_refuses_an_unknown_one(net, tmp_path, change, named):
+    # A key up_net does not turn into a docker word would be dropped on knight-net while compose honours it on the
+    # lanes daemon, so drift in the compose file refuses before any docker command, naming the key.
+    _, install = net
+    fake = install()
+    root = _planted(tmp_path, change)
+    with pytest.raises(lab.LabError, match=re.escape(named)):
+        lab.up_net(lab.net_daemon(), root=root)
+    assert fake.calls == []
+    # The shipped file reads clean.
+    assert lab.up_net(lab.net_daemon()) is None
+
+
+def test_up_net_never_runs_docker_compose(net):
+    _, install = net
+    fake = install()
+    daemon = lab.net_daemon()
+    lab.up_net(daemon)
+    assert lab.status_net(daemon) == {"juice-shop": "healthy"}
+    lab.down_net(daemon)
+    assert fake.calls
+    assert not [args for args in fake.calls if "compose" in args]
+
+
+def test_up_net_runs_the_compose_files_digest_alias_and_limits(net, monkeypatch):
+    _, install = net
+    # The probe fails once while Juice Shop starts, then passes.
+    fake = install(probes=(1, 0))
+    slept = []
+    monkeypatch.setattr(lab.time, "sleep", slept.append)
+    service, six = _juice_shop()
+    assert lab.up_net(lab.net_daemon()) is None
+    ipam = six["networks"]["lab"]["ipam"]["config"][0]
+    creates = [args for args in fake.calls if args[:2] == ["network", "create"]]
+    assert creates == [["network", "create", "--internal",
+                        "--label", "com.docker.compose.project=knight-lab", "--label", "com.docker.compose.network=lab",
+                        "--ipv6", "--subnet", ipam["subnet"], "--ip-range", ipam["ip_range"], "--gateway", ipam["gateway"],
+                        "knight-lab"]]
+    (started,) = [args for args in fake.calls if args[0] == "run"]
+    assert started == [
+        "run", "--detach", "--pull", "never", "--name", NET_CONTAINER,
+        "--label", "com.docker.compose.project=knight-lab", "--label", "com.docker.compose.service=juice-shop",
+        "--label", "com.docker.compose.container-number=1", "--label", "com.docker.compose.oneoff=False",
+        "--network", "knight-lab", "--network-alias", "juice-shop.lab.test",
+        "--ip6", six["services"]["juice-shop"]["networks"]["lab"]["ipv6_address"],
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+        "--memory", service["mem_limit"], "--pids-limit", str(service["pids_limit"]), "--restart", "no",
+        service["image"],
+    ]
+    assert "@sha256:" in started[-1] and "--publish" not in started and "-p" not in started
+    # The compose healthcheck runs in its exec form inside the container, at the compose file's interval.
+    probes = [args for args in fake.calls if args[0] == "exec"]
+    assert probes == [["exec", NET_CONTAINER, *service["healthcheck"]["test"][1:]]] * 2
+    assert slept == [5]
+
+
+def test_up_net_falls_back_to_ipv4_only_when_the_daemon_refuses_ipv6(net):
+    _, install = net
+    fake = install(refuse_ipv6=True)
+    assert lab.up_net(lab.net_daemon()) == f"the daemon refused the lab network's IPv6: {V6_REFUSED}"
+    creates = [args for args in fake.calls if args[:2] == ["network", "create"]]
+    assert len(creates) == 2 and "--ipv6" in creates[0] and "--ipv6" not in creates[1]
+    (started,) = [args for args in fake.calls if args[0] == "run"]
+    assert "--ip6" not in started
+
+
+def test_up_net_keeps_a_lab_already_up_and_refuses_a_network_that_is_not_internal(net):
+    _, install = net
+    fake = install(network="true true", container="running")
+    assert lab.up_net(lab.net_daemon()) is None
+    assert not [args for args in fake.calls if args[0] == "run" or args[:2] == ["network", "create"]]
+    fake = install(network="false true")
+    with pytest.raises(lab.LabError, match="is not internal"):
+        lab.up_net(lab.net_daemon())
+    assert not [args for args in fake.calls if args[0] == "run"]
+    # A container under Juice Shop's name that is stopped, or runs another image, is never taken for the lab.
+    for held in ({"container": "exited"}, {"container": "running", "image": "other/app:1"}):
+        fake = install(network="true true", **held)
+        with pytest.raises(lab.LabError, match=rf"^{NET_CONTAINER} on knight-net is {held['container']} with image "):
+            lab.up_net(lab.net_daemon())
+        assert not [args for args in fake.calls if args[0] in ("run", "exec") or "rm" in args]
+
+
+def test_up_net_fails_when_juice_shop_never_becomes_healthy(net, monkeypatch):
+    _, install = net
+    service, _ = _juice_shop()
+    assert (service["healthcheck"]["retries"], service["healthcheck"]["start_period"]) == (3, "90s")
+    fake = install(probes=(1,) * 1000)
+    # Each clock read moves on five seconds, the compose interval: seventeen failures inside the start period do not
+    # count, then three in a row make Juice Shop unhealthy, as Docker counts a healthcheck.
+    clock = iter(range(0, 100000, 5))
+    monkeypatch.setattr(lab.time, "monotonic", lambda: next(clock))
+    with pytest.raises(lab.LabError, match=r"^Juice Shop did not become healthy on knight-net: its healthcheck failed 3 times in a row after its 90 second start period$"):
+        lab.up_net(lab.net_daemon())
+    assert len([args for args in fake.calls if args[0] == "exec"]) == 17 + 3
+    # With retries no wait reaches, the wait still stops at WAIT_SECONDS.
+    install(probes=(1,) * 1000)
+    clock = iter(range(0, 100000, 5))
+    real = lab.net_lab
+    monkeypatch.setattr(lab, "net_lab", lambda root=None: dataclasses.replace(real(root), retries=1000))
+    with pytest.raises(lab.LabError, match=rf"^Juice Shop did not become healthy on knight-net in {lab.WAIT_SECONDS} seconds$"):
+        lab.up_net(lab.net_daemon())
+
+
+def _skip_off_ci(reason):
+    """Skip with `reason` on a local live run, and fail with it under CI (GITHUB_ACTIONS is "true", or CI is set),
+    where a skip would leave the lab job green with nothing proved."""
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CI"):
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
+@live
+def test_a_baseline_under_a_knight_net_scope_runs_on_the_stand_in_and_records_ci_stand_in(tmp_path, monkeypatch):
+    # Off macOS there is no knight-net, so CI stands one in: a LIMA_HOME of the test's own whose knight-net socket is a
+    # link to the runner's own daemon. up_net runs there with plain docker commands, then ZAP's baseline runs under a
+    # scope naming knight-net and its call records ci_stand_in, beside the root owned CI runner marker alone.
+    if sys.platform == "darwin":
+        pytest.skip("on macOS knight-net is its own VM, started by vm/knight-net.sh; the stand-in is the CI runner's")
+    # The marker is the one the lab job wrote as root at /etc/knight/ci-runner, checked by the real ownership walk, so
+    # this test and the run loop read the anchor's real folder and its real parents.
+    # The rest of _no_anchor stands: ENFORCE stays off and no anchor is needed; an anchor installed here would be
+    # opened, which the tripwire refuses. The context puts the seams back before the fixtures check them.
+    with monkeypatch.context() as real:
+        real.setattr(anchor, "anchor_path", lambda: anchor.REAL_PATH)
+        real.setattr(anchor, "STOP_AT", None)
+        try:
+            problem = anchor.root_owned_problem(ci.marker_path())
+        except OSError as exc:
+            problem = str(exc)
+        if problem is not None:
+            _skip_off_ci(f"no root owned CI runner marker, so a call on knight-net is refused here: {problem}")
+        monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+        lanes = daemons.lanes()
+        if not lanes.host.startswith("unix://"):
+            _skip_off_ci(f"the lanes daemon {lanes.host} is not a unix socket, so knight-net's socket cannot be linked to it")
+        # The lab as the other live tests bring it up, and every image the call needs, on the lanes daemon before it is
+        # also knight-net's: images are never built on knight-net (decision 0020, as amended).
+        lab.up()
+        for name in ("zap", "nmap", "guard"):
+            images.ensure(name, daemon=lanes)
+        sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+        sock.parent.mkdir(parents=True)
+        sock.symlink_to(lanes.host.removeprefix("unix://"))
+        monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+        net = lab.net_daemon()
+        assert net.host == f"unix://{sock}" and net.on_knight_net
+        lab.up_net(net)
+        assert lab.status_net(net) == {"juice-shop": "healthy"}
+        eng = livelab.engagement("net")
+        path, public, _ = livelab.signed(tmp_path, eng, web_daemon="knight-net")
+        call = tmp_path / "baseline.json"
+        call.write_text(json.dumps({"engagement": eng, "run_id": "net-baseline", "lane": "web", "tool": "zap", "profile": "baseline",
+                                    "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}))
+        assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(call)]) == 0
+        (entry,) = [e["data"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("tool") == "zap"]
+        assert entry["isolation_basis"] == "ci_stand_in"
+        assert entry["daemon"]["host"] == f"unix://{sock}"
+
+
+@pytest.mark.parametrize("ci_env", [{}, {"GITHUB_ACTIONS": "true"}, {"CI": "true"}])
+@pytest.mark.parametrize("why", ["no marker", "not a unix socket"])
+def test_the_knight_net_stand_in_test_fails_under_ci_where_it_would_skip(tmp_path, monkeypatch, ci_env, why):
+    # CI's lab job runs the stand-in test as the evidence that a call routes to knight-net, asks the
+    # gate a second time and records ci_stand_in on a real daemon. It skipped when the root owned CI runner marker was
+    # missing or the lanes daemon was not a unix socket, so a marker step moved or written wrong left the job green
+    # with nothing proved. Under CI those two now fail with the same reason; a local live run still skips. Failed
+    # before its change: under GITHUB_ACTIONS or CI the test raised a skip.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    for key, value in ci_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "platform", "linux")
+    if why == "no marker":
+        monkeypatch.setattr(anchor, "root_owned_problem", lambda path: f"{path} is not there")
+        reason = "no root owned CI runner marker, so a call on knight-net is refused here: "
+    else:
+        monkeypatch.setattr(anchor, "root_owned_problem", lambda path: None)
+        tcp = type("Lanes", (), {"host": "tcp://127.0.0.1:2375"})()
+        monkeypatch.setattr(daemons, "lanes", lambda path=None: tcp)
+        reason = "the lanes daemon tcp://127.0.0.1:2375 is not a unix socket"
+    expected = pytest.fail.Exception if ci_env else pytest.skip.Exception
+    try:
+        test_a_baseline_under_a_knight_net_scope_runs_on_the_stand_in_and_records_ci_stand_in(tmp_path, monkeypatch)
+    except (pytest.skip.Exception, pytest.fail.Exception) as e:
+        raised = e
+    else:
+        pytest.fail("the stand-in test neither skipped nor failed without its marker or its unix socket")
+    assert type(raised) is expected
+    assert str(raised).startswith(reason), str(raised)
+
+
+def test_the_knight_net_stand_in_test_reads_the_jobs_real_marker_and_needs_no_anchor(tmp_path, monkeypatch):
+    # tests/conftest.py _no_anchor points the anchor's folder at a temporary one, so
+    # ci.marker_path() inside the stand-in test named a file there and never the marker CI's lab job writes as root at
+    # /etc/knight/ci-runner; the test failed on every runner. Inside that test alone the marker path and the ownership
+    # walk are the real ones, while no anchor is needed and ENFORCE stays off, and the seams stand again when it ends.
+    # Failed before its change: the marker path was <basetemp>/no-anchor/ci-runner and STOP_AT pytest's base folder.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    seen = []
+
+    def problem(path):
+        seen.append((path, ci.marker_path(), anchor.STOP_AT, anchor.ENFORCE))
+        return f"{path} is not there"
+
+    monkeypatch.setattr(anchor, "root_owned_problem", problem)
+    seams = (anchor.anchor_path(), anchor.STOP_AT)
+    assert seams[0] != anchor.REAL_PATH
+    with pytest.raises(pytest.skip.Exception, match="^no root owned CI runner marker, so a call on knight-net is refused here: "):
+        test_a_baseline_under_a_knight_net_scope_runs_on_the_stand_in_and_records_ci_stand_in(tmp_path, monkeypatch)
+    marker = Path("/etc/knight/ci-runner")
+    assert seen == [(marker, marker, None, False)]
+    assert (anchor.anchor_path(), anchor.STOP_AT, anchor.ENFORCE) == (*seams, False)
+
+
+def test_the_knight_net_stand_in_tests_run_reads_the_jobs_real_marker_too(tmp_path, monkeypatch):
+    # The test above stops at the stand-in test's first marker read, so the seams
+    # could fall back to _no_anchor's temporary folder before the run, and the run loop's own read (run.isolation_basis)
+    # would then miss the job's marker and refuse the call on the runner while every unit test passed. Here the marker
+    # is found and the stand-in test reaches its run: at that moment the marker path, STOP_AT and ENFORCE are the real
+    # ones, and the seams stand again once the test ends. Fails when the context closes before the run.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(anchor, "root_owned_problem", lambda path: None)
+    lanes = type("Lanes", (), {"host": f"unix://{tmp_path / 'lanes.sock'}"})()
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: lanes)
+    monkeypatch.setattr(lab, "up", lambda *args, **kwargs: None)
+    monkeypatch.setattr(images, "ensure", lambda *args, **kwargs: None)
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    net = type("Net", (), {"host": f"unix://{sock}", "on_knight_net": True})()
+    monkeypatch.setattr(lab, "net_daemon", lambda *args, **kwargs: net)
+    monkeypatch.setattr(lab, "up_net", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lab, "status_net", lambda *args, **kwargs: {"juice-shop": "healthy"})
+    monkeypatch.setattr(livelab, "signed", lambda *args, **kwargs: (tmp_path / "scope.yaml", tmp_path / "scope.pub", {}))
+    seen = []
+
+    class Ran(Exception):
+        pass
+
+    def main(argv):
+        seen.append((argv[0], ci.marker_path(), anchor.STOP_AT, anchor.ENFORCE))
+        raise Ran
+
+    monkeypatch.setattr(cli, "main", main)
+    seams = (anchor.anchor_path(), anchor.STOP_AT)
+    assert seams[0] != anchor.REAL_PATH
+    with pytest.raises(Ran):
+        test_a_baseline_under_a_knight_net_scope_runs_on_the_stand_in_and_records_ci_stand_in(tmp_path, monkeypatch)
+    assert seen == [("run", Path("/etc/knight/ci-runner"), None, False)]
+    assert (anchor.anchor_path(), anchor.STOP_AT, anchor.ENFORCE) == (*seams, False)
+
+
+# --- Mutation coverage for net_lab's checks and up_net/down_net/status_net docker logic ---------
+# Each test below pins behaviour a surviving mutant changed; none needs Docker, a VM or the network.
+
+
+def _plant_net_files(tmp_path, doc_change=None, six_change=None, doc_text=None, six_text=None):
+    """A checkout holding lab/compose.yaml and lab/compose.ipv6.yaml, each the shipped file with one change applied,
+    or raw text when given. net_lab reads only these two files, so this drives every check it makes."""
+    root = tmp_path / "repo"
+    (root / "lab").mkdir(parents=True)
+    if doc_text is not None:
+        (root / "lab" / "compose.yaml").write_text(doc_text)
+    else:
+        doc = yaml.safe_load(lab.compose_file().read_text())
+        if doc_change is not None:
+            doc_change(doc)
+        (root / "lab" / "compose.yaml").write_text(yaml.safe_dump(doc))
+    if six_text is not None:
+        (root / "lab" / "compose.ipv6.yaml").write_text(six_text)
+    else:
+        six = yaml.safe_load(lab.ipv6_file().read_text())
+        if six_change is not None:
+            six_change(six)
+        (root / "lab" / "compose.ipv6.yaml").write_text(yaml.safe_dump(six))
+    return root
+
+
+def test_keys_refuses_a_non_mapping_and_names_a_missing_key():
+    # 177: a value that should be a mapping but is not.
+    with pytest.raises(lab.LabError, match=r"must be a mapping"):
+        lab._keys("networks.lab", ["not", "a", "map"], {"name", "internal"})
+    # 183: a mapping missing a key it must hold.
+    with pytest.raises(lab.LabError, match=r"has no internal"):
+        lab._keys("networks.lab", {"name": "knight-lab"}, {"name", "internal"})
+
+
+@pytest.mark.parametrize("value", ["notalist", [], [5], [""], ["ok", 7]])
+def test_strings_refuses_anything_but_a_list_of_nonempty_words(value):
+    # 188 (both or->and and and->or) and 189: only a list of non-empty strings passes.
+    with pytest.raises(lab.LabError, match=r"must be a list of words"):
+        lab._strings("cap_drop", value)
+
+
+@pytest.mark.parametrize("value", ["5", "abc", "5m", 5, "", "s"])
+def test_seconds_refuses_anything_but_whole_seconds(value):
+    # 196: a value that is not "<digits>s".
+    with pytest.raises(lab.LabError, match=r"must be whole seconds"):
+        lab._seconds("healthcheck.interval", value)
+
+
+def test_net_lab_refuses_unreadable_compose_files(tmp_path):
+    # 210: the compose files cannot be read.
+    root = tmp_path / "empty"
+    (root / "lab").mkdir(parents=True)
+    with pytest.raises(lab.LabError, match=r"cannot read the lab's compose files"):
+        lab.net_lab(root=root)
+
+
+def test_net_lab_refuses_a_compose_file_that_is_not_a_mapping(tmp_path):
+    # 211 and 212: a compose file that parses to something other than a mapping.
+    root = _plant_net_files(tmp_path, doc_text="- a\n- b\n")
+    with pytest.raises(lab.LabError, match=r"must each hold a mapping"):
+        lab.net_lab(root=root)
+
+
+@pytest.mark.parametrize(("doc_change", "six_change", "match"), [
+    (lambda d: d["services"]["juice-shop"]["networks"]["lab"].update(aliases=["a.test", "b.test"]), None, r"must name one alias"),
+    (lambda d: d["services"]["juice-shop"].update(mem_limit="big"), None, r"mem_limit must be a size"),
+    (lambda d: d["services"]["juice-shop"].update(pids_limit=0), None, r"pids_limit must be a whole number"),
+    (lambda d: d["services"]["juice-shop"].update(pids_limit=True), None, r"pids_limit must be a whole number"),
+    (lambda d: d["services"]["juice-shop"].update(restart="always"), None, r"restart must be"),
+    (lambda d: d["services"]["juice-shop"]["healthcheck"].update(retries=0), None, r"retries must be a whole number"),
+    (lambda d: d["services"]["juice-shop"]["healthcheck"].update(retries=True), None, r"retries must be a whole number"),
+    (None, lambda s: s["networks"]["lab"].update(enable_ipv6=False), r"internal with IPv6 enabled"),
+    (None, lambda s: s["networks"]["lab"]["ipam"].update(config=[s["networks"]["lab"]["ipam"]["config"][0], {"subnet": "fd00::/64"}]), r"must hold one subnet"),
+])
+def test_net_lab_refuses_each_drift_in_the_juice_shop_service_and_the_ipv6_half(tmp_path, doc_change, six_change, match):
+    # 224, 228, 229, 230, 231, 233, 239, 240, 243, 244, 246, 247: each field check refuses its drift and names it.
+    root = _plant_net_files(tmp_path, doc_change=doc_change, six_change=six_change)
+    with pytest.raises(lab.LabError, match=match):
+        lab.net_lab(root=root)
+    # The shipped files read clean.
+    assert isinstance(lab.net_lab(), lab.NetLab)
+
+
+def test_net_lab_spec_is_frozen():
+    # 156: NetLab is immutable.
+    spec = lab.net_lab()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        spec.image = "other"
+
+
+def test_absent_needs_a_nonzero_return():
+    # 293: a command that succeeded is never "absent", even when its output mentions "No such".
+    assert lab._absent(subprocess.CompletedProcess([], 0, "No such thing here", "")) is False
+    assert lab._absent(subprocess.CompletedProcess([], 1, "No such thing here", "")) is True
+    assert lab._absent(subprocess.CompletedProcess([], 1, "", "boom")) is False
+
+
+def test_status_net_maps_the_container_state(net):
+    sock, install = net
+    # 416: no container means an empty status.
+    install()
+    assert lab.status_net(lab.net_daemon()) == {}
+    # 418: a container that is not running reports its state in a fixed frame, with no health probe.
+    fake = install(container="exited")
+    assert lab.status_net(lab.net_daemon()) == {lab.NET_SERVICE: "not running (exited)"}
+    assert not [args for args in fake.calls if args[0] == "exec"]
+
+
+def test_status_net_reads_a_failed_probe_as_unhealthy(net, monkeypatch):
+    sock, install = net
+    # 328: when the health probe cannot run, the container is unhealthy, not healthy.
+    def run(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["container", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, f"running {JUICE_SHOP_IMAGE}\n", "")
+        raise AssertionError(args)
+
+    answer(monkeypatch, run, hung=lambda args: args[0] == "exec")
+    assert lab.status_net(lab.net_daemon()) == {lab.NET_SERVICE: "unhealthy"}
+
+
+@pytest.mark.parametrize("state", ["healthy", "heal​thy"])
+def test_a_state_word_that_reads_healthy_is_never_reported_healthy(net, capsys, state):
+    sock, install = net
+    # VM root controls knight-net's daemon, so the state word of a container that is
+    # not running is the daemon's to choose. Returned bare, the word healthy, or one that cleans to it (a zero-width
+    # space inside), read as a healthy lab with no probe run. It now stands inside a fixed frame.
+    fake = install(container=state)
+    assert lab.status_net(lab.net_daemon()) == {lab.NET_SERVICE: "not running (healthy)"}
+    assert not [args for args in fake.calls if args[0] == "exec"]
+    assert cli.main(["lab", "status", "--net"]) == 1
+    assert capsys.readouterr().out == "juice-shop: not running (healthy)\n"
+
+
+def test_up_net_keeps_an_ipv4_only_network_and_says_so(net):
+    sock, install = net
+    # 383: a network already there that carries IPv4 only returns the reason, not None.
+    install(network="true false", container="running")
+    assert lab.up_net(lab.net_daemon()) == "the lab network knight-lab already on knight-net carries IPv4 only"
+
+
+def test_up_net_refuses_an_unreadable_network_answer(net):
+    sock, install = net
+    # 302, 303: a network inspect that answers 0 but not "<internal> <ipv6>".
+    install(network="")
+    with pytest.raises(lab.LabError, match=r"cannot read the lab network knight-lab on knight-net: no answer"):
+        lab.up_net(lab.net_daemon())
+
+
+def test_up_net_refuses_an_unreadable_container_answer(net):
+    sock, install = net
+    # 314, 315: a container inspect that answers 0 but not "<state> <image>".
+    install(network="true true", container="", image="")
+    with pytest.raises(lab.LabError, match=rf"cannot read {NET_CONTAINER} on knight-net: no answer"):
+        lab.up_net(lab.net_daemon())
+
+
+def test_up_net_reports_a_missing_docker_binary(net, monkeypatch):
+    sock, install = net
+    # 279: when no docker command line can be found, up_net refuses with the reason.
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(lab.LabError, match=r"docker.*PATH"):
+        lab.up_net(lab.net_daemon())
+
+
+def test_up_net_reports_a_docker_command_that_times_out(net, monkeypatch):
+    sock, install = net
+    # 283: a docker command that does not finish in time is a LabError.
+    def never(argv, **kwargs):
+        raise AssertionError(dockerargv.args(argv))
+
+    answer(monkeypatch, never, hung=lambda args: True)
+    with pytest.raises(lab.LabError, match=r"did not finish in \d+ seconds"):
+        lab.up_net(lab.net_daemon())
+
+
+def test_up_net_reads_each_docker_command_through_the_bounded_reader(net, monkeypatch):
+    sock, install = net
+    # VM root controls knight-net's daemon, so every docker command up_net sends is read through daemons.bounded, with
+    # its time limit and the cap on each stream, as every other reader of a VM's daemon is.
+    fake = install()
+    seen = []
+    real = daemons.bounded
+
+    def record(cmd, timeout, limits, over, env, **kwargs):
+        seen.append((timeout, limits, kwargs))
+        return real(cmd, timeout, limits, over, env, **kwargs)
+
+    monkeypatch.setattr(daemons, "bounded", record)
+    lab.up_net(lab.net_daemon())
+    assert seen and len(seen) == len(fake.calls)
+    for timeout, limits, kwargs in seen:
+        assert timeout and limits == (lab.NET_REPLY_MAX + 1, lab.NET_REPLY_MAX + 1) and kwargs == {}
+
+
+HUGE = "x" * (1024 * 1024)
+
+
+@pytest.mark.parametrize(("code", "out", "err"), [(0, HUGE, ""), (1, "", HUGE)])
+def test_a_knight_net_reply_past_the_cap_is_a_lab_error(net, monkeypatch, code, out, err):
+    sock, install = net
+    # A reply past the cap on stdout or on stderr ends in a LabError that says so, and repeats none of the reply.
+    def run(argv, **kwargs):
+        assert dockerargv.args(argv)[:2] == ["network", "inspect"]
+        return subprocess.CompletedProcess(argv, code, out, err)
+
+    answer(monkeypatch, run)
+    with pytest.raises(lab.LabError, match=r"^docker network inspect on knight-net answered with more than \d+ bytes$"):
+        lab.up_net(lab.net_daemon())
+    # A health probe whose reply passes the cap is a probe that failed.
+    def probe(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["container", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, f"running {JUICE_SHOP_IMAGE}\n", "")
+        assert args[0] == "exec", args
+        return subprocess.CompletedProcess(argv, 0, HUGE, "")
+
+    answer(monkeypatch, probe)
+    assert lab.status_net(lab.net_daemon()) == {lab.NET_SERVICE: "unhealthy"}
+
+
+def test_a_knight_net_reply_that_is_not_utf8_is_a_lab_error(net, monkeypatch):
+    sock, install = net
+    # Bytes that are not UTF-8, on stdout or on stderr, are replaced, so they end in a LabError and never in a traceback.
+    def network(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, b"\xff\xfe true\n", b"")
+
+    answer(monkeypatch, network)
+    with pytest.raises(lab.LabError, match=r"^cannot read the lab network knight-lab on knight-net: \ufffd\ufffd true$"):
+        lab.up_net(lab.net_daemon())
+
+    def remove(argv, **kwargs):
+        assert dockerargv.args(argv)[:2] == ["container", "rm"]
+        return subprocess.CompletedProcess(argv, 1, b"", b"Error response from daemon: \xc3\x28 boom\n")
+
+    answer(monkeypatch, remove)
+    with pytest.raises(lab.LabError, match=r"^lab did not stop on knight-net: Error response from daemon: \ufffd\( boom$"):
+        lab.down_net(lab.net_daemon())
+
+
+def test_the_daemons_words_in_a_lab_error_are_cut_short(net, monkeypatch):
+    sock, install = net
+    # Under the cap a reply is read whole, and a LabError still repeats only its first characters.
+    said = "Error response from daemon: " + "boom " * 1000
+
+    def remove(argv, **kwargs):
+        assert dockerargv.args(argv)[:2] == ["container", "rm"]
+        return subprocess.CompletedProcess(argv, 1, "", said)
+
+    answer(monkeypatch, remove)
+    with pytest.raises(lab.LabError) as raised:
+        lab.down_net(lab.net_daemon())
+    assert str(raised.value) == "lab did not stop on knight-net: " + said[:200]
+
+
+def test_an_escape_across_the_cut_is_cleaned_before_the_daemons_words_are_cut(net, monkeypatch):
+    sock, install = net
+    # The escape starts two characters before the cut: cut first, its escape character and "[" would stay raw at
+    # the end of the LabError. The words are cleaned whole, then cut, so no control character is left and the cut
+    # falls after the characters that are left.
+    head = "Error response from daemon: " + "x" * 170
+    said = head + "\x1b[31mred\x1b[0m " + "boom " * 100
+    assert len(head) == 198
+
+    def remove(argv, **kwargs):
+        assert dockerargv.args(argv)[:2] == ["container", "rm"]
+        return subprocess.CompletedProcess(argv, 1, "", said)
+
+    answer(monkeypatch, remove)
+    with pytest.raises(lab.LabError) as raised:
+        lab.down_net(lab.net_daemon())
+    assert "\x1b" not in str(raised.value)
+    assert str(raised.value) == "lab did not stop on knight-net: " + head + "[3"
+
+
+def test_the_inspect_words_and_the_state_word_are_cleaned_then_cut(net, monkeypatch):
+    sock, install = net
+    # The two words of container inspect reach a LabError in up_net and the state word
+    # reaches knight lab status through status_net. Each is cleaned whole, then cut at NET_SAID_MAX, as _told does.
+    # Before the fix up_net cut the words without cleaning them, and status_net returned the state word raw and whole.
+    state = "\x1b[31m" + "e" * 300 + "\x1b[0m"
+    image = "\x1b]0;t\x07" + "i" * 300
+    fake = install(network="true true", container=state, image=image)
+    told_state, told_image = "[31m" + "e" * 196, "]0;t" + "i" * 196
+    assert len(told_state) == len(told_image) == lab.NET_SAID_MAX
+
+    assert lab.status_net(lab.net_daemon()) == {lab.NET_SERVICE: f"not running ({told_state})"}
+    assert not [args for args in fake.calls if args[0] == "exec"]
+    with pytest.raises(lab.LabError) as raised:
+        lab.up_net(lab.net_daemon())
+    text = str(raised.value)
+    assert not output.UNSAFE.search(text)
+    assert text == (f"{NET_CONTAINER} on knight-net is {told_state} with image {told_image}, not running {JUICE_SHOP_IMAGE}; "
+                    "run knight lab down --net first")
+
+
+def test_up_net_reports_a_network_create_failure(net, monkeypatch):
+    sock, install = net
+    # 372: a network create that fails for a reason other than an IPv6 refusal is a LabError.
+    def run(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error: No such network: knight-lab\n")
+        if args[:2] == ["network", "create"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error response from daemon: boom\n")
+        raise AssertionError(args)
+
+    answer(monkeypatch, run)
+    with pytest.raises(lab.LabError, match=r"cannot make the lab network knight-lab on knight-net: .*boom"):
+        lab.up_net(lab.net_daemon())
+
+
+def test_up_net_reports_an_ipv4_only_retry_that_also_fails(net, monkeypatch):
+    sock, install = net
+    # 376: the daemon refuses IPv6, and the IPv4-only network create also fails.
+    creates = []
+
+    def run(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error: No such network: knight-lab\n")
+        if args[:2] == ["network", "create"]:
+            creates.append(args)
+            if "--ipv6" in args:
+                return subprocess.CompletedProcess(argv, 1, "", f"{V6_REFUSED}\n")
+            return subprocess.CompletedProcess(argv, 1, "", "Error response from daemon: boom\n")
+        raise AssertionError(args)
+
+    answer(monkeypatch, run)
+    with pytest.raises(lab.LabError, match=r"cannot make the lab network knight-lab on knight-net: .*boom.*IPv4 only, after"):
+        lab.up_net(lab.net_daemon())
+    assert len(creates) == 2
+
+
+def test_up_net_reports_a_container_that_does_not_start(net, monkeypatch):
+    sock, install = net
+    # 392: a docker run that fails is a LabError naming Juice Shop.
+    def run(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "true true\n", "")
+        if args[:2] == ["container", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, "", f"Error: No such container: {NET_CONTAINER}\n")
+        if args[0] == "run":
+            return subprocess.CompletedProcess(argv, 1, "", "Error response from daemon: boom\n")
+        raise AssertionError(args)
+
+    answer(monkeypatch, run)
+    with pytest.raises(lab.LabError, match=r"Juice Shop did not start on knight-net: .*boom"):
+        lab.up_net(lab.net_daemon())
+
+
+def test_down_net_removes_the_network(net):
+    sock, install = net
+    # 405: down_net issues a network rm, not only a container rm.
+    fake = install()
+    lab.down_net(lab.net_daemon())
+    assert ["network", "rm", "knight-lab"] in fake.calls
+
+
+def test_down_net_reports_a_container_rm_failure(net, monkeypatch):
+    sock, install = net
+    # 404: a container rm that fails for a reason other than "already gone" is a LabError.
+    def run(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["container", "rm"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error response from daemon: boom\n")
+        raise AssertionError(args)
+
+    answer(monkeypatch, run)
+    with pytest.raises(lab.LabError, match=r"lab did not stop on knight-net: .*boom"):
+        lab.down_net(lab.net_daemon())
+
+
+def test_down_net_reports_a_network_rm_failure(net, monkeypatch):
+    sock, install = net
+    # 407: a network rm that fails for a reason other than "already gone" is a LabError.
+    def run(argv, **kwargs):
+        args = dockerargv.args(argv)
+        if args[:2] == ["container", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if args[:2] == ["network", "rm"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error response from daemon: boom\n")
+        raise AssertionError(args)
+
+    answer(monkeypatch, run)
+    with pytest.raises(lab.LabError, match=r"lab did not stop on knight-net: .*boom"):
+        lab.down_net(lab.net_daemon())
 
 
 def _memory_live():

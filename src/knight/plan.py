@@ -74,7 +74,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, authorize, binding, decision, gate, graph, opa, paths, profile, records, scope
+from knight import audit, authorize, binding, daemons, decision, gate, graph, opa, paths, profile, records, scope
 from knight import rules as rulesets
 from knight.gate import repo_root
 from knight.rules import common, hashing, web_1
@@ -528,6 +528,8 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         if c.get("exec_sha256"):
             # The hash the plan records for the job, as the harness sets it on the call: a standing entry that names it covers the candidate.
             call["exec_sha256"] = c["exec_sha256"]
+        # The daemon the signed scope plans for the candidate's lane, as the run loop's first ask names it.
+        call["daemon"] = daemons.planned_role(c["lane"], verified)
         advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
             decision = gate.ask(call, prover.attach(verified, c["target"]))

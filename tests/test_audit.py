@@ -4,6 +4,7 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -457,6 +458,8 @@ def test_a_live_session_stands_aside_only_for_live_tests(request, monkeypatch):
     assert conftest.live_test(node(live)) is True
     re_live = pytest.mark.skipif(False, reason="set KNIGHT_RE_TESTS=1 on a Mac with knight-re running")
     assert conftest.live_test(node(re_live)) is True
+    net_live = pytest.mark.skipif(False, reason="set KNIGHT_NET_TESTS=1 on a Mac with knight-net running")
+    assert conftest.live_test(node(net_live)) is True
     # A skip that only names the switch, as one that skips a unit test in a live session does, is not a live test.
     assert conftest.live_test(node(pytest.mark.skipif(False, reason="KNIGHT_LAB_TESTS is set"))) is False
     # Outside a live session nothing stands aside: a live test is skipped there anyway.
@@ -1108,6 +1111,27 @@ def test_open_work_lists_a_commit_once():
     assert audit.open_work(entries) == [(1, re)]
     gap = audit._gaps(entries, [{"name": "knight-re", "host": RE, "reached": False, "id": None, "error": down(RE)}], None)
     assert [g["entries"] for g in gap["daemons"]] == [[1]]
+
+
+def test_own_networks_on_knight_net_reads_its_lab_and_egress_subnets(monkeypatch, tmp_path):
+    # knight-net's calls run guards behind knight-egress and reach knight-lab, so the screen reads
+    # Knight's own networks there as it does on the lanes daemon; only knight-re, which carries no egress, reads none.
+    # A pin: own_networks needs no edit, and this holds that knight-net is never skipped as knight-re is.
+    from knight import authorize
+
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    net = fakebackend.FakeBackend(daemon=daemons.Daemon("knight-net", f"unix://{sock}"), subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"])
+    fakebackend.install(monkeypatch, net)
+    host = authorize.OwnNetwork(ipaddress.ip_network("198.51.100.20/32"), "address", "")
+    monkeypatch.setattr(authorize, "host_networks", lambda: [host])
+    assert authorize.own_networks(net.daemon) == [
+        authorize.OwnNetwork(ipaddress.ip_network("172.19.0.0/16"), "docker", "knight-egress"),
+        authorize.OwnNetwork(ipaddress.ip_network("172.18.0.0/16"), "docker", "knight-lab"),
+        host,
+    ]
 
 
 # --- A broken chain never stops the kill ------------------------------------------
@@ -2212,6 +2236,18 @@ def test_a_halt_under_a_held_chain_lock_reads_no_sidecar(home, real_stop_contain
     assert "INCOMPLETE: " in err and "lock" in err and "lock's holder" not in err and "holder" not in err
     assert direct[0] and isinstance(direct[1], audit.LockTimeout) and "holder" not in str(direct[1])
     assert read == []
+
+
+def test_sweep_leaves_out_knight_net_when_its_socket_cannot_be_read(home, real_stop_containers, monkeypatch):
+    # audit.py 701: a knight-net instance volume that cannot be read is left out, and the other daemons are still swept.
+    two_daemons(monkeypatch)
+
+    def boom():
+        raise OSError("the knight-net instance volume cannot be read")
+
+    monkeypatch.setattr(daemons, "knight_net", boom)
+    rows = audit.sweep("lab-001", entries=[])
+    assert {r["name"] for r in rows} == {"desktop-linux", "knight-re"}
 
 
 # --- marker_there and halt_there ---------------------------------------------

@@ -24,19 +24,22 @@ to run the real code against its fake.
 
 Every docker command names its daemon (src/knight/daemons.py). In unit
 tests the lanes daemon is TEST_DAEMON, a socket that does not exist, so a
-command that slipped past a fake reaches no daemon at all, and knight-re is
-absent. A test of how the daemons are named asks for `real_lanes` or
-`real_knight_re`. Every call asks its daemon who it is (container.Docker's
+command that slipped past a fake reaches no daemon at all, and knight-re and
+knight-net are absent. `confine.net_problems`, the check a knight-net call
+makes before it runs, fails the test unless the test stands it in. A test of
+how the daemons are named asks for `real_lanes`, `real_knight_re` or
+`real_knight_net`, and a test of the check itself asks for
+`real_net_problems` and stands in every reader under it. Every call asks its daemon who it is (container.Docker's
 `identity`, a `docker info`); the test daemon answers with TEST_IDENTITY, a
 rootful Docker Engine 28 daemon with the id `test-daemon`, without a docker
 command, so a fake docker command line never sees the question. A test of
 how the answer
 is read asks for `real_identity`, and exploit or capture class work asks for
 `rootless_daemon`. A live test reaches its daemon on purpose, so in a live
-session (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1) every guard here stands
-aside for it, and only for it: a test is live when its own or its module's
-skipif marker opts in with `KNIGHT_LAB_TESTS=1` or `KNIGHT_RE_TESTS=1`, as
-every live test's does. The CI lab job runs whole files in a live session,
+session (KNIGHT_LAB_TESTS=1, KNIGHT_RE_TESTS=1 or KNIGHT_NET_TESTS=1) every
+guard here stands aside for it, and only for it: a test is live when its own
+or its module's skipif marker opts in with `KNIGHT_LAB_TESTS=1`,
+`KNIGHT_RE_TESTS=1` or `KNIGHT_NET_TESTS=1`, as every live test's does. The CI lab job runs whole files in a live session,
 and their unit tests keep the test daemon and the halt stubs there too.
 
 Knight runs only the OPA it installed and checked by hash (src/knight/opa.py),
@@ -166,7 +169,7 @@ def knight_import_guard() -> tuple[Path, Path, int, bool]:
     """What the import guard read when this process imported this file: in an xdist worker, the worker's own."""
     return IMPORT_GUARD
 
-from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, passkey, providers, records  # noqa: E402,I001
+from knight import anchor, audit, confine, container, daemons, doh, guard, keystore, mode, opa, passkey, providers, records  # noqa: E402,I001
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
@@ -184,6 +187,8 @@ REAL_PASSPHRASE_PROMPT = keystore.passphrase_prompt
 TEST_PASSPHRASE = b"knight test passphrase"
 REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
+REAL_KNIGHT_NET = daemons.knight_net
+REAL_NET_PROBLEMS = confine.net_problems
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
 REAL_HTTPS_AT = doh.https_at
@@ -193,7 +198,7 @@ REAL_ADMIN_PATH = passkey.admin_path
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
 TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
-LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS")
+LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS", "KNIGHT_NET_TESTS")
 LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
 LIVE_DNS = "KNIGHT_LIVE_DNS"
 REAL_ANCHOR = "KNIGHT_REAL_ANCHOR_TESTS"
@@ -328,6 +333,10 @@ def _test_daemon(request, monkeypatch):
         return
     monkeypatch.setattr(daemons, "lanes", lambda path=None: TEST_DAEMON)
     monkeypatch.setattr(daemons, "knight_re", lambda: None)
+    monkeypatch.setattr(daemons, "knight_net", lambda: None)
+    # A knight-net call's own check reads limactl, lsof, pgrep and the guest's docker info; a test names its rows.
+    monkeypatch.setattr(confine, "net_problems", _unstubbed("confine", "net_problems", what="knight-net's VM and its daemon",
+                                                            hint="stand it in, or ask for real_{name} and stand in every reader under it"))
     monkeypatch.setattr(container.Docker, "identity", _identity(rootless=False))
 
 
@@ -500,6 +509,18 @@ def real_lanes(monkeypatch):
 def real_knight_re(monkeypatch):
     """The real daemons.knight_re, for a test of where knight-re's socket is found."""
     monkeypatch.setattr(daemons, "knight_re", REAL_KNIGHT_RE)
+
+
+@pytest.fixture
+def real_knight_net(monkeypatch):
+    """The real daemons.knight_net, for a test of where knight-net's socket is found, under a LIMA_HOME of its own."""
+    monkeypatch.setattr(daemons, "knight_net", REAL_KNIGHT_NET)
+
+
+@pytest.fixture
+def real_net_problems(monkeypatch):
+    """The real confine.net_problems, for a test that stands in every confine reader under it."""
+    monkeypatch.setattr(confine, "net_problems", REAL_NET_PROBLEMS)
 
 
 @pytest.fixture

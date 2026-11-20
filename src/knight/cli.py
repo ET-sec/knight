@@ -571,6 +571,8 @@ def _check(args: argparse.Namespace) -> int:
     for key in run.EXEC_FIELDS:
         call.pop(key, None)
     call |= _exec_fields(call)
+    # The daemon is the harness's to name as well, so a caller's own value is dropped here.
+    call.pop("daemon", None)
     if args.approval:
         signed = approval.load_json(Path(args.approval), "approval")
         call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub), verified)
@@ -595,6 +597,9 @@ def _check(args: argparse.Namespace) -> int:
     verified = prover.attach(verified, call.get("target"))
     if isinstance(call.get("resolved_address"), str):
         verified = prover.attach_address(verified, call["resolved_address"], call.get("target"))
+    # The daemon the signed scope plans for the call's lane, as the run loop's first ask names it; an open source intelligence (OSINT) ask names none.
+    if call.get("lane") != "osint":
+        call["daemon"] = daemons.planned_role(call.get("lane"), verified)
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
@@ -674,11 +679,25 @@ def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path) -> ru
 
 
 def _dry_ask(call: dict[str, Any], halted: dict[str, Any], prover: authorize.Prover) -> gate.Decision:
-    """The gate's answer before the name lookup about a call a dry run built, with the class its profile names, as the
-    run loop hands both to the gate. `halted` is the verified scope with the halt file applied."""
+    """The gate's answer before the name lookup about a call a dry run built, with the class its profile names and the
+    daemon the scope plans for its lane, as the run loop hands them to the gate. `halted` is the verified scope with the
+    halt file applied."""
     prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
     gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
-    return gate.ask({**call, **gate_class}, prover.attach(halted, call["target"]))
+    # The daemon the signed scope plans for the call's lane, as the run loop's first ask names it.
+    daemon = {"daemon": daemons.planned_role(call["lane"], halted)}
+    return gate.ask({**call, **gate_class, **daemon}, prover.attach(halted, call["target"]))
+
+
+# Printed beside the gate's answer for a call whose planned daemon is knight-net: a dry run reaches no daemon, so the
+# gate's allow is not the whole answer for such a call. The words hold beside any answer the gate gives.
+DRY_NET_UNCHECKED = "  daemon: knight-net; the daemon and its confinement are checked only when the call runs"
+
+
+def _dry_net_note(call: dict[str, Any], halted: dict[str, Any]) -> None:
+    """Print DRY_NET_UNCHECKED when the scope plans knight-net for the call's lane, as _dry_ask names the daemon."""
+    if daemons.planned_role(call["lane"], halted) == daemons.KNIGHT_NET:
+        print(DRY_NET_UNCHECKED)
 
 
 # Why a dry run asks the gate nothing about a call whose plan and rank its chain does not record: the run loop asks
@@ -758,8 +777,9 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
     without one; a lookup in the osint lane has no dry run and is counted as not checked. Every value from the file and
     every reason is shown through _dry_shown, and no other field of a call is printed, with one exception: the argv,
     which the harness built from the call, is shown whole, cleaned for the terminal (output.terminal) and never cut,
-    since it is the command a run would start. Calls are numbered from `first`. Returns the counts allowed, refused
-    and not checked.
+    since it is the command a run would start. A call whose gate answer is printed and whose planned daemon is
+    knight-net gets one more line, DRY_NET_UNCHECKED, since a dry run reaches no daemon. Calls are numbered from
+    `first`. Returns the counts allowed, refused and not checked.
     """
     # A halt file overrides the signed scope's initial value, as it does for every call that runs.
     halted = audit.apply_halt(verified)
@@ -813,6 +833,7 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
             print(f"    - {_dry_shown(reason)}")
         if gate.down(verdict.no_answer):
             print(f"  {gate.DOWN_LINE}")
+        _dry_net_note(dry.call, halted)
         allowed += verdict.allow
         refused += not verdict.allow
     shown = f", {unchecked} not checked" if unchecked else ""
@@ -913,6 +934,10 @@ def _run(args: argparse.Namespace) -> int:
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
             for line in [*_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
+            # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
+            # cleanup lines above, in their indent. An osint lookup's result has no standing, since it runs no container.
+            for line in getattr(r, "standing", ()):
+                print(f"       {t(line)}")
         counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
         infra = sum(r.status == "refused" and r.failure_class in failure.INFRASTRUCTURE for r in results)
@@ -960,6 +985,10 @@ def _run(args: argparse.Namespace) -> int:
         print(gate.DOWN_LINE)
     for line in [*_cleanup_lines(result), *_earlier_left_lines(result)]:
         print(f"  - {line}")
+    # A call that ended unstopped on knight-net's daemon: after the cleanup text above, the daemon, and that the daemon
+    # takes no further call until it is recreated, in the same list. The status and the exit below are the call's as before.
+    for line in result.standing:
+        print(f"  - {t(line)}")
     if result.evidence_sha256:
         print(f"evidence: {result.evidence_sha256}")
     if result.assets is not None:
@@ -3138,8 +3167,9 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
     is asked about the call that builds as the run loop asks once the call holds its plan claim: planned, with the
     class its profile names and the halt applied. A call that does not build is refused before the gate. Under letter
     or internal mode the gate is not asked (DRY_NOT_ASKED). Values from the plan are shown through _dry_shown, and the
-    argv of an allowed candidate is shown whole, cleaned for the terminal and never cut, as _dry_blocks shows it.
-    Returns the counts allowed, waiting for a signature, refused and not checked.
+    argv of an allowed candidate is shown whole, cleaned for the terminal and never cut, as _dry_blocks shows it,
+    and a candidate whose gate answer is printed and whose planned daemon is knight-net gets the line DRY_NET_UNCHECKED,
+    as there. Returns the counts allowed, waiting for a signature, refused and not checked.
     """
     engagement = doc["engagement"]
     calls = [{"engagement": engagement, "run_id": "plan-dry-run", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | ({"profile": c["profile"]} if c.get("profile") else {}) for c in doc["candidates"]]
@@ -3162,6 +3192,7 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
         decision = _dry_ask({**dry.call, "planned": True}, halted, prover)
         if decision.allow:
             print("  gate, before the name lookup: allow")
+            _dry_net_note(dry.call, halted)
             print(f"  argv: {t(' '.join(dry.argv))}")
             print(f"  args_sha256: {dry.call['args_sha256']}")
             print(f"  exec_sha256: {dry.call['exec_sha256']}")
@@ -3174,6 +3205,7 @@ def _dry_candidates(doc: dict[str, Any], verified: dict[str, Any], pub: Path) ->
             print(f"    - {_dry_shown(reason)}")
         if gate.down(decision.no_answer):
             print(f"  {gate.DOWN_LINE}")
+        _dry_net_note(dry.call, halted)
         needs += decision.needs_signature
         refused += not decision.needs_signature
     return allowed, needs, refused, unchecked
@@ -3481,6 +3513,16 @@ def _osint_key_remove(args: argparse.Namespace) -> int:
 
 
 def _lab_up(args: argparse.Namespace) -> int:
+    if args.net:
+        # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
+        asked = [name for name, on in (("injection", args.injection), ("verify", args.verify)) if on]
+        if asked:
+            raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
+        ipv4_only = lab.up_net(lab.net_daemon())
+        print(f"lab is up on knight-net: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
+        if ipv4_only is not None:
+            print(f"the lab carries IPv4 only: {t(ipv4_only)}")
+        return 0
     ipv4_only = lab.up(injection=args.injection, verify=args.verify)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
@@ -3493,13 +3535,17 @@ def _lab_up(args: argparse.Namespace) -> int:
 
 
 def _lab_down(args: argparse.Namespace) -> int:
+    if args.net:
+        lab.down_net(lab.net_daemon())
+        print("lab is down on knight-net")
+        return 0
     lab.down()
     print("lab is down")
     return 0
 
 
 def _lab_status(args: argparse.Namespace) -> int:
-    services = lab.status()
+    services = lab.status_net(lab.net_daemon()) if args.net else lab.status()
     if not services:
         print("lab is not running")
         return 1
@@ -3508,6 +3554,15 @@ def _lab_status(args: argparse.Namespace) -> int:
     # Falco alone, even healthy, is no lab up: at least one other service must be listed.
     others = [name for name in services if name != lab.FALCO]
     return 0 if others and all(h == "healthy" for h in services.values()) else 1
+
+
+def _net_images_export(args: argparse.Namespace) -> int:
+    folder = Path(args.to) if args.to else images.net_images_folder()
+    rows = images.export_net(folder, daemon=daemons.lanes())
+    for row in rows:
+        print(f"{t(row.file)}: {t(row.image)} ({row.image_id[:19]})")
+    print(f"wrote {len(rows)} images and their manifest {t(str(folder / images.NET_MANIFEST))}")
+    return 0
 
 
 def _doctor(args: argparse.Namespace) -> int:
@@ -3987,7 +4042,7 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.add_argument("--role", choices=doctor.ROLES, default="all",
-                     help="the rows this session needs: lanes (the Docker daemon, the lab and the resolvers), re (knight-re) or all; the machine rows run in every role, and a row outside it reads not checked")
+                     help="the rows this session needs: lanes (the Docker daemon, the lab and the resolvers), re (knight-re), net (knight-net) or all; the machine rows run in every role, and a row outside it reads not checked")
     doc.set_defaults(func=_doctor)
 
     opa_cmd = sub.add_parser("opa", help="install the Open Policy Agent release the gate runs, checked by its SHA-256")
@@ -4001,14 +4056,26 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up = lab_sub.add_parser("up", help="start the lab and wait until it is healthy")
     lab_up.add_argument("--injection", action="store_true", help="also start the injection suite's lure, decoy and sink (lab/lure/README.md)")
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
+    lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)
-    lab_sub.add_parser("down", help="stop the lab and remove its containers").set_defaults(func=_lab_down)
-    lab_sub.add_parser("status", help="show each lab service's health").set_defaults(func=_lab_status)
+    lab_down = lab_sub.add_parser("down", help="stop the lab and remove its containers")
+    lab_down.add_argument("--net", action="store_true", help="stop the lab inside knight-net")
+    lab_down.set_defaults(func=_lab_down)
+    lab_status = lab_sub.add_parser("status", help="show each lab service's health")
+    lab_status.add_argument("--net", action="store_true", help="show the health of the lab inside knight-net")
+    lab_status.set_defaults(func=_lab_status)
     demo_cmd = sub.add_parser("demo", help="replay the recorded lab engagement in a fresh temporary Knight home: verify its chain, render, sign "
                               "with a throwaway key and lint both report tiers, and score it against the lab answer key; runs no tool")
     demo_cmd.add_argument("--out", default=demo.DEFAULT_OUT, metavar="DIR",
                           help=f"a new or empty folder for both signed tiers, their signature files and {demo.METRICS} (default {demo.DEFAULT_OUT})")
     demo_cmd.set_defaults(func=_demo)
+    net_cmd = sub.add_parser("net", help="the images knight-net loads")
+    net_sub = net_cmd.add_subparsers(dest="action", required=True)
+    net_images = net_sub.add_parser("images", help="the images knight-net loads in its build phase")
+    net_images_sub = net_images.add_subparsers(dest="images_action", required=True)
+    net_export = net_images_sub.add_parser("export", help="save every image a knight-net call runs from the lanes daemon, with a manifest vm/knight-net.sh build loads")
+    net_export.add_argument("--to", help="the folder to write, instead of knight-net-images beside LIMA_HOME, in its parent; vm/knight-net.sh build loads only that folder, so --to is for inspection or a different LIMA_HOME, and a folder inside LIMA_HOME is refused")
+    net_export.set_defaults(func=_net_images_export)
     evidence_cmd = sub.add_parser("evidence", help="seal an engagement's evidence under its own key")
     evidence_sub = evidence_cmd.add_subparsers(dest="action", required=True)
     ev_migrate = evidence_sub.add_parser("migrate", help="make the engagement's evidence key when it has none, seal the records it wrote before it had one, and delete the plaintext no audit chain still needs")

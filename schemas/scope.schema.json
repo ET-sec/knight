@@ -246,6 +246,11 @@
           "items": {"type": "integer"},
           "enum": [[4], [4, 6]]
         },
+        "web_daemon": {
+          "description": "The Docker daemon this engagement's web calls run on: lanes, the lanes daemon every other lane runs on, or knight-net, the confined VM of decision 0020 as amended. Absent reads lanes. Signed with the rest of the scope, so the harness reads it before any Docker command and nothing a target, a tool or a model writes can move it. No lane but web ever runs on knight-net.",
+          "type": "string",
+          "enum": ["lanes", "knight-net"]
+        },
         "source_ips": {
           "description": "Planned. Source addresses announced to the white cell for deconfliction.",
           "$ref": "#/$defs/entries"
