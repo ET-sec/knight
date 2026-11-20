@@ -1432,6 +1432,54 @@ def test_a_redirect_location_urlsplit_cannot_read_is_a_failed_lookup_that_keeps_
         assert "HTTP 302" in text and "vouches for this engagement" not in text, where
 
 
+# Row X8.15, condition 7 of the follow-up's plan read: a raised lookup's text is in its one sealed object and in no
+# other place Knight writes. Each place is made first and shown to exist, so the walk cannot pass by finding nothing.
+RAISED_CANARY = "x8-15-canary the source wrote this to the lane"
+
+
+@needs_opa
+def test_a_raised_lookups_text_is_in_its_sealed_object_and_in_no_other_place_knight_writes(signed, monkeypatch, capsys):
+    report = importlib.import_module("knight.report")
+    sarif = importlib.import_module("knight.sarif")
+    metrics = importlib.import_module("knight.metrics")
+    plan = importlib.import_module("knight.plan")
+    sealed.key("lab-001")
+
+    def broken(c, *a, **k):
+        raise RuntimeError(RAISED_CANARY)
+
+    monkeypatch.setattr(osint, "execute", broken)
+    (result,) = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    # The Result the dispatcher hands back, which knightd and the terminal print, holds no text.
+    assert result.status == "refused" and result.reasons == ["the call raised RuntimeError out of its lane"]
+    assert RAISED_CANARY not in repr(dataclasses.asdict(result))
+    (query,) = entries(osint.QUERY)
+    assert query["detail_kept"] is True
+    assert json.loads(sealed.evidence_bytes("lab-001", query["detail_sha256"]))["error"] == f"RuntimeError: {RAISED_CANARY}"
+    # Every place, made and shown to exist.
+    model = report.build("lab-001", scope.verify(*signed), None, report.load_notes(ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"))
+    places = {"full tier": report.render(model, "full").decode(), "sanitized tier": report.render(report.sanitize(model, "lab-001"), "sanitized").decode(),
+              "sarif": json.dumps(sarif.document(model, verified(signed)))}
+    key = metrics.load_key(ROOT / "lab" / "answer-key.yaml")
+    metrics_file = records.home() / "metrics.json"
+    metrics_file.write_bytes(metrics.render(metrics.compute("lab-001", key, 0)))
+    doc = plan.make("lab-001", signed[0], signed[1], dry_run=True)
+    places["selector's inputs"] = json.dumps(doc["recorded"], default=str)
+    places["advisor's view"] = json.dumps(plan.advisor_view(doc["recorded"]), default=str)
+    plan_file, _ = plan.write(doc)
+    for where, text in places.items():
+        assert text.strip(), f"{where} is empty, so the walk would find nothing in it"
+    # The failed lookup is named in both tiers, so they read the query.
+    assert "the call raised RuntimeError out of its lane" in places["full tier"] and "the call raised RuntimeError out of its lane" in places["sanitized tier"]
+    files = {p: p.read_bytes() for p in records.home().rglob("*") if p.is_file()}
+    for must in (audit.chain_path("lab-001"), metrics_file, Path(plan_file)):
+        assert Path(must) in files, must
+    out = capsys.readouterr()
+    places |= {"stdout": out.out, "stderr": out.err, **{str(p): b.decode("latin-1") for p, b in files.items()}}
+    for where, text in places.items():
+        assert RAISED_CANARY not in text and "x8-15-canary" not in text, where
+
+
 # Locations whose cleaned and cut copy, or the copy urlsplit reads,
 # names a bundled registry host while the Location as the registry sent it does not. The pad puts the real host past
 # parse.MAX_FIELD, so the cut leaves rdap.db.ripe.net as the host; the others hide a character parse.clean strips
@@ -1643,6 +1691,54 @@ def test_the_operator_reads_a_fetch_error_text_back_with_osint_queries_detail(si
     assert cli.main(["osint", "queries", "lab-001", "--detail", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert [row.get("detail", {}).get("error") for row in rows] == [None, "OSError: KNIGHTCANARY21FETCH", None]
+
+
+def test_the_operator_reads_a_raised_lookups_text_back_with_osint_queries_detail_and_no_raw_control_character(signed, monkeypatch, capsys):
+    # Row X8.15, T6: the text a raised lookup kept sealed is read with the key through the reader a fetch error's text
+    # has, through t() on the terminal; without --detail it is named as sealed; and --json --detail writes no escape or
+    # direction override raw.
+    sealed.key("lab-001")
+    said = "KNIGHTCANARY815 \x1b[2K\x1b[1A the source wrote ‮this"
+
+    def broken(c, *a, **k):
+        raise RuntimeError(said)
+
+    monkeypatch.setattr(osint, "execute", broken)
+    dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    (q,) = entries(osint.QUERY)
+    body = records.open("lab-001").query_detail(q)
+    assert body["error"] == f"RuntimeError: {said}" and body["question"] is None
+    capsys.readouterr()
+    assert cli.main(["osint", "queries", "lab-001"]) == 0
+    plain = capsys.readouterr().out
+    assert "KNIGHTCANARY815" not in plain and plain.count("its text is sealed; read it with --detail") == 1
+    assert cli.main(["osint", "queries", "lab-001", "--detail"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("KNIGHTCANARY815") == 1 and "error: RuntimeError: KNIGHTCANARY815" in out
+    assert "\x1b" not in out and "‮" not in out
+    assert cli.main(["osint", "queries", "lab-001", "--detail", "--json"]) == 0
+    raw = capsys.readouterr().out
+    assert "\x1b" not in raw and "‮" not in raw
+    (row,) = json.loads(raw)
+    assert row["detail"]["error"] == f"RuntimeError: {said}" and row["detail_kept"] is True
+
+
+def test_osint_queries_says_in_one_fixed_line_why_a_raised_lookups_text_was_not_kept(signed, monkeypatch, capsys):
+    # Failed before its fix: plain knight osint queries printed nothing for a
+    # text not kept, and its word showed only with --json.
+    def broken(c, *a, **k):
+        raise RuntimeError("KNIGHTCANARY815 the source wrote this")
+
+    monkeypatch.setattr(osint, "execute", broken)
+    # No key: the engagement has none yet, so the text is not kept.
+    dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    (q,) = entries(osint.QUERY)
+    assert (q["detail_kept"], q["detail_unkept"]) == (False, osint.UNKEPT_NO_KEY)
+    capsys.readouterr()
+    assert cli.main(["osint", "queries", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert out.count(f"its text was not kept: {osint.UNKEPT_NO_KEY}") == 1 and "KNIGHTCANARY815" not in out
+    assert "its text is sealed" not in out
 
 
 @needs_opa

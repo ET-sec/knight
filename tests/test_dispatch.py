@@ -1,6 +1,8 @@
+import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -12,7 +14,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, cli, container, dispatch, failure, osint, parse, run, scope
+from knight import audit, cli, container, dispatch, failure, osint, parse, records, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -858,8 +860,13 @@ def test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_c
     assert "tool wrote" not in written and "AAAA" not in written and "\\u001b" not in written and "\\u202e" not in written, written
     assert "detail" not in entry
     if lane == "osint":
-        # A lookup has no sealed detail channel here: the fixed reason only, and no code.
-        assert "reason_code" not in entry and results[0].reason_code is None
+        # Row X8.15, failed before its fix: a lookup kept the fixed reason only, and its text nowhere. It now keeps the
+        # whole text, sealed, in one object its query names by hash, under the code a raised call writes.
+        assert entry["reason_code"] == osint.LANE_RAISED == run.LANE_RAISED == results[0].reason_code
+        assert entry["detail_kept"] is True and "detail_unkept" not in entry
+        kept = json.loads(sealed.evidence_bytes("lab-001", entry["detail_sha256"]))
+        assert kept["error"] == f"RuntimeError: {ESCAPED}" and kept["length"] == len(kept["error"]) and kept["cut"] is False
+        assert (kept["question"], kept["skipped"]) == (None, False) and len(kept["salt"]) == 32
         return
     # A call keeps the text, cleaned and capped, in its sealed run record alone, under a code the chain entry names.
     assert entry["reason_code"] == run.LANE_RAISED == results[0].reason_code and run.LANE_RAISED in run.DETAIL_CODES
@@ -868,6 +875,307 @@ def test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_c
     assert record["detail"] == results[0].detail and record["reasons"] == entry["reasons"]
     assert detail == parse.clean(f"RuntimeError: {ESCAPED}") and detail.startswith("RuntimeError: the tool wrote [2K[1A")
     assert len(detail) == parse.MAX_FIELD and not any(ch in detail for ch in "\x1b\r\n‮"), detail
+
+
+# --- Row X8.15: a lookup's crash text is kept sealed for the key holder -----------------------------------------------
+# A lookup that raised out of its lane kept the fixed reason alone and its text nowhere (the follow-up plan's probe at
+# 23bc5d8c). Each test below failed on 23bc5d8c.
+
+
+def raised_lookups(monkeypatch, texts, scope=None, first=None):
+    """Each text raised as a RuntimeError out of its own lookup, one batch on one worker; the results and their queries.
+    `first`, when given, runs in the lane just before it raises."""
+    pending = list(texts)
+
+    def broken(c, *a, **k):
+        if first is not None:
+            first()
+        raise RuntimeError(pending.pop(0))
+
+    monkeypatch.setattr(osint, "execute", broken)
+    results = dispatch.execute_many([lookup(n + 1) for n in range(len(texts))], scope or OSINT_SCOPE, Path("x"), workers=1)
+    return results, [e["data"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY]
+
+
+def evidence_files():
+    """Every file of the engagement's sealed evidence store, and of its loot store."""
+    root = records.home() / "engagements"
+    return sorted(p for p in root.rglob("*") if p.is_file() and ("evidence" in p.parts or "loot" in p.parts)) if root.exists() else []
+
+
+# How long the cut of a text over the cap may take before its test gives up; the cut itself takes milliseconds.
+CUT_SECONDS = 20
+
+
+def test_the_cut_of_a_text_over_the_cap_ends_within_seconds():
+    # Mutation of 6e9847e5, osint.py 1199 and 1201: with either step of the halving gone the cut never ends, and only
+    # the mutation tool's clock caught it. This test comes before every test that keeps a text over the cap, and runs
+    # the cut in this process's main thread under an alarm, so a cut that spins fails here in seconds and by name.
+    def give_up(*args):
+        raise TimeoutError(f"the cut of a text over the cap ran past {CUT_SECONDS} seconds")
+
+    salt = "0" * 32
+    before = signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(CUT_SECONDS)
+    try:
+        for text in ("A" * (2 * osint.RAISED_TEXT_CAP), "\x1b" * (2 * osint.RAISED_TEXT_CAP), ("\x1b" + "é" + "A" * 8) * 20_000):
+            kept, cut = osint._within_cap(text, len(text), salt)
+            size = len(osint._raised_object(kept, len(text), True, salt))
+            assert cut is True and text.startswith(kept) and osint.RAISED_TEXT_CAP - 12 < size <= osint.RAISED_TEXT_CAP
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def test_two_lookups_that_raise_the_same_text_keep_two_objects_whose_hashes_differ(monkeypatch, home):
+    # Condition 3: the object carries a random salt, so the hash in the chain, which outlives close, cannot confirm a
+    # guessed text by building its object.
+    sealed.key("lab-001")
+    results, queries = raised_lookups(monkeypatch, ["a short text anyone could guess"] * 2)
+    assert [r.status for r in results] == ["refused", "refused"] and len(queries) == 2
+    first, second = (json.loads(sealed.evidence_bytes("lab-001", q["detail_sha256"])) for q in queries)
+    assert first["error"] == second["error"] == "RuntimeError: a short text anyone could guess"
+    assert first["salt"] != second["salt"] and queries[0]["detail_sha256"] != queries[1]["detail_sha256"]
+    bare = json.dumps({**first, "salt": ""}, indent=2, sort_keys=True) + "\n"
+    assert hashlib.sha256(bare.encode()).hexdigest() not in {q["detail_sha256"] for q in queries}
+    # The sealed object's bytes are written with sorted keys, as the `bare` object above is built (mutation of
+    # 5a39d648, osint.py 1191: sort_keys made False wrote the same object in another order, and no test saw it).
+    for q in queries:
+        blob = sealed.evidence_bytes("lab-001", q["detail_sha256"])
+        assert blob == (json.dumps(json.loads(blob), indent=2, sort_keys=True) + "\n").encode()
+
+
+def test_a_lookups_crash_text_moves_its_secrets_to_loot_before_it_is_sealed(monkeypatch, home):
+    # Condition 3 of the C-sealed plan read: a credential an exception quotes is moved to the loot store under a handle,
+    # as the scanner's excerpts go, so the sealed text holds none of its bytes.
+    sealed.key("lab-001")
+    token = "Bearer " + "q8ZtK2mWv9" * 4
+    (result,), (query,) = raised_lookups(monkeypatch, [f"the source answered 401 to Authorization: {token}"])
+    assert query["detail_kept"] is True
+    kept = json.loads(sealed.evidence_bytes("lab-001", query["detail_sha256"]))
+    assert "q8ZtK2mWv9" not in kept["error"] and "{loot:" in kept["error"], kept["error"]
+    assert kept["error"].startswith("RuntimeError: the source answered 401 to Authorization: ")
+    assert "q8ZtK2mWv9" not in json.dumps(query) and "q8ZtK2mWv9" not in repr(result)
+
+
+def test_a_lookups_crash_text_with_more_secrets_than_the_cap_is_not_kept_and_moves_nothing_to_loot(monkeypatch, home):
+    # Condition 1: one 64 KiB text could hold thousands of secrets, each a sealed loot file. Past the cap the text is
+    # not kept: the word, the count and the length, and nothing written to loot or evidence.
+    sealed.key("lab-001")
+    keys = [f"AKIA{n:016d}".replace("0", "Q") for n in range(osint.RAISED_SECRETS_CAP + 1)]
+    assert len(set(keys)) == osint.RAISED_SECRETS_CAP + 1
+    before = evidence_files()
+    text = "keys: " + " ".join(keys)
+    (result,), (query,) = raised_lookups(monkeypatch, [text])
+    assert query["detail_kept"] is False and query["detail_unkept"] == osint.UNKEPT_SECRETS
+    assert query["secrets_found"] == osint.RAISED_SECRETS_CAP + 1 and query["text_length"] == len("RuntimeError: " + text)
+    assert "detail_sha256" not in query and evidence_files() == before
+    # At the cap itself the text is kept.
+    (_,), (_, at_cap) = raised_lookups(monkeypatch, ["keys: " + " ".join(keys[:-1])])
+    assert at_cap["detail_kept"] is True
+
+
+def test_a_lookups_crash_text_past_the_cap_keeps_its_first_bytes_marked_cut(monkeypatch, home):
+    # The first RAISED_TEXT_CAP bytes of the serialized object are kept, marked
+    # cut, with the whole text's length. The bound is in bytes, and
+    # escapes count: a character JSON writes as six bytes takes six.
+    sealed.key("lab-001")
+    text = ("\x1b" + "é" + "A" * 8) * 20_000
+    (_,), (query,) = raised_lookups(monkeypatch, [text])
+    blob = sealed.evidence_bytes("lab-001", query["detail_sha256"])
+    kept = json.loads(blob)
+    whole = "RuntimeError: " + text
+    assert kept["cut"] is True and kept["length"] == len(whole) and whole.startswith(kept["error"])
+    assert osint.RAISED_TEXT_CAP - 12 < len(blob) <= osint.RAISED_TEXT_CAP
+    # The start kept is the longest that fits: plain characters take one byte each, so the object is the cap exactly
+    # (mutation of 6e9847e5, osint.py 1198: the halving measured as uncut, one byte more, kept one character less).
+    (_,), (_, plain) = raised_lookups(monkeypatch, ["A" * (2 * osint.RAISED_TEXT_CAP)])
+    assert len(sealed.evidence_bytes("lab-001", plain["detail_sha256"])) == osint.RAISED_TEXT_CAP
+
+
+def test_a_lookups_crash_text_over_the_cap_never_reaches_the_secret_scan(monkeypatch, home):
+    # Condition 4: what loot.detect reads is cut to the cap first.
+    sealed.key("lab-001")
+    read = []
+    detect = osint.loot.detect
+    monkeypatch.setattr(osint.loot, "detect", lambda text: read.append(len(text)) or detect(text))
+    raised_lookups(monkeypatch, ["A" * (5 * osint.RAISED_TEXT_CAP)])
+    assert read and max(read) <= osint.RAISED_TEXT_CAP
+
+
+def test_a_lookups_crash_text_longer_than_the_cap_in_characters_is_never_serialized_whole(monkeypatch, home):
+    # Failed before its fix: _within_cap serialized the whole text before it
+    # looked at its length, so 16 MiB of escape characters cost about 216 MiB. A text longer than the cap in characters
+    # cannot fit, since each character takes at least one serialized byte, so no object is built from more than that.
+    sealed.key("lab-001")
+    built = []
+    real = osint._raised_object
+    monkeypatch.setattr(osint, "_raised_object", lambda text, *a: built.append(len(text)) or real(text, *a))
+    (_,), (query,) = raised_lookups(monkeypatch, ["\x1b" * (4 * osint.RAISED_TEXT_CAP)])
+    assert query["detail_kept"] is True and built and max(built) <= osint.RAISED_TEXT_CAP, max(built)
+
+
+@pytest.mark.parametrize("bad", [{"run_id": ""}, {"run_id": "r/1"}, {"subject": 7}, {"tool": None}], ids=["empty_run_id", "slash_run_id", "numeric_subject", "no_tool"])
+@pytest.mark.parametrize("said", ["the source wrote this", "the source wrote this, with Authorization: Bearer " + "q8ZtK2mWv9" * 4], ids=["plain", "with_a_secret"])
+def test_a_raised_lookup_whose_call_fails_its_check_leaves_the_evidence_and_loot_stores_as_they_were(monkeypatch, home, bad, said):
+    # Mutant M17 (the seal made before the call is checked): a lookup whose call is malformed
+    # and that raises is recorded nowhere, as before, and seals nothing. The seal comes only after _check_call.
+    sealed.key("lab-001")
+
+    def broken(c, *a, **k):
+        raise RuntimeError(said)
+
+    monkeypatch.setattr(osint, "execute", broken)
+    call = {k: v for k, v in {**lookup(1), **bad}.items() if v is not None}
+    before = evidence_files()
+    (result,) = dispatch.execute_many([call], OSINT_SCOPE, Path("x"), workers=1)
+    assert result.status == "refused" and result.reasons == ["the call raised RuntimeError out of its lane"]
+    assert evidence_files() == before
+    assert [e for e in audit.read("lab-001") if e["kind"] == osint.QUERY] == []
+
+
+def test_a_lookups_crash_text_one_byte_over_the_cap_is_cut_and_its_object_fits(monkeypatch, home):
+    # osint.py _within_cap's first measure (cut False read as True): the object of a text
+    # that fits by one byte only when it is measured as cut would be written one byte over the cap. At that length the
+    # sealed object is at most RAISED_TEXT_CAP bytes, and marked cut.
+    sealed.key("lab-001")
+    salt = "0" * 32
+    length = next(n for n in range(osint.RAISED_TEXT_CAP - 400, osint.RAISED_TEXT_CAP)
+                  if len(osint._raised_object("A" * n, n, False, salt)) == osint.RAISED_TEXT_CAP + 1)
+    assert len(osint._raised_object("A" * length, length, True, salt)) == osint.RAISED_TEXT_CAP
+    (_,), (query,) = raised_lookups(monkeypatch, ["A" * (length - len("RuntimeError: "))])
+    blob = sealed.evidence_bytes("lab-001", query["detail_sha256"])
+    kept = json.loads(blob)
+    assert len(blob) <= osint.RAISED_TEXT_CAP, len(blob)
+    assert kept["cut"] is True and kept["length"] == length and len(kept["error"]) < length
+
+
+def test_a_cut_never_ends_inside_a_loot_placeholder_and_keeps_the_whole_ones_before_it(monkeypatch, home):
+    # Mutation of 6e9847e5, osint.py 1203 (the placeholder rule's comparisons): a text that fits the cap exactly and
+    # ends in a secret grows once its two secrets become placeholders, so it is cut again, and that cut lands inside
+    # the last placeholder. The start kept ends before that placeholder, and the whole one before it stays.
+    sealed.key("lab-001")
+    salt = "0" * 32
+    whole = next(n for n in range(osint.RAISED_TEXT_CAP - 400, osint.RAISED_TEXT_CAP)
+                 if len(osint._raised_object("a" * n, n, False, salt)) == osint.RAISED_TEXT_CAP)
+    early, late = "AKIA" + "Q" * 16, "AKIA" + "Z" * 16
+    said = early + " " + "a" * (whole - len("RuntimeError: ") - len(early) - len(late) - 2) + " " + late
+    assert len("RuntimeError: " + said) == whole
+    (_,), (query,) = raised_lookups(monkeypatch, [said])
+    blob = sealed.evidence_bytes("lab-001", query["detail_sha256"])
+    kept = json.loads(blob)
+    assert kept["cut"] is True and kept["length"] == whole and len(blob) <= osint.RAISED_TEXT_CAP
+    assert "AKIA" not in kept["error"]
+    placeholders = osint.loot.WRITTEN.findall(kept["error"])
+    assert len(placeholders) == 1 and kept["error"].startswith("RuntimeError: " + placeholders[0] + " a")
+    # Nothing of a placeholder is left once the whole ones are taken out, and the text ends at the space before the last.
+    assert "{loot" not in osint.loot.WRITTEN.sub("", kept["error"]) and kept["error"].endswith("a ")
+
+
+@pytest.mark.parametrize("case", ["scope", "no_key", "disk", "lone_surrogate", "foreign_error"])
+def test_a_lookups_crash_text_that_cannot_be_kept_changes_nothing_else_and_raises_nothing(monkeypatch, home, case):
+    # Conditions 2, 5 and 8: when the text cannot be sealed the lookup is refused and recorded as it was, nothing
+    # raises out to the worker (the second lookup of the batch is recorded too), and its query says why in a word of
+    # the closed set UNKEPT. No key is ever made.
+    scope = OSINT_SCOPE
+    text = "the source wrote this"
+    if case == "scope":
+        # Only for the engagement its scope names: no card is read for another.
+        scope = {**OSINT_SCOPE, "engagement": "lab-002"}
+        sealed.key("lab-001")
+        monkeypatch.setattr(osint.keystore, "ensured", lambda e: pytest.fail("a card was read for an engagement the scope does not name"))
+    elif case == "disk":
+        sealed.key("lab-001")
+
+        def full(*a, **k):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(osint.record_store, "store_evidence", full)
+    elif case == "lone_surrogate":
+        # Condition 8: loot.py's handle encodes the value, which raises UnicodeEncodeError, not LootError.
+        sealed.key("lab-001")
+        text = "the source answered 401 to Authorization: Bearer q8ZtK2mWv9\ud800q8ZtK2mWv9q8ZtK2mWv9"
+    elif case == "foreign_error":
+        sealed.key("lab-001")
+
+        def odd(*a, **k):
+            raise LookupError("no such codec")
+
+        monkeypatch.setattr(osint.loot, "detect", odd)
+    keys = records.home() / "engagements"
+    cards = sorted(keys.rglob("*card*")) if keys.exists() else []
+    before = evidence_files()
+    results, queries = raised_lookups(monkeypatch, [text, text], scope=scope)
+    assert [r.status for r in results] == ["refused", "refused"] and len(queries) == 2
+    want = {"scope": osint.UNKEPT_SCOPE, "no_key": osint.UNKEPT_NO_KEY}.get(case, osint.UNKEPT_WRITE)
+    for r, q in zip(results, queries, strict=True):
+        assert r.reasons == ["the call raised RuntimeError out of its lane"] == q["reasons"]
+        assert q["status"] == "refused" and q["failure_class"] == "infra_fatal" and r.failure_class == "infra_fatal"
+        assert q["reason_code"] == osint.LANE_RAISED and q["detail_kept"] is False and q["detail_unkept"] == want
+        assert q["detail_unkept"] in osint.UNKEPT and q["text_length"] == len("RuntimeError: " + text)
+        assert "detail_sha256" not in q
+    if case != "lone_surrogate":
+        assert evidence_files() == before
+    assert (sorted(keys.rglob("*card*")) if keys.exists() else []) == cards
+
+
+@pytest.mark.parametrize("marks", ["marker_alone", "entry_then_marker"])
+def test_a_close_that_lands_while_a_lookup_runs_records_no_query_and_stops_the_batch(monkeypatch, home, marks):
+    # A close that lands while a lookup runs, by either mark it leaves: the closed marker alone, or the chain's
+    # engagement_closed entry and then the marker. The lookup raised, so it is refused in the raise's words, and its
+    # query is refused by the chain (audit.not_closed, which since E2 refuses on the marker alone as well as on the
+    # entry), so the worker raises AuditError, the dispatcher stops and the second lookup never runs. The chain takes
+    # no osint_query entry, nothing is sealed and no card is made. This took the place of the "closed" case of the
+    # test above, which held that the marker alone still let the query in: true before E2, and stale after it.
+    sealed.key("lab-001")
+    text = "the source wrote this"
+
+    def close():
+        if marks == "entry_then_marker":
+            audit.append("lab-001", audit.CLOSED, {"operator": "operator-1"})
+        audit.closed_path("lab-001").parent.mkdir(parents=True, exist_ok=True)
+        audit.closed_path("lab-001").write_text("closed\n")
+
+    keys = records.home() / "engagements"
+    cards = sorted(keys.rglob("*card*")) if keys.exists() else []
+    before = evidence_files()
+    results, queries = raised_lookups(monkeypatch, [text, text], first=close)
+    assert [r.status for r in results] == ["refused", "refused"]
+    assert results[0].reasons == ["the call raised RuntimeError out of its lane"]
+    assert results[1].reasons == ["not run: the dispatcher stopped (a worker raised AuditError)"]
+    assert queries == [] and osint.QUERY not in [e["kind"] for e in audit.read("lab-001")]
+    assert evidence_files() == before
+    assert (sorted(keys.rglob("*card*")) if keys.exists() else []) == cards
+
+
+@pytest.mark.parametrize("marker", ["ordinary", "link_to_nowhere", "link_loop"])
+def test_a_crash_text_of_an_engagement_whose_closed_marker_is_there_is_not_kept_and_no_card_is_read(monkeypatch, home, marker):
+    # osint._keep_raised asked directly, since no query of a closed engagement reaches the chain to show its word: with
+    # the closed marker there the text is not kept, the word is UNKEPT_CLOSED, and the writer card is never asked for.
+    # The marker is looked at by lstat and never followed (audit.marker_refusal), so a marker that is a link to nowhere
+    # or a link loop is there too. Failed first with Path.exists(), which follows the link: the card was read and the
+    # text sealed into the closed engagement's store.
+    sealed.key("lab-001")
+    path = audit.closed_path("lab-001")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if marker == "ordinary":
+        path.write_text("closed\n")
+    else:
+        os.symlink(path.parent / "nowhere" if marker == "link_to_nowhere" else path, path)
+        assert not path.exists() and path.is_symlink()
+    monkeypatch.setattr(osint.keystore, "ensured", lambda e: pytest.fail("a card was read for a closed engagement"))
+    text = "RuntimeError: the source wrote this"
+    before = evidence_files()
+    said = osint._keep_raised(lookup(1), OSINT_SCOPE, text)
+    assert said["detail_unkept"] == osint.UNKEPT_CLOSED and said["detail_kept"] is False
+    assert said == {"reason_code": osint.LANE_RAISED, "detail_kept": False, "text_length": len(text), "detail_unkept": osint.UNKEPT_CLOSED}
+    assert evidence_files() == before
+
+
+def test_the_words_for_a_crash_text_not_kept_are_a_closed_set():
+    # Condition 6: the reason word comes from one constant, held here.
+    assert osint.UNKEPT == {"scope", "closed", "no_key", "too_many_secrets", "not_written"}
+    assert {osint.UNKEPT_SCOPE, osint.UNKEPT_CLOSED, osint.UNKEPT_NO_KEY, osint.UNKEPT_SECRETS, osint.UNKEPT_WRITE} == osint.UNKEPT
 
 
 # An exception class whose name is no name: an escape, a newline and more than the 64 characters osint.EXCEPTION_NAME
@@ -1003,6 +1311,24 @@ class Unreadable(RuntimeError):
 
     def __str__(self):
         raise ValueError("no text here")
+
+
+def test_a_lookup_that_raises_an_exception_whose_text_cannot_be_read_keeps_its_type_name_sealed(monkeypatch, home):
+    # Mutation of 6e9847e5, dispatch.py _said's `return name` survived: a lookup whose exception's text cannot be read
+    # (its __str__ raises) seals its type name alone, under the code a raised lookup writes, and the worker lives.
+    def broken(c, *a, **k):
+        raise Unreadable()
+
+    monkeypatch.setattr(osint, "execute", broken)
+    sealed.key("lab-001")
+    results = dispatch.execute_many([lookup(1), lookup(2)], OSINT_SCOPE, Path("x"), workers=1)
+    queries = [e["data"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY]
+    assert [r.status for r in results] == ["refused", "refused"] and len(queries) == 2
+    for q in queries:
+        assert q["reasons"] == ["the call raised Unreadable out of its lane"]
+        assert q["reason_code"] == osint.LANE_RAISED and q["detail_kept"] is True
+        kept = json.loads(sealed.evidence_bytes("lab-001", q["detail_sha256"]))
+        assert (kept["error"], kept["length"], kept["cut"]) == ("Unreadable", len("Unreadable"), False)
 
 
 def test_a_call_that_raises_an_exception_whose_text_cannot_be_read_is_refused_with_its_type_name_and_the_worker_lives(monkeypatch, home):

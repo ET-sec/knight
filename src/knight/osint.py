@@ -139,7 +139,7 @@ from typing import Any, NoReturn
 
 import dns.rdata
 
-from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, supply, tools
+from knight import anchor, audit, authorize, binding, commit, container, credential, daemons, eventlog, failure, gate, guard, images, keystore, loot, observe, osint_parse, parse, parsers, paths, profile, reconcile, run, supply, tools
 # Imported under other names: `records` below is this module's own public reader, and `broker` a profile's map.
 from knight import broker as brokers
 from knight import records as record_store
@@ -248,6 +248,26 @@ MAX_FD = 1 << 20
 # engagement's evidence, so the query keeps the question, the HTTP status, a fixed reason and the code
 # (`reason_code`); the fetcher's text is sealed under the engagement's key and the query names its hash (`detail_sha256`).
 FETCH_ERROR, FETCH_SKIPPED = "fetch_error", "fetch_skipped"
+# A lookup that raised out of its lane (dispatch.py `raised`): the chain keeps fixed words and the exception's type
+# name, and the text, which can quote what a source wrote, is sealed for the key holder (record_refusal, _keep_raised)
+# under the code a raised tool call writes (run.LANE_RAISED), so `knight osint queries --detail` reads it.
+LANE_RAISED = run.LANE_RAISED
+# The most bytes of a raised lookup's sealed text object, serialized: a longer text keeps its first part, marked `cut`
+# with the whole text's length. One object per raised lookup, so a batch of N raised lookups seals at most N times
+# this. The one place the bound is set: the owner's yes is needed on its value.
+RAISED_TEXT_CAP = 64 * 1024
+# The most distinct secrets one raised lookup's text may move to the loot store (loot.detect). A text the source wrote
+# could hold thousands, each a sealed loot file, so past this the text is not kept and nothing goes to loot.
+RAISED_SECRETS_CAP = 16
+# Why a raised lookup's text was not kept, the query's `detail_unkept`, beside `detail_kept: false`; a closed set:
+# the verified scope names another engagement (no key is read for it), the engagement is closed, it has no writer
+# card, its text held more secrets than RAISED_SECRETS_CAP, or a loot or evidence write failed. `closed` is _keep_raised's
+# answer alone and never reaches a written entry: a closed engagement's chain takes no entry, on its closed marker alone
+# too (audit.not_closed), so the query that would carry it is refused.
+UNKEPT_SCOPE, UNKEPT_CLOSED, UNKEPT_NO_KEY, UNKEPT_SECRETS, UNKEPT_WRITE = "scope", "closed", "no_key", "too_many_secrets", "not_written"
+# The field cap loot.scrub cuts the scrubbed text to: none it can reach, since _within_cap cuts it to RAISED_TEXT_CAP.
+SCRUB_UNCUT = 1 << 62
+UNKEPT = frozenset({UNKEPT_SCOPE, UNKEPT_CLOSED, UNKEPT_NO_KEY, UNKEPT_SECRETS, UNKEPT_WRITE})
 # The code of a brokered lookup refused because the engagement keeps no key for its source that the chain names.
 TOOL_KEY_MISSING = "tool_key_missing"
 # The code of a brokered lookup refused because its key id's budget across calls (the broker map's `budget`) is spent.
@@ -1164,7 +1184,75 @@ def _check_call(call: Any) -> dict[str, Any]:
     return dict(call)
 
 
-def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons: list[str], failure_class: str | None = None, **marks: bool) -> Result:
+def _raised_object(text: str, length: int, cut: bool, salt: str) -> bytes:
+    """The sealed object of a raised lookup's text, in the shape records `query_detail` opens: a refusal names no
+    question, and `salt`, random per object, keeps its hash in the chain from confirming a guessed text."""
+    doc = {"question": None, "error": text, "skipped": False, "length": length, "cut": cut, "salt": salt}
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _within_cap(text: str, length: int, salt: str) -> tuple[str, bool]:
+    """The longest start of `text` whose object fits RAISED_TEXT_CAP serialized bytes, and whether it was cut. A
+    character takes at least one serialized byte, so a text longer than the cap in characters cannot fit and is never
+    serialized whole; JSON escapes take more, so the start is then found by halving, no object built from more than
+    the cap's count of characters. A cut never ends inside a loot placeholder, which would read as text."""
+    if len(text) <= RAISED_TEXT_CAP and len(_raised_object(text, length, False, salt)) <= RAISED_TEXT_CAP:
+        return text, False
+    # The whole text does not fit uncut, so a start marked cut is always shorter than the text: `cut` is one byte
+    # shorter than its `false`, and without the bound a text over by that one byte would be kept whole and marked cut.
+    low, high = 0, min(len(text) - 1, RAISED_TEXT_CAP)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(_raised_object(text[:mid], length, True, salt)) <= RAISED_TEXT_CAP:
+            low = mid
+        else:
+            high = mid - 1
+    for m in loot.WRITTEN.finditer(text):
+        if m.start() < low < m.end():
+            low = m.start()
+            break
+    return text[:low], True
+
+
+def _keep_raised(call: dict[str, Any], verified_scope: dict[str, Any], text: str) -> dict[str, Any]:
+    """Seal a raised lookup's text for the key holder; the query fields that name it, or say why it was not kept.
+
+    In this order: the scope must name the call's engagement (no card is read for another), the engagement must be
+    open and hold its writer card; the text is cut to RAISED_TEXT_CAP serialized bytes, so no longer text reaches
+    loot.detect; the secrets found in what is kept are counted, and past RAISED_SECRETS_CAP nothing is kept and
+    nothing goes to loot; each is moved to the loot store and replaced by its handle (loot.scrub); then the one object
+    is sealed (records.store_evidence). A secret that cannot go to loot leaves the text unsealed, so no object holds
+    one. Nothing here raises: whatever fails, of any type, is `detail_kept: false` with its UNKEPT word."""
+    engagement = call["engagement"]
+    length = len(text)
+    unkept = {"reason_code": LANE_RAISED, "detail_kept": False, "text_length": length}
+    try:
+        if keystore.scope_refusal(engagement, verified_scope) is not None:
+            return {**unkept, "detail_unkept": UNKEPT_SCOPE}
+        if audit.marker_refusal(engagement) is not None:
+            return {**unkept, "detail_unkept": UNKEPT_CLOSED}
+        try:
+            keystore.ensured(engagement)
+        except (keystore.KeystoreError, record_store.RecordError, OSError):
+            return {**unkept, "detail_unkept": UNKEPT_NO_KEY}
+        salt = secrets.token_hex(16)
+        kept, cut = _within_cap(text, length, salt)
+        found = len({value for _, value in loot.detect(kept)})
+        if found > RAISED_SECRETS_CAP:
+            return {**unkept, "detail_unkept": UNKEPT_SECRETS, "secrets_found": found}
+        if found:
+            tool = call["tool"] if _is_source(call["tool"]) else WITHHELD
+            (row,), _ = loot.scrub(engagement, call["run_id"], tool, [{"error": kept}], {"error": SCRUB_UNCUT})
+            kept, more = _within_cap(row["error"], length, salt)
+            cut = cut or more
+        digest = record_store.store_evidence(engagement, _raised_object(kept, length, cut, salt))
+    except Exception:  # noqa: BLE001 - the text is kept or not; the refusal is recorded either way
+        return {**unkept, "detail_unkept": UNKEPT_WRITE}
+    return {"reason_code": LANE_RAISED, "detail_kept": True, "detail_sha256": digest}
+
+
+def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons: list[str], failure_class: str | None = None,
+                   raised: str | None = None, **marks: bool) -> Result:
     """Record a lookup the batch dispatcher refused before it reached this lane, and return it as refused.
 
     Every query is recorded, refused ones included (decision 0018 item 9), so a lookup refused because its lane
@@ -1173,14 +1261,19 @@ def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons
     checks it and raises OsintError, recording nothing, when its shape is wrong. A subject the signed scope does not
     list is recorded as withheld; the reasons are the dispatcher's own words, never built from this call. The query
     carries `failure_class` when given, and otherwise the class of the stop it follows (failure.MARKS).
+
+    `raised` is the text of an exception the lookup raised out of its lane (dispatch.py `raised`). Once the call is
+    checked it is sealed for the key holder (_keep_raised), and the query carries LANE_RAISED with the object's hash,
+    or `detail_kept: false` and why; the text itself is in neither the query nor the Result.
     """
     call = _check_call(call)
     kind = call["subject_kind"]
     call["subject"] = canonical_subject(kind, call["subject"]) if recordable(verified_scope, kind, call["subject"]) else WITHHELD
     set_marks = {k: True for k, v in marks.items() if v}
     cls = failure_class or failure.of(set_marks)
-    _query(call, status="refused", reasons=reasons, **set_marks, **({"failure_class": cls} if cls else {}))
-    return Result("refused", call, reasons=reasons, queries=1, failure_class=cls)
+    coded = _keep_raised(call, verified_scope, raised) if raised is not None else {}
+    _query(call, status="refused", reasons=reasons, **set_marks, **({"failure_class": cls} if cls else {}), **coded)
+    return Result("refused", call, reasons=reasons, queries=1, failure_class=cls, reason_code=coded.get("reason_code"))
 
 
 def execute(

@@ -69,7 +69,8 @@ engagement and a run id it is recorded as a refused `call` or
 Its reason is fixed words and the exception's type name, never the
 exception's text, which can quote what a tool, a target or a source wrote;
 a `call` keeps that text, cleaned and capped, in its sealed run record
-alone, under reason code `lane_raised`. A sweep that raises and a worker
+alone, under reason code `lane_raised`, and a lookup keeps it in one sealed
+evidence object its query names by hash, under the same code. A sweep that raises and a worker
 that dies are named the same way.
 
 Before any call, the run asks for the root-owned anchor (anchor.require,
@@ -204,6 +205,15 @@ def _type_name(exc: BaseException) -> str:
     return UNNAMED
 
 
+def _said(name: str, exc: BaseException) -> str:
+    """The exception's type name and its text, as a raised call's detail starts from; the name alone when the text
+    cannot be read (its __str__ raises), so reading it never raises."""
+    try:
+        return f"{name}: {exc}"
+    except Exception:  # noqa: BLE001 - a text that cannot be read leaves the type name
+        return name
+
+
 class Results(list):
     """The results, in the order the calls were given, and `paused`: why the run paused, or None."""
 
@@ -325,7 +335,8 @@ def execute_many(
         The reason is fixed words and the exception's type name, Knight's or Python's own word, since its text can
         quote what a tool, a target or a source wrote and the chain outlives the engagement's evidence. A call keeps
         the text, cleaned and capped (parse.clean), in its sealed run record alone, under run.LANE_RAISED; a lookup,
-        whose refusal has no sealed record, keeps only the fixed reason. A type name without a name's form
+        whose refusal has no sealed record, hands the text to osint.record_refusal, which seals it for the key holder
+        once the call is checked and names the object in its query (osint._keep_raised). A type name without a name's form
         (_type_name) is written as UNNAMED, in the reason and the detail alike. An exception whose text cannot be read
         (its __str__ raises) leaves the type name alone as the detail, so the worker lives."""
         name = _type_name(exc)
@@ -342,7 +353,7 @@ def execute_many(
         if isinstance(call.get("engagement"), str) and isinstance(call.get("run_id"), str):
             try:
                 if call.get("lane") == osint.LANE:
-                    return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls)
+                    return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls, raised=_said(name, exc))
                 result.record = run.write_record(result, {"plan": None})
             except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
                 pass

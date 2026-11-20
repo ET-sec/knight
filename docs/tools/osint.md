@@ -19,7 +19,7 @@ knight osint queries <engagement>
 knight osint queries <engagement> --detail
 ```
 
-The audit chain keeps a fixed reason and a code for a question the fetcher failed or skipped (`fetch_error`, `fetch_skipped`), since the chain outlives the shred; the fetcher's own text is sealed under the engagement's key, and `knight osint queries --detail` opens it, asking for the key as every reader does (`--passphrase-fd` reads the passphrase from a file descriptor).
+The audit chain keeps a fixed reason and a code for a question the fetcher failed or skipped (`fetch_error`, `fetch_skipped`), since the chain outlives the shred; the fetcher's own text is sealed under the engagement's key, and `knight osint queries --detail` opens it, asking for the key as every reader does (`--passphrase-fd` reads the passphrase from a file descriptor). A lookup that raised out of its lane is kept the same way. The chain gives the fixed reason "the call raised `<Type>` out of its lane" and the code `lane_raised`. The exception's text is sealed, at most its first 64 KiB, with its secrets moved to the loot store, and `--detail` prints it. A text Knight could not keep says why in one word (`detail_unkept`, [decision 0039](../decisions/0039-failure-classes.md), note of 2026-11-16).
 
 The signed scope must list the subject and the source in its `osint` block ([scope.md](../scope.md#osint-subjects-and-sources)). For one call the harness:
 

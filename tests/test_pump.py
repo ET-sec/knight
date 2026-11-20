@@ -437,6 +437,36 @@ def test_a_pause_the_pump_sees_while_a_let_go_lookup_waits_for_its_rate_stops_it
         assert daemon.holds.held(ENG)
 
 
+def test_a_raised_lookups_text_reaches_neither_the_event_log_nor_the_queue_database(monkeypatch, signed):
+    """Row X8.15, condition 7 of the follow-up's plan read: one pass through knightd's pump. A lookup that raises out
+    of its lane keeps its text sealed for the key holder; the event log and the queue database, which close cannot
+    reach, are made and shown to exist, and neither holds it, nor does any other file under the Knight home."""
+    _real_lanes(monkeypatch)
+    canary = "x8-15-pump-canary the source wrote this to the lane"
+
+    def broken(c: dict[str, Any], *a: Any, **k: Any) -> Any:
+        raise RuntimeError(canary)
+
+    monkeypatch.setattr(osint, "execute", broken)
+    batch = [{"engagement": ENG, "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain",
+              "subject": "example.com", "rank": 1}]
+    with kf.running():
+        (admitted,) = submitted(signed, batch)["admitted"]
+        wait_for(lambda: any(e["kind"] == osint.QUERY for e in audit.entries(ENG)), what="the raised lookup's query")
+        wait_for(lambda: by_id(stored())[admitted].state not in ("queued", "leased", "started"), what="the lookup's row to end")
+    (query,) = [e["data"] for e in audit.entries(ENG) if e["kind"] == osint.QUERY]
+    assert query["reasons"] == ["the call raised RuntimeError out of its lane"]
+    assert query["reason_code"] == osint.LANE_RAISED and type(query["detail_kept"]) is bool
+    home = knight_records.home()
+    made = [queuestore.queue_path(), home / eventlog.FOLDER / eventlog.DAEMON_FILE]
+    for place in made:
+        assert place.is_file() and place.stat().st_size > 0, place
+    files = [p for p in home.rglob("*") if p.is_file()]
+    assert set(made) <= set(files)
+    for p in files:
+        assert b"x8-15-pump-canary" not in p.read_bytes(), p
+
+
 def test_a_call_beside_an_injection_pause_that_prepares_as_the_pause_lands_never_starts_its_tool(monkeypatch, signed):
     """The pause need not be the operator's: once another batch of the engagement finds its run paused as likely
     injection, the pump holds the batches beside it (`_paused_beside`) while the batch that paused still runs. A call

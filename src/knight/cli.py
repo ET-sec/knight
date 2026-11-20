@@ -3386,6 +3386,9 @@ def _osint_queries(args: argparse.Namespace) -> int:
                     print(f"{'':>6}  {key}: {t(detail[key])}")
         elif q.get("detail_sha256") is not None:
             print(f"{'':>6}  its text is sealed; read it with --detail")
+        elif q.get("detail_kept") is False:
+            # A raised lookup whose text was not kept (osint._keep_raised), with the word of osint.UNKEPT that says why.
+            print(f"{'':>6}  its text was not kept: {t(q.get('detail_unkept'))}")
     return 0
 
 
