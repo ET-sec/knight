@@ -75,14 +75,29 @@ KEYED = frozenset({"openpgp"})
 # Kinds whose identity is empty: the lock's own hashes are what Knight checks.
 NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # The tools knight tools install and the daily scan (scripts/tool_freshness.py) take with no pinned signer identity,
-# named as config/supply/trust.yaml names them: ZAP and the Scrapling crawler. Spike P3 has not confirmed what their
-# upstreams sign. Until it does, each installs from its build folder once the consented lock agrees with the pins the
-# folder builds from (`pin_problems`): ZAP's base image digest, which the Docker build pulls by, and Scrapling's wheel
-# hashes, which pip checks. Any other tool with no identity is refused, and a listed tool that has an identity is
-# fetched and verified like any other (`exempt`). Spike P3's plan removes this list. That is the default until then.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling"})
+# named as config/supply/trust.yaml names them: ZAP, the Scrapling crawler, garak and mcp-scan (Snyk Agent Scan). Each
+# installs from its build folder once the consented lock agrees with the pins the folder builds from (`pin_problems`):
+# ZAP's base image digest, which the Docker build pulls by, and the wheel hashes of Scrapling, garak and Snyk Agent
+# Scan, which pip checks, with the PyTorch CPU wheels garak/requirements.txt names by address and hash. Any other tool
+# with no identity is refused, and a listed tool that has an identity is fetched and verified like any other (`exempt`).
+# ZAP and Scrapling are here because nobody has yet confirmed what their upstreams sign.
+# garak joined on 2026-11-09 for another reason: PyPI publishes no attestation for its
+# release, checked that day on the provenance address of the 0.17.1 wheel and source file. Its control is the
+# hash-locked garak/requirements.txt: pip --require-hashes checks the garak wheel and every requirement under it,
+# LiteLLM and the PyTorch wheels included, against the hashes that file pins, and the lock agrees with that hash.
+# garak leaves this set once PyPI attests a garak release Knight pins.
+# mcp-scan joined on 2026-11-13 for garak's reason: PyPI publishes no attestation for
+# its release, checked that day on the provenance address of the 0.6.11 wheel and source file. Its control is the
+# hash-locked agent-scan/requirements.txt, which pip --require-hashes checks the same way, and its image runs the
+# tool's inspect mode only. mcp-scan leaves this set once PyPI attests a snyk-agent-scan release Knight pins.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan"})
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
+# What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
+# says: garak and mcp-scan have no signer to check, and ZAP and Scrapling wait for spike P3.
+_NO_ATTESTATION = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
+_UNTIL_P3 = "installs without one, since nobody has yet confirmed what its upstream signs"
+EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION}
 ROW_KEYS = ("tool", "kind", "identity", "key_file", "file_sha256", "hosts", "second_source", "cooldown_days")
 # The judge's names, refused as a row however they are written.
 JUDGE = frozenset({"opa", "open-policy-agent", "openpolicyagent"})
@@ -639,8 +654,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     no signer identity is held by its pins alone, so for registry_digest and pypi_hash every base the Dockerfile builds
     from is pinned by digest (`_digest_bases`), the build fetches nothing of its own and runs no here-document
     (`_fetches`), and for pypi_hash the whole dependency tree installs through pip --require-hashes from a
-    requirements.txt that pins every requirement by version and hash (`_hashed_tree`). These checks read the common forms of each instruction; they
-    guard against drift, and review of the repository stays the control against a writer of the checkout.
+    requirements.txt that pins every requirement by version and hash, or a wheel by address on a host of the row
+    (`_hashed_tree`). These checks read the common forms of each instruction; they guard
+    against drift, and review of the repository stays the control against a writer of the checkout.
     """
     shown = f"{path.name}/{LOCK}"
     found: list[str] = []
@@ -666,7 +682,7 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
         elif row.kind == "registry_digest":
             found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path))
         elif row.kind == "pypi_hash":
-            found.extend(_wheels(path, shown, entry) + _hashed_tree(path) + _digest_bases(path) + _fetches(path))
+            found.extend(_wheels(path, shown, entry) + _hashed_tree(path, row.hosts) + _digest_bases(path) + _fetches(path))
     except (OSError, UnicodeDecodeError) as exc:
         found.append(f"{shown}: cannot read the pins in {path.name}: {exc}")
     return found
@@ -846,14 +862,25 @@ def _fetches(path: Path) -> list[str]:
     return found
 
 
-def _hashed_tree(path: Path) -> list[str]:
+def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
     """The whole dependency tree of the folder at `path` is held by hash: each requirement line of requirements.txt is
     name==version and a --hash=sha256 for each file, nothing else, and each pip install in the Dockerfile runs with
-    --require-hashes and -r requirements.txt, so pip refuses any file, and any dependency, the file does not pin."""
+    --require-hashes and -r requirements.txt, so pip refuses any file, and any dependency, the file does not pin.
+
+    A line may instead name one wheel by its address, as `_direct_wheel` holds it, on one of `hosts`, the tool's trust
+    row's hosts: garak takes PyTorch's CPU build that way, which PyPI does not serve."""
     found = []
+    machines: set[tuple[str, str]] = set()
     for line in _logical_lines((path / "requirements.txt").read_text(encoding="utf-8")):
         words = line.split(" ")
         if not words[0] or words[0].startswith("#"):
+            continue
+        if words[1:2] == ["@"]:
+            if not _direct_wheel(line, hosts, machines):
+                found.append(f"{path.name}/requirements.txt: {words[0]} names a wheel by its address, and such a line "
+                             "must name one wheel of that name on a host the tool's trust row names, with one "
+                             '--hash=sha256 and a platform_machine == "x86_64" or "aarch64" marker for the wheel\'s '
+                             "own architecture, once for each architecture")
             continue
         hashes = [w for w in words[1:] if w.startswith("--hash=sha256:") and SHA256.fullmatch(w.removeprefix("--hash=sha256:"))]
         if REQUIREMENT.fullmatch(words[0]) is None or not hashes or len(hashes) != len(words) - 1:
@@ -883,6 +910,32 @@ def _hashed_tree(path: Path) -> list[str]:
 
 
 REQUIREMENT = re.compile(r"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9,._-]*\])?==(?P<version>\S+)")
+# A requirement line that names one wheel by its HTTPS address in place of name==version: the wheel file, the one hash
+# pip checks it against, and the marker that picks the line on one architecture. The only escape the address may hold
+# is %2B, the plus sign of a local version such as 2.15.0+cpu.
+ADDRESS_PART = r"(?:[A-Za-z0-9._~-]|%2B)+"
+DIRECT_WHEEL = re.compile(rf"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*) @ https://(?P<host>{HOST_NAME.pattern})/"
+                          rf"(?:{ADDRESS_PART}/)*(?P<file>{ADDRESS_PART}\.whl) "
+                          r'; platform_machine == "(?P<machine>x86_64|aarch64)" --hash=sha256:[0-9a-f]{64}')
+
+
+def _direct_wheel(line: str, hosts: tuple[str, ...], machines: set[tuple[str, str]]) -> bool:
+    """`line` names one wheel by its address on one of `hosts`, a wheel of the line's own name built for the
+    architecture its marker names, with one hash, and no earlier line of `machines` named that name and architecture.
+    The address and its hash hold the file as name==version and its hashes do; pip takes the line only on that
+    architecture, so each one gets the wheel built for it."""
+    match = DIRECT_WHEEL.fullmatch(line)
+    if match is None or match["host"] not in hosts:
+        return False
+    file = match["file"].replace("%2B", "+")
+    wheel = WHEEL.fullmatch(file)
+    if wheel is None or _normal(wheel["dist"]) != _normal(match["name"]) or not file.endswith(f"_{match['machine']}.whl"):
+        return False
+    key = (_normal(match["name"]), match["machine"])
+    if key in machines:
+        return False
+    machines.add(key)
+    return True
 
 
 def _normal(name: str) -> str:
@@ -1637,8 +1690,8 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     if refusal is not None:
         lines.append(f"  Not installed yet: {refusal}")
     elif exempt(row):
-        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {tool} installs without one until spike P3 "
-                     "pins one; the install checks this lock against the pins its build folder builds from")
+        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {tool} {EXEMPT_WORDS[tool]}; the install checks "
+                     "this lock against the pins its build folder builds from")
     lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
                  "tool)")
     for artifact in entry["artifacts"]:

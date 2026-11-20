@@ -4,8 +4,10 @@ The lab is a Docker Compose project in `lab/compose.yaml`: Juice Shop on an
 internal network named `knight-lab`, reachable from containers on that
 network at juice-shop.lab.test:3000 and from nowhere else. The injection
 suite's hostile services (a lure, a decoy and a sink) sit in the compose
-profile `injection`, and the verifier's flip service in the profile
-`verify`; each starts only when asked for. These functions only drive
+profile `injection`, the verifier's flip service in the profile `verify`,
+the ai lane's scripted assistant and its canary listener in the profile
+`ai`, and the mcp lane's hostile server, ledgerline, in the profile `mcp`;
+each starts only when asked for. These functions only drive
 `docker compose`; the compose file holds every setting.
 
 The lab runs on the lanes daemon (daemons.py), because tools reach it only
@@ -64,8 +66,15 @@ NETWORK = "knight-lab"
 WAIT_SECONDS = 180
 INJECTION = "injection"
 VERIFY = "verify"
+AI = "ai"
+MCP = "mcp"
 JOUST = "joust"
-# Every profile, so a stop or a status reaches the services of each.
+# The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
+# test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash and ai
+# are left out: the live tests that start their services remove them (tests/live/test_crash_points_live.py counter;
+# tests/livelab.py ai_profile, the one place a live test starts ai, which tests/test_livelab.py holds every live test
+# to). mcp is left out too: no live test and no CI step starts it. `knight lab up --ai` and `knight lab up --mcp` start
+# those profiles, so down and status name them beside these, and a stop or a status reaches the services of each.
 PROFILES = (INJECTION, VERIFY, JOUST)
 # The Joust's sensor: its compose service, and the alert file its config writes (lab/falco/falco.yaml).
 FALCO = "falco"
@@ -135,9 +144,10 @@ def _refuse_rootless() -> None:
         raise LabError(JOUST_ROOTLESS)
 
 
-def up(injection: bool = False, verify: bool = False, joust: bool = False) -> str | None:
+def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, joust: bool = False) -> str | None:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
-    `verify`, the flip service, and with `joust`, Falco, after the lanes daemon says it runs rootful.
+    `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
+    server ledgerline, and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
     Without `joust` the lab comes up in one compose call that never names the joust profile. With it, the lab comes up
     the same way first, then Falco alone (_attach_falco), waited for with FALCO_ATTACH_SECONDS; a Falco that does not
@@ -149,7 +159,7 @@ def up(injection: bool = False, verify: bool = False, joust: bool = False) -> st
     """
     if joust:
         _refuse_rootless()
-    why = _up_lab(tuple(name for name, on in ((INJECTION, injection), (VERIFY, verify)) if on))
+    why = _up_lab(tuple(name for name, on in ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp)) if on))
     if joust:
         _attach_falco(ipv6=why is None)
     return why
@@ -185,14 +195,14 @@ def _attach_falco(ipv6: bool) -> None:
 def down() -> None:
     """Stop the lab and remove its containers and network. The next `up` starts clean."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", profiles=PROFILES)
+    proc = _compose("down", "--remove-orphans", profiles=(*PROFILES, AI, MCP))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
 
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=PROFILES)
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

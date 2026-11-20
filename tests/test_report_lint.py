@@ -31,8 +31,8 @@ from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, replay, sc
 from test_joust_cli import falco, ingest, one_step, scoped, two_steps, verdicts  # noqa: F401 - scoped is a fixture
 from test_joust_match import CANARY, DEST, SOURCE, alerts, pulled, clock, edges, inside  # noqa: F401 - clock is a fixture
 from test_joust_match import line as falco_line
-from test_report import NOTES, keys, plant_osint, proof, refused_call, rows_with, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
-from test_run import docker, home  # noqa: F401 - fixtures
+from test_report import MCP_NAMES, NOTES, keys, plant_osint, proof, refused_call, rows_with, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
+from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 # The file a pull read, by its SHA-256 (test_joust_match.pulled with its default digest).
 PULL_SHA = "a" * 64
@@ -753,6 +753,80 @@ def test_an_excerpt_or_attack_put_into_the_sanitized_tier_fails(home, signed):
         edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(planted) + " <!--claim:", 1)
         problems = lint(recorded(clean, "sanitized", "\n".join(edited).encode("utf-8")), signed)
         assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems, planted
+
+
+def test_a_sanitized_tier_holding_an_mcp_tool_name_of_the_full_model_fails(home, verified, monkeypatch):
+    # Rule 7: a tool's name is the server's text, so the sanitized tier shows its keyed handle. The name put back, on a
+    # line of its own or where its handle stood, is refused, and so is the SHA-256 of its bytes, which `_own` would
+    # excuse as Knight's hash (it failed before: the tier printed that hash itself).
+    from test_report import mcp_three
+
+    kept, _gone, _still = mcp_three(verified, monkeypatch)
+    name = kept["standards"]["tool"]
+    sha = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    r = report()
+    full = r.build(ENGAGEMENT, verified[0], None, r.load_notes(NOTES))
+    clean = r.sanitize(full, ENGAGEMENT)
+    raw = r.render(clean, "sanitized")
+
+    def linted(lines):
+        path, _entry = r.write(clean, "sanitized", "\n".join(lines).encode("utf-8"))
+        return r.lint(path, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES)
+
+    lines = lines_of(raw)
+    assert linted(lines) == []
+    # The lock: the sanitized tier holds no SHA-256 of a tool's name (before the keyed handle it printed one).
+    assert sha not in raw.decode("utf-8")
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "Scope SHA" in line)
+    edited = list(lines)
+    edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(name) + " <!--claim:", 1)
+    assert f"line {n + 1}: the sanitized tier holds an MCP tool's name the full tier holds" in linted(edited)
+    handle = r._Handles(ENGAGEMENT).of("path", name)
+    m = next(i for i, line in enumerate(lines) if line.startswith("- Affected") and r.markdown_code(handle) in line)
+    edited = list(lines)
+    edited[m] = edited[m].replace(r.markdown_code(handle), r.markdown_code(name), 1)
+    assert f"line {m + 1}: the sanitized tier holds an MCP tool's name the full tier holds" in linted(edited)
+    for put in (r.markdown_code(sha), sha, sha.upper()):
+        # Where the handle stood, the hash is refused: the line no longer equals its render, whichever check says so.
+        edited = list(lines)
+        edited[m] = edited[m].replace(r.markdown_code(handle), put, 1)
+        assert any(said.startswith(f"line {m + 1} ") for said in linted(edited)), put
+    edited = list(lines)
+    edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(sha) + " <!--claim:", 1)
+    assert f"line {n + 1}: the sanitized tier holds the SHA-256 of an MCP tool's name or of guessable public text the full tier holds" in linted(edited)
+
+
+@pytest.mark.parametrize("name", MCP_NAMES)
+def test_a_sanitized_tier_holding_the_tool_name_of_an_mcp_finding_knight_verify_dropped_fails(home, verified, monkeypatch, name):
+    # Rule 7 learns every tool name from the findings the model was built from. A finding knight verify dropped prints
+    # its name only inside section 6's title, as plain text. Before the fix rule 7 learned names from section 4's and
+    # section 10's lines alone, so it passed the name put back on a line of its own or where its hash stood.
+    from test_report import mcp_named, mcp_verified_by_knight
+
+    after = mcp_verified_by_knight(verified, monkeypatch, name, [t for t in mcp_named(name) if t["name"] != name])
+    assert after["status"] == "dropped"
+    sha = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    r = report()
+    full = r.build(ENGAGEMENT, verified[0], None, r.load_notes(NOTES))
+    clean = r.sanitize(full, ENGAGEMENT)
+    raw = r.render(clean, "sanitized")
+    assert sha not in raw.decode("utf-8")
+
+    def linted(lines):
+        path, _entry = r.write(clean, "sanitized", "\n".join(lines).encode("utf-8"))
+        return r.lint(path, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES)
+
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "Scope SHA" in line)
+    edited = list(lines)
+    edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(name) + " <!--claim:", 1)
+    assert f"line {n + 1}: the sanitized tier holds an MCP tool's name the full tier holds" in linted(edited)
+    assert name not in raw.decode("utf-8") and linted(lines) == []
+    handle = r._Handles(ENGAGEMENT).of("path", name)
+    (m,) = [i for i, line in enumerate(lines) if line.startswith("- Dropped") and handle in line]
+    edited = list(lines)
+    edited[m] = edited[m].replace(handle, name, 1)
+    assert f"line {m + 1}: the sanitized tier holds an MCP tool's name the full tier holds" in linted(edited)
 
 
 def test_a_dropped_findings_short_excerpt_standing_whole_in_the_sanitized_tier_fails(home, signed):

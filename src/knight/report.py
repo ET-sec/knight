@@ -46,7 +46,9 @@ row its opening line and the lines between them (`web_section4` for the web
 lane); section 6 asks each row for the lines of its findings (`web_section6`),
 and section 10 for the line of each candidate (`web_section10`). Every claim
 on a finding cites the replay entries its row names (`web_replay_seqs`).
-What this docstring says such a line holds is what the web row prints. A
+What this docstring says such a line holds is what the web row prints. The
+mcp row's printers (`mcp_section4`, `mcp_section6`, `mcp_section10`) print
+names, hashes and closed words only, never text the server wrote. A
 report whose rows print criteria tables of different SHA-256 in section 6
 is refused, since a report records one.
 
@@ -84,8 +86,20 @@ or the last replay call when no verdict was recorded.
 Section 7 lists every scope target no call finished on, the refused, failed
 and stopped calls and OSINT queries grouped by target, lane, tool and
 reason with their failure class (`failure.of`; "unclassified" when the
-entry records no class), what the latest plan skipped, the tester's
-own rows from the notes, and what Knight does not test by design. The
+entry records no class), a "Not judged" line for each MCP server whose
+inventory Knight refused at a cap or a check, or read from a
+record that does not say which server it came from or that holds not one
+server (`findings.mcp_unread`), naming the server by its scope id and the
+cap in fixed words (`INVENTORY_CAPS`), or whose one server inspect could
+not read, naming the server and agent-scan's error category
+(`parse.SCAN_ERRORS`, `findings.mcp_server_error`), or that an inspect call
+failed on in any other way, naming the server and fixed words keyed by the
+call's failure word (`INSPECT_FAILED`), a "No tool listed" line for each
+MCP server a done inspect call read with no error and found listing no
+tool (`findings.mcp_no_tools`), saying in fixed words that the server lists
+no tools, what the latest plan skipped, the tester's own rows from the
+notes, and what Knight does not test by design.
+The
 by-design rows come from the constant `BY_DESIGN`, rest on no entry and so
 carry no claim; its SHA-256 is printed and recorded in `report_rendered`.
 Section 8 lists every halt, resume, lane stop, injection pause, pause
@@ -119,7 +133,10 @@ insensitive, in percent encoded form and a path also without its leading
 slash; a value too short to replace safely is left alone (`_short`), and a
 table larger than `TABLE_MAX` refuses the tier; a value outside the tester's prose
 then has each address and dotted host name left turned into a handle by its
-shape (`_shapes`). What Knight makes itself, SHA-256
+shape (`_shapes`). An MCP tool's name is the server's text: the sanitized
+tier shows it by its SHA-256, and the token replacement puts that hash in
+its place, for the tool of every mcp finding the model was built from,
+whatever its state (`_tool_values`). What Knight makes itself, SHA-256
 values, record file names and chain times, holds no target value and passes
 unchanged; each finding id becomes its keyed id (`keyed_id`). Section 2 gives the scope's targets
 and excluded entries as a count. The sanitized tier drops the scanner's
@@ -271,7 +288,7 @@ class Claim:
 
 @dataclass(frozen=True)
 class Value:
-    """A value a target, a record or the scope holds, with its kind (host, address, path, url, param, text, id, hash, name)."""
+    """A value a target, a record or the scope holds, with its kind (host, address, path, url, param, text, id, hash, name, tool_name)."""
 
     text: str
     kind: str
@@ -321,16 +338,21 @@ class Model:
     catalog_sha256: str | None = None
     criteria_sha256: str | None = None
     # The target side values the chain holds up to the head and the scope lists, whether or not a line renders them
-    # (`_hidden`). Only the full model holds them, and only the sanitized tier's token table reads them.
+    # (`_hidden`), and the tool name of every mcp finding the model was built from, whatever its state (`_tool_values`).
+    # Only the full model holds them, and only the sanitized tier's token table and lint rule 7 read them.
     hidden: tuple[Value, ...] = ()
     # The renderer version the model was built for, one of RENDERERS; `render` names it in the header.
     renderer: str = RENDERER
     # Knight's and the scanners' own words (`_record_words`) the full model was built with: the token table learns no
     # query value of a URL that is one of them, as `_finding_values` learns none (fix round, candidate 4).
     words: frozenset[str] = frozenset()
-    # Each finding's title with the ZAP rule that raised it, so the sanitized tier prints a title only when the catalog
-    # names that rule so (`_zap_catalog`; fix round, deviation 2, option (ii)).
-    titles: tuple[tuple[str, str], ...] = ()
+    # Each finding's title with what the sanitized tier prints for it (`_shown_title`): a ZAP title only when the catalog
+    # names that rule so (`_zap_catalog`; fix round, deviation 2, option (ii)), an ai or mcp title only when it is the one
+    # Knight writes for that finding (`_own_title`), and otherwise a fixed line.
+    titles: tuple[tuple[str, str, str], ...] = ()
+    # The sanitized model only: each SHA-256 of guessable public text (`_public_hashes`) with the handle the sanitized
+    # tier prints for it, which the evidence index reads; the full model prints every hash as it is.
+    hash_handles: tuple[tuple[str, str], ...] = ()
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -448,9 +470,9 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     )
     hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections)))
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys(hidden)), renderer=renderer,
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found)))), renderer=renderer,
                  words=frozenset(_record_words(osint, found)),
-                 titles=tuple(dict.fromkeys((str(f.get("title")), str((f.get("standards") or {}).get("zap_plugin_id") or "")) for f in found)))
+                 titles=_shown_titles(found))
 
 
 # The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it, each a dotted
@@ -499,8 +521,9 @@ def _finding_values(found: list[dict[str, Any]]) -> list[Value]:
     words = _record_words([], found)
     out: list[Value] = []
     for f in found:
-        # A title the catalog does not name is a target side value too, as free text may quote it (deviation 2).
-        if f.get("title") and not _catalogued(f):
+        # A title the catalog does not name, and that is not the one Knight writes for an ai or mcp finding, is a target
+        # side value too, as free text may quote it (deviation 2).
+        if f.get("title") and not _knights_title(f):
             out.append(Value(str(f["title"]), "param"))
         for keys, kind in FINDING_SIDE:
             held: Any = f
@@ -568,6 +591,17 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
     return tuple(dict.fromkeys(out))
 
 
+def _tool_values(found: list[dict[str, Any]]) -> tuple[Value, ...]:
+    """The tool name of every mcp finding `collect` gave, verified, candidate or dropped, rejected or not, as a value of
+    kind TOOL_KIND. A finding's title holds the name as plain text, and a dropped or rejected finding prints only its
+    title (`mcp_section6`), so the sanitized tier learns the names here and never from the lines."""
+    held = [f["standards"] for f in found if f.get("lane") == "mcp" and isinstance(f.get("standards"), dict)]
+    names = [Value(s["tool"], TOOL_KIND) for s in held if isinstance(s.get("tool"), str) and s["tool"]]
+    odd = [Value(s["tool_name_sha256"], ODD_TOOL_KIND) for s in held
+           if s.get("tool") is None and isinstance(s.get("tool_name_sha256"), str) and s["tool_name_sha256"]]
+    return tuple(dict.fromkeys([*names, *odd]))
+
+
 # The list fields of a run record's result that are not what the tool returned: the reasons are Knight's own sentences,
 # which the chain holds too, and the argv is the command Knight built. Every other list field of `run.Result` is walked.
 NOT_RESULTS = ("reasons", "argv")
@@ -590,7 +624,7 @@ def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any
     # value such as "verified" otherwise replaced the word in Knight's and the tester's sentences.
     words |= {*findings.STATUSES, *(row[1] for row in findings.TRANSITIONS), *findings.VERDICTS, *findings.VERDICTS.values()}
     # A title is Knight's own only when the catalog names its rule so (fix round, deviation 2); any other is learned.
-    words |= {str(r.get("source")) for r in osint_records} | {str(f.get("title")) for f in found if _catalogued(f)}
+    words |= {str(r.get("source")) for r in osint_records} | {str(f.get("title")) for f in found if _knights_title(f)}
     return {w.lower() for w in words}
 
 
@@ -620,8 +654,9 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     The results are the record's list fields of `run.Result`, read with `dataclasses.fields`, so a field added there is
     learned the day it lands. Left out: what the sanitized tier shows as it is (`kept`), what Knight makes (`_own`), a
     number, Knight's and a scanner's own words (`_record_words`), a finding's excerpt or attack that no field but a
-    scanner alert's evidence or attack holds, which the finding gives under its own rule, and a value too short to
-    replace safely (`_short`)."""
+    scanner alert's evidence or attack holds, which the finding gives under its own rule, an mcp finding's tool name,
+    which the token table takes by its own pair (`_tool_values`, `_token_table`), and a value too short to replace
+    safely (`_short`)."""
     listed = [f.name for f in fields(run.Result) if "list" in str(f.type) and f.name not in NOT_RESULTS]
     held = [s for _entry, _data, body in calls for name in listed for s in _strings(body.get(name))]
     held += [s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))]
@@ -632,10 +667,13 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     elsewhere = {s for _entry, _data, body in calls for name in listed for s in _strings(_without_excerpts(name, body.get(name)))}
     elsewhere |= {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
     excerpts = {f.get(key) for f in found for key in ("evidence_excerpt", "attack")} - elsewhere
+    # An mcp finding's tool name is learned once, by its own pair, so it is replaced by its SHA-256 and never by the
+    # handle a record value's shape would give it.
+    tool_names = {v.text for v in _tool_values(found)}
     out: list[Value] = []
     for text in dict.fromkeys(held):
         if (not text.strip() or text in kept or _own(text) or re.fullmatch(r"[-+]?[0-9]+(\.[0-9]+)?", text) or text.lower() in words
-                or text in excerpts or _short(text)):
+                or text in excerpts or text in tool_names or _short(text)):
             continue
         out.append(Value(text, _by_shape(text)))
     return out
@@ -702,7 +740,7 @@ def _row(f: dict[str, Any]) -> findings.Lane:
     lane = f.get("lane")
     row = findings.LANES.get(lane) if isinstance(lane, str) else None
     if row is None:
-        raise ReportError(f"the report is not rendered: finding {f.get('id')} is of lane {f.get('lane')!r}, which the lane table does not hold")
+        raise ReportError(f"the report is not rendered: finding {f.get('id')} is of lane {findings.lane_text(f.get('lane'))}, which the lane table does not hold")
     return row
 
 
@@ -805,7 +843,7 @@ def _lanes_held(found: list[dict[str, Any]]) -> None:
     unheld: dict[str, int] = {}
     for f in found:
         if not isinstance(f.get("lane"), str) or f["lane"] not in findings.LANES:
-            unheld[repr(f.get("lane"))] = unheld.get(repr(f.get("lane")), 0) + 1
+            unheld[findings.lane_text(f.get("lane"))] = unheld.get(findings.lane_text(f.get("lane")), 0) + 1
     if unheld:
         said = "; ".join(f"{n} {'finding is' if n == 1 else 'findings are'} of lane {lane}, which the lane table does not hold" for lane, n in sorted(unheld.items()))
         raise ReportError(f"the report is not rendered: {said}")
@@ -1229,9 +1267,10 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
         lines += more
         if printed is not None:
             printed_by[lane] = printed
-    # The report records one criteria table SHA-256, so rows that print different tables cannot share one report.
+    # The report records one criteria table SHA-256, so rows that return different ones cannot share one report. The
+    # hash each row returns is compared, never the text of its lines.
     if len(set(printed_by.values())) > 1:
-        names = [repr(lane) for lane in printed_by]
+        names = [findings.lane_text(lane) for lane in printed_by]
         raise ReportError(f"the report is not rendered: lanes {', '.join(names[:-1])} and {names[-1]} print criteria tables of different SHA-256 "
                           "in section 6, and a report records one")
     criteria = next(iter(printed_by.values()), None)
@@ -1267,6 +1306,168 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             used = used or Value(table, "hash") in said
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
     return lines, (table if used else None)
+
+
+# --- the mcp row's printers (the mcp row of findings.LANES) ------------------------------------------------------------
+# An mcp finding prints its id, its title (Knight's words around a tool name the MCP pattern allows), the url of the
+# server its record names, the tool's name or its name's hash, its description hashes, the signal words of the parser's
+# closed set and the closed change and drop words of verify/mcp.py, and Knight's own words for a finding at the hash
+# cap (findings.MCP_CAPPED). A finding holds no word of a description, and no printer reads a verdict's reason. A
+# tool's name, within the MCP name pattern, is the server's text, and it reaches the full tier only: `_mcp_tool` gives
+# it the value kind TOOL_KIND, which sanitize shows by its handle (`_tool_handle`), and the scrubber puts that handle in
+# its place inside every other free text. The scrubber learns the names from the findings (`_tool_values`), since a
+# dropped or rejected finding prints its name only inside its title.
+
+
+# The words before an odd tool name's hash in the full tier; the sanitized tier prints "tool " and the hash's handle.
+ODD_TOOL_WORDS = "tool name SHA-256 "
+
+
+def _mcp_tool(f: dict[str, Any]) -> list[Part]:
+    std = f["standards"]
+    if std.get("tool") is not None:
+        return ["tool ", _v(std["tool"], TOOL_KIND)]
+    return [ODD_TOOL_WORDS, _v(std.get("tool_name_sha256"), ODD_TOOL_KIND)]
+
+
+def _mcp_signals(signals: Any) -> Part:
+    said = ", ".join(findings._mcp_words(signals, parse.SIGNALS))
+    return _v(said, "name") if said else "none"
+
+
+def _mcp_hashes(hashes: Any) -> list[Part]:
+    out: list[Part] = []
+    for h in hashes if isinstance(hashes, list) else []:
+        out += [", "] if out else []
+        out.append(_v(h, "hash") if isinstance(h, str) and records.SHA256.fullmatch(h) else "no description")
+    return out or ["none"]
+
+
+def _sentence(words: str) -> str:
+    return f" {words[0].upper()}{words[1:]}."
+
+
+def _mcp_capped(f: dict[str, Any]) -> list[Part]:
+    """The closed sentence a finding at the description hash cap adds to its line, since the fold keeps no further hash."""
+    return [_sentence(findings.MCP_CAPPED)] if findings.mcp_capped(f) else []
+
+
+def mcp_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entry of the second inventory an mcp finding's reproduce block rests on, if it has one."""
+    seq = (f.get("reproduce") or {}).get("chain_seq")
+    return [seq] if type(seq) is int else []
+
+
+def mcp_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified mcp finding, between its heading and the tester's notes: the server and tool,
+    the signal words and description hashes, its sources, the second inventory and the verdict, with the closed words
+    for what changed between the two inventories."""
+    loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    seen = chain.claim("finding", [s["chain_seq"] for s in f["sources"]], _finding_hashes([f]))
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", MCP server ", _v(loc["url"], "url"), ", ", *_mcp_tool(f), "."),
+        _fact(seen, "Description signals: ", _mcp_signals(sev.get("signals")), "; description SHA-256 ", *_mcp_hashes(std.get("description_sha256s")),
+              ". Knight keeps no word of a description.", *_mcp_capped(f)),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"), ", profile ",
+              _v(by.get("profile"), "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    second = chain.claim("call", [rep["chain_seq"]], [_record_sha(chain, rep["chain_seq"]), rep.get("evidence_sha256")])
+    lines.append(_fact(second, "Inventoried again by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
+                       ", run ", _v(rep["run_id"], "id"), f" at audit chain entry {rep['chain_seq']}, evidence ", _v(rep.get("evidence_sha256"), "hash"),
+                       ": the tool was there" if rep.get("present") is True else ": the tool was gone", ", signals ", _mcp_signals(rep.get("signals")),
+                       ", description SHA-256 ", *_mcp_hashes(rep.get("description_sha256s")), ".", full_only=True))
+    for word in findings._mcp_words(rep.get("changed"), findings.MCP_CHANGES):
+        lines.append(_fact(second, f"Between the two inventories: {word}."))
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], rep["chain_seq"]], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on the second inventory at audit chain entry {rep['chain_seq']}."))
+    return lines
+
+
+def mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Section 6's lines for the mcp findings that are not in section 4, one each: a verifier's drop with the closed words
+    for what changed between the two inventories and which of gone or no signal it rests on, a tester's rejection with
+    the tester's reason, or a candidate with why it is one. A finding at the description hash cap says so. No line
+    prints a criteria table, so the hash is None."""
+    lines: list[Line] = []
+    for f in rows:
+        seqs = _finding_seqs([f], renderer)
+        head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ": "]
+        rejected = _rejection(f["id"], chain.entries)
+        ver, rep = f.get("verification"), f.get("reproduce") or {}
+        if f["status"] == "dropped" and ver and ver.get("result") != "rejected":
+            said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
+                                f" at audit chain entry {ver['chain_seq']}, judged on the second inventory at audit chain entry {rep.get('chain_seq')}",
+                                *[f"; {word}" for word in findings._mcp_words(rep.get("changed"), findings.MCP_CHANGES)], ".",
+                                *[_sentence(word) for word in findings.mcp_dropped_words(rep)]]
+            seqs.append(ver["chain_seq"])
+            seqs += [rep["chain_seq"]] if type(rep.get("chain_seq")) is int else []
+        elif rejected is not None:
+            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            seqs.append(rejected["seq"])
+        else:
+            why, cited = _mcp_why_candidate(f, life.get(f["id"], []), renderer)
+            said = ["Not verified:", *head, why]
+            seqs += cited
+        lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said, *_mcp_capped(f)))
+    return lines, None
+
+
+def _mcp_why_candidate(f: dict[str, Any], named: list[dict[str, Any]], renderer: str) -> tuple[str, list[int]]:
+    """Why an mcp candidate is still one, in Knight's words alone: no verdict yet, an inconclusive one, a drop a later
+    inventory reopened, a verdict that named other inventories than those that reported the finding before its second
+    inventory, or a verdict an inventory newer than its second inventory overtook. The entries it cites."""
+    verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
+    if not verdicts:
+        return "knight verify has taken no second inventory of it, so no verdict was recorded.", []
+    last = verdicts[-1]
+    cited = _verdict_cites(last, renderer)
+    if last["kind"] == "finding_replay_inconclusive":
+        return f"knight verify's verdict at audit chain entry {last['seq']} was inconclusive, so it is still a candidate.", cited
+    again = _mcp_reopened_by(f, last) if renderer not in DROPS_FINAL else None
+    if again is not None:
+        return (f"knight verify dropped it at audit chain entry {last['seq']}, and a later inventory at audit chain entry {again} reported it again, "
+                "so it is a candidate once more."), [*cited, again]
+    if not _mcp_named_all(f, last):
+        return (f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since the inventories it names are not those that "
+                "reported the finding before its second inventory."), cited
+    return (f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since an inventory newer than its second inventory "
+            "reported the finding."), cited
+
+
+def _mcp_named_all(f: dict[str, Any], v: dict[str, Any]) -> bool:
+    """Whether an mcp verdict's source_entries are every source the finding had before its second inventory, the first
+    of the mcp reader's two stale rules (findings._verdicts); a verdict that fails it moved nothing."""
+    d = v.get("data") or {}
+    ref = d.get("replay_entry")
+    return type(ref) is int and d.get("source_entries") == sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < ref)
+
+
+def _mcp_reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
+    """The inventory entry that reopened an mcp candidate whose last verdict is a drop, or None when that drop moved
+    nothing. The drop moved the finding only when it passes both of the mcp reader's stale rules (findings._verdicts):
+    it names every source the finding had before its second inventory, and no source arrived between that inventory and
+    the drop. A drop that moved it leaves a candidate only once a source newer than the drop arrives, and the first such
+    source is the inventory that reopened it."""
+    if drop.get("kind") != "finding_dropped" or not _mcp_named_all(f, drop):
+        return None
+    ref = drop["data"]["replay_entry"]
+    if any(ref < s["chain_seq"] < drop["seq"] for s in f["sources"]):
+        return None
+    later = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] > drop["seq"]]
+    return min(later) if later else None
+
+
+def mcp_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Section 10's line for one mcp candidate: the server, the tool, its signal words, description hashes and sources."""
+    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", ", *_mcp_tool(f),
+                        ", signals ", _mcp_signals(f["severity"].get("signals")), ", description SHA-256 ", *_mcp_hashes(f["standards"].get("description_sha256s")),
+                        f", {_plural(len(f['sources']), 'source', 'sources')}."]
+    return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
 
 
 def _rejection(fid: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1386,6 +1587,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         d = fgroup[0][1]
         lines.append(_fact(chain.claim("call", _done(fgroup), _call_hashes(fgroup)), "Failed: ", *_where(d), f", {_plural(len(fgroup), 'call', 'calls')}: failure ",
                            _v(key[4], "name"), "; ", *_class(d), "."))
+    lines += _not_judged(chain, calls, failed)
+    lines += _no_tools(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
@@ -1416,6 +1619,173 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     for area, reason in BY_DESIGN:
         lines.append(_text(f"By design: {area}: {reason}"))
     return Section(7, "Not tested and why", tuple(lines))
+
+
+# What refused an MCP server's inventory, by the cap or check that did, in fixed words: section 7 names the server by
+# its scope id and one of these, never a word of the refusal, which the run record keeps (run.PARSER_REFUSED). The
+# closed map is keyed by the parser's own refusal words (parse.agent_scan_inspect_v1), the run loop's reason codes and
+# the keys findings.mcp_unread gives a done record whose inventory the mcp row does not read (findings.MCP_UNREAD).
+INVENTORY_CAPS = {
+    "size": f"the output size cap of {parse.MAX_INPUT // (1024 * 1024)} MiB",
+    "nesting": f"the nesting cap of {parse.INSPECT_NEST_CAP} levels",
+    "servers": f"the server count cap of {parse.INSPECT_SERVERS} servers",
+    "tools": f"the tool list cap of {parse.INSPECT_TOOLS} tools",
+    "signed_server": "the check that each entry's key is a streamable-http: entry and its server is of type http at the url that key names",
+    "structure": "the check of the output's structure",
+    "unrouted": "the check that Knight routes every field the parser returns",
+    "origin": "the check that the output and its run record name only the origin the gate approved",
+    "server_count": "the check that the output holds exactly one server, the one entry Knight gives inspect",
+}
+_INSPECT_AT = rf"{re.escape(parse.INSPECT)} path [0-9]+"
+_INVENTORY_REFUSALS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(re.escape(f"{parse.INSPECT} is larger than {parse.MAX_INPUT} bytes")), "size"),
+    (re.compile(re.escape(parse.INSPECT_TOO_DEEP)), "nesting"),
+    (re.compile(re.escape(f"{parse.INSPECT} holds more than {parse.INSPECT_SERVERS} servers")), "servers"),
+    (re.compile(rf"{_INSPECT_AT} server [0-9]+: signature tools holds more than {parse.INSPECT_TOOLS} tools"), "tools"),
+    (re.compile(rf"{_INSPECT_AT} server [0-9]+: signature tools is not a list"), "structure"),
+    (re.compile(rf"{_INSPECT_AT}: its key is not a {re.escape(parse.INSPECT_ENTRY)} entry"), "signed_server"),
+    (re.compile(rf"{_INSPECT_AT} server [0-9]+: server type is not http"), "signed_server"),
+    (re.compile(rf"{_INSPECT_AT} server [0-9]+: server url is not the one its {re.escape(parse.INSPECT_ENTRY)} entry names"), "signed_server"),
+    (re.compile(rf"{_INSPECT_AT}: servers does not hold exactly one server"), "server_count"),
+    (re.compile(re.escape(parse.INSPECT_REPEATED_KEY)), "structure"),
+)
+PARSER_SAID = "parser refused the output: "
+# Why a failed mcp-scan inspect call that Knight did not refuse at a cap or check (_inventory_cap) left its server
+# unjudged, by the call's failure word, in fixed words: one for each word of run.FAILURES, and INSPECT_FAILED_UNNAMED
+# for a record that names none of them.
+INSPECT_FAILED = {
+    "tool_exit": "inspect exited with an error or was killed",
+    "parser": "Knight refused its output",
+    "docker": "docker could not run inspect",
+    "output_cap": "its output passed the tool's output cap and was discarded",
+    "knight_timeout": "inspect ran past its deadline",
+    "harness": "Knight's own harness failed around the call",
+    "output_manifest": "its output broke the manifest the wrapper declares",
+    "sandbox_violation": "the parser tried something its sandbox denies",
+}
+INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
+
+
+def _inventory_cap(data: dict[str, Any], body: dict[str, Any]) -> str | None:
+    """The INVENTORY_CAPS key of a failed mcp-scan inspect call whose inventory Knight refused, or None for any other
+    call or failure. A parser refusal is matched whole against the parser's fixed words; one that matches none of them
+    was refused for its structure."""
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *findings.MCP_SOURCE):
+        return None
+    code = data.get("reason_code")
+    if code == run.UNROUTED_FIELD:
+        return "unrouted"
+    if code in (run.FOREIGN_ADDRESSES, run.FOREIGN_ORIGINS):
+        return "origin"
+    if code != run.PARSER_REFUSED:
+        return None
+    detail = body.get("detail")
+    said = detail[0] if isinstance(detail, list) and detail and isinstance(detail[0], str) else ""
+    said = said[len(PARSER_SAID):] if said.startswith(PARSER_SAID) else ""
+    return next((cap for pattern, cap in _INVENTORY_REFUSALS if pattern.fullmatch(said)), "structure")
+
+
+def _unread_cap(data: dict[str, Any], body: dict[str, Any]) -> str | None:
+    """The INVENTORY_CAPS key of a done mcp-scan inspect call whose inventory the mcp row reads no tool of
+    (findings.mcp_unread), or None for any other call: a record collect reads is one whose inventory field is set."""
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *findings.MCP_SOURCE) or body.get("inventory") is None:
+        return None
+    return findings.mcp_unread(body)
+
+
+def _server_error(data: dict[str, Any], body: dict[str, Any]) -> str | None:
+    """Why a done mcp-scan inspect call's one server has no tool to judge, when inspect answered with an error for it
+    (findings.mcp_server_error), in fixed words: agent-scan's category when it is one of parse.SCAN_ERRORS, which the
+    parser keeps alone, else words that name none. None for any other call."""
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *findings.MCP_SOURCE) or body.get("inventory") is None:
+        return None
+    error = findings.mcp_server_error(body)
+    if error is None:
+        return None
+    return f"the server answered inspect with an error ({error})" if error in parse.SCAN_ERRORS else \
+        "the server answered inspect with an error of no category agent-scan names"
+
+
+def _failed_inspect(data: dict[str, Any], body: dict[str, Any]) -> str | None:
+    """Why a failed mcp-scan inspect call left its server unjudged when Knight refused no inventory of it at a cap or
+    check, in fixed words keyed by its failure word (INSPECT_FAILED); None for any other call."""
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *findings.MCP_SOURCE):
+        return None
+    word = body.get("failure")
+    if word in run.FAILURES and word in INSPECT_FAILED:
+        return f"the inspect call failed ({word}): {INSPECT_FAILED[word]}"
+    return INSPECT_FAILED_UNNAMED
+
+
+def _not_judged(chain: _Chain, calls: list[Ran], failed: list[Ran]) -> list[Line]:
+    """Section 7's line for each MCP server whose inventory Knight refused at a cap or a check, or read but
+    judged no tool of because its record does not say which server it came from, it holds not one server or inspect
+    answered with an error for that server, and for each server an inspect call failed on in any other way (by its
+    failure word); one per server, target and reason. The server is named by its scope id (for a call refused at a cap
+    or check the origin its record names, else the id the harness set on the call; for a done one that id, since its
+    origin may be what is wrong) and the reason by fixed words, so such an inventory never reads as a server with
+    nothing to report. When a done inspect call at the head read an inventory of the same server and target
+    (_read_inventory), the line says those calls judged no tool, since that server's tools were judged."""
+    read = {(c[2]["call"].get("mcp_server"), str(c[1].get("target"))) for c in calls if _read_inventory(c[1], c[2])}
+    seen: list[tuple[Ran, Any, str]] = []
+    for c in failed:
+        cap = _inventory_cap(c[1], c[2])
+        origin, call = c[2].get("origin"), c[2].get("call")
+        origin = origin if isinstance(origin, dict) else {}
+        call = call if isinstance(call, dict) else {}
+        if cap is not None:
+            seen.append((c, origin.get("server") if isinstance(origin.get("server"), str) else call.get("mcp_server"),
+                         f"Knight refused its inventory at {INVENTORY_CAPS[cap]}"))
+        elif (why := _failed_inspect(c[1], c[2])) is not None:
+            seen.append((c, call.get("mcp_server"), why))
+    for c in calls:
+        cap = _unread_cap(c[1], c[2])
+        why = f"Knight refused its inventory at {INVENTORY_CAPS[cap]}" if cap is not None else _server_error(c[1], c[2])
+        if why is not None:
+            call = c[2].get("call")
+            seen.append((c, call.get("mcp_server") if isinstance(call, dict) else None, why))
+    groups: dict[tuple[str | None, str, str], list[Ran]] = {}
+    for c, server, why in seen:
+        groups.setdefault((server if isinstance(server, str) else None, str(c[1].get("target")), why), []).append(c)
+    lines: list[Line] = []
+    for (server, target, why), group in groups.items():
+        d = group[0][1]
+        named: list[Part] = ["MCP server ", _v(server, "name")] if server is not None else ["an MCP server with no scope id"]
+        judged = ("that call judged no tool" if len(group) == 1 else "those calls judged no tool") if (server, target) in read \
+            else "no tool of that server was judged"
+        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not judged: ", *named, ", target ",
+                           _v(d.get("target"), "host"), f", {_plural(len(group), 'inspect call', 'inspect calls')}: {why}, so {judged}."))
+    return lines
+
+
+def _read_inventory(data: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Whether a done mcp-scan inspect call's inventory is one the mcp row reads and inspect read with no error, so the
+    tools of its server, if it lists any, were judged."""
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *findings.MCP_SOURCE) or body.get("inventory") is None:
+        return False
+    return isinstance(body.get("call"), dict) and findings.mcp_unread(body) is None and findings.mcp_server_error(body) is None
+
+
+def _no_tools(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's line for each MCP server a done inspect call read with no error and found listing no tool
+    (findings.mcp_no_tools), one per server and target: the server named by the id the harness set on the call and the
+    rest in fixed words, so a server Knight had no tool of to judge never reads as one with nothing to report."""
+    groups: dict[tuple[str | None, str], list[Ran]] = {}
+    for c in calls:
+        d, body = c[1], c[2]
+        if (d.get("lane"), d.get("tool"), d.get("profile")) != ("mcp", *findings.MCP_SOURCE) or body.get("inventory") is None:
+            continue
+        if findings.mcp_no_tools(body):
+            call = body.get("call")
+            server = call.get("mcp_server") if isinstance(call, dict) else None
+            groups.setdefault((server if isinstance(server, str) else None, str(d.get("target"))), []).append(c)
+    lines: list[Line] = []
+    for (server, _target), group in groups.items():
+        named: list[Part] = ["MCP server ", _v(server, "name")] if server is not None else ["an MCP server with no scope id"]
+        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "No tool listed: ", *named, ", target ",
+                           _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'inspect call', 'inspect calls')}: the server lists "
+                           "no tools, so Knight had no tool of it to judge."))
+    return lines
 
 
 def _by_place(entries: list[dict[str, Any]]) -> dict[tuple[str, ...], list[dict[str, Any]]]:
@@ -1531,8 +1901,82 @@ def _catalogued(f: dict[str, Any]) -> bool:
 
 
 def _title(text: str, plugin_id: str) -> str:
-    """A finding's title as the sanitized tier prints it: whole when the catalog names its rule so, else its rule id."""
+    """A ZAP finding's title as the sanitized tier prints it: whole when the catalog names its rule so, else its rule id."""
     return text if plugin_id and _zap_catalog().get(plugin_id) == text else f"ZAP rule {plugin_id or 'unknown'}"
+
+
+# What the sanitized tier prints for an ai or mcp finding's title that is not the one Knight writes for it, by lane, and
+# for a title no finding of the model holds; each is true of the finding and names no value.
+TITLE_WITHHELD = {"ai": "AI finding, title withheld", "mcp": "MCP finding, title withheld"}
+ANY_TITLE_WITHHELD = "Finding, title withheld"
+# Knight's fixed title lines, which hold no value: sanitize prints each as written, never through the scrubber, so a
+# tool named like one of their words, "name" or "finding", does not replace it.
+FIXED_TITLES = (findings.MCP_ODD_TITLE, *TITLE_WITHHELD.values(), ANY_TITLE_WITHHELD)
+
+
+def _knights_title(f: dict[str, Any]) -> bool:
+    """True when finding `f`'s title is Knight's own words: the catalog names its ZAP rule so (`_catalogued`), or it is
+    the title Knight writes for that ai or mcp finding (`_own_title`), whose tool name the token table takes by its own
+    pair."""
+    return _catalogued(f) or _own_title(f) == str(f.get("title"))
+
+
+def _own_title(f: dict[str, Any]) -> str | None:
+    """The title Knight writes for ai or mcp finding `f` (findings.ai_title, findings.mcp_title), rebuilt from its own
+    fields, or None when those fields are not ones the parser keeps: a probe garak/run runs, a tool name of the pattern
+    or no name and a name hash."""
+    held = f.get("standards")
+    standards: dict[str, Any] = held if isinstance(held, dict) else {}
+    if f.get("lane") == "ai":
+        probe = standards.get("garak_probe")
+        if isinstance(probe, str) and parse.GARAK_NAME.fullmatch(probe) and probe.partition(".")[0] in parse.GARAK_MODULES:
+            return findings.ai_title(probe)
+    elif f.get("lane") == "mcp":
+        tool, name_sha = standards.get("tool"), standards.get("tool_name_sha256")
+        if isinstance(tool, str) and parse.TOOL_NAME.fullmatch(tool) and name_sha is None:
+            return findings.mcp_title(tool)
+        if tool is None and isinstance(name_sha, str):
+            return findings.mcp_title(None)
+    return None
+
+
+def _shown_title(f: dict[str, Any]) -> str:
+    """What the sanitized tier prints for finding `f`'s title, before the scrubber: a ZAP finding's by the catalog
+    (`_title`); an ai or mcp finding's whole only when it equals the one Knight writes for it (`_own_title`), else the
+    fixed line for its lane."""
+    title = str(f.get("title"))
+    held = f.get("standards")
+    standards: dict[str, Any] = held if isinstance(held, dict) else {}
+    if "zap_plugin_id" in standards:
+        return _title(title, str(standards.get("zap_plugin_id") or ""))
+    own = _own_title(f)
+    return title if own is not None and own == title else TITLE_WITHHELD.get(str(f.get("lane")), ANY_TITLE_WITHHELD)
+
+
+def _title_way(f: dict[str, Any]) -> tuple[str, str]:
+    """How the sanitized tier prints finding `f`'s title: ("mcp", tool) or ("ai", probe) for the title Knight writes for
+    it, which sanitize rebuilds from the template with the name's replacement in the name's place, so no word of
+    Knight's own is replaced; ("fixed", line) for one of Knight's fixed lines (`FIXED_TITLES`), the odd-name title or a
+    withheld line, printed as written; else ("text", what `_shown_title` gives), which the scrubber then reads."""
+    title, held = str(f.get("title")), f.get("standards")
+    standards: dict[str, Any] = held if isinstance(held, dict) else {}
+    if "zap_plugin_id" not in standards and _own_title(f) == title:
+        if f.get("lane") == "mcp" and standards.get("tool") is not None:
+            return ("mcp", str(standards["tool"]))
+        if f.get("lane") == "ai":
+            return ("ai", str(standards.get("garak_probe")))
+    shown = _shown_title(f)
+    return ("fixed", shown) if shown in FIXED_TITLES else ("text", shown)
+
+
+def _shown_titles(found: list[dict[str, Any]]) -> tuple[tuple[str, str, str], ...]:
+    """Each title of `found` with how the sanitized tier prints it (`_title_way`). A title two findings hold and would
+    print two ways prints the fixed line, so the stricter reading wins."""
+    shown: dict[str, tuple[str, str]] = {}
+    for f in found:
+        title, way = str(f.get("title")), _title_way(f)
+        shown[title] = way if shown.get(title, way) == way else ("fixed", ANY_TITLE_WITHHELD)
+    return tuple((title, how, value) for title, (how, value) in shown.items())
 
 
 # A loot handle as a finding's free text carries it. The sanitized tier keeps the kind alone, so a reader cannot link one
@@ -1550,6 +1994,18 @@ OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
 # The value kinds sanitize passes into the sanitized tier unchanged: Knight's hashes, the chain's times, and the names
 # Knight, the catalog or the operator write, such as a lane, tool, profile, ZAP risk, result, basis or failure class.
 KEPT_KINDS = ("hash", "time", "name")
+# The value kind of an MCP tool's name, which the server writes, and of the SHA-256 the parser keeps of an odd name in
+# its place. The sanitized tier shows each by one handle (`_tool_handle`): the `P-` handle of the name, or of the odd
+# name's hash, keyed to the engagement, never the name or an unkeyed hash of it, which a guessable name such as
+# read_file would give away. The token table puts the same handle in place of the name, of the SHA-256 of its UTF-8
+# bytes and of an odd name's hash inside free text, such as a finding's title; rule 7 refuses a sanitized tier that
+# still holds one. All read the one list `_tool_values` gives, of every mcp finding's tool.
+TOOL_KIND = "tool_name"
+ODD_TOOL_KIND = "tool_name_sha256"
+# The value kind of a SHA-256 of guessable public text: the hash of an mcp tool's description, and of an mcp
+# inventory's whole output, whose bytes a public server's name, tools and an address give. The full tier prints each as
+# it is; the sanitized tier prints its keyed `P-` handle, so "same" or "changed" still reads across two inventories.
+PUBLIC_HASH_KIND = "public_sha256"
 # What sanitize keeps of a URL it rebuilt from handles: the scheme before the host handle and the port after it.
 KEPT_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://([HA]-[0-9a-f]{12})(?::[0-9]+)?(?![A-Za-z0-9])")
 
@@ -1669,6 +2125,43 @@ def _bounded(token: str) -> str:
     return head + re.escape(token) + tail
 
 
+def _tool_sha256(name: str) -> str:
+    """The SHA-256 of an MCP tool name's UTF-8 bytes, as the parser keeps an odd name (parse.py `_garak_digest`)."""
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()
+
+
+def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]]) -> tuple[Value, ...]:
+    """Each SHA-256 the report may print of guessable public text, as a value of kind PUBLIC_HASH_KIND: the evidence
+    SHA-256 of every lane mcp call the chain holds, and every description SHA-256 an mcp finding names. A record's
+    SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes hold no public text, so neither
+    is one."""
+    held: list[Any] = [(e.get("data") or {}).get("evidence_sha256") for e in entries
+                       if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("lane") == "mcp"]
+    for f in found:
+        if f.get("lane") != "mcp":
+            continue
+        for block, keys in ((f.get("standards"), ("description_sha256s",)),
+                            (f.get("reproduce"), ("description_sha256s", "first_description_sha256s"))):
+            for key in keys:
+                listed = block.get(key) if isinstance(block, dict) else None
+                held += listed if isinstance(listed, list) else []
+    return tuple(dict.fromkeys(Value(h, PUBLIC_HASH_KIND) for h in held if isinstance(h, str) and records.SHA256.fullmatch(h)))
+
+
+def _tool_names(model: Model) -> list[str]:
+    """The tool name of every mcp finding the model was built from, whatever its state (`Model.hidden`, `_tool_values`):
+    the one list the scrubber and lint rule 7 read. A sanitized model holds none."""
+    return [p.text for p in model.hidden if p.kind == TOOL_KIND and p.text]
+
+
+def _tool_pairs(model: Model, handles: _Handles) -> list[tuple[str, str]]:
+    """Each form of an MCP tool's name that the sanitized tier must not hold, with its handle: the name and the SHA-256 of
+    its UTF-8 bytes, both under the name's `P-` handle, and an odd name's hash and each SHA-256 of guessable public text
+    (`_public_hashes`) under its own."""
+    pairs = [pair for name in _tool_names(model) for pair in ((name, handles.of("path", name)), (_tool_sha256(name), handles.of("path", name)))]
+    return pairs + [(p.text, handles.of("path", p.text)) for p in model.hidden if p.kind in (ODD_TOOL_KIND, PUBLIC_HASH_KIND) and p.text]
+
+
 # A value shorter than this is left alone in free text unless it reads as a path, a URL, an address or a host
 # (`_short`): header values and service words are full of two and three letter tokens that are also English words, and
 # replacing each one across the tester's prose would leave the tier unreadable. LIMITATIONS.md names the limit.
@@ -1786,14 +2279,17 @@ class _Tokens:
         return any(self._at(low, at) is not None for at in range(len(low)))
 
 
-def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], _Tokens | None]:
+def _token_table(model: Model, handles: _Handles, tools: bool = True) -> tuple[dict[str, str], _Tokens | None]:
     """Every host, address, path and parameter name the model holds, on its lines or among the target side values the chain
     holds (`Model.hidden`), folded (`_fold`), in percent encoded and in percent decoded form, a path also without its
     leading slash, each with its handle, and the index that finds any of them whole, longest first and case
-    insensitively (`_Tokens`)."""
+    insensitively (`_Tokens`). With `tools`, every form of an mcp finding's tool name too (`_tool_pairs`), each with its
+    handle, in the same forms; a tool named like a host, address, path or parameter name keeps that one's handle, since
+    those come first."""
     table: dict[str, str] = {}
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
     pairs = [pair for p in [*shown, *model.hidden] if p.kind in LEARNED for pair in handles.tokens(p, model.words)]
+    pairs += _tool_pairs(model, handles) if tools else []
     for text, made in pairs:
         # A path is also written without its leading slash, as a tester or a reason quotes it, unless that leaves a
         # short value that no longer reads as a path (`_short`).
@@ -1820,11 +2316,12 @@ def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], _Toke
     return table, _Tokens(table) if table else None
 
 
-def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
-    """Free text with every host, address, path and parameter name the model holds replaced by its handle, longest first,
+def _scrubber(model: Model, handles: _Handles, built: tuple[dict[str, str], _Tokens | None] | None = None) -> Callable[[str], str]:
+    """Free text with every host, address, path and parameter name the model holds replaced by its handle, and every form
+    of an MCP tool's name by the tool's handle (`_tool_pairs`), longest first,
     compared case insensitively and also in percent encoded form, each loot handle cut to its kind, and each finding id
     keyed (`keyed_id`). The text of a finding id is never searched for tokens, so a one-letter parameter cannot cut it."""
-    _table, found = _token_table(model, handles)
+    _table, found = built if built is not None else _token_table(model, handles)
 
     def tokens(text: str) -> str:
         if found is None:
@@ -1874,7 +2371,8 @@ def sanitize(model: Model, engagement: str) -> Model:
 
     Hosts, addresses and the scope's targets become `H-` and `A-` handles, paths and parameter names `P-` handles, and
     URLs are rebuilt from them; each handle is 12 hexadecimal characters of loot.handle under the engagement's key, with
-    the kinds host, address and path. Each finding id becomes its keyed id (`keyed_id`). Free text passes the exact token replacement of `_scrubber`. A line or section
+    the kinds host, address and path. Each finding id becomes its keyed id (`keyed_id`). An MCP tool's name (`TOOL_KIND`)
+    and an odd name's hash (`ODD_TOOL_KIND`) become the tool's handle (`tool_handle`). Free text passes the exact token replacement of `_scrubber`. A line or section
     the full tier holds alone keeps its claim and loses its words, so the excerpts, attacks, reproduce block, image
     digests, scope entries, resolved addresses, OSINT names and section 10 are not in the model this returns.
     """
@@ -1883,16 +2381,38 @@ def sanitize(model: Model, engagement: str) -> Model:
     if engagement != model.engagement:
         raise ReportError(f"the model is for engagement {model.engagement!r}, not {engagement!r}")
     handles = _Handles(engagement)
-    scrub = _scrubber(model, handles)
-    titles = dict(model.titles)
+    built = _token_table(model, handles)
+    scrub = _scrubber(model, handles, built)
+    titles = {title: (how, value) for title, how, value in model.titles}
+    public = {p.text: handles.of("path", p.text) for p in model.hidden if p.kind == PUBLIC_HASH_KIND and p.text}
+
+    def tool_handle(text: str) -> str:
+        # One rule for a tool's name or an odd name's hash wherever it prints, its line, its title and free text alike:
+        # a finding id's shape takes its keyed id, as the scrubber gives one in free text; else the token table's handle,
+        # which is the target host's or address's handle when the name is one of those, since those pairs come first,
+        # and otherwise the tool's own `P-` handle (`_tool_pairs`).
+        if ANY_FINDING_ID.fullmatch(text):
+            return handles.finding(text)
+        return built[0].get(_fold(text)) or handles.of("path", text)
 
     def clean(part: Part) -> Part:
+        if isinstance(part, Value) and part.kind == "hash" and part.text in public:
+            # A SHA-256 of guessable public text prints as its keyed handle.
+            return Value(public[part.text], "path")
         if not isinstance(part, Value) or part.kind in KEPT_KINDS or not part.text:
             return part
         if part.kind == TITLE:
-            # The catalog's name or the rule id (option (ii)), then scrubbed as any text is, so a word of it that is
-            # also a learned value, such as a parameter named web, still becomes its handle.
-            return Value(_shapes(scrub(_title(part.text, titles.get(part.text, ""))), handles.host), part.kind)
+            # Knight's own ai or mcp title rebuilt from its template with the name's replacement in the name's place;
+            # any other, the catalog's name, the rule id or the fixed line (option (ii)), scrubbed as any text is, so a
+            # word of it that is also a learned value, such as a parameter named web, still becomes its handle.
+            how, value = titles.get(part.text, ("fixed", ANY_TITLE_WITHHELD))
+            if how == "mcp":
+                return Value(findings.mcp_title(tool_handle(value)), part.kind)
+            if how == "ai":
+                return Value(findings.ai_title(_shapes(scrub(value), handles.host)), part.kind)
+            if how == "fixed":
+                return Value(value, part.kind)
+            return Value(_shapes(scrub(value), handles.host), part.kind)
         if FINDING_ID.fullmatch(part.text):
             return Value(handles.finding(part.text), part.kind)
         if _own(part.text):
@@ -1907,6 +2427,19 @@ def sanitize(model: Model, engagement: str) -> Model:
             return Value(REASON_WITHHELD, part.kind)
         return Value(_shapes(scrub(part.text), handles.host), part.kind)
 
+    def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
+        # An MCP tool's name is the server's text, and an odd name's hash an unkeyed stand-in for it: each is shown by
+        # the tool's handle (`tool_handle`), and the full tier's words before an odd name's hash become "tool ".
+        out: list[Part] = []
+        for p in parts:
+            if isinstance(p, Value) and p.kind in (TOOL_KIND, ODD_TOOL_KIND) and p.text:
+                if p.kind == ODD_TOOL_KIND and out and out[-1] == ODD_TOOL_WORDS:
+                    out[-1] = "tool "
+                out.append(Value(tool_handle(p.text), "path"))
+            else:
+                out.append(clean(p))
+        return tuple(out)
+
     sections = []
     for sec in model.sections:
         lines = []
@@ -1916,10 +2449,11 @@ def sanitize(model: Model, engagement: str) -> Model:
             elif line.style == "prose":
                 lines.append(Line(line.style, (scrub(str(line.parts[0])),), line.claim))
             else:
-                lines.append(Line(line.style, tuple(clean(p) for p in line.parts), line.claim))
+                lines.append(Line(line.style, cleaned(line.parts), line.claim))
         sections.append(Section(sec.number, sec.title, tuple(lines), sec.full_only))
     return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True,
-                 catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256, renderer=model.renderer)
+                 catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256, renderer=model.renderer,
+                 hash_handles=tuple(public.items()))
 
 
 # --- rendering --------------------------------------------------------------------
@@ -1936,10 +2470,11 @@ def _prose_block(text: str) -> list[str]:
     return [f"{fence}tester-prose", *body, fence]
 
 
-def _index_cells(claim: Claim) -> list[str]:
+def _index_cells(claim: Claim, handled: dict[str, str] | None = None) -> list[str]:
     seqs = markdown_text(", ".join(str(s) for s, _h in claim.entries)) if claim.entries else markdown_text("none")
     hashes = markdown_text(", ").join(markdown_cell(h) for _s, h in claim.entries) if claim.entries else markdown_text("none")
-    shas = markdown_text(", ").join(markdown_cell(h) for h in claim.sha256) if claim.sha256 else markdown_text("none")
+    shown = [(handled or {}).get(h, h) for h in claim.sha256]
+    shas = markdown_text(", ").join(markdown_cell(h) for h in shown) if shown else markdown_text("none")
     return [markdown_cell(claim.kind), seqs, hashes, shas]
 
 
@@ -2010,7 +2545,7 @@ def render(model: Model, tier: str) -> bytes:
             "|---|---|---|---|---|"]
     for claim, cid in ids.items():
         if claim in cited:
-            out.append("| " + " | ".join([cid, *_index_cells(claim)]) + " |")
+            out.append("| " + " | ".join([cid, *_index_cells(claim, dict(model.hash_handles))]) + " |")
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
@@ -2531,14 +3066,21 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
 def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], first: int, body_end: int, raw_ids: set[str]) -> list[str]:
     """Rule 7, sanitized tier only: no line holds a loot handle, a raw finding id or a link to a host that is not a
     handle, and no value a target wrote and no tester prose holds a host, address, path or parameter name of the full
-    model, or excerpt text. It searches only what sanitize replaces: a value of a kind sanitize keeps (`KEPT_KINDS`) and
-    the scheme and port of a URL it rebuilt are not searched."""
+    model, an MCP tool name of the full model, or excerpt text. It searches only what sanitize replaces: a value of a
+    kind sanitize keeps (`KEPT_KINDS`) and the scheme and port of a URL it rebuilt are not searched. A kept value that
+    is a tool's name too is one of Knight's own names, such as a tool a server named mcp-scan."""
     problems: list[str] = []
     try:
-        _table, tokens = _token_table(model, _Handles(engagement))
+        _table, tokens = _token_table(model, _Handles(engagement), tools=False)
     except TableTooLarge as exc:
         problems.append(str(exc))
         tokens = None
+    named = [_bounded(t) for t in sorted(_tool_names(model), key=lambda t: (-len(t), t)) if re.search(r"[A-Za-z0-9]", t)]
+    tools = re.compile("|".join(named), re.I) if named else None
+    # The SHA-256 of each tool name and each odd name's hash: an unkeyed stand-in for a name, which `_own` would excuse as
+    # Knight's hash, so this check reads every span whole.
+    digests = sorted({_tool_sha256(n) for n in _tool_names(model)} | {p.text for p in model.hidden if p.kind in (ODD_TOOL_KIND, PUBLIC_HASH_KIND) and p.text})
+    hashed = re.compile("(?<![0-9a-fA-F])(?:" + "|".join(map(re.escape, digests)) + ")(?![0-9a-fA-F])", re.I) if digests else None
     kept = _kept(model)
     # The excerpts and attacks of every finding, in every state: the same list the token table learns them from.
     shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
@@ -2555,6 +3097,10 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         held = [line] if marks[i] == PROSE else _split(line)[0]
         if tokens is not None and any(t not in kept and not _own(t) and tokens.search(_unkept(t)) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
+        if tools is not None and any(t not in kept and not _own(t) and tools.search(_unkept(_untitled(t))) for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier holds an MCP tool's name the full tier holds")
+        if hashed is not None and any(hashed.search(t) for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier holds the SHA-256 of an MCP tool's name or of guessable public text the full tier holds")
         if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(_unkept(t)) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
@@ -2570,6 +3116,23 @@ def _kept(model: Model) -> set[str]:
 def _kept_in(sections: Iterable[Section]) -> set[str]:
     return {p.text for sec in sections if not sec.full_only for line in sec.lines if not line.full_only
             for p in line.parts if isinstance(p, Value) and p.kind in KEPT_KINDS}
+
+
+# The fixed words of the title Knight writes for an mcp finding, around the tool's place: sanitize prints them as written,
+# with the tool's handle in that place, so rule 7's tool check leaves them out of what it searches (`_untitled`).
+MCP_TITLE_WORDS = tuple(findings.MCP_TITLE.split("{tool}"))
+
+
+def _untitled(text: str) -> str:
+    """`text` with one copy of each of Knight's fixed title lines (`FIXED_TITLES`) and of each fixed word group of
+    Knight's mcp title taken out, so a tool named like one of their words, such as "tool", "name" or "finding", is not
+    found in Knight's own words. A name holds no space, so a name put in the tool's place is still found."""
+    for line in FIXED_TITLES:
+        text = text.replace(line, " ", 1)
+    for words in MCP_TITLE_WORDS:
+        if words.strip():
+            text = text.replace(words, " ", 1)
+    return text
 
 
 def _unkept(text: str) -> str:

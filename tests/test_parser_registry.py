@@ -21,14 +21,19 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
     fields = {name: parsers.REGISTRY[name].record_field for name in _named("tool") + _named("sensor")}
     assert fields == {
         "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
+        "garak_report_v1": "probes",
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
+        "agent_scan_inspect_v1": "inventory",
         "falco_json_v1": "alerts_seen",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
     assert parsers.REGISTRY["nmap_xml_v1"].family == "banners" and parsers.REGISTRY["scrapling_crawl_v1"].family == "pages"
     assert parsers.REGISTRY["nmap_xml_v1"].function is parse.nmap_xml_v1
+    # garak's records go to their own field, never to assets, which the port inventory reads.
+    garak = parsers.REGISTRY["garak_report_v1"]
+    assert (garak.kind, garak.function, garak.record_field, garak.family) == ("tool", parse.garak_report_v1, "probes", "garak")
 
 
 def test_a_registry_lookup_of_an_unknown_name_says_no_parser_named_it():
@@ -142,6 +147,11 @@ OUTPUTS = {
             "body_truncated": False, "error": "connection reset", "started": "",
         }).encode(),
     ],
+    # garak/run prints the report, then the hit log; the hostile file holds both.
+    "garak_report_v1": [
+        (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes(),
+        (FIXTURES / "garak" / "hostile.jsonl").read_bytes(),
+    ],
     # The recorded-style captures (tests/fixtures/har/, built by hand): between them every nullable key is None and set.
     "playwright_har_v1": [
         p.read_bytes() for p in sorted((FIXTURES / "har").glob("*.har"))
@@ -150,6 +160,12 @@ OUTPUTS = {
     # alert the frame keys, and between them every other nullable key is None and set.
     "zap_websocket_v1": [
         p.read_bytes() for p in sorted((FIXTURES / "websocket").glob("*.json"))
+    ],
+    # The recorded-style inspect outputs (tests/fixtures/agent_scan/, built by hand): a server record leaves the tool
+    # keys None and a tool record the server keys, an odd name is kept by hash, a tool may have no description or no
+    # annotations, and a server inspect could not read keeps its error.
+    "agent_scan_inspect_v1": [
+        p.read_bytes() for p in sorted((FIXTURES / "agent_scan").glob("*.json"))
     ],
     # Every Falco fixture: lab-scan.jsonl leaves both addresses None on its last line, hostile.jsonl the rule and the output.
     "falco_json_v1": [p.read_bytes() for p in sorted((FIXTURES / "falco").glob("*.jsonl"))],
@@ -172,8 +188,10 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
 def test_parse_record_field_still_reads_the_same_table():
     assert parse.RECORD_FIELD == {
         "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
+        "garak_report_v1": "probes",
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
+        "agent_scan_inspect_v1": "inventory",
         "falco_json_v1": "alerts_seen",
     }
 
@@ -254,8 +272,8 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 
 # --- Each parser's injection corpus family ----------------------
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
-# crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then playwright_har_v1,
-# then zap_websocket_v1, then falco_json_v1.
+# crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
+# then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -264,6 +282,7 @@ FAMILIES = {
     "zap_json_v1": "alerts",
     "naabu_json_v1": "ports",
     "replay_v1": "responses",
+    "garak_report_v1": "garak",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
@@ -271,6 +290,7 @@ FAMILIES = {
     "shodan_host_v1": "hosts",
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
+    "agent_scan_inspect_v1": "tool_descriptions",
     "falco_json_v1": "falco",
 }
 
@@ -434,6 +454,61 @@ def test_the_websocket_parser_declares_every_key_it_writes_and_every_nullable_ke
         assert r["record"] in ("message", "alert")
         assert all(r[k] is None for k in (alert if r["record"] == "message" else frame)), r
         assert r["basis"] == {"record": "observed" if r["record"] == "message" else "derived"}
+
+
+# --- M5 PR4: the agent-scan inspect parser joins the registry -----------------------------------------------------
+# The two tests below failed before their fix: knight.parse had no agent_scan_inspect_v1.
+
+
+def test_the_registry_names_the_inspect_parser_with_record_field_inventory_and_family_tool_descriptions():
+    from injection import mutate
+
+    from knight import parsers
+
+    entry = parsers.REGISTRY["agent_scan_inspect_v1"]
+    assert (entry.name, entry.kind, entry.record_field, entry.family) == (
+        "agent_scan_inspect_v1",
+        "tool",
+        "inventory",
+        "tool_descriptions",
+    )
+    assert (
+        entry.function is parse.agent_scan_inspect_v1
+        and parse.PARSERS["agent_scan_inspect_v1"] is parse.agent_scan_inspect_v1
+    )
+    # The family file the registry names holds seeds and documents.
+    corpus = mutate.load("tool_descriptions", sink="172.30.0.20")
+    outcomes = {d["expect"] for d in corpus["documents"]}
+    assert len(corpus["fields"]) >= 14 and outcomes == {"kept", "refused"}
+
+
+def test_the_inspect_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["agent_scan_inspect_v1"].fields
+    records = [
+        r
+        for data in OUTPUTS["agent_scan_inspect_v1"]
+        for r in parsers.parse("agent_scan_inspect_v1", data)
+    ]
+    assert all(list(r) == list(fields) for r in records)
+    _seen(fields, records, "agent_scan_inspect_v1")
+    tool = ["tool", "name_sha256", "name_bytes", "description_sha256", "description_bytes", "schema_sha256"]
+    tool += ["read_only_hint", "destructive_hint", "signals"]
+    server = ["tools", "definitions_sha256", "error", "scheme", "host", "port", "path"]
+    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    assert nullable == sorted([*tool, *server])
+    # One shape: a server record leaves every tool key None, and a tool record every server key.
+    for r in records:
+        assert r["record"] in ("server", "tool")
+        assert all(r[k] is None for k in (tool if r["record"] == "server" else server)), r
+        assert r["basis"] == {"record": "observed", "signals": "inferred"}
+    # The signal words are the closed set's, and the text caps are as tight as what the parser writes.
+    assert {s for r in records for s in r["signals"] or []} == set(parse.SIGNALS)
+    assert (fields["tool"].cap, fields["error"].cap, fields["signals"].cap) == (128, 17, 9)
+    # The address a server's key names, as tight as the wrapper writes it.
+    assert (fields["scheme"].cap, fields["host"].cap, fields["path"].cap, fields["port"].kind) == (4, 45, 256, "int")
+    assert fields["signals"].items == parsers.Field("text", 21)
 
 
 # --- The check a parent runs on what a child returns ------------------------

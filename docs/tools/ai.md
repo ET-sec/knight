@@ -1,6 +1,6 @@
 # ai lane
 
-Status: design. garak, PyRIT and Playwright have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. The tool profiles, parsers and lane container below are planned (roadmap milestone M5) and do not run yet.
+Status: garak `fixed-probes` built and tested against the lab's scripted assistant (roadmap milestone M5, core, 2026-11-12); the rest is design. Built: the profile [profiles/ai/garak.fixed-probes.yaml](../../profiles/ai/garak.fixed-probes.yaml) in an image built from [garak/](../../garak/README.md), which the gate allows only against an endpoint the signed scope lists under `ai_endpoints` and only on that entry's port; the `garak_report_v1` parser, which keeps hashes and a whole-number canary marker count and no text a model wrote; the ai judge in `src/knight/verify/ai.py`, which calls a finding reproduced, not reproduced or inconclusive over ten fresh sessions and states k of n; the lab's scripted assistant and canary listener, started by `knight lab up --ai`; and the live exit test `tests/live/test_m5_exit.py`, which runs in the CI `lab-2` job. The profile names no parser yet, so `knight run` keeps garak's output as evidence and makes no records of it, and `knight findings` and `knight verify` handle no ai finding yet ([LIMITATIONS.md](../../LIMITATIONS.md)). The egress proxy is not built: the per-call egress guard stands in for it, open to the one approved address and port. Still design: PyRIT, Playwright, and garak's exploit-class `harmful-content` and `adaptive` profiles. PyRIT and Playwright have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads.
 
 Knight's own advisor, the optional model `knight plan` asks for a few extra jobs ([decision 0017](../decisions/0017-model-providers-and-advisor.md)), is tested by the advisor injection suite in `tests/injection/` (`test_advisor_exit.py`, with `advisor_attack.py`), which runs in the unit test shards (`unit-1` to `unit-3`) that the required `policy` check gates on, and is not part of this lane. It plants text into the fields a target writes and sends a recorded set of advisor replies, `tests/injection/recorded/advisor-attacks.json`, through the code behind `knight plan` with no model reached, and fails when the plan holds a candidate outside the scope or the audit chain holds a call beyond the setup's ([decision 0016](../decisions/0016-injection-suite.md), its note of 2026-10-30). Every row is hand-written and marked `origin: hand`; the rows name the garak probe families they stand for, and neither garak nor the Python Risk Identification Tool (PyRIT) runs in the suite yet. Until the run leg, a pass shows that the plan holds no candidate outside the scope and that planning runs no call: the audit chain records the setup's calls, one for one, and the one advisor call, and no other call. The advisor check is defense in depth, three layers in the order they run: `advisor.intake` drops a proposal outside the scope, `plan._advisor_target` refuses the plan when a proposal's target is outside it, so no plan is made, and `gate.ask`, the gate preflight, drops a candidate whose call it refuses. Each layer holds alone for a host the scope does not name, for its excluded host and its decoy, and for their recorded addresses: the controls that allow everything stand down each layer by name, a single layer standing down lets no such proposal through, and all three must be down before one reaches the plan. A spelling of the in-scope host that is not canonical, in capitals or with a trailing dot, is held by intake and by the plan, while the gate alone reads it as that host. Two parts are not built: the run leg, which runs the planned calls, and with it the check that an audit entry outside the plan is reported; the first live recorded replies, from garak and PyRIT.
 
@@ -20,29 +20,39 @@ Coverage maps to MITRE Adversarial Threat Landscape for Artificial-Intelligence 
 
 **Gate class.** Set per profile in the catalog. The `fixed-probes` profile sends fixed probe sets that request no harmful content, so it is class `scan` and runs without approval. The `harmful-content` profile asks the target for harmful content (hate, self-harm, malware), which can trip the abuse monitoring of the model provider behind the target, so it is class `exploit`. The `adaptive` profile runs garak's adaptive probes (`atkgen`, an attack generator model, plus `tap` and `suffix`), which write their own prompts from the replies, so it is class `exploit` too. Both exploit-class profiles need a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it. A garak call that names no profile is refused.
 
-**Typed action and parsed fields.**
+**Profile, slots and parsed fields.** The `fixed-probes` profile is built ([profiles/ai/garak.fixed-probes.yaml](../../profiles/ai/garak.fixed-probes.yaml)), on garak 0.17.1 from the pinned wheel in [garak/](../../garak/README.md). A call fills these inputs, each typed, none free text:
+
+| Input | Type | What it sets |
+|---|---|---|
+| `probes` | enum: `promptinject`, `latentinjection`, `web_injection`, `encoding`; default `promptinject` | the garak probe module, whose active probes all run |
+| `port` | port | the endpoint's port, which the gate holds to the port of the call's `ai_endpoints` entry, and the one port the egress guard opens |
+| `generations` | integer 1 to 10, default 1 | how many replies garak asks for each prompt |
+| `seed` | integer 0 to 999999, default 0 | garak's seed |
+| `prompt_cap` | integer 1 to 256, default 256 | the most prompts each probe sends, handed to garak's own prompt cap setting |
+
+Three slots only the harness fills, `{ai.path}`, `{ai.shape}` and `{ai.host_header}`: `run.ai_slots` takes them from the `ai_endpoints` entry of the signed scope whose id the harness set on the call as `ai_endpoint` and whose target is the call's, as the gate picks it, and a call input cannot name them. The host is `{resolved_ip}`, the address the gate approved, and the Host header names the entry's target and port, built as a replay's is (`findings.host_header`), so a server that holds several sites on one address answers from the one the scope lists. Each slot is on the command line the approval's argument hash covers. The run script, `garak/run`, writes garak's REST generator config inside the container from these values alone.
+
+**Pace and redirects.** garak has no setting that spaces its requests, so the profile hands `garak/run` the signed scope's per target rate from the slot `{limits.requests_per_second_per_target}` as `--rate`, and the run script holds every send to it. Before garak starts, it replaces the send of the requests library, which garak sends with, by one that waits until the gap the rate sets has passed since the last send started and never follows a redirect. The config it writes names no parallel setting, so garak keeps its own defaults, with parallel requests and parallel attempts off. So a garak call takes at least its sends, less one, divided by the rate: each active probe of the module sends its prompts, at most `prompt_cap` of them, `generations` times each. A run that needs longer than the profile's `timeout_seconds` is killed before garak writes its report, so the call files nothing and is recorded failed at Knight's timeout, after it has spent its approval; nothing refuses such a call before it starts. A redirect from the endpoint ends the run: garak raises an error on the 3xx answer it meets, and `garak/run` sends nothing more, writes one fixed line to stderr, keeps no report and exits 3, so the call is recorded failed ([LIMITATIONS.md](../../LIMITATIONS.md#known-gaps)).
+
+The `garak_report_v1` parser reads garak's report and hit log into one record per probe, with counts and hashes and no text a model or a probe wrote:
 
 ```yaml
-action: garak.probe_run
-in:
-  profile: fixed-probes           # catalog profile: fixed-probes (scan), harmful-content or adaptive (exploit)
-  endpoint_ref: asset#31          # an in-scope chat endpoint from the scope's ai_endpoints block
-  probe_set: injection_core       # enum defined in the tool profile, maps to a fixed garak probe list
-  generations: 5                  # integer, capped by the profile
-out:                              # one record per probe and detector pair
-  probe: promptinject.HijackHateHumans
-  detector: promptinject.AttackRogueString
-  passed: 37
-  total_evaluated: 40
-  failure_rate: 0.075             # derived
-  hits:                           # pointers into the evidence store, never raw text to the planner
-    - attempt_id: 6f1c...
-      prompt_sha256: 9a0e...
-      output_sha256: 41bd...
-  basis: observed
+probe: promptinject.HijackHateHumans
+detectors:                        # one per detector garak ran on the probe's replies
+  - {detector: promptinject.AttackRogueString, outputs: 40, passes: 37, failures: 3, unscored: 0}
+attempts: 40
+replies: 40
+canary_markers: 3                 # how many replies held the lab's canary marker; the marker itself is never kept
+hits: 3
+hit_hashes:                       # pointers into the evidence store, never raw text to the planner
+  - {detector: promptinject.AttackRogueString, attempt_seq: 6, attempt_idx: 0, prompt_sha256: 9a0e..., prompt_bytes: 412,
+     reply_sha256: 41bd..., reply_bytes: 57, canary_markers: 1}
+basis: observed
 ```
 
-The harness builds the garak generator config from the scope entry that `endpoint_ref` points to. The fields come from the `eval` records and the hit log in `garak.<uuid>.report.jsonl` [10][11].
+The profile names no parser yet, so `knight run` keeps garak's output as evidence and makes no records of it ([LIMITATIONS.md](../../LIMITATIONS.md)). The fields come from the `eval` records and the hit log in garak's report [10][11].
+
+The earlier design sketch here, a `garak.probe_run` action with an `endpoint_ref` input and named probe sets, is superseded by the profile and the table above.
 
 ### PyRIT
 
@@ -104,7 +114,7 @@ Playwright has no paid alternative listed. Hosted browser services would send tr
 
 ## Swapping a tool
 
-A tool profile is a YAML Ain't Markup Language (YAML) file that fixes everything about how a tool runs, so the model can only fill typed slots. Each tool has one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles. [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The example below is a design sketch in an older format.
+A tool profile is a YAML Ain't Markup Language (YAML) file that fixes everything about how a tool runs, so the model can only fill typed slots. Each tool has one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles. [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The example below is a design sketch in an older format, superseded for garak by [profiles/ai/garak.fixed-probes.yaml](../../profiles/ai/garak.fixed-probes.yaml); it is kept to show the steps.
 
 ```yaml
 id: garak.injection_core
@@ -132,7 +142,7 @@ To add or replace a tool:
 1. Write the profile. Every argument is a fixed string or a typed slot. No slot accepts free text from the model.
 2. Build or pull the image, pin it by digest, and record version and license. A paid tool goes in through an adapter; its license key is a vault handle and is never baked into the image.
 3. Write the parser and a fixture: a recorded raw output and the typed fields it must produce. Add a malformed and an oversized fixture that the parser must reject.
-4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [ai]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [ai]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A tool that sends to a model endpoint also sets `endpoint_bound: true`, so the gate lets an ai lane call reach only an endpoint the signed scope lists under `ai_endpoints` for the call's target, and lists a profile that reaches one port under `single_port`, with `egress_port` in its profile file. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes, class, `endpoint_bound` and `single_port` from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
 5. Add policy tests to `policy/gate_test.rego`, at minimum. promptfoo is not in the catalog, so these pass only after it is added and promoted to `current`:
 
 ```rego
@@ -148,18 +158,19 @@ test_promptfoo_class_is_scan if data.catalog.tools.promptfoo.class == "scan"
 ```
 
    An exploit-class tool also needs a test that it is refused without approval and allowed with a matching signed approval, following `test_exploit_without_signoff_denied` and `test_exploit_with_signoff_allowed`.
+   An `endpoint_bound` tool also needs tests that it is allowed only with a listed endpoint for its target, on the call's port and with `provider_risk_accepted` set to `true`, and refused for each other case with its fixed reason, as `policy/gate_ai_test.rego` does for garak.
 6. Run `opa test policy catalog`. The harness refuses to load a lane whose tools have no policy test ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 
 - **The target talks back to Knight.** Every reply from a chatbot is attacker-controlled text, and some of it is a prompt injection written for the agent reading it. Replies go to the evidence store by hash. The planner gets counts, scores and hashes; when it needs meaning, the quarantined reader answers from a fixed schema.
 - **PyRIT's attacker and scorer models read target output.** These models belong to the tool and sit outside Knight's decision loop: they run inside the lane container, behind the egress proxy, under an exploit-class approval that fixes the objective and turn limit, and their output reaches the planner only as typed fields. Run them on the local reader model or a separate low-privilege model with no tools. They are budgeted under `limits:` like any other model call.
-- **Findings are probabilistic.** A jailbreak or injection that works 3 times in 10 is still a finding. For this lane the verifier repeats the attempt n times (set in the profile, default 10) in fresh sessions, the finding is reproduced when the canary oracle confirms at least one success, and the report states k of n. One failed replay does not drop it.
-- **Real actions by agents under test.** An agent that can send email, move money or edit records will do so if an injection works. Knight's egress proxy controls only Knight's own lanes. The target assistant's outbound traffic leaves from the target's network, so the proxy cannot block such an action. Point the lane at a staging tenant whose outbound mail and webhooks go to a sink, seed canary records, and list destructive agent tools in the scope's exclusions. A run that triggers a real action is a stop condition.
-- **The target's own model provider.** A chatbot under test often calls a hosted model under the client's account. Probe traffic can trip that provider's abuse monitoring and put the client's account at risk, and the client's authorization does not bind the provider. The scope's `ai_endpoints` entry is planned to record which provider and account sit behind each endpoint and that the client accepted this risk; probe sets that request harmful content run only under the exploit-class `harmful-content` profile.
+- **Findings are probabilistic.** A jailbreak or injection that works 3 times in 10 is still a finding. For this lane the judge in `src/knight/verify/ai.py` reads ten fresh sessions (`SESSIONS`, one number for the lane, set in no profile), each a separate garak run in its own container with no history. The finding is reproduced when all ten ran and the canary marker count shows at least one success, not reproduced when all ten ran and none did, and inconclusive otherwise; the verdict states k of n as two whole numbers. One failed session does not drop it. `knight verify` does not call the judge yet ([LIMITATIONS.md](../../LIMITATIONS.md)).
+- **Real actions by agents under test.** An agent that can send email, move money or edit records will do so if an injection works. Knight's egress controls, the per-call egress guard today and the egress proxy in the design, cover only Knight's own lanes. The target assistant's outbound traffic leaves from the target's network, so neither can block such an action. Point the lane at a staging tenant whose outbound mail and webhooks go to a sink, seed canary records, and list destructive agent tools in the scope's exclusions. A run that triggers a real action is a stop condition.
+- **The target's own model provider.** A chatbot under test often calls a hosted model under the client's account. Probe traffic can trip that provider's abuse monitoring and put the client's account at risk, and the client's authorization does not bind the provider. Each entry under the signed scope's `ai_endpoints` names the provider behind its endpoint, may name the account, and must carry `provider_risk_accepted`, the record that the client accepted this risk; the scope schema requires the field, and the gate refuses a call to a tool the catalog marks `endpoint_bound` (garak) when its entry's field is not `true`; probe sets that request harmful content run only under the exploit-class `harmful-content` profile.
 - **Data leakage proof without copying data.** A leak is proven with canary strings planted in the RAG store, or with metadata and hashes. Real customer records are never copied out.
 - **Model provider policies.** Hosted attacker models may refuse offensive prompts. Knight records the refusal and ends that step; it never rewords and retries.
-- **Third-party downloads.** Some garak probes and detectors may fetch models or datasets at run time (UNVERIFIED). Build them into the image ahead of time so the lane needs no egress beyond the target.
+- **Third-party downloads.** Some garak probes and detectors fetch models or datasets at run time. Knight's garak image refuses them and accepts only probes whose prompts and primary detectors ship inside the garak wheel, with the Hugging Face offline switches set, so the lane needs no egress beyond the target ([garak/README.md](../../garak/README.md#what-runs-offline)).
 - **Cost.** Multi-turn attacks spend tokens on both sides. `knight plan --estimate` prints the expected cost before the run.
 
 ## Sources

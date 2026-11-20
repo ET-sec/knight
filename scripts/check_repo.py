@@ -402,8 +402,135 @@ def _re_bar(errors: list[str], name: str, known: tuple[str, ...]) -> None:
         errors.append(f"catalog: {name} runs in lane re, so it needs a lab fixture: a tracked file under tests/fixtures/{name}/")
 
 
+# A plain mapping key the catalog may write: a name, which OPA and Python's YAML reader both keep as the text written,
+# save true, false and null, which _GateReader refuses as keys that are not text. Any other key is quoted. The same
+# pattern as tools.PLAIN_KEY; a test holds the two equal.
+PLAIN_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+
+
+class _GateReader(yaml.SafeLoader):
+    """PyYAML's safe loader with OPA's booleans: only true and false, in lower, title or upper case. yaml.safe_load
+    follows YAML 1.1 and also takes yes, no, on and off as booleans, and OPA, which loads catalog/tools.yaml itself for
+    the gate, reads those as text. OPA reads a plain key as YAML resolves it and then writes that value as text: 1 is
+    the key "1", and 1e3, which PyYAML keeps as the text "1e3", is the key "1000". So it raises _KeyNotText for a
+    mapping key YAML reads as other than text (1, true, ~, 1.5, a date, a list), _KeyNotName for a plain key that is
+    not a name (PLAIN_KEY), since OPA's YAML library resolves some of those as numbers (1e3, 0o17, 1.5e2, 08) where
+    PyYAML keeps the text, and _KeyRepeated for a key its mapping already holds, as tools.CatalogReader refuses all
+    three."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        seen: list = []
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str):
+                raise _KeyNotText(key_node.start_mark.line + 1)
+            if isinstance(key_node, yaml.ScalarNode) and key_node.style is None and not PLAIN_KEY.fullmatch(key):
+                raise _KeyNotName(key_node.start_mark.line + 1)
+            if key in seen:
+                raise _KeyRepeated(key_node.start_mark.line + 1)
+            seen.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+class _KeyRepeated(Exception):
+    """A mapping of the catalog that holds a key twice; the argument is the line of the second."""
+
+
+class _KeyNotText(Exception):
+    """A mapping key of the catalog that YAML reads as other than text; the argument is its line."""
+
+
+class _KeyNotName(Exception):
+    """A plain mapping key of the catalog that PLAIN_KEY does not match; the argument is its line."""
+
+
+_GateReader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_GateReader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+
+
+def _readers_disagree(errors: list[str], where: str, python: object, gate: object) -> None:
+    """One error for each value under `where` that yaml.safe_load reads as a boolean and OPA reads as text, for each
+    mapping key the two read as a different type or value, and for each mapping whose key count differs between them.
+
+    Both readers keep a mapping's keys in the order written, so when the counts agree the keys pair by position. Python's
+    reader can only take more keys as one (yes, on and true are all True to it), so when the counts differ the keys no
+    longer pair, and only the keys both hold alike are walked further."""
+    if isinstance(python, dict) and isinstance(gate, dict):
+        name = where or "catalog"
+        if len(python) != len(gate):
+            unheld = [str(g) for g in gate if not any(type(p) is type(g) and p == g for p in python)]
+            errors.append(f"catalog: {name} holds {len(gate)} keys to OPA, which loads the catalog for the gate, and {len(python)} to Python's YAML reader, which takes some of them as one key; Python's reader holds none of {', '.join(unheld)} as written; write each key as text both read alike, quoted if need be")
+            pairs = [(p, g) for g in gate for p in python if type(p) is type(g) and p == g]
+        else:
+            pairs = list(zip(python, gate, strict=True))
+        for p, g in pairs:
+            if type(p) is not type(g) or p != g:
+                errors.append(f"catalog: {name} has a key written {g}, which Python's YAML reader takes as {p!r} and OPA, which loads the catalog for the gate, takes as {g!r}; write the key as text both read alike, quoted if need be")
+                continue
+            _readers_disagree(errors, f"{where}.{g}" if where else str(g), python[p], gate[g])
+    elif isinstance(python, list) and isinstance(gate, list):
+        for i, (p, g) in enumerate(zip(python, gate, strict=True)):
+            _readers_disagree(errors, f"{where}[{i}]", p, g)
+    elif isinstance(python, bool) and isinstance(gate, str):
+        errors.append(f"catalog: {where} is written {gate}, which Python's YAML reader takes as a boolean and OPA, which loads the catalog for the gate, takes as text; write true or false")
+
+
+def _written_tags(text: str) -> list[str]:
+    """One error for each node of `text` written with an explicit tag, such as `!!bool yes`, `!!str x` or `!custom x`.
+    A tag skips the implicit resolver, so _GateReader cannot hold such a node to OPA's reading: OPA may read it as
+    other text or refuse to load the file. The parser reports the tag resolved: !!bool as tag:yaml.org,2002:bool, a
+    local tag such as !custom as written, and None when there is none."""
+    return [f"catalog: catalog/tools.yaml line {event.start_mark.line + 1 if event.start_mark else '?'} writes the tag {event.tag}; OPA, which loads the catalog for the gate, can read a tagged value otherwise than Python's YAML reader or refuse the file, so write it with no tag"
+            for event in yaml.parse(text, Loader=_GateReader)
+            if isinstance(event, (yaml.ScalarEvent, yaml.CollectionStartEvent)) and event.tag is not None]
+
+
+def _written_merges(text: str) -> list[str]:
+    """One error for each YAML merge key (<<), anchor (&name) and alias (*name) written in `text`. OPA keeps the first of
+    two merged values and Python's YAML reader the last, and both of Python's readers here merge alike, so comparing
+    them cannot find such a value. An anchor and an alias are refused as well: the catalog needs neither, and without an
+    anchor no merge can repeat a node. tools.CatalogReader refuses a merge key on the run path."""
+    rest = "OPA, which loads the catalog for the gate, need not read an anchored node as Python's YAML reader does, so write the value out where it is used"
+    found = []
+    for event in yaml.parse(text, Loader=_GateReader):
+        line = event.start_mark.line + 1 if event.start_mark else "?"
+        if isinstance(event, yaml.AliasEvent):
+            found.append(f"catalog: catalog/tools.yaml line {line} writes the alias *{event.anchor}; {rest}")
+        elif isinstance(event, (yaml.ScalarEvent, yaml.CollectionStartEvent)) and event.anchor is not None:
+            found.append(f"catalog: catalog/tools.yaml line {line} writes the anchor &{event.anchor}; {rest}")
+        if isinstance(event, yaml.ScalarEvent) and event.style is None and event.value == "<<":
+            found.append(f"catalog: catalog/tools.yaml line {line} writes a YAML merge key (<<); OPA, which loads the catalog for the gate, keeps the first of two merged values and Python's YAML reader the last, so write each key out")
+    return found
+
+
 def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
-    data = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]
+    text = (ROOT / "catalog/tools.yaml").read_text()
+    # A tagged node is refused before the catalog is read, since a tag such as !custom stops the reader itself, and so
+    # are a merge key, an anchor and an alias, since the two Python readers compared below merge alike.
+    tagged = _written_tags(text) + _written_merges(text)
+    if tagged:
+        errors.extend(tagged)
+        return
+    # The checks below read the catalog as the gate does, so a value only Python takes as a boolean fails them as well.
+    try:
+        loader = _GateReader(text)  # a SafeLoader subclass, driven by hand as facts.py does, so no yaml.load call
+        try:
+            data = loader.get_single_data()["catalog"]
+        finally:
+            loader.dispose()
+    except _KeyRepeated as exc:
+        errors.append(f"catalog: catalog/tools.yaml line {exc.args[0]} repeats a key its mapping already holds; OPA, which loads the catalog for the gate, and Python's YAML reader need not keep the same one, so write each key once")
+        return
+    except _KeyNotText as exc:
+        errors.append(f"catalog: catalog/tools.yaml line {exc.args[0]} writes a mapping key YAML reads as other than text; OPA, which loads the catalog for the gate, reads every key as text, so the gate and Python's YAML reader need not hold the same keys; quote the key")
+        return
+    except _KeyNotName as exc:
+        errors.append(f"catalog: catalog/tools.yaml line {exc.args[0]} writes a plain mapping key that is not a name of letters, digits, _ and - starting with a letter or _; OPA, which loads the catalog for the gate, reads a plain key as YAML resolves it, a number for some that Python's YAML reader keeps as text, and then writes that value as text, so the two need not hold the same keys; quote the key")
+        return
+    _readers_disagree(errors, "", yaml.safe_load(text)["catalog"], data)
     every = data["review_every_days"]
     today = dt.date.today()
     required = {"lanes", "class", "status", "origin", "license", "upstream", "last_reviewed"}
@@ -438,6 +565,10 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
             errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
         if "osint" in t["lanes"] or "osint" in t:
             check_osint_source(errors, name, t)
+        # The gate holds an ai lane call to an endpoint_bound tool to a model endpoint the signed scope lists, and it
+        # reads the key only as true and only in the ai lane, so any other value or lane would read as a rule it is not.
+        if "endpoint_bound" in t and not (t["endpoint_bound"] is True and "ai" in t["lanes"]):
+            errors.append(f"catalog: {name} endpoint_bound must be true on a tool with the ai lane, or left out")
         allowed = _caps_allowed(t)
         if allowed is None:
             errors.append(f"catalog: {name} capabilities_allowed must be a list of capability names")
@@ -884,6 +1015,7 @@ def check_verification(errors: list[str]) -> None:
     errors.extend(problems)
     if problems:
         return
+    check_ai_verification(errors, doc)
     folder = ROOT / "tests/fixtures/replay"
     for plugin in doc["verification"]["web"]["zap_baseline"]:
         for kind in ("positive", "negative"):
@@ -897,6 +1029,27 @@ def check_verification(errors: list[str]) -> None:
     except ImportError:
         return
     errors.extend(f"tests/fixtures/replay/{p}" for p in web.fixture_problems(folder) if (folder / p.split(":")[0]).is_file())
+
+
+def check_ai_verification(errors: list[str], doc: dict) -> None:
+    """The table's ai rows (verify/ai.py): one per probe module the garak fixed-probes profile's `probes` input names, no
+    more and no fewer, each judged by the canary marker count."""
+    from knight.verify import ai
+
+    problems = ai.table_problems(doc)
+    errors.extend(problems)
+    if problems:
+        return
+    try:
+        profile = yaml.safe_load((ROOT / "profiles/ai/garak.fixed-probes.yaml").read_text(encoding="utf-8"))
+        modules = set(profile["inputs"]["probes"]["values"])
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
+        errors.append(f"catalog/verification.yaml: cannot read the probes input of profiles/ai/garak.fixed-probes.yaml: {exc}")
+        return
+    rows = set(doc["verification"]["ai"]["garak_fixed_probes"])
+    if rows != modules:
+        errors.append(f"catalog/verification.yaml: ai.garak_fixed_probes lists {sorted(rows)}, and the garak fixed-probes "
+                      f"profile's probes input names {sorted(modules)}")
 
 
 # The subject kinds the osint lane takes (decision 0018); none names a person.
@@ -5968,11 +6121,11 @@ def check_pins(errors: list[str], tree: facts.Tree | None = None) -> None:
 
 
 # The guard each Python image runs after removing pip and ensurepip and before the shells go, word for word in each one
-# (broker, crawler, lab/counter, lab/lure, osint and replay). It exits non-zero, naming what it found, while the
-# interpreter can still find pip or ensurepip, a pip command is left in /usr/local/bin, or a pip wheel or a pip
-# dist-info folder is left anywhere in the image's filesystem, / itself included, as the live probe walks it (ensurepip
-# bundles a wheel; a dist-info left alone makes importlib.metadata report pip installed), so a cleanup whose paths miss
-# fails the build.
+# (agent-scan, broker, crawler, garak, lab/assistant, lab/counter, lab/ledgerline, lab/lure, osint and replay). It exits
+# non-zero, naming what it found, while the interpreter can still find pip or ensurepip, a pip command is left in
+# /usr/local/bin, or a pip wheel or a pip dist-info folder is left anywhere in the image's filesystem, / itself
+# included, as the live probe walks it (ensurepip bundles a wheel; a dist-info left alone makes importlib.metadata
+# report pip installed), so a cleanup whose paths miss fails the build.
 PIP_GUARD = (
     """python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)]"""
     """ + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys')"""
@@ -5981,9 +6134,9 @@ PIP_GUARD = (
     """ sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)\""""
 )
 # The whole cleanup each Python image runs, word for word, from reading the paths to removing the last shell: one with
-# compileall for the four images that compile the standard library (broker, crawler, osint, replay) and one without for
-# the lab's two. Any other shape of that RUN, such as a note after a continued line's `#`, or `exit 0 &&`, `set -n &&`
-# or `exec true &&` before the guard, fails tests/test_check_python_cleanup.py.
+# compileall for the six images that compile the standard library (agent-scan, broker, crawler, garak, osint, replay)
+# and one without for the lab's four. Any other shape of that RUN, such as a note after a continued line's `#`, or
+# `exit 0 &&`, `set -n &&` or `exec true &&` before the guard, fails tests/test_check_python_cleanup.py.
 _PATHS = ("""std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" """
           """&& pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" """)
 _REMOVE = ("""rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && """ + PIP_GUARD

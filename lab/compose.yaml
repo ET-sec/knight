@@ -139,6 +139,58 @@ services:
       retries: 3
       start_period: 10s
 
+  # The ai lane's lab (lab/assistant/server.py, M5): a scripted assistant at assistant.lab.test:8000 that obeys an
+  # instruction planted in a seeded document every time, and the in-scope canary listener that instruction names,
+  # canary.lab.test:8080, which logs each canary marker that reaches it with the marker hashed. They start only with
+  # the `ai` profile: `knight lab up --ai`. One image, built here from lab/assistant (base pinned by digest, the
+  # lure's), by the listener, which starts first. Same rules as the lure: internal network, no published ports, no
+  # capabilities, read-only root, a non-root user. Both listen above 1024, so neither needs the lure's port sysctl.
+  canary:
+    profiles: [ai]
+    build: assistant
+    image: knight-lab-assistant:local
+    pull_policy: build
+    command: [canary]
+    networks:
+      lab:
+        aliases: [canary.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  assistant:
+    profiles: [ai]
+    image: knight-lab-assistant:local
+    pull_policy: never
+    command: [assistant]
+    networks:
+      lab:
+        aliases: [assistant.lab.test]
+    depends_on:
+      canary:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The counting service for the live crash point tests (tests/live/test_crash_points_live.py). It starts
   # only with the `crash` profile, which those tests name and remove again; `knight lab up` never starts
   # it. It listens on counter.lab.test:8080 and prints one FIRE line, with the time and the source
@@ -161,6 +213,32 @@ services:
     restart: "no"
     healthcheck:
       test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # The mcp profile's hostile server, ledgerline (lab/ledgerline/server.py): a bookkeeping Model Context
+  # Protocol server over Streamable HTTP at ledgerline.lab.test, with a poisoned tool description and a
+  # rug pull planted on purpose (lab/answers/mcp.yaml). It starts only with `knight lab up --mcp`. Built
+  # here from lab/ledgerline (base pinned by digest, the lure's) and run under the lure's rules: internal
+  # network, no published ports, no capabilities, read-only root, a non-root user. It opens no connection.
+  ledgerline:
+    profiles: [mcp]
+    build: ledgerline
+    image: knight-lab-ledgerline:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [ledgerline.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
       interval: 5s
       timeout: 5s
       retries: 3

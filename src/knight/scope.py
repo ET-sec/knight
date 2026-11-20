@@ -30,6 +30,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from knight import addresses, anchor, passkey
+from knight import addresses, anchor, naming, passkey
 
 SIGNATURE_SUFFIX = ".sig"
 PASSKEY_SUFFIX = ".passkey.json"
@@ -304,9 +305,17 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     approver list also needs `change_approvers`, the operator saying so on
     purpose; the pin then moves to the new list, or is dropped when the list
     is empty.
+
+    A scope with two ai_endpoints entries for one host, or an entry whose
+    target names no one host (ai_endpoint_problem), is refused before
+    anything is signed, asked or written, as verify refuses it.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
+    # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
+    duplicate = ai_endpoint_problem(doc) or mcp_server_problem(doc)
+    if duplicate is not None:
+        raise ScopeError(f"{scope_path}: {duplicate}")
     signature = _private_key(private_key_path).sign(document)
     listed = passkey.approvers(doc)
     engagement = str(doc.get("engagement"))
@@ -344,6 +353,95 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     return out
 
 
+# A host name as the gate's `hostname` rule reads one: ASCII letters, digits and hyphens in labels of 1 to 63 characters
+# joined by dots, no label starting or ending with a hyphen.
+_HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+
+
+def _endpoint_host(target: str) -> str | None:
+    """The one host an ai_endpoints target names, as naming.canonical_target spells it, or None when it names none.
+
+    None for a target that function refuses (a name that is not ASCII, an IPv6 address with a zone) and for one it reads
+    as a name that is no host name: two trailing dots, brackets, a slash, an underscore, or a last label of digits
+    alone, which an address reader may take as an address (192.0.2.010 as 192.0.2.8)."""
+    try:
+        host = naming.canonical_target(target)
+    except naming.GraphError:
+        return None
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOST_NAME.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
+            return None
+    return host
+
+
+def ai_endpoint_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's ai_endpoints entries are refused, or None when they are not: an entry whose target names no one
+    host scope matching can read (_endpoint_host), or two entries for one host.
+
+    verify refuses such a scope, and sign and knight scope sign (cli._sign_checked) refuse to sign it, so no caller
+    signs what verify would refuse. sign runs no schema check, so a list or an entry the schema refuses can reach this
+    function: an entry that is not a mapping or whose target is not text is passed over, and verify refuses it at the
+    schema check, which runs first there.
+    """
+    # One host has one model endpoint. Scope matching reads a target as naming.canonical_target
+    # spells it: a name in lower case with one trailing dot removed, and an IP address in canonical form, an IPv4-mapped
+    # IPv6 address as its IPv4 address and IPv6 compressed. So two ai_endpoints entries for one host, however each is
+    # spelled, are refused, and so is an entry whose target that reading cannot fold into one host, since two spellings
+    # of its host could not be told apart. Each reason quotes ids alone, escaped by json.dumps, and never a target.
+    hosts: dict[str, Any] = {}
+    entries = scope.get("ai_endpoints")
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
+            continue
+        host = _endpoint_host(entry["target"])
+        if host is None:
+            return (f"ai_endpoints entry {json.dumps(entry.get('id'))} has a target scope matching cannot read as one "
+                    "host: a host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
+                    "dots, with one trailing dot at most and a last label that is not all digits, or an IP address with "
+                    "no zone; write the target so and sign the scope again")
+        if host in hosts:
+            return (f"ai_endpoints entries {json.dumps(hosts[host])} and {json.dumps(entry.get('id'))} name one target as scope "
+                    "matching reads a target: a name in lower case with one trailing dot removed, and an IP address in "
+                    "canonical form, an IPv4-mapped IPv6 address as its IPv4 address and IPv6 compressed; one host has one "
+                    "model endpoint, so list one entry per target and sign the scope again")
+        hosts[host] = entry.get("id")
+    return None
+
+
+def mcp_server_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's mcp_servers entries are refused, or None when they are not: an entry whose target names no one host
+    scope matching can read (_endpoint_host), or two entries for one port of one host.
+
+    verify and sign refuse such a scope, as they refuse what ai_endpoint_problem names. An entry that is not a mapping,
+    or whose target is not text or whose port is not a whole number, is passed over: sign runs no schema check, and
+    verify refuses it at the schema check, which runs first there.
+    """
+    # One port of one host has one Model Context Protocol (MCP) server. Two entries whose targets fold to one host, as
+    # _endpoint_host folds them, on one port would each be picked by a call spelled its way, so they are refused, and so
+    # is an entry whose target that reading cannot fold. Each reason quotes ids alone, escaped by json.dumps.
+    seen: dict[tuple[str, int], Any] = {}
+    entries = scope.get("mcp_servers")
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("target"), str) or type(entry.get("port")) is not int:
+            continue
+        host = _endpoint_host(entry["target"])
+        if host is None:
+            return (f"mcp_servers entry {json.dumps(entry.get('id'))} has a target scope matching cannot read as one "
+                    "host: a host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
+                    "dots, with one trailing dot at most and a last label that is not all digits, or an IP address with "
+                    "no zone; write the target so and sign the scope again")
+        key = (host, entry["port"])
+        if key in seen:
+            return (f"mcp_servers entries {json.dumps(seen[key])} and {json.dumps(entry.get('id'))} name one target and "
+                    "port as scope matching reads a target: a name in lower case with one trailing dot removed, and an IP "
+                    "address in canonical form, an IPv4-mapped IPv6 address as its IPv4 address and IPv6 compressed; one "
+                    "port of one host has one MCP server, so list one entry per target and port and sign the scope again")
+        seen[key] = entry.get("id")
+    return None
+
+
 def verify(scope_path: Path, public_key_path: Path, read_only: bool = False) -> dict[str, Any]:
     """Return the scope with `signature_verified: true` if, and only if, its signature is valid.
 
@@ -369,6 +467,9 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False) -> 
     if problems:
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
+    duplicate = ai_endpoint_problem(scope) or mcp_server_problem(scope)
+    if duplicate is not None:
+        raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)
     auth = verified.get("authorization")
     if not isinstance(auth, dict):

@@ -1,4 +1,4 @@
-"""`knight verify`: replay each distinct request of an engagement's candidate findings in three calls of one send, and record a verdict for every finding it covers.
+"""`knight verify`: replay each distinct request of an engagement's candidate findings in three calls of one send, or take a second inventory of each MCP server, and record a verdict for every finding it covers.
 
 The steps, in order:
 
@@ -10,15 +10,19 @@ The steps, in order:
    and split them by the hook of each one's lane row (`replayable`,
    verify.web.replayable for the web lane): a finding whose row has no hook
    is skipped with `NO_HOOK`, one the hook says the table cannot judge with
-   its reason, and no chain entry records the skip. The judge, criteria
-   table and sends are web's alone (verify.web), so a replayable finding of
-   any other lane is refused by name (`NO_JUDGE`), before any call and
-   before a dry run returns, until a second lane brings its own judge.
-3. Group the replayable ones by request (scheme, port, method, path, host),
-   so one request's replay calls cover every finding seen at that request.
-   Each request gets three calls of one send, ordinals 1 to 3; they name the
-   lowest finding id of the group, and the requests are ordered by that id,
-   so the same chain gives the same calls.
+   its reason, and no chain entry records the skip. Each lane is judged
+   with its own row's verify part (findings.Verifying): its judge, criteria
+   table hash and call shape. A replayable finding whose row brings no part
+   of its own lane is refused by name (`NO_JUDGE`), before any call and
+   before a dry run returns.
+3. Group the replayable ones by lane and request (scheme, port, method,
+   path, host), so one request's calls cover every finding seen at that
+   request. A web request gets three replay calls of one send, ordinals 1 to
+   3, naming the lowest finding id of the group; an MCP server gets one more
+   mcp-scan inspect call, of the target and port the finding's location
+   names, its server set by the harness from the signed scope as for any
+   call. The groups are ordered by their lowest finding id, so the same
+   chain gives the same calls.
 4. Run the calls through dispatch.execute_many, the path `knight run
    --calls` takes, with the run's prover and scope recheck, in two passes:
    ordinal 1 of every request first, then ordinals 2 and 3 of each request
@@ -38,19 +42,23 @@ The steps, in order:
    a second one would start each of them clean. With none of those, the
    second pass runs as the rest of one batch would.
 5. Read each call's record back through the records the chain vouches for,
-   judge every finding of its group on the replies of its three calls
-   together (verify.web.judge_replays), and append one verdict entry per
-   finding: `finding_replayed`, `finding_dropped` or
-   `finding_replay_inconclusive`. The verdict cites every replay entry of the
-   request that reached the chain, in chain order (`replay_entries`). The
-   append's check refuses a verdict for a finding a verdict already moved,
-   unless it is a drop a later scan reported again,
-   one with a replay entry that is not in the chain or is a replay of another
-   request, and one judged on finished replays that a later scan call on the
-   finding's target overtook after the first of them
-   (the finding's row's reported_after), which the reader would not accept, and one that
-   would leave the finding breaking its schema, which would stop the listing;
-   that finding is reported unrecorded and stays a candidate.
+   judge every finding of its group with its row's judge (the replies of a
+   web request's three calls together, verify.web.judge_replays; the second
+   inventory against the finding as it stood before it, verify.mcp.judge),
+   and append one verdict entry per finding: `finding_replayed`,
+   `finding_dropped` or `finding_replay_inconclusive`. The verdict cites
+   every call entry of the group that reached the chain, in chain order
+   (`replay_entries`). No verdict is written for a finding findings.collect
+   does not list at the head, since the reader refuses a verdict no vouched
+   record reported and the chain only grows. The append's check refuses a
+   verdict for a finding a verdict already moved, unless it is a drop a
+   later scan reported again, one citing an entry that is not in the chain
+   or is not one of the finding's calls, and one judged on finished calls
+   that a later call on the finding's target overtook after the first of
+   them (the finding's row's reported_after), which the reader would not
+   accept, and one that would leave the finding breaking its schema, which
+   would stop the listing; that finding is reported unrecorded and stays a
+   candidate.
 
 When any of a request's three calls was refused, failed, halted or not made,
 each finding of its group gets an inconclusive verdict naming the first such
@@ -76,8 +84,8 @@ Key = tuple[str, int, str, str, str]
 # The verdict kinds by the result each states, and the kinds that move a finding (findings.TRANSITIONS).
 KINDS = {result: kind for kind, result in findings.VERDICTS.items()}
 MOVES = frozenset(row[1] for row in findings.TRANSITIONS)
-# The sends each replay call asks for: a request's three calls of one send give the replies a verdict needs.
-CALL_SENDS = 1
+# The sends each web replay call asks for: a request's three calls of one send give the replies a verdict needs.
+CALL_SENDS = findings.CALL_SENDS
 # Why a candidate whose lane row has no verify hook is not replayed, naming its lane.
 NO_HOOK = "knight verify replays no finding of lane {lane!r}"
 # The location fields plan, Group and _append read, with the types they need: param may be null, and a bool is no port.
@@ -85,12 +93,10 @@ LOCATION: dict[str, tuple[type, ...]] = {"scheme": (str,), "host": (str,), "port
 # Why plan refuses a finding its lane's hook calls replayable that lacks one of them, naming the finding and its lane alone.
 NO_LOCATION = ("finding {fid} of lane {lane!r} is not replayed: the lane's findings lack the location fields knight verify groups and "
                "replays by (scheme, host, port, method, path and param)")
-# The one lane whose judge, criteria table and sends knight verify has (verify.web). A candidate of any other lane whose
-# row has a replay hook is refused in these fixed words, naming the finding and its lane, until a second lane brings
-# its own judge.
-JUDGED = "web"
-NO_JUDGE = ("finding {fid} of lane {lane!r} is not replayed: knight verify judges a replay only with the web lane's judge and "
-            "criteria table, and lane {lane!r} brings no judge of its own")
+# A candidate of a lane whose row has a replay hook and brings no verify part of its own lane (findings.Verifying) is
+# refused in these fixed words, naming the finding and its lane, so no lane is judged by another's judge and table.
+NO_JUDGE = ("finding {fid} of lane {lane!r} is not judged: knight verify judges a lane's findings only with that lane's own judge "
+            "and criteria table, and lane {lane!r} brings none of its own")
 
 
 class VerifierError(Exception):
@@ -119,14 +125,28 @@ class Group:
         return f"{scheme}://{findings.host_header(host, scheme, port)}{path}"
 
     def calls(self, engagement: str, run_id: str) -> list[dict[str, Any]]:
-        """The three replay calls for this request, one send each: they name the group's lowest finding id, the harness
-        builds the request from it, and they differ only in their ordinal."""
-        scheme, port, _method, _path, host = self.key
-        # A group holds findings of one lane (plan), and its row names the replay call.
-        lane, tool, prof = findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}").replay_call
-        return [{"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool, "profile": prof, "target": host,
-                 "inputs": {"finding": self.findings[0]["id"], "scheme": scheme, "port": port, "sends": CALL_SENDS, "ordinal": n}}
-                for n in range(1, web.SENDS + 1)]
+        """The group's calls, as its row's verify part shapes them: for web, three replay calls of one send each that
+        name the group's lowest finding id, from which the harness builds the request, differing only in their ordinal;
+        for mcp, one more inspect call of the server, which names no finding and no server, on the target as the
+        finding's newest source call wrote it (the part's `target`). The second look at an MCP server is a new inspect
+        call, never a replay of a finding's input, so it never goes through findings.request, which builds a web
+        replay's request."""
+        host = self.key[4]
+        # A group holds findings of one lane (plan), and its row names the call and shapes its inputs.
+        row = findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}")
+        lane, tool, prof = row.replay_call
+        # verify refuses a row whose part judges another lane before any call (NO_JUDGE); a plan may still shape its calls.
+        part = row.verify if row.verify is not None else _part(row, self.findings[0])
+        target = part.target(engagement, self.findings[0]) if part.target is not None else host
+        return [{"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool, "profile": prof, "target": target,
+                 "inputs": part.inputs(self.key, self.findings[0], n)} for n in range(1, part.calls + 1)]
+
+
+def _part(row: findings.Lane, f: dict[str, Any]) -> findings.Verifying:
+    """The row's verify part; a row with none, or one whose part judges another lane, is refused by name (NO_JUDGE)."""
+    if row.verify is None or row.verify.lane != row.name:
+        raise VerifierError(NO_JUDGE.format(fid=f["id"], lane=f.get("lane")))
+    return row.verify
 
 
 @dataclass
@@ -216,12 +236,11 @@ def verify(
     if why is not None:
         raise VerifierError(why)
     groups, skipped = plan(engagement, only)
-    # Every group's findings are judged with web's judge and table (_judge_group, _append), so a hooked lane other than
-    # web is refused here, before the dry run returns and before any call.
+    # Every group's findings are judged with their own row's judge and table (_judge_group, _append), so a hooked lane
+    # that brings none of its own is refused here, before the dry run returns and before any call.
     for group in groups:
         for f in group.findings:
-            if f["lane"] != JUDGED:
-                raise VerifierError(NO_JUDGE.format(fid=f["id"], lane=f["lane"]))
+            _part(findings.lane_row(f.get("lane"), f"finding {f['id']}"), f)
     report = Report(groups, skipped)
     if dry_run or not groups:
         return report
@@ -236,14 +255,18 @@ def verify(
         return list(results)
 
     # Ordinal 1 of every request first. Ordinals 2 and 3 go only for a request whose first call finished, so a request
-    # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more.
+    # the gate refuses counts once toward the injection pause, and one that failed or halted sends nothing more. A
+    # group of one call (an MCP server's second inventory) is done after the first pass.
     firsts = execute([calls[0] for calls in planned])
-    more = [n for n, result in enumerate(firsts) if result.status == "done"]
+    more = [n for n, result in enumerate(firsts) if result.status == "done" and len(planned[n]) > 1]
     held = _held(engagement, run_id, public_key, firsts, report.paused) if more else None
     rest = execute([c for n in more for c in planned[n][1:]]) if more and held is None else []
-    made: list[list[Any]] = [[result, None, None] for result in firsts]
-    for i, n in enumerate(more):
-        made[n][1:] = rest[2 * i:2 * i + 2] if held is None else [NotMade(held), NotMade(held)]
+    made: list[list[Any]] = [[result, *[None] * (len(planned[n]) - 1)] for n, result in enumerate(firsts)]
+    at = 0
+    for n in more:
+        k = len(planned[n]) - 1
+        made[n][1:] = rest[at:at + k] if held is None else [NotMade(held) for _ in range(k)]
+        at += k
     report.results = [r for three in made for r in three if r is not None and not isinstance(r, NotMade)]
     # Every call of the run as the chain holds it, and the records of the ones that ran, read back through the chain.
     by_record = _calls(engagement, run_id)
@@ -290,11 +313,13 @@ def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], pau
 
 def _judge_group(engagement: str, group: Group, results: list[Any], by_record: dict[str, dict[str, Any]],
                  bodies: dict[str, dict[str, Any]]) -> list[Outcome]:
-    """One verdict entry for each finding of the group, judged on the replies of its three replay calls together.
+    """One verdict entry for each finding of the group, judged by its row's judge on the records of its calls together.
 
-    `results` holds the request's calls by ordinal: None for a call not made since the first did not finish, and a
+    `results` holds the group's calls by ordinal: None for a call not made since the first did not finish, and a
     NotMade for one the second pass did not make."""
     of = len(results)
+    row = findings.lane_row(group.findings[0].get("lane"), f"finding {group.findings[0]['id']}")
+    part = row.verify if row.verify is not None else _part(row, group.findings[0])
     entries: list[dict[str, Any] | None] = []
     for n, result in enumerate(results, 1):
         entry: dict[str, Any] | None = None
@@ -304,41 +329,56 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
                 why = f"replay call {n} of {of} left record {result.record.name}, which has no entry in the audit chain, so no verdict is written"
                 return [Outcome(f["id"], "unrecorded", why) for f in group.findings]
         entries.append(entry)
+    # The findings collect lists at the head, read once for the group: a finding listed there stays listed, as the
+    # chain only grows, so each verdict below is for a finding the reader can name.
+    listed = _listed(engagement)
+    if isinstance(listed, str):
+        return [Outcome(f["id"], "unrecorded", listed) for f in group.findings]
     # The calls that reached the chain, in chain order: the verdict names them in that order.
     reached = sorted((e for e in entries if e is not None), key=lambda e: e["seq"])
     unfinished = [n for n, (r, e) in enumerate(zip(results, entries, strict=True)) if r is None or r.status != "done" or e is None]
     out = []
     if not unfinished:
-        replies = [(bodies.get(e["data"].get("record", "")) or {}).get("responses") or [] for e in reached]
+        records_ = [bodies.get(e["data"].get("record", "")) or {} for e in reached]
         for f in group.findings:
-            out.append(_append(engagement, f, reached[-1], web.judge_replays(f, replies), {}, reached))
+            out.append(_append(engagement, f, reached[-1], part.judge(f, records_), {}, reached, listed=listed))
         return out
-    # A call that did not finish leaves no replies to judge, so the finding stays a candidate whatever the cause; the
-    # first such call names why, and replies from fewer than three finished calls are never judged.
+    # A call that did not finish leaves nothing to judge, so the finding stays a candidate whatever the cause; the
+    # first such call names why, and records from fewer than all of a group's finished calls are never judged.
     n = unfinished[0]
     result, entry = results[n], entries[n]
     cdata: dict[str, Any] = entry["data"] if entry is not None else {}
     body = bodies.get(cdata.get("record", "")) or {}
     for f in group.findings:
-        verdict = web.Verdict("inconclusive", web.judge(f, []).criteria, [], _why_not_done(result, cdata, body, n + 1, of))
+        verdict = part.inconclusive(f, _why_not_done(result, cdata, body, n + 1, of, part))
         extra: dict[str, Any] = {"failure": body["failure"]} if body.get("failure") in run.FAILURES else {}
         failure_class = _failure_class(cdata, result)
         if failure_class is not None:
             extra["failure_class"] = failure_class
-        out.append(_append(engagement, f, entry, verdict, extra, reached))
+        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed))
     return out
 
 
-def _why_not_done(result: Any, cdata: dict[str, Any], body: dict[str, Any], ordinal: int = 1, of: int = 1) -> str:
-    which = f"replay call {ordinal} of {of}" if of > 1 else "the replay call"
+def _listed(engagement: str) -> dict[str, dict[str, Any]] | str:
+    """The findings collect lists at the chain's head, by id, or why it lists none."""
+    head, _entries = records.counted(engagement)
+    try:
+        return {f["id"]: f for f in findings.collect(engagement, upto=head["seq"] if head is not None else None)}
+    except findings.FindingError as exc:
+        return f"findings.collect lists no finding at the head, so no verdict is written: {exc}"
+
+
+def _why_not_done(result: Any, cdata: dict[str, Any], body: dict[str, Any], ordinal: int = 1, of: int = 1,
+                  part: findings.Verifying = findings.WEB_VERIFY) -> str:
+    which = part.which(ordinal, of)
     # A None slot never reaches here: it follows a first call that did not finish, which is named first.
     if isinstance(result, NotMade):
-        return f"{which} was not made, so it gave no replies to judge: {result.why}"
+        return f"{which} was not made, so it gave no {part.gave} to judge: {result.why}"
     reasons = "; ".join(str(r) for r in result.reasons) or "no reason given"
     # A cause the call recorded (window_closed) is named beside its reasons.
     cause = cdata.get("cause", body.get("cause"))
     named = f" ({cause})" if isinstance(cause, str) else ""
-    return f"{which} was {result.status}{named}, so it gave no replies to judge: {reasons}"
+    return f"{which} was {result.status}{named}, so it gave no {part.gave} to judge: {reasons}"
 
 
 def _failure_class(data: dict[str, Any], result: Any) -> str | None:
@@ -350,21 +390,34 @@ def _failure_class(data: dict[str, Any], result: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: web.Verdict, extra: dict[str, Any],
-            replays: list[dict[str, Any]] | None = None) -> Outcome:
-    """Append one verdict entry, under a check that no verdict moved the finding first, that each replay entry it cites is
-    in the chain and replays this finding's request, that no scan reported the finding again after the first of its
-    finished replays, and that the finding as the verdict would move it still fits its schema.
+def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: Any, extra: dict[str, Any],
+            replays: list[dict[str, Any]] | None = None, *, listed: dict[str, dict[str, Any]] | None = None) -> Outcome:
+    """Append one verdict entry for a finding findings.collect lists at the head, under a check that no verdict moved
+    the finding first, that each entry it cites is in the chain and is one of this finding's calls (for web, a replay
+    of its request), that no later call reported the finding again after the first of its finished calls, and that
+    the finding as the verdict would move it still fits its schema.
 
-    `call` is the entry `replay_entry` names. `replays` lists every replay entry of the request that reached the chain, in
+    `call` is the entry `replay_entry` names. `replays` lists every call entry of the group that reached the chain, in
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
-    verdict on one call of three sends has."""
-    loc, fid = f["location"], f["id"]
+    verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given."""
+    fid = f["id"]
     row = findings.lane_row(f.get("lane"), f"finding {fid}")
-    header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
-    _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
+    part = row.verify if row.verify is not None else _part(row, f)
     cdata: dict[str, Any] = call["data"] if call is not None else {}
     ref = call["seq"] if call is not None else None
+    if listed is None:
+        got = _listed(engagement)
+        if isinstance(got, str):
+            return Outcome(fid, "unrecorded", got)
+        listed = got
+    if fid not in listed:
+        # The reader refuses a verdict for a finding no vouched record reported, and the chain only grows, so such a
+        # verdict would stop the engagement's listing for good. A finding listed at this head stays listed later.
+        head, _entries = records.counted(engagement)
+        return Outcome(fid, "unrecorded", f"finding {fid} is not one findings.collect lists at audit entry {head['seq'] if head else None}, so no verdict is written")
+    stale = part.fresh(f, listed[fid], ref)
+    if stale is not None:
+        return Outcome(fid, "unrecorded", stale)
     cited = replays if replays is not None else [call] if call is not None else []
     data = {
         "finding": fid,
@@ -373,16 +426,23 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         "record": cdata.get("record"),
         "record_sha256": cdata.get("record_sha256"),
         "evidence_sha256": cdata.get("evidence_sha256"),
-        "request": {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256},
-        "criteria": verdict.criteria,
-        "met": verdict.met,
+        **part.entry(f, verdict),
         "result": verdict.result,
         "reason": verdict.reason,
-        "table_sha256": web.table().sha256,
+        "table_sha256": part.table_sha256(),
         "by": dict(findings.VERIFIER),
         **({"replay_entries": [e["seq"] for e in cited]} if replays is not None else {}),
         **extra,
     }
+    run_id, call_lane = cdata.get("run_id"), row.replay_call
+    held_reader = records.open(engagement)
+
+    def ours(e: dict[str, Any]) -> bool:
+        # This run's own calls of the row's replay call: another server's second inventory on the same target is
+        # never a source of this finding, so it does not overtake its verdict.
+        d = e.get("data")
+        return (e.get("kind") == "call" and isinstance(d, dict) and run_id is not None and d.get("run_id") == run_id
+                and (d.get("lane"), d.get("tool"), d.get("profile")) == call_lane)
 
     def check(entries: list[dict[str, Any]]) -> str | None:
         moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
@@ -400,14 +460,17 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
                      and e["data"].get("record") == cite["data"].get("record")]
             if not named:
                 return f"replay entry {n} for finding {fid} is not in the audit chain, so no verdict is written"
-            replay_of = named[0]["data"].get("replay_of")
-            if not isinstance(replay_of, dict) or replay_of.get("request_sha256") != sha256:
-                return f"replay entry {n} is a replay of another request than finding {fid}'s, so no verdict is written"
+            wrong = part.cited(f, n, named[0]["data"])
+            if wrong is not None:
+                return wrong
         if ref is None:
             return None
-        # The reader takes a verdict on finished replays only when no source of the finding is newer than the first of them.
+        # The reader takes a verdict on finished calls only when no source of the finding is newer than the first of them.
         first = cited[0]["seq"] if cited else ref
-        later = row.reported_after(f, first, entries) if cdata.get("status") == "done" else None
+        # A row may read a later call's record to tell whose it is (the mcp row reads its origin). Only a reader that
+        # holds the key already reads under this lock, since unwrapping the root would read the chain the lock holds.
+        later = row.reported_after(f, first, [e for e in entries if not ours(e)], held_reader.read_record if held_reader.unlocked else None) \
+            if cdata.get("status") == "done" else None
         if later is not None:
             return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {first}, so no verdict is written "
                     "on that replay; it stays a candidate for the next knight verify")
@@ -435,8 +498,8 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
         return None
     seq = entries[-1]["seq"] + 1 if entries else 0
     row = findings.lane_row(f.get("lane"), f"finding {f['id']}")
-    reproduce, verification = row.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"],
-                                         data["reason"], audit._now(), seq, replays)
+    part = row.verify if row.verify is not None else _part(row, f)
+    reproduce, verification = part.blocks(row, f, data, ref, audit._now(), seq, replays)
     wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
     if wrong:
         return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"

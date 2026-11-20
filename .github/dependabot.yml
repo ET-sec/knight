@@ -2,7 +2,7 @@ version: 2
 # Every update waits out a 7-day cooldown and arrives as a pull request that the
 # lab tests in CI and a human reviews. Nothing merges itself (docs/tool-freshness.md).
 # Each entry puts all its updates in one group, `all`, so it opens at most one
-# pull request a week: one for the eleven docker folders together, and one for each
+# pull request a week: one for the fifteen docker folders together, and one for each
 # other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
@@ -27,6 +27,18 @@ updates:
   # The crawler's lock file, compiled from requirements.in with hashes (crawler/README.md).
   - package-ecosystem: pip
     directory: /crawler
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
+  # garak's lock file, compiled from requirements.in with hashes (garak/README.md).
+  - package-ecosystem: pip
+    directory: /garak
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
+  # Snyk Agent Scan's lock file, compiled from requirements.in with hashes (agent-scan/README.md).
+  - package-ecosystem: pip
+    directory: /agent-scan
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
@@ -58,11 +70,15 @@ updates:
   # folder cannot be forgotten.
   - package-ecosystem: docker
     directories:
+      - /agent-scan
       - /broker
       - /crawler
+      - /garak
       - /guard
+      - /lab/assistant
       - /lab/counter
       - /lab/falco
+      - /lab/ledgerline
       - /lab/lure
       - /naabu
       - /nmap

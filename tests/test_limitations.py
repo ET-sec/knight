@@ -13,6 +13,8 @@ import yaml
 from lockedsteps import RUNTIME_STEP, SINCE_STEP
 from opabin import needs_opa
 
+from knight import supply
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -1083,6 +1085,20 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
         assert named in effect, named
     gap, effect, closed = _row_with(rows, "install with no signer identity")
     assert "ZAP" in gap and "crawler" in gap
+    # The row names every tool the list exempts, garak with why and its PyTorch
+    # wheel, so a tool added to the list without a row here fails.
+    names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan"}
+    assert set(names) == supply.NO_IDENTITY_EXEMPT
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT):
+        assert names[tool] in gap, tool
+    # Snyk Agent Scan joins on garak's conditions, with its own dated check.
+    for named in ("no attestation for snyk-agent-scan 0.6.11 (checked 2026-11-13)", "`agent-scan/requirements.txt`",
+                  "inspect mode only"):
+        assert named in effect, named
+    assert "Snyk Agent Scan leaves the list once PyPI attests a release Knight pins" in closed
+    for named in ("no attestation for garak 0.17.1 (checked 2026-11-09)", "`garak/requirements.txt`",
+                  "download.pytorch.org", "on garak's trust row"):
+        assert named in effect, named
     for named in ("pin no identity", "`NO_IDENTITY_EXEMPT`", "digest", "wheel hashes", "exempt by name",
                   "refused at the fetch stage", "`@sha256`", "whole dependency tree", "`pip --require-hashes`",
                   "no signer identity, pinned hash only", "`image_id_moved`", "extends the list"):
@@ -1094,6 +1110,9 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
         assert named in effect + " " + closed, named
     # The window an edit taken back between the two hashes leaves, with the checkout trusted.
     assert "taken back before the second" in effect and "the checkout is trusted" in effect
+    # The row names every tool the list exempts, since the check reads each one's Dockerfile.
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT):
+        assert names[tool] in effect, tool
     gap, effect, closed = _row_with(rows, "signs nothing")
     assert "SHA-256 the lock records" in effect and "digest" in effect and "Docker" in effect
     # The Go build checks naabu's module against go.sum; the pinned database key waits for PR2.
@@ -2552,6 +2571,9 @@ def test_limitations_says_what_the_injection_suite_covers_after_slice_3_5() -> N
         "ZAP alerts",
         "naabu ports",
         "replay responses",
+        # The garak parser joins with its own family, which reads a built document too.
+        "garak reports and hit logs",
+        "families for ZAP, naabu, replay, garak, Falco and the OSINT parsers",
         "the five OSINT parsers",
         "crt.sh",
         "RDAP",
@@ -2616,6 +2638,153 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
         "unchanged",
     ):
         assert phrase in note, phrase
+
+
+# M5 PR1 1.4: garak's fixed-probes profile came with its pull request, so its grandfather entry came off. M5 PR4 4.4:
+# so did mcp-scan's, with its inspect profile, and the row counts seven tools and names the one M5 tool left. Failed
+# before 4.4: the row counted eight and named mcp-scan.
+def test_the_grandfathered_row_no_longer_names_garak():
+    gap, effect, closed_by = _row_with(_gap_rows(), "Grandfathered tools the gate allows")
+    assert effect.startswith("Seven<!--fact:catalog_grandfathered--> current tools")
+    assert "M5 for PyRIT," in closed_by and "garak" not in closed_by and "mcp-scan" not in closed_by
+
+
+# The ai lane core is built, and the pages say what runs. The egress proxy is not built: the
+# per-call egress guard stands in for it, and the capture witness reads the lab's plain HTTP payloads in CI.
+def test_limitations_says_the_proxy_is_not_built_and_the_guard_stands_in() -> None:
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The egress proxy is not built")
+    for phrase in (
+        "per-call egress guard",
+        "the one address the gate approved",
+        "`single_port`",
+        "garak",
+        "never reads a request or a reply",
+        "canary marker",
+        "plain Hypertext Transfer Protocol (HTTP)",
+        "[docs/witness.md](docs/witness.md)",
+        "not a runtime control",
+    ):
+        assert phrase in effect, f"the egress proxy row does not say {phrase!r}"
+    assert "M5" in closed and "Transport Layer Security (TLS)" in closed, closed
+    # The witness row says what the marker check reads and what it cannot, and keeps its IPv6 closer.
+    gap, effect, closed = _row_with(rows, "The capture witness watches the lab only")
+    for phrase in ("canary marker", "path that is not allowed", "plain HTTP", "encrypted"):
+        assert phrase in effect, f"the witness row does not say {phrase!r}"
+    # The roadmap's M5 row marks its core done with a dated note that the guard stands in for the proxy.
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text()
+    [m5] = [line for line in roadmap.splitlines() if line.startswith("| M5 |")]
+    for phrase in (
+        "**Core done, 2026-11-12**",
+        "`tests/live/test_m5_exit.py`",
+        "10 of 10",
+        "Dated note, 2026-11-12",
+        "the per-call egress guard stands in for it",
+        "the next M5 pull request",
+    ):
+        assert phrase in m5, f"the roadmap's M5 row does not say {phrase!r}"
+    # The threat model's canary row names the exit test as built, and the proxy rows name M5.
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    [canary] = [line for line in threat.splitlines() if line.startswith("| Information disclosure | Loot or canary")]
+    assert "`test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths`" in canary and "Planned: M5 exit test" not in canary, canary
+    proxy = [line for line in threat.split("### 4.6", 1)[1].split("### 4.7", 1)[0].splitlines() if "forward proxy" in line]
+    assert proxy and all("Designed, M5" in line and "Designed, M2" not in line for line in proxy), proxy
+
+
+def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> None:
+    from knight.verify import ai, web
+
+    gap, effect, closed = _row_with(_gap_rows(), "Model-dependent findings")
+    assert "is designed and not built" not in effect, effect
+    assert ai.SESSIONS == 10 and web.SENDS == 3
+    for phrase in (
+        "`src/knight/verify/ai.py`",
+        "ten fresh sessions",
+        "lab's scripted assistant",
+        "k of n",
+        "two whole numbers",
+        "`garak_report_v1`",
+        "`knight findings` builds no ai finding",
+        "`knight verify` writes no ai verdict entry",
+        "names no parser",
+        "0 of 10",
+        "never been measured against a real model",
+    ):
+        assert phrase in effect, f"the k of n row does not say {phrase!r}"
+    assert "M5" in closed, closed
+    # The ai lane page's status line says the garak scan runs and what is still design.
+    ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text()
+    status = ai_page.split("\n", 3)[2]
+    assert status.startswith("Status: garak `fixed-probes` built and tested"), status
+    for phrase in ("PyRIT", "`harmful-content`", "`adaptive`", "design"):
+        assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
+
+
+def test_decisions_0016_notes_the_garak_family() -> None:
+    """Decision 0016 carries a dated note that the suite loads a fifteenth family, `garak`, for garak_report_v1, and
+    that point 3's model-driven generator still does not exist. The record stays proposed."""
+    from knight import parsers
+
+    families = {entry.family for entry in parsers.REGISTRY.values()}
+    assert parsers.REGISTRY["garak_report_v1"].family == "garak"
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 17 and "garak" in corpus and families <= set(corpus), corpus
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-12:")]
+    for phrase in (
+        "fifteen families",
+        "where point 2 lists three, read fifteen",
+        "`garak`",
+        "`garak_report_v1`",
+        "`tests/injection/corpus/garak.yaml`",
+        "`families.garak_probes`",
+        "`families.garak_document`",
+        "with the parser alone",
+        "no text a model wrote",
+        "three broken stand-ins",
+        "misses a marker",
+        "Point 3's model-driven generator",
+        "`explore`",
+    ):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-12 does not say {phrase!r}"
+
+
+# The canary count takes any string of the marker's public shape, so a
+# target that prints one makes itself look vulnerable. The row says so, and says why it is dormant: the shipped profile
+# names no parser. Naming one on the profile, or counting only a planted value, fails this test until the row moves.
+def test_limitations_says_the_canary_count_trusts_any_marker_shaped_string() -> None:
+    from knight import canary, parse
+
+    gap, effect, closed = _row_with(_gap_rows(), "The canary count trusts any marker of its shape")
+    for phrase in (
+        "`src/knight/canary.py` `count`",
+        "`garak_report_v1`",
+        "`src/knight/verify/ai.py`",
+        f"`{canary.PREFIX}`",
+        f"{canary.HEX} lowercase hexadecimal digits",
+        "never compares a marker with a value Knight planted",
+        "make itself look vulnerable",
+        "can only add to the marker count",
+        "past the parser's caps",
+        "refuse the whole report",
+        "reads `inconclusive`",
+        "names no parser",
+        "`knight findings` builds no ai finding",
+        "M5 exit test",
+    ):
+        assert phrase in effect, f"the canary count row does not say {phrase!r}"
+    for phrase in ("M5", "equal to a value Knight planted", "before `garak_report_v1` goes on the `fixed-probes` profile"):
+        assert phrase in closed, f"the canary count row's closer does not say {phrase!r}"
+    # What the row states holds in the tree: a marker of the shape that nothing planted counts, and the shipped
+    # profile names no parser, so no run makes a record that holds the count.
+    assert canary.count(canary.PREFIX + "0" * canary.HEX) == 1
+    # The row once said a target can never hide a hit, which the parser's caps disprove.
+    assert "never hide a hit" not in effect
+    assert f"{parse.GARAK_LINE} characters" in effect and f"{parse.MAX_INPUT // 1024 // 1024} MiB of output" in effect
+    profile = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text())
+    assert "parser" not in profile, "the fixed-probes profile names a parser: the canary count row is no longer dormant"
 
 
 # A test a row names as `tests/<file>.py` `<test name>`, or as a bare `test_...` name after one, by file.
@@ -3044,8 +3213,9 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    # Fourteen when this note was written; the note of 2026-11-11 adds `falco`, the fifteenth.
-    assert len(corpus) == 15, corpus
+    # Fourteen when this note was written; the notes of 2026-11-11, 2026-11-12 and 2026-11-13 add `falco`, `garak` and
+    # `tool_descriptions`, so seventeen since the merge of main 04a62857 into M5 pull request 4.
+    assert len(corpus) == 17, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -3064,6 +3234,159 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
         "`tests/injection/families.py`",
     ):
         assert phrase in note, phrase
+
+
+# agent_scan_inspect_v1 joins the registry with the sixteenth family, tool_descriptions. Each
+# test below failed before its fix: the row and decision 0016 named no such family.
+def test_limitations_names_the_tool_descriptions_family_and_says_no_description_is_kept():
+    from knight import parsers
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    entry = parsers.REGISTRY["agent_scan_inspect_v1"]
+    assert (entry.family, entry.kind) == ("tool_descriptions", "tool")
+    for phrase in (
+        "`agent_scan_inspect_v1`",
+        "`tool_descriptions`",
+        "agent-scan",
+        "Model Context Protocol (MCP)",
+        "six deterministic signals",
+        "the odd_name signal",
+        "never a description's text",
+        "The `tool_descriptions` family reads a document the test builds",
+    ):
+        assert phrase in effect, phrase
+
+
+# The test below failed before its fix: the row stated neither nesting limit.
+def test_limitations_states_the_inspect_parsers_two_nesting_limits():
+    from knight import parse
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    assert (parse.INSPECT_SCHEMA_DEPTH, parse.INSPECT_NEST_CAP) == (64, 512)
+    for phrase in (
+        "an input schema that nests past 64 levels",
+        "the schema_too_deep signal and no schema hash",
+        "a document that nests 512 levels or more is refused whole",
+    ):
+        assert phrase in effect, phrase
+
+
+# The test below failed before its fix: neither the row nor decision 0016 named
+# duplicate_name, and the note still counted seven signal words.
+def test_limitations_and_decision_0016_name_the_two_added_signals():
+    from knight import parse
+
+    assert len(parse.SIGNALS) == 9 and parse.SIGNALS[-2:] == ("schema_too_deep", "duplicate_name")
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    for phrase in (
+        "the schema_too_deep signal",
+        "with the duplicate_name signal",
+        "one finding with every description hash seen",
+        "the closed set of signal words grows from seven to nine",
+    ):
+        assert phrase in effect, phrase
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    [note] = [line for line in adr.split("## Notes", 1)[1].splitlines() if line.startswith("- Note, 2026-11-13:")]
+    for phrase in ("nine fixed signal words", "`schema_too_deep`", "`duplicate_name`", "from seven to nine"):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-13 does not say {phrase!r}"
+    assert "seven fixed signal words" not in note
+
+
+def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
+    """Decision 0016 carries a dated note that the suite loads a sixteenth family, `tool_descriptions`, for
+    agent_scan_inspect_v1, and that point 3's model-driven generator still does not exist. The record stays proposed."""
+    from knight import parsers
+
+    families = {entry.family for entry in parsers.REGISTRY.values()}
+    assert parsers.REGISTRY["agent_scan_inspect_v1"].family == "tool_descriptions"
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 17 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-13:")]
+    for phrase in (
+        "sixteen families",
+        "where point 2 lists three, read sixteen",
+        "`tool_descriptions`",
+        "`agent_scan_inspect_v1`",
+        "`tests/injection/corpus/tool_descriptions.yaml`",
+        "`families.tool_descriptions`",
+        "`families.tool_document`",
+        "with the parser alone",
+        "no description",
+        "three broken stand-ins",
+        "every control character",
+        "misses every hidden character",
+        "the name, the texts and the input schema raise",
+        "Point 3's model-driven generator",
+        "`explore`",
+    ):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-13 does not say {phrase!r}"
+
+
+# The test below failed before its fix: no row said a server can make Knight refuse its
+# inventory, nor that the report then says the server was not judged.
+def test_limitations_says_a_server_can_make_knight_refuse_its_inventory_and_the_report_says_so():
+    from knight import parse, report
+
+    gap, effect, closed = _row_with(_gap_rows(), "An MCP server can make Knight refuse its inventory")
+    assert (parse.MAX_INPUT, parse.INSPECT_NEST_CAP, parse.INSPECT_SERVERS, parse.INSPECT_TOOLS) == (16 * 1024 * 1024, 512, 64, 256)
+    for phrase in (
+        "An output past 16 MiB, nested 512 levels or more, holding more than 64 servers or a server with more than 256 tools",
+        "or an entry whose key is not a `streamable-http:` entry or whose server is not of type http at the url that key names",
+        "is not the scheme, port and path the run record's origin names on the call's resolved address (`findings.mcp_unread`, the origin check)",
+        "no tool of that server is judged",
+        "The report then says the server was not judged",
+        "naming the server by its scope id and the cap or check that refused it",
+        "`report.INVENTORY_CAPS`",
+        "never a word of the refusal",
+        "a configuration file holding other than the one server",
+        "section 7 names that server and the category in agent-scan's own words (`parse.SCAN_ERRORS`)",
+        "An inspect call that fails in any other way, such as an output past the tool's output cap, is named there too",
+        "fixed words keyed by the call's failure word (`report.INSPECT_FAILED`)",
+        "or one of the wrong structure, a key repeated within one mapping included, is refused whole",
+        "`knight findings` prints one fixed line for each done inspect record it judges no tool of",
+    ):
+        assert phrase in effect, phrase
+    assert "which no line of section 7 names" not in effect and "naming a server other than the signed entry" not in effect
+    # The words section 7 prints for the parser's check say what that check reads, and no more.
+    assert report.INVENTORY_CAPS["signed_server"] == ("the check that each entry's key is a streamable-http: entry and its server is of "
+                                                      "type http at the url that key names")
+    assert set(report.INVENTORY_CAPS) >= {"size", "nesting", "servers", "tools", "signed_server", "structure"}
+
+
+# The test below failed before its fix: no row said which output lists which lane.
+ONE_PLACE = ("the signed report is the only output that lists every lane's findings; SARIF carries web findings and one "
+             "counted line per other lane, whose count includes that lane's dropped findings; metrics score web only.")
+
+
+def test_limitations_and_the_ci_doc_say_which_output_lists_which_lanes_findings():
+    from knight import sarif
+
+    gap, effect, closed = _row_with(_gap_rows(), "Only the signed report lists every lane's findings")
+    assert effect.startswith(ONE_PLACE[0].upper() + ONE_PLACE[1:])
+    assert sarif.OTHER_LANE_RULE == "knight/other_lane_findings"
+    for phrase in ("`knight/other_lane_findings`", "of kind `fail` at level `error` when any of that lane's findings is verified",
+                   "of kind `review` at level `none` when none is",
+                   "the words \"the signed report lists them\", and nothing from a finding", "under `other_lanes`",
+                   "how many findings, dropped ones included, how many of them verified",
+                   "decides that before it writes the file, so the run leaves no SARIF file",
+                   "would change the `knight.metrics/1` document and its golden"):
+        assert phrase in effect, phrase
+    said = " ".join((ROOT / "docs" / "ci.md").read_text().split())
+    assert (ONE_PLACE[0].upper() + ONE_PLACE[1:]) in said
+    assert sum(text.count("only output that lists every lane's findings") for text in (ROOT / "LIMITATIONS.md").read_text().split("\n")) == 1
+
+
+# The test below failed before its fix: the row said nothing of a later inventory.
+def test_limitations_says_a_later_inventory_folds_into_the_mcp_finding_the_first_made():
+    from knight import findings
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    assert findings.MCP_HASHES_MAX == 256
+    assert ("A later inventory of the same server folds into the finding the first one made, adding its signals and each "
+            "description hash not yet held, in the order seen, up to the schema's 256 (`findings.MCP_HASHES_MAX`)") in effect
 
 
 def test_limitations_says_a_crawl_that_reaches_nothing_fails_with_exit_4_and_what_counts_as_reached() -> None:
@@ -3208,7 +3531,7 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 15 and "falco" in corpus, corpus
+    assert len(corpus) == 17 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",

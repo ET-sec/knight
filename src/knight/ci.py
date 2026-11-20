@@ -732,15 +732,17 @@ def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
 
 def highest(doc: dict[str, Any], engagement: str, seq: int) -> str | None:
     """The highest ZAP risk among the document's `fail` results, read from the findings at the head it names. Only a web
-    finding has a ZAP risk, so a verified finding of any other lane is refused (sarif.WEB_LANE)."""
+    finding has a ZAP risk, so a verified finding of any other lane is refused (sarif.WEB_LANE), though the document
+    counts it in a fail result at error of the rule sarif.OTHER_LANE_RULE, which is passed over by name. knight ci asks
+    before it writes the file, so a refusal leaves none."""
     verified = [f for f in findings.collect(engagement, seq) if f["status"] == "verified"]
-    other = sorted({repr(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
+    other = sorted({findings.lane_text(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
     risk = {sarif.fingerprints(f)["primary"]: f["severity"]["risk"] for f in verified}
     found = []
     for result in doc["runs"][0]["results"]:
-        if result.get("kind") != "fail":
+        if result.get("kind") != "fail" or result.get("ruleId") == sarif.OTHER_LANE_RULE:
             continue
         primary = result["partialFingerprints"][sarif.PRIMARY]
         if risk.get(primary) not in RANK:
@@ -927,8 +929,9 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
             trouble.append(f"engagement {engagement} is halted")
         model = report.build(engagement, verified, None, note)
         doc = sarif.document(model, verified)
-        sha256 = write(sarif_path, doc)
+        # highest refuses before the file is written, so a refused run leaves no SARIF file that looks like a result.
         top = highest(doc, engagement, model.head["seq"])
+        sha256 = write(sarif_path, doc)
         if trouble:
             code = ERROR
         elif top is not None and RANK[top] >= RANK[fail_on]:

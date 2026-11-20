@@ -62,23 +62,65 @@ def table(tmp_path):
 
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
-    assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "playwright"]
+    assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
+                                                               "playwright"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
     rows = {row.tool: row for row in supply.trust_rows()}
     catalog = tools.rows()
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
-    assert built == {"nmap", "naabu", "zap", "scrapling"}
+    assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
-        "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "playwright": "none"}
+        "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
+        "mcp-scan": "pypi_hash", "playwright": "none"}
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
     assert rows["scrapling"].hosts == ("pypi.org", "files.pythonhosted.org")
+
+
+def test_a_garak_trust_row_is_present_and_names_its_identity_or_its_exemption():
+    # PyPI publishes no attestation for garak's release (checked 2026-11-09), so its row pins
+    # the wheel hash only and garak joins the tools exempt by name, with the dated comment that says why.
+    [row] = [row for row in supply.trust_rows() if row.tool == "garak"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256) == ("pypi_hash", "", "", "")
+    # PyTorch's CPU build, the one requirement PyPI does not serve, comes from its own host.
+    assert row.hosts == ("pypi.org", "files.pythonhosted.org", "download.pytorch.org") and row.cooldown_days == 7
+    assert row.second_source and "github.com/NVIDIA/garak" in " ".join(row.second_source)
+    assert "garak" in supply.NO_IDENTITY_EXEMPT
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = ")][0]
+    start = at
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for named in ("2026-11-09", "garak", "attestation", "requirements.txt", "hash"):
+        assert named in comment, named
+
+
+def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
+    # PyPI publishes no attestation for snyk-agent-scan 0.6.11 (checked 2026-11-13), so
+    # mcp-scan's row pins the wheel hash only, from PyPI's two hosts, and mcp-scan joins the tools exempt by name.
+    [row] = [row for row in supply.trust_rows() if row.tool == "mcp-scan"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256) == ("pypi_hash", "", "", "")
+    assert row.hosts == ("pypi.org", "files.pythonhosted.org") and row.cooldown_days == 7
+    assert row.second_source and "github.com/snyk/agent-scan" in " ".join(row.second_source)
+    assert "mcp-scan" in supply.NO_IDENTITY_EXEMPT
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    # The dated comment sits right above the row, after garak's.
+    block = text[text.index("github.com/NVIDIA/garak"):text.index("  - tool: mcp-scan")]
+    for named in ("Checked 2026-11-13", "attestation", "0.6.11"):
+        assert named in block, named
+
+
+def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
+    # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak, and
+    # mcp-scan, Snyk Agent Scan, on garak's conditions.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan"})
 
 
 def test_the_trust_table_has_no_opa_row(table):

@@ -164,10 +164,25 @@ def members(
         raise BindingError(supply.untrusted(exc)) from exc
     except (profile.ProfileError, images.ImageError) as exc:
         raise BindingError(str(exc)) from exc
+    # A catalog value of the wrong type or range opens with fixed words and is raised from a TypeError, one of
+    # run.CATALOG_UNREAD, so run._execute files it as CATALOG_REFUSED and the value goes only to the sealed detail. A
+    # profiles value that is not a mapping is refused here, before projection's own words could name what it holds, and
+    # the projection is encoded once here, so a value JSON cannot encode (a date) never reaches digest as a bare TypeError.
+    try:
+        if entry.get("profiles") is not None and not isinstance(entry["profiles"], dict):
+            raise TypeError("profiles is not a mapping")
+        catalog = projection(tool, entry, catalog_profile)
+        canonical_bytes(catalog)
+    except (TypeError, AttributeError) as exc:
+        raise BindingError(f"the catalog entry for {tool} holds a value of the wrong type or range: {exc}") from TypeError(str(exc))
+    try:
+        most = max_output_mb(tool, entry)
+    except BindingError as exc:
+        raise BindingError(f"the catalog entry for {tool} holds a value of the wrong type or range: {exc}") from TypeError(str(exc))
     bound: dict[str, Any] = {
         "format": FORMAT,
         "profile": raw.decode("utf-8"),
-        "catalog": projection(tool, entry, catalog_profile),
+        "catalog": catalog,
         "image": image,
         "guard_image": guard_image,
         "resolver": lookup,
@@ -178,7 +193,7 @@ def members(
             "pids": str(prof.data.get("pids", DEFAULT_PIDS)),
             "cpus": CPUS,
             "tmp_mb": prof.tmp_mb,
-            "max_output_mb": max_output_mb(tool, entry),
+            "max_output_mb": most,
         },
         "capabilities": list(prof.data.get("capabilities") or []),
     }
@@ -220,7 +235,7 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
     if catalog_profile is not None and catalog_profile not in profiles:
         raise BindingError(f"{tool} has no catalog profile {catalog_profile!r}")
     osint = entry.get("osint")
-    return {
+    projected = {
         "class": profiles[catalog_profile] if catalog_profile is not None else entry.get("class"),
         "status": entry.get("status"),
         "lanes": list(entry.get("lanes") or []),
@@ -231,6 +246,12 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
         "profile_never_auto": list((entry.get("profile_never_auto") or {}).get(catalog_profile) or []) if catalog_profile is not None else [],
         "egress_port": osint.get("egress_port") if isinstance(osint, dict) else None,
     }
+    # The gate holds an ai lane call of a tool whose entry sets endpoint_bound to the boolean true to a model endpoint
+    # the signed scope lists (gate.rego endpoint_bound_ai_call), and no other value binds that rule. The key is here
+    # only then, so a tool without it keeps the hash it had.
+    if entry.get("endpoint_bound") is True:
+        projected["endpoint_bound"] = True
+    return projected
 
 
 def resolver_read(prof: profile.Profile, root: Path | None = None) -> tuple[profile.Profile, bytes] | None:

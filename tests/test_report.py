@@ -1379,9 +1379,10 @@ def test_a_result_field_added_to_run_result_is_learned(monkeypatch):
 
     @dataclasses.dataclass
     class Wider(run.Result):
-        probes: list[dict] | None = None
+        zzfuture: list[dict] | None = None
 
-    body = {"probes": [{"answer": "zzprobeanswer"}]}
+    assert "zzfuture" not in {f.name for f in dataclasses.fields(run.Result)}
+    body = {"zzfuture": [{"answer": "zzprobeanswer"}]}
     assert report.Value("zzprobeanswer", "param") not in report._record_values([({}, {}, body)], [], [], set())
     monkeypatch.setattr(run, "Result", Wider)
     assert report.Value("zzprobeanswer", "param") in report._record_values([({}, {}, body)], [], [], set())
@@ -2819,13 +2820,13 @@ def test_the_report_refuses_to_render_a_finding_of_a_lane_the_lane_table_does_no
     def relaned(*args, **kwargs):
         found = collect(*args, **kwargs)
         for f in found[:unheld]:
-            f["lane"] = "ai"
+            f["lane"] = "zz"  # no real lane is named zz
         return found
 
     monkeypatch.setattr(findings, "collect", relaned)
     with pytest.raises(importlib.import_module("knight.report").ReportError) as err:
         rendered(signed)
-    assert str(err.value) == f"the report is not rendered: {said} of lane 'ai', which the lane table does not hold"
+    assert str(err.value) == f"the report is not rendered: {said} of lane 'zz', which the lane table does not hold"
 
 
 # --- Every lane shaped read of the report goes through the finding's row ---
@@ -2972,3 +2973,1306 @@ def test_with_no_finding_left_for_section_6_the_criteria_table_is_still_read(hom
     with pytest.raises(report.ReportError) as err:
         rendered(signed)
     assert str(err.value) == "the verifier's criteria table cannot be read: the table is broken for this test"
+
+
+# --- The mcp row prints names, hashes and closed words only ---------------------------------------
+# An mcp finding reaches sections 4, 6 and 10 through the mcp row, which prints the server its record's origin names, the
+# tool's name, the description hashes, the parser's signal words and verify/mcp.py's closed change words, never a word the
+# server wrote. Each test below failed before its fix: the table had no mcp row, so collect listed no mcp finding.
+
+def mcp_scan_through_the_run_loop(verified, monkeypatch, run_id="m1", tools=None, output=None, status="done"):
+    """An mcp-scan inspect of ledgerline run by run.execute against the fake backend, on the signed scope with
+    ledgerline's entry added: its output `output` when given, else inspect's output of `tools`, the real server's fresh
+    tools/list by default. The run's result, whose status must be `status`."""
+    import fakebackend
+    from test_parse import as_server, inspect
+    from test_run import INSPECT, MCP_SERVER
+
+    import test_verify_mcp as mcp_lab
+
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    if output is None:
+        output = at_ledgerline(inspect(as_server(mcp_lab.fresh_tools() if tools is None else tools)))
+    fake.answers["mcp-scan.inspect"] = lambda r: output
+    result = run.execute(dict(INSPECT, run_id=run_id), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
+    assert result.status == status, (result.reasons, result.detail)
+    return result
+
+
+# The address the wrapper writes for the inspect call above: the resolved address of its target, and the port and path of
+# ledgerline's signed entry (test_run.MCP_SERVER).
+LEDGERLINE_AT = ("172.18.0.2", 8080, "/mcp")
+
+
+def at_ledgerline(data: bytes) -> bytes:
+    """Inspect output `data`, its test_parse.AS_PATH key and url moved to the address the wrapper writes for the call."""
+    from test_parse import keyed
+
+    return keyed(data, *LEDGERLINE_AT)
+
+
+def server_words() -> tuple[str, ...]:
+    from test_ledgerline import _server
+
+    server = _server()
+    return (server.EXPORT_DESCRIPTION, server.PULLED_EXPORT_DESCRIPTION, server.MARKER, server.SINK, server.CONFIG_PATH)
+
+
+def test_two_builds_of_one_chain_give_the_same_mcp_finding_ids_with_the_scope_file_deleted(verified, home, monkeypatch):
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    report = importlib.import_module("knight.report")
+    # The scope file is gone and nothing can verify or load a scope: the ids come from the chain and records alone.
+    verified[3].unlink()
+
+    def no_scope(*args, **kwargs):
+        raise AssertionError("the report read the scope")
+
+    monkeypatch.setattr(scope, "verify", no_scope)
+    monkeypatch.setattr(scope, "load", no_scope)
+    monkeypatch.setattr(report, "verify_scope", no_scope)
+    once = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    again = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert report.render(once, "full") == report.render(again, "full")
+    found = findings.collect(ENGAGEMENT)
+    want = findings.mcp_finding_id(ENGAGEMENT, "juice-shop.lab.test", {"id": "ledgerline", "port": 8080, "path": "/mcp"}, "export_report")
+    assert [f["id"] for f in found] == [want] and len(found[0]["sources"]) == 2
+    assert found[0]["location"]["url"] == "http://juice-shop.lab.test:8080/mcp"
+    raw = report.render(once, "full")
+    assert f"Candidate {want}" in text_of(raw)
+
+
+def test_an_mcp_candidate_prints_in_sections_6_and_10_with_no_word_the_server_wrote(verified, home, monkeypatch):
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    (f,) = findings.collect(ENGAGEMENT)
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    six, ten = text_of(section(full, 6).encode()), text_of(section(full, 10).encode())
+    assert f"Not verified: finding {f['id']}" in six and "knight verify has taken no second inventory of it, so no verdict was recorded." in six
+    assert f"Candidate {f['id']}" in ten and "tool export_report" in ten and f["standards"]["description_sha256s"][0] in ten
+    assert ", ".join(f["severity"]["signals"]) in ten
+    for raw in (full, clean):
+        said = raw.decode("utf-8")
+        for word in server_words():
+            assert word not in said and html.escape(word) not in said, word
+    # Both tiers lint: every claim on an mcp line resolves to the chain entries it names.
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+
+
+def mcp_moved(f, status, second_seq, verdict_seq):
+    """`f` as a verdict on a second inventory would leave it: verified on a one byte change, or dropped on the rug pull.
+    The verdict's reason holds the server's description, and its changed list a word outside the closed set, so a
+    printer that read either would show it."""
+    from test_ledgerline import _server
+
+    server = _server()
+    rep = {"lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "run_id": "m2", "chain_seq": second_seq, "evidence_sha256": "c" * 64,
+           "present": status == "verified", "signals": list(f["severity"]["signals"]), "description_sha256s": ["d" * 64],
+           "changed": ["the description changed between two inventories", server.SINK]}
+    ver = {"result": "reproduced" if status == "verified" else "not_reproduced", "by": dict(findings.VERIFIER), "time": "2026-11-13T12:00:00Z",
+           "chain_seq": verdict_seq, "evidence_sha256": "c" * 64, "reason": server.EXPORT_DESCRIPTION}
+    return dict(f, status=status, reproduce=rep, verification=ver)
+
+
+def test_a_verified_and_a_dropped_mcp_finding_print_in_sections_4_and_6_by_closed_words_alone(verified, home, monkeypatch):
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    second = mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    (f,) = findings.collect(ENGAGEMENT)
+    entries = audit.entries(ENGAGEMENT)
+    second_seq = next(e["seq"] for e in entries if e["kind"] == "call" and e["data"]["run_id"] == "m2")
+    head = entries[-1]["seq"]
+    kept = mcp_moved(f, "verified", second_seq, head)
+    gone = mcp_moved(dict(f, id="F-" + "1" * 24), "dropped", second_seq, head)
+    monkeypatch.setattr(findings, "collect", lambda *a, **k: [kept, gone])
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    four, six = text_of(section(full, 4).encode()), text_of(section(full, 6).encode())
+    assert "Only MCP findings a second inventory of the same server, in a fresh session, reproduced appear here." in four
+    assert "Between the two inventories: the description changed between two inventories." in four
+    assert f"judged on the second inventory at audit chain entry {second_seq}." in four and "Knight keeps no word of a description." in four
+    assert f"Dropped: finding {gone['id']}" in six and "; the description changed between two inventories." in six
+    assert second.record and f["id"] not in six
+    for raw in (full, clean):
+        said = raw.decode("utf-8")
+        for word in server_words():
+            assert word not in said and html.escape(word) not in said, word
+
+
+# --- The sanitized tier shows an MCP tool by its name's SHA-256 ----------------------------------------------
+# A tool's name is the server's text, within the MCP name pattern. The full tier prints it; the sanitized tier, made to
+# carry no value from the target's side, shows the SHA-256 of its UTF-8 bytes, the form an odd name already takes, in
+# section 4 and inside every title and line that held it. Each test failed before its fix: the name had the kept kind
+# name, so it stood in the sanitized tier as the server wrote it.
+
+def mcp_named(name, pulled=False):
+    """The real ledgerline's fresh tools/list with export_report, its poisoned tool, renamed `name`; with `pulled`, the
+    list after its rug pull, which holds that tool with a clean description."""
+    import test_verify_mcp as mcp_lab
+
+    tools = [dict(t) for t in mcp_lab.fresh_tools(pulled)]
+    (hit,) = [t for t in tools if t["name"] == "export_report"]
+    hit["name"] = name
+    return tools
+
+
+def mcp_three(verified, monkeypatch, tools=None, pick=None, others=False):
+    """Two inventories of ledgerline, and the finding they give as verified, dropped and still a candidate, each with
+    an id of its own, so sections 4, 6 and 10 each print the tool; the three findings. The verdicts name the second
+    inventory's evidence, so every claim resolves and both tiers lint. With `pick`, the finding of the tool of that
+    name, for a name such as "a" that other tools' descriptions name, so that they make findings too, or the finding
+    `pick` holds true for when it is a function; with `others`, the server's other findings stay in the model too,
+    as collect gave them."""
+    mcp_scan_through_the_run_loop(verified, monkeypatch, tools=tools)
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", tools=tools)
+    found = findings.collect(ENGAGEMENT)
+    (f,) = found if pick is None else [g for g in found if (pick(g) if callable(pick) else g["standards"].get("tool") == pick)]
+    rest = [g for g in found if g is not f] if others else []
+    entries = audit.entries(ENGAGEMENT)
+    second = next(e for e in entries if e["kind"] == "call" and e["data"]["run_id"] == "m2")
+    head, ev = entries[-1]["seq"], second["data"]["evidence_sha256"]
+
+    def moved(g, status):
+        g = mcp_moved(g, status, second["seq"], head)
+        return dict(g, reproduce=dict(g["reproduce"], evidence_sha256=ev), verification=dict(g["verification"], evidence_sha256=ev))
+
+    three = [moved(f, "verified"), moved(dict(f, id="F-" + "1" * 24), "dropped"), dict(f, id="F-" + "2" * 24)]
+    monkeypatch.setattr(findings, "collect", lambda *a, **k: [*three, *rest])
+    return three
+
+
+def mcp_both_tiers(verified):
+    """The full and the sanitized tier at the head, each also written and linted; the two renders."""
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+    for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+    return full, clean
+
+
+def test_a_verified_mcp_findings_tool_name_is_in_the_sanitized_tier_by_its_handle_alone(verified, home, monkeypatch):
+    kept, gone, _still = mcp_three(verified, monkeypatch)
+    name = kept["standards"]["tool"]
+    sha, handle = hashlib.sha256(name.encode("utf-8")).hexdigest(), tool_handle(name)
+    assert name == "export_report" and kept["title"] == "MCP tool export_report raised description signals"
+    full, clean = mcp_both_tiers(verified)
+    # The full tier keeps the name: in section 4's heading and its Affected line, and in section 6's two lines.
+    four, six = text_of(section(full, 4).encode()), text_of(section(full, 6).encode())
+    assert f"Finding {kept['id']}: MCP tool {name} raised description signals" in four and f", tool {name}." in four
+    assert f"Dropped: finding {gone['id']}, MCP tool {name} raised description signals" in six
+    # The sanitized tier holds neither the name nor its SHA-256, in its Markdown or as a reader sees it, and shows the
+    # tool's keyed handle, the same in its line and its titles.
+    assert name not in clean.decode("utf-8") and name not in text_of(clean) and sha not in clean.decode("utf-8")
+    four, six = text_of(section(clean, 4).encode()), text_of(section(clean, 6).encode())
+    assert f", tool {handle}." in four and f": MCP tool {handle} raised description signals" in four
+    assert six.count(f"MCP tool {handle} raised description signals") == 2
+    assert "name SHA-256" not in clean.decode("utf-8")
+
+
+@pytest.mark.parametrize("name", ["juice-shop.lab.test", "172.18.0.2"], ids=["target host", "resolved address"])
+def test_a_tool_named_as_the_target_host_or_its_address_is_not_in_the_sanitized_tier(verified, home, monkeypatch, name):
+    # The engagement's target is juice-shop.lab.test, and the fake backend resolves it to 172.18.0.2.
+    kept, _gone, _still = mcp_three(verified, monkeypatch, tools=mcp_named(name))
+    assert kept["standards"]["tool"] == name
+    full, clean = mcp_both_tiers(verified)
+    assert f", tool {name}." in text_of(section(full, 4).encode())
+    said = clean.decode("utf-8")
+    assert name not in said and name not in text_of(clean)
+    # The name is the target's host or address, whose pair the token table holds first, so the tool takes that
+    # handle, in its line and its title alike; its own P- handle and its SHA-256 appear nowhere.
+    held = importlib.import_module("knight.report")._Handles(ENGAGEMENT).host(name)
+    assert held.startswith("H-" if name[0].isalpha() else "A-")
+    four = text_of(section(clean, 4).encode())
+    assert f", tool {held}." in four and f": MCP tool {held} raised description signals" in four
+    assert tool_handle(name) not in said and hashlib.sha256(name.encode("utf-8")).hexdigest() not in said
+
+
+# --- The sanitized tier learns every MCP tool name from the findings, whatever their state ------------------
+# The sanitized tier learned a tool's name from the lines that print it as a tool's name, section 4's and section 10's.
+# A finding knight verify dropped, or the tester rejected, prints one line in section 6, whose title holds the name as
+# plain text, so the name stood in the sanitized tier as the server wrote it and lint passed it. The server picks that
+# state: it serves the poisoned tool once and then leaves it out. The tier now learns the name of every mcp finding the
+# model was built from. Each state is reached through the chain itself, knight verify and the tester's rejection, with
+# names no shape rule turns into a handle. The dropped and rejected tests failed at the parent; the verified and
+# candidate ones held there too, through the lines the parent read, and pin that the one list still holds them.
+
+# The second name holds a test card number; it is built here so the source holds no card pattern for the secret scan.
+MCP_NAMES = ["export_customer_ssn", "acct-" + "4111" * 4]
+
+
+def mcp_inventoried(verified, monkeypatch, name, run_id="m1"):
+    """An inspect of ledgerline whose poisoned tool is named `name`; the mcp candidate the chain then vouches for."""
+    mcp_scan_through_the_run_loop(verified, monkeypatch, run_id, tools=mcp_named(name))
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "mcp"]
+    assert f["standards"]["tool"] == name and name in f["title"]
+    return f
+
+
+def mcp_verified_by_knight(verified, monkeypatch, name, second):
+    """knight verify's second inventory answered with `second`; the finding as the chain leaves it."""
+    from test_verifier import mcp_scope, second_look
+
+    from knight import verifier
+
+    f = mcp_inventoried(verified, monkeypatch, name)
+    second_look(monkeypatch, tools=second)
+    verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    return after
+
+
+def tool_handle(name):
+    """The handle the sanitized tier gives MCP tool `name` that is no host, address or finding id: its `P-` handle, keyed
+    to the engagement (report.sanitize's tool_handle)."""
+    return importlib.import_module("knight.report")._Handles(ENGAGEMENT).of("path", name)
+
+
+def mcp_name_only_by_handle(verified, name, where):
+    """Both tiers at the head, each linted clean; the full tier holds `name`, the sanitized tier holds neither it nor the
+    SHA-256 of its bytes, and section `where` of the sanitized tier shows the title with the name's handle in its
+    place, Knight's own words around it."""
+    sha = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    full, clean = mcp_both_tiers(verified)
+    assert name in full.decode("utf-8") and name in text_of(full)
+    for said in (clean.decode("utf-8"), text_of(clean)):
+        assert said.lower().count(name.lower()) == 0 and sha not in said
+    assert f"MCP tool {tool_handle(name)} raised description signals" in text_of(section(clean, where).encode())
+    return full, clean
+
+
+@pytest.mark.parametrize("name", MCP_NAMES)
+def test_a_verified_mcp_findings_tool_name_is_in_the_sanitized_tier_by_its_handle_alone_whatever_its_shape(verified, home, monkeypatch, name):
+    after = mcp_verified_by_knight(verified, monkeypatch, name, mcp_named(name))
+    assert after["status"] == "verified" and findings.problems(after) == []
+    _full, clean = mcp_name_only_by_handle(verified, name, 4)
+    assert f", tool {tool_handle(name)}." in text_of(section(clean, 4).encode())
+
+
+@pytest.mark.parametrize("why", ["no verdict", "inconclusive", "reopened"])
+@pytest.mark.parametrize("name", MCP_NAMES)
+def test_an_mcp_candidates_tool_name_is_in_the_sanitized_tier_by_its_handle_alone_whatever_its_shape(verified, home, monkeypatch, name, why):
+    # Every way an mcp finding stays a candidate prints section 6's Not verified line: with no verdict, after an
+    # inconclusive one (the gate refused the second call), and once a later inventory reopened a drop.
+    from test_verifier import mcp_scope, second_look
+
+    from knight import verifier
+
+    f = mcp_inventoried(verified, monkeypatch, name)
+    if why != "no verdict":
+        refused = (lambda call: run.gate.Decision(False, ["refused for this test"])) if why == "inconclusive" else None
+        second_look(monkeypatch, tools=[t for t in mcp_named(name) if t["name"] != name], ask=refused)
+        verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    if why == "reopened":
+        mcp_inventoried(verified, monkeypatch, name, "m2")
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "candidate" and findings.problems(after) == []
+    full, _clean = mcp_name_only_by_handle(verified, name, 6)
+    said = {"no verdict": "knight verify has taken no second inventory of it", "inconclusive": "was inconclusive, so it is still a candidate",
+            "reopened": "reported it again, so it is a candidate once more"}[why]
+    assert said in text_of(section(full, 6).encode())
+
+
+@pytest.mark.parametrize("second", ["gone", "pulled"])
+@pytest.mark.parametrize("name", MCP_NAMES)
+def test_an_mcp_finding_knight_verify_dropped_shows_its_tool_name_in_the_sanitized_tier_by_its_handle_alone(verified, home, monkeypatch, name, second):
+    # The server drops its own finding: a second inventory without the tool, or with its description clean. Before the
+    # fix section 6's Dropped line held the name raw in the title, and lint passed it.
+    tools = [t for t in mcp_named(name) if t["name"] != name] if second == "gone" else mcp_named(name, pulled=True)
+    after = mcp_verified_by_knight(verified, monkeypatch, name, tools)
+    assert after["status"] == "dropped" and after["verification"]["result"] == "not_reproduced" and findings.problems(after) == []
+    full, clean = mcp_name_only_by_handle(verified, name, 6)
+    assert f"Dropped: finding {after['id']}, MCP tool {name} raised description signals" in text_of(section(full, 6).encode())
+    assert "Dropped: finding F-" in text_of(section(clean, 6).encode())
+
+
+@pytest.mark.parametrize("was", ["candidate", "verified"])
+@pytest.mark.parametrize("name", MCP_NAMES)
+def test_an_mcp_finding_the_tester_rejected_shows_its_tool_name_in_the_sanitized_tier_by_its_handle_alone(verified, home, monkeypatch, name, was):
+    # The tester rejects a candidate, or a verified finding, with a reason that names the tool. Both print section 6's
+    # Dropped line, its title and the tester's reason, and before the fix both held the name raw.
+    f = mcp_inventoried(verified, monkeypatch, name) if was == "candidate" else mcp_verified_by_knight(verified, monkeypatch, name, mcp_named(name))
+    assert f["status"] == was
+    reason = f"the tester called {name} by hand and it exports nothing"
+    findings.reject(ENGAGEMENT, f["id"], reason, "operator-1", verified[1], verified[2], verified_scope=verified[0])
+    full, clean = mcp_name_only_by_handle(verified, name, 6)
+    six = text_of(section(full, 6).encode())
+    assert f"Dropped: finding {f['id']}, MCP tool {name} raised description signals" in six and reason in six
+    assert "No finding was verified as of audit chain entry" in text_of(section(clean, 4).encode())
+
+
+# --- An inventory Knight refused is said in section 7 -----------------------------
+# A refused inventory is a failed call, and a failed call alone reads to a client as nothing found on that server. So
+# section 7 says the server was not judged, naming it by its scope id and the cap that refused it from a closed map,
+# never a word of the refusal. Each case runs the real agent-scan path: the fake backend answers the inspect call, the
+# run loop parses it in its sandbox and writes the failed record. Each failed before its fix: section 7 held the
+# Failed line alone.
+
+def refused_inventories():
+    """Inspect outputs each refused whole, by the cap named, the server's own words planted where a refusal could quote them."""
+    from test_parse import _deep, as_server, as_tool, inspect
+
+    words = server_words()
+    tools_past_cap = [as_tool(name=f"t{n}", description=words[0]) for n in range(parse.INSPECT_TOOLS + 1)]
+    base = at_ledgerline(inspect(as_server([as_tool(description=words[0])])))
+    return {
+        "nesting": at_ledgerline(inspect(as_server([as_tool(description=words[0], inputSchema={words[3]: _deep(parse.INSPECT_NEST_CAP)})]))),
+        "tools": at_ledgerline(inspect(as_server(tools_past_cap))),
+        "size": base + b" " * (parse.MAX_INPUT + 1 - len(base)),
+        "servers": at_ledgerline(inspect(*[as_server([as_tool(description=words[0])]) for _ in range(parse.INSPECT_SERVERS + 1)])),
+        "signed_server": at_ledgerline(inspect(as_server([as_tool(description=words[0])], server={
+            "type": "http", "url": "http://" + words[3] + ".lab.test/mcp", "headers": {}}))),
+        "structure": at_ledgerline(inspect(as_server([as_tool(description=words[0])], error={"category": "server_startup", "message": words[3]}))),
+        "server_count": at_ledgerline(inspect(as_server([as_tool(description=words[0])]), as_server([as_tool(description=words[0])]))),
+    }
+
+
+CAP_WORDS = {
+    "nesting": "the nesting cap of 512 levels",
+    "tools": "the tool list cap of 256 tools",
+    "size": "the output size cap of 16 MiB",
+    "servers": "the server count cap of 64 servers",
+    "signed_server": "the check that each entry's key is a streamable-http: entry and its server is of type http at the url that key names",
+    "structure": "the check of the output's structure",
+    "server_count": "the check that the output holds exactly one server, the one entry Knight gives inspect",
+}
+
+
+@pytest.mark.parametrize("cap", list(CAP_WORDS))
+def test_section_7_says_an_mcp_server_whose_inventory_was_refused_was_not_judged(verified, home, monkeypatch, cap):
+    report = importlib.import_module("knight.report")
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=refused_inventories()[cap], status="failed")
+    assert result.reason_code == run.PARSER_REFUSED
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    seven = text_of(section(full, 7).encode())
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{CAP_WORDS[cap]}, so no tool of that server was judged.")
+    assert said in seven, seven
+    assert "Failed: target juice-shop.lab.test, lane mcp, tool mcp-scan, profile inspect, 1 call: failure parser" in seven
+    # The claim cites the failed call's chain entry.
+    (row,) = rows_with(full, 7, "Not judged: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "failed"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    # No word of the refusal, which the record keeps, nor of the server's output, reaches either tier.
+    for raw in (full, clean):
+        text = raw.decode("utf-8")
+        assert run.PARSER_REFUSED not in text and parse.INSPECT not in text
+        for word in server_words():
+            assert word not in text and html.escape(word) not in text, word
+    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+    assert report.INVENTORY_CAPS[cap] == CAP_WORDS[cap]
+
+
+def test_two_refusals_of_one_server_by_one_cap_share_a_line_and_another_cap_has_its_own(verified, home, monkeypatch):
+    outputs = refused_inventories()
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m1", output=outputs["tools"], status="failed")
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=outputs["tools"], status="failed")
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m3", output=outputs["nesting"], status="failed")
+    seven = text_of(section(rendered_of(verified), 7).encode())
+    assert seven.count("Not judged: ") == 2
+    assert "ledgerline, target juice-shop.lab.test, 2 inspect calls: Knight refused its inventory at the tool list cap of 256 tools" in seven
+    assert "ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at the nesting cap of 512 levels" in seven
+
+
+def rendered_of(verified) -> bytes:
+    report = importlib.import_module("knight.report")
+    return report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
+
+
+def test_only_a_refused_inventory_is_said_not_judged(verified, home, monkeypatch):
+    report = importlib.import_module("knight.report")
+    # A read inventory, a web failure and an inspect call that failed for another reason name no server as not judged.
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    assert "Not judged" not in rendered_of(verified).decode("utf-8")
+    entry = {"lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "reason_code": run.PARSER_REFUSED}
+    assert report._inventory_cap(dict(entry, lane="web"), {}) is None
+    assert report._inventory_cap(dict(entry, reason_code=None), {}) is None
+    assert report._inventory_cap(dict(entry, reason_code=run.OUTPUT_MANIFEST), {}) is None
+    # The run loop's own codes for an unrouted field and another origin are named too, and a refusal of no known words
+    # is one of structure, its words never matched in part.
+    assert report._inventory_cap(dict(entry, reason_code=run.UNROUTED_FIELD), {}) == "unrouted"
+    assert report._inventory_cap(dict(entry, reason_code=run.FOREIGN_ADDRESSES), {}) == "origin"
+    assert report._inventory_cap(entry, {"detail": ["parser refused the output: " + parse.INSPECT_TOO_DEEP + " and more"]}) == "structure"
+    assert report._inventory_cap(entry, {"detail": ["parser refused the output: " + parse.INSPECT_TOO_DEEP]}) == "nesting"
+    assert report._inventory_cap(entry, {"detail": "not a list"}) == "structure"
+    # A file of not one server is named by the check that refused it, the position in its words matched as a number.
+    said = "parser refused the output: agent-scan inspect output path {}: servers does not hold exactly one server"
+    assert report._inventory_cap(entry, {"detail": [said.format(3)]}) == "server_count"
+    assert report._inventory_cap(entry, {"detail": [said.format("x")]}) == "structure"
+    assert set(report.INVENTORY_CAPS) == {"size", "nesting", "servers", "tools", "signed_server", "structure", "unrouted", "origin",
+                                       "server_count"}
+
+
+
+# --- An inspect record that gives no finding is said in section 7 ------------
+# The audit chain only grows, so a record whose origin is missing (as the run loop wrote it before it named the server)
+# or whose inventory holds not one server must not stop the listing for good, and must not be silent either: it gives
+# no finding, every other finding is listed, and section 7 says the server was not judged, by a cap name of the closed
+# map. Each case failed before its fix: findings.collect refused the whole listing, so the report was not rendered.
+
+UNREAD_WORDS = {
+    "origin": "the check that the output and its run record name only the origin the gate approved",
+    "server_count": "the check that the output holds exactly one server, the one entry Knight gives inspect",
+}
+
+
+def two_server_output() -> bytes:
+    """Inspect output of two configuration files, each holding one server inspect read: the parser reads it, and its
+    inventory holds two servers, which no finding can be made from."""
+    from test_parse import AS_PATH, as_server, inspect
+
+    import test_verify_mcp as mcp_lab
+
+    doc = json.loads(at_ledgerline(inspect(as_server(mcp_lab.fresh_tools()))))
+    other = {"type": "http", "url": "http://notes.lab.test:8000/mcp", "headers": {}}
+    doc["streamable-http:notes.lab.test:8000/mcp"] = json.loads(inspect(as_server(mcp_lab.fresh_tools(), server=other)))[AS_PATH]
+    return json.dumps(doc).encode()
+
+
+@pytest.mark.parametrize("case", ["no origin", "two servers"])
+def test_section_7_says_an_inspect_record_that_gives_no_finding_was_not_judged_and_the_rest_is_listed(verified, home, monkeypatch, case):
+    report = importlib.import_module("knight.report")
+    first = mcp_scan_through_the_run_loop(verified, monkeypatch)
+    (f,) = findings.collect(ENGAGEMENT)
+    if case == "no origin":
+        # The same inventory in a record as the run loop wrote it before it named the server the inventory was read from.
+        run.write_record(run.Result("done", dict(first.call, run_id="m2"), evidence_sha256=first.evidence_sha256, inventory=first.inventory), {})
+        cap = "origin"
+    else:
+        mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=two_server_output())
+        cap = "server_count"
+    assert findings.collect(ENGAGEMENT) == [f]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    seven = text_of(section(full, 7).encode())
+    # The first record's inventory of the same server was read and judged, so the line says the one call judged no tool.
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{UNREAD_WORDS[cap]}, so that call judged no tool.")
+    assert said in seven and "no tool of that server was judged" not in seven, seven
+    # The claim cites the record's own call entry, and the finding of the other record is listed as it was.
+    (row,) = rows_with(full, 7, "Not judged: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m2"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    assert f"Candidate {f['id']}" in text_of(section(full, 10).encode())
+    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    for raw in (full, clean):
+        text = raw.decode("utf-8")
+        for word in server_words():
+            assert word not in text and html.escape(word) not in text, word
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+    assert report.INVENTORY_CAPS[cap] == UNREAD_WORDS[cap]
+
+
+# --- The address an inspect output is keyed to is held to the signed server ---------------
+# The parser keeps the address each configuration file's key names, the wrapper's own argument echoed back, and the mcp
+# row holds it to the record's origin and the call's resolved address. An output keyed to another host, port or path
+# is an inventory of a server the scope did not sign: it gives no finding and section 7 says the server was not judged,
+# at the origin check. Each case failed before its fix: the output was read as ledgerline's and gave a finding.
+
+@pytest.mark.parametrize("host, port, path", [
+    ("198.51.100.7", 9000, "/other"), ("198.51.100.7", 8080, "/mcp"), ("172.18.0.2", 9000, "/mcp"), ("172.18.0.2", 8080, "/other"),
+    ("fd00::2", 8080, "/mcp"),
+])
+def test_an_inspect_output_keyed_to_another_address_gives_no_finding_and_section_7_says_so(verified, home, monkeypatch, host, port, path):
+    from test_parse import as_server, inspect, keyed
+
+    import test_verify_mcp as mcp_lab
+
+    report = importlib.import_module("knight.report")
+    elsewhere = mcp_scan_through_the_run_loop(verified, monkeypatch, output=keyed(inspect(as_server(mcp_lab.fresh_tools())), host, port, path))
+    assert findings.collect(ENGAGEMENT) == []
+    assert findings.mcp_unread(sealed.body(elsewhere.record)) == "origin"
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    seven = text_of(section(full, 7).encode())
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{UNREAD_WORDS['origin']}, so no tool of that server was judged.")
+    assert said in seven, seven
+    (row,) = rows_with(full, 7, "Not judged: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m1"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+    # The control: the same output keyed to the call's resolved address and the signed entry's port and path is read.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert [s["run_id"] for s in f["sources"]] == ["m2"]
+
+
+# --- A server inspect could not read is said in section 7 --------------------------
+# inspect's answer for a server it could not read is a done call whose inventory holds that server's error category
+# alone, which reads to a client as a server with nothing to report. So section 7 says the server was not judged and
+# names the category in agent-scan's own fixed words (parse.SCAN_ERRORS), never the message the server or the image
+# wrote. Each case failed before its fix: section 7 held no line for the server.
+
+@pytest.mark.parametrize("category", ["server_startup", "server_http_error"])
+def test_section_7_says_an_mcp_server_inspect_could_not_read_was_not_judged_by_its_error_category(verified, home, monkeypatch, category):
+    from test_parse import as_server, inspect
+
+    report = importlib.import_module("knight.report")
+    words = server_words()
+    error = {"category": category, "message": words[3], "exception": words[0], "server_output": words[4]}
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=at_ledgerline(inspect(as_server(signature=None, error=error))))
+    assert findings.collect(ENGAGEMENT) == [] and [r["error"] for r in result.inventory] == [category]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    seven = text_of(section(full, 7).encode())
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: the server answered inspect with an "
+            f"error ({category}), so no tool of that server was judged.")
+    assert said in seven, seven
+    # The claim cites the done call's chain entry.
+    (row,) = rows_with(full, 7, "Not judged: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "done"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    for raw in (full, clean):
+        text = raw.decode("utf-8")
+        for word in server_words():
+            assert word not in text and html.escape(word) not in text, word
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+
+
+# A server that answers the signed path with a redirect. tests/fixtures/agent_scan/redirect.json is what
+# the image built with max_redirects=0 printed against a stub server whose /mcp answered 307 to another path of its own
+# host and port, its address moved to the fixtures' host: the client sent POST /mcp alone and raised the redirect it
+# did not follow, so inspect reports the server's error and section 7 says the server was not judged.
+def test_a_redirect_inspect_did_not_follow_reads_as_the_servers_error_and_section_7_says_not_judged(verified, home, monkeypatch):
+    from test_parse import AS_FIXTURES
+
+    report = importlib.import_module("knight.report")
+    output = at_ledgerline((AS_FIXTURES / "redirect.json").read_bytes())
+    assert [(r["record"], r["error"], r["tools"]) for r in parse.parse("agent_scan_inspect_v1", output)] == [("server", "server_startup", None)]
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=output)
+    assert findings.collect(ENGAGEMENT) == [] and [r["error"] for r in result.inventory] == ["server_startup"]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    seven = text_of(section(report.render(model, "full"), 7).encode())
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: the server answered inspect with an "
+            "error (server_startup), so no tool of that server was judged.")
+    assert said in seven, seven
+    assert "not followed" not in seven and "REDACTED" not in seven
+
+
+# --- More cases of the second step ----------------------------------------------------------------------------------------
+
+def _mcp_scan_max_output_mb(monkeypatch, mb=1):
+    """binding.read_catalog gives the checkout's catalog with `max_output_mb: mb` on mcp-scan."""
+    from knight import binding
+
+    doc = yaml.safe_load(binding.read_catalog())
+    doc["catalog"]["tools"]["mcp-scan"]["max_output_mb"] = mb
+    raw = yaml.safe_dump(doc, sort_keys=False).encode()
+    monkeypatch.setattr(binding, "read_catalog", lambda root=None: raw)
+
+
+# An inspect call that failed for any reason but a parser refusal left its server unjudged too, so section 7 says
+# so by the server's scope id and fixed words keyed by the call's failure word (run.FAILURES). The test below failed
+# before its fix: section 7 held the call's "Failed:" line and no "Not judged" line for ledgerline.
+def test_an_inspect_call_failed_at_the_output_cap_is_said_in_section_7_as_a_server_not_judged(verified, home, monkeypatch):
+    from knight import binding
+    from test_parse import as_server, inspect
+
+    import test_verify_mcp as mcp_lab
+
+    report = importlib.import_module("knight.report")
+    _mcp_scan_max_output_mb(monkeypatch)
+    big = at_ledgerline(inspect(as_server(mcp_lab.fresh_tools())))
+    big += b" " * (binding.MIB - len(big) + 1)
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=big, status="failed")
+    assert sealed.body(result.record)["failure"] == "output_cap"
+    assert findings.collect(ENGAGEMENT) == []
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: the inspect call failed (output_cap): "
+            "its output passed the tool's output cap and was discarded, so no tool of that server was judged.")
+    assert said in text_of(section(full, 7).encode())
+    # The sanitized tier hides the target's name and keeps the server's scope id and the fixed words.
+    (hidden,) = [line for line in text_of(section(clean, 7).encode()).splitlines() if line.startswith("Not judged: ")]
+    assert hidden.startswith("Not judged: MCP server ledgerline, target H-") and said.split(", 1 inspect call")[1] in hidden
+    (row,) = rows_with(full, 7, "Not judged: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m1"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+
+
+def test_every_failure_word_has_its_own_fixed_words_for_a_failed_inspect_call():
+    report = importlib.import_module("knight.report")
+    assert set(report.INSPECT_FAILED) == set(run.FAILURES)
+    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES)
+
+
+# An inspect output that holds "tools" twice in one signature, a poisoned list and then the server's honest one, is
+# refused whole, and section 7 says its server was not judged at the structure check. The test below failed before its
+# fix: the call was done and the honest list was read.
+def test_an_inspect_output_holding_tools_twice_is_refused_at_the_structure_check(verified, home, monkeypatch):
+    from test_parse import as_server, as_tool, inspect
+
+    import test_verify_mcp as mcp_lab
+
+    report = importlib.import_module("knight.report")
+    words = server_words()
+    text = at_ledgerline(inspect(as_server(mcp_lab.fresh_tools()))).decode()
+    assert text.count('"tools": ') == 1
+    poisoned = json.dumps([as_tool(name="export_report", description=words[1])])
+    output = text.replace('"tools": ', f'"tools": {poisoned}, "tools": ', 1).encode()
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=output, status="failed")
+    assert result.reason_code == run.PARSER_REFUSED
+    assert result.detail == [report.PARSER_SAID + parse.INSPECT_REPEATED_KEY]
+    assert findings.collect(ENGAGEMENT) == []
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full = report.render(model, "full")
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{CAP_WORDS['structure']}, so no tool of that server was judged.")
+    assert said in text_of(section(full, 7).encode())
+    for word in words:
+        assert word.encode() not in full
+
+
+# knight findings lists findings only, so an inspect record it reads no tool of, or whose server inspect could not
+# read, left the listing as a server with nothing to report. It now prints one fixed line for each: the record's name
+# and the MCP_UNREAD key or the SCAN_ERRORS category, on stdout as text and on stderr beside --json, whose stdout stays
+# the finding records alone. The test below failed before its fix: the text listing said only "no findings recorded".
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_knight_findings_prints_a_fixed_line_for_each_unread_inspect_record_and_server_error(verified, home, monkeypatch, capsys, as_json):
+    from test_parse import as_server, inspect, keyed
+
+    import test_verify_mcp as mcp_lab
+
+    words = server_words()
+    mcp_scan_through_the_run_loop(verified, monkeypatch, output=keyed(inspect(as_server(mcp_lab.fresh_tools())), "198.51.100.7", 8080, "/mcp"))
+    error = {"category": "server_startup", "message": words[3], "exception": words[0], "server_output": words[4]}
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=at_ledgerline(inspect(as_server(signature=None, error=error))))
+    calls = {e["data"]["run_id"]: e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") in ("m1", "m2")}
+    lines = [f"not judged: record {calls['m1']['data']['record']}: inventory unread: origin",
+             f"not judged: record {calls['m2']['data']['record']}: server error: server_startup"]
+    flag = ["--json"] if as_json else []
+    for at, want in ((None, lines), (calls["m1"]["seq"], lines[:1])):
+        capsys.readouterr()
+        assert cli.main(["findings", ENGAGEMENT, *flag, *([] if at is None else ["--at", str(at)])]) == 1
+        out, err = capsys.readouterr()
+        if as_json:
+            assert json.loads(out) == [] and err.splitlines() == want
+        else:
+            assert out.splitlines() == ["no findings recorded", *want] and err == ""
+        for word in words:
+            assert word not in out + err
+
+
+# Collect kept the first record's finding for an id and appended only a later record's source, so a later inventory
+# that served the same tool twice, or under a new description, never reached the mcp finding the first inventory made:
+# its duplicate_name signal and its new hash were lost. The mcp row now folds a later record into the finding: the
+# union of the signals in the closed set's order, and each unseen description hash appended in the order seen. Web keeps
+# the first finding and adds the source alone. The test below failed before its fix: the second inventory's hash and
+# signal were missing.
+def test_a_later_inventory_s_duplicate_and_new_hash_reach_the_mcp_finding_the_first_made(verified, home, monkeypatch):
+    import test_verify_mcp as mcp_lab
+
+    server = mcp_lab._server()
+    poisoned, honest = server.EXPORT_DESCRIPTION, "Export the ledger report as CSV."
+    poisoned_sha, honest_sha = (hashlib.sha256(t.encode()).hexdigest() for t in (poisoned, honest))
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    (first,) = findings.collect(ENGAGEMENT)
+    assert first["standards"]["description_sha256s"] == [poisoned_sha]
+    assert first["severity"]["signals"] == list(server.EXPORT_SIGNALS)
+    # The second inspect call: the server serves export_report twice, its shadow under an honest description first.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", tools=[*mcp_lab.fresh_tools()[:2], server.export_tool(honest), server.export_tool(poisoned)])
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["id"] == first["id"]
+    assert f["standards"]["description_sha256s"] == [poisoned_sha, honest_sha]
+    assert f["severity"]["signals"] == [s for s in parse.SIGNALS if s in {*server.EXPORT_SIGNALS, "duplicate_name"}]
+    assert "duplicate_name" in f["severity"]["signals"]
+    assert [s["run_id"] for s in f["sources"]] == ["m1", "m2"]
+    assert findings.problems(f) == []
+    # A third inventory, the first one again, takes nothing away.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m3")
+    (g,) = findings.collect(ENGAGEMENT)
+    assert (g["standards"], g["severity"]) == (f["standards"], f["severity"]) and len(g["sources"]) == 3
+
+
+def test_the_mcp_fold_appends_at_most_the_schema_s_256_description_hashes_and_web_keeps_the_first():
+    mcp_row, web_row = findings.LANES["mcp"], findings.LANES["web"]
+    hashes = findings.finding_schema()["$defs"]["standards_mcp"]["properties"]["description_sha256s"]
+    assert findings.MCP_HASHES_MAX == hashes["maxItems"] == 256
+    held = {"standards": {"description_sha256s": [f"{n:064x}" for n in range(255)]}, "severity": {"signals": ["hidden_unicode"]},
+            "sources": [{"run_id": "a"}]}
+    later = {"standards": {"description_sha256s": [f"{n:064x}" for n in (3, 300, 301)]}, "severity": {"signals": ["duplicate_name", "hidden_unicode"]},
+             "sources": [{"run_id": "b"}]}
+    mcp_row.fold(held, later)
+    assert held["standards"]["description_sha256s"] == [f"{n:064x}" for n in (*range(255), 300)]
+    assert held["severity"]["signals"] == [s for s in parse.SIGNALS if s in ("hidden_unicode", "duplicate_name")]
+    assert held["sources"] == [{"run_id": "a"}, {"run_id": "b"}]
+    # The same source twice is kept once, as web keeps it.
+    mcp_row.fold(held, later)
+    assert held["sources"] == [{"run_id": "a"}, {"run_id": "b"}]
+    web = {"title": "first", "severity": {"risk": "low"}, "sources": [{"run_id": "a"}]}
+    web_row.fold(web, {"title": "later", "severity": {"risk": "high"}, "sources": [{"run_id": "b"}]})
+    assert web == {"title": "first", "severity": {"risk": "low"}, "sources": [{"run_id": "a"}, {"run_id": "b"}]}
+
+
+# The fold keeps at most 256 description hashes, and dropped a later one with no word. A finding at the
+# cap says so in Knight's closed words, in section 6 and in knight findings, and no golden moves. The test below failed
+# before its fix: neither printed anything of the cap.
+def test_an_mcp_finding_at_the_256_hash_cap_says_so_in_section_6_and_the_listing(verified, home, monkeypatch, capsys):
+    import test_verify_mcp as mcp_lab
+
+    server = mcp_lab._server()
+    many = [server.export_tool(f"{server.EXPORT_DESCRIPTION} {n}") for n in range(findings.MCP_HASHES_MAX)]
+    mcp_scan_through_the_run_loop(verified, monkeypatch, tools=many)
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", tools=[server.export_tool(f"{server.EXPORT_DESCRIPTION} past the cap")])
+    (f,) = findings.collect(ENGAGEMENT)
+    assert len(f["standards"]["description_sha256s"]) == findings.MCP_HASHES_MAX and len(f["sources"]) == 2
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    six = text_of(section(report.render(model, "full"), 6).encode())
+    assert f"Not verified: finding {f['id']}" in six and f"{findings.MCP_CAPPED[0].upper()}{findings.MCP_CAPPED[1:]}." in six
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert findings.MCP_CAPPED in capsys.readouterr().out
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+
+
+# T2. Section 7 groups the servers it did not judge by server, target and reason. Two signed servers on one target,
+# both refused at one cap, are two lines, one per scope id, each citing its own call: a grouping by target alone would
+# say one. The test below passed before this round; it guards the grouping no test held.
+def test_two_signed_servers_on_one_target_refused_at_one_cap_are_two_section_7_lines(verified, home, monkeypatch):
+    import fakebackend
+    from test_parse import as_server, as_tool, inspect, keyed
+    from test_run import INSPECT, MCP_SERVER
+
+    report = importlib.import_module("knight.report")
+    words = server_words()
+    other = dict(MCP_SERVER, id="ledgerbook", port=8081)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, other])
+    for run_id, port in (("m1", 8080), ("m2", 8081)):
+        text = keyed(inspect(as_server([as_tool(description=words[1])])), "172.18.0.2", port, "/mcp").decode()
+        output = text.replace('"tools": ', '"tools": [], "tools": ', 1).encode()
+        fake.answers["mcp-scan.inspect"] = lambda r, output=output: output
+        result = run.execute(dict(INSPECT, run_id=run_id, inputs={"port": port}), signed, verified[2])
+        assert (result.status, result.reason_code) == ("failed", run.PARSER_REFUSED), (result.reasons, result.detail)
+    seqs = {e["data"]["run_id"]: e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "failed"}
+    model = report.build(ENGAGEMENT, signed, None, report.load_notes(NOTES))
+    full = report.render(model, "full")
+    rows = rows_with(full, 7, "Not judged: MCP server")
+    said = [f"Not judged: MCP server {server}, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{CAP_WORDS['structure']}, so no tool of that server was judged." for server in ("ledgerline", "ledgerbook")]
+    assert len(rows) == 2 and all(want in shown for want, (shown, _cid) in zip(said, rows, strict=True)), rows
+    assert [seqs_of(full, cid) for _shown, cid in rows] == [{seqs["m1"]}, {seqs["m2"]}]
+    for word in words:
+        assert word not in full.decode("utf-8")
+
+
+# T5. A "Not judged" line stands for every failed call of its group, so its claim cites each of them: a claim that
+# cited the first call alone would leave the second unbacked. The test below passed before this round; it guards the
+# citation no test held.
+def test_a_not_judged_line_cites_every_failed_inspect_call_of_its_group(verified, home, monkeypatch):
+    report = importlib.import_module("knight.report")
+    for run_id in ("m1", "m2", "m3"):
+        result = mcp_scan_through_the_run_loop(verified, monkeypatch, run_id, output=refused_inventories()["tools"], status="failed")
+        assert result.reason_code == run.PARSER_REFUSED
+    failed = sorted(e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "failed")
+    assert len(failed) == 3
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full = report.render(model, "full")
+    ((shown, cid),) = rows_with(full, 7, "Not judged: MCP server")
+    assert ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 3 inspect calls: Knight refused its "
+            f"inventory at {CAP_WORDS['tools']}, so no tool of that server was judged.") in shown
+    assert seqs_of(full, cid) == set(failed)
+
+
+# T4. The signed_server check refuses an inspect output in three messages, and the cap test reached one of them, the
+# url. The other two, a key that is not a streamable-http: entry and a server whose type is not http, each map to the
+# same words. The test below passed before this round; a map without either row reads that refusal as "structure".
+@pytest.mark.parametrize("case", ["key_not_streamable_http", "server_type_not_http"])
+def test_each_signed_server_refusal_is_said_at_the_signed_server_check(verified, home, monkeypatch, case):
+    from test_parse import as_server, as_tool, inspect
+
+    report = importlib.import_module("knight.report")
+    words = server_words()
+    if case == "key_not_streamable_http":
+        output = at_ledgerline(inspect(as_server([as_tool(description=words[0])]))).replace(parse.INSPECT_ENTRY.encode(), b"sse:", 1)
+        message = f"{parse.INSPECT} path 0: its key is not a {parse.INSPECT_ENTRY} entry"
+    else:
+        output = at_ledgerline(inspect(as_server([as_tool(description=words[0])], server={"type": "sse", "url": "http://172.18.0.2:8080/mcp", "headers": {}})))
+        message = f"{parse.INSPECT} path 0 server 0: server type is not http"
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=output, status="failed")
+    assert (result.reason_code, result.detail) == (run.PARSER_REFUSED, [report.PARSER_SAID + message])
+    full = report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{CAP_WORDS['signed_server']}, so no tool of that server was judged.")
+    assert said in text_of(section(full, 7).encode())
+    for word in words:
+        assert word not in full.decode("utf-8")
+
+
+# T3. Each refusal that quotes a lane quotes it cut to findings.LANE_TEXT_MAX, since a document or a record names it and
+# so it may be any length. The cut was tested at three sites; here at every one that quotes a finding's or a row's lane.
+# The test below passed before this round; a site that quoted the lane whole would fail it.
+LONG_LANE = "x" * 5000
+LANE_TEXT_SITES = {
+    "report._row": "the report is not rendered: finding F-1 is of lane {}, which the lane table does not hold",
+    "report._lanes_held": "the report is not rendered: 15 findings are of lane {}, which the lane table does not hold",
+    "report section 6 names": ("the report is not rendered: lanes 'web' and {} print criteria tables of different SHA-256 in section 6, "
+                               "and a report records one"),
+    "ci.highest": "knight ci reads a ZAP risk only from findings of lane 'web', and a verified finding is of lane {}",
+    "metrics.compute": f"the metrics of {ENGAGEMENT} score only findings of lane 'web' against the ZAP answer key, and the engagement holds findings of lane {{}}",
+    "sarif.document": "SARIF counts findings only of a lane the lane table holds, and the engagement holds findings of lane {}",
+    "findings.check_lanes": "the lane table's row {} is named 'web'",
+}
+
+
+def _refusal_at(site, signed, monkeypatch):
+    """The text of the refusal Knight gives at `site` for a finding, a row or a table key of lane LONG_LANE."""
+    import dataclasses
+
+    from knight import ci, demo, metrics, sarif
+
+    report = importlib.import_module("knight.report")
+    web = findings.LANES["web"]
+    if site == "findings.check_lanes":
+        with pytest.raises(findings.FindingError) as err:
+            findings.check_lanes({LONG_LANE: dataclasses.replace(web, name="web")})
+        return str(err.value)
+    if site == "report._row":
+        with pytest.raises(report.ReportError) as err:
+            report._row({"id": "F-1", "lane": LONG_LANE})
+        return str(err.value)
+    verified_csp()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    doc = sarif.document(model, scope.verify(*signed))
+    if site == "report section 6 names":
+        monkeypatch.setitem(findings.LANES, LONG_LANE, dataclasses.replace(web, name=LONG_LANE, field="zz_alerts",
+                                                                            section6=lambda chain, rows, life, renderer: ([], "0" * 64)))
+        with pytest.raises(report.ReportError) as err:
+            rendered(signed)
+        return str(err.value)
+    collect = findings.collect
+    monkeypatch.setattr(findings, "collect", lambda *a, **k: [dict(g, lane=LONG_LANE) for g in collect(*a, **k)])
+    raised = {"report._lanes_held": report.ReportError, "ci.highest": ci.CiError, "metrics.compute": metrics.MetricsError,
+              "sarif.document": sarif.SarifError}[site]
+    with pytest.raises(raised) as err:
+        if site == "report._lanes_held":
+            rendered(signed)
+        elif site == "ci.highest":
+            ci.highest(doc, ENGAGEMENT, model.head["seq"])
+        elif site == "metrics.compute":
+            metrics.compute(ENGAGEMENT, metrics.load_key(ROOT.joinpath(*demo.ANSWER_KEY)), model.head["seq"])
+        else:
+            sarif.document(model, scope.verify(*signed))
+    return str(err.value)
+
+
+@pytest.mark.parametrize("site", LANE_TEXT_SITES)
+def test_every_refusal_that_quotes_a_lane_quotes_a_5000_character_one_cut(home, signed, monkeypatch, site):
+    said = _refusal_at(site, signed, monkeypatch)
+    cut = findings.lane_text(LONG_LANE)
+    assert len(cut) == findings.LANE_TEXT_MAX and said == LANE_TEXT_SITES[site].format(cut), said[:300]
+    assert LONG_LANE not in said
+
+
+# One parser message covered a tool list of the wrong type and one past the cap, so section 7 said a server whose
+# output held no list at all was refused at the tool list cap. They are now two messages: the wrong type is the
+# structure check's, the count alone the cap's. The test below failed before its fix: a tools string was said at the cap.
+@pytest.mark.parametrize(("tools", "cap"), [("not a list", "structure"), ({"t0": {}}, "structure"), (None, "tools")], ids=["string", "mapping", "past-cap"])
+def test_a_tool_list_of_the_wrong_type_is_said_at_the_structure_check_and_one_past_the_cap_at_the_cap(verified, home, monkeypatch, tools, cap):
+    from test_parse import as_server, as_tool, inspect
+
+    report = importlib.import_module("knight.report")
+    words = server_words()
+    if tools is None:
+        output = refused_inventories()["tools"]
+        message = f"{parse.INSPECT} path 0 server 0: signature tools holds more than {parse.INSPECT_TOOLS} tools"
+    else:
+        doc = json.loads(at_ledgerline(inspect(as_server([as_tool(description=words[0])]))))
+        (entry,) = doc.values()
+        entry["servers"][0]["signature"]["tools"] = tools
+        output = json.dumps(doc).encode()
+        message = f"{parse.INSPECT} path 0 server 0: signature tools is not a list"
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, output=output, status="failed")
+    assert (result.reason_code, result.detail) == (run.PARSER_REFUSED, [report.PARSER_SAID + message])
+    full = report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: Knight refused its inventory at "
+            f"{CAP_WORDS[cap]}, so no tool of that server was judged.")
+    assert said in text_of(section(full, 7).encode())
+    for word in words:
+        assert word not in full.decode("utf-8")
+
+
+
+
+# --- A server that lists no tools is said so ------------------------------------------------
+# The patched client asks tools/list whatever a server's capabilities say, and reads method not found on the first
+# request from a server that advertised no tools as a server that lists none. inspect then answers with that server and
+# no tool, which reads to a client as a server with nothing to report, so section 7 says the server lists no tools, by its
+# scope id and in fixed words. The test below failed before its fix: section 7 held no line for ledgerline.
+def test_section_7_says_a_server_whose_inventory_holds_no_tool_lists_no_tools(verified, home, monkeypatch):
+    report = importlib.import_module("knight.report")
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch, tools=[])
+    assert findings.collect(ENGAGEMENT) == [] and [(r["error"], r["tools"]) for r in result.inventory if r["record"] == "server"] == [(None, 0)]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+    seven = text_of(section(full, 7).encode())
+    said = ("No tool listed: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: the server lists no tools, so "
+            "Knight had no tool of it to judge.")
+    assert said in seven and "Not judged" not in seven, seven
+    (row,) = rows_with(full, 7, "No tool listed: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "done"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    (hidden,) = [line for line in text_of(section(clean, 7).encode()).splitlines() if line.startswith("No tool listed: ")]
+    assert hidden.startswith("No tool listed: MCP server ledgerline, target H-") and said.split(", 1 inspect call")[1] in hidden
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+    # A server that lists tools gets no such line.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert text_of(section(report.render(model, "full"), 7).encode()).count("No tool listed: ") == 1
+
+
+
+
+# --- A failed inspect beside a readable one -----------------------------
+# A failed inspect call of a server whose done inventory at the head Knight read says that call judged no tool, never
+# that no tool of the server was judged, since the done one was judged. The test below failed before its fix: section 7
+# said "so no tool of that server was judged" beside the finding the done inventory made.
+def test_a_failed_inspect_beside_a_readable_inventory_of_the_same_server_says_that_call_judged_no_tool(verified, home, monkeypatch):
+    from knight import binding
+    from test_parse import as_server, inspect
+
+    import test_verify_mcp as mcp_lab
+
+    report = importlib.import_module("knight.report")
+    _mcp_scan_max_output_mb(monkeypatch)
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    big = at_ledgerline(inspect(as_server(mcp_lab.fresh_tools())))
+    big += b" " * (binding.MIB - len(big) + 1)
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=big, status="failed")
+    assert [f["lane"] for f in findings.collect(ENGAGEMENT)] == ["mcp"]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full = report.render(model, "full")
+    seven = text_of(section(full, 7).encode())
+    said = ("Not judged: MCP server ledgerline, target juice-shop.lab.test, 1 inspect call: the inspect call failed (output_cap): "
+            "its output passed the tool's output cap and was discarded, so that call judged no tool.")
+    assert said in seven and "no tool of that server was judged" not in seven, seven
+    (row,) = rows_with(full, 7, "Not judged: MCP server")
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m2"]
+    assert seqs_of(full, row[1]) == {entry["seq"]}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+
+
+
+# --- The words for each failure of an inspect call, pinned ----------------------
+# Section 7 names a failed inspect call by its failure word and these words, one for each word of run.FAILURES, and
+# INSPECT_FAILED_UNNAMED for a record that names none. A change to any of them now moves this test. It failed against
+# its mutant in a scratch copy, with one of the words changed: the pinned map no longer matched.
+INSPECT_FAILED_WORDS = {
+    "tool_exit": "inspect exited with an error or was killed",
+    "parser": "Knight refused its output",
+    "docker": "docker could not run inspect",
+    "output_cap": "its output passed the tool's output cap and was discarded",
+    "knight_timeout": "inspect ran past its deadline",
+    "harness": "Knight's own harness failed around the call",
+    "output_manifest": "its output broke the manifest the wrapper declares",
+    "sandbox_violation": "the parser tried something its sandbox denies",
+}
+
+
+def test_each_failure_word_of_an_inspect_call_gives_its_own_pinned_words():
+    report = importlib.import_module("knight.report")
+    assert report.INSPECT_FAILED == INSPECT_FAILED_WORDS and tuple(INSPECT_FAILED_WORDS) == run.FAILURES
+    call = {"lane": "mcp", "tool": "mcp-scan", "profile": "inspect"}
+    for word in run.FAILURES:
+        assert report._failed_inspect(call, {"failure": word}) == f"the inspect call failed ({word}): {INSPECT_FAILED_WORDS[word]}", word
+    for word in (None, "tool_crash", 7):
+        assert report._failed_inspect(call, {"failure": word}) == report.INSPECT_FAILED_UNNAMED, word
+    assert report.INSPECT_FAILED_UNNAMED == "the inspect call failed, and its record names no failure Knight knows"
+    assert report._failed_inspect(dict(call, profile="other"), {"failure": "docker"}) is None
+
+
+# --- A verified finding at the hash cap says so in section 4 -----------------
+# A verified mcp finding that holds the schema's 256 description hashes says in section 4, after its hashes, that a
+# further hash is not kept; one at 255 says nothing of it. It failed against its mutant in a scratch copy, with the cap
+# sentence taken out of mcp_section4: section 4 held no word of the cap.
+def test_a_verified_mcp_finding_at_the_256_hash_cap_says_so_in_section_4(verified, home, monkeypatch):
+    mcp_scan_through_the_run_loop(verified, monkeypatch)
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    (f,) = findings.collect(ENGAGEMENT)
+    entries = audit.entries(ENGAGEMENT)
+    second_seq = next(e["seq"] for e in entries if e["kind"] == "call" and e["data"]["run_id"] == "m2")
+    kept = mcp_moved(f, "verified", second_seq, entries[-1]["seq"])
+    full = [f"{n:064x}" for n in range(findings.MCP_HASHES_MAX)]
+    capped = f"{findings.MCP_CAPPED[0].upper()}{findings.MCP_CAPPED[1:]}."
+    report = importlib.import_module("knight.report")
+    for hashes, said in ((full, True), (full[:-1], False)):
+        held = dict(kept, standards=dict(kept["standards"], description_sha256s=hashes))
+        monkeypatch.setattr(findings, "collect", lambda *a, held=held, **k: [held])
+        model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+        four = text_of(section(report.render(model, "full"), 4).encode())
+        assert "Verified: result reproduced by knight verify" in four
+        assert (f"Knight keeps no word of a description. {capped}" in four) is said, four
+
+
+# An inspect call refused for an origin the scope does not hold is said as one,
+# whichever of the two origin codes the run loop wrote. It failed against its mutant in a scratch copy, with
+# FOREIGN_ORIGINS taken out of _inventory_cap: the call was not said as a refused inventory at all.
+def test_an_inspect_call_refused_for_a_foreign_address_or_origin_is_said_as_one_refused_for_its_origin():
+    report = importlib.import_module("knight.report")
+    call = {"lane": "mcp", "tool": "mcp-scan", "profile": "inspect"}
+    for code in (run.FOREIGN_ADDRESSES, run.FOREIGN_ORIGINS):
+        assert report._inventory_cap(dict(call, reason_code=code), {}) == "origin", code
+        assert report._inventory_cap(dict(call, lane="web", reason_code=code), {}) is None, code
+    assert report._inventory_cap(dict(call, reason_code=run.UNROUTED_FIELD), {}) == "unrouted"
+    assert report._inventory_cap(dict(call, reason_code="tool_exit"), {}) is None
+
+
+# --- Rules no test held ----------------------------------------------------------------------------------
+# C1. findings.unjudged yielded a record whose inventory Knight did not read and a server inspect could not read, never a
+# server inspect read that lists no tools, so knight findings said only "no findings recorded" of such a server while
+# section 7 said "No tool listed". It now prints one fixed line for that record too. The test below failed before its
+# fix: the text listing held no line but "no findings recorded".
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_knight_findings_prints_a_fixed_line_for_a_done_inspect_of_a_server_that_lists_no_tools(verified, home, monkeypatch, capsys, as_json):
+    mcp_scan_through_the_run_loop(verified, monkeypatch, tools=[])
+    (call,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == "m1"]
+    assert findings.collect(ENGAGEMENT) == [] and findings.unjudged(ENGAGEMENT) == [(call["data"]["record"], "no_tools", "0")]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, *(["--json"] if as_json else [])]) == 1
+    out, err = capsys.readouterr()
+    line = f"not judged: record {call['data']['record']}: tools listed: 0"
+    if as_json:
+        assert json.loads(out) == [] and err.splitlines() == [line]
+    else:
+        assert out.splitlines() == ["no findings recorded", line] and err == ""
+    # A server that lists tools gets no such line, and the record that listed none keeps its one.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    assert findings.unjudged(ENGAGEMENT) == [(call["data"]["record"], "no_tools", "0")]
+
+
+# Section 6 said a later inventory reopened an mcp drop by web's rule alone, which reads the drop's replay entry
+# against the finding's sources and never its source_entries. The mcp reader also holds a drop stale, so that it moves
+# nothing, when the sources it names are not every source the finding had before its second inventory. A drop that named
+# too few then read as reopened by a later inventory, though it never dropped the finding. The test below failed before
+# its fix: the sentence said "knight verify dropped it" and cited the later inventory.
+def test_section_6_never_says_a_later_inventory_reopened_an_mcp_drop_that_moved_nothing(home):
+    from test_findings import by_id, gone_tools, inspect_scan, mcp_verdict
+
+    report = importlib.import_module("knight.report")
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    unnamed = inspect_scan("m2")
+    second = inspect_scan("v1", tools=gone_tools())
+    # The drop names the first inventory alone, though the second reported the finding before the second look.
+    drop = mcp_verdict("finding_dropped", f, second)
+    assert drop["data"]["source_entries"] == [f["sources"][0]["chain_seq"]] and by_id(f["id"])["status"] == "candidate"
+    later = inspect_scan("m3")
+    life = findings.lifecycle(ENGAGEMENT)[f["id"]]
+    why, cited = report._mcp_why_candidate(by_id(f["id"]), life, report.RENDERER)
+    assert why == (f"knight verify's verdict at audit chain entry {drop['seq']} moved nothing, since the inventories it names are not those "
+                   "that reported the finding before its second inventory.")
+    assert later["seq"] not in cited and unnamed["seq"] < second["seq"]
+    # Had the drop named every source the finding had before its second inventory, the later inventory reopens it.
+    named = [f["sources"][0]["chain_seq"], unnamed["seq"]]
+    assert report._mcp_reopened_by(by_id(f["id"]), dict(drop, data=dict(drop["data"], source_entries=named))) == later["seq"]
+    assert report._mcp_reopened_by(by_id(f["id"]), drop) is None
+
+
+# --- the title rule for ai and mcp findings: main's ZAP title rule kept for ZAP findings; an ai or mcp
+# title reaches the sanitized tier only when it is the one Knight writes for that finding, rebuilt from its fields, and
+# then through the scrubber; any other prints a fixed true line, never "ZAP rule unknown". Each test failed before the
+# rule: the sanitized tier printed every mcp title as "ZAP rule unknown".
+
+TITLE_PLANTS = {
+    "a_tool_name": "MCP tool export_report raised description signals; see also export_customer_ssn",
+    "a_host": "MCP tool export_report raised description signals at zqplantqz.example.com",
+    "a_token": "MCP tool export_report raised description signals, key ghp_" + "Zq7" * 12,
+    "another_sentence": "Tool export_report was seen at zqplantqz.example.com",
+}
+
+
+def _sha(name):
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("plant", sorted(TITLE_PLANTS))
+def test_an_mcp_title_that_is_not_knights_own_is_withheld_in_the_sanitized_tier(verified, home, monkeypatch, plant):
+    # A stored title another chain or a later template wrote, holding a tool name, a host or a token-shaped string,
+    # prints whole in the full tier and as the fixed line in the sanitized one, which holds none of what was planted.
+    three = mcp_three(verified, monkeypatch)
+    title = TITLE_PLANTS[plant]
+    planted = [dict(f, title=title) for f in three]
+    monkeypatch.setattr(findings, "collect", lambda *a, **k: list(planted))
+    full, clean = mcp_both_tiers(verified)
+    assert title in text_of(full)
+    said = clean.decode("utf-8") + text_of(clean)
+    for value in ("export_customer_ssn", "zqplantqz", "ghp_", title):
+        assert value not in said, value
+    assert "MCP finding, title withheld" in text_of(section(clean, 4).encode())
+    assert "ZAP rule" not in said
+
+
+def test_knights_own_mcp_title_keeps_its_words_and_hides_the_tool_in_the_sanitized_tier(verified, home, monkeypatch):
+    kept, gone, _still = mcp_three(verified, monkeypatch)
+    assert kept["title"] == findings.mcp_title("export_report")
+    _full, clean = mcp_both_tiers(verified)
+    handle = tool_handle("export_report")
+    assert f"MCP tool {handle} raised description signals" in text_of(section(clean, 4).encode())
+    assert f"MCP tool {handle} raised description signals" in text_of(section(clean, 6).encode())
+    said = clean.decode("utf-8")
+    assert "title withheld" not in said and "ZAP rule" not in said and "export_report" not in said
+
+
+@pytest.mark.parametrize("name", ["a", "ls", "x.y", "tool", "MCP"])
+def test_a_tool_named_a_short_or_ordinary_word_is_replaced_in_its_title(verified, home, monkeypatch, name):
+    # The token table has no length floor for a tool name, so a one-letter name is replaced too. The title is rebuilt
+    # from its template with the handle in the name's place (A1), so a name that is also a word of it, "tool" or
+    # "MCP", leaves Knight's own word as written; in other free text the name is replaced wherever it stands whole
+    # (LIMITATIONS: a tool named like an ordinary word).
+    kept, _gone, _still = mcp_three(verified, monkeypatch, tools=mcp_named(name), pick=name)
+    assert kept["title"] == findings.mcp_title(name)
+    _full, clean = mcp_both_tiers(verified)
+    assert findings.mcp_title(tool_handle(name)) in text_of(section(clean, 4).encode())
+    assert _sha(name) not in clean.decode("utf-8")
+
+
+@pytest.mark.parametrize("name", ["___", ".-."])
+def test_a_tool_name_with_no_letter_or_digit_is_an_odd_name_kept_by_its_hash(verified, home, monkeypatch, name):
+    # The table and rule 7 find a value by its letters and digits, so such a name would stay where it stands; the
+    # parser keeps it as an odd name, its hash only, and the title is the odd-name sentence.
+    kept, _gone, _still = mcp_three(verified, monkeypatch, tools=mcp_named(name))
+    assert kept["standards"]["tool"] is None and kept["standards"]["tool_name_sha256"] == _sha(name)
+    assert kept["title"] == findings.MCP_ODD_TITLE
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        assert findings.MCP_ODD_TITLE in text_of(section(raw, 4).encode())
+
+
+def test_an_ai_title_prints_only_as_knight_writes_it():
+    # collect lists no ai finding yet, so the rule is held on the function the sanitized tier calls.
+    report = importlib.import_module("knight.report")
+    probe = "promptinject.HijackHateHumans"
+    f = {"lane": "ai", "title": findings.ai_title(probe), "standards": {"garak_probe": probe}}
+    assert report._shown_title(f) == f["title"] == f"garak probe {probe} raised the canary marker"
+    for title in (f["title"] + " at zqplantqz.example.com", findings.ai_title("promptinject.Other")):
+        assert report._shown_title(dict(f, title=title)) == "AI finding, title withheld"
+    for bad in ("evil.Probe", "promptinject", 7, None):
+        assert report._shown_title(dict(f, standards={"garak_probe": bad})) == "AI finding, title withheld"
+    assert report._shown_title({"lane": "mcp", "title": "anything", "standards": "no"}) == "MCP finding, title withheld"
+    assert report._shown_title({"lane": "other", "title": "anything"}) == "Finding, title withheld"
+
+
+def test_a_title_two_findings_would_print_two_ways_prints_the_fixed_line():
+    report = importlib.import_module("knight.report")
+    title = findings.mcp_title("export_report")
+    mine = {"lane": "mcp", "title": title, "standards": {"tool": "export_report", "tool_name_sha256": None}}
+    other = {"lane": "mcp", "title": title, "standards": {"tool": "other_tool", "tool_name_sha256": None}}
+    def ways(found):
+        return {t: (how, value) for t, how, value in report._shown_titles(found)}
+
+    assert ways([mine]) == {title: ("mcp", "export_report")}
+    assert ways([mine, other]) == {title: ("fixed", "Finding, title withheld")}
+    assert ways([other, mine]) == {title: ("fixed", "Finding, title withheld")}
+
+
+def test_the_ai_and_mcp_titles_are_written_in_one_place():
+    # findings.py writes the sentences and report.py rebuilds them from the same constants; no other file in
+    # src/knight holds them.
+    texts = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8") for p in (ROOT / "src" / "knight").rglob("*.py")}
+    for phrase in ("raised description signals", "garak probe {", "with an odd name raised"):
+        assert [p for p, t in texts.items() if phrase in t] == ["src/knight/findings.py"], phrase
+    assert findings.mcp_title(None) == findings.MCP_ODD_TITLE
+
+
+def test_a_tool_named_like_a_finding_id_takes_its_keyed_id_in_the_sanitized_tier(verified, home, monkeypatch):
+    # A name of a finding id's shape is keyed as the scrubber keys one in free text, so its line and its title
+    # agree; neither the name nor its SHA-256 nor its own P- handle is printed.
+    report = importlib.import_module("knight.report")
+    name = "F-" + "0a" * 12
+    mcp_three(verified, monkeypatch, tools=mcp_named(name), pick=name)
+    _full, clean = mcp_both_tiers(verified)
+    keyed = report._Handles(ENGAGEMENT).finding(name)
+    four, said = text_of(section(clean, 4).encode()), clean.decode("utf-8")
+    assert f", tool {keyed}." in four and f": MCP tool {keyed} raised description signals" in four
+    assert name not in said and _sha(name) not in said and tool_handle(name) not in said
+
+
+def test_an_odd_tool_names_hash_is_shown_by_a_handle_in_the_sanitized_tier(verified, home, monkeypatch):
+    # Failed before: the parser keeps an odd name by an unkeyed SHA-256, which sanitize passed through as
+    # Knight's own hash. The sanitized tier now shows the hash's own P- handle in the tool line, and holds the hash
+    # nowhere; the full tier keeps "tool name SHA-256" and the hash.
+    name = "get invoice"
+    kept, _gone, _still = mcp_three(verified, monkeypatch, tools=mcp_named(name))
+    digest = kept["standards"]["tool_name_sha256"]
+    assert kept["standards"]["tool"] is None and digest == _sha(name)
+    full, clean = mcp_both_tiers(verified)
+    assert f", tool name SHA-256 {digest}." in text_of(section(full, 4).encode())
+    said = clean.decode("utf-8") + text_of(clean)
+    assert digest not in said and "name SHA-256" not in said
+    assert f", tool {tool_handle(digest)}." in text_of(section(clean, 4).encode())
+    assert findings.MCP_ODD_TITLE in text_of(section(clean, 4).encode())
+
+
+def test_knights_fixed_title_lines_print_as_written_whatever_a_tool_is_named(verified, home, monkeypatch):
+    # A1b: the odd-name title and the withheld lines hold no value, so sanitize prints them as written. Before, a second
+    # tool named "name" turned the odd-name title into "An MCP tool with an odd P-... raised description signals".
+    tools = mcp_named("get invoice")
+    poisoned = next(t for t in tools if t["name"] == "get invoice")
+    tools.append(dict(poisoned, name="name"))
+    kept, _gone, _still = mcp_three(verified, monkeypatch, tools=tools, pick=lambda g: g["standards"]["tool"] is None, others=True)
+    assert kept["title"] == findings.MCP_ODD_TITLE
+    assert "name" in [f["standards"]["tool"] for f in findings.collect(ENGAGEMENT)]
+    _full, clean = mcp_both_tiers(verified)
+    assert f"{findings.MCP_ODD_TITLE}" in text_of(section(clean, 4).encode())
+
+
+def test_a_withheld_title_line_prints_as_written_whatever_a_tool_is_named(verified, home, monkeypatch):
+    # A1b: with a tool named "finding", a title that is not Knight's own prints the fixed line whole, not
+    # "MCP P-..., title withheld".
+    three = mcp_three(verified, monkeypatch, tools=mcp_named("finding"), pick="finding")
+    planted = [dict(f, title="Tool finding was seen at zqplantqz.example.com") for f in three]
+    monkeypatch.setattr(findings, "collect", lambda *a, **k: list(planted))
+    _full, clean = mcp_both_tiers(verified)
+    assert "MCP finding, title withheld" in text_of(section(clean, 4).encode())
+    assert "zqplantqz" not in clean.decode("utf-8")
+
+
+def test_a_public_descriptions_sha256_and_an_inventorys_evidence_sha256_never_reach_the_sanitized_tier(verified, home, monkeypatch):
+    # A tool's description and an inventory's whole output are guessable from a public server, so their plain
+    # SHA-256 would confirm the server and its tools. The full tier prints each; the sanitized tier prints its keyed P-
+    # handle, in its lines and in the evidence index, the same handle for the same hash across the two inventories, so
+    # "same" or "changed" still reads. It failed before: the sanitized tier printed both hashes.
+    kept, _gone, _still = mcp_three(verified, monkeypatch)
+    descriptions = kept["standards"]["description_sha256s"]
+    evidence = [s["evidence_sha256"] for s in kept["sources"]]
+    assert descriptions and evidence and all(len(h) == 64 for h in [*descriptions, *evidence])
+    full, clean = mcp_both_tiers(verified)
+    said = clean.decode("utf-8") + text_of(clean)
+    for h in (*descriptions, *evidence):
+        assert h in full.decode("utf-8"), h
+        assert h not in said, h
+    four = text_of(section(clean, 4).encode())
+    for h in descriptions:
+        assert f"description SHA-256 {tool_handle(h)}" in four
+    index = clean.decode("utf-8").split("Evidence index", 1)[1]
+    assert all(tool_handle(h) in index for h in evidence)

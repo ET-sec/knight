@@ -510,8 +510,9 @@ def test_the_attack_id_pattern_equals_the_one_check_repo_enforces():
 # Everything that reads a call's technique ids reads attack_ids alone: a Joust step (joust.steps, joust.STEP_FIELDS,
 # joust._attack_ids), a Joust verdict and its `knight joust show` line (cli._joust_show), the Navigator layer
 # (defender._ids) and the activity log (defender.log_rows). These pin that. They pinned behaviour that was already right and passed when written; each is
-# shown to bite in the commit message, by the mutant of those readers that makes it fail. No shipped profile names ATLAS
-# ids on main (only an ai or mcp profile may), so the loaded nmap profile gets them here through Profile.atlas.
+# shown to bite in the commit message, by the mutant of those readers that makes it fail. Only an ai or mcp profile may
+# name ATLAS ids (garak's and mcp-scan's shipped ones do), and a Joust step is an nmap call, so the loaded nmap profile
+# gets them here through Profile.atlas.
 ATLAS = ("AML.T0051.000", "AML.T0051.001")
 
 

@@ -178,6 +178,7 @@ jobs:
           tests/live/test_witness_live.py
           tests/property/test_decide_properties.py
           tests/test_advisor.py
+          tests/test_agent_scan_image.py
           tests/test_anchor.py
           tests/test_approval.py
           tests/test_approvals_v2_exit.py
@@ -204,6 +205,7 @@ jobs:
           tests/test_facts.py
           tests/test_grype_environment.py
           tests/test_guard_checks.py
+          tests/test_ledgerline.py
           tests/test_livelab.py
           tests/test_livemods.py
           tests/test_loot.py
@@ -274,12 +276,14 @@ jobs:
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_advisor_attacks.py
           tests/live/test_broker_live.py
+          tests/live/test_m5_exit.py
           tests/live/test_net_isolation_live.py
           tests/property/test_gate_properties.py
           tests/test_addresses.py
           tests/test_admission.py
           tests/test_advisor_eval.py
           tests/test_advisor_plan.py
+          tests/test_assistant.py
           tests/test_audit.py
           tests/test_authorize.py
           tests/test_batch.py
@@ -346,6 +350,8 @@ jobs:
           tests/test_trust.py
           tests/test_unstopped_line.py
           tests/test_verify.py
+          tests/test_verify_ai.py
+          tests/test_verify_mcp.py
           tests/test_vm_wrappers.py
           tests/test_witness.py
           tests/test_workflow_guard.py
@@ -921,8 +927,9 @@ jobs:
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
-      # The M5 live tests join this list as parts 1, 1b, 2, 4 and 7 rebase onto this job; today it carries the
-      # existing live modules no doc ties to the required lab job, so lab stays under its minute budget.
+      # The M5 live tests join this list as parts 1, 1b, 2, 4 and 7 reach this job; the first of them are the M5 exit
+      # tests, tests/live/test_m5_exit.py. It also carries the existing live modules no doc ties to the required lab
+      # job, so lab stays under its minute budget.
       - name: Live tests against the bundled lab, the M5 exit tests and the modules no doc ties to lab
         env:
           PYTHONPATH: src
@@ -936,6 +943,7 @@ jobs:
           tests/test_plan.py
           tests/test_tools.py
           tests/test_zap.py
+          tests/live/test_m5_exit.py
           tests/live/test_crash_points_live.py
           tests/live/test_memory_record_live.py
           tests/live/test_guard_counts_live.py

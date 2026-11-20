@@ -106,7 +106,7 @@ MAX_CALLS = 10000
 MAX_NAMED = 50
 # What run.py `_execute` drops from a call before anything reads it, beside `approval`, which the dispatcher reads
 # first; and `call_id`, which only knightd mints.
-HARNESS_FIELDS = ("resolved_address", "planned", "egress_port", "replay_of", "daemon", *gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
+HARNESS_FIELDS = (*run.HARNESS_ONLY, *gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
 DROPPED = (*HARNESS_FIELDS, "call_id")
 REQUEST_KEYS = {"scope", "pub", "batch", "workers", "per_target", "allow_rootful", "calls", "interactive", "background"}
 # The expected seconds of a lookup in the OSINT lane, which runs no container.

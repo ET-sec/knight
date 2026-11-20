@@ -27,7 +27,8 @@ BODY = b"nmap source tarball, a stand-in\n"
 BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
-FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "scrapling": "crawler"}
+FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "scrapling": "crawler", "garak": "garak",
+           "mcp-scan": "agent-scan"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
 FAILED_KEYS = {"tool", "version", "stage", "reason"}
 REAL_FETCH = supply.fetch
@@ -162,11 +163,11 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
     assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
-    # ZAP and Scrapling pin no signer identity, and install as the tools exempt by name (default D-A):
-    # their tools chain entries say so, and the others' carry the manifest row alone.
+    # ZAP, Scrapling, garak and mcp-scan pin no signer identity, and install as the tools exempt by name (default
+    # D-A): their tools chain entries say so, and the others' carry the manifest row alone.
     for e in entries:
         tool = e["data"]["tool"]
-        if tool in ("zap", "scrapling"):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan"):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -178,7 +179,7 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # it refuses at the fetch stage, not installable, with the screen's reason, fetching and building nothing, while
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling"})
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan"})
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)
     assert found["zap"]["status"] == found["nmap"]["status"] == "installed", found
@@ -305,6 +306,55 @@ def test_the_whole_build_checks_read_stages_and_whole_lines(tmp_path):
         "held to the hashes requirements.txt pins: RUN pip install --require-hashes scrapling"]
 
 
+TORCH_WHEEL = "torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_{arch}.whl"
+TORCH_HASH = {"x86_64": "0955c7e3446326293f48af18fad67872fa31dee5a36a87690eb9e5be8b465be3",
+              "aarch64": "75941d429aaf4450bcd364345d7677e2d54aad45b38fbfcb1c0552450a6e9c40"}
+
+
+def direct_wheel(arch, host="download.pytorch.org", marker=None, hashes=None, file=None):
+    """One requirement line naming a wheel by its address, in the form garak/requirements.txt pins PyTorch's CPU build."""
+    marker = f'platform_machine == "{arch}"' if marker is None else marker
+    file = TORCH_WHEEL.format(arch=arch) if file is None else file
+    hashes = [TORCH_HASH[arch]] if hashes is None else hashes
+    return (f"torch @ https://{host}/whl/cpu/{file}{' ; ' + marker if marker else ''} \\\n"
+            + " \\\n".join(f"    --hash=sha256:{h}" for h in hashes) + "\n")
+
+
+def test_a_wheel_named_by_its_address_stands_in_for_a_version_only_on_a_trusted_host(tmp_path):
+    # garak takes PyTorch's CPU build, which PyPI does not serve, as one direct
+    # wheel address and SHA-256 per architecture, with no second index. Such a line holds one file to one hash as
+    # name==version does, so the tree check takes it, but only on a host the tool's trust row names, for one wheel of
+    # that name, one hash, and a platform_machine marker for the architecture the wheel is built for, once each.
+    folder = tmp_path / "garak"
+    folder.mkdir()
+    (folder / "Dockerfile").write_text(f"FROM {CRAWLER_BASE}\nRUN pip install --require-hashes -r /r/requirements.txt\n",
+                                       encoding="utf-8")
+    hosts = ("pypi.org", "files.pythonhosted.org", "download.pytorch.org")
+    (folder / "requirements.txt").write_text(ANYIO + direct_wheel("x86_64") + direct_wheel("aarch64"), encoding="utf-8")
+    assert supply._hashed_tree(folder, hosts) == []
+    # With no hosts, as for a row that lists none, a direct address is never taken.
+    assert [f.split(" names")[0] for f in supply._hashed_tree(folder)] == ["garak/requirements.txt: torch"] * 2
+    refused = {
+        "another host": direct_wheel("x86_64", host="example.com"),
+        "two hashes": direct_wheel("x86_64", hashes=[TORCH_HASH["x86_64"], TORCH_HASH["aarch64"]]),
+        "no marker": direct_wheel("x86_64", marker=""),
+        "another marker": direct_wheel("x86_64", marker='sys_platform == "linux"'),
+        "the other architecture's wheel": direct_wheel("aarch64", file=TORCH_WHEEL.format(arch="x86_64")),
+        "another project's wheel": direct_wheel("x86_64", file="numpy-2.5.4-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        "not a wheel": direct_wheel("x86_64", file="torch-2.15.0.tar.gz"),
+        "a query": direct_wheel("x86_64", file=TORCH_WHEEL.format(arch="x86_64") + "?x=1"),
+        "the same architecture twice": direct_wheel("x86_64") + direct_wheel("x86_64"),
+    }
+    for why, text in refused.items():
+        (folder / "requirements.txt").write_text(ANYIO + text, encoding="utf-8")
+        found = supply._hashed_tree(folder, hosts)
+        assert len(found) == 1 and found[0].startswith("garak/requirements.txt: torch names a wheel by its address"), (
+            why, found)
+    (folder / "requirements.txt").write_text(ANYIO + direct_wheel("x86_64").replace("https://", "http://"),
+                                             encoding="utf-8")
+    assert len(supply._hashed_tree(folder, hosts)) == 1
+
+
 def test_the_pin_check_reads_copies_mounts_exec_form_and_fetches(tmp_path):
     # The forms the folders above do not reach. A COPY --from or a RUN --mount from= that names an
     # earlier stage, by name or by index, names no image; one that names an image needs a digest. An exec-form RUN that
@@ -408,7 +458,7 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"add", "update", "union", "__or__"} \
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
-    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling'})")], bound
+    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body

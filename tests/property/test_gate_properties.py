@@ -329,7 +329,7 @@ def drop_between(before: list[str], drop: list[str], after: list[str]) -> Callab
 # Each stand-in, the patch that makes it, and the properties it breaks (the first is the one it is named for).
 STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "allow while halted": (drop_lines(40, ["\tnot halted"]), ("allow_means_no_reason", "allow_means_not_halted")),
-    "allow outside the window": (drop_lines(51, ["\tin_window"]), ("run_wide_means_no_allow", "allow_means_in_window")),
+    "allow outside the window": (drop_lines(52, ["\tin_window"]), ("run_wide_means_no_allow", "allow_means_in_window")),
     "no reason for a call outside the window": (
         drop_once(['deny contains "call is outside the engagement window" if not in_window']),
         ("no_reason_means_allow",),

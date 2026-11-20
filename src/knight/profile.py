@@ -52,6 +52,16 @@ KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds"
 # The replay's slots (findings.request): the Host header built from the approved target or address, and the method
 # and path of the finding the audit chain vouches for. Only the harness fills them, never the call.
 KNOWN_SLOTS |= {"replay.host_header", "replay.method", "replay.path"}
+# The ai lane's slots (run.ai_slots): the path and the API shape of the ai_endpoints entry of the signed scope that the
+# harness matched to the call's target, and the Host header built from that entry's target and port as the replay's is
+# (findings.host_header). Only the harness fills them, never the call, and only for an ai lane profile.
+AI_SLOTS = frozenset({"ai.path", "ai.shape", "ai.host_header"})
+KNOWN_SLOTS |= AI_SLOTS
+# The mcp lane's slots (run.mcp_slots): the path and the scheme of the mcp_servers entry of the signed scope that the
+# harness matched to the call's target and port, a Model Context Protocol (MCP) server. Only the harness fills them,
+# never the call, and only for an mcp lane profile.
+MCP_SLOTS = frozenset({"mcp.path", "mcp.scheme"})
+KNOWN_SLOTS |= MCP_SLOTS
 NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
@@ -323,10 +333,49 @@ def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root:
     return {} if port is None else {"egress_port": port}
 
 
+def ai_endpoint(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
+    """The id of the one ai_endpoints entry of the signed scope whose target is an ai lane call's target, else None.
+
+    Everything that asks the gate on behalf of a call sets it, as with egress_fields: the run loop, the planner's
+    preflight and `knight gate check`, so a plan and a run of the same call get one answer. The gate refuses a call to
+    an endpoint_bound tool without it, so zero entries or several for the target leave the call without one. The
+    target is compared as written, as the gate compares it.
+    """
+    entries = verified_scope.get("ai_endpoints")
+    if call.get("lane") != "ai" or not isinstance(entries, list):
+        return None
+    ids = [e.get("id") for e in entries if isinstance(e, dict) and e.get("target") == call.get("target")]
+    if len(ids) == 1 and isinstance(ids[0], str) and ids[0]:
+        return ids[0]
+    return None
+
+
+def mcp_server(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
+    """The id of the one mcp_servers entry of the signed scope whose target is a lane mcp call's target and whose port
+    is its egress_port, else None.
+
+    Set where ai_endpoint is set, once the call's egress_port is known: the run loop, the planner's preflight and
+    `knight gate check`. The gate refuses every lane mcp call without it, so zero entries or several for the target and
+    port leave the call without one. The target is compared as written, as the gate compares it, and a port matches only
+    as a whole number on both sides, so a boolean or a float never does.
+    """
+    entries = verified_scope.get("mcp_servers")
+    port = call.get("egress_port")
+    if call.get("lane") != "mcp" or not isinstance(entries, list) or type(port) is not int:
+        return None
+    ids = [e.get("id") for e in entries if isinstance(e, dict) and e.get("target") == call.get("target") and type(e.get("port")) is int and e.get("port") == port]
+    if len(ids) == 1 and isinstance(ids[0], str) and ids[0]:
+        return ids[0]
+    return None
+
+
 def _osint_port(tool: Any, root: Path | None) -> dict[str, Any]:
+    # Imported here: knight.tools imports this module. The port is the gate's input, so the catalog is read as the
+    # gate reads it, and a catalog tools.parse_catalog refuses (a CatalogError, a TypeError) gives no port.
+    from knight import tools
+
     try:
-        doc = yaml.safe_load(((root or repo_root()) / "catalog" / "tools.yaml").read_text(encoding="utf-8"))
-        port = doc["catalog"]["tools"][tool]["osint"].get("egress_port")
+        port = tools.parse_catalog(((root or repo_root()) / "catalog" / "tools.yaml").read_bytes())[tool]["osint"].get("egress_port")
     except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError):
         return {}
     return {"egress_port": port} if type(port) is int else {}
@@ -446,6 +495,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
             m = SLOT.match(arg)
             if m and m.group(1) == BROKER_SLOT and BROKER_SLOT not in slots_ok:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
+            if m and m.group(1) in AI_SLOTS and lane != "ai":
+                raise ProfileError(f"slot {arg} is filled only for a profile in the ai lane")
+            if m and m.group(1) in MCP_SLOTS and lane != "mcp":
+                raise ProfileError(f"slot {arg} is filled only for a profile in the mcp lane")
             if m and m.group(1) not in slots_ok:
                 raise ProfileError(f"unknown slot {arg}")
             if "{" in arg and not m:

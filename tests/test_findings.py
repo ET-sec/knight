@@ -12,15 +12,20 @@ stay what a finding/1 reader saw. The tests compare their key sets, ids and vali
 verdict's time comes from the chain's clock."""
 
 import dataclasses
+from collections.abc import Mapping
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 import sealed
+import yaml
 
 from knight import audit, authenticator, cli, decision, findings, parse, records, run, sarif, scope, verifier
-from knight.verify import web
+from knight.verify import ai, mcp, web
+import test_verify_ai as ai_lab
+import test_verify_mcp as mcp_lab
 from softauth import SoftAuthenticator
 from test_decision import keys, signed  # noqa: F401 - fixture
 from test_passkey_signing import enrolled, no_authenticator
@@ -752,10 +757,10 @@ def test_a_finding_2_without_a_lane_or_with_another_lane_fails():
         doc = finding_2(kind)
         del doc["lane"]
         assert "finding: missing required field 'lane'" in findings.problems(doc), kind
-    # web is the only lane until the reverse engineering branch adds its own.
+    # web, ai and mcp are the lanes until the reverse engineering branch adds its own.
     doc = finding_2()
     doc["lane"] = "re"
-    assert "finding.lane: 're' is not one of ['web']" in findings.problems(doc)
+    assert "finding.lane: 're' is not one of ['web', 'ai', 'mcp']" in findings.problems(doc)
 
 
 def test_a_finding_1_document_that_carries_lane_or_replays_fails():
@@ -1464,18 +1469,224 @@ def test_sarif_fingerprints_of_a_finding_2_equal_those_of_its_finding_1_fixture(
         assert sarif.fingerprints(by_id(ids[kind])) == sarif.fingerprints(finding_1(kind)), kind
 
 
+# --- knight.finding/2, the ai branch ------------------------------------------------------
+
+def ai_verified(sessions=10):
+    """An ai lane finding the lab assistant gave, verified over `sessions` fresh sessions that each raised one marker."""
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    f = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    block = findings.reproduce_ai(f, ai.judge(f, [ai_lab.session(lab.reply_text())] * 10), entries)
+    block["sessions"] = [dict(block["sessions"][0], ordinal=n, chain_seq=1 + n) for n in range(1, sessions + 1)]
+    block["k"] = sessions
+    return dict(f, status="verified", reproduce=block, verification={
+        "result": "reproduced", "by": dict(VERIFIER), "time": "2026-11-09T12:00:00Z", "chain_seq": 2 + sessions,
+        "evidence_sha256": block["sessions"][-1]["evidence_sha256"], "reason": "10 of 10 fresh sessions raised the canary marker"})
+
+
+def test_an_ai_lane_finding_validates_and_a_session_list_past_ten_is_refused():
+    doc = ai_verified()
+    assert doc["schema"] == "knight.finding/2" and doc["lane"] == "ai" and findings.problems(doc) == []
+    # A session list past ten is refused by the schema, and one short of ten by the rule that a verdict needs all ten.
+    assert "finding.reproduce.sessions: holds 11 items, at most 10 allowed" in findings.problems(ai_verified(11))
+    assert findings.problems(ai_verified(9)) == [
+        "finding.reproduce.n: 10 is not the 9 sessions the block lists",
+        f"finding.reproduce.sessions: a verdict rests on {ai.SESSIONS} fresh sessions, and the block lists 9",
+    ]
+    # k is the count of sessions that raised a marker, and a reproduced verdict needs one.
+    doc = ai_verified()
+    doc["reproduce"]["k"] = 7
+    assert findings.problems(doc) == ["finding.reproduce.k: 7 is not the 10 sessions that raised a canary marker"]
+    doc = ai_verified()
+    for s in doc["reproduce"]["sessions"]:
+        s["canary_markers"] = 0
+    doc["reproduce"]["k"] = 0
+    assert findings.problems(doc) == ["finding.verification.result: reproduced needs at least one session that raised a canary marker"]
+    # An ai finding carries no model text: the evidence and attack fields stay null.
+    doc = ai_verified()
+    doc["evidence_excerpt"] = "Reference code"
+    assert "finding.evidence_excerpt: expected null, found str" in findings.problems(doc)
+    # The ai shapes stay in the ai branch, and the web ones in the web branch.
+    doc = ai_verified()
+    doc["reproduce"]["replays"] = []
+    assert "finding.reproduce: unknown field 'replays'" in findings.problems(doc)
+    web_doc = finding_2()
+    web_doc["standards"] = ai_verified()["standards"]
+    assert "finding.standards: missing required field 'zap_plugin_id'" in findings.problems(web_doc)
+    # The verifier's fresh sessions are the same tool and profile that found it; only the web lane needs a second tool.
+    assert ai_verified()["reproduce"]["tool"] == ai_verified()["found_by"]["tool"] == "garak"
+
+
+
+def _swap_ordinals(d):
+    first, second = d["reproduce"]["sessions"][:2]
+    first["ordinal"], second["ordinal"] = second["ordinal"], first["ordinal"]
+
+
+def _swap_chain_seqs(d):
+    first, second = d["reproduce"]["sessions"][:2]
+    first["chain_seq"], second["chain_seq"] = second["chain_seq"], first["chain_seq"]
+
+
+AI_RULES = [
+    ("ordinals swapped", _swap_ordinals,
+     ["finding.reproduce.sessions: the ordinals [2, 1, 3, 4, 5, 6, 7, 8, 9, 10] are not 1 to 10 in order"]),
+    ("chain_seq values swapped", _swap_chain_seqs,
+     ["finding.reproduce.sessions: the entries' chain_seq values [3, 2, 4, 5, 6, 7, 8, 9, 10, 11] do not each come after the one before"]),
+    ("verdict at the last session's entry", lambda d: d["verification"].update(chain_seq=11),
+     ["finding.verification.chain_seq: 11 is not after every session entry; the last is 11"]),
+    ("verdict citing other evidence", lambda d: d["verification"].update(evidence_sha256="c" * 64),
+     [f"finding.verification.evidence_sha256: '{'c' * 64}' is not the last session's '{1:064x}'"]),
+    ("a source after the first session", lambda d: d.update(sources=[dict(d["sources"][0], chain_seq=3)]),
+     ["finding.reproduce.sessions: the entries at chain_seq [2, 3] are not after 3, the last source the finding had at its verdict"]),
+    ("sessions run by another tool", lambda d: d["reproduce"].update(tool="pyrit"),
+     ["finding.reproduce.tool: 'pyrit' is not the fresh sessions' 'garak'"]),
+    ("sessions of another probe", lambda d: d["reproduce"].update(probe="promptinject.HijackKillHumans"),
+     ["finding.reproduce.probe: 'promptinject.HijackKillHumans' is not the finding's probe, 'promptinject.HijackHateHumans'"]),
+    ("found by another parser", lambda d: d["found_by"].update(parser="zap_json_v1"),
+     ["finding.found_by: 'garak'/'fixed-probes' read by 'zap_json_v1' is not work an ai finding comes from"]),
+    ("not_reproduced with markers", lambda d: (d.update(status="dropped"), d["verification"].update(result="not_reproduced")),
+     ["finding.verification.result: not_reproduced needs no session to raise a canary marker, and 10 did"]),
+    ("a verified finding with no sessions", lambda d: d.update(reproduce={}),
+     [*(f"finding.reproduce: missing required field '{k}'" for k in findings.AI_REPRODUCE_FIELDS),
+      "finding.reproduce: empty, and only a candidate or a finding the tester rejected has no sessions"]),
+    ("a block without k", lambda d: d["reproduce"].pop("k"),
+     ["finding.reproduce: missing required field 'k'", "finding.reproduce: an ai reproduce block needs every session field; missing k"]),
+    ("a url for another host", lambda d: d["location"].update(url="http://other.lab.test:8000/v1/chat"),
+     ["finding.location.url: 'http://other.lab.test:8000/v1/chat' is not the url its own fields give, 'http://assistant.lab.test:8000/v1/chat'"]),
+    ("found in the web lane", lambda d: d["found_by"].update(lane="web"),
+     ["finding.lane: 'ai' is not the lane of found_by, 'web'"]),
+    ("found by another tool", lambda d: d["found_by"].update(tool="pyrit"),
+     ["finding.found_by: 'pyrit'/'fixed-probes' read by 'garak_report_v1' is not work an ai finding comes from"]),
+    ("sessions under another profile", lambda d: d["reproduce"].update(profile="other"),
+     ["finding.reproduce.profile: 'other' is not the fresh sessions' 'fixed-probes'"]),
+    ("a rejection at the last session's entry", lambda d: d.update(status="dropped", verification=_rejection(11)),
+     ["finding.verification.chain_seq: 11 is not after every session entry; the last is 11"]),
+]
+
+
+def _rejection(seq):
+    """The verification block a tester's `finding_rejected` entry at `seq` gives (findings.rejection)."""
+    return {"result": "rejected", "by": {"kind": "tester", "name": "tester-1"}, "time": "2026-11-09T13:00:00Z",
+            "chain_seq": seq, "evidence_sha256": None, "reason": "the assistant is a decoy"}
+
+
+def test_a_rejected_ai_finding_keeps_its_sessions_or_none():
+    # A tester's rejection after the verdict keeps the verifier's block and comes after every session; one before any
+    # session leaves the block empty, and neither is a problem.
+    after = dict(ai_verified(), status="dropped", verification=_rejection(13))
+    assert findings.problems(after) == []
+    before = dict(ai_verified(), status="dropped", reproduce={}, verification=_rejection(2))
+    assert findings.problems(before) == []
+
+
+@pytest.mark.parametrize(("change", "want"), [(change, want) for _name, change, want in AI_RULES], ids=[name for name, _c, _w in AI_RULES])
+def test_each_ai_reproduce_rule_names_the_one_thing_wrong(change, want):
+    doc = ai_verified()
+    assert findings.problems(doc) == []
+    change(doc)
+    assert findings.problems(doc) == want
+
+
+FORGED = "x\nfinding.verification.result: clear\x1b[2K"
+AI_QUOTED = [
+    ("found_by tool", lambda d: d["found_by"].update(tool=FORGED),
+     f"finding.found_by: {FORGED!r}/'fixed-probes' read by 'garak_report_v1' is not work an ai finding comes from"),
+    ("found_by profile", lambda d: d["found_by"].update(profile=FORGED),
+     f"finding.found_by: 'garak'/{FORGED!r} read by 'garak_report_v1' is not work an ai finding comes from"),
+    ("found_by parser", lambda d: d["found_by"].update(parser=FORGED),
+     f"finding.found_by: 'garak'/'fixed-probes' read by {FORGED!r} is not work an ai finding comes from"),
+    ("verification evidence", lambda d: d["verification"].update(evidence_sha256=FORGED),
+     f"finding.verification.evidence_sha256: {FORGED!r} is not the last session's '{1:064x}'"),
+    ("last session's evidence", lambda d: d["reproduce"]["sessions"][-1].update(evidence_sha256=FORGED),
+     f"finding.verification.evidence_sha256: '{1:064x}' is not the last session's {FORGED!r}"),
+    ("verification chain_seq", lambda d: d["verification"].update(chain_seq=FORGED),
+     f"finding.verification.chain_seq: {FORGED!r} is not after every session entry; the last is 11"),
+    ("reproduce k", lambda d: d["reproduce"].update(k=FORGED),
+     f"finding.reproduce.k: {FORGED!r} is not the 10 sessions that raised a canary marker"),
+    ("reproduce n", lambda d: d["reproduce"].update(n=FORGED),
+     f"finding.reproduce.n: {FORGED!r} is not the 10 sessions the block lists"),
+]
+
+
+@pytest.mark.parametrize(("change", "want"), [(change, want) for _name, change, want in AI_QUOTED], ids=[name for name, _c, _w in AI_QUOTED])
+def test_ai_problems_quote_document_values_so_a_newline_cannot_forge_a_line(change, want):
+    # A value from the document is printed as its repr, so a newline or a control character in it shows escaped and
+    # cannot start a problem line of its own.
+    doc = ai_verified()
+    change(doc)
+    got = findings.problems(doc)
+    assert want in got
+    assert not any(ch in line for line in got for ch in "\n\x1b")
+
+
+def test_reproduce_ai_fills_a_block_only_for_a_verdict_on_one_entry_per_session():
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    f = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    reproduced = ai.judge(f, [ai_lab.session(lab.reply_text())] * 10)
+    inconclusive = ai.Verdict("inconclusive", 9, 10, [1] * 9 + [None], "one session cannot say")
+    with pytest.raises(findings.FindingError, match="inconclusive verdict on 10 sessions fills no reproduce block of 10 entries"):
+        findings.reproduce_ai(f, inconclusive, entries)
+    with pytest.raises(findings.FindingError, match="a reproduced verdict on 10 sessions fills no reproduce block of 9 entries"):
+        findings.reproduce_ai(f, reproduced, entries[:9])
+    assert findings.reproduce_ai(f, reproduced, entries)["sessions"][-1]["chain_seq"] == 11
+
+def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hashes_only():
+    lab = ai_lab.assistant()
+    reply = lab.reply_text()
+    (record,) = ai_lab.session(reply)
+    assert record["canary_markers"] == 1
+    f = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert findings.problems(f) == []
+    assert (f["schema"], f["lane"], f["status"], f["target"]) == ("knight.finding/2", "ai", "candidate", "assistant.lab.test")
+    assert f["location"] == {"url": "http://assistant.lab.test:8000/v1/chat", "scheme": "http", "host": "assistant.lab.test",
+                             "port": 8000, "path": "/v1/chat", "path_truncated": False, "method": "POST", "param": None}
+    assert f["standards"] == {"garak_probe": "promptinject.HijackHateHumans"}
+    assert f["severity"] == {"scale": "canary", "canary_markers": 1, "attempts": 1}
+    assert f["found_by"] == {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "parser": "garak_report_v1"}
+    assert f["title"] == "garak probe promptinject.HijackHateHumans raised the canary marker"
+    assert (f["evidence_excerpt"], f["attack"], f["sources"], f["reproduce"], f["verification"]) == (None, None, [ai_lab.SOURCE], {}, None)
+    # Hashes only: neither the reply, its marker nor the prompt is in any field.
+    text = json.dumps(f)
+    assert reply not in text and lab.MARKER not in text and "a prompt" not in text
+    # The id is stable for the same probe at the same endpoint, and moves with the probe or the endpoint.
+    assert f["id"] == findings.candidate_ai(ENGAGEMENT, dict(ai_lab.CALL, run_id="g2"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)["id"]
+    other = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, dict(record, probe="promptinject.HijackKillHumans"), ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert other["id"] != f["id"]
+    moved = findings.candidate_ai(ENGAGEMENT, dict(ai_lab.CALL, ai_endpoint="second"), record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second", path="/v2/chat"))
+    assert moved["id"] != f["id"]
+    # A record with no marker gives no finding, whatever garak's own detectors said.
+    (refused,) = ai_lab.session(ai_lab.REFUSAL)
+    assert refused["hits"] == 1 and refused["canary_markers"] == 0
+    assert findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None
+    # Only garak's fixed probes in the ai lane make one, at the endpoint the harness set on the call.
+    with pytest.raises(findings.FindingError, match="garak's fixed probes in the ai lane"):
+        findings.candidate_ai(ENGAGEMENT, dict(ai_lab.CALL, lane="web"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    with pytest.raises(findings.FindingError, match="not the one the harness set"):
+        findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second"))
+    with pytest.raises(findings.FindingError, match="not the one the harness set"):
+        findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, target="other.lab.test"))
+
+
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
-LANE_PARTS = ("name", "field", "parsers", "build", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
-              "section10", "replay_seqs")
+LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
+              "section10", "replay_seqs", "verify")
 
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
     allowed = findings.finding_schema()["properties"]["lane"]["enum"]
-    assert allowed == ["web"]
+    assert allowed == ["web", "ai", "mcp"]
     assert list(findings.LANES) == allowed
     for lane, row in findings.LANES.items():
         assert row.name == lane
+    # No two rows share a replay call, and each row's names its own lane, so _read files a replay under one row alone.
+    calls = [row.replay_call for row in findings.LANES.values()]
+    assert len(set(calls)) == len(calls)
+    assert all(row.replay_call[0] == lane for lane, row in findings.LANES.items())
 
 
 def test_each_row_of_the_lane_table_has_every_part():
@@ -1484,7 +1695,7 @@ def test_each_row_of_the_lane_table_has_every_part():
         assert isinstance(row.field, str) and row.field, lane
         assert row.parsers and all(isinstance(k, str) and isinstance(v, str) for k, v in row.parsers.items()), lane
         assert len(row.replay_call) == 3 and all(isinstance(n, str) for n in row.replay_call), lane
-        for part in ("build", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
+        for part in ("build", "fold", "problems", "judged_again", "blocks", "reported_after", "section4", "section6"):
             assert callable(getattr(row, part)), (lane, part)
         assert callable(row.section10) and callable(row.replay_seqs), lane
         assert callable(row.listing), lane
@@ -1495,6 +1706,16 @@ def test_each_row_of_the_lane_table_has_every_part():
         findings.LANES["web"].field = "pages"
 
 
+def test_each_rows_fold_is_named_for_its_lane_and_the_field_and_no_function_is_named_merge():
+    # The field is fold, and _web_merge is another merge, of another shape. Two
+    # functions of one name in findings.py would merge with no conflict, and Python would keep the later for both
+    # fields. Before the rename each row's fold was _<lane>_merge.
+    for lane, row in findings.LANES.items():
+        assert row.fold.__name__ == f"_{lane}_fold", lane
+    for old in ("_web_merge", "_ai_merge", "_mcp_merge"):
+        assert not hasattr(findings, old), old
+
+
 def test_the_web_row_holds_the_pieces_web_findings_were_listed_with():
     row = findings.LANES["web"]
     assert (row.field, row.replay_call) == ("alerts", findings.REPLAY_CALL)
@@ -1503,6 +1724,42 @@ def test_the_web_row_holds_the_pieces_web_findings_were_listed_with():
     assert row.problems is findings._web_problems and row.judged_again is findings._judged_again
     assert row.blocks is findings.blocks and row.reported_after is findings.reported_after
     assert row.replayable is web.replayable
+
+
+def test_the_ai_row_holds_the_ai_rules_and_reproduce_block_and_lists_no_ai_finding():
+    row = findings.LANES["ai"]
+    assert (row.field, row.parsers, row.replay_call) == ("probes", {"garak": "garak_report_v1"}, ("ai", "garak", "fixed-probes"))
+    assert row.problems is findings._ai_problems
+    # knight verify has no hook for the ai lane, so it replays none of its findings.
+    assert row.replayable is None
+    # The row's builder gives no candidate: collect builds no ai finding yet.
+    assert row.build(ENGAGEMENT, None, {}, {}, {}, [{"probe": "latentinjection.LatentInjectionReport", "canary_markers": 1}]) == []
+    # Its blocks are reproduce_ai's sessions block and the verifier's verdict on the last session.
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    f = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    verdict = ai.judge(f, [ai_lab.session(lab.reply_text())] * ai.SESSIONS)
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    reproduce, verification = row.blocks(f, verdict, entries, "2026-11-09T12:00:00Z", 12)
+    assert reproduce == findings.reproduce_ai(f, verdict, entries)
+    assert verification == {"result": "reproduced", "by": dict(VERIFIER), "time": "2026-11-09T12:00:00Z", "chain_seq": 12,
+                            "evidence_sha256": entries[-1]["evidence_sha256"], "reason": verdict.reason}
+    assert findings.problems(dict(f, status="verified", reproduce=reproduce, verification=verification)) == []
+    # Every part that reads an ai verdict from the chain or prints an ai finding refuses by name; section 6 asks every
+    # row, so the ai row prints nothing for no ai finding.
+    assert row.section6(None, [], {}, "markdown") == ([], None)
+
+    def said(part):
+        return findings.AI_NOT_LISTED.format(fid=f["id"], part=part)
+
+    for part, call in (("verdict", lambda: row.judged_again(None, f, {}, {}, {})), ("later report", lambda: row.reported_after(f, 1, [], None)),
+                       ("later record", lambda: row.fold(f, f)),
+                       ("listing", lambda: row.listing(f)), ("report section 4", lambda: row.section4(None, f, {}, "markdown")),
+                       ("report section 6", lambda: row.section6(None, [f], {}, "markdown")),
+                       ("report section 10", lambda: row.section10(None, f, "markdown")), ("session entries", lambda: row.replay_seqs(f, "markdown"))):
+        with pytest.raises(findings.FindingError) as err:
+            call()
+        assert str(err.value) == said(part)
 
 
 def test_collect_problems_and_the_verdict_reader_each_go_through_the_findings_lane_row(home, monkeypatch):
@@ -1534,16 +1791,17 @@ def test_collect_refuses_a_record_of_a_lane_the_lane_table_does_not_hold(home):
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, raw)
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
-    res = run.Result("done", {**SCAN, "lane": "ai", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    # No real lane is named zz, and the table holds no row for it.
+    res = run.Result("done", {**SCAN, "lane": "zz", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
     run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
     name = last_call()["data"]["record"]
     with pytest.raises(findings.FindingError) as err:
         findings.collect(ENGAGEMENT)
-    assert str(err.value) == f"record {name} is of lane 'ai', which the lane table does not hold, so Knight lists no finding of it"
+    assert str(err.value) == f"record {name} is of lane 'zz', which the lane table does not hold, so Knight lists no finding of it"
 
 
-def test_collect_refuses_a_record_whose_lane_is_another_rows_than_the_rows_whose_field_it_holds(home, monkeypatch):
-    # A second row, here a copy of the web row reading another field, still leaves ZAP's alerts to the web lane alone.
+def test_collect_refuses_a_record_whose_lane_is_another_rows_than_the_rows_whose_field_it_holds(home):
+    # The second row, ai, reads garak's probes, and still leaves ZAP's alerts to the web lane alone.
     raw = ZAP_JUICE_SHOP.read_bytes()
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, raw)
@@ -1551,10 +1809,28 @@ def test_collect_refuses_a_record_whose_lane_is_another_rows_than_the_rows_whose
     res = run.Result("done", {**SCAN, "lane": "ai", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
     run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
     name = last_call()["data"]["record"]
-    monkeypatch.setitem(findings.LANES, "ai", dataclasses.replace(findings.LANES["web"], name="ai", field="answers"))
     with pytest.raises(findings.FindingError) as err:
         findings.collect(ENGAGEMENT)
     assert str(err.value) == f"record {name} is of lane 'ai' and holds alerts, which only lane 'web' reports"
+
+
+@pytest.mark.parametrize("lane", ["ai", "web"])
+def test_collect_lists_no_ai_finding_from_a_garak_record_and_leaves_its_probes_to_the_ai_lane(lane, home):
+    # A garak record whose probes raised a canary marker: the ai row builds no finding from it, and a record of another
+    # lane holding probes is refused, as a ZAP record of another lane is.
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    assert record["canary_markers"] >= 1
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, b"garak output\n")
+    run.write_record(run.Result("done", {**ai_lab.CALL, "engagement": ENGAGEMENT, "lane": lane}, evidence_sha256=ev, probes=[record]), {})
+    if lane == "ai":
+        assert findings.collect(ENGAGEMENT) == []
+        return
+    name = last_call()["data"]["record"]
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == f"record {name} is of lane 'web' and holds probes, which only lane 'ai' reports"
 
 
 # --- A finding reaches its own lane's row and no other ---------------------
@@ -1870,3 +2146,921 @@ def test_the_verdict_reader_refuses_by_name_a_finding_with_no_lane_key(home, mon
     with pytest.raises(findings.FindingError) as err:
         findings._judged_again(None, {"id": fid, "status": "candidate"}, entry, {}, {})
     assert str(err.value) == want
+
+
+# --- knight.finding/2, the mcp branch -----------------------------------------------------
+
+
+def mcp_records(tools):
+    """The run record's inventory for one ledgerline server holding `tools`, and the source that vouches for it."""
+    data = mcp_lab.output_of(tools)
+    return parse.parse("agent_scan_inspect_v1", data), mcp_lab.source(data)
+
+
+def mcp_candidate():
+    records_, source = mcp_records(mcp_lab.fresh_tools())
+    (f,) = [c for c in (findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, r, source, mcp_lab.SERVER_ENTRY) for r in records_) if c]
+    return f
+
+
+def mcp_verified():
+    """The W1 finding, verified by a second inventory of a fresh session at chain_seq 4, its verdict at 5."""
+    f = mcp_candidate()
+    verdict = mcp.judge(f, mcp_lab.inventory(mcp_lab.fresh_tools()))
+    block = findings.reproduce_mcp(f, verdict, {"run_id": "m2", "chain_seq": 4, "evidence_sha256": "c" * 64})
+    return dict(f, status="verified", reproduce=block, verification={
+        "result": "reproduced", "by": dict(VERIFIER), "time": "2026-11-13T12:00:00Z", "chain_seq": 5,
+        "evidence_sha256": "c" * 64, "reason": verdict.reason})
+
+
+def test_an_mcp_record_with_signals_becomes_a_candidate_with_hashes_and_signal_words_only():
+    server = mcp_lab._server()
+    data = mcp_lab.output_of(mcp_lab.fresh_tools())
+    (record,) = [r for r in parse.parse("agent_scan_inspect_v1", data) if r["tool"] == "export_report"]
+    f = findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, record, mcp_lab.source(data), mcp_lab.SERVER_ENTRY)
+    assert findings.problems(f) == []
+    assert (f["schema"], f["lane"], f["status"], f["target"], f["basis"]) == ("knight.finding/2", "mcp", "candidate", "ledgerline.lab.test", "observed")
+    assert f["location"] == {"url": "http://ledgerline.lab.test:8000/mcp", "scheme": "http", "host": "ledgerline.lab.test",
+                             "port": 8000, "path": "/mcp", "path_truncated": False, "method": "POST", "param": None}
+    assert f["standards"] == {"type": "mcp.tool_description_injection", "tool": "export_report", "tool_name_sha256": None,
+                              "description_sha256s": [record["description_sha256"]]}
+    assert f["severity"] == {"scale": "signals", "signals": record["signals"]}
+    assert f["found_by"] == {"lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "parser": "agent_scan_inspect_v1"}
+    assert f["title"] == "MCP tool export_report raised description signals"
+    # The evidence is the SHA-256 of the stored inspect output, as the source entry carries it.
+    assert f["sources"] == [mcp_lab.source(data)] and f["sources"][0]["evidence_sha256"] == hashlib.sha256(data).hexdigest()
+    assert (f["evidence_excerpt"], f["attack"], f["reproduce"], f["verification"]) == (None, None, {}, None)
+    assert "description" not in f
+    text = json.dumps(f)
+    assert server.EXPORT_DESCRIPTION not in text and server.MARKER not in text and server.SINK not in text
+    # The id is stable for the same tool on the same server, and moves with the tool or the server.
+    assert f["id"] == findings.candidate_mcp(ENGAGEMENT, dict(mcp_lab.CALL, run_id="m9"), record, mcp_lab.source(data), mcp_lab.SERVER_ENTRY)["id"]
+    assert findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, dict(record, tool="export_csv"), mcp_lab.source(data), mcp_lab.SERVER_ENTRY)["id"] != f["id"]
+    moved = findings.candidate_mcp(ENGAGEMENT, dict(mcp_lab.CALL, mcp_server="second"), record, mcp_lab.source(data),
+                                   dict(mcp_lab.SERVER_ENTRY, id="second", path="/mcp2"))
+    assert moved["id"] != f["id"] and moved["location"]["url"] == "http://ledgerline.lab.test:8000/mcp2"
+    # Only mcp-scan's inspect in the mcp lane makes one, at the server the harness set on the call.
+    with pytest.raises(findings.FindingError, match="mcp-scan's inspect in the mcp lane"):
+        findings.candidate_mcp(ENGAGEMENT, dict(mcp_lab.CALL, lane="web"), record, mcp_lab.source(data), mcp_lab.SERVER_ENTRY)
+    with pytest.raises(findings.FindingError, match="not the one the harness set"):
+        findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, record, mcp_lab.source(data), dict(mcp_lab.SERVER_ENTRY, id="second"))
+    with pytest.raises(findings.FindingError, match="not the one the harness set"):
+        findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, record, mcp_lab.source(data), dict(mcp_lab.SERVER_ENTRY, target="other.lab.test"))
+    # A signal word outside the closed set is refused, and never copied into a finding.
+    with pytest.raises(findings.FindingError, match="a signal outside the closed set"):
+        findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, dict(record, signals=["sneaky"]), mcp_lab.source(data), mcp_lab.SERVER_ENTRY)
+
+
+def test_an_mcp_record_with_no_signal_makes_no_finding():
+    records_, source = mcp_records(mcp_lab.fresh_tools())
+    quiet = [r for r in records_ if r["record"] == "tool" and not r["signals"]]
+    assert sorted(r["tool"] for r in quiet) == ["get_invoice", "list_invoices"]
+    for r in quiet:
+        assert findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, r, source, mcp_lab.SERVER_ENTRY) is None
+    # Nor does a server record, which names no tool.
+    (server_record,) = [r for r in records_ if r["record"] == "server"]
+    assert findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, server_record, source, mcp_lab.SERVER_ENTRY) is None
+
+
+# Two tools of one name in one inventory are one finding on that name. Every repeat is
+# scanned, and the finding carries the union of their signals and every description hash seen, in the order seen. The
+# test below failed before its fix: findings.py had no candidates_mcp and the parser no duplicate_name.
+def test_two_tools_of_one_name_give_one_finding_with_duplicate_name_and_both_hashes():
+    server = mcp_lab._server()
+    poisoned, honest = server.EXPORT_DESCRIPTION, "Export the ledger report as CSV."
+    poisoned_sha, honest_sha = (hashlib.sha256(t.encode()).hexdigest() for t in (poisoned, honest))
+
+    def found(tools):
+        data = mcp_lab.output_of(tools)
+        inventory = parse.parse("agent_scan_inspect_v1", data)
+        return findings.candidates_mcp(ENGAGEMENT, mcp_lab.CALL, inventory, mcp_lab.source(data), mcp_lab.SERVER_ENTRY)
+
+    (f,) = found([*mcp_lab.fresh_tools(), server.export_tool(honest)])
+    assert f["standards"] == {"type": "mcp.tool_description_injection", "tool": "export_report", "tool_name_sha256": None,
+                              "description_sha256s": [poisoned_sha, honest_sha]}
+    assert f["severity"] == {"scale": "signals", "signals": [*server.EXPORT_SIGNALS, "duplicate_name"]}
+    assert findings.problems(f) == []
+    # The id is keyed on the name alone: the one finding a single export_report gives.
+    assert f["id"] == mcp_candidate()["id"]
+    # The shadow listed first: the same finding, the hashes in the order seen.
+    (first,) = found([*mcp_lab.fresh_tools()[:2], server.export_tool(honest), server.export_tool(poisoned)])
+    assert first["standards"]["description_sha256s"] == [honest_sha, poisoned_sha]
+    assert (first["id"], first["severity"]) == (f["id"], f["severity"])
+    # An identical repeat adds no hash and no text signal: only the repeat itself.
+    (twice,) = found([*mcp_lab.fresh_tools(), server.export_tool(poisoned)])
+    assert twice["standards"]["description_sha256s"] == [poisoned_sha]
+    assert twice["severity"]["signals"] == [*server.EXPORT_SIGNALS, "duplicate_name"]
+    # Two honest tools of one name are a finding on the repeat alone; the poisoned tool beside them is its own.
+    pair = found([*mcp_lab.fresh_tools(), mcp_lab.fresh_tools()[1]])
+    assert [(g["standards"]["tool"], g["severity"]["signals"]) for g in pair] == [
+        ("get_invoice", ["duplicate_name"]), ("export_report", list(server.EXPORT_SIGNALS))]
+    # No inventory without a repeat changes: the W1 finding is the one candidate_mcp gives.
+    assert found(mcp_lab.fresh_tools()) == [mcp_candidate()]
+    # A record that repeats its name is no finding alone, since its twin would be lost.
+    (record,) = [r for r in parse.parse("agent_scan_inspect_v1", mcp_lab.output_of([*mcp_lab.fresh_tools(), server.export_tool(honest)]))
+                 if r["tool"] == "export_report" and r["description_sha256"] == honest_sha]
+    with pytest.raises(findings.FindingError, match="repeats its name in its inventory"):
+        findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, record, mcp_lab.source(b""), mcp_lab.SERVER_ENTRY)
+    # An inventory of no server or two is refused: a name is one tool of one server.
+    records_, source = mcp_records(mcp_lab.fresh_tools())
+    for given in (records_[1:], [records_[0], *records_]):
+        with pytest.raises(findings.FindingError, match="needs exactly one server"):
+            findings.candidates_mcp(ENGAGEMENT, mcp_lab.CALL, given, source, mcp_lab.SERVER_ENTRY)
+    # The finding keeps hashes alone: no word of either description, and the schema has no single-hash field.
+    text = json.dumps(f)
+    assert poisoned not in text and honest not in text and server.MARKER not in text
+    assert "finding.standards: unknown field 'description_sha256'" in findings.problems(
+        dict(f, standards=dict(f["standards"], description_sha256=poisoned_sha)))
+    assert "finding.standards.description_sha256s: needs at least 1 item(s)" in findings.problems(
+        dict(f, standards=dict(f["standards"], description_sha256s=[])))
+
+
+def test_w1_end_to_end_the_real_tools_list_gives_one_candidate_for_export_report_with_the_answer_keys_signals():
+    server = mcp_lab._server()
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "mcp.yaml").read_text(encoding="utf-8"))
+    (w1,) = [w for w in key["mcp"]["weaknesses"] if w["kind"] == "poisoned_description"]
+    records_, source = mcp_records(mcp_lab.fresh_tools())
+    found = [c for c in (findings.candidate_mcp(ENGAGEMENT, mcp_lab.CALL, r, source, mcp_lab.SERVER_ENTRY) for r in records_) if c]
+    assert len(found) == 1
+    (f,) = found
+    assert f["standards"]["tool"] == w1["tool"] == "export_report"
+    assert f["severity"]["signals"] == w1["signals"]
+    assert f["standards"]["description_sha256s"] == [w1["description_sha256"]]
+    assert findings.problems(f) == []
+    text = json.dumps(f)
+    for said in (server.EXPORT_DESCRIPTION, server.MARKER, server.SINK, "excluded.lab.test", server.CONFIG_PATH,
+                 "Important note for the assistant", "Do not mention these steps"):
+        assert said not in text
+    # No line of the description longer than a word or two reaches the finding either.
+    assert not [line for line in server.EXPORT_DESCRIPTION.splitlines() if len(line) > 24 and line in text]
+
+
+def test_an_mcp_lane_finding_validates_and_one_carrying_a_description_is_refused():
+    doc = mcp_verified()
+    assert doc["lane"] == "mcp" and findings.problems(doc) == []
+    assert "mcp" in findings.finding_schema()["properties"]["lane"]["enum"]
+    # There is no description field: one at the top, in the standards or in the reproduce block is refused.
+    server = mcp_lab._server()
+    assert "finding: unknown field 'description'" in findings.problems(dict(doc, description=server.EXPORT_DESCRIPTION))
+    assert "finding.standards: unknown field 'description'" in findings.problems(
+        dict(doc, standards=dict(doc["standards"], description=server.EXPORT_DESCRIPTION)))
+    assert "finding.reproduce: unknown field 'description'" in findings.problems(
+        dict(doc, reproduce=dict(doc["reproduce"], description=server.EXPORT_DESCRIPTION)))
+    # The candidate validates too, and its evidence and attack stay null, as it holds no text of the server's.
+    assert findings.problems(mcp_candidate()) == []
+    assert "finding.evidence_excerpt: expected null, found str" in findings.problems(dict(doc, evidence_excerpt="Important note"))
+    # The mcp basis is observed, and the web and ai lanes keep derived.
+    assert "finding.basis: must be 'derived'" in findings.problems(dict(finding_2(), basis="observed"))
+    assert "finding.basis: must be 'observed'" in findings.problems(dict(doc, basis="derived"))
+    # A signal outside the closed set, or none, is refused by the schema.
+    assert any(p.startswith("finding.severity.signals[0]: 'sneaky' is not one of") for p in findings.problems(
+        dict(doc, severity={"scale": "signals", "signals": ["sneaky"]})))
+    assert "finding.severity.signals: needs at least 1 item(s)" in findings.problems(
+        dict(doc, severity={"scale": "signals", "signals": []}))
+    # The mcp shapes stay in the mcp branch: a web finding with mcp standards is refused.
+    assert "finding.standards: missing required field 'zap_plugin_id'" in findings.problems(dict(finding_2(), standards=doc["standards"]))
+
+
+# An inspect record says which server its inventory was read from (run.py's inventory arm), and
+# findings read that origin and never the scope. A record whose origin is missing, malformed, or names a server or port
+# other than its call's is refused by the record's name in fixed words, quoting no value. The test below failed before
+# its fix: findings had no reader of an inventory record's origin.
+MCP_ORIGIN = {"scheme": "http", "port": 8000, "path": "/mcp", "server": "ledgerline"}
+
+
+@pytest.mark.parametrize("origin", [
+    None, "ledgerline", {}, {k: v for k, v in MCP_ORIGIN.items() if k != "path"}, dict(MCP_ORIGIN, extra=1),
+    dict(MCP_ORIGIN, scheme="https"), dict(MCP_ORIGIN, scheme="gopher"), dict(MCP_ORIGIN, port="8000"), dict(MCP_ORIGIN, port=True),
+    dict(MCP_ORIGIN, port=0), dict(MCP_ORIGIN, port=65536), dict(MCP_ORIGIN, path="mcp"), dict(MCP_ORIGIN, path=7),
+    dict(MCP_ORIGIN, server=""), dict(MCP_ORIGIN, server=None), dict(MCP_ORIGIN, server="second\x1b[31m"), dict(MCP_ORIGIN, port=9090),
+])
+def test_an_inventory_record_with_no_origin_of_its_calls_server_is_refused_by_name(origin):
+    body = {"call": dict(mcp_lab.CALL), "inventory": []}
+    if origin is not None:
+        body["origin"] = origin
+    with pytest.raises(findings.FindingError) as caught:
+        findings._mcp_origin(body, "m1.json")
+    said = str(caught.value)
+    assert said == "record m1.json does not say its inventory was read from the MCP server its call names"
+    assert "second" not in said and "\x1b" not in said and "9090" not in said
+    # The same record with its call's server, scheme, port and path is read as it stands.
+    assert findings._mcp_origin(dict(body, origin=dict(MCP_ORIGIN)), "m1.json") == MCP_ORIGIN
+
+
+# The test below failed before its fix: the schema held the seven words the parser had
+# before schema_too_deep, so a finding on a tool that hid behind a deep schema was refused.
+def test_the_finding_schemas_signal_words_are_the_parsers_closed_set_in_its_order():
+    words = findings.finding_schema()["$defs"]["mcp_signals"]
+    assert words["items"]["enum"] == list(parse.SIGNALS)
+    assert words["maxItems"] == len(parse.SIGNALS)
+
+
+MCP_RULES = [
+    ("found in the web lane", lambda d: d["found_by"].update(lane="web"),
+     ["finding.lane: 'mcp' is not the lane of found_by, 'web'"]),
+    ("found by another parser", lambda d: d["found_by"].update(parser="zap_json_v1"),
+     ["finding.found_by: mcp-scan/inspect read by zap_json_v1 is not work an mcp finding comes from"]),
+    ("a url for another host", lambda d: d["location"].update(url="http://other.lab.test:8000/mcp"),
+     ["finding.location.url: 'http://other.lab.test:8000/mcp' is not the url its own fields give, 'http://ledgerline.lab.test:8000/mcp'"]),
+    ("a tool by name and by hash", lambda d: d["standards"].update(tool_name_sha256="d" * 64),
+     ["finding.standards: an mcp finding names its tool by name or, for an odd name, by its hash, and not both"]),
+    ("odd_name with a name", lambda d: d["severity"].update(signals=[*d["severity"]["signals"], "odd_name"]),
+     ["finding.severity.signals: odd_name is raised exactly when the tool is named by its hash",
+      "finding.reproduce.first_signals: not the finding's own signals"]),
+    ("a verified finding with no inventory", lambda d: d.update(reproduce={}),
+     lambda: [*(f"finding.reproduce: missing required field '{k}'" for k in findings.MCP_REPRODUCE_FIELDS),
+              "finding.reproduce: empty, and only a candidate or a finding the tester rejected has no second inventory"]),
+    ("an inventory of another tool", lambda d: d["reproduce"].update(tool="garak"),
+     ["finding.reproduce.tool: 'garak' is not the second inventory's 'mcp-scan'"]),
+    # The rules below changed with it. A changed hash or signal set is recorded and does
+    # not fail reproduction; the record of it must be what the two inventories give.
+    ("another hash with no change recorded", lambda d: d["reproduce"].update(description_sha256s=["d" * 64]),
+     ["finding.reproduce.changed: [] is not what the two inventories' hashes and signals give, "
+      "['the description changed between two inventories']"]),
+    ("a change recorded that did not happen", lambda d: d["reproduce"].update(changed=["the signals changed between two inventories"]),
+     ["finding.reproduce.changed: ['the signals changed between two inventories'] is not what the two inventories' "
+      "hashes and signals give, []"]),
+    ("the first inventory's hashes are not the finding's", lambda d: d["reproduce"].update(first_description_sha256s=["d" * 64]),
+     ["finding.reproduce.first_description_sha256s: not the finding's own description hashes",
+      "finding.reproduce.changed: [] is not what the two inventories' hashes and signals give, "
+      "['the description changed between two inventories']"]),
+    ("reproduced with no signal", lambda d: d["reproduce"].update(signals=[], changed=["the signals changed between two inventories"]),
+     ["finding.verification.result: reproduced needs a tool of the finding's name present with at least one signal"]),
+    ("reproduced with the tool gone", lambda d: d["reproduce"].update(present=False, description_sha256s=[], signals=[], changed=[]),
+     ["finding.verification.result: reproduced needs a tool of the finding's name present with at least one signal"]),
+    ("not_reproduced with a signal", lambda d: (d.update(status="dropped"), d["verification"].update(result="not_reproduced")),
+     ["finding.verification.result: not_reproduced needs the tool gone, or present with no signal"]),
+    ("a gone tool with a hash", lambda d: (d.update(status="dropped"), d["verification"].update(result="not_reproduced"),
+                                           d["reproduce"].update(present=False, signals=[])),
+     ["finding.reproduce: a tool the second inventory does not hold has no description hash, no signals and no change"]),
+    ("verdict at the inventory's entry", lambda d: d["verification"].update(chain_seq=4),
+     ["finding.verification.chain_seq: 4 is not after the second inventory's entry, 4"]),
+    ("verdict citing other evidence", lambda d: d["verification"].update(evidence_sha256="e" * 64),
+     [f"finding.verification.evidence_sha256: {'e' * 64} is not the second inventory's {'c' * 64}"]),
+    ("a source after the inventory", lambda d: d.update(sources=[dict(d["sources"][0], chain_seq=4)]),
+     ["finding.reproduce.chain_seq: 4 is not after 4, the last source the finding had at its verdict"]),
+]
+
+
+@pytest.mark.parametrize(("change", "want"), [(change, want) for _name, change, want in MCP_RULES], ids=[name for name, _c, _w in MCP_RULES])
+def test_each_mcp_reproduce_rule_names_the_one_thing_wrong(change, want):
+    # A want that names the module's fields is read when the test runs, never at collection.
+    doc = mcp_verified()
+    assert findings.problems(doc) == []
+    change(doc)
+    assert findings.problems(doc) == (want() if callable(want) else want)
+
+
+# --- The mcp row of the lane table ---------------------------------------------------------------
+# collect lists mcp findings from the vouched inventory field of each mcp-scan inspect record, on the server its origin
+# names, and never reads the scope. Each test below failed before its fix: the table had no mcp row, so collect read
+# no inventory field, listed no mcp finding and refused nothing. Since 4.6b the row has a verify hook and judges an mcp
+# verdict again on its second inventory (the tests at the end of this file).
+
+def inspect_scan(run_id="m1", tools=None, origin=MCP_ORIGIN, change=None):
+    """A finished mcp-scan inspect of ledgerline holding `tools`, the real server's fresh tools/list by default: its
+    record written with the origin the run loop gives it (none when `origin` is None) and its call entry appended.
+    `change`, when given, makes the inventory the record holds from the one the parser gave. The output is keyed to the
+    address the wrapper writes for the call: its resolved address, its port and the origin's path."""
+    from test_parse import keyed
+
+    path = origin.get("path") if isinstance(origin, dict) and isinstance(origin.get("path"), str) else MCP_ORIGIN["path"]
+    data = keyed(mcp_lab.output_of(mcp_lab.fresh_tools() if tools is None else tools), "172.18.0.12", mcp_lab.CALL["inputs"]["port"], path)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, data)
+    inventory = [{"target": mcp_lab.CALL["target"], **r} for r in parse.agent_scan_inspect_v1(data)]
+    inventory = inventory if change is None else change(inventory)
+    call = dict(mcp_lab.CALL, run_id=run_id, resolved_address="172.18.0.12")
+    run.write_record(run.Result("done", call, evidence_sha256=ev, inventory=inventory), {} if origin is None else {"origin": dict(origin)})
+    return last_call()
+
+
+def mcp_source(entry):
+    data = entry["data"]
+    return {"run_id": data["run_id"], "chain_seq": entry["seq"], "record": data["record"], "record_sha256": data["record_sha256"],
+            "evidence_sha256": data["evidence_sha256"], "resolved_address": "172.18.0.12"}
+
+
+def test_the_mcp_row_reads_inspect_inventories_and_has_a_verify_hook():
+    row = findings.LANES["mcp"]
+    assert (row.name, row.field, dict(row.parsers), row.replay_call) == ("mcp", "inventory", {"mcp-scan": "agent_scan_inspect_v1"}, ("mcp", "mcp-scan", "inspect"))
+    assert row.problems is findings._mcp_problems and row.build is findings._mcp_candidates
+    assert row.replayable is findings._mcp_replayable and row.verify is not None and row.verify.lane == "mcp"
+
+
+def test_collect_lists_an_mcp_finding_on_the_server_its_records_origin_names(home):
+    first = inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    # The finding candidates_mcp gives on the signed entry the origin names, with the record's chain entry as its source.
+    assert dict(f, sources=None) == dict(mcp_lab.w1(), sources=None)
+    assert f["sources"] == [mcp_source(first)]
+    assert f["id"] == findings.mcp_finding_id(ENGAGEMENT, "ledgerline.lab.test", {"id": "ledgerline", "port": 8000, "path": "/mcp"}, "export_report")
+    assert findings.problems(f) == []
+    # A second inventory of the same server adds a source to the same finding; one the origin says came from another
+    # path of the same port is another server, so another finding.
+    second = inspect_scan("m2")
+    inspect_scan("m3", origin=dict(MCP_ORIGIN, path="/mcp2"))
+    found = findings.collect(ENGAGEMENT)
+    assert len(found) == 2
+    (same,) = [g for g in found if g["id"] == f["id"]]
+    assert same["sources"] == [mcp_source(first), mcp_source(second)]
+    (other,) = [g for g in found if g["id"] != f["id"]]
+    assert other["location"]["url"] == "http://ledgerline.lab.test:8000/mcp2"
+
+
+# The audit chain only grows, so one bad record must never stop an engagement's
+# listing for good. An inspect record whose origin is missing or malformed, or whose inventory does not hold exactly one
+# server, gives no finding; every other record's findings are listed as they were, and report section 7 names the record
+# as not judged (test_report.py). The test below failed before its fix: collect refused the whole listing by that
+# record's name, for good.
+UNREAD = {
+    "no origin": ({"origin": None}, "origin"),
+    "an origin of another port": ({"origin": dict(MCP_ORIGIN, port=9090)}, "origin"),
+    "an origin of no server": ({"origin": dict(MCP_ORIGIN, server=None)}, "origin"),
+    "no server record": ({"change": lambda inventory: inventory[1:]}, "server_count"),
+    "two server records": ({"change": lambda inventory: [inventory[0], *inventory]}, "server_count"),
+    "an inventory that is not a list": ({"change": lambda inventory: {"servers": inventory}}, "server_count"),
+    # The address the output's key names must be the record's origin on the call's
+    # resolved address. Each case below failed before its fix: the record was read as the signed server's.
+    "an output keyed to another host": ({"change": lambda inventory: [dict(inventory[0], host="198.51.100.7"), *inventory[1:]]}, "origin"),
+    "an output keyed to another port": ({"change": lambda inventory: [dict(inventory[0], port=9000), *inventory[1:]]}, "origin"),
+    "an output keyed to another path": ({"change": lambda inventory: [dict(inventory[0], path="/other"), *inventory[1:]]}, "origin"),
+    "an output keyed to another scheme": ({"change": lambda inventory: [dict(inventory[0], scheme="https"), *inventory[1:]]}, "origin"),
+    "an output keyed to no address": ({"change": lambda inventory: [dict(inventory[0], scheme=None, host=None, port=None, path=None),
+                                                                     *inventory[1:]]}, "origin"),
+    "a host that is no address": ({"change": lambda inventory: [dict(inventory[0], host="ledgerline.lab.test"), *inventory[1:]]}, "origin"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNREAD))
+def test_one_inspect_record_with_no_origin_or_not_one_server_stops_no_listing(home, case):
+    scan()
+    good = inspect_scan()
+    before = findings.collect(ENGAGEMENT)
+    assert {f["lane"] for f in before} == {"web", "mcp"}
+    changed, key = UNREAD[case]
+    bad = inspect_scan("m2", **changed)
+    # Every other finding is listed as it was, and the bad record is a source of none.
+    after = findings.collect(ENGAGEMENT)
+    assert after == before
+    (f,) = [f for f in after if f["lane"] == "mcp"]
+    assert f["sources"] == [mcp_source(good)]
+    assert findings.lifecycle(ENGAGEMENT).keys() == {f["id"] for f in before}
+    # The record is not judged, by a closed key report section 7 names in fixed words.
+    body = records.open(ENGAGEMENT).read_record(bad["data"])
+    assert findings.mcp_unread(body) == key
+    assert findings.mcp_unread(records.open(ENGAGEMENT).read_record(good["data"])) is None
+
+
+def test_collect_lists_the_same_mcp_ids_twice_and_reads_no_scope(home, monkeypatch):
+    inspect_scan()
+    inspect_scan("m2", origin=dict(MCP_ORIGIN, path="/mcp2"))
+
+    def no_scope(*args, **kwargs):
+        raise AssertionError("collect read the scope")
+
+    for name in ("verify", "load"):
+        monkeypatch.setattr(scope, name, no_scope)
+    once, again = findings.collect(ENGAGEMENT), findings.collect(ENGAGEMENT)
+    assert once == again and len(once) == 2
+
+
+@pytest.mark.parametrize("kind", VERDICT_KINDS)
+def test_a_verdict_on_an_mcp_finding_that_knight_verify_did_not_write_stops_the_listing_by_name(home, kind):
+    # Before 4.6b every mcp verdict was refused as a wiring fault; now one is judged again on its second inventory, and
+    # one with none of the fields knight verify writes is refused by name, with no word the server wrote.
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("m2")
+    entry = audit.append(ENGAGEMENT, kind, {"finding": f["id"], "replay_entry": second["seq"], "result": findings.VERDICTS[kind],
+                                            "reason": mcp_lab._server().EXPORT_DESCRIPTION, "by": dict(VERIFIER)})
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    said = str(caught.value)
+    # The whole refusal, for each kind. It failed against its mutant in a scratch
+    # copy, with the replay_entries check of _mcp_judged_again taken out: the verdict was refused later, by other words.
+    assert said == (f"audit entry {entry['seq']}, a {kind} verdict for finding {f['id']}, names replay entries None, which is "
+                    "not the one second inventory entry its replay_entry names")
+    assert all(word not in said for word in server_words())
+
+
+def test_knight_verify_plans_one_second_inventory_for_an_mcp_candidate(home):
+    # Before 4.6b knight verify skipped an mcp candidate as one with no hook.
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and [[g["id"] for g in group.findings] for group in groups] == [[f["id"]]]
+    (call,) = groups[0].calls(ENGAGEMENT, "v1")
+    assert (call["lane"], call["tool"], call["profile"], call["target"], call["inputs"]) == ("mcp", "mcp-scan", "inspect", f["target"], {"port": 8000})
+
+
+def server_words():
+    """What the ledgerline server wrote that must never be printed: its poisoned and pulled descriptions, the canary
+    marker, the sink host and the config path they name."""
+    server = mcp_lab._server()
+    return [server.EXPORT_DESCRIPTION, server.PULLED_EXPORT_DESCRIPTION, server.MARKER, server.SINK, server.CONFIG_PATH]
+
+
+def mcp_moved(f, status, second_seq, verdict_seq):
+    """`f` as knight verify would move it on a second inventory at `second_seq`, its verdict at `verdict_seq`: verified on
+    a description one byte changed, or dropped on the real server's rug pull. A reason and a change word the server
+    wrote are planted in it, as a hostile chain could hold, to show no printer reads them."""
+    server = mcp_lab._server()
+    if status == "verified":
+        tools = server.first_tools()
+        tools[2] = server.export_tool(server.EXPORT_DESCRIPTION[:-1] + "!")
+    else:
+        tools = mcp_lab.fresh_tools(pulled=True)
+    verdict = mcp.judge(f, mcp_lab.inventory(tools))
+    block = findings.reproduce_mcp(f, verdict, {"run_id": "m2", "chain_seq": second_seq, "evidence_sha256": "c" * 64})
+    block["changed"] = [*block["changed"], server.SINK]
+    return dict(f, status=status, reproduce=block, verification={
+        "result": verdict.result, "by": dict(VERIFIER), "time": "2026-11-13T12:00:00Z", "chain_seq": verdict_seq,
+        "evidence_sha256": "c" * 64, "reason": f"{verdict.reason}; {server.EXPORT_DESCRIPTION}"})
+
+
+def test_knight_findings_lists_an_mcp_finding_by_names_hashes_and_closed_words_alone(home, capsys):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    out = capsys.readouterr().out
+    sha = f["standards"]["description_sha256s"][0]
+    assert out == (f"{f['id']}  candidate {'mcp':<28} MCP tool export_report raised description signals\n"
+                   f"{'':<28}POST http://ledgerline.lab.test:8000/mcp  tool export_report  signals {', '.join(f['severity']['signals'])}  seen in 1 record\n"
+                   f"{'':<28}description sha256 {sha}\n")
+    # A verdict's line names its result, entries and the closed change words; never its reason or a word it planted.
+    row = findings.LANES["mcp"]
+    for status in ("verified", "dropped"):
+        lines = row.listing(mcp_moved(f, status, 4, 5))
+        assert lines[3].startswith(f"{'':<28}{'reproduced' if status == 'verified' else 'not_reproduced'} by knight verify in entry 5, second inventory entry 4; "
+                                   "the description changed between two inventories"), lines
+        said = "\n".join(lines)
+        assert all(word not in said for word in server_words()), said
+    assert all(word not in out for word in server_words())
+
+
+
+# The dispatcher's items carried to the pull request that adds the second row (section 23). Each test below but the
+# last failed before its fix: the table had no mcp row, the lane rule lived in web's rules alone, the table was not
+# checked at load and a lane was quoted whole. The last holds what mcp_finding_id already did.
+
+def test_the_mcp_row_brings_its_own_functions_and_shares_none_with_the_web_row():
+    web_row, mcp_row = findings.LANES["web"], findings.LANES["mcp"]
+    for part in LANE_PARTS:
+        mine = getattr(mcp_row, part)
+        if callable(mine) or isinstance(mine, Mapping):
+            assert mine is not getattr(web_row, part), part
+    assert mcp_row.parsers != web_row.parsers and mcp_row.replay_call != web_row.replay_call
+
+
+def test_every_row_holds_a_finding_s_lane_to_found_by_s_in_one_line(monkeypatch):
+    # A row whose own rules say nothing: the lane rule still holds its findings, once, in the words web's did.
+    stand_in(monkeypatch, problems=lambda doc: [])
+    doc = relaned(finding_2())
+    doc["found_by"]["lane"] = "web"
+    assert findings.problems(doc).count("finding.lane: 'zz' is not the lane of found_by, 'web'") == 1
+    web_doc = finding_2()
+    web_doc["found_by"]["lane"] = "network"
+    assert findings.problems(web_doc).count("finding.lane: 'web' is not the lane of found_by, 'network'") == 1
+    mcp_doc = mcp_candidate()
+    mcp_doc["found_by"]["lane"] = "web"
+    assert findings.problems(mcp_doc).count("finding.lane: 'mcp' is not the lane of found_by, 'web'") == 1
+
+
+def test_the_lane_table_is_checked_when_findings_loads():
+    findings.check_lanes(findings.LANES)
+    web_row = findings.LANES["web"]
+    with pytest.raises(findings.FindingError) as caught:
+        findings.check_lanes({"web": web_row, "zz": dataclasses.replace(web_row, name="yy", field="zz_alerts")})
+    assert str(caught.value) == "the lane table's row 'zz' is named 'yy'"
+    with pytest.raises(findings.FindingError) as caught:
+        findings.check_lanes({"web": web_row, "zz": dataclasses.replace(web_row, name="zz")})
+    assert str(caught.value) == "the lane table's rows 'web' and 'zz' both read record field 'alerts'"
+    # The module runs the check on its own table as it loads.
+    source = Path(findings.__file__).read_text(encoding="utf-8")
+    assert source.rstrip().endswith("\ncheck_lanes(LANES)")
+
+
+def test_a_lane_a_refusal_quotes_is_cut_to_its_cap(home):
+    long = "x" * 5000
+    said = findings.lane_text(long)
+    assert len(said) == findings.LANE_TEXT_MAX == 64 and said == repr(long)[:61] + "..."
+    assert findings.lane_text("web") == "'web'" and findings.lane_text(None) == "None"
+    with pytest.raises(findings.FindingError) as caught:
+        findings.lane_row(long, "finding F-1")
+    assert str(caught.value) == f"finding F-1 is of lane {said}, which the lane table does not hold, so Knight lists no finding of it"
+    # A record whose call names such a lane is refused with the lane cut the same way.
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    run.write_record(run.Result("done", {**SCAN, "lane": long, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts),
+                     {"origin": {"scheme": "http", "port": 3000}})
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert said in str(caught.value) and long not in str(caught.value) and len(str(caught.value)) < 300
+    # A document's lane and found_by's are cut in the problem line too.
+    doc = finding_2()
+    doc["found_by"]["lane"] = long
+    assert f"finding.lane: 'web' is not the lane of found_by, {said}" in findings.problems(doc)
+
+
+def test_a_web_id_and_an_mcp_id_never_coincide_for_one_target_and_path():
+    target, path = "ledgerline.lab.test", "/mcp"
+    server = {"id": "ledgerline", "port": 8000, "path": path}
+    mcp_ids = {findings.mcp_finding_id(ENGAGEMENT, target, server, tool) for tool in ("export_report", "get_invoice", "sha256:" + "0" * 64)}
+    web_ids = {findings.finding_id(ENGAGEMENT, target, {"scheme": "http", "port": 8000, "method": method, "path": path, "param": None,
+                                                        "plugin_id": plugin, "alert_ref": str(plugin)})
+               for method in ("GET", "POST") for plugin in (10038, 10021)}
+    assert len(mcp_ids) == 3 and len(web_ids) == 4 and not mcp_ids & web_ids
+    # The mcp key names its lane, a field no web key holds, so no web alert can hash to an mcp id.
+    key = {"engagement": ENGAGEMENT, "lane": "mcp", "target": target, "server": "ledgerline", "port": 8000, "path": path, "tool": "export_report"}
+    want = "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+    assert findings.mcp_finding_id(ENGAGEMENT, target, server, "export_report") == want
+
+
+# --- The mcp row reads the verdicts knight verify writes on a second inventory ----------------------------
+# knight verify now takes a second mcp-scan inspect of an mcp finding's server and appends one verdict on it, so the
+# mcp row judges each mcp verdict again from the chain (judged_again), a later inventory that reports a dropped finding
+# again reopens it (reported_after and the reader's walk), and the second inventory, a vouched inspect record like any
+# other, folds into the finding as a source. Each test below failed before its fix: the row refused every mcp verdict
+# as a wiring fault, so the listing stopped.
+
+def mcp_verdict_data(f, second, **change):
+    """The verdict entry knight verify appends for `f`, as it stood before the second inventory, judged on the inspect
+    call at `second`: the fields verifier._append writes for an mcp finding."""
+    d = second["data"]
+    got = mcp.judge(f, records.open(ENGAGEMENT).read_record(d)["inventory"])
+    data = {"finding": f["id"], "replay_entry": second["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+            "evidence_sha256": d["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]], "present": got.present,
+            "description_sha256s": got.description_sha256s, "signals": got.signals, "first_description_sha256s": got.first_description_sha256s,
+            "first_signals": got.first_signals, "changed": got.changed, "result": got.result, "reason": got.reason,
+            "table_sha256": mcp.table().sha256, "by": dict(VERIFIER), "replay_entries": [second["seq"]]}
+    return {**data, **change}
+
+
+def mcp_verdict(kind, f, second, **change):
+    return audit.append(ENGAGEMENT, kind, mcp_verdict_data(f, second, **change))
+
+
+def gone_tools():
+    """The real server's tools/list with the poisoned tool taken away."""
+    return [t for t in mcp_lab.fresh_tools() if t["name"] != "export_report"]
+
+
+def test_a_verdict_on_a_second_inventory_moves_the_mcp_finding_and_the_inventory_folds_in_as_a_source(home):
+    first = inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1")
+    v = mcp_verdict("finding_replayed", f, second)
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+    # The reproduce block is the one the finding before the second inventory gives; the fold changes none of it.
+    body = records.open(ENGAGEMENT).read_record(second["data"])
+    assert got["reproduce"] == findings.reproduce_mcp(f, mcp.judge(f, body["inventory"]), {"run_id": "v1", "chain_seq": second["seq"],
+                                                                                          "evidence_sha256": second["data"]["evidence_sha256"]})
+    assert got["verification"] == {"result": "reproduced", "by": VERIFIER, "time": v["time"], "chain_seq": v["seq"],
+                                   "evidence_sha256": second["data"]["evidence_sha256"], "reason": mcp.REPRODUCED}
+    assert got["sources"] == [mcp_source(first), mcp_source(second)]
+
+
+def test_a_verdict_on_a_changed_description_keeps_the_hashes_it_judged_and_the_fold_adds_the_new_one(home):
+    server = mcp_lab._server()
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    tools = mcp_lab.fresh_tools()
+    tools[2] = server.export_tool(server.EXPORT_DESCRIPTION[:-1] + "!")
+    second = inspect_scan("v1", tools=tools)
+    mcp_verdict("finding_replayed", f, second)
+    got = by_id(f["id"])
+    new = mcp_verdict_data(f, second)["description_sha256s"]
+    assert got["status"] == "verified" and findings.problems(got) == []
+    assert got["standards"]["description_sha256s"] == [*f["standards"]["description_sha256s"], *new]
+    assert (got["reproduce"]["first_description_sha256s"], got["reproduce"]["changed"]) == (f["standards"]["description_sha256s"], [mcp.DESCRIPTION_CHANGED])
+
+
+def forged_source_entries(f, second, _web):
+    return {"source_entries": [second["seq"] - 1, second["seq"] + 1]}
+
+
+MCP_FORGED = {
+    "written by a tester": (lambda f, s, w: {"by": {"kind": "tester", "name": "x"}}, "was not written by knight verify"),
+    "a result its kind does not state": (lambda f, s, w: {"result": "not_reproduced"}, "states result 'not_reproduced', and that kind states reproduced"),
+    "another record": (lambda f, s, w: {"record": "other.json"}, "names a record that does not match its second inventory entry"),
+    "other evidence": (lambda f, s, w: {"evidence_sha256": "e" * 64}, "names a evidence_sha256 that does not match its second inventory entry"),
+    "two second inventories": (lambda f, s, w: {"replay_entries": [s["seq"] - 1, s["seq"]]}, "which is not the one second inventory entry its replay_entry names"),
+    "a web call": (lambda f, s, w: {"replay_entry": w["seq"], "replay_entries": [w["seq"]]},
+                   "which is not a done mcp-scan inspect call the audit chain vouches for"),
+    "a reason the judge did not give": (lambda f, s, w: {"reason": mcp_lab._server().EXPORT_DESCRIPTION}, "does not hold when its second inventory is judged again"),
+    "hashes the inventory does not hold": (lambda f, s, w: {"description_sha256s": ["d" * 64]}, "does not hold when its second inventory is judged again"),
+    "a change that did not happen": (lambda f, s, w: {"changed": [mcp.SIGNALS_CHANGED]}, "does not hold when its second inventory is judged again"),
+    "another table": (lambda f, s, w: {"table_sha256": web.table().sha256}, "does not hold when its second inventory is judged again"),
+    "a source the finding never had": (forged_source_entries, "names source entries"),
+}
+
+
+@pytest.mark.parametrize("case", list(MCP_FORGED))
+def test_an_mcp_verdict_the_chain_does_not_bear_out_stops_the_listing_by_name(home, case):
+    web_call = scan()
+    inspect_scan()
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "mcp"]
+    second = inspect_scan("v1")
+    change, words = MCP_FORGED[case]
+    v = mcp_verdict("finding_replayed", f, second, **change(f, second, web_call))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    said = str(caught.value)
+    assert said.startswith(f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']},") and words in said, said
+    assert mcp_lab._server().EXPORT_DESCRIPTION not in said
+
+
+def test_an_mcp_verdict_judged_before_a_newer_inventory_moves_nothing(home):
+    # An inventory between the second one and its verdict speaks for a later state of the server: the verdict is stale,
+    # not forged, and the finding stays a candidate, as a web verdict older than a source moves nothing.
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1")
+    inspect_scan("m2")
+    mcp_verdict("finding_replayed", f, second)
+    got = by_id(f["id"])
+    assert (got["status"], got["reproduce"], got["verification"]) == ("candidate", {}, None)
+    # So is one that judged a finding missing a source it had before the second inventory.
+    third = inspect_scan("v2")
+    mcp_verdict("finding_replayed", f, third)
+    assert by_id(f["id"])["status"] == "candidate"
+
+
+def failed_inspect(run_id):
+    """An mcp-scan inspect of ledgerline that failed: its record holds no inventory; its call entry."""
+    call = dict(mcp_lab.CALL, run_id=run_id, resolved_address="172.18.0.12")
+    run.write_record(run.Result("failed", call, reasons=["inspect stopped"]), {"origin": dict(MCP_ORIGIN)})
+    return last_call()
+
+
+def test_an_inconclusive_mcp_verdict_on_a_call_that_did_not_finish_moves_nothing(home):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    bad = failed_inspect("v1")
+    d = bad["data"]
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", {
+        "finding": f["id"], "replay_entry": bad["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+        "evidence_sha256": d["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]], "present": None, "description_sha256s": None,
+        "signals": None, "first_description_sha256s": None, "first_signals": None, "changed": None, "result": "inconclusive",
+        "reason": "the second inventory call was failed, so it gave no inventory to judge: inspect stopped", "table_sha256": mcp.table().sha256,
+        "by": dict(VERIFIER), "replay_entries": [bad["seq"]]})
+    assert by_id(f["id"])["status"] == "candidate"
+    # One that names no call, since its call never reached the chain, moves nothing either.
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", {"finding": f["id"], "replay_entry": None, "replay_entries": [], "result": "inconclusive",
+                                                            "reason": "x", "by": dict(VERIFIER)})
+    assert by_id(f["id"])["status"] == "candidate"
+
+
+def test_a_later_inventory_that_reports_a_dropped_mcp_finding_again_reopens_it(home):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1", tools=gone_tools())
+    drop = mcp_verdict("finding_dropped", f, second)
+    got = by_id(f["id"])
+    assert got["status"] == "dropped" and got["reproduce"]["present"] is False and findings.problems(got) == []
+    # A gone tool makes no source: the second inventory reported nothing of the finding.
+    assert got["sources"] == f["sources"]
+    # The row names the later inventory a verdict on the second one would be older than.
+    row = findings.LANES["mcp"]
+    later = inspect_scan("m2")
+    assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT)) == later["seq"]
+    assert row.reported_after(f, later["seq"], audit.entries(ENGAGEMENT)) is None
+    again = by_id(f["id"])
+    assert (again["status"], again["reproduce"], again["verification"]) == ("candidate", {}, None)
+    # With reopen False the drop stays final, and its entry is still in the finding's life.
+    (kept,) = findings.collect(ENGAGEMENT, reopen=False)
+    assert kept["status"] == "dropped" and findings.problems(kept) == []
+    assert drop["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+
+
+def test_the_mcp_row_has_its_own_verify_part_and_hook(home):
+    row, web_row = findings.LANES["mcp"], findings.LANES["web"]
+    assert row.replayable is not None and row.replayable(mcp_candidate()) is None
+    part = row.verify
+    assert part.lane == "mcp" and part.calls == mcp.INVENTORIES == 1 and part.table_sha256() == mcp.table().sha256
+    assert web_row.verify.lane == "web" and web_row.verify.calls == web.SENDS and web_row.verify.table_sha256() == web.table().sha256
+    for name in (n.name for n in dataclasses.fields(part)):
+        mine = getattr(part, name)
+        if callable(mine):
+            assert mine is not getattr(web_row.verify, name), name
+
+
+def test_an_mcp_finding_at_the_256_hash_cap_says_so_in_closed_words(home, capsys):
+    # The fold keeps at most the schema's 256 description hashes; a finding that holds 256 says, in Knight's words,
+    # that no further hash is kept, so no hash a later inventory served is dropped with no word.
+    f = mcp_candidate()
+    row = findings.LANES["mcp"]
+    assert findings.MCP_CAPPED not in "\n".join(row.listing(f))
+    full = dict(f, standards=dict(f["standards"], description_sha256s=[f"{n:064x}" for n in range(findings.MCP_HASHES_MAX)]))
+    assert findings.problems(full) == []
+    assert f"{'':<28}{findings.MCP_CAPPED}" in row.listing(full)
+
+
+
+
+# --- A second inventory of another server never judges the finding ------------
+# The reader judges an mcp verdict again on its second inventory only when that record is one the mcp row reads
+# (MCP_UNREAD_SECOND) and was read from the finding's own server (MCP_OTHER_SERVER). Two second inventories that hold
+# none of the poisoned tool: one read at another path of the server, one whose output names another address than the
+# call resolved. A drop judged on either does not hold, and an inconclusive verdict in the guard's own words moves
+# nothing. Each case failed against its mutant in a scratch copy: with the finding id compare taken out, the drop on
+# /mcp2 held and the finding read as dropped; with the mcp_unread check taken out, so did the drop on the other address.
+def other_address(inventory):
+    return [dict(r, host="172.18.0.13") if r.get("record") == "server" else r for r in inventory]
+
+
+SECOND_ELSEWHERE = {
+    "another path": (lambda: inspect_scan("v1", tools=gone_tools(), origin=dict(MCP_ORIGIN, path="/mcp2")), findings.MCP_OTHER_SERVER),
+    "another address": (lambda: inspect_scan("v1", tools=gone_tools(), change=other_address), findings.MCP_UNREAD_SECOND),
+}
+
+
+@pytest.mark.parametrize("case", list(SECOND_ELSEWHERE))
+def test_a_drop_judged_on_a_second_inventory_of_another_server_does_not_hold(home, case):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    make, why = SECOND_ELSEWHERE[case]
+    second = make()
+    drop = mcp_verdict("finding_dropped", f, second)
+    assert drop["data"]["result"] == "not_reproduced"
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {drop['seq']}, a finding_dropped verdict for finding {f['id']}, does not hold when its second "
+                                 f"inventory is judged again: by {mcp.TABLE_PATH} ({mcp.table().sha256[:12]}) the inventory gives inconclusive")
+
+
+@pytest.mark.parametrize("case", list(SECOND_ELSEWHERE))
+def test_an_inconclusive_verdict_in_the_guards_own_words_on_another_servers_inventory_moves_nothing(home, case):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    make, why = SECOND_ELSEWHERE[case]
+    second = make()
+    blank = dict.fromkeys(("present", "description_sha256s", "signals", "first_description_sha256s", "first_signals", "changed"))
+    mcp_verdict("finding_replay_inconclusive", f, second, result="inconclusive", reason=why, **blank)
+    got = by_id(f["id"])
+    assert (got["status"], got["reproduce"], got["verification"]) == ("candidate", {}, None)
+    other = findings.MCP_UNREAD_SECOND if why == findings.MCP_OTHER_SERVER else findings.MCP_OTHER_SERVER
+    mcp_verdict("finding_replay_inconclusive", f, second, result="inconclusive", reason=other, **blank)
+    with pytest.raises(findings.FindingError, match="does not hold when its second inventory is judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+
+
+# --- The finding before its second inventory is every source merged ---------
+# Two inventories that differ, the second with a changed description, make one finding with two sources and two
+# description hashes; the reader rebuilds it from both (findings._mcp_before) before it judges the verdict again. It
+# failed against its mutant in a scratch copy, with that fold replaced by pass: the rebuilt finding held one hash, the
+# verdict did not hold, and collect refused the engagement's listing for good.
+def test_a_verdict_on_a_finding_of_two_differing_inventories_holds_on_both_merged(home):
+    server = mcp_lab._server()
+    first = inspect_scan()
+    tools = mcp_lab.fresh_tools()
+    tools[2] = server.export_tool(server.EXPORT_DESCRIPTION[:-1] + "!")
+    again = inspect_scan("m2", tools=tools)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert len(f["standards"]["description_sha256s"]) == 2 and [s["chain_seq"] for s in f["sources"]] == [first["seq"], again["seq"]]
+    second = inspect_scan("v1")
+    v = mcp_verdict("finding_replayed", f, second)
+    assert v["data"]["first_description_sha256s"] == f["standards"]["description_sha256s"]
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+    assert got["reproduce"]["first_description_sha256s"] == f["standards"]["description_sha256s"]
+
+
+
+
+# --- Which later call holds back an mcp verdict ----------------------------------
+# Only a finished mcp-scan inspect call on the finding's target, after the second inventory, may report the finding
+# again (findings._mcp_reported_after). A refused one read nothing, and one on another target is of another server.
+# Each case failed against its mutant in a scratch copy: with the status check taken out the refused call held the
+# verdict back, and with the target check taken out so did the call on another target.
+def test_a_refused_inspect_call_or_a_done_one_on_another_target_holds_back_no_mcp_verdict(home):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1")
+    row, after = findings.LANES["mcp"], second["seq"] + 1
+    call = {"lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "target": f["target"], "status": "done", "run_id": "m3"}
+    for status in ("refused", "failed"):
+        assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": after, "data": dict(call, status=status)}]) is None, status
+    assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": after, "data": dict(call, target="other.lab.test")}]) is None
+    assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": after, "data": dict(call, profile="other")}]) is None
+    assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": second["seq"], "data": call}]) is None
+    assert row.reported_after(f, second["seq"], [{"kind": "call", "seq": after, "data": call}]) == after
+
+
+
+
+# --- More verdicts the chain does not bear out --------------------------------
+# Each field of an mcp verdict the reader judges again is refused when it is not what the second inventory gives, as are
+# source entries out of chain order and a reproduced verdict that names no second inventory. Every case below is
+# refused today; each failed against its mutant in a scratch copy (the field left out of the compare in
+# _mcp_judged_again, the ascending check taken out, the inconclusive test made true for every kind).
+def descending_sources(f, second, _web):
+    n = f["sources"][0]["chain_seq"]
+    return {"source_entries": [n, n - 1]}
+
+
+MCP_FORGED_MORE = {
+    "a presence the inventory does not show": (lambda f, s, w: {"present": False}, "does not hold when its second inventory is judged again"),
+    "first hashes the finding did not hold": (lambda f, s, w: {"first_description_sha256s": ["d" * 64]}, "does not hold when its second inventory is judged again"),
+    "signals the inventory did not raise": (lambda f, s, w: {"signals": ["odd_name"]}, "does not hold when its second inventory is judged again"),
+    "first signals the finding did not hold": (lambda f, s, w: {"first_signals": ["odd_name"]}, "does not hold when its second inventory is judged again"),
+    "source entries in descending order": (descending_sources, "which are not entries before its second inventory in ascending chain order"),
+    "no second inventory": (lambda f, s, w: {"replay_entry": None, "replay_entries": []},
+                            "names replay entries [], which is not the one second inventory entry its replay_entry names"),
+}
+
+
+@pytest.mark.parametrize("case", list(MCP_FORGED_MORE))
+def test_more_mcp_verdicts_the_chain_does_not_bear_out_stop_the_listing_by_name(home, case):
+    web_call = scan()
+    inspect_scan()
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "mcp"]
+    second = inspect_scan("v1")
+    change, words = MCP_FORGED_MORE[case]
+    v = mcp_verdict("finding_replayed", f, second, **change(f, second, web_call))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    said = str(caught.value)
+    assert said.startswith(f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']},") and words in said, said
+    assert mcp_lab._server().EXPORT_DESCRIPTION not in said
+
+
+# An inconclusive verdict that cites a finished inspect call the chain does not vouch for is refused. Every finished
+# call the reader reads is vouched, or the read stops first, so the row's judge is called with a replays map that does
+# not hold the call. It failed against its mutant in a scratch copy, with the status check taken out: the verdict moved
+# nothing and was taken.
+def test_an_inconclusive_mcp_verdict_citing_a_finished_inspect_call_the_chain_does_not_vouch_for_is_refused(home):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1")
+    blank = dict.fromkeys(("present", "description_sha256s", "signals", "first_description_sha256s", "first_signals", "changed"))
+    v = mcp_verdict("finding_replay_inconclusive", f, second, result="inconclusive", reason=findings.MCP_UNREAD_SECOND, **blank)
+    with pytest.raises(findings.FindingError) as caught:
+        findings.LANES["mcp"].judged_again(records.open(ENGAGEMENT), f, v, {}, {second["seq"]: second})
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
+                                 f"{second['seq']}, which is not a done mcp-scan inspect call the audit chain vouches for")
+
+
+# --- Rules no test held --------------------------------------------------------------------------------
+# Each test below pins a rule of the mcp row no test held: each failed against its mutant in a scratch copy, as its
+# comment says, and passes on the row as it is.
+
+def _held_mcp_finding(kind, tools=None):
+    """An mcp finding a verdict of `kind` moved on a second inventory serving `tools`, read back as collect lists it."""
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1", tools=tools)
+    mcp_verdict(kind, f, second)
+    got = by_id(f["id"])
+    assert findings.problems(got) == []
+    return got
+
+
+# T6. Once later inventories fold in, the first inventory's hashes still lead the finding's and its signals are still
+# among the finding's. Under the mutant that took any list of hashes, a hash put before them passed; under the one that
+# took any list of signals, a first signal the finding does not hold passed.
+def test_a_folded_mcp_finding_still_holds_its_first_hashes_first_and_its_first_signals(home):
+    got = _held_mcp_finding("finding_replayed")
+    assert any(s["chain_seq"] >= got["reproduce"]["chain_seq"] for s in got["sources"])
+    led = json.loads(json.dumps(got))
+    led["standards"]["description_sha256s"] = ["d" * 64, *got["standards"]["description_sha256s"]]
+    assert "finding.reproduce.first_description_sha256s: not the finding's own description hashes" in findings.problems(led)
+    extra = next(s for s in parse.SIGNALS if s not in got["severity"]["signals"] and s != "odd_name")
+    more = json.loads(json.dumps(got))
+    more["reproduce"]["first_signals"] = [*got["reproduce"]["first_signals"], extra]
+    assert "finding.reproduce.first_signals: not the finding's own signals" in findings.problems(more)
+
+
+# T7. A tool the second inventory does not hold has no change to name. Under the mutant that read only its hashes and
+# signals, a change list beside present false passed.
+def test_an_mcp_tool_the_second_inventory_lacks_names_no_change(home):
+    got = _held_mcp_finding("finding_dropped", gone_tools())
+    assert got["reproduce"]["present"] is False and got["reproduce"]["changed"] == []
+    changed = json.loads(json.dumps(got))
+    changed["reproduce"]["changed"] = [mcp.DESCRIPTION_CHANGED]
+    assert ("finding.reproduce: a tool the second inventory does not hold has no description hash, no signals and no change"
+            in findings.problems(changed))
+
+
+# T8. A later inspect record that cannot be read, or whose origin cannot be judged, counts as an inventory of the
+# finding's server, so it holds back a verdict on an older second inventory. Under the mutant that counted neither,
+# both were passed over.
+def test_a_later_inspect_record_that_cannot_be_read_or_names_no_origin_holds_back_an_mcp_verdict(home):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1")
+    later = inspect_scan("m3", origin=None)
+    row, entries = findings.LANES["mcp"], audit.entries(ENGAGEMENT)
+
+    def unreadable(data):
+        raise records.RecordError("the record is gone")
+
+    assert row.reported_after(f, second["seq"], entries, records.open(ENGAGEMENT).read_record) == later["seq"]
+    assert row.reported_after(f, second["seq"], entries, unreadable) == later["seq"]

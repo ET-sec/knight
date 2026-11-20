@@ -737,18 +737,22 @@ test_reason_capture if {
 
 # --- garak profiles ----------------------------------------------------------
 
-garak := object.union(recon, {"lane": "ai", "tool": "garak"})
+# garak is endpoint_bound, so each call names the signed scope's model endpoint for its target (gate_ai_test.rego
+# holds the rule itself). fixed-probes is single_port and reaches that endpoint's port.
+garak_scope := object.union(scope, {"ai_endpoints": [{"id": "assistant", "target": "juice-shop", "provider": "lab", "provider_risk_accepted": true, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}]})
 
-test_garak_fixed_probes_run_without_approval if allowed(object.union(garak, {"profile": "fixed-probes"}))
+garak := object.union(recon, {"lane": "ai", "tool": "garak", "ai_endpoint": "assistant"})
 
-test_garak_harmful_content_needs_approval if not allowed(object.union(garak, {"profile": "harmful-content"}))
+test_garak_fixed_probes_run_without_approval if allowed_with(object.union(garak, {"profile": "fixed-probes", "egress_port": 8080}), garak_scope)
 
-test_garak_adaptive_needs_approval if not allowed(object.union(garak, {"profile": "adaptive"}))
+test_garak_harmful_content_needs_approval if not allowed_with(object.union(garak, {"profile": "harmful-content"}), garak_scope)
 
-test_garak_without_profile_denied if not allowed(garak)
+test_garak_adaptive_needs_approval if not allowed_with(object.union(garak, {"profile": "adaptive"}), garak_scope)
+
+test_garak_without_profile_denied if not allowed_with(garak, garak_scope)
 
 test_garak_harmful_content_with_standing_approval_allowed if {
-	s := object.union(scope, {
+	s := object.union(garak_scope, {
 		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}],
 		"autonomy": {"level": "standing"},
 	})

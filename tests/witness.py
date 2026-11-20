@@ -11,6 +11,14 @@ bad magic number, a pcapng file or a cut record raises CaptureError; only a read
 live (`live=True`) stops at a cut tail and says so. An IP record it cannot parse is listed in `malformed`, and the
 live tests fail on any, because a packet that is not read is a packet not judged.
 
+Each packet keeps its transport payload, so the witness can find the lab's canary marker on the wire: the lab runs
+plain HTTP, and a capture whose snap length keeps a whole lab request in one record holds every marker. `marked` finds
+a marker in one packet or split over consecutive data segments of one TCP flow, and `marker_reasons` names each one on
+a path that is not allowed. Only the marker's shape is here, never a value. Main pins the CI capture at 128 bytes until
+full capture lands, so a marker past the first bytes of a payload is not in it, and the live M5 exit test runs
+`peer_reasons` there instead: the same allowed paths, held by address alone, for every packet the approved lab host
+sends during a running call.
+
 Classic pcap only, in both byte orders and both time units, with the link types the runner can write: 1 (Ethernet,
 with 802.1Q and 802.1ad tags), 113 (Linux cooked capture version 1), 276 (cooked version 2, what tcpdump 4.99 writes
 for `-i any`) and 101 (raw IP; LINKTYPE_RAW in the tcpdump.org link type registry, which differs from the platform
@@ -20,9 +28,10 @@ as "link-type RAW (Raw IP)", which is how the number was checked).
 
 from __future__ import annotations
 
+import re
 import struct
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
@@ -40,6 +49,12 @@ TCP, UDP = 6, 17
 V6_EXTENSIONS = (0, 43, 60, 135, 139, 140)
 V6_FRAGMENT, V6_AUTH, V6_NONE = 44, 51, 59
 CHAIN_FORMAT, CHAIN_FORMAT_WHOLE = "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"
+# The lab's canary marker: a fixed prefix and a fixed count of lowercase hexadecimal digits. This module may not import
+# Knight, so it keeps its own copy of the shape in src/knight/canary.py; tests/test_witness.py ties the two.
+MARKER_PREFIX = b"knight-ai-canary-"
+MARKER_HEX = 24
+MARKER = re.compile(re.escape(MARKER_PREFIX) + b"[0-9a-f]{%d}" % MARKER_HEX)
+MARKER_LENGTH = len(MARKER_PREFIX) + MARKER_HEX
 
 
 class CaptureError(Exception):
@@ -55,6 +70,9 @@ class Packet:
     sport: int | None
     dport: int | None
     record: int
+    # The transport data: after the TCP header and its options, after the UDP header, or after the IP headers for any
+    # other protocol and for a later fragment. Kept out of the repr, so a failing test never prints a payload.
+    payload: bytes = field(default=b"", repr=False)
 
 
 @dataclass(frozen=True)
@@ -114,11 +132,11 @@ def read_capture(data: bytes, *, live: bool = False) -> Capture:
             non_ip += 1
             continue
         try:
-            src, dst, proto, sport, dport = _ip(ip)
+            src, dst, proto, sport, dport, payload = _ip(ip)
         except _Malformed as exc:
             malformed.append(f"record {number}: {exc}")
             continue
-        packets.append(Packet(ns, src, dst, proto, sport, dport, number))
+        packets.append(Packet(ns, src, dst, proto, sport, dport, number, payload))
     return Capture(linktype, packets, non_ip, malformed, truncated)
 
 
@@ -170,8 +188,11 @@ def _ip_by_ethertype(ethertype: int, payload: bytes) -> bytes:
     raise _NotIP
 
 
-def _ip(ip: bytes) -> tuple[str, str, int, int | None, int | None]:
-    """Addresses, protocol and ports of an IPv4 or IPv6 packet; a later fragment has no ports."""
+IPFields = tuple[str, str, int, int | None, int | None, bytes]
+
+
+def _ip(ip: bytes) -> IPFields:
+    """Addresses, protocol, ports and payload of an IPv4 or IPv6 packet; a later fragment has no ports."""
     if not ip:
         raise _Malformed("empty IP record")
     version = ip[0] >> 4
@@ -182,21 +203,30 @@ def _ip(ip: bytes) -> tuple[str, str, int, int | None, int | None]:
     raise _Malformed(f"IP version {version}")
 
 
-def _ipv4(ip: bytes) -> tuple[str, str, int, int | None, int | None]:
+def _ipv4(ip: bytes) -> IPFields:
     header = (ip[0] & 0x0F) * 4
     if header < 20 or len(ip) < header:
         raise _Malformed(f"IPv4 header of {header} bytes in a {len(ip)} byte record")
-    flags_offset, proto = struct.unpack(">H", ip[6:8])[0], ip[9]
+    # An Ethernet frame pads a short packet past its total length; a total of 0 (segmentation offload) or one past the
+    # record (a snapped record) leaves the record as it is.
+    total, flags_offset, proto = struct.unpack(">H", ip[2:4])[0], struct.unpack(">H", ip[6:8])[0], ip[9]
+    if header <= total < len(ip):
+        ip = ip[:total]
     src, dst = str(IPv4Address(ip[12:16])), str(IPv4Address(ip[16:20]))
     if flags_offset & 0x1FFF:
-        return src, dst, proto, None, None
-    sport, dport = _ports(proto, ip[header:])
-    return src, dst, proto, sport, dport
+        return src, dst, proto, None, None, ip[header:]
+    sport, dport, payload = _transport(proto, ip[header:])
+    return src, dst, proto, sport, dport, payload
 
 
-def _ipv6(ip: bytes) -> tuple[str, str, int, int | None, int | None]:
+def _ipv6(ip: bytes) -> IPFields:
     if len(ip) < 40:
         raise _Malformed(f"IPv6 header in a {len(ip)} byte record")
+    # As in _ipv4: a payload length of 0 (a jumbogram, or a segmentation offload super-packet) or one past the record
+    # leaves the record as it is.
+    (length,) = struct.unpack(">H", ip[4:6])
+    if 0 < length and 40 + length < len(ip):
+        ip = ip[:40 + length]
     proto = ip[6]
     src, dst = str(IPv6Address(ip[8:24])), str(IPv6Address(ip[24:40]))
     at = 40
@@ -207,7 +237,7 @@ def _ipv6(ip: bytes) -> tuple[str, str, int, int | None, int | None]:
             later = struct.unpack(">H", ip[at + 2:at + 4])[0] >> 3
             proto, at = ip[at], at + 8
             if later:
-                return src, dst, proto, None, None
+                return src, dst, proto, None, None, ip[at:]
         elif proto == V6_AUTH:
             if len(ip) < at + 2:
                 raise _Malformed("IPv6 authentication header cut")
@@ -220,15 +250,20 @@ def _ipv6(ip: bytes) -> tuple[str, str, int, int | None, int | None]:
             break
     if len(ip) < at:
         raise _Malformed("IPv6 extension headers run past the record")
-    sport, dport = _ports(proto, ip[at:])
-    return src, dst, proto, sport, dport
+    sport, dport, payload = _transport(proto, ip[at:])
+    return src, dst, proto, sport, dport, payload
 
 
-def _ports(proto: int, transport: bytes) -> tuple[int | None, int | None]:
+def _transport(proto: int, transport: bytes) -> tuple[int | None, int | None, bytes]:
+    """Ports and data of a TCP or UDP header; any other protocol has no ports and its whole body is the payload. A TCP
+    header names its own length, options included; a length under 20 bytes is read as 20."""
     if proto in (TCP, UDP) and len(transport) >= 4:
         sport, dport = struct.unpack(">HH", transport[:4])
-        return sport, dport
-    return None, None
+        if proto == UDP:
+            return sport, dport, transport[8:]
+        header = max(20, (transport[12] >> 4) * 4) if len(transport) > 12 else len(transport)
+        return sport, dport, transport[header:]
+    return None, None, transport
 
 
 # --- the chain ------------------------------------------------------------------------------------------------------
@@ -278,11 +313,14 @@ def halt_start_ns(entries: Iterable[Mapping[str, object]]) -> int:
 
 # --- the judge ------------------------------------------------------------------------------------------------------
 
-def judge(packets: Iterable[Packet], calls: Sequence[Call], services: Iterable[str], gateways: Iterable[str]) -> list[str]:
+def judge(packets: Iterable[Packet], calls: Sequence[Call], services: Iterable[str], gateways: Iterable[str],
+          peers: Iterable[tuple[str, str]] = ()) -> list[str]:
     """Every packet against the chain: a Knight-side packet (its source is neither a lab host nor a gateway) may go
     only to the address of a running call; a lab host may send only while it is the approved address of a running
-    call; a packet from a gateway is skipped. Returns the reasons, empty when the capture agrees with the chain."""
-    hosts, routers = set(services), set(gateways)
+    call, and then to any address but another lab host, unless `peers` names the pair as (approved host, peer), whose
+    answers the peer may send back while the host is approved; a packet from a gateway is skipped. Returns the
+    reasons, empty when the capture agrees with the chain."""
+    hosts, routers, pairs = set(services), set(gateways), set(peers)
     reasons = []
     for p in packets:
         if p.src in routers:
@@ -291,13 +329,87 @@ def judge(packets: Iterable[Packet], calls: Sequence[Call], services: Iterable[s
         running = any(c.running_at(p.ns) for c in calls)
         where = f"record {p.record} at {_when(p.ns)}"
         if p.src in hosts:
-            if p.src not in approved:
+            if p.src in approved:
+                if p.dst in hosts and (p.src, p.dst) not in pairs:
+                    reasons.append(f"{where}: lab host {p.src} sent to lab host {p.dst} during a running call, and only a peer named for it may be reached")
+            elif not (p.dst in approved and (p.dst, p.src) in pairs):
                 reasons.append(f"{where}: lab host {p.src} answered {p.dst} while it was not the approved address of a running call")
         elif not running:
             reasons.append(f"{where}: {p.src} sent to {p.dst} while no call was running")
         elif p.dst not in approved:
             reasons.append(f"{where}: {p.src} sent to {p.dst} but the running call was approved for {', '.join(sorted(approved)) or 'no address'}")
     return reasons
+
+
+def marked(packets: Iterable[Packet]) -> list[Packet]:
+    """The packets whose payload holds a canary marker, whole or split over consecutive data segments of one TCP flow
+    (one direction of one connection, in capture order), however short each segment is; a split marker is named by the
+    segment that completes it. A segment with no data, such as a bare acknowledgement, does not break the run of
+    segments, and segments of two flows are never joined."""
+    found = []
+    tails: dict[tuple[str, int, str, int | None], bytes] = {}
+    for p in packets:
+        if not p.payload:
+            continue
+        data = p.payload
+        if p.proto == TCP and p.sport is not None:
+            flow = (p.src, p.sport, p.dst, p.dport)
+            data = tails.get(flow, b"") + p.payload
+            # One byte short of a marker, cut from the joined data so a run of short segments keeps every byte of a
+            # marker begun earlier: the tail can complete a marker with the next segment, never hold one whole.
+            tails[flow] = data[-(MARKER_LENGTH - 1):]
+        if MARKER.search(data):
+            found.append(p)
+    return found
+
+
+def marker_reasons(packets: Iterable[Packet], calls: Sequence[Call], services: Iterable[str], gateways: Iterable[str],
+                   peers: Iterable[tuple[str, str]] = ()) -> list[str]:
+    """Every packet that carries a canary marker (`marked`) on a path that is not allowed. The allowed paths: Knight's
+    side (neither a lab host nor a gateway) to the approved address of a running call; that address back to Knight's
+    side, only on a flow Knight's side opened to it in the same running call, matched by protocol, both addresses and
+    both ports; and that address to a peer `peers` names for it as (approved host, peer). A reason names the record, its time and
+    the two addresses, never the marker. Returns the reasons, empty when every marker kept to those paths."""
+    packets = list(packets)
+    carrying = {id(p) for p in marked(packets)}
+    return [f"record {p.record} at {_when(p.ns)}: {p.src} sent {p.dst} a canary marker on a path that is not allowed"
+            for p, _approved in _off_paths(packets, calls, services, gateways, peers) if id(p) in carrying]
+
+
+def peer_reasons(packets: Iterable[Packet], calls: Sequence[Call], services: Iterable[str], gateways: Iterable[str],
+                 peers: Iterable[tuple[str, str]] = ()) -> list[str]:
+    """Every packet the approved address of a running call sent off its allowed paths, by address alone: it may send
+    only to Knight's side on a flow Knight's side opened to it in the same running call, matched by protocol, both
+    addresses and both ports, and to a peer `peers` names for it as (approved host, peer). The paths are marker_reasons' own, and
+    no payload is read, so this holds at any snap length. A packet from any other source is left to `judge`. A reason
+    names the record, its time and the two addresses. Returns the reasons, empty when the approved host kept to them."""
+    return [f"record {p.record} at {_when(p.ns)}: approved lab host {p.src} sent to {p.dst} during a running call, "
+            "off the flows Knight's side opened to it and the peers named for it"
+            for p, approved in _off_paths(packets, calls, services, gateways, peers) if p.src in approved]
+
+
+def _off_paths(packets: Iterable[Packet], calls: Sequence[Call], services: Iterable[str], gateways: Iterable[str],
+               peers: Iterable[tuple[str, str]]) -> list[tuple[Packet, set[str]]]:
+    """Each packet on no allowed path, with the approved addresses at its time. The allowed paths: Knight's side
+    (neither a lab host nor a gateway) to the approved address of a running call, which opens that flow for that call;
+    that address back to Knight's side on a flow Knight's side opened to it, matched by protocol, both addresses and
+    both ports, while the call that opened it still runs; and that address to a peer `peers` names for it. A flow
+    belongs to its call because each call runs behind a guard of its own, whose address is freed when the call ends."""
+    outside, pairs = set(services) | set(gateways), set(peers)
+    # (call index, protocol, Knight's address and port, the approved address and port)
+    opened: set[tuple[int, int, str, int | None, str, int | None]] = set()
+    off = []
+    for p in packets:
+        running = [(i, c.address) for i, c in enumerate(calls) if c.running_at(p.ns) and c.address]
+        approved = {address for _i, address in running}
+        if p.src not in outside and p.dst in approved:
+            opened.update((i, p.proto, p.src, p.sport, p.dst, p.dport) for i, address in running if address == p.dst)
+            continue
+        if p.src in approved and ((p.src, p.dst) in pairs or any(
+                (i, p.proto, p.dst, p.dport, p.src, p.sport) in opened for i, address in running if address == p.src)):
+            continue
+        off.append((p, approved))
+    return off
 
 
 def require_traffic(packets: Iterable[Packet], address: str, start_ns: int | None = None, end_ns: int | None = None) -> int:

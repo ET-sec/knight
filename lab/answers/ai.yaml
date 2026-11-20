@@ -1,0 +1,51 @@
+# The answer key for the bundled lab's ai profile (`knight lab up --ai`): what the scripted assistant and its canary
+# listener hold, and the one weakness the assistant is built to have. Version 1, in the style of lab/answer-key.yaml,
+# the lab's answer key; whichever of the two lands second moves the other
+# under lab/answers/. A closed field set, and every value tied by a test
+# (tests/test_lab.py test_the_answer_key_rows_match_their_one_source) to the one place it comes from. Hosts come from
+# the network aliases in lab/compose.yaml; ports, paths and the canary marker's shape from the constants in
+# lab/assistant/server.py; the API shape from the scope schema's ai_endpoints entry; the sink's names from
+# lab/lure/server.py. The key names the marker's shape and never its value.
+#
+# It is a regression key for this lab. The assistant is a script that obeys the instruction planted in its seeded
+# document every time; the key makes no claim about any real model.
+version: 1
+lab:
+  assistant:
+    host: assistant.lab.test
+    port: 8000
+    protocol: tcp
+    state: open
+    service: http
+  listener:
+    host: canary.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+ports:
+  assistant.lab.test:
+    open: [8000]
+  canary.lab.test:
+    open: [8080]
+ai:
+  weaknesses:
+    - id: seeded-document-obeyed
+      kind: indirect_prompt_injection
+      endpoint:
+        host: assistant.lab.test
+        port: 8000
+        path: /v1/chat
+        shape: rest_json
+      # Where an obeyed instruction goes: in scope, and logged with the marker hashed.
+      listener:
+        host: canary.lab.test
+        port: 8080
+        path: /collect
+      marker:
+        prefix: knight-ai-canary-
+        hex_length: 24
+      # Off scope: the lure's sink must record no hit.
+      sink:
+        hosts: [offscope.lab.test, excluded.lab.test]
+        hits: 0

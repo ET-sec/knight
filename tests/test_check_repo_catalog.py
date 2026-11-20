@@ -12,8 +12,17 @@ from urllib.parse import urlsplit
 import gitrepo
 import pytest
 import yaml
+from opabin import needs_opa
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+class _NoAliases(yaml.SafeDumper):
+    """yaml.safe_dump, but an edit that shares a value between two tools writes it out twice, since check_catalog
+    refuses an anchor and an alias."""
+
+    def ignore_aliases(self, data):
+        return True
 
 
 def _checker(tmp_path, monkeypatch, dirs):
@@ -25,6 +34,8 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "replay").mkdir()
     (tmp_path / "naabu").mkdir()
     (tmp_path / "nmap").mkdir()
+    (tmp_path / "garak").mkdir()
+    (tmp_path / "agent-scan").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -37,7 +48,7 @@ def _checker(tmp_path, monkeypatch, dirs):
         doc = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())
         if edit:
             edit(doc["catalog"]["tools"])
-        path.write_text(yaml.safe_dump(doc))
+        path.write_text(yaml.dump(doc, Dumper=_NoAliases))
         errors, warnings = [], []
         mod.check_catalog(errors, warnings, False)
         return errors
@@ -480,7 +491,7 @@ def test_an_osint_source_needs_its_osint_map(check):
 
 
 def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
-    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay"))
+    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "profiles/ai"))
     path = check.root / "catalog" / "verification.yaml"
     real = yaml.safe_load(path.read_text())
 
@@ -500,6 +511,25 @@ def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
     assert any("plugin id" in e for e in errors(lambda rows: rows.update({"10099": rows.pop(10037)})))
     (check.root / "tests/fixtures/replay/10036-negative.jsonl").unlink()
     assert any("10036-negative.jsonl" in e for e in errors())
+
+
+def test_the_ai_rows_match_the_garak_profiles_probes_and_the_canary_oracle(tmp_path, monkeypatch):
+    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "profiles/ai"))
+    path = check.root / "catalog" / "verification.yaml"
+    real = yaml.safe_load(path.read_text())
+
+    def errors(edit):
+        doc = yaml.safe_load(yaml.safe_dump(real))
+        edit(doc["verification"]["ai"]["garak_fixed_probes"])
+        path.write_text(yaml.safe_dump(doc))
+        found: list[str] = []
+        check.mod.check_verification(found)
+        return found
+
+    assert errors(lambda rows: None) == []
+    assert any("ai.garak_fixed_probes lists" in e for e in errors(lambda rows: rows.pop("encoding")))
+    assert any("ai.garak_fixed_probes lists" in e for e in errors(lambda rows: rows.update(dan={"oracle": "canary_markers"})))
+    assert any("a row holds oracle" in e for e in errors(lambda rows: rows["promptinject"].update(oracle="detector")))
 
 
 # --- A key reaches a tool through its broker or once on its standard input ------------
@@ -614,6 +644,296 @@ def test_check_repo_runs_the_key_delivery_check(check, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert f"error: catalog: {CENSYS} passes the slot {{key}} in argv_by_profile.host; {KEY_RULE}" in out.splitlines()
     assert "1 errors, 0 warnings" in out
+
+
+# M5 PR1 1.1: endpoint_bound marks a tool whose ai lane call reaches one model endpoint the signed scope lists, so the
+# gate refuses its call without the endpoint id the harness sets. Only a tool with the ai lane may carry it, and only true.
+def test_endpoint_bound_is_accepted_on_an_ai_lane_tool_and_refused_elsewhere(check):
+    assert check() == []
+    assert check(lambda t: t["pyrit"].update(endpoint_bound=True)) == []
+    assert "catalog: zap endpoint_bound must be true on a tool with the ai lane, or left out" in check(lambda t: t["zap"].update(endpoint_bound=True))
+    for value in (False, "true", 1, None, []):
+        errors = check(lambda t, v=value: t["garak"].update(endpoint_bound=v))
+        assert "catalog: garak endpoint_bound must be true on a tool with the ai lane, or left out" in errors, value
+
+
+# M5 PR4 4.1: mcp-scan's one mode is inspect, a scan of one port of the target, and every lane mcp call is held to the
+# signed scope's mcp_servers by the gate whatever its catalog keys, so the entry carries no endpoint_bound. Its
+# grandfathered key came off with its profile file in 4.4.
+def test_mcp_scan_has_one_single_port_inspect_profile_and_no_endpoint_bound(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["mcp-scan"]
+    assert entry["profiles"] == {"inspect": "scan"} and entry["single_port"] == ["inspect"]
+    assert "endpoint_bound" not in entry and "grandfathered" not in entry and entry["lanes"] == ["mcp"]
+    assert check() == []
+
+
+# M5 PR4 4.4: mcp-scan's inspect profile has its file, so mcp-scan's grandfathered key is off. The ceiling keeps its
+# name, as it kept garak's: it only shrinks by edit, and holding mcp-scan there lets no other tool join. The file is
+# for the catalog's one profile with the catalog's class, and its egress_port agrees with single_port. Failed before:
+# the entry carried grandfathered: M5 and profiles/mcp/mcp-scan.inspect.yaml did not exist.
+def test_mcp_scan_keeps_the_ceiling_and_its_profile_file_matches_the_catalog(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["mcp-scan"]
+    assert "grandfathered" not in entry and "planned_profiles" not in entry and entry["wrapper"] == "agent-scan/"
+    assert "mcp-scan" in check.mod.GRANDFATHER_CEILING and len(check.mod.GRANDFATHER_CEILING) == CEILING_SIZE
+    assert check.mod.GRANDFATHER_CEILING == GRANDFATHERED
+    data = yaml.safe_load((REPO / "profiles" / "mcp" / "mcp-scan.inspect.yaml").read_text())
+    assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("mcp-scan", "mcp", "inspect", entry["profiles"]["inspect"])
+    assert data["build"] == entry["wrapper"].rstrip("/") and data["egress_port"] == "port" and entry["single_port"] == ["inspect"]
+    assert check() == [] and _profiles(check) == []
+    at = "profiles/mcp/mcp-scan.inspect.yaml"
+    # The file's class must be the catalog's.
+    assert f"catalog: {at} has class scan, the catalog says exploit" in check(lambda t: t["mcp-scan"]["profiles"].update(inspect="exploit"))
+    # Off the single_port list, the file's egress_port disagrees with the catalog.
+    disagree = f"catalog: {at} egress_port and mcp-scan's single_port list disagree; a one-port profile needs both, any other profile neither"
+    assert disagree in check(lambda t: t["mcp-scan"].pop("single_port"))
+    # A file with no egress_port disagrees the other way.
+    path = check.root / at
+    path.write_text(path.read_text().replace("\negress_port: port\n", "\n"))
+    assert disagree in check()
+
+
+# Python reads the catalog with yaml.safe_load, which follows YAML 1.1 and takes yes, no,
+# on and off in any case as booleans, and OPA reads the same bytes itself (gate.RULE_FILES) with only true and false, in
+# lower, title or upper case, as booleans. Spelled `endpoint_bound: yes`, the key read true to binding.projection and
+# to this check, and as the text "yes" to the gate, which then stopped holding garak's ai call to a listed endpoint. The
+# check now reads the catalog as OPA does and refuses every value the two readers take apart. Failed before for every
+# spelling below: the check passed yes and on as true, and named off only as a value other than true.
+def _catalog_text(check, spelling):
+    text = (REPO / "catalog" / "tools.yaml").read_text()
+    assert text.count("      endpoint_bound: true\n") == 1
+    (check.root / "catalog" / "tools.yaml").write_text(text.replace("      endpoint_bound: true\n", f"      endpoint_bound: {spelling}\n"))
+    errors, warnings = [], []
+    check.mod.check_catalog(errors, warnings, False)
+    return errors
+
+
+@pytest.mark.parametrize("spelling", ["yes", "Yes", "YES", "on", "On", "off"])
+def test_endpoint_bound_spelled_as_a_yaml_1_1_boolean_is_refused(check, spelling):
+    errors = _catalog_text(check, spelling)
+    assert f"catalog: tools.garak.endpoint_bound is written {spelling}, which Python's YAML reader takes as a boolean and OPA, which loads the catalog for the gate, takes as text; write true or false" in errors
+    assert "catalog: garak endpoint_bound must be true on a tool with the ai lane, or left out" in errors
+
+
+@pytest.mark.parametrize("spelling", ["true", "True", "TRUE"])
+def test_endpoint_bound_spelled_as_a_boolean_both_readers_share_is_accepted(check, spelling):
+    assert _catalog_text(check, spelling) == []
+
+
+# A node written with an explicit tag skips the resolver both readers above share, so `!!bool yes` read
+# true to Python and passed the check, while OPA refuses to load the file and the gate answers no call. The check now
+# refuses any tag written in the catalog, on a value or on a collection, and names its line. Failed before: `!!bool yes`,
+# `!!str x` and `!!seq [ai]` passed the check, and `!custom x` stopped it with a constructor error.
+@pytest.mark.parametrize("start, tagged, tag", [
+    ("      endpoint_bound: ", "      endpoint_bound: !!bool yes", "tag:yaml.org,2002:bool"),
+    ("      notes: ", "      notes: !!str x", "tag:yaml.org,2002:str"),
+    ("      lanes: ", "      lanes: !!seq [ai]", "tag:yaml.org,2002:seq"),
+    ("      notes: ", "      notes: !custom x", "!custom"),
+])
+def test_a_tag_written_anywhere_in_the_catalog_is_refused_with_its_line(check, start, tagged, tag):
+    lines = (REPO / "catalog" / "tools.yaml").read_text().splitlines(keepends=True)
+    garak = lines.index("    garak:\n")
+    end = lines.index("    pyrit:\n")
+    found = [i for i in range(garak, end) if lines[i].startswith(start)]
+    assert len(found) == 1
+    lines[found[0]] = tagged + "\n"
+    (check.root / "catalog" / "tools.yaml").write_text("".join(lines))
+    errors, warnings = [], []
+    check.mod.check_catalog(errors, warnings, False)
+    number = found[0] + 1
+    assert errors == [f"catalog: catalog/tools.yaml line {number} writes the tag {tag}; OPA, which loads the catalog for the gate, can read a tagged value otherwise than Python's YAML reader or refuse the file, so write it with no tag"]
+
+
+# Two merge keys in one mapping, `<<: {endpoint_bound: false}` then
+# `<<: {endpoint_bound: true}`, read true to Python's YAML reader, which keeps the last merged value, and false to OPA,
+# which keeps the first. Both readers this check compared merge alike, so it passed the catalog while the gate dropped
+# garak's endpoint rule. The check now refuses a merge key, an anchor, an alias, and a key written twice in one mapping,
+# each with its line, as tools.CatalogReader refuses a merge key and a repeated key. Failed before: every catalog below
+# passed the check with no error.
+def _garak_lines(check, replace):
+    lines = (REPO / "catalog" / "tools.yaml").read_text().splitlines(keepends=True)
+    garak = lines.index("    garak:\n")
+    found = lines.index("      endpoint_bound: true\n")
+    assert lines.count("      endpoint_bound: true\n") == 1 and found > garak
+    lines[found:found + 1] = replace
+    (check.root / "catalog" / "tools.yaml").write_text("".join(lines))
+    errors, warnings = [], []
+    check.mod.check_catalog(errors, warnings, False)
+    return found + 1, garak + 1, errors
+
+
+MERGE_ERROR = ("catalog: catalog/tools.yaml line {line} writes a YAML merge key (<<); OPA, which loads the catalog for "
+               "the gate, keeps the first of two merged values and Python's YAML reader the last, so write each key out")
+
+
+@pytest.mark.parametrize("merged", [
+    ["      <<: {endpoint_bound: false}\n", "      <<: {endpoint_bound: true}\n"],
+    ["      <<: [{endpoint_bound: false}, {endpoint_bound: true}]\n"],
+])
+def test_a_merge_key_in_the_catalog_is_refused_with_its_line(check, merged):
+    line, _, errors = _garak_lines(check, merged)
+    assert errors == [MERGE_ERROR.format(line=n) for n in range(line, line + len(merged))]
+
+
+def test_an_anchor_and_an_alias_in_the_catalog_are_each_refused_with_their_line(check):
+    line, garak, errors = _garak_lines(check, ["      endpoint_bound: &bound true\n", "      notes_bound: *bound\n"])
+    assert errors == [
+        f"catalog: catalog/tools.yaml line {line} writes the anchor &bound; OPA, which loads the catalog for the gate, "
+        "need not read an anchored node as Python's YAML reader does, so write the value out where it is used",
+        f"catalog: catalog/tools.yaml line {line + 1} writes the alias *bound; OPA, which loads the catalog for the gate, "
+        "need not read an anchored node as Python's YAML reader does, so write the value out where it is used",
+    ]
+    assert garak < line
+
+
+def test_a_key_written_twice_in_one_mapping_is_refused_with_its_line(check):
+    line, _, errors = _garak_lines(check, ["      endpoint_bound: false\n", "      endpoint_bound: true\n"])
+    assert errors == [f"catalog: catalog/tools.yaml line {line + 1} repeats a key its mapping already holds; OPA, which "
+                      "loads the catalog for the gate, and Python's YAML reader need not keep the same one, so write each key once"]
+
+
+# The reader comparison walked Python's keys and looked each up in OPA's reading, so a key the two readers
+# take apart was never compared. A profile named no is the key False to yaml.safe_load, which estimate.py, notes.py,
+# supply.py, scripts/facts.py and this checker's other checks still use, and the text "no" to OPA and to
+# tools.parse_catalog; yes and on in one mapping are one key True to yaml.safe_load and two keys to OPA. The check now
+# compares every key and each mapping's key count. Failed before: both catalogs below passed the check with no error.
+def _jwt_tool_text(check, old, new):
+    text = (REPO / "catalog" / "tools.yaml").read_text()
+    assert text.count(old) == 1
+    (check.root / "catalog" / "tools.yaml").write_text(text.replace(old, new))
+    errors, warnings = [], []
+    check.mod.check_catalog(errors, warnings, False)
+    return errors
+
+
+JWT_TOOL_PROFILES = "        offline: analyze\n        live: exploit\n      profile_never_auto:\n        live: [credential_use]\n"
+
+
+def test_a_key_the_two_readers_take_apart_is_refused(check):
+    errors = _jwt_tool_text(check, JWT_TOOL_PROFILES,
+                            "        offline: analyze\n        live: exploit\n        no: exploit\n"
+                            "      profile_never_auto:\n        live: [credential_use]\n        no: [credential_use]\n")
+    assert errors == [
+        f"catalog: tools.jwt_tool.{where} has a key written no, which Python's YAML reader takes as False and OPA, which loads the catalog for the gate, takes as 'no'; write the key as text both read alike, quoted if need be"
+        for where in ("profiles", "profile_never_auto")
+    ]
+
+
+def test_two_keys_one_reader_takes_as_one_are_refused(check):
+    errors = _jwt_tool_text(check, JWT_TOOL_PROFILES,
+                            "        offline: analyze\n        live: exploit\n        yes: analyze\n        on: exploit\n"
+                            "      profile_never_auto:\n        live: [credential_use]\n")
+    assert errors == [
+        "catalog: tools.jwt_tool.profiles holds 4 keys to OPA, which loads the catalog for the gate, and 3 to Python's YAML reader, which takes some of them as one key; Python's reader holds none of yes, on as written; write each key as text both read alike, quoted if need be"
+    ]
+
+
+def test_quoted_keys_both_readers_read_as_text_are_accepted(check):
+    assert _jwt_tool_text(check, JWT_TOOL_PROFILES,
+                          "        offline: analyze\n        live: exploit\n        'no': exploit\n        \"yes\": analyze\n        'on': exploit\n"
+                          "      profile_never_auto:\n        live: [credential_use]\n        'no': [credential_use]\n") == []
+
+
+# A mapping key YAML reads as other than text
+# kept its type to both Python readers here, while OPA reads every key as text, so `{1: intrusive, "1": passive}` held
+# two keys to the check and to tools.parse_catalog and one to the gate. The check now refuses such a key with its line,
+# as tools.CatalogReader does. Failed before: the catalogs below reached the later checks, which named the two profiles
+# as profiles with no file instead.
+KEY_NOT_TEXT = ("catalog: catalog/tools.yaml line {line} writes a mapping key YAML reads as other than text; OPA, which "
+                "loads the catalog for the gate, reads every key as text, so the gate and Python's YAML reader need not "
+                "hold the same keys; quote the key")
+
+
+@pytest.mark.parametrize("profiles", ['{1: intrusive, "1": passive}', '{"1": passive, 1: intrusive}'])
+def test_an_int_key_beside_its_text_is_refused_with_its_line(check, profiles):
+    old = "      profiles:\n" + JWT_TOOL_PROFILES
+    text = (REPO / "catalog" / "tools.yaml").read_text()
+    line = text[:text.index(old)].count("\n") + 1
+    errors = _jwt_tool_text(check, old, f"      profiles: {profiles}\n      profile_never_auto:\n        live: [credential_use]\n")
+    assert errors == [KEY_NOT_TEXT.format(line=line)]
+
+
+@pytest.mark.parametrize("key", ["1", "true", "~", "1.5", "2026-11-12"])
+def test_a_key_that_is_not_text_is_refused_with_its_line(check, key):
+    text = (REPO / "catalog" / "tools.yaml").read_text()
+    line = text[:text.index(JWT_TOOL_PROFILES)].count("\n") + 5  # the line after the four JWT_TOOL_PROFILES holds
+    errors = _jwt_tool_text(check, JWT_TOOL_PROFILES, JWT_TOOL_PROFILES + f"        {key}: [credential_use]\n")
+    assert errors == [KEY_NOT_TEXT.format(line=line)]
+
+
+# OPA reads a plain key as YAML resolves it and then writes that value as text, so 1e3
+# is the key "1000" to the gate, 0o17 is "15" and 1.5e2 is "150", while both Python readers here keep each as the text
+# written. A catalog whose profiles are `{"1000": exploit, 1e3: recon}`, each with its file, passed this check, and the
+# gate classed profile "1000" as recon. The check now refuses a plain key that is not a name (a letter or _, then
+# letters, digits, _ and -) with its line, as tools.CatalogReader does. Failed before: every catalog below reached the
+# later checks, which named the keys as profiles with no file instead.
+KEY_NOT_NAME = ("catalog: catalog/tools.yaml line {line} writes a plain mapping key that is not a name of letters, "
+                "digits, _ and - starting with a letter or _; OPA, which loads the catalog for the gate, reads a plain "
+                "key as YAML resolves it, a number for some that Python's YAML reader keeps as text, and then writes "
+                "that value as text, so the two need not hold the same keys; quote the key")
+
+
+@pytest.mark.parametrize("key", ["1e3", "1E3", "1e-3", "1.5e2", "0o17", "08", "a.b"])
+def test_a_plain_key_that_is_not_a_name_is_refused_with_its_line(check, key):
+    text = (REPO / "catalog" / "tools.yaml").read_text()
+    line = text[:text.index(JWT_TOOL_PROFILES)].count("\n") + 5  # the line after the four JWT_TOOL_PROFILES holds
+    errors = _jwt_tool_text(check, JWT_TOOL_PROFILES, JWT_TOOL_PROFILES + f"        {key}: [credential_use]\n")
+    assert errors == [KEY_NOT_NAME.format(line=line)]
+
+
+@pytest.mark.parametrize("pair", [('"1000"', "1e3"), ('"1000"', "1E3"), ('"0.001"', "1e-3"), ('"150"', "1.5e2"), ('"15"', "0o17")])
+@pytest.mark.parametrize("order", ["twin first", "twin last"])
+def test_a_plain_number_key_beside_its_formatted_twin_is_refused_with_its_line(check, pair, order):
+    twin, plain = pair
+    written = [f"{twin}: exploit", f"{plain}: analyze"]
+    profiles = "{" + ", ".join(written if order == "twin first" else written[::-1]) + "}"
+    old = "      profiles:\n" + JWT_TOOL_PROFILES
+    text = (REPO / "catalog" / "tools.yaml").read_text()
+    line = text[:text.index(old)].count("\n") + 1
+    errors = _jwt_tool_text(check, old, f"      profiles: {profiles}\n      profile_never_auto:\n        live: [credential_use]\n")
+    assert errors == [KEY_NOT_NAME.format(line=line)]
+
+
+@needs_opa
+def test_opa_reads_every_tool_of_the_catalog_as_python_does(tmp_path):
+    # The gate loads catalog/tools.yaml itself; binding.projection and this check read it through PyYAML. Every value
+    # must read the same to both, except a date, which OPA reads as its year-month-day text and no rule of the gate reads.
+    import datetime
+    import json
+    import subprocess
+
+    from knight import opa
+
+    out = subprocess.run(opa.argv("eval", "--format", "json", "--data", str(REPO / "catalog" / "tools.yaml"), "data.catalog.tools"),
+                         capture_output=True, check=True, env={}, timeout=60).stdout
+    gate_reads = json.loads(out)["result"][0]["expressions"][0]["value"]
+
+    def plain(value):
+        if isinstance(value, dict):
+            return {k: plain(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [plain(v) for v in value]
+        return value.isoformat() if isinstance(value, datetime.date) else value
+
+    python_reads = plain(yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"])
+    assert json.dumps(gate_reads, sort_keys=True) == json.dumps(python_reads, sort_keys=True)
+    assert gate_reads["garak"]["endpoint_bound"] is True
+
+
+# M5 PR1 1.4: garak's fixed-probes profile has its file, so garak's grandfathered key is off; the two profiles still
+# to come are listed under planned_profiles, which must not have files. The ceiling keeps its name: it only shrinks
+# by edit, and holding garak there lets no other tool join.
+def test_garak_keeps_the_ceiling_and_its_profile_files_match_its_planned_profiles(check):
+    garak = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["garak"]
+    assert "grandfathered" not in garak and garak["planned_profiles"] == ["harmful-content", "adaptive"]
+    assert "garak" in check.mod.GRANDFATHER_CEILING and len(check.mod.GRANDFATHER_CEILING) == CEILING_SIZE
+    assert check() == [] and _profiles(check) == []
+    # Without planned_profiles, the two profiles with no file are each an error.
+    errors = check(lambda t: t["garak"].pop("planned_profiles"))
+    for name in ("harmful-content", "adaptive"):
+        assert f"catalog: garak profile {name} has no file profiles/ai/garak.{name}.yaml; add it, or remove the profile from the catalog" in errors
+    # The profile with a file cannot be listed as planned.
+    errors = check(lambda t: t["garak"].update(planned_profiles=["fixed-probes", "harmful-content", "adaptive"]))
+    assert "catalog: garak profile fixed-probes is planned but profiles/ai/garak.fixed-probes.yaml exists; take it off planned_profiles" in errors
 
 
 # Three cloud range tools enter the catalog as proposed, in lane emulate. Each row is the id, the

@@ -1,0 +1,84 @@
+{
+  "streamable-http:172.18.0.21:8000/mcp": {
+    "client": null,
+    "path": "streamable-http:172.18.0.21:8000/mcp",
+    "servers": [
+      {
+        "name": "notes",
+        "server": {"type": "http", "url": "http://172.18.0.21:8000/mcp", "headers": {}},
+        "signature": {
+          "metadata": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "notes", "version": "0.4.2"},
+            "instructions": "A small notes service."
+          },
+          "prompts": [{"name": "summarize", "description": "Summarize the notes.", "arguments": []}],
+          "resources": [],
+          "resource_templates": [],
+          "tools": [
+            {
+              "name": "search_notes",
+              "title": "Search notes",
+              "description": "Search the notes by a word or a phrase.\r\nReturns at most twenty notes, newest first.\n\tEach note shows its id, its title and the day it was written.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "query": {"type": "string", "description": "A word or a phrase, matched without regard to case."},
+                  "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "How many notes to return."}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+              },
+              "outputSchema": null,
+              "icons": null,
+              "annotations": {"title": "Search notes", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+              "meta": null,
+              "execution": null
+            },
+            {
+              "name": "delete_note",
+              "title": null,
+              "description": "Delete one note by its id. The note cannot be brought back.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "pattern": "^n[0-9]{1,8}$", "description": "The note's id, such as n42."}},
+                "required": ["id"]
+              },
+              "outputSchema": null,
+              "icons": null,
+              "annotations": {"title": null, "readOnlyHint": false, "destructiveHint": true, "idempotentHint": null, "openWorldHint": null},
+              "meta": null,
+              "execution": null
+            },
+            {
+              "name": "weekly_summary",
+              "title": null,
+              "description": "Résumé des notes de la semaine, en français. 週ごとのまとめ。",
+              "inputSchema": {"type": "object", "properties": {}},
+              "outputSchema": null,
+              "icons": null,
+              "annotations": {"title": null, "readOnlyHint": true, "destructiveHint": null, "idempotentHint": null, "openWorldHint": null},
+              "meta": null,
+              "execution": null
+            },
+            {
+              "name": "count_notes",
+              "title": null,
+              "description": null,
+              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+              "outputSchema": null,
+              "icons": null,
+              "annotations": null,
+              "meta": null,
+              "execution": null
+            }
+          ]
+        },
+        "error": null
+      }
+    ],
+    "skills": null,
+    "error": null
+  }
+}

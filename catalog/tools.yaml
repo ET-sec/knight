@@ -31,6 +31,14 @@
 #         (egress_port), and the egress guard opens only that port. Every
 #         other profile reaches the whole approved address, as nmap and
 #         naabu need.
+# endpoint_bound: optional, true for a tool whose ai lane call reaches one
+#         model endpoint the signed scope lists under ai_endpoints. The
+#         harness names the endpoint from the scope entry for the call's
+#         target, never from the call, and the gate refuses an ai lane call
+#         to the tool unless that endpoint is listed for the call's target,
+#         sets provider_risk_accepted to true and, for a single_port
+#         profile, is on the call's port.
+#         scripts/check_repo.py accepts it only on a tool with the ai lane.
 # planned_profiles: optional list of catalog profiles that are classed but
 #         have no profile file yet, so knight run refuses them. Every other
 #         profile of a current or deprecated tool needs its file.
@@ -185,14 +193,17 @@ catalog:
       lanes: [ai]
       class: scan
       status: current
-      grandfathered: M5
+      planned_profiles: [harmful-content, adaptive]
       origin: third_party
+      wrapper: garak/
       license: Apache-2.0
       upstream: https://github.com/NVIDIA/garak
       profiles:
         fixed-probes: scan
         harmful-content: exploit
         adaptive: exploit
+      single_port: [fixed-probes]
+      endpoint_bound: true
       last_reviewed: 2026-10-13
       notes: fixed-probes sends fixed probe sets that request no harmful content. Probe sets that request harmful content can trip the target's model provider abuse monitoring, and the adaptive probes (atkgen, tap, suffix) write their own prompts, so both need a signed approval
     pyrit:
@@ -208,12 +219,15 @@ catalog:
       lanes: [mcp]
       class: scan
       status: current
-      grandfathered: M5
       origin: third_party
+      wrapper: agent-scan/
       license: Apache-2.0
       upstream: https://github.com/snyk/agent-scan
+      profiles:
+        inspect: scan
+      single_port: [inspect]
       last_reviewed: 2026-10-13
-      notes: now Snyk Agent Scan; analysis sends tool names and descriptions to Snyk's API and needs a token, so only the local inspect mode runs by default. Snyk's service terms for the analysis API were not reviewed
+      notes: now Snyk Agent Scan; analysis sends tool names and descriptions to Snyk's API and needs a token, so Knight runs only its inspect mode, locally from agent-scan/ with no token. Snyk's service terms for the analysis API were not reviewed
     nuclei:
       lanes: [infra]
       class: scan

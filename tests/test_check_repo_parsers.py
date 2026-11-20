@@ -235,11 +235,11 @@ def test_a_catalog_parser_that_disagrees_with_its_profile_fails(tree):
 
 
 def test_a_tool_parser_whose_record_field_is_neither_routed_nor_refused_fails(monkeypatch):
-    planted = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name="planted_v1", record_field="inventory")
+    planted = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name="planted_v1", record_field="ledger")
     monkeypatch.setitem(parsers.REGISTRY, "planted_v1", planted)
     # The OSINT parsers' field, facts, is in neither table and passes: osint.py reads those records, never this branch.
     assert check(load()) == [
-        "parsers: planted_v1 has the record field inventory, which src/knight/run.py names in neither ROUTED_FIELDS nor REFUSED_FIELDS"
+        "parsers: planted_v1 has the record field ledger, which src/knight/run.py names in neither ROUTED_FIELDS nor REFUSED_FIELDS"
     ]
 
 
@@ -250,10 +250,10 @@ def test_a_field_in_both_tables_fails(monkeypatch):
 
 def test_a_table_that_names_a_field_no_tool_parser_uses_fails(monkeypatch):
     # facts is a field only OSINT parsers have, so it counts as unused here too.
-    monkeypatch.setattr(run, "ROUTED_FIELDS", (*run.ROUTED_FIELDS, "inventory"))
+    monkeypatch.setattr(run, "ROUTED_FIELDS", (*run.ROUTED_FIELDS, "ledger"))
     monkeypatch.setattr(run, "REFUSED_FIELDS", (*run.REFUSED_FIELDS, "facts"))
     assert check(load()) == [
-        "src/knight/run.py: ROUTED_FIELDS names inventory, which is no registered tool parser's record field",
+        "src/knight/run.py: ROUTED_FIELDS names ledger, which is no registered tool parser's record field",
         "src/knight/run.py: REFUSED_FIELDS names facts, which is no registered tool parser's record field",
     ]
 

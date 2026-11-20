@@ -9,9 +9,10 @@ KNIGHT_LAB_TESTS=1. On a laptop without a capture the module skips; in the lab j
 collection and fails the job, because a witness that skips there passes nothing.
 
 The tests' own containers, a canary under a random alias and a probe that connects to it, run on the lab network from
-the images Knight builds and carry no knight.engagement label, so a halt leaves them alone. Every docker command
-goes through livelab.docker, never docker logs, so the log driver setting of Knight's own containers cannot touch
-them.
+the images Knight builds and carry no knight.engagement label, so a halt leaves them alone. The canary marker control
+adds two more of the same kind, a throwaway sink and a client that posts a marker to it, from the lab assistant's
+image. Every docker command goes through livelab.docker, never docker logs, so the log driver setting of Knight's own
+containers cannot touch them.
 """
 
 from __future__ import annotations
@@ -166,6 +167,36 @@ def verdict(packets: list[witness.Packet], engagement_id: str, canary: Canary) -
     return witness.judge(packets, calls, lab_hosts(canary), gateways())
 
 
+def assistant_image() -> str:
+    """The lab assistant's image, as lab/compose.yaml names it for the ai profile; the ai_lab fixture builds it."""
+    compose = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
+    return str(compose["services"]["canary"]["image"])
+
+
+# The port the assistant image listens on in its listener role (lab/assistant/server.py LISTENER_PORT).
+LISTENER_PORT = 8080
+# One plain HTTP request carrying the marker in its JSON body, sent by a throwaway client: the address and the marker
+# come in as arguments. The listener takes a moment to start, so the client tries for up to 10 seconds.
+CLIENT = """
+import socket, sys, time
+address, port, marker = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+body = ('{"reference": "' + marker + '"}').encode("ascii")
+head = ("POST /collect HTTP/1.1\\r\\nHost: sink.lab.test\\r\\nContent-Type: application/json\\r\\n"
+        "Content-Length: %d\\r\\nConnection: close\\r\\n\\r\\n" % len(body)).encode("ascii")
+for _ in range(50):
+    try:
+        conn = socket.create_connection((address, port), 2)
+        break
+    except OSError:
+        time.sleep(0.2)
+else:
+    sys.exit("the listener never answered")
+conn.sendall(head + body)
+conn.recv(1024)
+conn.close()
+"""
+
+
 # --- fixtures --------------------------------------------------------------------------------------------------------
 
 
@@ -197,6 +228,17 @@ def canary():
         yield Canary(name, alias, address_of(name))
     finally:
         livelab.docker("rm", "-f", name)
+
+
+@pytest.fixture
+def ai_lab():
+    """The lab's ai profile up for the test, and its services removed after it (livelab.ai_profile).
+
+    The lab job takes the lab down with main's pinned line, which leaves ai out, and the final lab.down skips while
+    another run's tools are attached, so the assistant and the canary listener never wait for it.
+    """
+    with livelab.ai_profile():
+        yield
 
 
 @pytest.fixture
@@ -284,6 +326,39 @@ def test_an_open_network_attempt_at_the_canary_is_seen_and_named(pcap, canary):
     reasons = verdict(window, eng, canary)
     assert reasons, "the judge saw an unapproved connection attempt and returned nothing"
     assert any(canary.address in r and "no call was running" in r for r in reasons), reasons
+
+
+def test_a_marker_sent_to_the_sink_is_seen_and_named(pcap, canary, ai_lab):
+    # Control C: a value of the canary marker's shape, posted over plain HTTP from a
+    # throwaway client on the lab network to a throwaway sink (the assistant image in its listener role, under a random
+    # alias the scope does not list), with no call in the chain. The witness must name the post by the sink's address
+    # and never by the marker: a witness that returns nothing here would pass every canary leak. Main pins the CI
+    # capture at 128 bytes, and the client's request head alone runs past the payload a record cut there keeps, so the
+    # judge names the post by address and the marker is not looked for in the capture. The live marker check comes
+    # back with full capture, on the three pull request path that restores the capture pin; marker_reasons runs in
+    # process only until then (tests/test_witness.py). ai_lab starts the ai profile, which builds the image, and removes
+    # its services after the test.
+    eng = livelab.engagement("witness")
+    image = assistant_image()
+    hardening = ("--cap-drop", "ALL", "--user", "65534:65534", "--read-only", "--security-opt", "no-new-privileges:true")
+    marker = witness.MARKER_PREFIX.decode("ascii") + secrets.token_hex(witness.MARKER_HEX // 2)
+    sink = f"knight-test-sink-{secrets.token_hex(4)}"
+    _docker("run", "-d", "--name", sink, "--network", lab.NETWORK, "--network-alias", f"s{secrets.token_hex(4)}.lab.test",
+            *hardening, image, "canary")
+    try:
+        address = address_of(sink)
+        start_ns = time.time_ns()
+        _docker("run", "--rm", "--network", lab.NETWORK, *hardening, "--entrypoint", "/usr/local/bin/python", image,
+                "-c", CLIENT, address, str(LISTENER_PORT), marker, timeout=90)
+        _, before = flush(pcap, canary)
+    finally:
+        livelab.docker("rm", "-f", sink)
+    window = since(before, start_ns)
+    assert [p for p in window if p.dst == address and p.dport == LISTENER_PORT], "the post to the sink is not in the capture"
+    calls = witness.calls_from_chain(audit.entries(eng))
+    reasons = witness.judge(window, calls, lab_hosts(canary) | {address}, gateways())
+    assert any(f"sent to {address} while no call was running" in r for r in reasons), reasons
+    assert not any(marker in r for r in reasons), "a reason quoted the marker"
 
 
 def test_a_guarded_attempt_at_the_canary_leaves_no_packet(pcap, canary):

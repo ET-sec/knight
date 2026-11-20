@@ -5,8 +5,8 @@ loaded and checked on first use (`table()`), never when this module is
 imported, so a broken table stops only what judges or parses a replay and
 never the kill switch. A table that is missing or malformed raises
 VerifyError, so no replay is judged by a rule that was not written down.
-`table().sha256` is the SHA-256 of the table's canonical JSON, and every
-verdict carries it.
+`table().sha256` is the SHA-256 of the canonical JSON of the table's web part (its
+version and web rows; verify/ai.py reads the ai rows), and every verdict carries it.
 
 `replayable(finding)` says why a finding cannot be judged (no row for its
 rule, a variant or scheme the row does not judge, another source or method,
@@ -73,7 +73,7 @@ class Table(NamedTuple):
 
     doc: dict[str, Any]
     kinds: tuple[str, ...]  # the finding schema's criteria kinds it was checked against
-    sha256: str  # of its canonical JSON, carried by every verdict
+    sha256: str  # of its web part's canonical JSON, carried by every verdict
     version: int
     rows: dict[int, dict[str, Any]]  # by ZAP plugin id
     headers: frozenset[str]  # the header names whose values a replay record keeps (parse.replay_v1)
@@ -168,8 +168,8 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(doc, dict) or list(doc) != ["verification"]:
         return [f"{TABLE_PATH}: the file holds one top-level key, verification"]
     body = doc["verification"]
-    if not isinstance(body, dict) or set(body) != {"version", "web"} or type(body["version"]) is not int or body["version"] < 1:
-        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web"]
+    if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp"} or type(body["version"]) is not int or body["version"] < 1:
+        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai and mcp (verify/ai.py and verify/mcp.py check them)"]
     web = body["web"]
     if not isinstance(web, dict) or set(web) != {"zap_baseline"} or not isinstance(web["zap_baseline"], dict) or not web["zap_baseline"]:
         return [f"{TABLE_PATH}: verification.web holds zap_baseline, the rows for ZAP's baseline"]
@@ -180,7 +180,9 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
 
 
 def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """The table under `root` and the finding schema's criteria kinds it was checked against; VerifyError says what is wrong."""
+    """The web part of the table under `root`, its version and web rows, and the finding schema's criteria kinds it was
+    checked against; VerifyError says what is wrong. The ai and mcp rows (verify/ai.py and verify/mcp.py) are left out, so
+    the web part's hash is the one every web verdict carried before they came."""
     try:
         doc = yaml.safe_load((root / TABLE_PATH).read_text(encoding="utf-8"))
         schema = json.loads((root / FINDING_SCHEMA).read_text(encoding="utf-8"))
@@ -190,7 +192,8 @@ def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
     problems = table_problems(doc, kinds)
     if problems:
         raise VerifyError("; ".join(problems))
-    table: dict[str, Any] = doc
+    body = doc["verification"]
+    table: dict[str, Any] = {"verification": {"version": body["version"], "web": body["web"]}}
     return table, kinds
 
 

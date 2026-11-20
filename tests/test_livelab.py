@@ -194,6 +194,107 @@ def test_the_lab_down_test_skips_while_another_runs_tools_are_attached():
     assert "livelab.attached()" in body.split("lab.down()")[0] and "pytest.skip" in body.split("lab.down()")[0]
 
 
+# --- the ai profile removes its own services ------------------------------------
+# The lab jobs take the lab down with main's pinned line, which names lab.PROFILES and so leaves ai out, as it leaves
+# crash out. A live test that starts the ai profile removes its services itself, through livelab.ai_profile, and never
+# leans on the final lab.down: that test skips while another run's tools are attached, and an interrupted run or a
+# subset of modules never reaches it.
+# The calls that may name the ai profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
+AI_STARTERS = {
+    "livelab.py::ai_profile",
+    "test_lab.py::test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and_status",
+}
+# Every live test that needs the ai profile's services. Each takes its module's ai_lab fixture.
+AI_LIVE_TESTS = {
+    "live/test_witness_live.py::test_a_marker_sent_to_the_sink_is_seen_and_named",
+    "live/test_m5_exit.py::test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths",
+    "live/test_m5_exit.py::test_a_marker_posted_to_the_lab_sink_is_logged_there_and_named_by_the_witness",
+}
+
+
+def _starts_ai(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the ai profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "ai" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_ai_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_ai(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        # A call at module level, outside every function, is found too.
+        if any(_starts_ai(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    # livelab's own call is in the list, so the scan is seen to find a call it should.
+    assert found == AI_STARTERS
+
+
+def test_every_live_test_that_needs_the_ai_profile_takes_an_ai_lab_that_removes_it():
+    taking, fixtures = set(), {}
+    for path, node, tree in _live_functions():
+        rel = path.relative_to(TESTS).as_posix()
+        if "ai_lab" in {a.arg for a in node.args.args}:
+            taking.add(f"{rel}::{node.name}")
+            (fixture,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "ai_lab"]
+            fixtures[rel] = fixture
+    assert taking == AI_LIVE_TESTS
+    for rel, fixture in fixtures.items():
+        assert any("fixture" in ast.unparse(d) for d in fixture.decorator_list), rel
+        assert any(isinstance(n, ast.Call) and ast.unparse(n.func) == "livelab.ai_profile" for n in ast.walk(fixture)), rel
+
+
+class BodyFailed(Exception):
+    """The failure the test below forces inside livelab.ai_profile."""
+
+
+def test_ai_profile_removes_the_ai_services_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    # Docker is stood in through livelab.docker and lab.up, so nothing reaches a daemon; the order of the services is
+    # the compose file's.
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    assert livelab.ai_services() == ["canary", "assistant"]
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.AI,
+               "rm", "--stop", "--force", "canary", "assistant")
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.ai_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "ai": True}), removed], profiles
+    asked.clear()
+    with livelab.ai_profile():
+        pass
+    assert asked == [("up", {"ai": True}), removed]
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.ai_profile():
+        pass
+    assert asked == [("up", {"ai": True}), removed]
+    # A removal that fails fails the test, since it would leave the services past the job's teardown.
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="no such service"), livelab.ai_profile():
+        pass
+
+
 # --- Every live lab test finds the debut tools installed ------------------------------
 # A third-party image is built only by knight tools install, and a call refuses a tool the manifest does not name, so
 # a live test in a home with no manifest refuses its own tool. Each test below failed before its fix.
@@ -264,7 +365,7 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
 
     monkeypatch.setattr(cli, "main", main)
     for _ in range(2):
-        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['naabu', 'nmap', 'scrapling', 'zap'\]"
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'mcp-scan', 'naabu', 'nmap', 'scrapling', 'zap'\]"
                                                         r" out of the manifest:\nthe install said this"):
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]

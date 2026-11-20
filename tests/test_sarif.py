@@ -22,8 +22,9 @@ import yaml
 from knight import audit, findings, parse, report, run, scope
 from knight.verify import web
 from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, request_of, scan, verdict
-from test_report import EXAMPLE, HOSTILE, NOTES, keys, refused_call, scan_session_values, signed, verified_csp  # noqa: F401 - fixtures
-from test_run import home  # noqa: F401 - fixture
+from test_report import (EXAMPLE, HOSTILE, NOTES, at_ledgerline, keys, mcp_scan_through_the_run_loop, refused_call,  # noqa: F401 - fixtures
+                         scan_session_values, server_words, signed, verified_csp)
+from test_run import home, verified  # noqa: F401 - fixtures
 from test_zap import CANARIES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,7 +129,7 @@ def test_a_verified_finding_is_one_fail_result_at_a_level_by_severity(home, sign
     # ZAP's risk for the CSP rule is medium, which SARIF reads as a warning.
     assert f["severity"]["risk"] == "medium" and r["level"] == "warning"
     # Every risk the finding schema allows has a level, and each level is one SARIF defines.
-    enum = json.loads((ROOT / "schemas" / "finding.schema.json").read_text())["properties"]["severity"]["properties"]["risk"]["enum"]
+    enum = json.loads((ROOT / "schemas" / "finding.schema.json").read_text())["$defs"]["severity_web"]["properties"]["risk"]["enum"]
     assert set(sarif().LEVELS) == set(enum)
     assert set(sarif().LEVELS.values()) <= {"none", "note", "warning", "error"}
     assert sarif().LEVELS["high"] == "error" and sarif().LEVELS["low"] == "note"
@@ -673,13 +674,15 @@ def relaned_after_build(monkeypatch, which):
     monkeypatch.setattr(findings, "collect", relaned)
 
 
-def test_sarif_refuses_an_engagement_that_holds_a_finding_of_another_lane(home, signed, monkeypatch):
+def test_sarif_refuses_an_engagement_that_holds_a_finding_of_a_lane_the_table_does_not_hold(home, signed, monkeypatch):
+    # SARIF counts each other lane's findings in one result; a lane the table does not hold has no key to count
+    # under, so it is still refused, and its text is quoted cut (findings.lane_text).
     verified_csp()
     model = model_of(signed)
     relaned_after_build(monkeypatch, lambda f: f["status"] == "candidate")
     with pytest.raises(sarif().SarifError) as err:
         sarif().document(model, scope.verify(*signed))
-    assert str(err.value) == "SARIF is made only for findings of lane 'web', and the engagement holds findings of lane 'no-such-lane'"
+    assert str(err.value) == "SARIF counts findings only of a lane the lane table holds, and the engagement holds findings of lane 'no-such-lane'"
 
 
 def test_knight_ci_refuses_to_read_a_risk_from_a_verified_finding_of_another_lane(home, signed, monkeypatch):
@@ -692,3 +695,266 @@ def test_knight_ci_refuses_to_read_a_risk_from_a_verified_finding_of_another_lan
     with pytest.raises(ci.CiError) as err:
         ci.highest(doc, ENGAGEMENT, model.head["seq"])
     assert str(err.value) == "knight ci reads a ZAP risk only from findings of lane 'web', and a verified finding is of lane 'no-such-lane'"
+
+
+# --- SARIF carries the web findings and one counted result per other lane --------
+# A finding of another lane no longer switches SARIF off for the whole engagement. Each other lane that has findings is
+# one result of the fixed rule OTHER_LANE_RULE (kind review at level none, or kind fail at error when any of that lane's
+# findings is verified), holding the lane's table key, the counts and the words "the signed report lists them", and no byte of a
+# finding; the same counts are in the run's properties. With no other lane the document is what it was.
+
+OTHER_LANE_RULE = "knight/other_lane_findings"
+# The bytes knight ci writes for two fixtures, each SHA-256 in them replaced by its order of first appearance (since a
+# chain's hashes move with its timestamps), as the older code wrote them.
+WEB_ONLY = {"verified_csp": "781e8edddce974f8bd704e6154019292628af31ba31091b910b4b398a9ae2c32",
+            "mixed": "d979e43397cf6418c08d753ad1257f40e5df770b53a6b4b8f9d7461ccff2b36c"}
+
+
+def normal_bytes(doc):
+    """The bytes knight ci writes for `doc`, each SHA-256 in them replaced by its order of first appearance."""
+    text = json.dumps(doc, indent=2, ensure_ascii=True) + "\n"
+    seen = {}
+    return SHA.sub(lambda m: seen.setdefault(m[0], f"H{len(seen)}"), text).encode()
+
+
+def relaned_to(monkeypatch, lane, which):
+    """findings.collect with the lane of each finding `which` picks set to `lane`."""
+    collect = findings.collect
+
+    def relaned(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        for f in found:
+            if which(f):
+                f["lane"] = lane
+        return found
+
+    monkeypatch.setattr(findings, "collect", relaned)
+
+
+def other_lane_results(doc):
+    return [r for r in results(doc) if r["ruleId"] == OTHER_LANE_RULE]
+
+
+def without_other_lanes(doc):
+    """The document's web and coverage results, without their rule index, which a rule added before them moves."""
+    return [{k: v for k, v in r.items() if k != "ruleIndex"} for r in results(doc) if r["ruleId"] != OTHER_LANE_RULE]
+
+
+@pytest.mark.parametrize("fixture", list(WEB_ONLY))
+def test_with_no_other_lane_the_web_sarif_is_byte_for_byte_what_it_was(home, signed, fixture):
+    # A guard, not a fix: it passed before the change and must still pass after.
+    verified_csp() if fixture == "verified_csp" else mixed()
+    doc = document(signed)
+    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY[fixture]
+    assert set(doc["runs"][0]["properties"]) == {"head", "scope_sha256"} and other_lane_results(doc) == []
+
+
+def test_one_unverified_mcp_finding_adds_one_review_result_at_level_none_beside_the_web_results(home, signed, monkeypatch):
+    f, _rep, _v = verified_csp()
+    web = document(signed)
+    model = model_of(signed)
+    (picked,) = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"][:1]
+    relaned_to(monkeypatch, "mcp", lambda g: g["id"] == picked["id"])
+    doc = sarif().document(model, scope.verify(*signed))
+    (counted,) = other_lane_results(doc)
+    rules = doc["runs"][0]["tool"]["driver"]["rules"]
+    assert {k: v for k, v in counted.items() if k != "partialFingerprints"} == {
+        "ruleId": OTHER_LANE_RULE,
+        "ruleIndex": [r["id"] for r in rules].index(OTHER_LANE_RULE),
+        "kind": "review",
+        "level": "none",
+        "message": {"text": "Lane mcp holds 1 finding, 0 of them verified, which SARIF does not carry; the signed report lists them."},
+        "properties": {"lane": "mcp", "findings": 1, "verified": 0},
+    }
+    assert doc["runs"][0]["properties"]["other_lanes"] == {"mcp": {"findings": 1, "verified": 0}}
+    # The web results are the ones the document held before, the verified finding among them.
+    assert without_other_lanes(doc) == without_other_lanes(web) and of(doc, f)["kind"] == "fail"
+    errors = sorted(validator().iter_errors(doc), key=lambda e: list(e.path))
+    assert not errors, errors[0].message
+
+
+def test_one_verified_mcp_finding_puts_its_lane_at_error_and_many_unverified_cannot_lower_it(home, signed, monkeypatch):
+    f, _rep, _v = verified_csp()
+    model = model_of(signed)
+    held = findings.collect(ENGAGEMENT)
+    unverified = [g for g in held if g["status"] == "candidate"]
+    assert len(unverified) >= 5
+    # The one verified finding and every candidate are of lane mcp: one verified among many unverified.
+    relaned_to(monkeypatch, "mcp", lambda g: True)
+    doc = sarif().document(model, scope.verify(*signed))
+    (counted,) = other_lane_results(doc)
+    assert (counted["kind"], counted["level"]) == ("fail", "error")
+    assert counted["properties"] == {"lane": "mcp", "findings": len(held), "verified": 1}
+    assert counted["message"]["text"] == (f"Lane mcp holds {len(held)} findings, 1 of them verified, which SARIF does not carry; "
+                                          "the signed report lists them.")
+    # No web finding is left, so the document holds no finding result; the coverage results stay.
+    assert finding_results(doc) == [] and coverage_results(doc)
+    # The text of the added result holds no byte of a finding: no id, title, target, place, tool or hash. Its rule id
+    # and fingerprints are fixed or hashed from the rule and the lane key alone.
+    said = json.dumps({k: counted[k] for k in ("message", "properties")})
+    prints = {"rule": "knight/other_lane_findings", "lane": "mcp"}
+    assert counted["partialFingerprints"] == {"knight/primary/v1": sarif()._sha256(prints), "knight/class/v1": sarif()._sha256({"rule": prints["rule"]})}
+    for g in held:
+        for value in (g["id"], g["title"], g["target"], g["location"]["url"], g["location"]["path"], g["found_by"]["tool"],
+                      *(s["record_sha256"] for s in g["sources"]), *(s["evidence_sha256"] for s in g["sources"])):
+            assert str(value) not in said, value
+    assert "juice-shop" not in said and "zap" not in said.lower()
+
+
+
+# --- SARIF's kind and level go together ----------------------------------------
+# SARIF 2.1.0 sections 3.27.9 and 3.27.10: a result whose kind is not fail has level none or no level, and a result of a
+# level other than none has kind fail or no kind. Knight's vendored schema does not encode the pair, so this test reads
+# every result each document holds: web findings, coverage results and the counted result of another lane, unverified
+# and verified. It failed before its fix: the counted result was kind review at warning or at error.
+def coupled(doc):
+    """The results of `doc` whose kind and level SARIF 2.1.0 does not allow together."""
+    bad = []
+    for r in results(doc):
+        kind, level = r.get("kind"), r.get("level")
+        if (kind is not None and kind != "fail" and level not in (None, "none")) or (level not in (None, "none") and kind not in (None, "fail")):
+            bad.append((r["ruleId"], kind, level))
+    return bad
+
+
+@pytest.mark.parametrize("case", ["mixed", "verified_csp", "one unverified mcp", "every finding mcp"])
+def test_every_result_knight_writes_pairs_a_level_other_than_none_with_kind_fail_alone(case, home, signed, monkeypatch):
+    if case == "mixed":
+        mixed()
+    else:
+        verified_csp()
+    model = model_of(signed)
+    if case == "one unverified mcp":
+        (picked,) = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"][:1]
+        relaned_to(monkeypatch, "mcp", lambda g: g["id"] == picked["id"])
+    elif case == "every finding mcp":
+        relaned_to(monkeypatch, "mcp", lambda g: True)
+    doc = sarif().document(model, scope.verify(*signed))
+    assert results(doc) and coupled(doc) == []
+    if case.endswith("mcp"):
+        (counted,) = other_lane_results(doc)
+        verified = counted["properties"]["verified"]
+        assert (counted["kind"], counted["level"]) == (("fail", "error") if verified else ("review", "none"))
+
+
+def test_knight_ci_reads_no_risk_from_the_counted_result_of_another_lane(home, signed, monkeypatch):
+    # knight ci refuses before it writes when another lane holds a verified finding, so highest never meets a counted
+    # result of kind fail; it still passes over that rule by name, so such a result is never read as a ZAP risk.
+    ci = importlib.import_module("knight.ci")
+    verified_csp()
+    model = model_of(signed)
+    doc = sarif().document(model, scope.verify(*signed))
+    counted = {"ruleId": OTHER_LANE_RULE, "kind": "fail", "level": "error", "message": {"text": "x"},
+               "partialFingerprints": {"knight/primary/v1": "0" * 64, "knight/class/v1": "0" * 64}, "properties": {"lane": "mcp", "findings": 1, "verified": 1}}
+    doc["runs"][0]["results"].append(counted)
+    assert ci.highest(doc, ENGAGEMENT, model.head["seq"]) == "medium"
+
+
+
+
+# --- A dropped finding of another lane is not counted as verified --------------
+# The counted result's verified number counts findings of status verified alone, so a lane whose one finding was dropped
+# is a review result at level none with 0 verified. It failed against its mutant in a scratch copy, with any status
+# other than candidate counted: the result was a fail result at error with 1 verified.
+def test_one_dropped_mcp_finding_is_counted_unverified_at_level_none(home, signed, monkeypatch):
+    verified_csp()
+    model = model_of(signed)
+    (picked,) = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"][:1]
+    collect = findings.collect
+
+    def dropped(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        for g in found:
+            if g["id"] == picked["id"]:
+                g["lane"], g["status"] = "mcp", "dropped"
+        return found
+
+    monkeypatch.setattr(findings, "collect", dropped)
+    doc = sarif().document(model, scope.verify(*signed))
+    (counted,) = other_lane_results(doc)
+    assert (counted["kind"], counted["level"], counted["properties"]) == ("review", "none", {"lane": "mcp", "findings": 1, "verified": 0})
+    assert doc["runs"][0]["properties"]["other_lanes"] == {"mcp": {"findings": 1, "verified": 0}}
+    assert counted["message"]["text"] == "Lane mcp holds 1 finding, 0 of them verified, which SARIF does not carry; the signed report lists them."
+
+
+# --- An MCP server section 7 names is a coverage result that names its scope target -----------------------
+# Section 7 says "Not judged" for an MCP server inspect could not read, and "No tool listed" for one that lists no tools.
+# SARIF's coverage table knew neither line's first words, so each fell through to knight/coverage/not_tested with no
+# location, and a reader of the file could not see which target's server went unjudged. Each test below failed before its
+# fix: the result's rule was knight/coverage/not_tested and it held no location.
+
+MCP_RULES = {"not_judged": "knight/coverage/mcp_not_judged", "no_tools": "knight/coverage/mcp_no_tools"}
+
+
+def mcp_output(case):
+    """Inspect output for ledgerline: a server inspect answered with an error of category `case`, the redirect fixture
+    (server_startup), or a server that lists no tools."""
+    from test_parse import AS_FIXTURES, as_server, inspect
+
+    if case == "redirect":
+        return at_ledgerline((AS_FIXTURES / "redirect.json").read_bytes())
+    if case == "no_tools":
+        return at_ledgerline(inspect(as_server([])))
+    words = server_words()
+    error = {"category": case, "message": words[3], "exception": words[0], "server_output": words[4]}
+    return at_ledgerline(inspect(as_server(signature=None, error=error)))
+
+
+def mcp_document(verified):
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    return sarif().document(model, verified[0])
+
+
+def mcp_results(doc, entry):
+    """The coverage results that rest on the chain entry `entry`."""
+    return [r for r in coverage_results(doc) if {"seq": entry["seq"], "hash": entry["hash"]} in r["properties"].get("chain_entries", [])]
+
+
+@pytest.mark.parametrize("case", ["server_startup", "server_http_error", "redirect", "no_tools"])
+def test_an_mcp_server_section_7_names_is_a_coverage_result_that_names_its_scope_target(verified, home, monkeypatch, case):
+    knight = importlib.import_module("knight")
+    mcp_scan_through_the_run_loop(verified, monkeypatch, output=mcp_output(case))
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "done"]
+    doc = mcp_document(verified)
+    rule = MCP_RULES["no_tools" if case == "no_tools" else "not_judged"]
+    (r,) = mcp_results(doc, entry)
+    assert r["ruleId"] == rule, (knight.__file__, r)
+    assert (r["kind"], r["level"]) == ("open", "none")
+    assert r["locations"] == [{"logicalLocations": [{"fullyQualifiedName": "juice-shop.lab.test", "kind": "resource"}]}]
+    name = rule.removeprefix("knight/coverage/")
+    assert r["message"]["text"] == sarif().COVERAGE_TEXT[name]
+    rules = doc["runs"][0]["tool"]["driver"]["rules"]
+    assert rules[r["ruleIndex"]] == {"id": rule, "name": "".join(w.title() for w in name.split("_")),
+                                     "shortDescription": {"text": sarif().COVERAGE_TEXT[name]}}
+    assert "knight/coverage/not_tested" not in {x["ruleId"] for x in results(doc)}
+    assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []
+    # Nothing the server wrote, and no address, reaches the file: the place is the scope target alone.
+    text = json.dumps(doc)
+    for word in server_words():
+        assert word not in text, word
+    metadata_only(doc, [], verified[0]["targets"])
+
+
+def test_an_mcp_not_judged_fingerprint_holds_fixed_identifiers_and_no_error_category(verified, home, monkeypatch):
+    # The error category is in the line's reason text, which the primary leaves out as it does every reason: the same
+    # server on the same target with another category is the same gap. The server's scope id, a name on the line, and the
+    # scope target are in it, as a Failed line's lane, tool and failure class are.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m1", output=mcp_output("server_startup"))
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=mcp_output("server_http_error"))
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m3", output=mcp_output("no_tools"))
+    done = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "done"]
+    assert len(done) == 3
+    doc = mcp_document(verified)
+    (startup,), (http,), (empty,) = (mcp_results(doc, e) for e in done)
+    assert startup["ruleId"] == http["ruleId"] == MCP_RULES["not_judged"] and empty["ruleId"] == MCP_RULES["no_tools"]
+    assert startup["properties"]["chain_entries"] != http["properties"]["chain_entries"]
+    assert startup["partialFingerprints"] == http["partialFingerprints"]
+    gap = {"rule": MCP_RULES["not_judged"], "target": "juice-shop.lab.test", "names": ["ledgerline"], "status": "Not judged: ", "reason_codes": []}
+    assert startup["partialFingerprints"]["knight/primary/v1"] == sarif()._sha256(gap)
+    assert startup["partialFingerprints"]["knight/class/v1"] == sarif()._sha256({"rule": MCP_RULES["not_judged"], "target": "juice-shop.lab.test"})
+    assert empty["partialFingerprints"]["knight/primary/v1"] == sarif()._sha256(
+        {**gap, "rule": MCP_RULES["no_tools"], "status": "No tool listed: "})
+    # Neither category, nor the line's reason words, reaches the document, as text or as a hash of it.
+    text = json.dumps(doc)
+    for value in ("server_startup", "server_http_error", "the server answered inspect with an error", "the server lists no tools"):
+        assert value not in text and hashlib.sha256(value.encode()).hexdigest() not in text, value

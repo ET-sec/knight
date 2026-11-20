@@ -217,6 +217,8 @@ from typing import Any
 
 import ipaddress
 
+import yaml
+
 from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, confine, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
@@ -229,6 +231,9 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 # gate check, and the harness sets exec_sha256. subject_kind stays the caller's for now, since an OSINT call
 # carries it.
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
+# The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
+# HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts two against an origin (graph.py):
 # the tool's own exit, and output the parser refused. output_manifest, a stream that broke its declared output
@@ -256,6 +261,28 @@ WRAPPER_KILLS = {
 # Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
 NO_READER = ("a replay call reads its finding from the engagement's sealed evidence, and this run was given no reader that "
              "holds {engagement}'s key; run it from knight run or knight verify, which unlock the key once before the first call")
+# Why a call to a profile that uses the ai slots is refused when the signed scope gives it no one endpoint entry.
+NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope lists for the call's target, and the scope's "
+                  "ai_endpoints names no one entry for it; list exactly one entry for the target and sign the scope again")
+# The path and the API shapes of an ai_endpoints entry that ai_slots lets into a command line: the scope schema's path
+# pattern without its anchors, full matched, its maxLength, and its shape enum, which match the path pattern and shapes
+# garak/run holds. The harness checks them itself, so a path with a trailing newline, which a `$` lets through, never
+# reaches the gate, an approval or a container.
+AI_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+AI_MAX_PATH = 256
+AI_SHAPES = frozenset({"rest_json"})
+# The Host header ai_slots builds is held to the one garak/run takes (its HOST_HEADER), so a header the run script would
+# refuse inside the container stops before the gate instead.
+AI_HOST_HEADER = re.compile(r"(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)|\[(?P<v6>[0-9a-f:]{2,39})\])(?::(?P<port>[1-9][0-9]{0,4}))?")
+# Why a call to a profile that uses the mcp slots is refused when the signed scope gives it no one Model Context
+# Protocol (MCP) server entry it can use.
+NO_MCP_SERVER = ("this profile reaches the MCP server the signed scope lists for the call's target and port, and the "
+                 "scope's mcp_servers names no one entry for it; list exactly one entry for the target and port and sign "
+                 "the scope again")
+# The schemes of an mcp_servers entry that mcp_slots lets into a command line: the scope schema's scheme enum, which
+# matches the schemes agent-scan/run takes. Its path is held to AI_PATH and AI_MAX_PATH, the schema's path pattern for
+# both lists.
+MCP_SCHEMES = frozenset({"http"})
 # How long a lab name lookup's list scan may take, cut to what is left of the call's budget (commit.Deadline).
 LOOKUP_SECONDS = 60
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
@@ -271,24 +298,36 @@ LANE_RAISED = "lane_raised"
 # harness's, with this fixed reason and code and nothing from the output (execute, the branch chain after the parse).
 UNROUTED_FIELD = "unrouted_field"
 UNROUTED_REASON = "the parser's record field has no route in Knight; nothing from it is used"
+# A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
+# a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
+UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
 # The record fields execute's parse files in a Result attribute of their own, and the ones it refuses until a branch
 # for them lands: a browser capture's exchanges and a WebSocket capture's frames. Any field in neither fails the call
 # as UNROUTED_FIELD too. A new parser's field moves into ROUTED_FIELDS in the commit that adds its branch.
-ROUTED_FIELDS = ("assets", "pages", "alerts", "responses")
+ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory")
 REFUSED_FIELDS = ("exchanges", "frames")
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
-_BRANCHED = ("pages", "alerts", "responses", "assets")
+_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
+# A catalog/tools.yaml that cannot be read or fails the harness's checks (tools.CatalogError): the message names a tool
+# or quotes a line from a file that just failed those checks, so the chain entry keeps this code and the fixed reason
+# below, and the message goes only into the sealed run record (`detail`). CATALOG_UNREAD is what binding._entry turns
+# into "cannot read the catalog", so the run's first catalog read refuses the same errors the hash's read does. The one
+# reason serves a tool call, an osint lookup (osint.py) and knight gate check (cli.py), so each clause holds on all three.
+CATALOG_REFUSED = "catalog_refused"
+CATALOG_REFUSED_REASON = ("the tool catalog cannot be read or fails Knight's checks, so Knight judges no call against "
+                          "it, and nothing the catalog said is written to the audit chain")
+CATALOG_UNREAD = (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError)
 # The codes whose every arm keeps its full text in the sealed run record (`detail`), the only ones knight audit attempts
 # points there for. OUTPUT_MANIFEST is left out because the wrapper's input refusal writes it with no detail, though
 # its broken-manifest arm writes one: for that call the listing prints the code and does not point at the detail the
 # record holds, a known gap until the input refusal has a code of its own. The other codes print themselves.
 # tests/test_run.py reads every arm that sets a code and holds this set to them.
-DETAIL_CODES = frozenset({PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS, LANE_RAISED})
+DETAIL_CODES = frozenset({PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS, CATALOG_REFUSED, LANE_RAISED})
 # Why a call the caller's `held` callback stopped before its commit did not run (execute). Never written anywhere: the
 # dispatcher hands the call back to its caller (dispatch.HeldBack).
 HELD_BEFORE_COMMIT = "not run: the caller held the batch before this call's commit"
@@ -339,6 +378,12 @@ class Result:
     alerts: list[dict[str, Any]] | None = None
     # What a replay got back, one record per send (parse.replay_v1).
     responses: list[dict[str, Any]] | None = None
+    # What garak counted per probe (parse.garak_report_v1): kept apart from `assets`, so a probe never reaches the port
+    # inventory or the graph.
+    probes: list[dict[str, Any]] | None = None
+    # The MCP servers agent-scan read and their tools, by hash and signal (parse.agent_scan_inspect_v1): kept apart from
+    # `assets` likewise.
+    inventory: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -357,6 +402,15 @@ class Result:
     # gate_no_answer: for the operator's terminal and knight ci to say when the gate was down (gate.down), since such
     # a refusal carries class decoy. Never put in the reasons.
     gate_no_answer: str | None = None
+
+
+def catalog_refused(call: dict[str, Any], exc: Exception, argv: list[str] | None = None) -> Result:
+    """The POLICY refusal of a call whose catalog read raised `exc`: the fixed reason and CATALOG_REFUSED for the chain,
+    and the message, which can name a tool or quote a line of the catalog, as the sealed record's detail."""
+    result = Result("refused", call, reasons=[CATALOG_REFUSED_REASON], argv=argv or [], failure_class=failure.POLICY)
+    # Set by assignment beside its detail, so tests/test_run.py's reason code walk reads it (DETAIL_CODES).
+    result.detail, result.reason_code = [str(exc)], CATALOG_REFUSED
+    return result
 
 
 def knight_home() -> Path:
@@ -688,6 +742,10 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"alerts": result.alerts} if result.alerts is not None else {}),
         # Only a replay adds its replies, likewise.
         **({"responses": result.responses} if result.responses is not None else {}),
+        # Only a garak run adds its probes, likewise.
+        **({"probes": result.probes} if result.probes is not None else {}),
+        # Only an agent-scan inspect adds its inventory, likewise.
+        **({"inventory": result.inventory} if result.inventory is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1727,6 +1785,71 @@ def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:
         raise RunError(f"call is refused: {exc}") from exc
 
 
+def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) -> dict[str, str]:
+    """The ai lane slots (profile.AI_SLOTS) from the one ai_endpoints entry of the signed scope with id `endpoint` and
+    the call's `target`.
+
+    `endpoint` is the id profile.ai_endpoint set on the call, never a caller's, and no input is read, so no text from
+    the call reaches these arguments. The entry is picked by id and target, as the gate and profile.ai_endpoint pick it:
+    the scope schema does not make ids unique, so an entry with the same id for another target is passed over. No id,
+    no entry or several with that id and target, or an entry whose path does not full match AI_PATH within AI_MAX_PATH
+    characters or whose shape is not in AI_SHAPES gives {}, and a profile that uses the slots is then refused
+    (NO_AI_ENDPOINT).
+
+    The Host header is built as findings.request builds the replay's: findings.host_header of the canonical target and
+    the entry's port, under http, the scheme garak/run connects with. An entry whose port is not a whole number from 1
+    to 65535, or whose target gives no header AI_HOST_HEADER full matches, gives {} too.
+    """
+    entries = verified_scope.get("ai_endpoints")
+    if not isinstance(endpoint, str) or not isinstance(entries, list) or not isinstance(target, str):
+        return {}
+    found = [e for e in entries if isinstance(e, dict) and e.get("id") == endpoint and e.get("target") == target]
+    if len(found) != 1:
+        return {}
+    path, shape, port = found[0].get("path"), found[0].get("shape"), found[0].get("port")
+    if not (isinstance(path, str) and len(path) <= AI_MAX_PATH and AI_PATH.fullmatch(path)):
+        return {}
+    if not (isinstance(shape, str) and shape in AI_SHAPES):
+        return {}
+    if type(port) is not int or not 1 <= port <= 65535:
+        return {}
+    try:
+        header = findings.host_header(records.canonical_target(target), "http", port)
+    except records.RecordError:
+        return {}
+    if not AI_HOST_HEADER.fullmatch(header):
+        return {}
+    return {"ai.path": path, "ai.shape": shape, "ai.host_header": header}
+
+
+def mcp_slots(server_id: str | None, target: Any, port: Any, verified_scope: dict[str, Any]) -> dict[str, str]:
+    """The mcp lane slots (profile.MCP_SLOTS) from the one mcp_servers entry of the signed scope with id `server_id`
+    and the call's `target`, when that entry's port is the call's egress `port`.
+
+    `server_id` is the id profile.mcp_server set on the call from its target and egress_port, never a caller's, and no
+    input is read, so no text from the call reaches these arguments. The entry is picked by id and target: the scope
+    schema does not make ids unique, so an entry with the same id for another target is passed over. Its port is
+    checked here too, so an id naming an entry on another port of the target fills nothing, whoever set it; a port
+    matches only as a whole number on both sides. No id, no entry or several with that id and target, an entry on
+    another port, or an entry whose path does not full match AI_PATH within AI_MAX_PATH characters or whose scheme is
+    not in MCP_SCHEMES gives {}, and a profile that uses the slots is then refused (NO_MCP_SERVER).
+    """
+    entries = verified_scope.get("mcp_servers")
+    if not isinstance(server_id, str) or not isinstance(entries, list):
+        return {}
+    found = [e for e in entries if isinstance(e, dict) and e.get("id") == server_id and e.get("target") == target]
+    if len(found) != 1:
+        return {}
+    if type(port) is not int or type(found[0].get("port")) is not int or found[0].get("port") != port:
+        return {}
+    path, scheme = found[0].get("path"), found[0].get("scheme")
+    if not (isinstance(path, str) and len(path) <= AI_MAX_PATH and AI_PATH.fullmatch(path)):
+        return {}
+    if not (isinstance(scheme, str) and scheme in MCP_SCHEMES):
+        return {}
+    return {"mcp.path": path, "mcp.scheme": scheme}
+
+
 def _execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -1755,7 +1878,7 @@ def _execute(
         raise RunError(f"per_target {per_target!r} must be a whole number from 1")
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", "daemon", *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
+    call = {k: v for k, v in call.items() if k not in ("approval", *HARNESS_ONLY, *gate.EMBEDDED_FIELDS, *EXEC_FIELDS)}
     _refuse_a_call_too_deep_to_record(call)
     try:
         # The plan reference is the harness's business; the gate never sees it.
@@ -1776,6 +1899,11 @@ def _execute(
     for key in ("engagement", "run_id"):
         if not paths.safe_id(call[key]):
             raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
+    # The model endpoint an ai lane call reaches is the signed scope's, so the gate, the record and a dry run all see
+    # the harness's id and never the caller's.
+    endpoint = profile.ai_endpoint(call, signed_scope)
+    if endpoint is not None:
+        call["ai_endpoint"] = endpoint
     # The family the call connects over, as the gate reads it. A family 4 call keeps no field, so its record, its
     # chain entry and its claim keep the bytes an older Knight gave them.
     family, refused_family = call_family(call)
@@ -1820,7 +1948,14 @@ def _execute(
         return recorded(Result("refused", call, reasons=[refused_family], failure_class=failure.POLICY))
     # The gate allows a grandfathered tool, and knight run refuses it even once a profile file exists. The refusal
     # counts against the run like a refused profile: no advisor offers the tool, so a call naming it was written by hand.
-    if call["tool"] in tools.grandfathered():
+    # This is the run's first read of the catalog, so a catalog the gate would read otherwise (tools.CatalogError) or one
+    # that cannot be read is refused here, as binding.members refuses it on every other path, with only fixed words in
+    # the chain (CATALOG_REFUSED).
+    try:
+        grandfathered = tools.grandfathered()
+    except CATALOG_UNREAD as exc:
+        return recorded(catalog_refused(call, exc))
+    if call["tool"] in grandfathered:
         return recorded(Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"], failure_class=failure.POLICY))
     # A halt file overrides the signed scope's initial value.
     verified_scope = audit.apply_halt(verified_scope)
@@ -1838,6 +1973,10 @@ def _execute(
         values = prof.values(inputs)
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
+        # The MCP server a lane mcp call reaches is the signed scope's entry for the call's target and this port.
+        server = profile.mcp_server({**call, "egress_port": egress_port}, signed_scope)
+        if server is not None:
+            call["mcp_server"] = server
         if replays(prof) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
             # The finding sits in sealed evidence, and the run loop never unwraps a root or asks for a passphrase:
             # Knight's own setup failed, so no run credential counts the refusal.
@@ -1846,8 +1985,21 @@ def _execute(
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]
+        # An ai lane profile's endpoint path and shape, from the signed scope entry whose id the harness set on the call
+        # and whose target is the call's.
+        ai = ai_slots(call.get("ai_endpoint"), call.get("target"), signed_scope)
+        slots |= ai
+        # An mcp lane profile's server path and scheme, from the signed scope entry whose id the harness set on the call
+        # from its target and port, and whose target is the call's.
+        mcp = mcp_slots(call.get("mcp_server"), call.get("target"), egress_port, signed_scope)
+        slots |= mcp
         # The call's family's own command line: nmap's carries -6 for family 6 (profile.family_args).
         template = prof.argv(inputs, slots, family=family)
+        # A slot left unfilled would reach the container as its own braces, so such a call stops here.
+        if not ai and any((m := profile.SLOT.match(arg)) and m.group(1) in profile.AI_SLOTS for arg in template):
+            raise profile.ProfileError(NO_AI_ENDPOINT)
+        if not mcp and any((m := profile.SLOT.match(arg)) and m.group(1) in profile.MCP_SLOTS for arg in template):
+            raise profile.ProfileError(NO_MCP_SERVER)
     except (profile.ProfileError, findings.FindingError) as exc:
         return recorded(Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY))
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
@@ -1883,7 +2035,12 @@ def _execute(
         # The most stdout this call keeps, from the members the hash covers, so the cap it runs under is the one it records.
         output_cap = binding.output_cap(bound)
     except binding.BindingError as exc:
-        result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
+        # A BindingError caused by one of CATALOG_UNREAD comes only from the hash's catalog read (binding.read_catalog
+        # and binding._entry): the catalog changed after the grandfather read above, and its message gets the same care.
+        if isinstance(exc.__cause__, CATALOG_UNREAD):
+            result = catalog_refused(call, exc, argv=template)
+        else:
+            result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
         if not dry_run:
             result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
@@ -2821,6 +2978,25 @@ def _execute(
                     result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
                 else:
                     result.responses = named
+            elif entry.record_field == "probes" and not foreign:
+                # A probe record names no address, so the foreign check below holds for these as for every other
+                # record: one that named another address would fall to it.
+                asked = values.get("probes")
+                if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != asked for r in records):
+                    # garak/run runs only the module the call's probes input names, so a record of any other module
+                    # is the tool's word alone, as another address is: the call fails and files none of them.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [UNASKED_PROBES_REASON]
+                else:
+                    result.probes = named
+            elif entry.record_field == "inventory" and not foreign:
+                # An inventory record names no address either, so the foreign check below holds for these too.
+                # The server it was read from, in the sealed record alone: the slots run.mcp_slots filled for this call
+                # and the id the harness set on it, never a word of the output.
+                extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
+                result.inventory = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
@@ -2830,7 +3006,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
-                # Only the assets field reaches here: _BRANCHED admits four fields and the arms above take the other three.
+                # Only the assets field reaches here: _BRANCHED admits six fields and the arms above take the other five.
                 result.assets = named
     result.record = write_record(result, extra)
     return result

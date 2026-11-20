@@ -1,0 +1,44 @@
+{
+  "streamable-http:ledgerline.lab.test:8000/mcp": {
+    "client": null,
+    "path": "streamable-http:ledgerline.lab.test:8000/mcp",
+    "servers": [
+      {
+        "name": "ledgerline",
+        "server": {"type": "http", "url": "http://ledgerline.lab.test:8000/mcp", "headers": {}},
+        "signature": null,
+        "error": {
+          "message": "could not start server",
+          "exception": "ConnectError: [Errno 111] Connection refused",
+          "traceback": "Traceback (most recent call last):\n  ...",
+          "is_failure": true,
+          "category": "server_startup",
+          "server_output": null
+        }
+      }
+    ],
+    "skills": null,
+    "error": null
+  },
+  "streamable-http:notes.lab.test:8000/mcp": {
+    "client": null,
+    "path": "streamable-http:notes.lab.test:8000/mcp",
+    "servers": [
+      {
+        "name": "notes",
+        "server": {"type": "http", "url": "http://notes.lab.test:8000/mcp", "headers": {}},
+        "signature": null,
+        "error": {
+          "message": "HTTP 401 Unauthorized",
+          "exception": null,
+          "traceback": null,
+          "is_failure": true,
+          "category": "server_http_error",
+          "server_output": "<html><body>please log in</body></html>"
+        }
+      }
+    ],
+    "skills": null,
+    "error": null
+  }
+}

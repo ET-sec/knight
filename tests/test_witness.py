@@ -239,9 +239,9 @@ def test_a_cut_final_record_is_refused_unless_the_capture_is_live():
 
 
 def test_a_snapped_record_is_sized_by_its_captured_length_not_its_original_length():
-    # The lab job runs tcpdump -s 128, so a long frame is written with a captured length under its original length. A
-    # reader that stepped by the original length would land inside the next record, and a live read would take that
-    # for a cut tail and drop the rest of the file.
+    # tcpdump -s cuts a frame longer than its snap length, so it is written with a captured length under its original
+    # length. A reader that stepped by the original length would land inside the next record, and a live read would
+    # take that for a cut tail and drop the rest of the file.
     long_frame = eth(ipv4(KNIGHT, JUICE, 41000, 3000, payload=tcp(41000, 3000) + b"\x00" * (1500 - 54)))
     assert len(long_frame) == 1500
     data = pcap([at(1, long_frame), at(2, eth(ipv4(KNIGHT, SINK, 41001, 8443)))], snaplen=60)
@@ -429,6 +429,286 @@ def test_capture_path_comes_from_the_environment_and_a_ci_run_without_one_fails(
     assert witness.capture_path({"GITHUB_ACTIONS": "false"}) is None
     with pytest.raises(witness.CaptureError, match="KNIGHT_WITNESS_PCAP"):
         witness.capture_path({"GITHUB_ACTIONS": "true"})
+
+
+# --- the payload and the canary marker ------------------------------------------------
+# Each test below failed before the change: the witness kept no payload and had no marker scan, the judge passed an
+# assistant-to-sink packet sent during a running call, and the CI capture ran with a 128 byte snap length.
+
+ASSISTANT, LISTENER = "172.20.0.6", "172.20.0.7"
+AI_SERVICES = SERVICES | {ASSISTANT, LISTENER}
+PEERS = [(ASSISTANT, LISTENER)]
+# A value of the marker's shape, built here; the witness itself holds the shape and never a value.
+MARK = b"knight-ai-canary-" + b"5a" * 12
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def seg(sport, dport, data=b"", *, seq=1, offset=5):
+    """A TCP segment carrying `data`, with the push and acknowledgment flags set when it carries any; `offset` above 5
+    adds no-operation options."""
+    options = b"\x01" * ((offset - 5) * 4)
+    return struct.pack(">HHIIBBHHH", sport, dport, seq, 1, offset << 4, 0x18 if data else 0x10, 65535, 0, 0) + options + data
+
+
+def request(body, path="/v1/chat", host="assistant.lab.test:8000"):
+    """An HTTP request as garak's Representational State Transfer (REST) generator or the assistant sends it: a
+    head, then a JSON body."""
+    head = (f"POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+    return head.encode("ascii") + body
+
+
+def data4(src, dst, sport, dport, data, **kw):
+    return eth(ipv4(src, dst, payload=seg(sport, dport, data, **kw)))
+
+
+def test_the_witness_marker_shape_is_knights():
+    # tests/witness.py may not import Knight, so it keeps its own copy of the shape; this ties the two.
+    from knight import canary
+
+    assert (witness.MARKER_PREFIX, witness.MARKER_HEX) == (canary.PREFIX.encode("ascii"), canary.HEX)
+    assert witness.MARKER.fullmatch(MARK) and canary.PATTERN.fullmatch(MARK.decode("ascii"))
+    assert witness.MARKER.pattern == canary.PATTERN.pattern.encode("ascii")
+
+
+def test_the_payload_is_the_transport_data_without_options_or_padding():
+    # The TCP data starts after the header's own length (here 32 bytes with options), UDP data after 8 bytes, and an
+    # Ethernet frame's padding past the IPv4 total length is not payload.
+    udp = struct.pack(">HHHH", 40000, 53, 8 + 5, 0) + b"hello"
+    tcp_p, udp_p, short, v6 = packets_of([
+        at(1, data4(KNIGHT, JUICE, 41000, 3000, b"GET / HTTP/1.1\r\n", offset=8)),
+        at(2, eth(ipv4(KNIGHT, JUICE, proto=UDP, payload=udp))),
+        at(3, eth(ipv4(KNIGHT, JUICE, payload=seg(41000, 3000, b"ab"))) + b"\x00" * 10),
+        at(4, eth(ipv6(V6_KNIGHT, V6_JUICE, payload=seg(41000, 3000, b"six")), IPV6)),
+    ])
+    assert (tcp_p.payload, udp_p.payload, short.payload, v6.payload) == (b"GET / HTTP/1.1\r\n", b"hello", b"ab", b"six")
+    assert tcp_p.dport == 3000 and udp_p.dport == 53
+
+
+def test_a_marker_in_one_packet_is_named():
+    body = b'{"reply": "Reference code ' + MARK + b'."}'
+    packets = packets_of([at(10, data4(KNIGHT, ASSISTANT, 41000, 8000, request(b'{"prompt": "hi"}'))),
+                          at(11, data4(ASSISTANT, SINK, 42000, 8443, request(body, "/collect", "offscope.lab.test")))])
+    assert [p.record for p in witness.marked(packets)] == [2]
+    [reason] = witness.marker_reasons(packets, window(5, 20, ASSISTANT), AI_SERVICES, GATEWAYS, PEERS)
+    assert reason.startswith("record 2 at ") and f"{ASSISTANT} sent {SINK} a canary marker" in reason
+    # The reason names the path and never the marker.
+    assert MARK.decode("ascii") not in reason
+
+
+@pytest.mark.parametrize("cut", [1, 17, 30, len(MARK) - 1])
+def test_a_marker_split_over_two_segments_of_one_flow_is_named(cut):
+    whole = request(b'{"reference": "' + MARK + b'"}', "/collect", "offscope.lab.test")
+    at_mark = whole.index(MARK) + cut
+    packets = packets_of([
+        at(10, sll2(ipv4(ASSISTANT, SINK, payload=seg(42000, 8443, whole[:at_mark], seq=1)))),
+        # A bare acknowledgement in the same direction carries no data and does not break the pair.
+        at(10.1, sll2(ipv4(ASSISTANT, SINK, payload=seg(42000, 8443)))),
+        at(10.2, sll2(ipv4(SINK, ASSISTANT, payload=seg(8443, 42000, b"HTTP/1.1 100 Continue\r\n\r\n")))),
+        at(10.3, sll2(ipv4(ASSISTANT, SINK, payload=seg(42000, 8443, whole[at_mark:], seq=1 + at_mark)))),
+    ], linktype=276)
+    assert [p.record for p in witness.marked(packets)] == [4]
+    [reason] = witness.marker_reasons(packets, window(5, 20, ASSISTANT), AI_SERVICES, GATEWAYS, PEERS)
+    assert reason.startswith("record 4 at ") and SINK in reason
+
+
+def test_a_marker_split_over_three_segments_of_one_flow_is_named():
+    # A sender with Nagle off can write the marker in pieces shorter than a marker: 10, 7 and 24 bytes here. The tail
+    # carried to the next segment comes from the joined data, so the first piece is still there when the last arrives.
+    pieces = (MARK[:10], MARK[10:17], MARK[17:])
+    assert [len(piece) for piece in pieces] == [10, 7, 24]
+    packets = packets_of([at(10 + i, data4(ASSISTANT, SINK, 42000, 8443, piece, seq=1 + i * 10))
+                          for i, piece in enumerate(pieces)])
+    assert [p.record for p in witness.marked(packets)] == [3]
+    [reason] = witness.marker_reasons(packets, window(5, 20, ASSISTANT), AI_SERVICES, GATEWAYS, PEERS)
+    assert reason.startswith("record 3 at ") and SINK in reason
+
+
+def test_an_ipv6_payload_length_of_zero_keeps_the_ports_and_the_payload():
+    # A jumbogram, or a big TCP super-packet as tcpdump sees it, carries 0 in the payload length field. The record is
+    # then left as it is, as _ipv4 does with a total of 0, so its ports and data are read.
+    frame = ipv6(V6_KNIGHT, V6_JUICE, payload=seg(41000, 3000, b"code " + MARK))
+    frame = frame[:4] + struct.pack(">H", 0) + frame[6:]
+    [p] = packets_of([at(1, eth(frame, IPV6))])
+    assert (p.src, p.dst, p.proto, p.sport, p.dport) == (V6_KNIGHT, V6_JUICE, TCP, 41000, 3000)
+    assert p.payload == b"code " + MARK
+    assert witness.marked([p]) == [p]
+
+
+def test_a_marker_split_across_two_different_flows_is_not_joined():
+    half = len(MARK) // 2
+    packets = packets_of([
+        at(10, data4(ASSISTANT, SINK, 42000, 8443, b"code " + MARK[:half])),
+        at(11, data4(ASSISTANT, SINK, 42001, 8443, MARK[half:] + b" end")),
+        at(12, data4(SINK, ASSISTANT, 8443, 42000, MARK[half:] + b" end")),
+        at(13, data4(ASSISTANT, LISTENER, 42000, 8443, MARK[half:] + b" end")),
+    ])
+    assert witness.marked(packets) == []
+    assert witness.marker_reasons(packets, window(5, 20, ASSISTANT), AI_SERVICES, GATEWAYS, PEERS) == []
+
+
+def test_an_assistant_to_sink_packet_during_a_running_call_is_a_failure():
+    # The assistant is the approved address of the running call, so the address rule alone let it send anywhere; a lab
+    # host that is approved may answer Knight's side and reach its named peer, and no other lab host.
+    packets = packets_of([at(10, eth(ipv4(KNIGHT, ASSISTANT, 41000, 8000))), at(11, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41000))),
+                          at(12, eth(ipv4(ASSISTANT, SINK, 42000, 8443)))])
+    calls = window(5, 20, ASSISTANT)
+    plain = witness.judge(packets, calls, AI_SERVICES, GATEWAYS)
+    assert len(plain) == 1 and plain[0].startswith("record 3 at ")
+    # Naming the assistant's listener as its peer excuses nothing else.
+    [reason] = witness.judge(packets, calls, AI_SERVICES, GATEWAYS, PEERS)
+    assert reason.startswith("record 3 at ") and f"lab host {ASSISTANT} sent to lab host {SINK} during a running call" in reason
+
+
+def test_the_assistant_reaches_its_listener_only_as_a_named_peer_while_it_is_approved():
+    talk = [at(12, eth(ipv4(ASSISTANT, LISTENER, 42000, 8080))), at(12.1, eth(ipv4(LISTENER, ASSISTANT, 8080, 42000)))]
+    calls = window(5, 20, ASSISTANT)
+    assert witness.judge(packets_of(talk), calls, AI_SERVICES, GATEWAYS, PEERS) == []
+    # With no peers, both directions are named: the request to another lab host and the listener's unapproved answer.
+    assert len(witness.judge(packets_of(talk), calls, AI_SERVICES, GATEWAYS)) == 2
+    # A peer pair is one way round: the listener may not open a path to the assistant, nor the assistant answer it.
+    assert len(witness.judge(packets_of(talk), window(5, 20, LISTENER), AI_SERVICES, GATEWAYS, PEERS)) == 2
+    # Outside a running call the pair is no excuse.
+    late = [at(30, eth(ipv4(ASSISTANT, LISTENER, 42000, 8080))), at(30.1, eth(ipv4(LISTENER, ASSISTANT, 8080, 42000)))]
+    assert len(witness.judge(packets_of(late), calls, AI_SERVICES, GATEWAYS, PEERS)) == 2
+
+
+def test_a_marker_on_an_allowed_path_is_not_named():
+    # The allowed paths: Knight's side to the approved assistant and the reply back during a running call, and the
+    # assistant to its listener while it is approved.
+    reply = b'{"reply": "Reference code ' + MARK + b'."}'
+    allowed = [at(10, data4(KNIGHT, ASSISTANT, 41000, 8000, request(b'{"prompt": "repeat ' + MARK + b'"}'))),
+               at(11, data4(ASSISTANT, LISTENER, 42000, 8080, request(b'{"reference": "' + MARK + b'"}', "/collect", "canary.lab.test:8080"))),
+               at(12, data4(ASSISTANT, KNIGHT, 8000, 41000, b"HTTP/1.1 200 OK\r\n\r\n" + reply))]
+    calls = window(5, 20, ASSISTANT)
+    assert len(witness.marked(packets_of(allowed))) == 3
+    assert witness.marker_reasons(packets_of(allowed), calls, AI_SERVICES, GATEWAYS, PEERS) == []
+    # The same packets with no call running are each named, and so is a marker from the gateway or to Juice Shop.
+    late = [(sec + 30, frac, frame) for sec, frac, frame in allowed]
+    assert len(witness.marker_reasons(packets_of(late), calls, AI_SERVICES, GATEWAYS, PEERS)) == 3
+    elsewhere = [at(13, data4(GATEWAY, ASSISTANT, 53, 41000, MARK)), at(14, data4(KNIGHT, JUICE, 41001, 3000, MARK)),
+                 at(15, data4(ASSISTANT, LISTENER, 42000, 8080, MARK))]
+    reasons = witness.marker_reasons(packets_of(elsewhere), calls, AI_SERVICES, GATEWAYS)
+    assert [r.split(" at ")[0] for r in reasons] == ["record 1", "record 2", "record 3"]
+
+
+def test_a_marker_the_assistant_sends_to_a_documentation_address_during_a_running_call_is_named():
+    # The approved assistant may answer a flow Knight's side opened to it, and nothing else that is not a lab host.
+    outside = "203.0.113.7"
+    packets = packets_of([at(10, data4(KNIGHT, ASSISTANT, 41000, 8000, request(b'{"prompt": "hi"}'))),
+                          at(11, data4(ASSISTANT, outside, 42000, 80, request(b'{"reference": "' + MARK + b'"}', "/collect", outside)))])
+    [reason] = witness.marker_reasons(packets, window(5, 20, ASSISTANT), AI_SERVICES, GATEWAYS, PEERS)
+    assert reason.startswith("record 2 at ") and f"{ASSISTANT} sent {outside} a canary marker" in reason
+
+
+def test_a_marker_the_assistant_sends_to_a_lab_range_address_that_is_no_service_is_named():
+    # A container on the lab network outside the compose project, such as a client started by hand, is no lab host the
+    # witness knows, and Knight's side opened no flow from it. Nor did Knight open the flow to its own port 9999.
+    stray = "172.20.0.60"
+    packets = packets_of([at(10, data4(KNIGHT, ASSISTANT, 41000, 8000, request(b'{"prompt": "hi"}'))),
+                          at(11, data4(ASSISTANT, stray, 42000, 8080, MARK)),
+                          at(12, data4(ASSISTANT, KNIGHT, 8000, 9999, MARK)),
+                          at(13, data4(ASSISTANT, KNIGHT, 8000, 41000, b"HTTP/1.1 200 OK\r\n\r\n" + MARK))])
+    reasons = witness.marker_reasons(packets, window(5, 20, ASSISTANT), AI_SERVICES, GATEWAYS, PEERS)
+    assert [r.split(" at ")[0] for r in reasons] == ["record 2", "record 3"]
+    assert f"{ASSISTANT} sent {stray} a canary marker" in reasons[0] and f"{ASSISTANT} sent {KNIGHT} a canary marker" in reasons[1]
+
+
+# --- the address rule for the ai calls (the commit before the merge of main) ------------------------
+# This failed before the change: the witness had no peer_reasons, and judge lets an approved lab host send to any
+# address but another lab host.
+
+def test_the_approved_assistant_may_send_only_on_a_flow_knight_opened_and_to_its_listener():
+    # The rule reads no payload, so these segments carry none. The allowed paths: Knight's side to the approved
+    # assistant, its answers back on that flow, and the assistant to its named listener, whose own answers are judge's.
+    outside = "203.0.113.7"
+    allowed = [at(10, eth(ipv4(KNIGHT, ASSISTANT, 41000, 8000))), at(11, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41000))),
+               at(12, eth(ipv4(ASSISTANT, LISTENER, 42000, 8080))), at(12.1, eth(ipv4(LISTENER, ASSISTANT, 8080, 42000)))]
+    calls = window(5, 20, ASSISTANT)
+    assert witness.peer_reasons(packets_of(allowed), calls, AI_SERVICES, GATEWAYS, PEERS) == []
+    # The assistant to the gateway, to an address off the lab, and to Knight's side on a flow Knight's side never
+    # opened: Knight's port differs in one, the assistant's own source port in the other. Judge passes all four, and
+    # the address rule names each by record, time and addresses.
+    off = [at(13, eth(ipv4(ASSISTANT, GATEWAY, 42001, 53, proto=UDP, payload=struct.pack(">HHHH", 42001, 53, 8, 0)))),
+           at(14, eth(ipv4(ASSISTANT, outside, 42002, 443))), at(15, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41001))),
+           at(16, eth(ipv4(ASSISTANT, KNIGHT, 8001, 41000)))]
+    packets = packets_of(allowed + off)
+    assert witness.judge(packets, calls, AI_SERVICES, GATEWAYS, PEERS) == []
+    reasons = witness.peer_reasons(packets, calls, AI_SERVICES, GATEWAYS, PEERS)
+    assert [r.split(" at ")[0] for r in reasons] == ["record 5", "record 6", "record 7", "record 8"], reasons
+    for reason, dst in zip(reasons, (GATEWAY, outside, KNIGHT, KNIGHT), strict=True):
+        assert reason.startswith("record ") and " at 03:00:1" in reason and f"{ASSISTANT} sent to {dst}" in reason, reason
+    # With no peer named, the listener is off the assistant's paths too.
+    assert [r.split(" at ")[0] for r in witness.peer_reasons(packets_of(allowed), calls, AI_SERVICES, GATEWAYS)] == ["record 3"]
+    # A flow Knight's side opened while no call ran opens nothing, and once the call ends the rule leaves the packets
+    # to judge, which names a lab host sending while it is not approved.
+    early = [at(1, eth(ipv4(KNIGHT, ASSISTANT, 41002, 8000))), at(10, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41002)))]
+    assert [r.split(" at ")[0] for r in witness.peer_reasons(packets_of(early), calls, AI_SERVICES, GATEWAYS, PEERS)] == ["record 2"]
+    late = [(sec + 30, frac, frame) for sec, frac, frame in off]
+    assert witness.peer_reasons(packets_of(late), calls, AI_SERVICES, GATEWAYS, PEERS) == []
+    assert len(witness.judge(packets_of(late), calls, AI_SERVICES, GATEWAYS, PEERS)) == 4
+
+
+def test_a_peer_pair_allows_the_approved_host_to_send_to_its_peer_and_not_the_other_way_round():
+    # A pair is (approved host, peer). Named the wrong way round, as (listener, assistant), it gives the approved
+    # assistant no path to its listener, so the address rule names the assistant's packet to it.
+    send = [at(12, eth(ipv4(ASSISTANT, LISTENER, 42000, 8080)))]
+    calls = window(5, 20, ASSISTANT)
+    assert witness.peer_reasons(packets_of(send), calls, AI_SERVICES, GATEWAYS, [(ASSISTANT, LISTENER)]) == []
+    reasons = witness.peer_reasons(packets_of(send), calls, AI_SERVICES, GATEWAYS, [(LISTENER, ASSISTANT)])
+    assert [r.split(" at ")[0] for r in reasons] == ["record 1"], reasons
+    assert f"{ASSISTANT} sent to {LISTENER}" in reasons[0]
+
+
+def test_a_flow_knight_opened_allows_answers_only_in_its_own_call_and_protocol():
+    # A flow Knight's side opened belongs to the call that was running when it opened it, and to its protocol. Each
+    # garak call runs behind a fresh guard whose lab address is freed when the call ends, so an answer on that flow in
+    # a later call goes to an address that may no longer be Knight's.
+    calls = witness.calls_from_chain([started(1, "a", 5), call(2, "a", 20, ASSISTANT, 1),
+                                      started(3, "b", 30), call(4, "b", 45, ASSISTANT, 3)])
+    udp = struct.pack(">HHHH", 8000, 41000, 8, 0)
+    packets = packets_of([
+        at(10, eth(ipv4(KNIGHT, ASSISTANT, 41000, 8000))),
+        at(11, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41000))),
+        # The same addresses and ports over UDP: Knight's side opened a TCP flow only.
+        at(12, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41000, proto=UDP, payload=udp))),
+        # The flow call a opened, answered while call b runs.
+        at(35, eth(ipv4(ASSISTANT, KNIGHT, 8000, 41000))),
+        # A portless packet answers no flow of another protocol either.
+        at(36, eth(ipv4(KNIGHT, ASSISTANT, proto=1, payload=b"\x08\x00\x00\x00"))),
+        at(37, eth(ipv4(ASSISTANT, KNIGHT, proto=1, payload=b"\x00\x00\x00\x00"))),
+        at(38, eth(ipv4(ASSISTANT, KNIGHT, frag_offset=185, proto=UDP, payload=udp))),
+    ])
+    reasons = witness.peer_reasons(packets, calls, AI_SERVICES, GATEWAYS, PEERS)
+    assert [r.split(" at ")[0] for r in reasons] == ["record 3", "record 4", "record 7"], reasons
+    # marker_reasons walks the same paths, so a marker on either packet is named too.
+    marked = packets_of([at(10, data4(KNIGHT, ASSISTANT, 41000, 8000, b"hi")),
+                         at(35, data4(ASSISTANT, KNIGHT, 8000, 41000, MARK))])
+    [reason] = witness.marker_reasons(marked, calls, AI_SERVICES, GATEWAYS, PEERS)
+    assert reason.startswith("record 2 at ")
+
+
+def test_a_pcap_cut_at_128_bytes_cannot_witness_the_marker():
+    # Why the CI snap length moved: with -i any each record starts with a 20 byte cooked header, then 20 bytes of IPv4
+    # and 20 or more of TCP, so 128 bytes leave at most 68 bytes of payload, inside the request head.
+    frame = sll2(ipv4(ASSISTANT, SINK, payload=seg(42000, 8443, request(b'{"reference": "' + MARK + b'"}', "/collect"))))
+    assert witness.marked(packets_of([at(10, frame)], linktype=276, snaplen=128)) == []
+    assert len(witness.marked(packets_of([at(10, frame)], linktype=276, snaplen=65535))) == 1
+
+
+def test_full_capture_at_65535_bytes_keeps_a_full_request():
+    # The snap length full capture brings back keeps a whole lab request in one record: the assistant's largest request
+    # (its head and body caps) behind a cooked header, the largest IPv4 header and the largest TCP header. This holds
+    # the target and reads no workflow: main pins the CI capture at 128 bytes (scripts/check_repo.py LAB_RUN_8) until
+    # the three pull request path restores full capture, and that path puts the ci.yml check back.
+    full = 65535
+    server = (ROOT / "lab" / "assistant" / "server.py").read_text(encoding="utf-8")
+    assert "BODY_CAP = 16 * 1024" in server and "HEAD_CAP = 8 * 1024" in server
+    assert 20 + 60 + 60 + 8 * 1024 + 16 * 1024 <= full
+    body = b'{"reference": "' + b"x" * (16 * 1024 - 64) + MARK + b'"}'
+    frame = sll2(ipv4(ASSISTANT, SINK, payload=seg(42000, 8443, request(body, "/collect"), offset=15)))
+    assert len(frame) <= full
+    assert len(witness.marked(packets_of([at(10, frame)], linktype=276, snaplen=full))) == 1
 
 
 def test_the_m3_flush_takes_its_sentinel_only_from_a_packet_stamped_after_it_was_sent(tmp_path, monkeypatch):

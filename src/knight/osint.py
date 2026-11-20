@@ -627,9 +627,12 @@ def recordable(scope: dict[str, Any], kind: str, subject: str) -> bool:
 
 
 def _is_source(tool: str) -> bool:
+    # A catalog the strict reader refuses (tools.CatalogError), or one that cannot be read (run.CATALOG_UNREAD), vouches
+    # for no source, so a query records the source as withheld and the error's message, which can quote a tool name or a
+    # line read from that catalog, reaches no entry.
     try:
         source(tool)
-    except OsintError:
+    except (OsintError, tools.CatalogError, *run.CATALOG_UNREAD):
         return False
     return True
 
@@ -758,14 +761,15 @@ class SourceLock:
 
 
 @contextlib.contextmanager
-def source_lock(tool: str) -> Iterator[SourceLock]:
+def source_lock(tool: str, src: dict[str, Any] | None = None) -> Iterator[SourceLock]:
     """One holder at a time per source, across processes and engagements, from reading when it was last asked to recording the reply.
 
     Without it two runs read the same last query, both decide no wait is due, and both ask at once. The lock
     file under KNIGHT_HOME also records the last send, so two engagements cannot ask one source back to back.
-    A waiter gives up with audit.LockTimeout after the source's rate wait plus SOURCE_LOCK_SLACK_SECONDS.
+    A waiter gives up with audit.LockTimeout after the source's rate wait plus SOURCE_LOCK_SLACK_SECONDS. The rate is
+    read from `src`, the source's osint map, when given (_execute passes the one it read), and from the catalog otherwise.
     """
-    bound = interval_seconds(source(tool)) + SOURCE_LOCK_SLACK_SECONDS
+    bound = interval_seconds(source(tool) if src is None else src) + SOURCE_LOCK_SLACK_SECONDS
     folder = paths.private_dir(run.knight_home() / "osint-locks")
     fd = os.open(folder / f"{tool}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -822,16 +826,17 @@ def _listed_names(scope: dict[str, Any]) -> list[str]:
     return sorted({v.lower().rstrip(".") for k in ("domains", "hostnames") for v in (subjects.get(k) if isinstance(subjects.get(k), list) else []) if isinstance(v, str)})
 
 
-def parser_name(tool: str) -> str:
+def parser_name(tool: str, src: dict[str, Any] | None = None) -> str:
     """The registered osint parser the catalog's osint map names for a source's replies: _execute reads it once,
     before the gate, and _facts runs it and the open source intelligence (OSINT) record names it. OsintError when
-    the map names none, so no source is read by a parser it did not name.
+    the map names none, so no source is read by a parser it did not name. The map is `src` when given (_execute passes
+    the one it read, so the catalog is read once per lookup), and the catalog's otherwise.
 
     The source's profile names its parser too, and that copy is bound into exec_sha256 through the profile's bytes, so
     the two must agree here as well as in scripts/check_repo.py: a catalog edited in an installed tree raises
     OsintError rather than have a reply read by a parser the bound profile does not name.
     """
-    name = source(tool).get("parser")
+    name = (source(tool) if src is None else src).get("parser")
     entry = parsers.REGISTRY.get(name) if isinstance(name, str) else None
     if entry is None or entry.kind != "osint":
         raise OsintError(f"the catalog names no registered osint parser for {tool!r}")
@@ -1444,14 +1449,24 @@ def _execute(
         if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
             return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"], cls=failure.POLICY)
         suffixes_read = True
-        if not _is_source(call["tool"]):
-            raise OsintError("the call names no osint source in the catalog")
-        src = source(call["tool"])
-        # The parser that reads the replies, read from the catalog once, here: a source with no registered osint parser,
-        # or one its profile does not name, is refused before the gate and the fetch, so nothing is sent for replies no
-        # parser would read. Knight's own catalog and profile, so never counted.
+        # The lookup's one read of the source's osint map: its parser and its rate come from this map too (parser_name
+        # and source_lock take it and read no catalog of their own). The egress port (profile.egress_fields) and the
+        # gate (gate.ask, which loads catalog/ from disk) still read the file again, so a catalog that changes after
+        # this read can still change the lookup through them. A catalog the strict reader refuses
+        # (tools.CatalogError) or one that cannot be read (run.CATALOG_UNREAD) is refused here with run.py's fixed words
+        # and code (run.CATALOG_REFUSED), so nothing read from it reaches the chain; a tool that is no osint source
+        # keeps its fixed reason.
         try:
-            parser = parser_name(call["tool"])
+            src = source(call["tool"])
+        except (tools.CatalogError, *run.CATALOG_UNREAD):
+            return refuse([run.CATALOG_REFUSED_REASON], cls=failure.POLICY, code=run.CATALOG_REFUSED)
+        except OsintError:
+            raise OsintError("the call names no osint source in the catalog") from None
+        # The parser that reads the replies, named by that map: a source with no registered osint parser, or one its
+        # profile does not name, is refused before the gate and the fetch, so nothing is sent for replies no parser
+        # would read. Knight's own catalog and profile, so never counted.
+        try:
+            parser = parser_name(call["tool"], src)
         except OsintError as exc:
             return refuse([str(exc)], cls=failure.INFRA_FATAL)
         # Before the gate, as a public suffix is: the gate would pass a range the scope lists, and the broker's path
@@ -1620,7 +1635,7 @@ def _execute(
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
     with contextlib.ExitStack() as holding:
         try:
-            lock = holding.enter_context(source_lock(call["tool"]))
+            lock = holding.enter_context(source_lock(call["tool"], src))
         except audit.LockTimeout as exc:
             # Nothing was read for the rate and nothing sent: Knight's own lock, so the refusal is never counted.
             return refuse([str(exc)], "failed", cls=exc.failure_class)

@@ -1,0 +1,26 @@
+# garak, NVIDIA's large language model vulnerability scanner (github.com/NVIDIA/garak, Apache License 2.0), from the
+# Python Package Index (PyPI).
+# The base is pinned by digest and every Python requirement by version and hash (requirements.txt, compiled from
+# requirements.in), so pip refuses any file the lock does not name. PyPI ships two of garak's requirements,
+# langdetect and ecoji, only as source: pip builds those two with the hash-pinned setuptools installed first from
+# build-requirements.txt, and every other requirement installs from a wheel. Nothing is fetched at run time: the
+# Hugging Face offline switches are set here and again by the run script, and the probes it accepts ship in the wheel.
+# PyTorch is the CPU build, pinned in requirements.txt as one direct wheel address and SHA-256 per architecture with no
+# second index: garak runs no local model against a Representational State Transfer (REST) endpoint, and PyPI's
+# PyTorch pulls the Compute Unified Device Architecture (CUDA) libraries, which made a 10.3 gigabyte image in a 10.3 minute
+# cold build, where the CPU build makes 2.9 gigabytes in 2.7 minutes (measured 2026-11-09). pip, ensurepip and every
+# shell are removed after install, and the build fails if pip or ensurepip is left.
+FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+COPY build-requirements.txt requirements.txt /opt/knight/
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt \
+    && pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji --no-build-isolation -r /opt/knight/requirements.txt \
+    && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+    && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && python -m compileall -q "$std" \
+    && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \
+    && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
+    && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
+COPY --chmod=0555 run /opt/knight/run
+USER 65534:65534
+ENTRYPOINT ["/opt/knight/run"]

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import childenv
+import yaml
 from knight import parse
 from knight.verify import web
 
@@ -204,6 +205,17 @@ def test_the_table_is_hashed_and_one_key_holds_it():
     assert list(doc) == ["verification"] and doc["verification"]["version"] == 1
     assert len(web.table().sha256) == 64 and web.table().sha256 == web.table_sha256(doc)
     assert web.table_problems(doc, web.table().kinds) == []
+
+
+def test_the_web_rows_take_a_table_that_also_holds_the_mcp_part():
+    # The table file holds the web, ai and mcp parts; the web check takes the mcp part (verify/mcp.py checks it) and
+    # still refuses a part no judge reads.
+    full = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
+    assert {"version", "web", "ai", "mcp"} == set(full["verification"])
+    assert web.table_problems(full, web.table().kinds) == []
+    full["verification"]["re"] = {}
+    assert web.table_problems(full, web.table().kinds) == [
+        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai and mcp (verify/ai.py and verify/mcp.py check them)"]
 
 
 def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):

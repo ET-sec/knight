@@ -33,7 +33,9 @@ from test_supply_lock import copy_repo
 SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
-         ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"))
+         ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
+         ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
+         ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
 SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
 
@@ -157,12 +159,12 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     assert "vouches" not in naabu
     assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
     # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
-    # 2e's limit c: the screen says "no signer identity, pinned hash only").
-    for tool in ("zap", "scrapling"):
+    # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
+    for tool in ("zap", "scrapling", "garak", "mcp-scan"):
         found = block(text, tool)
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
-        assert f"Exempt by name: no signer identity, pinned hash only. {tool} installs without one until spike P3 pins " \
-               "one; the install checks this lock against the pins its build folder builds from" in found
+        assert f"Exempt by name: no signer identity, pinned hash only. {tool} {supply.EXEMPT_WORDS[tool]}; the install " \
+               "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.0@sha256:" in block(text, "zap")
     assert "180463 bytes" in block(text, "scrapling")
@@ -177,6 +179,36 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     assert shown.screen_sha256 == hashlib.sha256((body + "\n").encode("utf-8")).hexdigest()
     assert list(shown.tools) == [{"tool": tool, "version": entries[tool]["version"],
                                   "lock_entry_sha256": supply.lock_sha256(entries[tool])} for tool, *_ in SHOWN]
+
+
+# The screen says why each tool exempt by name has no signer identity, in words its trust
+# row gives. garak and mcp-scan have none to check, as PyPI publishes no attestation for their releases; ZAP and
+# Scrapling keep the spike P3 words. The test below failed before its fix: one sentence named spike P3 for all four.
+def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install):
+    text = supply.screen().text
+    rows = {row.tool: row for row in supply.trust_rows()}
+    lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
+    pypi = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
+    p3 = "installs without one, since nobody has yet confirmed what its upstream signs"
+    assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan"}
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT):
+        # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
+        at = lines.index(f"  - tool: {tool}")
+        start = at
+        while lines[start - 1].startswith("  #"):
+            start -= 1
+        comment = " ".join(line.removeprefix("  #").strip() for line in lines[start:at])
+        unattested = "PyPI publishes no attestation for" in comment
+        assert unattested == (tool in ("garak", "mcp-scan")), tool
+        assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not unattested)
+        words = pypi if unattested else p3
+        assert supply.EXEMPT_WORDS[tool] == words
+        found = block(text, tool)
+        assert f"Exempt by name: no signer identity, pinned hash only. {tool} {words}; the install checks this lock " \
+               "against the pins its build folder builds from" in found
+        assert (pypi if words == p3 else p3) not in found
+    # Playwright is on no list: it has no build folder, and the screen names it only as not installed.
+    assert "playwright" not in supply.NO_IDENTITY_EXEMPT and "playwright" not in supply.EXEMPT_WORDS
 
 
 def test_the_screen_refuses_a_lock_that_breaks_its_pins(repo, no_install):

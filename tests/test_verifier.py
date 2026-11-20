@@ -1218,14 +1218,17 @@ def test_a_web_candidate_is_planned_as_before_the_location_check(verified, home,
 # --- knight verify judges no lane but web until a second lane brings its own judge ---------------------
 
 # The words knight verify refuses a candidate of a lane with a replay hook in, until that lane brings its own judge.
-NO_JUDGE = ("finding {fid} of lane {lane!r} is not replayed: knight verify judges a replay only with the web lane's judge and "
-            "criteria table, and lane {lane!r} brings no judge of its own")
+NO_JUDGE = ("finding {fid} of lane {lane!r} is not judged: knight verify judges a lane's findings only with that lane's own judge "
+            "and criteria table, and lane {lane!r} brings none of its own")
 
 
-def zz_hooked(monkeypatch):
+def zz_hooked(monkeypatch, part="web"):
     """Install a second row, lane zz, with its own record field, its own replay call and a hook that replays every finding, and add one zz
-    candidate at the Juice Shop root to the findings the chain vouches for. No real lane is ever named zz."""
+    candidate at the Juice Shop root to the findings the chain vouches for. No real lane is ever named zz. Its verify part is web's,
+    or none when `part` is "none"."""
     row = dataclasses.replace(findings.LANES["web"], name="zz", field="zz_alerts", replay_call=("zz", "replay", "request"), replayable=lambda f: None)
+    if part == "none":
+        row = dataclasses.replace(row, verify=None)
     monkeypatch.setitem(findings.LANES, "zz", row)
     loc = {"url": "http://juice-shop.lab.test:3000/", "scheme": "http", "host": "juice-shop.lab.test", "port": 3000, "path": "/",
            "path_truncated": False, "method": "GET", "param": None}
@@ -1235,12 +1238,16 @@ def zz_hooked(monkeypatch):
     return zz
 
 
+# A hooked row with no verify part at all is refused by the same words. The
+# "none" case failed against its mutant in a scratch copy, with `row.verify is None or` taken out of verifier._part:
+# knight verify raised AttributeError on the row's missing part.
 @needs_opa
-def test_knight_verify_refuses_by_name_a_candidate_of_a_hooked_lane_other_than_web_before_any_call(verified, home, docker, monkeypatch, capsys):
+@pytest.mark.parametrize("part", ["web", "none"])
+def test_knight_verify_refuses_by_name_a_candidate_of_a_hooked_lane_other_than_web_before_any_call(part, verified, home, docker, monkeypatch, capsys):
     # Web's judge, criteria table and sends are the only ones knight verify has, so a hooked zz candidate would be
     # judged by them and its verdict would carry web's table hash. It is refused by name, and nothing is replayed.
     scanned(verified, docker, monkeypatch)
-    zz_hooked(monkeypatch)
+    zz_hooked(monkeypatch, part)
     judged = []
     monkeypatch.setattr(web, "judge_replays", lambda f, replies: judged.append(f["id"]) or web.Verdict("reproduced", [], [], "judged"))
     sent = answer(docker, monkeypatch, OPEN)
@@ -1280,3 +1287,440 @@ def test_knight_verify_refuses_by_name_a_finding_with_no_lane_key(site, home, mo
     with pytest.raises(findings.FindingError) as err:
         run_site()
     assert str(err.value) == f"finding {ZZ_ID} is of lane None, which the lane table does not hold, so Knight lists no finding of it"
+
+
+# --- knight verify takes a second inventory of an mcp finding ---------------------------------------------
+# The mcp row brings its own judge (verify/mcp.py), criteria table hash and call shape (findings.Lane.verify), so knight
+# verify plans one more mcp-scan inspect call of each server, makes it through dispatch.execute_many as any call, and
+# appends one verdict per finding on that server, in the web verdict kinds. Each test below failed before its fix: the
+# mcp row had no hook, so knight verify skipped every mcp candidate (NO_HOOK) and the chain held no mcp verdict.
+
+def mcp_scope(verified):
+    """The signed scope as knight verify reads it, with ledgerline's entry (test_run.MCP_SERVER) added."""
+    from test_run import MCP_SERVER
+
+    return dict(verified[0], mcp_servers=[MCP_SERVER])
+
+
+def inventoried(verified, monkeypatch, run_id="m1", tools=None):
+    """An mcp-scan inspect of ledgerline through the run loop (test_report.mcp_scan_through_the_run_loop); the mcp
+    candidate the chain then vouches for."""
+    from test_report import mcp_scan_through_the_run_loop
+
+    mcp_scan_through_the_run_loop(verified, monkeypatch, run_id, tools)
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "mcp"]
+    return f
+
+
+def second_look(monkeypatch, tools=None, answer=None, ask=None):
+    """Answer knight verify's second inspect call with inspect's output of `tools` (the real server's fresh tools/list
+    by default) or with `answer`, behind a gate that answers as `ask` does (every call allowed by default). The runs
+    the fake backend answered, and the calls the gate was asked about, in order."""
+    import fakebackend
+    import test_verify_mcp as mcp_lab
+    from test_parse import as_server, inspect
+    from test_report import at_ledgerline
+
+    asked = []
+
+    def gate_ask(call, s, *args, **kwargs):
+        asked.append(dict(call))
+        return ask(call) if ask is not None else run.gate.Decision(True, [])
+
+    monkeypatch.setattr(run.gate, "ask", gate_ask)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    output = at_ledgerline(inspect(as_server(mcp_lab.fresh_tools() if tools is None else tools)))
+    runs = []
+    fake.answers["mcp-scan.inspect"] = lambda r: runs.append(r) or (answer if answer is not None else output)
+    return runs, asked
+
+
+def mcp_calls(run_id):
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "mcp-scan" and e["data"]["run_id"] == run_id]
+
+
+def test_an_mcp_candidate_is_no_longer_skipped_as_one_the_table_cannot_judge(verified, home, monkeypatch):
+    f = inventoried(verified, monkeypatch)
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and [[g["id"] for g in group.findings] for group in groups] == [[f["id"]]]
+    # One second inspect call of the finding's server: its target and port from the finding's location. The caller sets
+    # no mcp_server and names no finding; the harness sets the server from the signed scope as for any call.
+    assert groups[0].calls(ENGAGEMENT, "v1") == [{"engagement": ENGAGEMENT, "run_id": "v1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect",
+                                                 "target": "juice-shop.lab.test", "inputs": {"port": 8080}}]
+    # The row brings its own judge, so knight verify no longer refuses the lane by name.
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], dry_run=True)
+    assert [g.key for g in report.groups] == [("http", 8080, "POST", "/mcp", "juice-shop.lab.test")] and report.skipped == []
+
+
+def test_knight_verify_runs_the_second_inventory_and_appends_a_verdict_that_cites_both_calls(verified, home, monkeypatch):
+    from knight.verify import mcp
+
+    f = inventoried(verified, monkeypatch)
+    (first,) = mcp_calls("m1")
+    runs, asked = second_look(monkeypatch)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    # One second call, through the gate and the run loop as any call, and the harness set its server from the scope.
+    # The gate is asked twice for one call, before and after the name resolves (run.py), and never asked to set a server.
+    assert len(runs) == 1 and {c["run_id"] for c in asked} == {"v1"} and {c["mcp_server"] for c in asked} == {"ledgerline"}
+    (second,) = mcp_calls("v1")
+    assert second["data"]["status"] == "done"
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "reproduced")
+    (v,) = verdicts()
+    d = v["data"]
+    assert v["kind"] == "finding_replayed" and d["finding"] == f["id"] and d["by"] == findings.VERIFIER
+    # The verdict cites the finding's source entries and the second call's entry, with the second call's record.
+    assert (d["source_entries"], d["replay_entry"], d["replay_entries"]) == ([first["seq"]], second["seq"], [second["seq"]])
+    assert (d["run_id"], d["record"], d["evidence_sha256"]) == ("v1", second["data"]["record"], second["data"]["evidence_sha256"])
+    # It records the finding as it stood before the second call, the second inventory's hashes and signals, and the
+    # mcp row's table hash, never web's.
+    assert (d["first_description_sha256s"], d["first_signals"]) == (f["standards"]["description_sha256s"], f["severity"]["signals"])
+    assert (d["present"], d["description_sha256s"], d["signals"], d["changed"]) == (True, f["standards"]["description_sha256s"], f["severity"]["signals"], [])
+    assert d["table_sha256"] == mcp.table().sha256 != web.table().sha256
+    assert "request" not in d and "criteria" not in d
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "verified" and findings.problems(after) == []
+    body = records.open(ENGAGEMENT).read_record(second["data"])
+    want = findings.reproduce_mcp(f, mcp.judge(f, body["inventory"]), {"run_id": "v1", "chain_seq": second["seq"], "evidence_sha256": second["data"]["evidence_sha256"]})
+    assert after["reproduce"] == want
+    assert (after["verification"]["result"], after["verification"]["chain_seq"]) == ("reproduced", v["seq"])
+    # A second run has no candidate left, and makes no call.
+    runs.clear()
+    assert verifier.verify(ENGAGEMENT, "v2", mcp_scope(verified), verified[2]).groups == [] and runs == []
+
+
+def test_the_second_inventory_folds_into_the_finding_and_the_verdict_still_says_what_it_judged(verified, home, monkeypatch):
+    # The second inventory is a vouched inspect record like any other, so collect folds it into the finding as a source
+    # (the mcp row's fold). The judge read the finding as it stood before the second call, the verdict records that
+    # state, and the fold changes nothing the verdict says.
+    import test_verify_mcp as mcp_lab
+    from knight.verify import mcp
+
+    f = inventoried(verified, monkeypatch)
+    server = mcp_lab._server()
+    tools = mcp_lab.fresh_tools()
+    tools[2] = server.export_tool(server.EXPORT_DESCRIPTION[:-1] + "!")
+    second_look(monkeypatch, tools=tools)
+    verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (v,) = verdicts()
+    assert v["kind"] == "finding_replayed" and v["data"]["changed"] == [mcp.DESCRIPTION_CHANGED]
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    (second,) = mcp_calls("v1")
+    assert [s["chain_seq"] for s in after["sources"]] == [*(s["chain_seq"] for s in f["sources"]), second["seq"]]
+    new = v["data"]["description_sha256s"]
+    assert after["standards"]["description_sha256s"] == [*f["standards"]["description_sha256s"], *new]
+    rep = after["reproduce"]
+    assert (rep["first_description_sha256s"], rep["first_signals"]) == (f["standards"]["description_sha256s"], f["severity"]["signals"])
+    assert (rep["description_sha256s"], rep["changed"]) == (new, [mcp.DESCRIPTION_CHANGED])
+    assert after["status"] == "verified" and findings.problems(after) == []
+
+
+@pytest.mark.parametrize("case", ["refused", "failed", "parse refused"])
+def test_a_second_call_the_gate_refuses_or_that_fails_writes_an_inconclusive_verdict(case, verified, home, monkeypatch):
+    from test_parse import as_server, as_tool, inspect
+    from test_report import at_ledgerline
+
+    f = inventoried(verified, monkeypatch)
+    ask = (lambda call: run.gate.Decision(False, ["refused for this test"])) if case == "refused" else None
+    answer = {"failed": (1, b"", b"inspect stopped"),
+              "parse refused": at_ledgerline(inspect(as_server([as_tool(name=f"t{n}") for n in range(parse_tools() + 1)])))}.get(case)
+    runs, _asked = second_look(monkeypatch, answer=answer, ask=ask)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    assert len(runs) == (0 if case == "refused" else 1)
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "inconclusive") and o.reason.startswith("the second inventory call was ")
+    (v,) = verdicts()
+    assert v["kind"] == "finding_replay_inconclusive"
+    # Infrastructure never drops a finding: it stays a candidate, and the next knight verify takes it again.
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "candidate" and after["reproduce"] == {} and findings.problems(after) == []
+    assert [[g["id"] for g in group.findings] for group in verifier.plan(ENGAGEMENT)[0]] == [[f["id"]]]
+
+
+def parse_tools():
+    from knight import parse
+
+    return parse.INSPECT_TOOLS
+
+
+def test_a_halted_engagement_refuses_before_any_second_call(verified, home, idle_daemons, monkeypatch):
+    inventoried(verified, monkeypatch)
+    runs, asked = second_look(monkeypatch)
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    before = len(audit.entries(ENGAGEMENT))
+    with pytest.raises(verifier.VerifierError) as err:
+        verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2])
+    assert str(err.value) == f"engagement {ENGAGEMENT!r} is halted; resume it before verifying"
+    assert runs == [] and asked == [] and len(audit.entries(ENGAGEMENT)) == before and verdicts() == []
+
+
+@pytest.mark.parametrize(("tools", "words"), [
+    ("gone", "the second inventory does not hold the tool"),
+    ("pulled", "the second inventory holds the tool, and it raises no signal"),
+], ids=["gone", "rug-pull"])
+def test_a_tool_gone_or_pulled_on_the_second_look_is_dropped_and_section_6_says_which(tools, words, verified, home, monkeypatch):
+    # The server is the adversary: a clean description on the second look drops the finding, and the drop is never
+    # silent. The verdict records what differed in fixed words, and section 6 prints them.
+    import test_verify_mcp as mcp_lab
+    from test_report import NOTES, section, text_of
+
+    f = inventoried(verified, monkeypatch)
+    second = [t for t in mcp_lab.fresh_tools() if t["name"] != "export_report"] if tools == "gone" else mcp_lab.fresh_tools(pulled=True)
+    second_look(monkeypatch, tools=second)
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    assert o.result == "not_reproduced" and o.reason.startswith(words)
+    (v,) = verdicts()
+    assert v["kind"] == "finding_dropped"
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "dropped" and findings.problems(after) == []
+    report = importlib.import_module("knight.report")
+    full = report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
+    six = text_of(section(full, 6).encode())
+    assert f"Dropped: finding {f['id']}" in six and f"{words[0].upper()}{words[1:]}." in six
+
+
+def test_a_later_inventory_that_reports_a_dropped_mcp_finding_again_reopens_it(verified, home, monkeypatch):
+    import test_verify_mcp as mcp_lab
+    from test_report import mcp_scan_through_the_run_loop
+
+    f = inventoried(verified, monkeypatch)
+    second_look(monkeypatch, tools=[t for t in mcp_lab.fresh_tools() if t["name"] != "export_report"])
+    verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (drop,) = verdicts()
+    assert drop["kind"] == "finding_dropped"
+    # A later inventory serves the poisoned tool again: the finding is a candidate once more, as a later scan reopens a
+    # web drop, and the next knight verify takes a new second inventory of it.
+    mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+    (again,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert again["status"] == "candidate" and again["verification"] is None and again["reproduce"] == {}
+    second_look(monkeypatch)
+    (o,) = verifier.verify(ENGAGEMENT, "v2", mcp_scope(verified), verified[2], workers=1).outcomes
+    assert o.result == "reproduced"
+    (now,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert now["status"] == "verified" and findings.problems(now) == []
+
+
+def test_a_verdict_for_an_mcp_finding_is_in_the_chain_and_the_report_reads_it(verified, home, monkeypatch):
+    from test_report import NOTES, section, text_of
+
+    f = inventoried(verified, monkeypatch)
+    second_look(monkeypatch)
+    verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (v,) = verdicts()
+    (second,) = mcp_calls("v1")
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    full = report.render(model, "full")
+    four = text_of(section(full, 4).encode())
+    assert f["id"] in four and f"Verified: result reproduced by knight verify at audit chain entry {v['seq']}" in four
+    assert f"judged on the second inventory at audit chain entry {second['seq']}." in four
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept, _entry = report.write(m, tier, report.render(m, tier))
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+
+
+@needs_opa
+def test_a_web_candidate_is_judged_exactly_as_before(verified, home, docker, monkeypatch):
+    # The web row's verify part gives what knight verify gave before the row carried it: the same three calls of one
+    # send per request, the same verdict entry fields, web's criteria and web's table hash.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    (group,) = [g for g in verifier.plan(ENGAGEMENT, [root["id"]])[0]]
+    loc = root["location"]
+    assert group.calls(ENGAGEMENT, "v1") == [{"engagement": ENGAGEMENT, "run_id": "v1", "lane": "web", "tool": "replay", "profile": "request",
+                                              "target": loc["host"], "inputs": {"finding": root["id"], "scheme": loc["scheme"], "port": loc["port"],
+                                                                                "sends": 1, "ordinal": n}} for n in (1, 2, 3)]
+    assert verify(verified, "--finding", root["id"]) == 0
+    (v,) = verdicts()
+    header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
+    _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
+    assert sorted(v["data"]) == sorted(["finding", "replay_entry", "run_id", "record", "record_sha256", "evidence_sha256", "request", "criteria", "met",
+                                        "result", "reason", "table_sha256", "by", "replay_entries"])
+    assert v["data"]["request"] == {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
+    assert v["data"]["table_sha256"] == web.table().sha256 and v["data"]["criteria"] == web.judge(root, []).criteria
+
+
+# A verdict for a finding collect does not list would stop the engagement's listing for good, since
+# the reader refuses a verdict no vouched record reported and the chain only grows. The test below failed before its
+# fix: _append wrote the verdict, and collect then refused the whole listing.
+def test_knight_verify_never_appends_a_verdict_for_a_finding_collect_does_not_list_at_that_head(home):
+    from test_findings import csp_at_root, replay, scan
+
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    body = records.open(ENGAGEMENT).read_record(rep["data"])
+    ghost = dict(f, id="F-" + "9" * 24)
+    before = audit.entries(ENGAGEMENT)
+    got = verifier._append(ENGAGEMENT, ghost, rep, web.judge(ghost, body["responses"]), {})
+    head = before[-1]["seq"]
+    assert (got.result, got.reason) == ("unrecorded", f"finding {ghost['id']} is not one findings.collect lists at audit entry {head}, so no verdict is written")
+    assert audit.entries(ENGAGEMENT) == before
+    assert [g["id"] for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]] == [f["id"]]
+
+
+
+
+# --- The second inventory names the target as the scope writes it --------
+# The run loop and the gate find a call's MCP server by the scope entry whose target is the call's target as written
+# (profile.mcp_server). A finding's target is the canonical host, so a second inspect call that named it found no entry
+# when the scope wrote the target another way, and every such finding got an inconclusive verdict. The second call now
+# carries the target as the finding's source call wrote it. The test below failed before its fix: the second call named
+# juice-shop.lab.test.
+def test_the_second_inventory_names_the_target_as_the_source_call_wrote_it(verified, home, monkeypatch):
+    import fakebackend
+    from test_parse import as_server, inspect
+    from test_report import at_ledgerline
+    from test_run import INSPECT, MCP_SERVER
+
+    import test_verify_mcp as mcp_lab
+
+    written = "Juice-Shop.lab.test."
+    signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, target=written)])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = lambda r: at_ledgerline(inspect(as_server(mcp_lab.fresh_tools())))
+    first = run.execute(dict(INSPECT, target=written), signed, verified[2])
+    assert first.status == "done", (first.reasons, first.detail)
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "mcp"]
+    assert f["target"] == "juice-shop.lab.test"
+    groups, _skipped = verifier.plan(ENGAGEMENT)
+    assert [c["target"] for c in groups[0].calls(ENGAGEMENT, "v1")] == [written]
+    runs, asked = second_look(monkeypatch)
+    report = verifier.verify(ENGAGEMENT, "v1", signed, verified[2], workers=1)
+    assert len(runs) == 1 and {c["target"] for c in asked} == {written} and {c["mcp_server"] for c in asked} == {"ledgerline"}
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "reproduced"), o.reason
+
+
+
+
+# --- A later inventory holds back a verdict only for its own server -----
+# A finished inspect call after the second inventory may be an inventory of the finding's server that reports it again,
+# and a verdict on the older one would then move nothing. The check now reads that call's record and compares the server,
+# port and path its origin names with the finding's (findings.mcp_finding_id), so an inventory of another server on the
+# same target no longer holds the verdict back; one of the finding's own server still does. The ledgerbook case failed
+# before its fix: the target alone matched, and the verdict was unrecorded.
+@pytest.mark.parametrize("server,port,result", [("ledgerbook", 8081, "reproduced"), ("ledgerline", 8080, "unrecorded")])
+def test_only_a_later_inventory_of_the_findings_own_server_holds_back_its_verdict(verified, home, monkeypatch, server, port, result):
+    import fakebackend
+    from test_parse import as_server, inspect, keyed
+    from test_run import INSPECT, MCP_SERVER
+
+    import test_verify_mcp as mcp_lab
+
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, dict(MCP_SERVER, id="ledgerbook", port=8081)])
+    f = inventoried(verified, monkeypatch)
+    second_look(monkeypatch)
+    real, later = verifier.dispatch.execute_many, []
+
+    def then_a_later_inventory(*args, **kwargs):
+        out = real(*args, **kwargs)
+        fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+        fake.answers["mcp-scan.inspect"] = lambda r: keyed(inspect(as_server(mcp_lab.fresh_tools())), "172.18.0.2", port, "/mcp")
+        later.append(run.execute(dict(INSPECT, run_id="m3", inputs={"port": port}), signed, verified[2]))
+        return out
+
+    monkeypatch.setattr(verifier.dispatch, "execute_many", then_a_later_inventory)
+    report = verifier.verify(ENGAGEMENT, "v1", signed, verified[2], workers=1)
+    assert [r.status for r in later] == ["done"]
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], result), o.reason
+    if result == "unrecorded":
+        (entry,) = mcp_calls("m3")
+        assert o.reason.startswith(f"finding {f['id']} was reported again by audit entry {entry['seq']}, after its replay entry ")
+
+
+
+
+# --- knight verify gives no verdict on another server's inventory -------------
+# The scope the second call runs under names ledgerline at /mcp2, so the run loop reads the second inventory there,
+# and it holds the poisoned tool. That inventory is of another server than the finding's, so the verdict is
+# inconclusive in MCP_OTHER_SERVER's words and the finding stays a candidate. It failed against its mutant in a scratch
+# copy, with the finding id compare in findings._mcp_second_look taken out: the verdict was reproduced.
+def test_a_second_inventory_read_at_another_path_of_the_server_gives_an_inconclusive_verdict(verified, home, monkeypatch):
+    from test_parse import as_server, inspect, keyed
+    from test_run import MCP_SERVER
+
+    import test_verify_mcp as mcp_lab
+
+    f = inventoried(verified, monkeypatch)
+    moved = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/mcp2")])
+    runs, _asked = second_look(monkeypatch, answer=keyed(inspect(as_server(mcp_lab.fresh_tools())), "172.18.0.2", 8080, "/mcp2"))
+    report = verifier.verify(ENGAGEMENT, "v1", moved, verified[2], workers=1)
+    (o,) = report.outcomes
+    assert len(runs) == 1 and (o.finding, o.result, o.reason) == (f["id"], "inconclusive", findings.MCP_OTHER_SERVER)
+    (second,) = mcp_calls("v1")
+    assert second["data"]["status"] == "done"
+    got = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert [(g["status"], g["verification"]) for g in got] == [("candidate", None)]
+
+
+
+
+# --- Two servers on one target, verified in one run -----------------------------
+# knight verify takes one second inventory of each server in one run. The second call of the other server is an inspect
+# call on the same target after this one's, and it is this run's own (verifier._append's `ours`), so it never holds
+# this server's verdict back: both verdicts are written. With the key held, the later call's origin also names another
+# server; with it not held no record is read, and `ours` alone keeps the two apart. The "not held" case failed against
+# its mutant in a scratch copy, with `ours` made to name no call: the verdict of the server verified first was unrecorded.
+@pytest.mark.parametrize("key", ["held", "not held"])
+def test_two_servers_on_one_target_verified_in_one_run_both_get_their_verdict(key, verified, home, monkeypatch):
+    import fakebackend
+    from test_parse import as_server, inspect, keyed
+    from test_run import INSPECT, MCP_SERVER
+
+    import test_verify_mcp as mcp_lab
+
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, dict(MCP_SERVER, id="ledgerbook", port=8081)])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    outputs = {port: keyed(inspect(as_server(mcp_lab.fresh_tools())), "172.18.0.2", port, "/mcp") for port in (8080, 8081)}
+    asked = []
+
+    def answer(r):
+        port = int(r.argv[r.argv.index("--port") + 1])
+        asked.append(port)
+        return outputs[port]
+
+    fake.answers["mcp-scan.inspect"] = answer
+    for run_id, port in (("m1", 8080), ("m2", 8081)):
+        got = run.execute(dict(INSPECT, run_id=run_id, inputs={"port": port}), signed, verified[2])
+        assert got.status == "done", (got.reasons, got.detail)
+    found = sorted(f["id"] for f in findings.collect(ENGAGEMENT) if f["lane"] == "mcp")
+    assert len(found) == 2
+    if key == "not held":
+        # With the key not held under the append lock, no later call's record is read, so `ours` alone keeps them apart.
+        monkeypatch.setattr(records.Reader, "unlocked", property(lambda self: False))
+    report = verifier.verify(ENGAGEMENT, "v1", signed, verified[2], workers=1)
+    assert sorted(asked[2:]) == [8080, 8081] and len(mcp_calls("v1")) == 2
+    assert sorted((o.finding, o.result) for o in report.outcomes) == [(fid, "reproduced") for fid in found], [o.reason for o in report.outcomes]
+    assert sorted(f["id"] for f in findings.collect(ENGAGEMENT) if f["lane"] == "mcp" and f["status"] == "verified") == found
+
+
+# --- An inventory between the plan and the second call -------------------------
+# knight verify plans from one listing, and an inventory that reports the finding again before the second call makes
+# the finding it judged an older one (findings._mcp_fresh). No verdict is written, in the fresh check's own words, and
+# the finding stays a candidate. It failed against its mutant in a scratch copy, with the fresh check returning None:
+# the verdict was written and read as reproduced.
+def test_an_inventory_between_the_plan_and_the_second_call_leaves_the_verdict_unrecorded(verified, home, monkeypatch):
+    from test_report import mcp_scan_through_the_run_loop
+
+    f = inventoried(verified, monkeypatch)
+    real, between = verifier.dispatch.execute_many, []
+
+    def an_inventory_first(*args, **kwargs):
+        mcp_scan_through_the_run_loop(verified, monkeypatch, "m2")
+        between.extend(mcp_calls("m2"))
+        second_look(monkeypatch)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(verifier.dispatch, "execute_many", an_inventory_first)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (entry,) = between
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "unrecorded")
+    assert o.reason == (f"finding {f['id']} was reported again by audit entry {entry['seq']}, before its second inventory, so no verdict is "
+                        "written on that inventory; it stays a candidate for the next knight verify")
+    assert verdicts() == [] and [g["status"] for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]] == ["candidate"]

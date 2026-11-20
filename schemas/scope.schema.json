@@ -191,18 +191,48 @@
           "items": { "$ref": "#/$defs/nonempty" }
         },
         "ai_endpoints": {
-          "description": "Planned. Chat endpoints in scope and the model provider behind each.",
+          "description": "The model endpoints in scope, each at a target, port, path and API shape, with the model provider behind it. The gate refuses an ai lane call to a tool the catalog marks endpoint_bound unless Knight names the call's endpoint from the one entry for its target and, for a single_port profile, the call's port is the entry's port. A scope with two entries whose targets read as one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, so every command refuses it, and so is an entry whose target names no one host: a name that is not ASCII or is no host name, a range, or an IPv6 address with a zone. The path is a closed set of characters: no query, fragment, percent sign, empty segment or segment of dots alone.",
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["id", "target", "provider", "provider_risk_accepted"],
+            "required": ["id", "target", "provider", "provider_risk_accepted", "port", "path", "shape"],
             "additionalProperties": false,
             "properties": {
               "id": { "$ref": "#/$defs/nonempty" },
               "target": { "$ref": "#/$defs/entry" },
               "provider": { "$ref": "#/$defs/nonempty" },
               "account": { "$ref": "#/$defs/nonempty" },
-              "provider_risk_accepted": { "type": "boolean" }
+              "provider_risk_accepted": { "type": "boolean" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
+              },
+              "shape": { "type": "string", "enum": ["rest_json"] }
+            }
+          }
+        },
+        "mcp_servers": {
+          "description": "The Model Context Protocol (MCP) servers in scope, each at a target, port and path, reached over Streamable HTTP alone. Knight names a lane mcp call's server from the one entry whose target is the call's target, as written, and whose port is the call's egress_port, and discards a caller's value. The gate reads the entry's id, target, port and transport, and refuses every lane mcp call, whatever the tool, unless that id names exactly one entry for the call's target and port with transport streamable_http. No key names a command, its arguments, its environment, a free URL or a credential, so no entry can start a local server. A scope with two entries for one port of one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, and so is an entry whose target names no one host. The path is the closed set of characters ai_endpoints paths use.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "target", "scheme", "port", "path", "transport"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "#/$defs/nonempty" },
+              "target": { "$ref": "#/$defs/entry" },
+              "scheme": { "type": "string", "enum": ["http"] },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
+              },
+              "transport": { "type": "string", "enum": ["streamable_http"] }
             }
           }
         },

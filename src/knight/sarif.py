@@ -13,13 +13,27 @@ What becomes a result:
   one result of kind `fail`, at the level `LEVELS` gives ZAP's risk.
 - Each candidate section 6 lists whose latest verdict is
   `finding_replay_inconclusive` is one result of kind `open` and level `none`:
-  a finding that needs review. Any other candidate, and every dropped finding,
-  is left out.
+  a finding that needs review. Any other candidate, and every dropped web
+  finding, is left out.
 - Each fact line of section 7, "Not tested and why", is one coverage result of
-  kind `open` (a target or call that did not finish), or `notApplicable` for
-  what the planner skipped; each fixed by-design row is one `notApplicable`
-  result carrying the by-design table's SHA-256. The tester's own rows are prose
-  from the notes file, rest on no chain entry, and are left out.
+  kind `open` (a target or call that did not finish, or a Model Context
+  Protocol (MCP) server whose tools were not judged or that lists no tools),
+  or `notApplicable` for what the planner skipped; each fixed by-design row is
+  one `notApplicable` result carrying the by-design table's SHA-256. The
+  tester's own rows are prose from the notes file, rest on no chain entry, and
+  are left out.
+- Each lane of the lane table other than web that holds findings is one result
+  of the rule `OTHER_LANE_RULE` (`_other_lane_result`): kind `fail` at level
+  `error` when any of that lane's findings is verified, and kind `review` at
+  level `none` when none is, since SARIF 2.1.0 gives a result of any kind
+  other than `fail` the level `none`. knight ci reads no risk from it.
+  It holds the lane's table key, how many findings, dropped ones counted
+  too, and how many of them are verified, and the words "the signed report
+  lists them": nothing from a finding. The run's properties hold the same
+  counts under `other_lanes`, which
+  is absent when no other lane holds a finding, so a web only document is the
+  one it was. A finding of a lane the table does not hold refuses the document.
+  The signed report is the only output that lists every lane's findings.
 
 A finding's rule id is Knight's own, `knight/web/zap_baseline/<ZAP plugin id>`,
 built from the integer `standards.zap_plugin_id` of a finding ZAP's baseline
@@ -40,12 +54,13 @@ grouping. A coverage result's primary fingerprint is made of fixed
 identifiers only (`_gap`): its rule, the scope entry that covers its place
 (`UNNAMED` when none does), the line's status text without the chain entry
 number a planner line cites, the Knight names on its line (lane, tool, profile,
-failure class, failure word, OSINT source and subject kind) and the reason codes
-of the chain entries it rests on. No reason text and no raw target, subject or
-skip text goes in, hashed or not, since a SHA-256 of a short free text such as
-an address is reversed by guessing; so two gaps that differ only in reason text,
-or in a target the scope does not name, share a primary fingerprint. Its class
-fingerprint covers the rule and the scope target.
+failure class, failure word, OSINT source and subject kind, MCP server scope
+id) and the reason codes of the chain entries it rests on. No reason text and
+no raw target, subject or skip text goes in, hashed or not, since a SHA-256 of
+a short free text such as an address is reversed by guessing; so two gaps
+that differ only in reason text, or in a target the scope does not name, share
+a primary fingerprint. Its class fingerprint covers the rule and the scope
+target.
 
 What a result never holds: an evidence excerpt, an attack, a title, a gate or
 failure reason, a verdict reason, a loot handle, a secret the loot detectors
@@ -84,7 +99,9 @@ CLASS = "knight/class/v1"
 CWE = {"name": "CWE"}
 INCONCLUSIVE = "finding_replay_inconclusive"
 # Section 7's fact lines by the fixed text they start with: the coverage rule, the result kind and whether the line
-# names a target in its first host value. An OSINT query's subject is never a scope target, so it names no place.
+# names a target in its first host value. An OSINT query's subject is never a scope target, so it names no place. An MCP
+# server's line (report._not_judged, report._no_tools) names the call's target, which the scope's targets cover as a web
+# call's does; the server's scope id is a name on the line, so the primary fingerprint holds it.
 COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Target ", "target_not_finished", "open", True),
     ("Refused: ", "refused", "open", True),
@@ -92,6 +109,8 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Failed: ", "failed", "open", True),
     ("Outcome unknown: ", "abandoned", "open", True),
     ("OSINT query ", "osint_unfinished", "open", False),
+    ("Not judged: ", "mcp_not_judged", "open", True),
+    ("No tool listed: ", "mcp_no_tools", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
 )
 COVERAGE_TEXT = {
@@ -101,6 +120,8 @@ COVERAGE_TEXT = {
     "failed": "A call failed before it finished.",
     "abandoned": "A call was abandoned after it may have reached the target; its outcome is unknown.",
     "osint_unfinished": "An open source intelligence (OSINT) query did not finish.",
+    "mcp_not_judged": "A Model Context Protocol (MCP) server's tools were not judged; section 7 says why.",
+    "mcp_no_tools": "A Model Context Protocol (MCP) server lists no tools, so Knight had no tool of it to judge.",
     "planner_skipped": "The planner skipped this area.",
     "by_design": "Knight does not test this area by design.",
     "not_tested": "The report's section 7 lists this as not tested.",
@@ -117,8 +138,11 @@ PERCENT = re.compile(r"%([0-9A-Fa-f]{2})?")
 URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/!$&'()*+,=:@%")
 
 
-# The one lane whose findings SARIF has a shape for: document refuses an engagement that holds a finding of any other.
+# The one lane whose findings SARIF has a shape for. Each other lane of the lane table that holds findings is one
+# counted result of OTHER_LANE_RULE instead, and a lane the table does not hold is refused.
 WEB_LANE = "web"
+OTHER_LANE_RULE = "knight/other_lane_findings"
+OTHER_LANE_TEXT = "Findings of a lane other than web, which this file counts and the signed report lists."
 
 
 class SarifError(Exception):
@@ -293,6 +317,38 @@ def _section(model: report.Model, number: int) -> report.Section:
     raise SarifError(f"the report model holds no section {number}")
 
 
+def _other_lanes(found: dict[str, dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """For each lane of the lane table other than web that holds findings, in key order, how many and how many of them
+    are verified. A lane the table does not hold is refused, quoted cut (findings.lane_text)."""
+    unknown = sorted({findings.lane_text(f.get("lane")) for f in found.values() if not isinstance(f.get("lane"), str) or f["lane"] not in findings.LANES})
+    if unknown:
+        raise SarifError(f"SARIF counts findings only of a lane the lane table holds, and the engagement holds findings of lane {', '.join(unknown)}")
+    out: dict[str, dict[str, int]] = {}
+    for key in sorted(findings.LANES):
+        held = [f for f in found.values() if f["lane"] == key]
+        if key != WEB_LANE and held:
+            out[key] = {"findings": len(held), "verified": sum(f.get("status") == "verified" for f in held)}
+    return out
+
+
+def _other_lane_result(key: str, counts: dict[str, int]) -> dict[str, Any]:
+    """The one result for lane `key` of the lane table: Knight's fixed words, the key and two whole numbers. It is a
+    fail result at error when any of the lane's findings is verified, so unverified ones in any number never lower it,
+    and a review result at level none when none is (SARIF 2.1.0 sections 3.27.9 and 3.27.10: a level other than none
+    goes only with kind fail). ci.highest passes over its rule by name, since no ZAP risk stands behind it."""
+    n, verified = counts["findings"], counts["verified"]
+    text = (f"Lane {key} holds {n} finding{'' if n == 1 else 's'}, {verified} of them verified, which SARIF does not carry; "
+            "the signed report lists them.")
+    return {
+        "ruleId": OTHER_LANE_RULE,
+        "kind": "fail" if verified else "review",
+        "level": "error" if verified else "none",
+        "message": {"text": text},
+        "partialFingerprints": {PRIMARY: _sha256({"rule": OTHER_LANE_RULE, "lane": key}), CLASS: _sha256({"rule": OTHER_LANE_RULE})},
+        "properties": {"lane": key, "findings": n, "verified": verified},
+    }
+
+
 def _ids(lines: tuple[report.Line, ...], style: str, start: str | None = None) -> list[str]:
     """The finding id each line of `style` names first, for lines whose first part is `start` when given."""
     out = []
@@ -320,10 +376,9 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
         raise SarifError(str(exc)) from exc
-    # Rule ids, fingerprints and levels are made from a web finding's ZAP fields; no other lane has a SARIF shape yet.
-    other = sorted({repr(f.get("lane")) for f in found.values() if f.get("lane") != WEB_LANE})
-    if other:
-        raise SarifError(f"SARIF is made only for findings of lane {WEB_LANE!r}, and the engagement holds findings of lane {', '.join(other)}")
+    # Rule ids, fingerprints and levels are made from a web finding's ZAP fields; a finding of another lane has none, so
+    # each such lane is counted in one result below, and sections 4 and 6 skip its findings.
+    other = _other_lanes(found)
     rules: dict[str, dict[str, Any]] = {}
     out: list[dict[str, Any]] = []
     for fid in _ids(_section(model, 4).lines, "heading"):
@@ -331,6 +386,8 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         ver = (f or {}).get("verification") or {}
         if f is None or f["status"] != "verified":
             raise SarifError(f"section 4 lists finding {fid}, which is not verified at audit chain entry {seq}")
+        if f["lane"] != WEB_LANE:
+            continue
         verdict = next((e for e in life.get(fid, []) if e.get("seq") == ver.get("chain_seq")), None)
         if verdict is None or verdict.get("kind") not in findings.VERDICTS:
             raise SarifError(f"finding {fid} has no verdict entry at audit chain entry {ver.get('chain_seq')}")
@@ -339,7 +396,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
     for fid in _ids(_section(model, 6).lines, "fact", "Not verified:"):
         f = found.get(fid)
         verdicts = [e for e in life.get(fid, []) if e.get("kind") in findings.VERDICTS]
-        if f is None or f["status"] != "candidate" or not verdicts or verdicts[-1].get("kind") != INCONCLUSIVE:
+        if f is None or f["lane"] != WEB_LANE or f["status"] != "candidate" or not verdicts or verdicts[-1].get("kind") != INCONCLUSIVE:
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
@@ -349,15 +406,21 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             name = result["ruleId"].removeprefix("knight/coverage/")
             rules.setdefault(result["ruleId"], _coverage_rule(name))
             out.append(result)
+    for key, counts in other.items():
+        rules.setdefault(OTHER_LANE_RULE, {"id": OTHER_LANE_RULE, "name": "OtherLaneFindings", "shortDescription": {"text": OTHER_LANE_TEXT}})
+        out.append(_other_lane_result(key, counts))
     order = sorted(rules)
     for result in out:
         result["ruleIndex"] = order.index(result["ruleId"])
+    properties: dict[str, Any] = {"head": {"seq": seq, "hash": model.head["hash"]}, "scope_sha256": model.scope_sha256}
+    if other:
+        properties["other_lanes"] = other
     return {
         "$schema": SCHEMA_URI,
         "version": VERSION,
         "runs": [{
             "tool": {"driver": {"name": TOOL, "version": __version__, "informationUri": REPOSITORY, "rules": [rules[r] for r in order]}},
             "results": out,
-            "properties": {"head": {"seq": seq, "hash": model.head["hash"]}, "scope_sha256": model.scope_sha256},
+            "properties": properties,
         }],
     }

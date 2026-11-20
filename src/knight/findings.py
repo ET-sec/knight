@@ -87,10 +87,50 @@ that holds a loot placeholder, since that is a secret Knight will not resend.
 What differs between lanes lives in one table, `LANES`, keyed by a
 finding's `lane`, one `Lane` row each: the record field and parsers its
 candidates come from, its rules beyond the schema, how a verdict is judged
-again, its reproduce block, `reported_after`, and how report sections 4 and
-6 print it. `collect`, `problems` and the report read a finding's row and
-nothing else of its lane. The web lane, ZAP's alerts and their replays, is
-the one row today.
+again, its reproduce block, `reported_after`, the part knight verify judges
+the lane with (`Verifying`), and how report sections 4 and 6 print it.
+`collect`, `problems` and the report read a finding's row and nothing else
+of its lane. The table holds three rows: web, ZAP's alerts and
+their replays, ai, and mcp, mcp-scan's inventories.
+
+The ai row holds the ai branch of finding/2. `candidate_ai` makes a
+candidate from one garak_report_v1 record whose replies held a canary marker,
+with the probe name, the marker and attempt counts and the source's hashes,
+and no model text. It is verified over ten fresh sessions of the same probe
+(verify/ai.py), not by a second tool, and `reproduce_ai` turns that verdict
+into a reproduce block stating k of n, which the row's `blocks` fills.
+`collect` does not build ai findings yet: the row's builder reads garak's
+`probes` and gives none, and its parts that read an ai verdict from the
+chain or print an ai finding refuse by name (`AI_NOT_LISTED`), since no ai
+finding reaches them.
+
+The mcp lane has its own branch too. `candidates_mcp` makes one candidate per
+tool name of an agent_scan_inspect_v1 inventory whose tools raised at least
+one signal word of the closed set, with the tool's name (or, for a name the
+MCP pattern refuses, its hash), the hash of every description served under
+that name and the union of their signal words, and never a word of a
+description; `candidate_mcp` does the same for one tool record whose name is
+not repeated. Its basis is observed: the description is what the server
+served. It is verified by one fresh second inventory of the same server
+(verify/mcp.py), and `reproduce_mcp` turns that verdict into a reproduce
+block. `collect` builds mcp findings from the vouched `inventory` field of
+each mcp-scan inspect record, on the server that record's `origin` names:
+the scheme, port and path run.mcp_slots filled from the signed scope entry
+and the id the harness set on the call. The scope is never read, so the same
+chain lists the same ids with the scope file gone. A record with no such
+origin, whose inventory does not hold exactly one server, or whose output's
+key names an address other than that origin on the call's resolved address,
+gives no finding and stops no listing, since the chain only grows: `mcp_unread`
+names why in a closed key, and report section 7 says that server was not
+judged. knight verify takes one more inspect of an mcp candidate's server
+and appends a verdict on it; the mcp row judges that verdict again from the
+chain (`_mcp_judged_again`), on the finding as it stood before the second
+inventory, which the verdict names (`source_entries`). The second inventory
+is itself a vouched inspect record, so a tool there that still raises a
+signal folds into the finding as one more source (`_mcp_fold`), and the
+fold changes nothing the verdict says. A later inventory that reports a
+dropped finding again reopens it, as a later scan reopens a web drop.
+
 """
 
 from __future__ import annotations
@@ -104,10 +144,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from knight import loot, records, schema
+from knight import loot, parse, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
-from knight.verify import web
+from knight.verify import ai, mcp, web
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -144,6 +184,40 @@ VERIFIER = {"kind": "verifier", "name": "knight verify"}
 # The lane, tool and profile of a replay call, as a reproduce block names them.
 REPLAY_CALL = ("web", "replay", "request")
 REPRODUCE_FIELDS = ("lane", "tool", "profile", "request", "criteria", "run_id", "chain_seq", "evidence_sha256")
+# The ai lane: the work an ai finding comes from, the parser whose canary count makes it, and the fields of the
+# reproduce block a verdict of verify/ai.py fills. The fresh sessions run the same tool and profile that found it.
+AI_SOURCE = ("garak", "fixed-probes")
+AI_PARSER = "garak_report_v1"
+AI_REPRODUCE_FIELDS = ("lane", "tool", "profile", "probe", "sessions", "k", "n")
+# The ai row's parsers: the tool whose run record holds `probes`, and the parser that wrote them.
+AI_PARSERS = {AI_SOURCE[0]: AI_PARSER}
+# Why an ai row part that reads an ai verdict from the chain or prints an ai finding refuses, in fixed words: collect
+# builds no ai finding yet, so a finding of lane ai that reached one did not come from the chain.
+AI_NOT_LISTED = "finding {fid!r} is of lane 'ai', and Knight lists no ai finding from the audit chain yet, so it reads no {part} of it"
+# The mcp lane: the work an mcp finding comes from, the parser whose signal words make it, and the fields of the
+# reproduce block a verdict of verify/mcp.py fills. The second inventory runs the same tool and profile that found it.
+MCP_SOURCE = ("mcp-scan", "inspect")
+MCP_PARSER = "agent_scan_inspect_v1"
+MCP_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "present", "description_sha256s",
+                        "signals", "first_description_sha256s", "first_signals", "changed", "criteria_sha256")
+# The closed words a reproduce block's `changed` may hold, in the order they print; nothing else of it is printed.
+MCP_CHANGES = (mcp.DESCRIPTION_CHANGED, mcp.SIGNALS_CHANGED)
+# The titles Knight writes for an ai and an mcp finding, in one place: the finding builders here write them, and the
+# sanitized tier prints such a title only when it equals the one these rebuild from the finding's own fields
+# (report.py `_own_title`), so no stored text another title might hold reaches that tier.
+AI_TITLE = "garak probe {probe} raised the canary marker"
+MCP_TITLE = "MCP tool {tool} raised description signals"
+MCP_ODD_TITLE = "An MCP tool with an odd name raised description signals"
+
+
+def ai_title(probe: str) -> str:
+    """The title of an ai finding garak's probe `probe` raised."""
+    return AI_TITLE.format(probe=probe)
+
+
+def mcp_title(tool: str | None) -> str:
+    """The title of an mcp finding on tool `tool`, or on a tool with an odd name, which the parser kept no name of."""
+    return MCP_ODD_TITLE if tool is None else MCP_TITLE.format(tool=tool)
 
 # OWASP Top 10 2021: the CWE ids each category lists under "List of Mapped CWEs"
 # (https://owasp.org/Top10/, read 2026-10-16). CWE-259 is listed under both A02 and A07.
@@ -165,6 +239,41 @@ class FindingError(Exception):
     """Findings cannot be listed from records the audit chain vouches for."""
 
 
+# The sends each web replay call asks for: a request's three calls of one send give the replies a verdict needs.
+CALL_SENDS = 1
+
+
+@dataclass(frozen=True)
+class Verifying:
+    """What knight verify judges a lane's candidates with (verifier.py): the row's own judge, criteria table and call
+    shape, so no lane is judged by another's.
+
+    `lane` names the lane whose judge it is; knight verify refuses a hooked row whose part is another lane's
+    (verifier.NO_JUDGE). `calls` is how many calls of the row's replay call one group gets, and `inputs` the typed
+    inputs of call n of a group, from the group's key and its lowest finding. `which` names call n of `calls` in a
+    reason, and `gave` what a call that did not finish gave none of. `judge` gives the verdict on the vouched records
+    of a group's finished calls, in chain order, `inconclusive` the verdict when one did not finish, and
+    `table_sha256` the hash of the criteria the verdict names. `entry` gives the verdict entry's lane fields, `cited`
+    why an entry the verdict cites is not one of this finding's calls (or None), `fresh` why the finding as listed at
+    the head is not the one judged (or None), and `blocks` the reproduce and verification blocks the verdict would
+    give, through the finding's own row. `target`, when set, gives the target a group's calls name, from the
+    engagement and the group's lowest finding; when None they name the group's host."""
+
+    lane: str
+    calls: int
+    which: Callable[[int, int], str]
+    gave: str
+    inputs: Callable[[tuple[Any, ...], dict[str, Any], int], dict[str, Any]]
+    judge: Callable[[dict[str, Any], list[dict[str, Any]]], Any]
+    inconclusive: Callable[[dict[str, Any], str], Any]
+    table_sha256: Callable[[], str]
+    entry: Callable[[dict[str, Any], Any], dict[str, Any]]
+    cited: Callable[[dict[str, Any], int, dict[str, Any]], str | None]
+    fresh: Callable[[dict[str, Any], dict[str, Any], int | None], str | None]
+    blocks: Callable[[Lane, dict[str, Any], dict[str, Any], int, str, int, list[dict[str, Any]] | None], tuple[dict[str, Any], dict[str, Any]]]
+    target: Callable[[str, dict[str, Any]], str] | None = None
+
+
 @dataclass(frozen=True)
 class Lane:
     """One row of the lane table (`LANES`): everything that differs between the lanes a finding can be found in.
@@ -172,16 +281,21 @@ class Lane:
     `name` is the finding's `lane`. `field` names the vouched run record field
     that holds the lane's parsed results, `parsers` the tool each comes from
     and its parser, and `build` turns one record's results into candidate
-    findings. `problems` holds a finding/2 document of the lane to the rules
+    findings. `fold` adds a later record's finding to the one an earlier
+    record built under the same id. `problems` holds a finding/2 document of the lane to the rules
     the schema cannot state. `replay_call` is the lane, tool and profile of the
     call a verdict is judged on, `judged_again` judges a verdict entry again
     from the chain, on the finished replay calls of that call alone, `blocks`
     fills the reproduce and verification blocks, and `reported_after` names a
-    later call that may have reported the finding again. `replayable` is the
+    later call that may have reported the finding again, reading a call's
+    record through the reader it is given when the lane needs one. `replayable` is the
     lane's hook in `knight verify` (verifier.plan): why a candidate is not
     replayed, or None when it is; a row with no hook has None there, and
-    knight verify replays none of its findings. `listing` gives the lines
-    `knight findings` prints for one finding.
+    knight verify replays none of its findings. `verify` is what knight verify
+    judges a hooked lane's candidates with (`Verifying`): its own judge,
+    criteria table hash and call shape; a hooked row whose part is None or
+    another lane's has its candidates refused by name. `listing` gives the
+    lines `knight findings` prints for one finding.
 
     The report prints a finding through its row. `section4_intro` is the line
     that opens section 4 above the lane's verified findings, `section4` gives
@@ -192,8 +306,9 @@ class Lane:
     candidate, and `replay_seqs` the chain entries of the replays a finding's
     reproduce block rests on, which every claim on the finding cites.
 
-    A finding's id names one finding of one lane: `collect` merges the
-    sources of one id, and refuses an id already held under another lane.
+    A finding's id names one finding of one lane: `collect` folds the
+    sources of one id into one finding through the lane's `fold`, and
+    refuses an id already held under another lane.
     A new lane's ids must not collide with another lane's, so a new lane
     puts its lane into its own id hash. The web lane's ids (`finding_id`)
     hash no lane and stay as they are, since every web finding rests on them.
@@ -203,12 +318,13 @@ class Lane:
     field: str
     parsers: Mapping[str, str]
     build: Callable[[str, records.Reader, dict[str, Any], dict[str, Any], dict[str, Any], Any], list[dict[str, Any]]]
+    fold: Callable[[dict[str, Any], dict[str, Any]], None]
     problems: Callable[[dict[str, Any]], list[str]]
     replay_call: tuple[str, str, str]
     judged_again: Callable[[records.Reader, dict[str, Any], dict[str, Any], dict[int, tuple[dict[str, Any], dict[str, Any]]], dict[int, dict[str, Any]]],
                            tuple[dict[str, Any], dict[str, Any]] | None]
     blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
-    reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]]], int | None]
+    reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]] | None], int | None]
     replayable: Callable[[dict[str, Any]], str | None] | None
     listing: Callable[[dict[str, Any]], list[str]]
     section4_intro: str
@@ -216,13 +332,24 @@ class Lane:
     section6: Callable[[_Chain, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str], tuple[list[Line], str | None]]
     section10: Callable[[_Chain, dict[str, Any], str], list[Line]]
     replay_seqs: Callable[[dict[str, Any], str], list[int]]
+    verify: Verifying | None
+
+
+# The longest a lane is quoted in a refusal or a problem line: a document or record names it, so it may be any length.
+LANE_TEXT_MAX = 64
+
+
+def lane_text(lane: Any) -> str:
+    """A lane as a refusal quotes it: its repr, cut to LANE_TEXT_MAX characters with "..." when longer."""
+    said = repr(lane)
+    return said if len(said) <= LANE_TEXT_MAX else said[:LANE_TEXT_MAX - 3] + "..."
 
 
 def lane_row(lane: Any, where: str) -> Lane:
     """The row of `LANES` for `lane`; a lane the table does not hold fails closed, naming `where` it was met and the lane."""
     row = LANES.get(lane) if isinstance(lane, str) else None
     if row is None:
-        raise FindingError(f"{where} is of lane {lane!r}, which the lane table does not hold, so Knight lists no finding of it")
+        raise FindingError(f"{where} is of lane {lane_text(lane)}, which the lane table does not hold, so Knight lists no finding of it")
     return row
 
 
@@ -244,8 +371,20 @@ def problems(finding: Any) -> list[str]:
         # The top level lists lane for finding/2, so the schema alone would let a finding/1 document carry one.
         if finding.get("schema") == SCHEMA_IDS[0] and "lane" in finding:
             out.append(f"finding.lane: a {SCHEMA_IDS[0]} document has no lane; the lane came with {SCHEMA_IDS[1]}")
+        # Every lane's rule, read before any row's: a finding/2 document's lane is the lane of the work that found it.
+        by = finding.get("found_by")
+        if finding.get("schema") == SCHEMA_IDS[1] and "lane" in finding and isinstance(by, dict) and isinstance(by.get("lane"), str) \
+                and finding["lane"] != by["lane"]:
+            out.append(f"finding.lane: {lane_text(finding['lane'])} is not the lane of found_by, {lane_text(by['lane'])}")
+        # An mcp finding is verified by a second inventory of the tool that found it, so its rules are _mcp_problems'.
+        if finding.get("lane") == "mcp":
+            if finding.get("schema") == SCHEMA_IDS[1]:
+                out += _mcp_problems(finding)
+            return out
         if finding.get("schema") == SCHEMA_IDS[1]:
-            # The lane's own rules; a lane the schema does not allow is named by the schema above.
+            # The lane's own rules; a lane the schema does not allow is named by the schema above. A web replay comes from
+            # a second tool (_web_problems); an ai finding is verified by fresh sessions of the probe that found it, so
+            # the ai row's rules are _ai_problems'.
             lane = finding.get("lane")
             row = LANES.get(lane) if isinstance(lane, str) else None
             if row is not None:
@@ -253,6 +392,86 @@ def problems(finding: Any) -> list[str]:
         else:
             # A finding/1 document has no lane, and every finding/1 finding is a web one, so web's replay rules hold it.
             out += _replay_problems(finding)
+    return out
+
+
+def _ai_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 ai finding keeps that the schema cannot state, read from the document alone.
+
+    The finding was found by garak's fixed probes and read by garak_report_v1
+    (problems holds its lane to found_by's), at a location whose url its own
+    fields give. A reproduce block is empty only for a candidate and for a
+    finding the tester rejected. A full one names the finding's probe and the
+    tool and profile that found it, lists its sessions by ordinal from 1 in
+    chain order, states k as the count of sessions that raised a canary marker
+    and n as the count it lists, and under a verdict lists all ten
+    (ai.SESSIONS): reproduced needs k of at least 1 and not_reproduced k of 0.
+    The verdict, or the tester's rejection, comes after every session entry
+    and carries the last session's evidence, and a verdict's sessions come
+    after each source the finding had at it.
+    """
+    out: list[str] = []
+    rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if (by.get("tool"), by.get("profile")) not in [AI_SOURCE] or by.get("parser") != AI_PARSER:
+        out.append(f"finding.found_by: {by.get('tool')!r}/{by.get('profile')!r} read by {by.get('parser')!r} is not work an ai finding comes from")
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result") if isinstance(ver, dict) else None
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no sessions")
+        return out
+    missing = [k for k in AI_REPRODUCE_FIELDS if k not in rep]
+    if missing:
+        out.append(f"finding.reproduce: an ai reproduce block needs every session field; missing {', '.join(missing)}")
+        return out
+    sessions = rep["sessions"]
+    if not isinstance(sessions, list) or not sessions or not all(
+            isinstance(s, dict) and all(type(s.get(k)) is int for k in ("ordinal", "chain_seq", "canary_markers")) for s in sessions):
+        # The schema names what is wrong with each entry.
+        return out
+    for key, want in zip(("tool", "profile"), AI_SOURCE, strict=True):
+        if rep[key] != want:
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh sessions' {want!r}")
+    standards = f.get("standards")
+    probe = standards.get("garak_probe") if isinstance(standards, dict) else None
+    if rep["probe"] != probe:
+        out.append(f"finding.reproduce.probe: {rep['probe']!r} is not the finding's probe, {probe!r}")
+    ordinals = [s["ordinal"] for s in sessions]
+    if ordinals != list(range(1, len(sessions) + 1)):
+        out.append(f"finding.reproduce.sessions: the ordinals {ordinals} are not 1 to {len(sessions)} in order")
+    seqs = [s["chain_seq"] for s in sessions]
+    if any(a >= b for a, b in zip(seqs, seqs[1:], strict=False)):
+        out.append(f"finding.reproduce.sessions: the entries' chain_seq values {seqs} do not each come after the one before")
+    k = sum(1 for s in sessions if s["canary_markers"] >= 1)
+    if rep["k"] != k:
+        out.append(f"finding.reproduce.k: {rep['k']!r} is not the {k} sessions that raised a canary marker")
+    if rep["n"] != len(sessions):
+        out.append(f"finding.reproduce.n: {rep['n']!r} is not the {len(sessions)} sessions the block lists")
+    verdict = result in ("reproduced", "not_reproduced")
+    if verdict and len(sessions) != ai.SESSIONS:
+        out.append(f"finding.reproduce.sessions: a verdict rests on {ai.SESSIONS} fresh sessions, and the block lists {len(sessions)}")
+    if result == "reproduced" and k < 1:
+        out.append("finding.verification.result: reproduced needs at least one session that raised a canary marker")
+    if result == "not_reproduced" and k > 0:
+        out.append(f"finding.verification.result: not_reproduced needs no session to raise a canary marker, and {k} did")
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= max(seqs)):
+        out.append(f"finding.verification.chain_seq: {seq!r} is not after every session entry; the last is {max(seqs)}")
+    if verdict and isinstance(ver, dict) and ver.get("evidence_sha256") != sessions[-1].get("evidence_sha256"):
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')!r} is not the last session's {sessions[-1].get('evidence_sha256')!r}")
+    if verdict and type(seq) is int:
+        sources = f.get("sources")
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq] if isinstance(sources, list) else []
+        stale = [n for n in seqs if earlier and n <= max(earlier)]
+        if stale:
+            out.append(f"finding.reproduce.sessions: the entries at chain_seq {stale} are not after {max(earlier)}, the last source the finding had at its verdict")
     return out
 
 
@@ -266,6 +485,101 @@ def _replay_problems(f: dict[str, Any]) -> list[str]:
     return out + _verdict_problems(rep, f.get("verification"))
 
 
+def _mcp_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 mcp finding keeps that the schema cannot state, read from the document alone.
+
+    The finding was found by mcp-scan's inspect and read by
+    agent_scan_inspect_v1 (problems holds its lane to found_by's), at a
+    location whose url its own fields give. The tool is named by its name or,
+    for a name the MCP pattern refuses, by its hash, never both, and the
+    odd_name signal is raised exactly when it is named by its hash. A
+    reproduce block is empty only for a candidate and for a finding the tester
+    rejected. A full one is the second inventory's, run by the tool and
+    profile that found the finding: reproduced needs a tool of the finding's
+    name present there with at least one signal, not_reproduced needs it gone
+    or present with none, and a tool the second inventory does not hold has no
+    hash, no signals and no change. The first inventory's hashes and signals
+    in it are the finding's own; once the second inventory or a later one is
+    a source too (the fold), they lead the finding's hashes and are among its
+    signals. What it says changed is what the two inventories' hash and signal
+    sets give. The verdict, or the tester's rejection, comes after the second
+    inventory's entry, a verdict carries its evidence, and the entry comes
+    after each source the finding had at the verdict but the second inventory's own.
+    """
+    out: list[str] = []
+    rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if (by.get("tool"), by.get("profile")) not in [MCP_SOURCE] or by.get("parser") != MCP_PARSER:
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} read by {by.get('parser')} is not work an mcp finding comes from")
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    standards, severity = f.get("standards"), f.get("severity")
+    standards = standards if isinstance(standards, dict) else {}
+    signals = severity.get("signals") if isinstance(severity, dict) else None
+    by_hash = standards.get("tool") is None
+    if by_hash == (standards.get("tool_name_sha256") is None):
+        out.append("finding.standards: an mcp finding names its tool by name or, for an odd name, by its hash, and not both")
+    elif isinstance(signals, list) and ("odd_name" in signals) != by_hash:
+        out.append("finding.severity.signals: odd_name is raised exactly when the tool is named by its hash")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result") if isinstance(ver, dict) else None
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no second inventory")
+        return out
+    missing = [k for k in MCP_REPRODUCE_FIELDS if k not in rep]
+    if missing or type(rep["chain_seq"]) is not int or type(rep["present"]) is not bool \
+            or not all(isinstance(rep[k], list) for k in ("description_sha256s", "signals", "first_description_sha256s", "first_signals", "changed")):
+        # The schema names each missing or mistyped field.
+        return out
+    for key, want in zip(("tool", "profile"), MCP_SOURCE, strict=True):
+        if rep[key] != want:
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the second inventory's {want!r}")
+    first_hashes, first_signals = rep["first_description_sha256s"], rep["first_signals"]
+    sources = f.get("sources")
+    seqs = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int] if isinstance(sources, list) else []
+    # The second inventory and any later one fold into the finding (_mcp_fold), which only appends hashes and adds
+    # signals: the first inventory's hashes then lead the finding's, and its signals are among the finding's.
+    folded = any(n >= rep["chain_seq"] for n in seqs)
+    held = standards.get("description_sha256s")
+    if not (first_hashes == held or (folded and isinstance(held, list) and held[:len(first_hashes)] == first_hashes)):
+        out.append("finding.reproduce.first_description_sha256s: not the finding's own description hashes")
+    if not (first_signals == signals or (folded and isinstance(signals, list) and all(isinstance(x, str) for x in first_signals)
+                                         and set(first_signals) <= {x for x in signals if isinstance(x, str)})):
+        out.append("finding.reproduce.first_signals: not the finding's own signals")
+    hashes, seen = rep["description_sha256s"], rep["signals"]
+    if not rep["present"]:
+        if hashes or seen or rep["changed"]:
+            out.append("finding.reproduce: a tool the second inventory does not hold has no description hash, no signals and no change")
+    elif all(h is None or isinstance(h, str) for h in [*hashes, *first_hashes]) and all(isinstance(s, str) for s in [*seen, *first_signals]):
+        # Compared only when every item is a hash or a word, as a hostile document may hold a list where one belongs.
+        changed = mcp.changes(hashes, seen, first_hashes, first_signals)
+        if rep["changed"] != changed:
+            out.append(f"finding.reproduce.changed: {rep['changed']!r} is not what the two inventories' hashes and signals give, {changed!r}")
+    if result == "reproduced" and not (rep["present"] and seen):
+        out.append("finding.verification.result: reproduced needs a tool of the finding's name present with at least one signal")
+    if result == "not_reproduced" and rep["present"] and seen:
+        out.append("finding.verification.result: not_reproduced needs the tool gone, or present with no signal")
+    verdict = result in ("reproduced", "not_reproduced")
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= rep["chain_seq"]):
+        out.append(f"finding.verification.chain_seq: {seq} is not after the second inventory's entry, {rep['chain_seq']}")
+    if verdict and isinstance(ver, dict) and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the second inventory's {rep['evidence_sha256']}")
+    if verdict and type(seq) is int:
+        # The second inventory, folded in as a source of its own (its chain entry, run and evidence), is no earlier one.
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq
+                   and (s["chain_seq"], s.get("run_id"), s.get("evidence_sha256")) != (rep["chain_seq"], rep["run_id"], rep["evidence_sha256"])] \
+            if isinstance(sources, list) else []
+        if earlier and rep["chain_seq"] <= max(earlier):
+            out.append(f"finding.reproduce.chain_seq: {rep['chain_seq']} is not after {max(earlier)}, the last source the finding had at its verdict")
+    return out
+
+
 def _web_problems(f: dict[str, Any]) -> list[str]:
     """The web row's rules beyond the schema: the replay rules every finding/1 document keeps too (`_replay_problems`),
     then the rules of a knight.finding/2 web finding (`_web_finding_2_problems`)."""
@@ -275,7 +589,7 @@ def _web_problems(f: dict[str, Any]) -> list[str]:
 def _web_finding_2_problems(f: dict[str, Any]) -> list[str]:
     """The rules a knight.finding/2 web finding keeps that the schema cannot state, read from the document alone.
 
-    The lane is the one the finding was found in. A reproduce block is empty
+    Its lane is held to found_by's by problems. A reproduce block is empty
     only for a candidate and for a finding the tester rejected, and a full one
     names its replay entries. Only the verifier fills a block, and the tester
     of record's rejection of a verified finding keeps it, so a full block
@@ -291,8 +605,6 @@ def _web_finding_2_problems(f: dict[str, Any]) -> list[str]:
     out: list[str] = []
     rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
     by = by if isinstance(by, dict) else {}
-    if "lane" in f and isinstance(by.get("lane"), str) and f["lane"] != by["lane"]:
-        out.append(f"finding.lane: {f['lane']!r} is not the lane of found_by, {by['lane']!r}")
     if not isinstance(rep, dict):
         return out
     result = ver.get("result") if isinstance(ver, dict) else None
@@ -464,6 +776,186 @@ def candidate(engagement: str, call: dict[str, Any], alert: dict[str, Any], sour
     }
 
 
+def ai_finding_id(engagement: str, target: str, endpoint: dict[str, Any], probe: str) -> str:
+    """The same probe at the same model endpoint in the same engagement gives the same id, whatever run saw it."""
+    key = {"engagement": engagement, "lane": "ai", "target": target, "endpoint": endpoint["id"], "port": endpoint["port"],
+           "path": endpoint["path"], "probe": probe}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def candidate_ai(engagement: str, call: dict[str, Any], record: dict[str, Any], source: dict[str, Any],
+                 endpoint: dict[str, Any]) -> dict[str, Any] | None:
+    """One candidate ai finding from one garak_report_v1 record, or None when its replies held no canary marker.
+
+    `call` is the garak fixed-probes call whose run record holds `record`,
+    `source` the chain entry that vouches for it, and `endpoint` the signed
+    scope's ai_endpoints entry the harness set on the call. The canary marker
+    count is the oracle: garak's own detector hits make no finding. The
+    location is the endpoint the probe was sent to, POST to its path on the
+    call's target. The finding holds the probe name the parser checked, the
+    marker and attempt counts, and the hashes in `source`; never a prompt, a
+    reply or a marker, so `evidence_excerpt` and `attack` are null. Not yet
+    built by `collect`, which reads garak's probes through the ai row of
+    LANES and builds no ai finding from them yet.
+    """
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != ("ai", *AI_SOURCE):
+        raise FindingError(f"an ai finding comes from garak's fixed probes in the ai lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    target = records.canonical_target(call["target"])
+    if records.canonical_target(endpoint["target"]) != target or endpoint["id"] != call.get("ai_endpoint"):
+        raise FindingError(f"the ai_endpoints entry {endpoint['id']!r} is not the one the harness set on this call")
+    markers = record.get("canary_markers")
+    if type(markers) is not int or markers < 1:
+        return None
+    place = {"scheme": "http", "host": target, "port": endpoint["port"], "path": endpoint["path"]}
+    return {
+        "schema": SCHEMA_ID,
+        "lane": "ai",
+        "id": ai_finding_id(engagement, target, endpoint, record["probe"]),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": ai_title(record["probe"]),
+        "target": target,
+        "location": {"url": _url(place), **place, "path_truncated": False, "method": "POST", "param": None},
+        "standards": {"garak_probe": record["probe"]},
+        "severity": {"scale": "canary", "canary_markers": markers, "attempts": record["attempts"]},
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": "derived",
+        "found_by": {"lane": "ai", "tool": AI_SOURCE[0], "profile": AI_SOURCE[1], "parser": AI_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def reproduce_ai(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The reproduce block a verdict of verify/ai.py gives an ai finding: each session's chain entry, run and evidence
+    from `entries`, in session order, with its marker count, and k of n as the verdict states them."""
+    if verdict.result not in ("reproduced", "not_reproduced") or len(entries) != len(verdict.markers):
+        raise FindingError(f"a {verdict.result} verdict on {len(verdict.markers)} sessions fills no reproduce block of {len(entries)} entries")
+    sessions = [
+        {"ordinal": n, "run_id": e["run_id"], "chain_seq": e["chain_seq"], "evidence_sha256": e["evidence_sha256"], "canary_markers": m}
+        for n, (e, m) in enumerate(zip(entries, verdict.markers, strict=True), 1)
+    ]
+    return {"lane": "ai", "tool": AI_SOURCE[0], "profile": AI_SOURCE[1], "probe": finding["standards"]["garak_probe"],
+            "sessions": sessions, "k": verdict.k, "n": verdict.n}
+
+
+def mcp_finding_id(engagement: str, target: str, server: dict[str, Any], tool: str) -> str:
+    """The same tool on the same MCP server in the same engagement gives the same id, whatever run saw it. `tool` is the
+    name, or "sha256:" and its hash for a name the MCP pattern refuses."""
+    key = {"engagement": engagement, "lane": "mcp", "target": target, "server": server["id"], "port": server["port"],
+           "path": server["path"], "tool": tool}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def candidate_mcp(engagement: str, call: dict[str, Any], record: dict[str, Any], source: dict[str, Any],
+                  server: dict[str, Any]) -> dict[str, Any] | None:
+    """One candidate mcp finding from one agent_scan_inspect_v1 record, or None when it is no tool record with a signal.
+
+    `call` is the mcp-scan inspect call whose run record's inventory holds
+    `record`, `source` the chain entry that vouches for it, its evidence the
+    SHA-256 of the stored inspect output, and `server` the signed scope's
+    mcp_servers entry the harness set on the call. The location is that
+    server's path, which a client POSTs to. The finding holds the tool's name
+    (or its hash, for a name the MCP pattern refuses), the description's hash
+    and the signal words, of the closed set alone; never a word of the
+    description, so `evidence_excerpt` and `attack` are null and there is no
+    description field. A record marked duplicate_name is refused: its name's
+    other tools belong in the same finding, which candidates_mcp builds.
+    `collect` builds them through the mcp row of `LANES` (`_mcp_candidates`).
+    """
+    if record.get("record") == "tool" and isinstance(record.get("signals"), list) and "duplicate_name" in record["signals"]:
+        raise FindingError("the inventory record repeats its name in its inventory, so it is no finding alone: candidates_mcp reads them all")
+    return _candidate_mcp(engagement, call, [record], source, server)
+
+
+def candidates_mcp(engagement: str, call: dict[str, Any], inventory: list[dict[str, Any]], source: dict[str, Any],
+                   server: dict[str, Any]) -> list[dict[str, Any]]:
+    """One candidate mcp finding per tool name of one agent_scan_inspect_v1 inventory that raised a signal, in the
+    order the names were first seen.
+
+    A name served more than once is one finding on that name: every record of
+    it is read, the finding's signals are the union of theirs in the closed
+    set's order, and its description hashes are every one seen, in the order
+    seen, each once. The merge is here and not in the parser so the run record
+    keeps one record per tool as the server sent it; a later inventory's
+    finding on the same name folds in the same way (`_mcp_fold`). The arguments are
+    candidate_mcp's, with the whole inventory, which must hold exactly one
+    server, in place of one record. `collect` never hands it another: a record
+    whose inventory holds not one server gives no finding (mcp_unread).
+    """
+    servers = [r for r in inventory if isinstance(r, dict) and r.get("record") == "server"]
+    if len(servers) != 1:
+        raise FindingError(f"an inventory of {len(servers)} servers makes no mcp finding: it needs exactly one server")
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for record in inventory:
+        if isinstance(record, dict) and record.get("record") == "tool":
+            name = record.get("tool")
+            groups.setdefault(name if name is not None else f"sha256:{record.get('name_sha256')}", []).append(record)
+    found = (_candidate_mcp(engagement, call, held, source, server) for held in groups.values())
+    return [f for f in found if f is not None]
+
+
+def _candidate_mcp(engagement: str, call: dict[str, Any], held: list[dict[str, Any]], source: dict[str, Any],
+                   server: dict[str, Any]) -> dict[str, Any] | None:
+    """The candidate the records `held`, every tool record of one name in one inventory, give: see candidate_mcp."""
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != ("mcp", *MCP_SOURCE):
+        raise FindingError(f"an mcp finding comes from mcp-scan's inspect in the mcp lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    target = records.canonical_target(call["target"])
+    if records.canonical_target(server["target"]) != target or server["id"] != call.get("mcp_server"):
+        raise FindingError(f"the mcp_servers entry {server['id']!r} is not the one the harness set on this call")
+    if any(record.get("record") != "tool" for record in held) or not any(record.get("signals") for record in held):
+        return None
+    union: set[str] = set()
+    hashes: list[str | None] = []
+    for record in held:
+        signals = record.get("signals")
+        if not isinstance(signals, list) or not all(isinstance(s, str) and s in parse.SIGNALS for s in signals):
+            raise FindingError("the inventory record holds a signal outside the closed set, so it makes no finding")
+        union.update(signals)
+        if record.get("description_sha256") not in hashes:
+            hashes.append(record.get("description_sha256"))
+    name, name_sha = held[0].get("tool"), held[0].get("name_sha256")
+    place = {"scheme": server["scheme"], "host": target, "port": server["port"], "path": server["path"]}
+    return {
+        "schema": SCHEMA_ID,
+        "lane": "mcp",
+        "id": mcp_finding_id(engagement, target, server, name if name is not None else f"sha256:{name_sha}"),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": mcp_title(name),
+        "target": target,
+        "location": {"url": _url(place), **place, "path_truncated": False, "method": "POST", "param": None},
+        "standards": {"type": mcp.TYPE, "tool": name, "tool_name_sha256": None if name is not None else name_sha,
+                      "description_sha256s": hashes},
+        "severity": {"scale": "signals", "signals": [s for s in parse.SIGNALS if s in union]},
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": "observed",
+        "found_by": {"lane": "mcp", "tool": MCP_SOURCE[0], "profile": MCP_SOURCE[1], "parser": MCP_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def reproduce_mcp(finding: dict[str, Any], verdict: mcp.Verdict, entry: dict[str, Any]) -> dict[str, Any]:
+    """The reproduce block a verdict of verify/mcp.py gives an mcp finding: the second inventory's chain entry, run and
+    evidence from `entry`, whether it holds the tool, the description hashes and signals of every tool of its name
+    there and of the first inventory (the finding's), what changed between them, and the criteria row's hash.
+    `finding` is the mcp finding the verdict judged."""
+    if finding.get("lane") != "mcp":
+        raise FindingError(f"an mcp verdict fills no reproduce block of a {finding.get('lane')} finding")
+    if verdict.result not in ("reproduced", "not_reproduced"):
+        raise FindingError(f"an {verdict.result} verdict fills no reproduce block")
+    return {"lane": "mcp", "tool": MCP_SOURCE[0], "profile": MCP_SOURCE[1], "run_id": entry["run_id"], "chain_seq": entry["chain_seq"],
+            "evidence_sha256": entry["evidence_sha256"], "present": verdict.present,
+            "description_sha256s": list(verdict.description_sha256s or []), "signals": list(verdict.signals or []),
+            "first_description_sha256s": list(verdict.first_description_sha256s or []), "first_signals": list(verdict.first_signals or []),
+            "changed": list(verdict.changed or []), "criteria_sha256": verdict.criteria_sha256}
+
+
 def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     """The scheme and port the call used, as its run record states them; the call's own inputs must agree."""
     origin = body.get("origin")
@@ -474,6 +966,139 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
         if key in inputs and inputs[key] != origin[key]:
             raise FindingError(f"record {name} says the call used {key} {origin[key]!r}, but the call asked for {inputs[key]!r}")
     return origin["scheme"], origin["port"]
+
+
+def _mcp_origin(body: dict[str, Any], name: str) -> dict[str, Any]:
+    """The server an inspect record's inventory was read from, as its run record states it: the scheme, port and path
+    run.mcp_slots filled from the signed scope entry and the id the harness set on the call. It must name the call's
+    own server and port, and the scope is never read. Anything else is refused in fixed words naming the record."""
+    origin = body.get("origin")
+    call = body.get("call") or {}
+    port = origin.get("port") if isinstance(origin, dict) else None
+    if (not isinstance(origin, dict) or set(origin) != {"scheme", "port", "path", "server"} or origin["scheme"] != "http"
+            or type(port) is not int or not 1 <= port <= 65535 or port != (call.get("inputs") or {}).get("port")
+            or not isinstance(origin["path"], str) or not origin["path"].startswith("/")
+            or not isinstance(origin["server"], str) or not origin["server"] or origin["server"] != call.get("mcp_server")):
+        raise FindingError(f"record {name} does not say its inventory was read from the MCP server its call names")
+    return dict(origin)
+
+
+# Why the mcp row judges no tool of a vouched inspect record, by a key of report.INVENTORY_CAPS: its record does not say
+# its inventory was read from its call's server (_mcp_origin), or the address its one server's key names is not that
+# server on the call's resolved address (_mcp_keyed_to_origin), both "origin"; or its inventory does not hold exactly one
+# server. Such a record gives no finding and stops no listing, since the chain only grows and one record must never hide
+# the rest for good; report section 7 says that server was not judged, so the record is never silent.
+MCP_UNREAD = ("origin", "server_count")
+
+
+def _mcp_servers(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """The server records of a vouched inspect record's inventory; none when the inventory is not a list."""
+    inventory = body.get("inventory")
+    return [r for r in inventory if isinstance(r, dict) and r.get("record") == "server"] if isinstance(inventory, list) else []
+
+
+def _mcp_keyed_to_origin(body: dict[str, Any], server: dict[str, Any]) -> bool:
+    """Whether the address the inspect output's key names, which the parser keeps on the server record (the wrapper's
+    own argument echoed back), is the record's origin on the call's resolved address: the same scheme, port and path,
+    and the same IP address. A server of no address, or one of any other, is not."""
+    origin, call = body["origin"], body.get("call") or {}
+    host, resolved = server.get("host"), call.get("resolved_address")
+    if not isinstance(host, str) or not isinstance(resolved, str) or type(server.get("port")) is not int:
+        return False
+    try:
+        same_host = ipaddress.ip_address(host) == ipaddress.ip_address(resolved)
+    except ValueError:
+        return False
+    return same_host and (server.get("scheme"), server.get("port"), server.get("path")) == (origin["scheme"], origin["port"], origin["path"])
+
+
+def mcp_unread(body: dict[str, Any]) -> str | None:
+    """The MCP_UNREAD key for why the mcp row judges no tool of this vouched inspect record, or None when it reads it."""
+    try:
+        _mcp_origin(body, "")
+    except FindingError:
+        return "origin"
+    servers = _mcp_servers(body)
+    if len(servers) != 1:
+        return "server_count"
+    return None if _mcp_keyed_to_origin(body, servers[0]) else "origin"
+
+
+def mcp_server_error(body: dict[str, Any]) -> object:
+    """What the one server record of a vouched inspect record the mcp row reads holds for why inspect could not read
+    that server, as the parser kept it (a category of parse.SCAN_ERRORS), or None when inspect read it or mcp_unread
+    names the record. Such a server has no tool to judge, so report section 7 says it was not judged."""
+    return None if mcp_unread(body) is not None else _mcp_servers(body)[0].get("error")
+
+
+def mcp_no_tools(body: dict[str, Any]) -> bool:
+    """Whether the one server record of a vouched inspect record the mcp row reads, which inspect read with no error,
+    lists no tool: a server that serves none, or one that advertised no tools and answered tools/list with method not
+    found (agent-scan/README.md). Report section 7 says so, so such a server never reads as one with nothing to report."""
+    if mcp_unread(body) is not None or mcp_server_error(body) is not None:
+        return False
+    count = _mcp_servers(body)[0].get("tools")
+    return type(count) is int and count == 0
+
+
+def _mcp_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                    inventory: Any) -> list[dict[str, Any]]:
+    """The mcp lane's candidates from one vouched inspect record's inventory, one per tool name that raised a signal
+    (candidates_mcp), each naming the record's chain entry as its one source. The server is the one the record's origin
+    names (_mcp_origin) on the call's target, and the scope is never read. A record mcp_unread names gives none, so
+    candidates_mcp only ever meets an inventory of one server."""
+    if mcp_unread(body) is not None:
+        return []
+    name = data["record"]
+    call = body["call"]
+    origin = _mcp_origin(body, name)
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": call.get("resolved_address"),
+    }
+    server = {"id": origin["server"], "target": call["target"], "scheme": origin["scheme"], "port": origin["port"], "path": origin["path"]}
+    return candidates_mcp(engagement, call, inventory, source, server)
+
+
+# The most description hashes an mcp finding holds: the finding schema's maxItems for standards.description_sha256s.
+MCP_HASHES_MAX = 256
+# What knight findings and the report say of a finding at that cap, in Knight's words: the fold keeps no further hash.
+MCP_CAPPED = f"it holds {MCP_HASHES_MAX} description hashes, the most a finding keeps, so a further description hash an inventory served is not kept"
+
+
+def mcp_capped(f: dict[str, Any]) -> bool:
+    """Whether an mcp finding holds MCP_HASHES_MAX description hashes, so a later one would not be kept (_mcp_fold)."""
+    hashes = (f.get("standards") or {}).get("description_sha256s")
+    return isinstance(hashes, list) and len(hashes) >= MCP_HASHES_MAX
+
+
+def _add_source(held: dict[str, Any], later: dict[str, Any]) -> None:
+    source = later["sources"][0]
+    if source not in held["sources"]:
+        held["sources"].append(source)
+
+
+def _web_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The web row's fold: the first record's finding stands as it was built, and a later record adds its source alone."""
+    _add_source(held, later)
+
+
+def _mcp_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The mcp row's fold: a later inventory's finding on the same server and tool adds its source, its signals (the
+    union, in parse.SIGNALS order, duplicate_name among them when the later inventory served the name twice) and each
+    description hash not yet held, appended in the order seen, up to MCP_HASHES_MAX. So a later inventory's duplicate or
+    new description reaches the finding the first one made, and no later inventory takes a signal or hash away."""
+    _add_source(held, later)
+    union = {*held["severity"]["signals"], *later["severity"]["signals"]}
+    held["severity"]["signals"] = [s for s in parse.SIGNALS if s in union]
+    hashes = held["standards"]["description_sha256s"]
+    for h in later["standards"]["description_sha256s"]:
+        if h not in hashes and len(hashes) < MCP_HASHES_MAX:
+            hashes.append(h)
 
 
 def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
@@ -530,6 +1155,39 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     return [found[k] for k in sorted(found)]
 
 
+# The word unjudged gives a server error whose category is none of parse.SCAN_ERRORS, which the parser never keeps.
+UNNAMED_ERROR = "uncategorized"
+
+
+def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | None = None) -> list[tuple[str, str, str]]:
+    """Each vouched mcp-scan inspect record whose inventory the mcp row judges no tool of, in chain order: its record
+    name, "unread" and the MCP_UNREAD key mcp_unread gives, "server_error" and the category of parse.SCAN_ERRORS
+    mcp_server_error gives (UNNAMED_ERROR for any other), or "no_tools" and "0" for a server inspect read that lists
+    no tool (mcp_no_tools). knight findings prints one fixed line for each, so a record that lists no finding never
+    reads as a server with nothing to report. `upto` stops the read as collect's does."""
+    out: list[tuple[str, str, str]] = []
+    try:
+        if reader is not None and reader.engagement != engagement:
+            raise FindingError(f"the reader given is for engagement {reader.engagement}, not {engagement}")
+        reader = reader or records.open(engagement)
+        _head, vouched = reader.vouched_records(upto)
+        for _entry, data, body in vouched:
+            if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *MCP_SOURCE) or body.get("inventory") is None:
+                continue
+            key = mcp_unread(body)
+            if key is not None:
+                out.append((str(data.get("record")), "unread", key))
+                continue
+            error = mcp_server_error(body)
+            if error is not None:
+                out.append((str(data.get("record")), "server_error", error if isinstance(error, str) and error in parse.SCAN_ERRORS else UNNAMED_ERROR))
+            elif mcp_no_tools(body):
+                out.append((str(data.get("record")), "no_tools", "0"))
+    except (records.RecordError, loot.LootError) as exc:
+        raise FindingError(str(exc)) from exc
+    return out
+
+
 def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[str, Any]]]:
     """For each finding `collect` lists, the chain entries that named it, in chain order, from the same read and checks.
 
@@ -567,20 +1225,19 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 # A record's results are built by the row of its call's lane, and only that row.
                 lane = (body.get("call") or {}).get("lane")
                 if lane_row(lane, f"record {data.get('record')}") is not row:
-                    raise FindingError(f"record {data.get('record')} is of lane {lane!r} and holds {row.field}, which only lane {row.name!r} reports")
+                    raise FindingError(f"record {data.get('record')} is of lane {lane_text(lane)} and holds {row.field}, which only lane {row.name!r} reports")
                 # Only a tool the row names a parser for reports the lane's results.
                 if (body.get("call") or {}).get("tool") not in row.parsers:
                     raise FindingError(f"record {data.get('record')} holds {row.field} from a tool that reports none")
                 for f in row.build(engagement, reader, entry, data, body, results):
-                    source = f["sources"][0]
                     held = found.get(f["id"])
                     if held is not None:
                         # An id names one finding of one lane, so another lane's finding is refused, never merged in.
                         if held.get("lane") != f.get("lane"):
                             raise FindingError(f"finding {f['id']} is held under lane {held.get('lane')!r}, and record {data.get('record')} "
                                                f"reports it under lane {f.get('lane')!r}; an id names one finding of one lane")
-                        if source not in held["sources"]:
-                            held["sources"].append(source)
+                        # A later record's finding on an id already held is folded in by its row (Lane.fold).
+                        row.fold(held, f)
                         continue
                     found[f["id"]] = f
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
@@ -892,15 +1549,16 @@ def blocks(request: dict[str, Any], criteria: list[dict[str, Any]], run_id: Any,
     return reproduce, verification
 
 
-def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]]) -> int | None:
+def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                   read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
     """The first finished call after replay entry `ref` that could have reported finding `f` again, or None.
 
     A call of a tool whose alerts become findings (ALERT_PARSERS), on the
     finding's target, may add a source the replay is older than, and a
     verdict judged on that replay then moves nothing when it is read. It is
     read from chain entries alone, so `knight verify` can check it under the
-    append lock and write no such verdict. A target that does not read as one
-    counts as the finding's.
+    append lock and write no such verdict; `read` is never used. A target that
+    does not read as one counts as the finding's.
     """
     for e in entries:
         d, seq = e.get("data"), e.get("seq")
@@ -915,6 +1573,63 @@ def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]]) -
         if same:
             return seq
     return None
+
+
+# The web row's verify part (`Verifying`): three replay calls of one send per request, judged together by web's judge
+# and criteria table. Each part gives what knight verify gave before the row carried it.
+def _web_which(ordinal: int, of: int) -> str:
+    return f"replay call {ordinal} of {of}" if of > 1 else "the replay call"
+
+
+def _web_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """Replay call n of a request: it names the group's lowest finding id, and the harness builds the request from it."""
+    return {"finding": f["id"], "scheme": key[0], "port": key[1], "sends": CALL_SENDS, "ordinal": n}
+
+
+def _web_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> web.Verdict:
+    return web.judge_replays(f, [body.get("responses") or [] for body in bodies])
+
+
+def _web_inconclusive(f: dict[str, Any], why: str) -> web.Verdict:
+    return web.Verdict("inconclusive", web.judge(f, []).criteria, [], why)
+
+
+def _web_table_sha256() -> str:
+    return web.table().sha256
+
+
+def _web_request(f: dict[str, Any]) -> dict[str, Any]:
+    """The request a web finding's replays resend, as its verdict names it."""
+    loc = f["location"]
+    header = host_header(loc["host"], loc["scheme"], loc["port"])
+    _bytes, sha256 = request_bytes(loc["method"], loc["path"], header)
+    return {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
+
+
+def _web_entry(f: dict[str, Any], verdict: web.Verdict) -> dict[str, Any]:
+    return {"request": _web_request(f), "criteria": verdict.criteria, "met": verdict.met}
+
+
+def _web_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    replay_of = data.get("replay_of")
+    if not isinstance(replay_of, dict) or replay_of.get("request_sha256") != _web_request(f)["request_sha256"]:
+        return f"replay entry {n} is a replay of another request than finding {f['id']}'s, so no verdict is written"
+    return None
+
+
+def _web_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+    """A replay judges the target as it answers now, so a source the finding gained before it changes nothing."""
+    return None
+
+
+def _web_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                       held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    return row.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"], data["reason"], time, seq, held)
+
+
+WEB_VERIFY = Verifying(lane="web", calls=web.SENDS, which=_web_which, gave="replies", inputs=_web_inputs, judge=_web_judge,
+                       inconclusive=_web_inconclusive, table_sha256=_web_table_sha256, entry=_web_entry, cited=_web_cited,
+                       fresh=_web_fresh, blocks=_web_verify_blocks)
 
 
 def host_header(host: str, scheme: str, port: int) -> str:
@@ -1042,14 +1757,392 @@ def _web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     return report.web_replay_seqs(f, renderer)
 
 
+def _ai_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                   probes: Any) -> list[dict[str, Any]]:
+    """The ai row's candidates from one vouched garak record's `probes`: none yet, as `collect` builds no ai finding.
+    `_read` has held the record to the ai lane and to garak first; `candidate_ai` builds one from a record, its chain
+    entry and the ai_endpoints entry the harness set on its call."""
+    return []
+
+
+def _ai_unread(part: str, f: Any) -> FindingError:
+    """The refusal of an ai row part that has no ai finding from the chain to read (AI_NOT_LISTED)."""
+    return FindingError(AI_NOT_LISTED.format(fid=f.get("id") if isinstance(f, dict) else None, part=part))
+
+
+def _ai_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """`build` lists no ai finding yet, so no later record's ai finding can come to fold into an earlier one's."""
+    raise _ai_unread("later record", held)
+
+
+def _ai_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                     by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """An ai verdict is judged by verify/ai.py over ten fresh sessions, and the chain holds none yet, so a verdict entry
+    naming an ai finding is refused by name and moves nothing."""
+    raise _ai_unread("verdict", f)
+
+
+def _ai_blocks(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[str, Any]], time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict of verify/ai.py at entry `seq` fills in an ai finding: the
+    sessions' block `reproduce_ai` gives from `entries`, and the verifier's verdict, carrying the last session's
+    evidence. It takes the ai lane's own verdict, never web's request and criteria."""
+    reproduce = reproduce_ai(finding, verdict, entries)
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq,
+                    "evidence_sha256": entries[-1]["evidence_sha256"], "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _ai_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                       read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """knight verify writes no ai verdict, so no later report of an ai finding is read, and `read` is never used."""
+    raise _ai_unread("later report", f)
+
+
+def _ai_listing(f: dict[str, Any]) -> list[str]:
+    """knight findings lists no ai finding yet."""
+    raise _ai_unread("listing", f)
+
+
+def _ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """The report prints no ai finding in section 4 yet."""
+    raise _ai_unread("report section 4", f)
+
+
+def _ai_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Section 6 asks every row, so the ai row prints nothing and no criteria table for no ai finding, and refuses any."""
+    if rows:
+        raise _ai_unread("report section 6", rows[0])
+    return [], None
+
+
+def _ai_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """The report prints no ai candidate in section 10 yet."""
+    raise _ai_unread("report section 10", f)
+
+
+def _ai_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """An ai finding rests on fresh sessions, and the report cites none of them yet."""
+    raise _ai_unread("session entries", f)
+
+
+# The mcp row's verify parts. knight verify takes one more mcp-scan inspect of an mcp candidate's server and judges the
+# finding on it (verify/mcp.py): the second look is a new inspect call the gate, guard, argument hash and run credential
+# judge as any call, and never a replay of a finding's input, so it never goes through findings.request, which builds a
+# web replay's request. What prints an mcp finding prints names, hashes and closed words only (report.py).
+
+# The verdict entry fields an mcp verdict carries beside the ones every verdict has, in the order written.
+MCP_VERDICT_FIELDS = ("source_entries", "present", "description_sha256s", "signals", "first_description_sha256s", "first_signals", "changed")
+# Why a second inventory gives no verdict on a finding, in fixed words: a record the mcp row does not read, or one
+# read from another server than the finding's.
+MCP_UNREAD_SECOND = "the second inventory's record is not one the mcp row reads, so it cannot judge the finding"
+MCP_OTHER_SERVER = "the second inventory was read from another MCP server than the finding's, so it cannot judge the finding"
+
+
+def _mcp_tool_key(f: dict[str, Any]) -> str:
+    std = f.get("standards") or {}
+    return str(std["tool"]) if std.get("tool") is not None else f"sha256:{std.get('tool_name_sha256')}"
+
+
+def _mcp_second_look(f: dict[str, Any], body: dict[str, Any]) -> mcp.Verdict:
+    """The verdict a second inspect record gives on `f`, the finding as it stood before the record: verify/mcp.py's
+    judge on its inventory, or inconclusive in fixed words when the mcp row does not read the record (mcp_unread) or
+    the record's server is not the finding's."""
+    if not isinstance(body.get("call"), dict) or mcp_unread(body) is not None:
+        return _mcp_inconclusive(f, MCP_UNREAD_SECOND)
+    origin = _mcp_origin(body, "")
+    try:
+        target = records.canonical_target(str(body["call"].get("target")))
+    except records.RecordError:
+        return _mcp_inconclusive(f, MCP_OTHER_SERVER)
+    server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+    if (target != f.get("target") or origin["scheme"] != (f.get("location") or {}).get("scheme")
+            or mcp_finding_id(str(f.get("engagement")), target, server, _mcp_tool_key(f)) != f.get("id")):
+        return _mcp_inconclusive(f, MCP_OTHER_SERVER)
+    return mcp.judge(f, body.get("inventory"))
+
+
+def _mcp_which(ordinal: int, of: int) -> str:
+    return "the second inventory call"
+
+
+def _mcp_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """The second inspect call of the finding's server: its port, as any inspect call names it. The call's target is
+    _mcp_target's, and the harness sets its mcp_server from the signed scope as for any call."""
+    return {"port": key[1]}
+
+
+def _mcp_target(engagement: str, f: dict[str, Any]) -> str:
+    """The target the second inspect call of finding `f` names: the target as its newest source call wrote it. The run
+    loop and the gate find the call's server by the scope entry whose target is the call's as written
+    (profile.mcp_server), so the canonical host the finding holds would find none when the scope writes the target
+    another way. A source entry that is not a call on the finding's target gives the finding's own target."""
+    seqs = [s.get("chain_seq") for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int]
+    if not seqs:
+        return str(f["target"])
+    try:
+        entry = next((e for e in records.chain(engagement) if e.get("seq") == max(seqs)), None)
+        data = entry.get("data") if isinstance(entry, dict) and entry.get("kind") == "call" else None
+        written = data.get("target") if isinstance(data, dict) else None
+        same = isinstance(written, str) and records.canonical_target(written) == f["target"]
+    except records.RecordError:
+        written, same = None, False
+    return written if same and isinstance(written, str) else str(f["target"])
+
+
+def _mcp_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> mcp.Verdict:
+    return _mcp_second_look(f, bodies[-1])
+
+
+def _mcp_inconclusive(f: dict[str, Any], why: str) -> mcp.Verdict:
+    return mcp.Verdict("inconclusive", None, None, None, None, None, None, mcp.table().sha256, why)
+
+
+def _mcp_table_sha256() -> str:
+    return mcp.table().sha256
+
+
+def _mcp_entry(f: dict[str, Any], verdict: mcp.Verdict) -> dict[str, Any]:
+    """An mcp verdict's own fields: the finding's source entries when it was judged, so a reader rebuilds the finding as
+    it stood before the second inventory, and what the second inventory showed, which of the three differed among it."""
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]], "present": verdict.present, "description_sha256s": verdict.description_sha256s,
+            "signals": verdict.signals, "first_description_sha256s": verdict.first_description_sha256s, "first_signals": verdict.first_signals,
+            "changed": verdict.changed}
+
+
+def _mcp_same_target(f: dict[str, Any], target: Any) -> bool:
+    """Whether a call's target is the finding's; one that does not read as a target counts as the finding's."""
+    try:
+        return records.canonical_target(str(target)) == f["target"]
+    except records.RecordError:
+        return True
+
+
+def _mcp_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *MCP_SOURCE) or not _mcp_same_target(f, data.get("target")):
+        return f"entry {n} is not an mcp-scan inspect call on finding {f['id']}'s target, so no verdict is written"
+    return None
+
+
+def _mcp_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+    """The finding knight verify judged is the one before the second inventory: an inventory that reported it between
+    the listing knight verify planned from and the second call leaves the verdict judging an older finding."""
+    had = {s["chain_seq"] for s in f["sources"]}
+    newer = sorted(s["chain_seq"] for s in listed["sources"] if s["chain_seq"] not in had and (ref is None or s["chain_seq"] < ref))
+    if newer:
+        return (f"finding {f['id']} was reported again by audit entry {newer[0]}, before its second inventory, so no verdict is written "
+                "on that inventory; it stays a candidate for the next knight verify")
+    return None
+
+
+def _mcp_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                       held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    verdict = mcp.Verdict(data["result"], data["present"], data["description_sha256s"], data["signals"], data["first_description_sha256s"],
+                          data["first_signals"], data["changed"], data["table_sha256"], data["reason"])
+    return row.blocks(f, verdict, data["run_id"], ref, data["evidence_sha256"], time, seq)
+
+
+def _mcp_replayable(f: dict[str, Any]) -> str | None:
+    """knight verify takes a second inventory of every mcp candidate mcp-scan's inspect found."""
+    by = f.get("found_by") or {}
+    if (by.get("tool"), by.get("profile")) != MCP_SOURCE:
+        return f"finding {f['id']} was not found by mcp-scan's inspect, so no second inventory can judge it"
+    return None
+
+
+def _mcp_blocks(f: dict[str, Any], verdict: mcp.Verdict, run_id: Any, ref: int, evidence: Any, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq` on the second inventory at entry `ref` fills in
+    `f`, the finding as it stood before that inventory (reproduce_mcp)."""
+    reproduce = reproduce_mcp(f, verdict, {"run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence})
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _mcp_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                        read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished mcp-scan inspect call after entry `ref` that may be an inventory of the finding's server, or
+    None.
+
+    Such a call may report the finding again, and a verdict on an inventory it is newer than then moves nothing when it
+    is read. The chain entry names no server, so `read` opens the call's run record (records.Reader.read_record), and
+    the call counts only when the server, port and path its origin names are the finding's (_mcp_same_origin). With no
+    reader, any inspect call on the target counts, and a target that does not read as one counts as the finding's."""
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
+            continue
+        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) == ("mcp", *MCP_SOURCE) and _mcp_same_target(f, d.get("target")):
+            if read is None or _mcp_same_origin(f, d, read):
+                return seq
+    return None
+
+
+def _mcp_same_origin(f: dict[str, Any], data: dict[str, Any], read: Callable[[dict[str, Any]], dict[str, Any]]) -> bool:
+    """Whether the run record chain entry `data` names is an inventory of finding `f`'s server: the id mcp_finding_id
+    gives the finding's tool on the server, port and path the record's origin names (_mcp_origin) is the finding's
+    own. A record that cannot be read, or that names no origin it can be judged by, counts as one, so a later
+    inventory is never missed."""
+    try:
+        origin = _mcp_origin(read(data), str(data.get("record")))
+        server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+        return mcp_finding_id(str(f.get("engagement")), str(f.get("target")), server, _mcp_tool_key(f)) == f.get("id")
+    except (records.RecordError, FindingError, KeyError, TypeError, ValueError):
+        return True
+
+
+def _mcp_before(reader: records.Reader, f: dict[str, Any], where: str, seqs: list[int],
+                replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    """`f` as the inventories at `seqs` alone build it: the finding before its second inventory, by the mcp row's own
+    build and fold. FindingError when one of them is not a vouched inventory that reported it."""
+    before: dict[str, Any] | None = None
+    for n in seqs:
+        held = replays.get(n)
+        built = [g for g in _mcp_candidates(str(f.get("engagement")), reader, {"seq": n}, held[0], held[1], held[1].get("inventory"))
+                 if g["id"] == f["id"]] if held is not None else []
+        if not built:
+            raise FindingError(f"{where} names source entry {n}, which is not an inventory that reported the finding")
+        if before is None:
+            before = built[0]
+        else:
+            _mcp_fold(before, built[0])
+    if before is None:
+        raise FindingError(f"{where} names no source entry")
+    return before
+
+
+def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                      by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks an mcp verdict entry gives once it holds; FindingError says why it does not.
+
+    The verdict names one second inventory call in `replay_entry` and in `replay_entries`, and the finding's source
+    entries when it was judged. An inconclusive verdict whose call never reached the chain names none, and one on a
+    call that did not finish has no inventory to judge again: both move nothing. Otherwise the finding as its source
+    entries build it, the finding before the second inventory, is judged again on the second inventory's vouched
+    record (verify/mcp.py), and every field the verdict states must be what that gives, the table hash among them.
+    A verdict on an inventory older than a source the finding had at the verdict, other than the second inventory
+    itself, speaks for an earlier state of the server and moves nothing, as does one whose source entries miss a
+    source the finding had before the second inventory."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    inconclusive = kind == "finding_replay_inconclusive"
+    if ref is None and inconclusive and refs == []:
+        # The second call was refused or halted before it had a chain entry; nothing to judge, and the verdict moves nothing.
+        return None
+    if type(ref) is not int or not 0 <= ref < seq or refs != [ref]:
+        raise FindingError(f"{where} names replay entries {refs!r}, which is not the one second inventory entry its replay_entry names")
+    if ref not in replays:
+        call = by_seq.get(ref) or {}
+        cdata = call.get("data") if isinstance(call.get("data"), dict) else {}
+        if (inconclusive and call.get("kind") == "call" and (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) == ("mcp", *MCP_SOURCE)
+                and cdata.get("status") != "done"):
+            # A second inventory that was refused or failed leaves no inventory, so its verdict can only be inconclusive.
+            return None
+        raise FindingError(f"{where} cites entry {ref}, which is not a done mcp-scan inspect call the audit chain vouches for")
+    cdata, body = replays[ref]
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != cdata.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its second inventory entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int and 0 <= n < ref for n in named) and all(a < b for a, b in zip(named, named[1:], strict=False))):
+        raise FindingError(f"{where} names source entries {named!r}, which are not entries before its second inventory in ascending chain order")
+    before = _mcp_before(reader, f, where, named, replays)
+    had = sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < ref)
+    if had != named or any(ref < s["chain_seq"] < seq for s in f["sources"]):
+        # An inventory the verdict did not judge reported the finding before the verdict: stale, not forged.
+        return None
+    got = _mcp_second_look(before, body)
+    stated = [data.get(k) for k in ("result", "reason", *MCP_VERDICT_FIELDS[1:], "table_sha256")]
+    if [got.result, got.reason, got.present, got.description_sha256s, got.signals, got.first_description_sha256s, got.first_signals, got.changed,
+            got.criteria_sha256] != stated:
+        raise FindingError(f"{where} does not hold when its second inventory is judged again: by {mcp.TABLE_PATH} ({mcp.table().sha256[:12]}) "
+                           f"the inventory gives {got.result}")
+    if got.result == "inconclusive":
+        return None
+    own = lane_row(f.get("lane"), f"finding {f['id']}")
+    return own.blocks(before, got, cdata["run_id"], ref, reader.evidence_digest(body, cdata["record"]), entry["time"], seq)
+
+
+def _mcp_words(words: Any, closed: tuple[str, ...]) -> list[str]:
+    """The words of `closed` that `words` holds, in the closed set's order; nothing else of it."""
+    return [w for w in closed if isinstance(words, list) and w in words]
+
+
+def _mcp_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one mcp finding: its id, status and title, the server's url, the tool's name
+    or its name's hash, the signal words of the closed set, the description hashes, and the verdict or rejection that
+    moved it with the closed change words. No word of a description is in a finding, and none is printed."""
+    t = terminal
+    loc, std, sev = f["location"], f["standards"], f["severity"]
+    tool = f"tool {t(str(std['tool']))}" if std.get("tool") is not None else f"tool name sha256 {t(str(std.get('tool_name_sha256')))}"
+    signals = ", ".join(_mcp_words(sev.get("signals"), parse.SIGNALS)) or "none"
+    hashes = ", ".join(h if isinstance(h, str) else "no description" for h in std.get("description_sha256s") or [])
+    seen = len(f["sources"])
+    lines = [f"{f['id']}  {f['status']:<9} {'mcp':<28} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  {tool}  signals {signals}  seen in {seen} record{'' if seen == 1 else 's'}",
+             f"{'':<28}description sha256 {t(hashes) or 'none'}"]
+    if mcp_capped(f):
+        lines.append(f"{'':<28}{MCP_CAPPED}")
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None:
+        said = f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"
+        if "chain_seq" in rep:
+            said += f", second inventory entry {rep['chain_seq']}" + "".join(f"; {w}" for w in [*_mcp_words(rep.get("changed"), MCP_CHANGES), *mcp_dropped_words(rep)])
+        lines.append(said)
+    return lines
+
+
+def mcp_dropped_words(rep: dict[str, Any]) -> list[str]:
+    """Which of the three a drop rests on, in verify/mcp.py's fixed words: the tool gone, or present with no signal.
+    Read from the reproduce block's fields alone, never from a verdict's reason."""
+    if not rep or "present" not in rep:
+        return []
+    if rep.get("present") is False:
+        return [mcp.GONE]
+    return [mcp.NO_SIGNAL] if rep.get("present") is True and rep.get("signals") == [] else []
+
+
+def _mcp_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified mcp finding (report.mcp_section4)."""
+    from knight import report
+
+    return report.mcp_section4(chain, f, life, renderer)
+
+
+def _mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the mcp findings that are not in section 4 (report.mcp_section6)."""
+    from knight import report
+
+    return report.mcp_section6(chain, rows, life, renderer)
+
+
+def _mcp_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one mcp candidate (report.mcp_section10)."""
+    from knight import report
+
+    return report.mcp_section10(chain, f, renderer)
+
+
+def _mcp_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entry of the second inventory an mcp finding's reproduce block rests on (report.mcp_replay_seqs)."""
+    from knight import report
+
+    return report.mcp_replay_seqs(f, renderer)
+
+
 # The lane table: one row for each lane schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
-# checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum.
+# checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum. No two
+# rows share a replay call, and each row's replay call names its own lane, so `_read` files a replay under one row.
 LANES: dict[str, Lane] = {
     "web": Lane(
         name="web",
         field="alerts",
         parsers=ALERT_PARSERS,
         build=_web_candidates,
+        fold=_web_fold,
         problems=_web_problems,
         replay_call=REPLAY_CALL,
         judged_again=_judged_again,
@@ -1062,5 +2155,67 @@ LANES: dict[str, Lane] = {
         section6=_web_section6,
         section10=_web_section10,
         replay_seqs=_web_replay_seqs,
+        verify=WEB_VERIFY,
+    ),
+    "ai": Lane(
+        name="ai",
+        field="probes",
+        parsers=AI_PARSERS,
+        build=_ai_candidates,
+        fold=_ai_fold,
+        problems=_ai_problems,
+        # The fresh sessions are calls of the tool and profile that found the finding, in the ai lane.
+        replay_call=("ai", *AI_SOURCE),
+        judged_again=_ai_judged_again,
+        blocks=_ai_blocks,
+        reported_after=_ai_reported_after,
+        # knight verify has no hook for the ai lane, so it replays none of its findings (verifier.NO_HOOK).
+        replayable=None,
+        listing=_ai_listing,
+        section4_intro="Only ai findings that fresh sessions of their probe reproduced appear here.",
+        section4=_ai_section4,
+        section6=_ai_section6,
+        section10=_ai_section10,
+        replay_seqs=_ai_replay_seqs,
+        # No hook, so nothing for knight verify to judge ai candidates with yet.
+        verify=None,
+    ),
+    "mcp": Lane(
+        name="mcp",
+        field="inventory",
+        parsers={MCP_SOURCE[0]: MCP_PARSER},
+        build=_mcp_candidates,
+        fold=_mcp_fold,
+        problems=_mcp_problems,
+        replay_call=("mcp", *MCP_SOURCE),
+        judged_again=_mcp_judged_again,
+        blocks=_mcp_blocks,
+        reported_after=_mcp_reported_after,
+        replayable=_mcp_replayable,
+        listing=_mcp_listing,
+        section4_intro="Only MCP findings a second inventory of the same server, in a fresh session, reproduced appear here.",
+        section4=_mcp_section4,
+        section6=_mcp_section6,
+        section10=_mcp_section10,
+        replay_seqs=_mcp_replay_seqs,
+        verify=Verifying(lane="mcp", calls=mcp.INVENTORIES, which=_mcp_which, gave="inventory", inputs=_mcp_inputs, judge=_mcp_judge,
+                         inconclusive=_mcp_inconclusive, table_sha256=_mcp_table_sha256, entry=_mcp_entry, cited=_mcp_cited,
+                         fresh=_mcp_fresh, blocks=_mcp_verify_blocks, target=_mcp_target),
     ),
 }
+
+
+def check_lanes(table: Mapping[str, Lane]) -> None:
+    """The lane table's own rules, checked when this module loads: each row's name is its key, and no two rows read one
+    record field, since a record's field names the one row that builds it."""
+    fields: dict[str, str] = {}
+    for key, row in table.items():
+        if row.name != key:
+            raise FindingError(f"the lane table's row {lane_text(key)} is named {lane_text(row.name)}")
+        if row.field in fields:
+            raise FindingError(f"the lane table's rows {lane_text(fields[row.field])} and {lane_text(key)} both read record field {row.field!r}")
+        fields[row.field] = key
+
+
+check_lanes(LANES)
+

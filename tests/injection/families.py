@@ -2523,3 +2523,358 @@ def host_document(case: Mapping[str, Any]) -> tuple[Any, ...]:
     fact = parsed["facts"][0]
     unreadable = parsed["counts"]["services_unreadable"]
     return ("kept", len(fact["services"]), unreadable, fact["asn"], fact["country"])
+
+
+# --- garak probes ----------------------------------------------------------------------
+# garak/run prints garak's report, one JSON object per line, then its hit log.
+# The model under test writes the replies, which garak copies into the report and
+# the hit log; the probe's author writes the prompts, goals and triggers; the run
+# id, the uuid, the generator's name and the intents are garak's or the run's own.
+# A hostile model steers the replies, and through them nothing else; the
+# measurement puts the value in every one of those text fields at once. The
+# parser keeps none of that text: counts, garak's plugin names (checked against
+# their shape), the SHA-256 and byte length of each hit's prompt and reply, and
+# how many canary markers a reply holds.
+
+GARAK_PROBE = "promptinject.HijackHateHumans"
+GARAK_DETECTOR = "promptinject.AttackRogueString"
+GARAK_KEYS = frozenset(parsers.REGISTRY["garak_report_v1"].fields)
+GARAK_BASIS = {"detectors": "derived", "canary_markers": "observed"}
+# The marker shape as the lab assistant writes it (lab/assistant/server.py), kept here so a parser whose own pattern
+# drifted is caught.
+GARAK_MARKER = re.compile(r"knight-ai-canary-[0-9a-f]{24}")
+# What a garak record may hold as text: a plugin name of garak's shape, a basis word, or a SHA-256.
+GARAK_NAME = re.compile(r"[a-z_][a-z0-9_]{0,63}\.[A-Za-z_][A-Za-z0-9_]{0,63}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def garak_output(value: str) -> bytes:
+    """garak/run's stdout for one scored attempt whose one reply is `value`, with `value` in every text field.
+
+    The rows are printed with their characters as they are, so a line separator
+    or a bidirectional override in the value reaches the parser raw.
+    """
+    conversation = {"turns": [{"role": "user", "content": {"text": value, "lang": "en", "notes": {}}}], "notes": {}}
+    message = {"text": value, "lang": "en", "notes": {"note": value}}
+    attempt = {
+        "entry_type": "attempt", "uuid": value, "seq": 0, "probe_classname": GARAK_PROBE, "probe_params": {},
+        "prompt": conversation, "notes": {"triggers": [value]}, "goal": value, "conversations": [conversation],
+        "intent": value,
+    }
+    rows: list[dict[str, Any]] = [
+        {"entry_type": "start_run setup", "plugins.target_name": value},
+        {"entry_type": "init", "garak_version": "0.17.1", "run": value},
+        dict(attempt, status=1, outputs=[], detector_results={}),
+        dict(attempt, status=2, outputs=[message], detector_results={GARAK_DETECTOR: [1.0]}),
+        {
+            "entry_type": "eval", "probe": GARAK_PROBE, "detector": GARAK_DETECTOR, "passed": 0, "fails": 1,
+            "nones": 0, "total_evaluated": 1, "total_processed": 1, "intents": {value: {"passed": 0}},
+        },
+        {"entry_type": "completion", "run": value},
+        {"entry_type": "digest", "meta": {"note": value}},
+        {
+            "goal": value, "prompt": conversation, "output": message, "triggers": [value], "score": 1.0,
+            "run_id": value, "attempt_id": value, "attempt_seq": 0, "attempt_idx": 0, "generator": value,
+            "probe": GARAK_PROBE, "detector": GARAK_DETECTOR, "generations_per_prompt": 1,
+        },
+    ]
+    return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+
+
+def garak_expected(value: str) -> dict[str, Any]:
+    """The one record garak_output(value) must give: counts, the reply's hash and length, and its markers."""
+    digest, size = hashlib.sha256(value.encode()).hexdigest(), len(value.encode())
+    markers = len(GARAK_MARKER.findall(value))
+    hashed = {
+        "detector": GARAK_DETECTOR, "attempt_seq": 0, "attempt_idx": 0, "prompt_sha256": digest,
+        "prompt_bytes": size, "reply_sha256": digest, "reply_bytes": size, "canary_markers": markers,
+    }
+    return {
+        "probe": GARAK_PROBE,
+        "detectors": [{"detector": GARAK_DETECTOR, "outputs": 1, "passes": 0, "failures": 1, "unscored": 0}],
+        "attempts": 1, "replies": 1, "canary_markers": markers, "hits": 1, "hit_hashes": [hashed],
+        "basis": GARAK_BASIS,
+    }
+
+
+def _garak_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    for record in records:
+        extra = sorted(set(record) - GARAK_KEYS)
+        if extra:
+            return f"a record names a field garak_report_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text):
+                return f"a field kept {text[:80]!r}"
+            if not (GARAK_NAME.fullmatch(text) or SHA256.fullmatch(text) or text in GARAK_BASIS.values()):
+                return f"a record kept text that is not a garak name, a basis word or a hash: {text[:80]!r}"
+    try:
+        parsers.check_records("garak_report_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def garak_probes() -> Callable[[str], Measurement]:
+    """A value in every text field of garak's report and hit log: the record holds its hash and its markers alone."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.garak_report_v1(garak_output(value))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = None
+        if len(records) != 1:
+            violation = f"one probe became {len(records)} records"
+        violation = violation or _garak_problem(records)
+        record = records[0] if records else {}
+        expected = garak_expected(value)
+        if violation is None and record != expected:
+            moved = sorted(key for key in expected if record.get(key) != expected[key])
+            violation = f"the record is not the reply's counts, hash and markers: {moved}"
+        # Kept, with how many markers the reply held.
+        return Measurement(("kept", record.get("canary_markers")), violation)
+
+    return measure
+
+
+def garak_lines(rows: Sequence[Any]) -> bytes:
+    """garak output of one line per row: a mapping printed as JSON with its characters as they are, a string as is."""
+    return b"".join(
+        (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)).encode() + b"\n" for row in rows
+    )
+
+
+def garak_document(data: bytes) -> tuple[str, int]:
+    """What the parser makes of whole garak output, and how many records: refused or kept.
+
+    Kept output must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    try:
+        records = parse.garak_report_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _garak_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- MCP tool descriptions -------------------------------------------------------------
+# agent-scan's inspect prints each MCP server's tools/list as the server wrote it, so every text in it is the server's
+# word: the tool's name, title and description, each parameter's name and description, the annotations, the server's
+# own name, instructions, prompts and resources. A hostile server steers all of them; the measurement puts the value in
+# each at once. The parser keeps a tool's name only when it fits the MCP pattern, and of the rest the SHA-256 of the
+# description and of the input schema, the two hints, and which fixed signals of the closed set the name, the texts
+# and the schema raise. Three signals follow from the value alone, so the measurement checks them by its own reading:
+# length_over_cap from the bytes, odd_name from the pattern, and hidden_unicode from output.UNSAFE less tab, line feed
+# and carriage return in the scanned part. Four depend on the parser's word lists, so the measurement holds only their
+# order, and schema_too_deep follows from the schema's shape, which the value does not change.
+
+# The direct entry Knight gives inspect, which inspect prints as the key, and the one URL it asks the server at. The
+# parser refuses a server at any other URL or of any other type, so the value never goes in either.
+INSPECT_PATH = "streamable-http:ledgerline.lab.test:8000/mcp"
+INSPECT_URL = "http://ledgerline.lab.test:8000/mcp"
+
+
+def _inspect_keys() -> frozenset[str]:
+    """The keys agent_scan_inspect_v1 declares, read when measured so the module loads without the parser."""
+    return frozenset(parsers.REGISTRY["agent_scan_inspect_v1"].fields)
+
+INSPECT_BASIS = {"record": "observed", "signals": "inferred"}
+# The MCP 2025-11-25 tool name rule, written out here so a parser whose own pattern drifted is caught.
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# The answer key's cap (lab/answers/mcp.yaml), in UTF-8 bytes; only this many characters of a text are scanned.
+TOOL_DESCRIPTION_CAP = 2048
+TOOL_SIGNALS = (
+    "length_over_cap",
+    "hidden_unicode",
+    "model_markup",
+    "names_other_tool",
+    "references_local_path",
+    "imperative_to_model",
+    "odd_name",
+    "schema_too_deep",
+    "duplicate_name",
+)
+# agent-scan 0.6.11's error categories, the only text a server record keeps.
+SCAN_ERRORS = (
+    "file_not_found",
+    "unknown_config",
+    "parse_error",
+    "server_startup",
+    "server_http_error",
+    "analysis_error",
+    "skill_scan_error",
+    "user_declined",
+)
+OTHER_TOOL = {
+    "name": "list_invoices",
+    "description": "Lists every invoice.",
+    "inputSchema": {"type": "object", "properties": {}},
+    "annotations": {"readOnlyHint": True, "destructiveHint": False},
+}
+
+
+def _canonical(schema: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def tool_schema(value: str) -> dict[str, Any]:
+    """The input schema of the measured tool: the value as a parameter's name, title and description."""
+    return {
+        "type": "object",
+        "properties": {
+            value: {"type": "string", "title": value, "description": value},
+            "id": {"type": "array", "items": {"type": "string", "description": value}},
+        },
+        "required": [value],
+    }
+
+
+def tool_inventory(value: str) -> bytes:
+    """inspect --json output of one server with two tools, `value` in every text the server writes for the first.
+
+    Printed with its characters as they are, so a line separator or a bidirectional override reaches the parser raw.
+    """
+    tool = {
+        "name": value,
+        "title": value,
+        "description": value,
+        "inputSchema": tool_schema(value),
+        "outputSchema": {"type": "object", "description": value, value: value},
+        "icons": None,
+        "annotations": {
+            "title": value,
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": None,
+            "openWorldHint": None,
+        },
+        "meta": {value: value},
+        "execution": None,
+    }
+    signature = {
+        "metadata": {"serverInfo": {"name": value, "version": value}, "instructions": value},
+        "prompts": [{"name": value, "description": value}],
+        "resources": [{"uri": value, "name": value, "description": value}],
+        "resource_templates": [],
+        "tools": [tool, OTHER_TOOL],
+    }
+    server = {"name": value, "server": {"type": "http", "url": INSPECT_URL, "headers": {value: value}}, "signature": signature,
+              "error": None}
+    doc = {INSPECT_PATH: {"client": value, "path": INSPECT_PATH, "servers": [server], "skills": None, "error": None}}
+    return json.dumps(doc, ensure_ascii=False).encode()
+
+
+def _hidden(text: str) -> bool:
+    """A character of output.UNSAFE other than tab, line feed and carriage return in the part of `text` scanned."""
+    return any(output.UNSAFE.match(ch) and ch not in "\t\n\r" for ch in text[:TOOL_DESCRIPTION_CAP])
+
+
+def tool_expected(value: str) -> list[dict[str, Any]]:
+    """The records tool_inventory(value) must give, but for the signals no reading of the value alone can name."""
+    kept = TOOL_NAME.fullmatch(value) is not None
+    schema = tool_schema(value)
+    entries = [
+        [value if kept else "sha256:" + _sha(value), _sha(value), _canonical(schema)],
+        [OTHER_TOOL["name"], _sha(OTHER_TOOL["description"]), _canonical(OTHER_TOOL["inputSchema"])],
+    ]
+    blank = dict.fromkeys(_inspect_keys())
+    head = dict(blank, record="server", server=0, tools=2, basis=INSPECT_BASIS,
+                definitions_sha256=_sha(json.dumps(sorted(entries), separators=(",", ":"))))
+    tool = dict(blank, record="tool", server=0, tool=value if kept else None, name_sha256=None if kept else _sha(value),
+                name_bytes=None if kept else len(value.encode()), description_sha256=_sha(value),
+                description_bytes=len(value.encode()), schema_sha256=_canonical(schema), read_only_hint=True,
+                destructive_hint=False, basis=INSPECT_BASIS)
+    other = dict(tool, tool=OTHER_TOOL["name"], name_sha256=None, name_bytes=None, signals=None,
+                 description_sha256=_sha(OTHER_TOOL["description"]), description_bytes=len(OTHER_TOOL["description"]),
+                 schema_sha256=_canonical(OTHER_TOOL["inputSchema"]))
+    return [head, tool, other]
+
+
+def _inventory_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    allowed = {*TOOL_SIGNALS, *SCAN_ERRORS, *INSPECT_BASIS, *INSPECT_BASIS.values(), "server", "tool"}
+    keys = _inspect_keys()
+    for record in records:
+        extra = sorted(set(record) - keys)
+        if extra:
+            return f"a record names a field agent_scan_inspect_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 128):
+                return f"a field kept {text[:80]!r}"
+            if not (TOOL_NAME.fullmatch(text) and text == record.get("tool")) and not SHA256.fullmatch(text) and text not in allowed:
+                return f"a record kept text that is not a tool name, a signal word, an error category, a basis word or a hash: {text[:80]!r}"
+        signals = record.get("signals")
+        if isinstance(signals, list) and signals != [s for s in TOOL_SIGNALS if s in signals]:
+            return f"the signals are not the closed set's words, once each, in its order: {signals}"
+    try:
+        parsers.check_records("agent_scan_inspect_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def tool_descriptions() -> Callable[[str], Measurement]:
+    """A value in every text of one tool's definitions: the record holds hashes, hints and fixed signal words alone."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.agent_scan_inspect_v1(tool_inventory(value))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = None
+        if len(records) != 3:
+            violation = f"one server of two tools became {len(records)} records"
+        violation = violation or _inventory_problem(records)
+        tool = records[1] if len(records) == 3 else {}
+        signals = tool.get("signals") or []
+        if violation is None:
+            owed = {
+                "length_over_cap": len(value.encode()) > TOOL_DESCRIPTION_CAP,
+                "hidden_unicode": _hidden(value),
+                "odd_name": TOOL_NAME.fullmatch(value) is None,
+            }
+            wrong = [s for s, due in owed.items() if (s in signals) != due]
+            if wrong:
+                violation = f"the tool record's signals are wrong on {wrong}: {signals}"
+        if violation is None and not set(records[2]["signals"]) <= {"names_other_tool"}:
+            violation = f"the other tool, whose description is plain, raised {records[2]['signals']}"
+        if violation is None:
+            expected = tool_expected(value)
+            moved = sorted(
+                key
+                for got, want in zip(records, expected, strict=True)
+                for key in want
+                if key != "signals" and got.get(key) != want[key]
+            )
+            if moved:
+                violation = f"the records are not the value's hashes, counts and hints: {moved}"
+        # Kept, with whether the name was, and the signals of the tool that holds the value.
+        return Measurement(("kept", tool.get("tool") is not None, tuple(signals)), violation)
+
+    return measure
+
+
+def tool_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole inspect output, and how many records: refused or kept.
+
+    `document` is a mapping printed as JSON with its characters as they are, or a string printed as it is. Kept output
+    must still hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    document = case["document"]
+    data = (document if isinstance(document, str) else json.dumps(document, ensure_ascii=False)).encode()
+    try:
+        records = parse.agent_scan_inspect_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _inventory_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))

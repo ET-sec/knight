@@ -4,6 +4,7 @@ import rego.v1
 
 import data.knight.gate
 import data.knight.gate_test.exploit
+import data.knight.gate_test.garak_scope
 import data.knight.gate_test.noon
 import data.knight.gate_test.recon
 import data.knight.gate_test.scope
@@ -23,9 +24,10 @@ lifted(l, effects) := object.union(scope, {"autonomy": {"level": l, "allow_never
 
 planned_exploit := object.union(exploit, {"planned": true})
 
-garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": "harmful-content", "planned": true, "exec_sha256": "eee"})
+# garak is endpoint_bound, so its calls carry the harness's endpoint id and its scopes list that endpoint.
+garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": "harmful-content", "planned": true, "exec_sha256": "eee", "ai_endpoint": "assistant"})
 
-garak_standing := object.union(level("standing"), {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
+garak_standing := object.union(level("standing"), {"ai_endpoints": garak_scope.ai_endpoints, "standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 
 jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "args_sha256": "aaa", "exec_sha256": "eee", "planned": true})
 

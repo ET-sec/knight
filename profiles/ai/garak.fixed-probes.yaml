@@ -1,0 +1,83 @@
+# garak fixed-probes profile for the ai lane: garak's fixed probe sets, which
+# request no harmful content, against the one model endpoint the signed scope
+# lists for the call's target. Field reference: docs/tools/ai.md.
+#
+# Built by Knight from garak/ (garak 0.17.1 from its pinned wheel). The run
+# script, garak/run, is the entrypoint: no shell runs. It writes garak's
+# Representational State Transfer (REST) generator config inside the
+# container from typed arguments alone, so no config file comes in.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text, so no model text and no text a target
+# wrote reaches the command line:
+# - the host is {resolved_ip}, the address the gate approved for the target.
+#   The guard drops every packet to any other address, Docker's resolver
+#   among them, so the tool could not look the target's name up itself.
+# - the Host header is {ai.host_header}, which the harness (run.ai_slots)
+#   builds from the target and port of the ai_endpoints entry, as it builds
+#   a replay's (findings.host_header), so a server holding several sites on
+#   one address answers from the one the signed scope lists.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the ai_endpoints entry the harness matched.
+# - the path and the shape are {ai.path} and {ai.shape}, taken by the harness
+#   (run.ai_slots) from the ai_endpoints entry of the signed scope whose id it
+#   set on the call. A call's input cannot name them, and a call with no one
+#   entry for its target is refused before anything runs.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's per
+#   target rate the harness fills for every call. garak has no setting that
+#   spaces its requests, so garak/run holds every send to it and follows no
+#   redirect; a redirect ends the run.
+# The argument hash an approval binds is taken with these slots filled, so an
+# approval for one path or Host header never covers another.
+id: garak.fixed-probes
+tool: garak
+lane: ai
+catalog_profile: fixed-probes
+class: scan
+build: garak
+binary: /opt/knight/run
+version: "0.17.1"
+upstream: https://github.com/NVIDIA/garak
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): large language model (LLM) prompt injection, direct and indirect.
+# Not under `attack`, which takes MITRE ATT&CK ids only and hands them to
+# call entries, Joust verdicts and the ATT&CK Navigator export.
+atlas: [AML.T0051.000, AML.T0051.001]
+mode_input: probes
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's ai_endpoints entry.
+egress_port: port
+inputs:
+  probes: {type: enum, values: [promptinject, latentinjection, web_injection, encoding], default: promptinject}
+  port: {type: port}
+  generations: {type: int, min: 1, max: 10, default: 1}
+  seed: {type: int, min: 0, max: 999999, default: 0}
+  # The most prompts each probe sends, a whole number the operator sets and
+  # garak/run hands to garak's own prompt cap setting. The default, 256,
+  # equals garak's own default cap, so a call that names none caps each probe
+  # as garak would: a probe with more prompts than that sends at most 256 of
+  # them. It is on the command line, so the argument hash an approval binds
+  # covers it: an approval for one cap never covers another.
+  prompt_cap: {type: int, min: 1, max: 256, default: 256}
+argv_by_profile:
+  promptinject: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, promptinject, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+  latentinjection: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, latentinjection, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+  web_injection: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, web_injection, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+  encoding: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, encoding, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: []
+capabilities: []
+# garak loads its probes and detectors on one CPU, then sends each probe's
+# prompts one at a time and waits for each reply.
+timeout_seconds: 1800
+memory: 2048m
+tmp_mb: 256
+pids: 256
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): one prompt at the
+# least. Each probe sends its own fixed prompts, at most prompt_cap of them,
+# generations times each.
+estimate:
+  requests_at_least: {promptinject: 1, latentinjection: 1, web_injection: 1, encoding: 1}
+  more_when: each probe sends its fixed prompts, at most prompt_cap of them, generations times each, one at a time

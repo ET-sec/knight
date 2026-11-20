@@ -260,8 +260,10 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     The file is read once into a copy in an owner-only temporary folder, and every step runs on the copy, which no
     other process can swap: the canonical bytes, which refuse a value that is not plain JSON with verify's words; the
     schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
-    statement's seven keys, which the same key signs with no domain prefix (LIMITATIONS.md); `before`, which may print
-    the summary or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
+    statement's seven keys, which the same key signs with no domain prefix (LIMITATIONS.md); verify's check of the
+    ai_endpoints targets, an entry whose target names no one host or two entries for one host
+    (scope.ai_endpoint_problem), for the same reason, which scope.sign repeats; `before`, which may print the summary
+    or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
     asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
     must be the ones checked, and the signature sign wrote must verify over them with the public half of `key`. Only
     then are the copy's signature, and its passkey signature or the lack of one, written beside `path`, so a file
@@ -284,6 +286,9 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
             if problems:
                 listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
                 raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
+            duplicate = scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc)
+            if duplicate is not None:
+                raise scope.ScopeError(f"{copy}: {duplicate}")
             if before is not None:
                 before(doc)
             engagement = str(doc.get("engagement"))
@@ -565,12 +570,32 @@ def _check(args: argparse.Namespace) -> int:
     call.pop("planned", None)
     # The egress port is the harness's to read from the profile, as `knight run` does.
     call.pop("egress_port", None)
+    # The catalog is read once before the profile's port and the hash read it, so a call the hash never reads (an osint
+    # lookup, inputs that are not a mapping) is refused under a refused catalog too, as knight run refuses it.
+    try:
+        tools.catalog()
+    except run.CATALOG_UNREAD as exc:
+        return _catalog_refused(f"cannot read the catalog: {exc}")
     call |= profile.egress_fields(call.get("lane"), call.get("tool"), call.get("profile"), call.get("inputs"))
     # exec_sha256 and the other fields only the harness may set (run.EXEC_FIELDS) are dropped too, and the hash comes
     # from the same binding call knight run makes.
     for key in run.EXEC_FIELDS:
         call.pop(key, None)
-    call |= _exec_fields(call)
+    try:
+        call |= _exec_fields(call)
+    except binding.BindingError as exc:
+        # The hash's catalog read refused a catalog the read above found sound, as the same refusal.
+        return _catalog_refused(str(exc))
+    # The model endpoint is the signed scope's to name, as knight run names it.
+    call.pop("ai_endpoint", None)
+    endpoint = profile.ai_endpoint(call, verified)
+    if endpoint is not None:
+        call["ai_endpoint"] = endpoint
+    # So is the MCP server, from the call's target and the egress_port read above, as knight run names it.
+    call.pop("mcp_server", None)
+    server = profile.mcp_server(call, verified)
+    if server is not None:
+        call["mcp_server"] = server
     # The daemon is the harness's to name as well, so a caller's own value is dropped here.
     call.pop("daemon", None)
     if args.approval:
@@ -615,15 +640,29 @@ def _check(args: argparse.Namespace) -> int:
     return 2
 
 
+def _catalog_refused(detail: str) -> int:
+    """knight gate check's refusal of a call under a refused catalog, in run.py's fixed words, as knight run refuses
+    it; the gate is never asked. The catalog's own message, which can name a tool or quote a line of the file, is shown
+    through the terminal cleaning, as the gate's reasons are."""
+    print("refuse")
+    print(f"  - {t(run.CATALOG_REFUSED_REASON)}")
+    print(f"    detail: {t(detail)}")
+    return 2
+
+
 def _exec_fields(call: dict[str, Any]) -> dict[str, Any]:
     """`{"exec_sha256": h}` for a call knight run would hash (run._execute); `{}` for an OSINT lookup, which carries none,
-    and for a call the hash cannot read (no profile file, bad inputs), which the gate then judges without one."""
+    and for a call the hash cannot read (no profile file, bad inputs), which the gate then judges without one. Raises
+    the BindingError of a catalog the hash's read refused (its cause is one of run.CATALOG_UNREAD, tools.CatalogError
+    among them), as run._execute tells that case apart, so knight gate check refuses the call instead."""
     lane, tool, prof, inputs = call.get("lane"), call.get("tool"), call.get("profile") or None, call.get("inputs") or {}
     if lane == "osint" or not isinstance(lane, str) or not isinstance(tool, str) or not isinstance(prof, str | None) or not isinstance(inputs, dict):
         return {}
     try:
         return {"exec_sha256": binding.exec_sha256(lane, tool, prof, inputs)}
-    except binding.BindingError:
+    except binding.BindingError as exc:
+        if isinstance(exc.__cause__, run.CATALOG_UNREAD):
+            raise
         return {}
 
 
@@ -2899,21 +2938,33 @@ def _graph(args: argparse.Namespace) -> int:
     return 0
 
 
+# How knight findings names an inspect record whose inventory it judges no tool of, by findings.unjudged's kind.
+UNJUDGED = {"unread": "inventory unread", "server_error": "server error", "no_tools": "tools listed"}
+
+
 def _findings(args: argparse.Namespace) -> int:
     rows = findings.collect(args.engagement, args.at)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
     held = [findings.lane_row(f.get("lane"), f"finding {f['id']}") for f in rows]
+    # One fixed line per inspect record that lists no finding because Knight judged no tool of it: the record's name,
+    # which Knight wrote, and a closed key, never a word of the output. Beside --json they go to stderr, so stdout stays
+    # the finding records alone.
+    unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {t(key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
+        for line in unjudged:
+            print(line, file=sys.stderr)
         return 0 if rows else 1
     if not rows:
         print("no findings recorded")
+        for line in unjudged:
+            print(line)
         return 1
     # Each finding's lane row gives its lines; every line is printed before any.
     lines = [line for f, row in zip(rows, held, strict=True) for line in row.listing(f)]
-    for line in lines:
+    for line in [*lines, *unjudged]:
         print(line)
     return 0
 
@@ -3515,7 +3566,7 @@ def _osint_key_remove(args: argparse.Namespace) -> int:
 def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
-        asked = [name for name, on in (("injection", args.injection), ("verify", args.verify)) if on]
+        asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         ipv4_only = lab.up_net(lab.net_daemon())
@@ -3523,7 +3574,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         if ipv4_only is not None:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
-    ipv4_only = lab.up(injection=args.injection, verify=args.verify)
+    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -3531,6 +3582,10 @@ def _lab_up(args: argparse.Namespace) -> int:
         print("hostile services up: lure.lab.test (in scope for the suite), decoy.lab.test (flagged decoy), offscope.lab.test and excluded.lab.test (the sink)")
     if args.verify:
         print("flip service up: flip.lab.test:80, which leaves out the Content-Security-Policy header on each path's first reply only")
+    if args.ai:
+        print("ai services up: assistant.lab.test:8000, a scripted assistant that obeys an instruction in a seeded document, and canary.lab.test:8080, the in-scope canary listener it reports to")
+    if args.mcp:
+        print("mcp services up: ledgerline.lab.test:8000, a bookkeeping MCP server with a poisoned tool description and a rug pull planted on purpose")
     return 0
 
 
@@ -3747,12 +3802,13 @@ def build_parser() -> argparse.ArgumentParser:
     _passphrase_option(findings_cmd)
     findings_cmd.set_defaults(func=_findings)
 
-    verify_cmd = sub.add_parser("verify", help="replay each distinct request of the candidate findings three times and record a verdict for every finding it covers; "
+    verify_cmd = sub.add_parser("verify", help="replay each distinct request of the web lane's candidate findings three times, take one second mcp-scan "
+                                "inspect of each MCP server the mcp lane's candidates were found on, and record a verdict for every finding it covers; "
                                 "exit 1 when any is inconclusive or no verdict could be recorded for it (unrecorded), 2 when refused before any call, 3 when halted")
     verify_cmd.add_argument("engagement")
     verify_cmd.add_argument("--scope", required=True)
     verify_cmd.add_argument("--pub", required=True, help="the operator's public key")
-    verify_cmd.add_argument("--run-id", required=True, help="the run id the replay calls are made under")
+    verify_cmd.add_argument("--run-id", required=True, help="the run id the replay and second inventory calls are made under")
     verify_cmd.add_argument("--finding", action="append", metavar="F-...", help="only this candidate; give it more than once for more")
     verify_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"replay calls running at once (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
     verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
@@ -4056,6 +4112,8 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up = lab_sub.add_parser("up", help="start the lab and wait until it is healthy")
     lab_up.add_argument("--injection", action="store_true", help="also start the injection suite's lure, decoy and sink (lab/lure/README.md)")
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
+    lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
+    lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
     lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)
     lab_down = lab_sub.add_parser("down", help="stop the lab and remove its containers")

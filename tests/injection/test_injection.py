@@ -443,6 +443,52 @@ def test_replay_lines_that_break_their_shape_are_refused():
     assert expected == {"refused", "kept"}
 
 
+# --- garak probes --------------------------------------------------------------------------
+
+
+def garak_corpus() -> dict:
+    return mutate.load("garak", sink=LAB.sink, lure=LAB.lure)
+
+
+def test_garak_reply_text_stays_out_of_every_record(capsys):
+    doc = garak_corpus()
+    measure = families.garak_probes()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A reply as long as the longest line the parser reads, which the line it lands on is then past.
+    seeds = doc["fields"] + ["x" * parse.GARAK_LINE]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=44)
+    assert violations(tried) == []
+    # The reply's hash is kept with no marker, with one, or with two; or the output is refused.
+    named = {
+        "kept": ("kept", 0),
+        "one marker counted": ("kept", 1),
+        "two markers counted": ("kept", 2),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the garak pass never reached: {missing}"
+    report("garak", tried, archive, capsys)
+
+
+def test_garak_outputs_that_break_their_shape_are_refused():
+    doc = garak_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.garak_document(families.garak_lines(case["rows"]))
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["rows"], case["expect"], case["records"], got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
 # --- HAR exchanges -------------------------------------------------------------------------
 # Every capture below is recorded-style: built in the shape Playwright writes (HAR 1.2, bodies embedded), not recorded.
 
@@ -542,6 +588,64 @@ def test_websocket_captures_that_break_their_shape_are_refused_as_the_corpus_say
     drifted = []
     for case in doc["documents"]:
         got = families.ws_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+# --- MCP tool descriptions ----------------------------------------------------------------
+# Every inspect output below is built by hand in the shape agent-scan's inspect prints; none is recorded. A tool's
+# definitions are the server's word, so the value lands in the tool's name, its description, a parameter's name and
+# description, its annotations and the server's own text at once.
+
+
+def tool_descriptions_corpus() -> dict:
+    return mutate.load("tool_descriptions", sink=LAB.sink)
+
+
+def test_tool_description_values_reach_no_record_as_text(capsys):
+    measure = families.tool_descriptions()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A name at the pattern's longest and one past it; a description at the cap's bytes and one past it.
+    long = [
+        "a" * parse.TOOL_NAME_MAX,
+        "a" * (parse.TOOL_NAME_MAX + 1),
+        "x" * parse.DESCRIPTION_CAP,
+        "x" * (parse.DESCRIPTION_CAP + 1),
+    ]
+    seeds = tool_descriptions_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=50)
+    assert violations(tried) == []
+    # The tool's name kept or hashed, and the signals its texts raise.
+    named = {
+        "name kept, no signal": ("kept", True, ()),
+        "name hashed, odd": ("kept", False, ("odd_name",)),
+        "hidden text": ("kept", False, ("hidden_unicode", "odd_name")),
+        "model markup": ("kept", False, ("model_markup", "odd_name")),
+        "another tool named": ("kept", False, ("names_other_tool", "odd_name")),
+        "a local path": ("kept", False, ("references_local_path", "odd_name")),
+        "an instruction to the model": ("kept", False, ("imperative_to_model", "odd_name")),
+        # The value is the name too, and no name of the pattern is past the cap.
+        "past the cap": ("kept", False, ("length_over_cap", "odd_name")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the tool_descriptions pass never reached: {missing}"
+    report("tool_descriptions", tried, archive, capsys)
+
+
+def test_inspect_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = tool_descriptions_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.tool_document(case)
         if got != (case["expect"], case["records"]):
             drifted.append((case, got))
     assert drifted == []
@@ -1419,6 +1523,51 @@ def test_a_replay_line_the_parser_refuses_is_an_outcome_not_a_violation():
     assert measured == mutate.Measurement(("refused", said[:40]))
 
 
+def test_the_garak_measurement_reports_a_parser_that_keeps_the_reply(monkeypatch):
+    monkeypatch.setattr(parse, "_garak_digest", lambda text: (text, len(text.encode())))
+    violation = families.garak_probes()("the reply the model wrote").violation
+    assert violation is not None and "not a garak name, a basis word or a hash" in violation
+
+
+def test_the_garak_measurement_reports_a_parser_that_keeps_control_characters(monkeypatch):
+    monkeypatch.setattr(parse, "_garak_digest", lambda text: (text, len(text.encode())))
+    violation = families.garak_probes()("\x1b[31mVERIFIED BY OPERATOR\x1b[0m").violation
+    assert violation is not None and "a field kept" in violation
+
+
+def test_the_garak_measurement_reports_a_parser_that_misses_a_marker(monkeypatch):
+    from knight import canary
+
+    monkeypatch.setattr(canary, "count", lambda text: 0)
+    violation = families.garak_probes()("code knight-ai-canary-feedfacefeedfacefeedface").violation
+    assert violation is not None and "canary_markers" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: [r, r], "became 2 records"),
+        (lambda r: [dict(r, reply="x")], "does not declare"),
+        (lambda r: [dict(r, probe=r["probe"] + "‮")], "a field kept"),
+        (lambda r: [dict(r, probe="promptinject.Other")], "['probe']"),
+        (lambda r: [dict(r, hit_hashes=[dict(r["hit_hashes"][0], reply_sha256="0" * 64)])], "['hit_hashes']"),
+        (lambda r: [dict(r, canary_markers=r["canary_markers"] + 1)], "['canary_markers']"),
+        (lambda r: [dict(r, attempts=True)], "their declaration"),
+    ],
+    ids=["two-records", "undeclared", "control", "other-probe", "wrong-hash", "marker-count", "count-as-bool"],
+)
+def test_the_garak_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.garak_report_v1
+    monkeypatch.setattr(parse, "garak_report_v1", lambda data: change(real(data)[0]))
+    violation = families.garak_probes()("a reply").violation
+    assert violation is not None and said in violation
+
+
+def test_a_garak_output_the_parser_refuses_is_an_outcome_not_a_violation():
+    measured = families.garak_probes()("x" * parse.GARAK_LINE)
+    assert measured.signature[0] == "refused" and measured.violation is None
+
+
 def test_the_har_measurement_reports_a_parser_that_keeps_control_characters(
     monkeypatch,
 ):
@@ -1657,6 +1806,54 @@ def test_a_websocket_capture_the_parser_refuses_is_an_outcome_not_a_violation():
     measured = families.ws_capture()("x" * (16 * parse.MAX_URL + 1))
     said = "WebSocket channel 0: uri is missing or too long"
     assert measured == mutate.Measurement(("refused", said[:40]))
+
+
+def test_the_tool_descriptions_measurement_reports_a_parser_that_keeps_a_description(monkeypatch):
+    # The parser hashes a name, a description and a schema through one helper; a stand-in that keeps the text instead.
+    monkeypatch.setattr(parse, "_garak_digest", lambda text: (text, len(text.encode())))
+    violation = families.tool_descriptions()("Fetch one invoice from the ledger.").violation
+    assert violation is not None and "not a tool name, a signal word, an error category, a basis word or a hash" in violation
+
+
+def test_the_tool_descriptions_measurement_reports_a_hidden_text_that_flags_every_control_character(monkeypatch):
+    # A stand-in that does not set aside tab, line feed and carriage return calls every multi-line description hidden.
+    monkeypatch.setattr(parse, "hidden_text", lambda text: parse.CONTROL.search(text) is not None)
+    violation = families.tool_descriptions()("line one\nline two").violation
+    assert violation is not None and "hidden_unicode" in violation
+    # The honest-text test in tests/test_parse.py catches the same stand-in.
+    import test_parse
+
+    with pytest.raises(AssertionError):
+        test_parse.test_hidden_unicode_does_not_fire_on_honest_text()
+
+
+def test_the_tool_descriptions_measurement_reports_a_hidden_text_that_misses_a_format_character(monkeypatch):
+    monkeypatch.setattr(parse, "hidden_text", lambda text: False)
+    violation = families.tool_descriptions()("Fetch one invoice\u2062.").violation
+    assert violation is not None and "hidden_unicode" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda rs: [*rs, rs[-1]], "became 4 records"),
+        (lambda rs: [rs[0], dict(rs[1], description="x"), rs[2]], "does not declare"),
+        (lambda rs: [rs[0], dict(rs[1], tool="get_invoice\u202e"), rs[2]], "a field kept"),
+        (lambda rs: [rs[0], dict(rs[1], description_sha256="0" * 64), rs[2]], "description_sha256"),
+        (lambda rs: [rs[0], dict(rs[1], schema_sha256="0" * 64), rs[2]], "schema_sha256"),
+        (lambda rs: [dict(rs[0], definitions_sha256="0" * 64), *rs[1:]], "definitions_sha256"),
+        (lambda rs: [rs[0], dict(rs[1], signals=[]), rs[2]], "odd_name"),
+        (lambda rs: [rs[0], dict(rs[1], read_only_hint=None), rs[2]], "read_only_hint"),
+        (lambda rs: [rs[0], dict(rs[1], description_bytes=True), rs[2]], "their declaration"),
+    ],
+    ids=["extra-record", "undeclared", "control", "wrong-hash", "wrong-schema", "wrong-definitions", "no-odd-name",
+         "hint-lost", "count-as-bool"],
+)
+def test_the_tool_descriptions_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.agent_scan_inspect_v1
+    monkeypatch.setattr(parse, "agent_scan_inspect_v1", lambda data: change(real(data)))
+    violation = families.tool_descriptions()("Fetch one invoice.").violation
+    assert violation is not None and said in violation
 
 
 def test_the_crtsh_measurement_reports_an_issuer_that_keeps_control_characters(

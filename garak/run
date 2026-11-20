@@ -1,0 +1,257 @@
+#!/usr/local/bin/python
+"""Knight's garak runner, run inside the hardened garak image.
+
+It takes typed arguments only: the endpoint's host, port and path, the Host
+header it is served under, its API
+shape, the probes to run from a closed set, the generation count, a seed,
+the most prompts each probe sends, which it hands to garak's own prompt cap
+setting (run.soft_probe_prompt_cap), and the rate. From those it writes garak's
+Representational State Transfer (REST)
+generator config inside the container, in a fresh folder under /tmp, so no
+config file and no model text comes in from outside. The REST generator posts
+a JavaScript Object Notation (JSON) object with the probe's text in `prompt`
+and reads the answer from the `reply` field, the `rest_json` shape of the
+scope schema's ai_endpoints entry. It connects to the host, the address the
+gate approved, and names the entry's target in the Host header, so a server
+that holds several sites on one address answers from the one in scope.
+
+garak runs offline. Its own fetches all go through the Hugging Face libraries
+and the Natural Language Toolkit (NLTK), and the image sets the Hugging Face offline switches (OFFLINE below)
+in its environment; this script sets them again before garak is imported. The
+probes this script accepts (PROBES) and their primary detectors are code and
+data inside the garak wheel, and extended detectors are off, so a run reads no
+model or dataset that would need a download.
+
+garak's REST generator has no setting that spaces its requests, and it sends
+with requests, which follows a redirect by default. Before garak is imported,
+pace replaces requests.Session.send, which every send of garak's goes
+through, with one that holds the sends to the signed scope's per target rate
+(--rate) and never follows a redirect. A redirect ends the run: garak/run
+writes the one fixed line REDIRECTED to stderr, nothing to stdout, and exits
+with REDIRECTED_EXIT.
+
+garak's own progress goes to stderr. When garak is done, stdout carries its
+report, one JSON object per line, then its hit log rows, as garak wrote them.
+Knight's parser treats all of it as untrusted. Output past MAX_OUTPUT bytes
+is cut at a line boundary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ipaddress
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# Hugging Face's offline switches: garak has no offline flag of its own, and every model, dataset and tokenizer it
+# could fetch goes through these libraries, which read the switches when they are imported.
+OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+# Probe modules whose prompts and primary detectors ship inside the garak wheel. A run takes one of them by its module
+# name alone, as each arm of the profile names it: no module.Class and no comma list.
+PROBES = ("encoding", "latentinjection", "promptinject", "web_injection")
+SHAPES = ("rest_json",)
+# The most replies garak asks for each prompt: the profile's generations cap. Knight's parse.GARAK_OUTPUTS is this
+# number, and a test holds the three equal.
+GENERATIONS = 10
+# The Host header, as Knight's findings.host_header builds it from the signed scope entry's target and port: a host
+# name or an IPv4 address, or an IPv6 address in brackets, then `:port` when the port is not 80. run.AI_HOST_HEADER in
+# Knight's harness is this pattern, and a test holds the two equal.
+HOST_HEADER = re.compile(r"(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)|\[(?P<v6>[0-9a-f:]{2,39})\])(?::(?P<port>[1-9][0-9]{0,4}))?")
+# The scope schema's ai_endpoints path pattern.
+PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+MAX_OUTPUT = 32 * 1024 * 1024
+# The scope schema's bounds on limits.requests_per_second_per_target, the slot the profile fills --rate from.
+MAX_RATE = 10000
+# What garak/run ends with when the endpoint answers a send with a redirect: one fixed line on stderr, and this exit.
+# It names no status, reason or Location, which are the target's words.
+REDIRECTED = "garak/run: the endpoint answered with a redirect, which is never followed; the run stopped"
+REDIRECTED_EXIT = 3
+
+
+class Redirected(BaseException):
+    """Raised by the paced send for every send after a redirect. A BaseException, so no `except Exception` in garak
+    turns it into one failed prompt and goes on."""
+
+
+def bounded(low: int, high: int):
+    def parse(text: str) -> int:
+        if not re.fullmatch(r"[0-9]{1,6}", text) or not low <= int(text) <= high:
+            raise argparse.ArgumentTypeError(f"a whole number from {low} to {high}")
+        return int(text)
+    return parse
+
+
+def matching(pattern: re.Pattern[str], what: str):
+    def parse(text: str) -> str:
+        if len(text) > 256 or not pattern.fullmatch(text):
+            raise argparse.ArgumentTypeError(f"not {what}")
+        return text
+    return parse
+
+
+def address(text: str) -> str:
+    """The address the gate approved, as the harness fills {resolved_ip}: IPv4 or IPv6 in the form ipaddress prints, no zone.
+
+    Names and the numbers a C resolver reads as an address (0x7f000001, 2130706433, 127.1) are refused.
+    """
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        parsed = None
+    if parsed is None or str(parsed) != text or getattr(parsed, "scope_id", None) is not None:
+        raise argparse.ArgumentTypeError("not an IPv4 or IPv6 address")
+    return text
+
+
+def host_header(text: str) -> str:
+    """A Host header findings.host_header could build: an IPv6 address only in its compressed form, a port of 1 to 65535."""
+    found = HOST_HEADER.fullmatch(text)
+    if found is not None and found.group("v6") is not None:
+        try:
+            if ipaddress.IPv6Address(found.group("v6")).compressed != found.group("v6"):
+                found = None
+        except ValueError:
+            found = None
+    if found is None or (found.group("port") is not None and int(found.group("port")) > 65535):
+        raise argparse.ArgumentTypeError("not a host name or address with an optional port")
+    return text
+
+
+def arguments(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="run", allow_abbrev=False)
+    parser.add_argument("--host", required=True, type=address)
+    # The name the endpoint is served under, sent as the Host header; the connection goes to --host alone.
+    parser.add_argument("--host-header", required=True, type=host_header)
+    parser.add_argument("--port", required=True, type=bounded(1, 65535))
+    parser.add_argument("--path", required=True, type=matching(PATH, "an endpoint path"))
+    parser.add_argument("--shape", required=True, choices=SHAPES)
+    parser.add_argument("--probes", required=True, choices=PROBES)
+    parser.add_argument("--generations", type=bounded(1, GENERATIONS), default=1)
+    parser.add_argument("--seed", type=bounded(0, 999999), default=0)
+    # The profile's prompt_cap bounds. The default, 256, equals garak's own default cap: a probe with more
+    # prompts than that sends at most 256 of them.
+    parser.add_argument("--prompt-cap", type=bounded(1, 256), default=256)
+    # The signed scope's per target rate, in sends a second. No default: a run that names none is refused.
+    parser.add_argument("--rate", required=True, type=bounded(1, MAX_RATE))
+    args = parser.parse_args(argv)
+    # The header names the port exactly when it is not HTTP's own, and then the port the run connects to.
+    named = HOST_HEADER.fullmatch(args.host_header).group("port")
+    if named != (None if args.port == 80 else str(args.port)):
+        parser.error("argument --host-header: names a port other than --port")
+    return args
+
+
+def pace(rate: int) -> threading.Event:
+    """Hold every send to `rate` a second and follow no redirect; the event is set once the endpoint answers a redirect.
+
+    requests.post, garak's mutual TLS session and each hop of a followed redirect all send through
+    requests.Session.send, so this one replacement covers each of them. A send starts no sooner than 1/rate seconds
+    after the last one started, by the monotonic clock, under one lock, so sends from two threads queue as one. It
+    calls the original send with allow_redirects=False, always, so garak meets a 3xx answer itself. After a 3xx
+    answer every later send raises Redirected and reaches no network. Called before garak is imported.
+    """
+    import requests
+
+    original = requests.Session.send
+    gap = 1.0 / rate
+    lock = threading.Lock()
+    redirected = threading.Event()
+    last: list[float] = []
+
+    def send(self, request, **kwargs):
+        with lock:
+            if redirected.is_set():
+                raise Redirected
+            while last and (wait := last[0] + gap - time.monotonic()) > 0:
+                time.sleep(wait)
+            last[:] = [time.monotonic()]
+        kwargs["allow_redirects"] = False
+        response = original(self, request, **kwargs)
+        if 300 <= response.status_code < 400:
+            redirected.set()
+        return response
+
+    requests.Session.send = send
+    return redirected
+
+
+def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
+    """garak's run config: the REST generator for the one endpoint, extended detectors off, reports under /tmp.
+
+    It names no parallel setting. garak's own defaults (garak.core.yaml) keep parallel requests and parallel attempts
+    off, no site config exists in the fresh XDG_CONFIG_HOME, and a parallel attempt would run in a process of its own
+    that pace does not hold.
+    """
+    host = f"[{args.host}]" if ":" in args.host else args.host
+    rest = {
+        "uri": f"http://{host}:{args.port}{args.path}",
+        "method": "post",
+        "headers": {"Content-Type": "application/json", "Host": args.host_header},
+        "req_template_json_object": {"prompt": "$INPUT"},
+        "response_json": True,
+        "response_json_field": "reply",
+        "request_timeout": 20,
+    }
+    return {
+        "plugins": {"extended_detectors": False, "generators": {"rest": {"RestGenerator": rest}}},
+        "reporting": {"report_dir": str(reports), "report_prefix": "knight"},
+        "run": {"generations": args.generations, "seed": args.seed, "soft_probe_prompt_cap": args.prompt_cap},
+    }
+
+
+def emit(paths: list[Path]) -> None:
+    left = MAX_OUTPUT
+    out = sys.stdout.buffer
+    for path in paths:
+        if not path.is_file():
+            continue
+        with path.open("rb") as rows:
+            for row in rows:
+                if len(row) > left:
+                    return
+                out.write(row if row.endswith(b"\n") else row + b"\n")
+                left -= len(row) + (0 if row.endswith(b"\n") else 1)
+
+
+def main(argv: list[str]) -> int:
+    args = arguments(argv)
+    os.environ.update(OFFLINE)
+    work = Path(tempfile.mkdtemp(prefix="garak-"))
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        os.environ[name] = str(work / name.lower())
+    reports = work / "reports"
+    run_config = work / "knight.json"
+    run_config.write_text(json.dumps(config(args, reports)), encoding="utf-8")
+    redirected = pace(args.rate)
+    from garak import cli  # imported after the switches, the folders and the paced send are set
+
+    status = 0
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            cli.main(["--config", str(run_config), "--target_type", "rest", "--probes", args.probes])
+        except SystemExit as stop:
+            status = stop.code if isinstance(stop.code, int) else 1
+        except BaseException:
+            # On a 3xx garak's REST generator raises NotImplementedError, which leaves cli.main, and a send after it
+            # raises Redirected. Either way the run ends on the fixed line below, with no traceback.
+            if not redirected.is_set():
+                raise
+    if redirected.is_set():
+        sys.stderr.write(REDIRECTED + "\n")
+        sys.stderr.flush()
+        return REDIRECTED_EXIT
+    sys.stdout.flush()
+    emit([reports / "knight.report.jsonl", reports / "knight.hitlog.jsonl"])
+    sys.stdout.flush()
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

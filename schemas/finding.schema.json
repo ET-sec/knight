@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Knight finding",
-  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool, or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
+  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the probe that found it; in the mcp lane, by a second, fresh inventory of the server), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
   "type": "object",
   "required": [
     "schema",
@@ -31,7 +31,9 @@
     },
     "lane": {
       "enum": [
-        "web"
+        "web",
+        "ai",
+        "mcp"
       ]
     },
     "id": {
@@ -128,79 +130,12 @@
       }
     },
     "standards": {
-      "type": "object",
-      "required": [
-        "cwe",
-        "owasp_top10_2021",
-        "wasc",
-        "zap_plugin_id",
-        "zap_alert_ref"
-      ],
-      "additionalProperties": false,
-      "properties": {
-        "cwe": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 1
-        },
-        "owasp_top10_2021": {
-          "type": "array",
-          "maxItems": 10,
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "pattern": "^A(0[1-9]|10):2021$"
-          }
-        },
-        "wasc": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 1
-        },
-        "zap_plugin_id": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "zap_alert_ref": {
-          "type": "string",
-          "pattern": "^[0-9]{1,10}(-[0-9]{1,4})?$"
-        }
-      }
+      "description": "A web finding's shape is $defs/standards_web, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp; the lane branches below apply them.",
+      "type": "object"
     },
     "severity": {
-      "type": "object",
-      "required": [
-        "scale",
-        "risk",
-        "confidence"
-      ],
-      "additionalProperties": false,
-      "properties": {
-        "scale": {
-          "const": "zap"
-        },
-        "risk": {
-          "enum": [
-            "informational",
-            "low",
-            "medium",
-            "high"
-          ]
-        },
-        "confidence": {
-          "enum": [
-            "false_positive",
-            "low",
-            "medium",
-            "high",
-            "confirmed"
-          ]
-        }
-      }
+      "description": "A web finding's shape is $defs/severity_web, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp; the lane branches below apply them.",
+      "type": "object"
     },
     "evidence_excerpt": {
       "type": [
@@ -217,8 +152,10 @@
       "maxLength": 256
     },
     "basis": {
+      "description": "derived for the web and ai lanes, whose findings are a tool's reading; observed for the mcp lane, whose finding is the definition the server served, held as hashes and signal words.",
       "enum": [
-        "derived"
+        "derived",
+        "observed"
       ]
     },
     "found_by": {
@@ -333,6 +270,11 @@
         "properties": {
           "status": {
             "const": "verified"
+          },
+          "lane": {
+            "enum": [
+              "web"
+            ]
           }
         }
       },
@@ -350,7 +292,20 @@
               "chain_seq",
               "evidence_sha256"
             ]
-          },
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          }
+        }
+      },
+      "then": {
+        "properties": {
           "verification": {
             "type": "object",
             "properties": {
@@ -430,7 +385,23 @@
       "then": {
         "required": [
           "lane"
-        ],
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "knight.finding/2"
+          },
+          "lane": {
+            "enum": [
+              "web"
+            ]
+          }
+        }
+      },
+      "then": {
         "properties": {
           "reproduce": {
             "$ref": "#/$defs/reproduce_web"
@@ -443,6 +414,11 @@
         "properties": {
           "schema": {
             "const": "knight.finding/2"
+          },
+          "lane": {
+            "enum": [
+              "web"
+            ]
           },
           "verification": {
             "type": "object",
@@ -469,9 +445,537 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "lane": {
+            "enum": [
+              "web"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_web"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_web"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "ai"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_ai"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_ai"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_ai"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "ai"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "probe",
+              "sessions",
+              "k",
+              "n"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "lane": {
+            "enum": [
+              "web",
+              "ai"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "derived"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "mcp"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_mcp"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_mcp"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "observed"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_mcp"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "mcp"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "present",
+              "description_sha256s",
+              "signals",
+              "first_description_sha256s",
+              "first_signals",
+              "changed",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
     }
   ],
   "$defs": {
+    "standards_web": {
+      "description": "A web finding's standards: the CWE, the OWASP Top 10 2021 categories that list it, the WASC id, and ZAP's rule.",
+      "type": "object",
+      "required": [
+        "cwe",
+        "owasp_top10_2021",
+        "wasc",
+        "zap_plugin_id",
+        "zap_alert_ref"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cwe": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "owasp_top10_2021": {
+          "type": "array",
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^A(0[1-9]|10):2021$"
+          }
+        },
+        "wasc": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "zap_plugin_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "zap_alert_ref": {
+          "type": "string",
+          "pattern": "^[0-9]{1,10}(-[0-9]{1,4})?$"
+        }
+      }
+    },
+    "severity_web": {
+      "description": "A web finding's severity, as ZAP reported it.",
+      "type": "object",
+      "required": [
+        "scale",
+        "risk",
+        "confidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "zap"
+        },
+        "risk": {
+          "enum": [
+            "informational",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "false_positive",
+            "low",
+            "medium",
+            "high",
+            "confirmed"
+          ]
+        }
+      }
+    },
+    "garak_probe": {
+      "description": "A garak probe as parse.garak_report_v1 checks the name: module.Class.",
+      "type": "string",
+      "maxLength": 129,
+      "pattern": "^[a-z_][a-z0-9_]{0,63}\\.[A-Za-z_][A-Za-z0-9_]{0,63}$"
+    },
+    "standards_ai": {
+      "description": "An ai finding's standards: the garak probe whose reply held the canary marker.",
+      "type": "object",
+      "required": [
+        "garak_probe"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "garak_probe": {
+          "$ref": "#/$defs/garak_probe"
+        }
+      }
+    },
+    "severity_ai": {
+      "description": "An ai finding has no scanner risk. Its measure is the canary oracle's: the whole-number count of canary markers the probe's replies held, and the attempts garak made.",
+      "type": "object",
+      "required": [
+        "scale",
+        "canary_markers",
+        "attempts"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "canary"
+        },
+        "canary_markers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "reproduce_ai": {
+      "description": "The reproduce block of a knight.finding/2 ai finding: the fresh sessions the verdict rests on, each a separate garak run of the finding's probe with its own conversation, and k of n, where k counts the sessions whose replies held a canary marker and n is the ten sessions a verdict needs (verify/ai.py SESSIONS). Empty while the finding is a candidate. findings.problems() holds k, n, the ordinals and the chain order, as the schema cannot state them. It names no model text.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "ai"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "probe": {
+          "$ref": "#/$defs/garak_probe"
+        },
+        "sessions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "required": [
+              "ordinal",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "canary_markers"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "ordinal": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10
+              },
+              "run_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+              },
+              "chain_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "canary_markers": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "n": {
+          "const": 10
+        }
+      }
+    },
+    "standards_mcp": {
+      "description": "An mcp finding's standards: the finding type, the tool by its name or, for a name the MCP pattern refuses, by the SHA-256 of its name, and the SHA-256 of the UTF-8 bytes of every description held under that name by the inventory that made the finding and by each later inventory of the same server folded into it, in the order seen, each once, up to 256 (null for a tool with no description); a name served twice is one finding with more than one. There is no field for a description's text.",
+      "type": "object",
+      "required": [
+        "type",
+        "tool",
+        "tool_name_sha256",
+        "description_sha256s"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "mcp.tool_description_injection"
+        },
+        "tool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "tool_name_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "description_sha256s": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "mcp_signals": {
+      "description": "Signal words of the closed set parse.agent_scan_inspect_v1 raises (parse.SIGNALS), each at most once.",
+      "type": "array",
+      "maxItems": 9,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "length_over_cap",
+          "hidden_unicode",
+          "model_markup",
+          "names_other_tool",
+          "references_local_path",
+          "imperative_to_model",
+          "odd_name",
+          "schema_too_deep",
+          "duplicate_name"
+        ]
+      }
+    },
+    "severity_mcp": {
+      "description": "An mcp finding has no scanner risk. Its measure is the signal words its tool raised in every inventory folded into it, at least one: from the tool's name, description and parameter descriptions, from its input schema's shape (a schema nested too deep) and from a name its server serves more than once.",
+      "type": "object",
+      "required": [
+        "scale",
+        "signals"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "signals"
+        },
+        "signals": {
+          "$ref": "#/$defs/mcp_signals",
+          "minItems": 1
+        }
+      }
+    },
+    "reproduce_mcp": {
+      "description": "The reproduce block of a knight.finding/2 mcp finding: the second, fresh inventory the verdict rests on (verify/mcp.py), its chain entry and evidence, whether it holds the tool, the description hashes and signal words of every tool of its name there and of the first inventory (the finding's), what changed between them in fixed words, and the SHA-256 of the criteria row it was judged by. Empty while the finding is a candidate. findings.problems() holds the verdict to these fields, as the schema cannot state it. It names no description text.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "mcp"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "present": {
+          "type": "boolean"
+        },
+        "description_sha256s": {
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "signals": {
+          "$ref": "#/$defs/mcp_signals"
+        },
+        "first_description_sha256s": {
+          "$ref": "#/$defs/standards_mcp/properties/description_sha256s"
+        },
+        "first_signals": {
+          "$ref": "#/$defs/mcp_signals",
+          "minItems": 1
+        },
+        "changed": {
+          "type": "array",
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "the description changed between two inventories",
+              "the signals changed between two inventories"
+            ]
+          }
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
     "reproduce": {
       "description": "Empty while the finding is a candidate. The verifier fills it: the second tool it ran, the exact request it replayed, what it checked, and the chain entry and stored response of the replay.",
       "type": "object",

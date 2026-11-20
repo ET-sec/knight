@@ -1,5 +1,6 @@
 """Attaching tools: generic profiles, images built from this repository, the catalog's origin fields, the crawl parser and Scrapling end to end."""
 
+import hashlib
 import io
 import json
 import os
@@ -22,6 +23,7 @@ from knight import binding, cli, daemons, images, parse, profile, run, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
+from test_run import SCAN, UNBUILT, UNBUILT_LONG, UNBUILT_TEXT, LibraryFault, _claims, _unbuilt_catalog, unbuilt_entry
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -430,7 +432,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the six Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the ten Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -447,10 +449,10 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The six Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The ten Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
-# The images whose cleanup compiles the standard library first (the lab's two do not).
-COMPILED = {"broker", "crawler", "osint", "replay"}
+# The images whose cleanup compiles the standard library first (the lab's four do not).
+COMPILED = {"agent-scan", "broker", "crawler", "garak", "osint", "replay"}
 
 
 def probed(tag: str) -> dict:
@@ -461,16 +463,18 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the six Python images, built as it is built for real: the crawler as the debut install's
-    image (images.ensure), Knight's own three by images.ready, and the lab's two by the lab's compose file, as the lab
-    job builds them (Q-B), under compose's own tags."""
-    if name == "crawler":
-        return images.ensure("crawler", daemon=daemons.lanes())
+    """The tag of one of the ten Python images, built as it is built for real: the crawler, garak and Snyk Agent Scan
+    as the debut install's images (images.ensure), Knight's own three by images.ready, and the lab's four by the lab's
+    compose file, as the lab job builds them (Q-B), under compose's own tags."""
+    if name in ("agent-scan", "crawler", "garak"):
+        return images.ensure(name, daemon=daemons.lanes())
     if name in ("broker", "osint", "replay"):
         return images.ready(name, daemon=daemons.lanes())
     from knight import lab
-    service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash"))
+    service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),
+                    "lab/assistant": ("canary", "knight-lab-assistant:local"),
+                    "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 
@@ -483,6 +487,33 @@ def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_whe
     assert {k: found[k] for k in CLEAN} == CLEAN, (name, found)
     # Both ways, so the lab's two (no compileall, PYTHONDONTWRITEBYTECODE=1) show the probe can say False.
     assert found["compiled"] is (name in COMPILED), (name, found["compiled"])
+
+
+# Read in the built Snyk Agent Scan image by its own Python, as root and with -I and -B: the SHA-256 of each file the
+# image imports in place of the installed one, at the site-packages folder sysconfig names, and of its copy in
+# /opt/knight/patch. The files are opened and read, never imported, so no package code runs.
+PATCHED = (
+    "import hashlib, json, sysconfig\n"
+    "pure = sysconfig.get_path('purelib')\n"
+    "files = {'agent_scan/mcp_client.py': 'mcp_client.py', 'mcp/client/stdio/__init__.py': 'stdio_stub.py'}\n"
+    "print(json.dumps({rel: [hashlib.sha256(open(path, 'rb').read()).hexdigest() for path in (pure + '/' + rel,"
+    " '/opt/knight/patch/' + src)] for rel, src in files.items()}))\n"
+)
+
+
+@live
+def test_the_built_agent_scan_image_imports_the_committed_client_and_stub_byte_for_byte():
+    # A patched file that landed in a folder the interpreter does not read would leave the upstream file in
+    # place and build green. Each file at the path the image imports from must be the committed file's bytes.
+    tag = images.ensure("agent-scan", daemon=daemons.lanes())
+    out = livelab.docker("run", "--rm", "--network", "none", "--user", "0:0", "--entrypoint", "/usr/local/bin/python", tag,
+                         "-I", "-B", "-c", PATCHED)
+    assert out.returncode == 0, out.stderr[-1500:]
+    found = json.loads(out.stdout.strip().splitlines()[-1])
+    folder = ROOT / "agent-scan"
+    for rel, src in (("agent_scan/mcp_client.py", "mcp_client.py"), ("mcp/client/stdio/__init__.py", "stdio_stub.py")):
+        committed = hashlib.sha256((folder / src).read_bytes()).hexdigest()
+        assert found[rel] == [committed, committed], (rel, found[rel], committed)
 
 
 def built(folder: Path, tmp_path: Path, drop: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
@@ -663,3 +694,513 @@ def test_cached_bytecode_or_a_dockerignore_in_a_build_folder_is_refused(tmp_path
     (tmp_path / "box" / ".dockerignore").write_text("*\n")
     with pytest.raises(images.ImageError, match="holds .dockerignore"):
         images.tag("box", tmp_path)
+
+
+# M5 PR1 1.4: with its grandfathered key off and its fixed-probes profile in, garak is listed as runnable.
+def test_tools_list_shows_garak_running_as_its_fixed_probes_profile(capsys):
+    assert "garak" not in tools.grandfathered()
+    assert cli.main(["tools", "list", "--json"]) == 0
+    rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["garak"]["runnable"] == ["ai/garak/fixed-probes"] and rows["garak"]["builds"] == ["garak"]
+
+
+# M5 PR4 4.4: with its grandfathered key off and its inspect profile in, mcp-scan is listed as runnable, built from
+# agent-scan/, and the advisor menu offers it with its port and its one mode. Failed before: mcp-scan was grandfathered,
+# so tools list named no runnable profile for it and the menu left it out.
+def test_tools_list_and_the_advisor_menu_offer_mcp_scan_as_its_inspect_profile(capsys):
+    from knight import advisor
+
+    assert "mcp-scan" not in tools.grandfathered()
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("mcp-scan "))
+    assert "runs as: mcp/mcp-scan/inspect" in lines[at + 1]
+    assert cli.main(["tools", "list", "--json"]) == 0
+    rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["mcp-scan"]["runnable"] == ["mcp/mcp-scan/inspect"] and rows["mcp-scan"]["builds"] == ["agent-scan"]
+    assert rows["mcp-scan"]["grandfathered"] is None
+    # The port has no default, so the hash waits for a call that names one.
+    assert list(rows["mcp-scan"]["exec_sha256"]) == ["mcp/mcp-scan/inspect"]
+    (item,) = [m for m in advisor.menu() if m["tool"] == "mcp-scan"]
+    assert (item["lane"], item["profile"], item["class"]) == ("mcp", "inspect", "scan")
+    assert set(item["inputs"]) == {"port", "port_profile"} and item["inputs"]["port_profile"]["values"] == ["inspect"]
+
+
+# tools.parse_catalog read catalog/tools.yaml with yaml.safe_load,
+# which follows YAML 1.1 and takes yes, no, on and off in any case as booleans, while OPA reads the same bytes for the
+# gate with only true and false, in lower, title or upper case, as booleans. Spelled `endpoint_bound: yes`, garak's key
+# read true to binding.projection, so exec_sha256 kept its value, and as the text "yes" to the gate, which then stopped
+# holding garak's ai call to an endpoint the signed scope lists. The tests below failed before the strict reader: the
+# YAML 1.1 spellings read as booleans, keys included, and tools.CatalogReader and tools.CatalogError did not exist.
+GATE_TRUE, GATE_FALSE = ("true", "True", "TRUE"), ("false", "False", "FALSE")
+YAML_1_1_ONLY = ("yes", "Yes", "YES", "no", "No", "NO", "on", "On", "ON", "off", "Off", "OFF")
+ENDPOINT_BOUND_REFUSAL = ("catalog: garak endpoint_bound must be true or false, in lower, title or upper case; the gate "
+                          "binds the endpoint rule only to the boolean true, so Knight judges no call against this catalog")
+
+
+def _catalog_bytes(tools_text: str) -> bytes:
+    return ("catalog:\n  tools:\n" + tools_text).encode("utf-8")
+
+
+def _respelled(spelling: str) -> bytes:
+    raw = tools.catalog_path().read_bytes()
+    assert raw.count(b"      endpoint_bound: true\n") == 1
+    return raw.replace(b"      endpoint_bound: true\n", f"      endpoint_bound: {spelling}\n".encode("utf-8"))
+
+
+def test_the_catalog_reader_takes_only_the_gates_booleans_as_values_and_as_keys():
+    spellings = GATE_TRUE + GATE_FALSE + YAML_1_1_ONLY
+    values = "".join(f"      v{i}: {s}\n" for i, s in enumerate(spellings))
+    keys = "".join(f"      {s}: k{i}\n" for i, s in enumerate(YAML_1_1_ONLY))
+    raw = _catalog_bytes("    probe:\n" + values + "    keyed:\n" + keys)
+    read = tools.parse_catalog(raw)
+    assert [read["probe"][f"v{i}"] for i in range(len(spellings))] == [True] * 3 + [False] * 3 + list(YAML_1_1_ONLY)
+    # A mapping key goes through the same resolver as a value, so each spelling stays a text key of its own, as OPA
+    # keeps it; yaml.safe_load folds the twelve into the two keys True and False, each replacing the one before.
+    assert read["keyed"] == {s: f"k{i}" for i, s in enumerate(YAML_1_1_ONLY)}
+    assert set(yaml.safe_load(raw.decode("utf-8"))["catalog"]["tools"]["keyed"]) == {True, False}
+
+
+def test_the_real_catalog_reads_the_same_with_yaml_safe_load_and_the_strict_reader():
+    # The change of reader moves nothing the catalog holds today; repr tells True from 1 where == would not.
+    raw = tools.catalog_path().read_bytes()
+    old, new = yaml.safe_load(raw.decode("utf-8"))["catalog"]["tools"], tools.parse_catalog(raw)
+    assert new == old and repr(new) == repr(old)
+    assert new["garak"]["endpoint_bound"] is True
+
+
+@pytest.mark.parametrize("spelling", ["yes", "on", "Yes", "On", "no", "off", "1", "0", "null", '"true"', "[true]"])
+def test_an_endpoint_bound_other_than_a_boolean_is_refused_at_load_naming_the_tool(spelling):
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_respelled(spelling))
+    assert str(caught.value) == ENDPOINT_BOUND_REFUSAL
+    # A TypeError, so every reader of the catalog that already refuses a catalog of the wrong shape (binding._entry,
+    # profile._osint_port) refuses this one too.
+    assert isinstance(caught.value, TypeError)
+
+
+@pytest.mark.parametrize("spelling", GATE_TRUE + GATE_FALSE)
+def test_an_endpoint_bound_written_as_a_boolean_the_gate_reads_loads(spelling):
+    assert tools.parse_catalog(_respelled(spelling))["garak"]["endpoint_bound"] is (spelling.lower() == "true")
+
+
+def test_the_strict_reader_agrees_with_the_one_scripts_check_repo_holds():
+    # check_repo.py keeps its own copy: importing knight.tools would load the harness's dependencies, which the
+    # repo-checks job does not install. The two tables of implicit resolvers must be the same, and so must what each
+    # reads from every spelling either could take apart.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_reader", ROOT / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def table(loader):
+        return {first: [(tag, rx.pattern, rx.flags) for tag, rx in found] for first, found in loader.yaml_implicit_resolvers.items()}
+
+    assert issubclass(tools.CatalogReader, yaml.SafeLoader) and issubclass(mod._GateReader, yaml.SafeLoader)
+    assert table(tools.CatalogReader) == table(mod._GateReader) != table(yaml.SafeLoader)
+    spellings = GATE_TRUE + GATE_FALSE + YAML_1_1_ONLY
+    # Each spelling in a mapping of its own, since the strict reader refuses a key written twice in one mapping, and
+    # only the spellings both read as text as a key, since both refuse a key that is not text.
+    text = "".join(f"m{i}:\n  v: {s}\n" + (f"  {s}: k\n" if s in YAML_1_1_ONLY else "") for i, s in enumerate(spellings))
+    assert repr(tools.CatalogReader(text).get_single_data()) == repr(mod._GateReader(text).get_single_data())
+    # Both refuse a key their mapping already holds.
+    twice = "m:\n  \"a\": one\n  a: two\n"
+    with pytest.raises(tools.CatalogError):
+        tools.CatalogReader(twice).get_single_data()
+    with pytest.raises(mod._KeyRepeated):
+        mod._GateReader(twice).get_single_data()
+    # Both refuse a boolean the gate reads as a key, as they refuse any key that is not text.
+    for spelling in GATE_TRUE + GATE_FALSE:
+        with pytest.raises(tools.CatalogError):
+            tools.CatalogReader(f"m:\n  {spelling}: k\n").get_single_data()
+        with pytest.raises(mod._KeyNotText):
+            mod._GateReader(f"m:\n  {spelling}: k\n").get_single_data()
+
+
+# PyYAML and OPA combine a YAML merge key (<<) differently. Two merge keys in one
+# mapping, `<<: {endpoint_bound: false}` then `<<: {endpoint_bound: true}`, read true to the strict reader, which keeps
+# the last merged value, and false to OPA 1.22.0, which keeps the first, so binding.projection still held the key and
+# exec_sha256 its golden row while the gate dropped the endpoint rule. The strict reader now refuses a merge key, and a
+# key written twice in one mapping, naming the line. Failed before: each catalog below loaded, garak's key read True.
+MERGES = {
+    "two merge keys": "      <<: {endpoint_bound: false}\n      <<: {endpoint_bound: true}\n",
+    "one merge key over a list": "      <<: [{endpoint_bound: false}, {endpoint_bound: true}]\n",
+}
+
+
+def _garak_line(raw: bytes) -> int:
+    lines = raw.decode("utf-8").splitlines(keepends=True)
+    assert lines.count("      endpoint_bound: true\n") == 1
+    return lines.index("      endpoint_bound: true\n") + 1
+
+
+def merge_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes a YAML merge key (<<); the gate and the harness combine merged mappings "
+            "differently, so Knight judges no call against this catalog")
+
+
+def repeat_refusal(line: int) -> str:
+    return (f"catalog: line {line} repeats a key its mapping already holds; the gate and the harness need not keep the "
+            "same one of the two, so Knight judges no call against this catalog")
+
+
+@pytest.mark.parametrize("merged", MERGES.values(), ids=MERGES.keys())
+def test_a_merge_key_in_the_catalog_is_refused_at_load_naming_its_line(merged):
+    raw = tools.catalog_path().read_bytes()
+    line = _garak_line(raw)
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(raw.replace(b"      endpoint_bound: true\n", merged.encode("utf-8")))
+    assert str(caught.value) == merge_refusal(line)
+    assert isinstance(caught.value, TypeError)
+
+
+def test_a_key_written_twice_in_one_mapping_is_refused_at_load_naming_its_second_line():
+    raw = tools.catalog_path().read_bytes()
+    line = _garak_line(raw)
+    twice = raw.replace(b"      endpoint_bound: true\n", b"      endpoint_bound: false\n      endpoint_bound: true\n")
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(twice)
+    assert str(caught.value) == repeat_refusal(line + 1)
+    # A quoted key and a plain one with the same text are one key to both readers, so the second is a repeat.
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes("    probe:\n      \"a\": one\n      a: two\n"))
+    assert str(caught.value) == repeat_refusal(5)
+
+
+# An error the YAML library raised while building the catalog left tools.parse_catalog as itself, a ValueError or an
+# IndexError for the values below, which no reader of the catalog refused as a catalog, and whose message can quote
+# the value. Now any error of the one library call, the two index steps on its result included, is a CatalogError in
+# fixed words with the original as its cause. Failed before: each raised the library's own error (or KeyError and
+# TypeError for the index steps), never a CatalogError. The values are test_run.UNBUILT, plain scalars with no tag,
+# since a written tag is now refused before any value is built (the tag tests below).
+NOT_READ = ("catalog: catalog/tools.yaml cannot be read as YAML into a catalog of tools, so Knight judges no call "
+            "against this catalog")
+
+
+def _unbuilt(value: str) -> bytes:
+    raw = tools.catalog_path().read_bytes()
+    assert raw.count(b"    garak:\n") == 1
+    return raw.replace(b"    garak:\n", (unbuilt_entry(value) + "    garak:\n").encode("utf-8"))
+
+
+@pytest.mark.parametrize("value", UNBUILT)
+def test_a_value_the_yaml_library_cannot_build_is_a_catalog_error_in_fixed_words(value):
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_unbuilt(UNBUILT[value]))
+    assert str(caught.value) == NOT_READ == tools.CATALOG_NOT_READ
+    # The library's own error is kept as the cause, and it is one no reader refused as a catalog before.
+    assert isinstance(caught.value.__cause__, RecursionError if value == "deep nesting" else ValueError)
+    assert not isinstance(caught.value.__cause__, run.CATALOG_UNREAD)
+
+
+@pytest.mark.parametrize("raw", [b"", b"other: 1\n", b"catalog: 1\n", b"catalog:\n  other: 1\n"], ids=["empty", "no catalog", "catalog not a mapping", "no tools"])
+def test_a_document_that_holds_no_catalog_of_tools_is_a_catalog_error_in_fixed_words(raw):
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(raw)
+    assert str(caught.value) == NOT_READ
+    assert isinstance(caught.value.__cause__, KeyError | TypeError)
+
+
+# The one catch is wide on purpose: a stand-in for the library call that raises an error of a type outside ValueError,
+# LookupError and RecursionError, and outside run.CATALOG_UNREAD, is refused the same way, the stand-in's own error
+# kept as the cause and none of its text in the message. A catch narrowed to a list of types fails here.
+def test_any_error_of_the_yaml_library_call_is_a_catalog_error_with_its_cause_kept(monkeypatch):
+    fault = LibraryFault(f"evil\x1b[31m{UNBUILT_LONG}")
+    assert not isinstance(fault, (ValueError, LookupError, RecursionError, *run.CATALOG_UNREAD))
+    disposed: list[bool] = []
+    real_dispose = tools.CatalogReader.dispose
+
+    def faulty(self):
+        raise fault
+
+    monkeypatch.setattr(tools.CatalogReader, "get_single_data", faulty)
+    monkeypatch.setattr(tools.CatalogReader, "dispose", lambda self: disposed.append(True) or real_dispose(self))
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(tools.catalog_path().read_bytes())
+    assert str(caught.value) == NOT_READ and caught.value.__cause__ is fault
+    assert [s for s in UNBUILT_TEXT if s in str(caught.value)] == []
+    assert disposed == [True]
+
+
+# The CatalogError the strict reader raises itself, naming a line, goes out as it was raised, not in the wide catch's words.
+def test_the_strict_readers_own_refusal_keeps_its_words_through_the_wide_catch():
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes("    probe:\n      \"a\": one\n      a: two\n"))
+    assert str(caught.value) == repeat_refusal(5) and caught.value.__cause__ is None
+
+
+#  A node written with an explicit tag skips the resolver CatalogReader
+# shares with the gate's reading: `!!str x` and `!!seq [x]` loaded, a tag such as !custom reached the wide catch's
+# words with no line, and !!int on text did too. A mapping key that YAML reads as other than text (1, true, ~, 1.5, a
+# date, a list) loaded as that type, while OPA, which loads the catalog for the gate, reads every key as text, so
+# `{1: intrusive, "1": passive}` held two keys to Python and one to the gate. Now each is a CatalogError naming the line
+# and no text of the file. Failed before: every catalog below loaded, or was refused in the wide catch's words alone.
+def tag_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes an explicit YAML tag; the gate and the harness need not read a tagged node "
+            "alike, so Knight judges no call against this catalog")
+
+
+def key_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes a mapping key YAML reads as other than text; the gate reads every key as "
+            "text, so the gate and the harness need not hold the same keys, and Knight judges no call against this "
+            "catalog")
+
+
+TAGGED = {
+    "an int tag on text": f'!!int "evil\\x1b[31m{UNBUILT_LONG}"',
+    "a float tag on text": f'!!float "evil\\x1b[31m{UNBUILT_LONG}"',
+    "an int tag on empty text": '!!int ""',
+    "a str tag": f'!!str "evil\\x1b[31m{UNBUILT_LONG}"',
+    "a local tag": f'!custom "evil\\x1b[31m{UNBUILT_LONG}"',
+    "the non-specific tag": f'! "evil\\x1b[31m{UNBUILT_LONG}"',
+    "a sequence tag": f'!!seq ["evil\\x1b[31m{UNBUILT_LONG}"]',
+    "a mapping tag": f'!!map {{"evil\\x1b[31m{UNBUILT_LONG}": x}}',
+    "a local tag on a block mapping": f'!custom\n        "evil\\x1b[31m{UNBUILT_LONG}": x',
+}
+
+
+def _garak_entry_line(raw: bytes) -> int:
+    """The line of last_reviewed in the entry _unbuilt writes before garak."""
+    return raw.decode("utf-8").splitlines(keepends=True).index("    garak:\n") + 2
+
+
+def _says_nothing_planted(error: BaseException) -> None:
+    said = str(error)
+    assert [s for s in UNBUILT_TEXT + ("custom", "!!", "tag:yaml.org") if s in said] == []
+    assert error.__cause__ is None and isinstance(error, TypeError)
+
+
+@pytest.mark.parametrize("value", TAGGED.values(), ids=TAGGED.keys())
+def test_a_tagged_node_is_refused_at_load_naming_its_line_and_no_text(value):
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_unbuilt(value))
+    assert str(caught.value) == tag_refusal(_garak_entry_line(tools.catalog_path().read_bytes()))
+    _says_nothing_planted(caught.value)
+
+
+def test_a_tagged_key_is_refused_at_load_naming_its_line():
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes("    probe:\n      notes: x\n      !!str evil: x\n"))
+    assert str(caught.value) == tag_refusal(5)
+    _says_nothing_planted(caught.value)
+
+
+@pytest.mark.parametrize("key", ["1", "0x1", "true", "False", "~", "null", "1.5", ".inf", "2026-11-12", "[evil]", "{evil: x}"])
+def test_a_key_that_is_not_text_is_refused_at_load_naming_its_line(key):
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes(f"    probe:\n      notes: x\n      {key}: evil\n"))
+    assert str(caught.value) == key_refusal(5)
+    _says_nothing_planted(caught.value)
+
+
+# Python holds 1 and "1" as two keys and the gate as one, in either order, so both readers refuse the mapping.
+@pytest.mark.parametrize("profiles", ['{1: intrusive, "1": passive}', '{"1": passive, 1: intrusive}'])
+def test_an_int_key_beside_its_text_is_refused_by_both_readers(profiles):
+    import importlib.util
+
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes(f"    probe:\n      profiles: {profiles}\n"))
+    assert str(caught.value) == key_refusal(4)
+    spec = importlib.util.spec_from_file_location("check_repo_reader", ROOT / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with pytest.raises(mod._KeyNotText) as refused:
+        mod._GateReader(f"catalog:\n  tools:\n    probe:\n      profiles: {profiles}\n").get_single_data()
+    assert refused.value.args == (4,)
+
+
+# Issue 217, the blocking mutation on 03f8151e: CatalogReader.construct_mapping's default `deep=False` survived a
+# change to True. PyYAML's safe loader builds a mapping without `deep` and so with that default: False builds the
+# document one level at a time, and True builds each value whole before the next key's. Of two refused keys, then,
+# the one fewer levels down is named first, even when it comes later in the file, as scripts/check_repo.py's reader
+# names it.
+def test_of_two_refused_keys_the_one_fewer_levels_down_is_named_by_both_readers():
+    text = "    probe:\n      deeper:\n        1: evil\n    other:\n      2: evil\n"
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes(text))
+    assert str(caught.value) == key_refusal(7)
+    mod = _check_repo_reader()
+    with pytest.raises(mod._KeyNotText) as refused:
+        mod._GateReader(_catalog_bytes(text).decode("utf-8")).get_single_data()
+    assert refused.value.args == (7,)
+
+
+# OPA does not keep a plain key as written. It reads the key as YAML resolves it and
+# then writes that value as text, so 1e3 and 1E3 are each the key "1000" to the gate, 1e-3 is "0.001", 1.5e2
+# is "150", 0o17 is "15" and 08 is "8" (opa-1.22.0, read on a scratch data file), while PyYAML's YAML 1.1 resolver
+# keeps each as the text written. `{"1000": exploit, 1e3: recon}` held two profiles to tools.parse_catalog and one,
+# recon, to the gate. Both readers now refuse a plain key that is not a name (a letter or _, then letters, digits, _
+# and -), naming the line, so any other key is quoted, and a quoted key is text to both. Failed before: every catalog
+# below loaded, and check_repo.py had no _KeyNotName.
+PLAIN_KEYS_NOT_NAMES = ("1e3", "1E3", "1e-3", "1.5e2", "0o17", "08", "a.b")
+FORMATTED_TWINS = {"1e3": "1000", "1E3": "1000", "1e-3": "0.001", "1.5e2": "150", "0o17": "15"}
+
+
+def plain_key_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes a plain mapping key that is not a name of letters, digits, _ and - starting "
+            "with a letter or _; the gate reads a plain key as YAML resolves it, a number for some the harness keeps as "
+            "text, and then writes that value as text, so the gate and the harness need not hold the same keys, and "
+            "Knight judges no call against this catalog")
+
+
+def _check_repo_reader():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_reader", ROOT / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("key", PLAIN_KEYS_NOT_NAMES)
+def test_a_plain_key_that_is_not_a_name_is_refused_at_load_naming_its_line(key):
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes(f"    probe:\n      notes: x\n      {key}: evil\n"))
+    assert str(caught.value) == plain_key_refusal(5)
+    _says_nothing_planted(caught.value)
+    mod = _check_repo_reader()
+    with pytest.raises(mod._KeyNotName) as refused:
+        mod._GateReader(f"catalog:\n  tools:\n    probe:\n      notes: x\n      {key}: evil\n").get_single_data()
+    assert refused.value.args == (5,)
+
+
+@pytest.mark.parametrize("plain", FORMATTED_TWINS)
+@pytest.mark.parametrize("order", ["twin first", "twin last"])
+def test_a_plain_number_key_beside_its_formatted_twin_is_refused_by_both_readers(plain, order):
+    twin = FORMATTED_TWINS[plain]
+    pair = [f'"{twin}": exploit', f"{plain}: recon"]
+    profiles = "{" + ", ".join(pair if order == "twin first" else pair[::-1]) + "}"
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes(f"    probe:\n      profiles: {profiles}\n"))
+    assert str(caught.value) == plain_key_refusal(4)
+    mod = _check_repo_reader()
+    with pytest.raises(mod._KeyNotName) as refused:
+        mod._GateReader(f"catalog:\n  tools:\n    probe:\n      profiles: {profiles}\n").get_single_data()
+    assert refused.value.args == (4,)
+
+
+def test_a_quoted_key_and_a_plain_name_are_kept_as_text_by_both_readers():
+    keys = [f'"{k}"' for k in PLAIN_KEYS_NOT_NAMES] + [f"'{k}'" for k in sorted(set(FORMATTED_TWINS.values()))] + ["a", "_1", "a-1e3", "fixed-probes", "per_seconds", "on"]
+    text = "catalog:\n  tools:\n    probe:\n" + "".join(f"      {k}: v{i}\n" for i, k in enumerate(keys))
+    read = tools.parse_catalog(text.encode("utf-8"))["probe"]
+    assert list(read) == [k.strip("\"'") for k in keys] and all(isinstance(k, str) for k in read)
+    mod = _check_repo_reader()
+    assert repr(mod._GateReader(text).get_single_data()["catalog"]["tools"]["probe"]) == repr(read)
+    # The two readers hold one pattern for a plain key.
+    assert mod.PLAIN_KEY.pattern == tools.PLAIN_KEY.pattern and mod.PLAIN_KEY.flags == tools.PLAIN_KEY.flags
+
+
+# The strict reader accepted catalogs OPA cannot load for the gate, an anchor that holds itself, a nine level alias
+# fan-out, .inf and .nan among them, so such a catalog failed later as the gate being down and was filed as
+# infra_transient, not as a refused catalog. Now
+# CatalogReader refuses every anchor and every alias, and a number that is not finite in any spelling YAML reads as
+# one, each as a CatalogError naming the line and no text of the file, which run.py files as CATALOG_REFUSED. Failed
+# before: each planted value below loaded, and an alias with no anchor reached the wide catch's words with no line.
+def anchor_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes a YAML anchor (&); the gate and the harness need not read an anchored node "
+            "alike, so Knight judges no call against this catalog")
+
+
+def alias_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes a YAML alias (*); the gate and the harness need not read an aliased node "
+            "alike, so Knight judges no call against this catalog")
+
+
+def not_finite_refusal(line: int) -> str:
+    return (f"catalog: line {line} writes a number that is not finite (an infinity or not a number), which the gate "
+            "cannot read, so Knight judges no call against this catalog")
+
+
+FAN_OUT = "[&evil0 [evil], " + ", ".join(f"&evil{i} [" + ", ".join([f"*evil{i - 1}"] * 9) + "]" for i in range(1, 10)) + "]"
+READER_REFUSED = {
+    "an anchor that holds itself": ("&evil [*evil]", anchor_refusal),
+    "a nine level alias fan-out": (FAN_OUT, anchor_refusal),
+    ".inf": (".inf", not_finite_refusal),
+    ".nan": (".nan", not_finite_refusal),
+}
+
+
+@pytest.mark.parametrize("value", READER_REFUSED, ids=READER_REFUSED.keys())
+def test_an_anchor_or_a_number_that_is_not_finite_is_refused_at_load_in_fixed_words(value):
+    planted, refusal = READER_REFUSED[value]
+    raw = _unbuilt(planted)
+    # PyYAML's own safe reader takes each of them: the refusal is the strict reader's.
+    assert yaml.safe_load(raw.decode("utf-8"))["catalog"]["tools"]
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(raw)
+    assert str(caught.value) == refusal(_garak_entry_line(tools.catalog_path().read_bytes()))
+    _says_nothing_planted(caught.value)
+
+
+ANCHORS_AND_ALIASES = {
+    "an anchored scalar": ("    probe:\n      notes: x\n      a: &evil x\n", anchor_refusal, 5),
+    "an anchored block mapping": ("    probe:\n      notes: x\n      a: &evil\n        b: x\n", anchor_refusal, 5),
+    "an anchored key": ("    probe:\n      notes: x\n      &evil a: x\n", anchor_refusal, 5),
+    "an anchored entry and its alias": ("    probe: &evil\n      notes: x\n    other: *evil\n", anchor_refusal, 3),
+    "an anchor written twice": ("    probe:\n      a: &evil x\n      b: &evil y\n", anchor_refusal, 4),
+    "an alias with no anchor": ("    probe:\n      notes: x\n      a: *evil\n", alias_refusal, 5),
+    "an alias as a key": ("    probe:\n      notes: x\n      *evil : x\n", alias_refusal, 5),
+}
+
+
+@pytest.mark.parametrize("form", ANCHORS_AND_ALIASES, ids=ANCHORS_AND_ALIASES.keys())
+def test_every_anchor_and_alias_is_refused_at_load_naming_its_line(form):
+    text, refusal, line = ANCHORS_AND_ALIASES[form]
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(_catalog_bytes(text))
+    assert str(caught.value) == refusal(line)
+    _says_nothing_planted(caught.value)
+
+
+def test_an_anchor_on_the_whole_document_is_refused_naming_its_line():
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(b"--- &evil\ncatalog:\n  tools: {}\n")
+    assert str(caught.value) == anchor_refusal(1)
+    _says_nothing_planted(caught.value)
+
+
+NOT_FINITE = (".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF", ".nan", ".NaN", ".NAN",
+              "1.0e+999", "-1.0e+999")
+
+
+@pytest.mark.parametrize("spelling", NOT_FINITE)
+@pytest.mark.parametrize("where", ["a value", "a list item"])
+def test_a_number_that_is_not_finite_is_refused_in_every_spelling_yaml_reads_as_one(spelling, where):
+    written = spelling if where == "a value" else f"[1.5, {spelling}]"
+    raw = _catalog_bytes(f"    probe:\n      notes: x\n      a: {written}\n")
+    with pytest.raises(tools.CatalogError) as caught:
+        tools.parse_catalog(raw)
+    assert str(caught.value) == not_finite_refusal(5)
+    _says_nothing_planted(caught.value)
+
+
+@pytest.mark.parametrize("spelling", ["1.5", "-0.0", "1.0e+3", "1:30.5", "0.", "inf", "nan", "'.inf'"])
+def test_a_finite_number_or_the_text_inf_still_loads_as_yaml_safe_load_reads_it(spelling):
+    raw = _catalog_bytes(f"    probe:\n      a: {spelling}\n")
+    read = tools.parse_catalog(raw)["probe"]["a"]
+    assert repr(read) == repr(yaml.safe_load(raw.decode("utf-8"))["catalog"]["tools"]["probe"]["a"])
+
+
+# The run path: a call under such a catalog is refused with run.py's fixed reason and code before the gate is asked,
+# and only the strict reader's words, which quote nothing planted, reach the sealed record. Failed before: the catalog
+# loaded and the call went on to ask the gate.
+@pytest.mark.parametrize("read", ["grandfather read", "hash read"])
+@pytest.mark.parametrize("value", READER_REFUSED, ids=READER_REFUSED.keys())
+def test_the_dispatcher_files_an_anchor_or_a_number_that_is_not_finite_as_a_refused_catalog(tmp_path, verified, home, docker, monkeypatch, value, read):
+    from knight import audit, dispatch, failure
+
+    planted, refusal = READER_REFUSED[value]
+    sealed.key("lab-001", verified[0])
+    line = (ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8").splitlines(keepends=True).index("    nmap:\n") + 2
+    _unbuilt_catalog(tmp_path, monkeypatch, planted, swap_after_grandfather_read=read == "hash read")
+    (result,) = dispatch.execute_many([dict(SCAN)], verified[0], verified[2], workers=1)
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    assert result.reasons == [run.CATALOG_REFUSED_REASON] and result.reason_code == run.CATALOG_REFUSED
+    words = refusal(line)
+    assert result.detail == [words if read == "grandfather read" else f"cannot read the catalog: {words}"]
+    calls = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert len(calls) == 1 and calls[0]["data"]["reason_code"] == run.CATALOG_REFUSED
+    written = json.dumps(audit.read("lab-001"), ensure_ascii=False) + repr(result) + sealed.text(result.record)
+    assert [s for s in UNBUILT_TEXT if s in written] == []
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []

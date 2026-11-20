@@ -525,6 +525,14 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
         # A one-port profile carries the port its run will open, as the run loop hands it to the gate.
         call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
+        # The model endpoint an ai lane call reaches is the signed scope's, named as the run loop names it.
+        endpoint = profile.ai_endpoint(call, verified)
+        if endpoint is not None:
+            call["ai_endpoint"] = endpoint
+        # So is the MCP server a lane mcp call reaches, from the call's target and the egress_port set above.
+        server = profile.mcp_server(call, verified)
+        if server is not None:
+            call["mcp_server"] = server
         if c.get("exec_sha256"):
             # The hash the plan records for the job, as the harness sets it on the call: a standing entry that names it covers the candidate.
             call["exec_sha256"] = c["exec_sha256"]

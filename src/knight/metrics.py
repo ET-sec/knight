@@ -325,7 +325,7 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER)
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc
     # The scorer reads a web finding's ZAP rule id and port against a ZAP answer key; a finding of any other lane has
     # neither, so it is refused by lane here, before score reads any field of it (sarif.WEB_LANE, as knight ci does).
-    other = sorted({repr(f.get("lane")) for f in found if f.get("lane") != sarif.WEB_LANE})
+    other = sorted({findings.lane_text(f.get("lane")) for f in found if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise MetricsError(f"the metrics of {engagement} score only findings of lane {sarif.WEB_LANE!r} against the ZAP answer key, "
                            f"and the engagement holds findings of lane {', '.join(other)}")

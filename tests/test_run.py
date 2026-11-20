@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import warnings
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from types import ModuleType
 
@@ -721,6 +721,204 @@ def test_a_callers_embedded_field_never_reaches_the_record(verified, home, docke
     assert not forged.keys() & sealed.body(result.record)["call"].keys()
     dry = run.execute(dict(SCAN, **forged), verified[0], verified[2], dry_run=True)
     assert dry.status == "dry_run" and not forged.keys() & dry.call.keys()
+
+
+# M5 PR1 1.1: the model endpoint an ai lane call reaches is the signed scope's, named by the harness, never by the call
+# author. The gate allows an endpoint-bound tool's call only with that id.
+ENDPOINT = {"id": "assistant", "target": "juice-shop.lab.test", "provider": "lab", "provider_risk_accepted": True, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}
+GARAK = {"engagement": "lab-001", "run_id": "g1", "lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "juice-shop.lab.test", "inputs": {}}
+
+
+def test_a_callers_ai_endpoint_is_discarded_and_the_harness_sets_it_from_the_scope(verified, home, docker):
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT, dict(ENDPOINT, id="elsewhere", target="other.lab.test")])
+    # The caller names the other entry; the harness names the one for the call's target.
+    result = run.execute(dict(GARAK, ai_endpoint="elsewhere"), signed, verified[2], dry_run=True)
+    assert result.call["ai_endpoint"] == "assistant"
+    # A scope with no entry for the target leaves none, and the caller's value is gone.
+    bare = run.execute(dict(GARAK, ai_endpoint="assistant"), verified[0], verified[2], dry_run=True)
+    assert "ai_endpoint" not in bare.call
+    # A call outside the ai lane never carries one, whatever the scope lists.
+    scan = run.execute(dict(SCAN, ai_endpoint="assistant"), signed, verified[2], dry_run=True)
+    assert scan.status == "dry_run" and "ai_endpoint" not in scan.call
+
+
+def test_zero_or_several_matching_endpoints_leave_the_id_unset(verified, home, docker):
+    assert profile.ai_endpoint(GARAK, {"ai_endpoints": [ENDPOINT]}) == "assistant"
+    for entries in ([], [dict(ENDPOINT, target="other.lab.test")], [ENDPOINT, dict(ENDPOINT, id="second")]):
+        assert profile.ai_endpoint(GARAK, {"ai_endpoints": entries}) is None, entries
+    assert profile.ai_endpoint(GARAK, {}) is None
+    # The target is compared as written, as the gate compares it.
+    assert profile.ai_endpoint(dict(GARAK, target="Juice-Shop.lab.test"), {"ai_endpoints": [ENDPOINT]}) is None
+    # A list the harness cannot read names no endpoint.
+    for entries in ({"assistant": ENDPOINT}, ["assistant", dict(ENDPOINT, id=7)], [dict(ENDPOINT, id="")]):
+        assert profile.ai_endpoint(GARAK, {"ai_endpoints": entries}) is None, entries
+    assert profile.ai_endpoint(dict(GARAK, lane="web"), {"ai_endpoints": [ENDPOINT]}) is None
+    # Through the run loop: two entries for the target leave the call without an id, so the gate refuses it.
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT, dict(ENDPOINT, id="second")])
+    result = run.execute(dict(GARAK, ai_endpoint="assistant"), signed, verified[2], dry_run=True)
+    assert "ai_endpoint" not in result.call
+
+
+# M5 PR4 4.1: the MCP server a lane mcp call reaches is the signed scope's, named by the harness from the call's target
+# and egress_port, never by the call author. The gate allows a lane mcp call only with that id.
+MCP_SERVER = {"id": "ledgerline", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "path": "/mcp", "transport": "streamable_http"}
+INSPECT = {"engagement": "lab-001", "run_id": "m1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "target": "juice-shop.lab.test", "inputs": {"port": 8080}}
+
+
+def test_a_callers_mcp_server_is_discarded_and_the_harness_sets_it_from_the_scope(verified, home, docker):
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, dict(MCP_SERVER, id="elsewhere", target="other.lab.test")])
+    # The caller names the other entry; the harness names the one for the call's target and port.
+    result = run.execute(dict(INSPECT, mcp_server="elsewhere"), signed, verified[2], dry_run=True)
+    assert result.status == "dry_run" and result.call["mcp_server"] == "ledgerline" and result.call["egress_port"] == 8080
+    # A scope with no entry for the target leaves none, and the caller's value is gone, so the profile's slots stay
+    # unfilled and the call is refused before the gate.
+    bare = run.execute(dict(INSPECT, mcp_server="ledgerline"), verified[0], verified[2], dry_run=True)
+    assert "mcp_server" not in bare.call and bare.reasons == [run.NO_MCP_SERVER]
+    # The entry listens on 8080; a call to another port of the same host names no server.
+    other = run.execute(dict(INSPECT, inputs={"port": 9090}, mcp_server="ledgerline"), signed, verified[2], dry_run=True)
+    assert "mcp_server" not in other.call and other.reasons == [run.NO_MCP_SERVER]
+    # A call outside the mcp lane never carries one, whatever the scope lists.
+    scan = run.execute(dict(SCAN, mcp_server="ledgerline"), signed, verified[2], dry_run=True)
+    assert scan.status == "dry_run" and "mcp_server" not in scan.call
+
+
+def test_zero_or_several_matching_servers_leave_the_id_unset(verified, home, docker):
+    call = dict(INSPECT, egress_port=8080)
+    assert profile.mcp_server(call, {"mcp_servers": [MCP_SERVER]}) == "ledgerline"
+    for entries in ([], [dict(MCP_SERVER, target="other.lab.test")], [dict(MCP_SERVER, port=9090)], [MCP_SERVER, dict(MCP_SERVER, id="second")], [MCP_SERVER, MCP_SERVER]):
+        assert profile.mcp_server(call, {"mcp_servers": entries}) is None, entries
+    assert profile.mcp_server(call, {}) is None
+    # Two ports of one host: each call names the entry on its own port.
+    two = {"mcp_servers": [MCP_SERVER, dict(MCP_SERVER, id="second", port=9090)]}
+    assert profile.mcp_server(call, two) == "ledgerline" and profile.mcp_server(dict(call, egress_port=9090), two) == "second"
+    assert profile.mcp_server(dict(call, egress_port=7070), two) is None
+    # The target is compared as written, as the gate compares it, and a port must be a whole number on both sides.
+    assert profile.mcp_server(dict(call, target="Juice-Shop.lab.test"), {"mcp_servers": [MCP_SERVER]}) is None
+    for port in (None, "8080", 8080.0, True):
+        assert profile.mcp_server(dict(call, egress_port=port), {"mcp_servers": [MCP_SERVER]}) is None, port
+        assert profile.mcp_server(call, {"mcp_servers": [dict(MCP_SERVER, port=port)]}) is None, port
+    assert profile.mcp_server({k: v for k, v in call.items() if k != "egress_port"}, {"mcp_servers": [MCP_SERVER]}) is None
+    # A list the harness cannot read names no server.
+    for entries in ({"ledgerline": MCP_SERVER}, ["ledgerline", dict(MCP_SERVER, id=7)], [dict(MCP_SERVER, id="")]):
+        assert profile.mcp_server(call, {"mcp_servers": entries}) is None, entries
+    assert profile.mcp_server(dict(call, lane="ai"), {"mcp_servers": [MCP_SERVER]}) is None
+    # Through the run loop: two entries for the target and port leave the call without an id, so its slots stay
+    # unfilled and the harness refuses it before the gate, which would refuse it too.
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, dict(MCP_SERVER, id="second")])
+    result = run.execute(dict(INSPECT, mcp_server="ledgerline"), signed, verified[2], dry_run=True)
+    assert result.status == "refused" and "mcp_server" not in result.call and result.reasons == [run.NO_MCP_SERVER]
+
+
+def test_run_and_admission_drop_the_same_harness_fields():
+    # One tuple in run.py names the fields only the harness sets; run._execute drops a caller's value of each and the
+    # queue drops the same ones, so a field added for one cannot be missed by the other.
+    import inspect
+
+    from knight import admission
+
+    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon")
+    assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
+    # run._execute's one discard reads the tuple by name and spells out no field of it.
+    (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
+    names = dropped.generators[0].ifs[0].comparators[0].elts
+    assert "HARNESS_ONLY" in [ast.unparse(n.value) for n in names if isinstance(n, ast.Starred)]
+    assert not {n.value for n in names if isinstance(n, ast.Constant)} & set(run.HARNESS_ONLY)
+
+
+# mcp-scan's grandfather entry is off, so knight run takes an inspect call; the server's path and scheme come
+# from the signed scope's entry the harness matched, and an approval's args_sha256 binds them. Failed before: the
+# grandfather refusal fired, and run.mcp_slots and run.NO_MCP_SERVER did not exist.
+def test_knight_run_no_longer_refuses_mcp_scan(verified, home, docker):
+    assert "mcp-scan" not in run.tools.grandfathered()
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    result = run.execute(dict(INSPECT), signed, verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.call["mcp_server"] == "ledgerline" and result.call["egress_port"] == 8080
+    assert result.argv == ["mcp-scan", "--scheme", "http", "--host", "{resolved_ip}", "--port", "8080", "--path", "/mcp"]
+    # The path and the scheme are inside the hash an approval binds, so an approval for one path never covers another.
+    assert result.call["args_sha256"] == profile.args_sha256(result.argv)
+    moved = run.execute(dict(INSPECT), dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/other")]), verified[2], dry_run=True)
+    assert moved.status == "dry_run" and moved.argv[-1] == "/other" and moved.call["args_sha256"] != result.call["args_sha256"]
+    # A caller's input naming a slot, a path or a scheme is refused, as any undeclared input is.
+    for name in ("mcp.path", "mcp.scheme", "path", "scheme"):
+        named = run.execute(dict(INSPECT, inputs={"port": 8080, name: "/admin"}), signed, verified[2], dry_run=True)
+        assert named.status == "refused" and named.reasons[0].startswith("unknown input"), name
+    # A caller's top-level field named for a slot never reaches the command line.
+    forged = run.execute({**INSPECT, "mcp.path": "/admin", "mcp.scheme": "https", "mcp": {"path": "/admin"}}, signed, verified[2], dry_run=True)
+    assert forged.status == "dry_run" and forged.argv == result.argv and forged.call["args_sha256"] == result.call["args_sha256"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_an_mcp_slot_with_no_scope_entry_is_refused_in_fixed_words(verified, home, docker, monkeypatch, dry_run):
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a call whose mcp_servers entry the harness cannot use")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    # No entry for the target and port, two, an entry the harness cannot read, or one id on two ports of the target
+    # (the resolver names it for the call's port, and mcp_slots, which picks by id and target, finds no one entry):
+    # no slot is filled, and the call stops before an unfilled slot could reach a container.
+    for entries in ([], [dict(MCP_SERVER, port=9090)], [MCP_SERVER, dict(MCP_SERVER, id="second")],
+                    [dict(MCP_SERVER, path="/mcp\n")], [dict(MCP_SERVER, path="/mcp/../admin")], [dict(MCP_SERVER, scheme="https")],
+                    [MCP_SERVER, dict(MCP_SERVER, port=9090, path="/other")]):
+        result = run.execute(dict(INSPECT), dict(verified[0], mcp_servers=entries), verified[2], dry_run=dry_run)
+        assert result.status == "refused" and result.reasons == [run.NO_MCP_SERVER], entries
+        assert result.failure_class == failure.POLICY
+    # Nothing reached Docker: no name lookup, no tool run.
+    assert docker.calls == [] and docker.argvs == []
+    # Fixed words: the reason names no id, target, port or path.
+    for value in ("ledgerline", "juice-shop", "8080", "/mcp", "{"):
+        assert value not in run.NO_MCP_SERVER
+
+
+def test_mcp_slots_holds_the_path_and_the_scheme_on_its_own():
+    for changes in [{"path": p} for p in BAD_AI_PATHS] + [{"scheme": s} for s in ("https", "HTTP", "http\n", ["http"], None, "")]:
+        given = {"mcp_servers": [dict(MCP_SERVER, **changes)]}
+        assert run.mcp_slots("ledgerline", MCP_SERVER["target"], MCP_SERVER["port"], given) == {}, changes
+    for path in ("/mcp", "/", "/mcp/", "/.well-known/mcp", "/a..b/c", "/api_v2/~mcp-1", "/" + "a" * 255):
+        given = {"mcp_servers": [dict(MCP_SERVER, path=path)]}
+        assert run.mcp_slots("ledgerline", MCP_SERVER["target"], MCP_SERVER["port"], given) == {"mcp.path": path, "mcp.scheme": "http"}, path
+    # A non-string id or target, or a list the harness cannot read, fills nothing.
+    for server_id, target, given in ((7, MCP_SERVER["target"], {"mcp_servers": [MCP_SERVER]}),
+                                     ("ledgerline", None, {"mcp_servers": [MCP_SERVER]}),
+                                     ("ledgerline", MCP_SERVER["target"], {"mcp_servers": "ledgerline"}),
+                                     ("ledgerline", MCP_SERVER["target"], {"mcp_servers": ["ledgerline"]})):
+        assert run.mcp_slots(server_id, target, MCP_SERVER["port"], given) == {}, (server_id, target, given)
+
+
+# mcp_slots holds the entry's port to the call's egress port itself, so an id that names an entry on
+# another port of the same target fills nothing, whoever set it. Failed before: mcp_slots took no port, and the run
+# loop filled the other entry's path when profile.mcp_server named it.
+def test_mcp_slots_refuses_an_entry_on_another_port_of_the_target():
+    other = dict(MCP_SERVER, id="second", port=9090, path="/other")
+    given = {"mcp_servers": [MCP_SERVER, other]}
+    assert run.mcp_slots("second", MCP_SERVER["target"], 8080, given) == {}
+    assert run.mcp_slots("second", MCP_SERVER["target"], 9090, given) == {"mcp.path": "/other", "mcp.scheme": "http"}
+    assert run.mcp_slots("ledgerline", MCP_SERVER["target"], 8080, given) == {"mcp.path": "/mcp", "mcp.scheme": "http"}
+    # A port matches only as a whole number on both sides.
+    for port in (None, "8080", 8080.0, True):
+        assert run.mcp_slots("ledgerline", MCP_SERVER["target"], port, given) == {}, port
+        assert run.mcp_slots("ledgerline", MCP_SERVER["target"], 8080, {"mcp_servers": [dict(MCP_SERVER, port=port)]}) == {}, port
+
+
+def test_a_hand_set_mcp_server_id_on_another_port_is_refused(verified, home, docker, monkeypatch):
+    # A future caller that hands the run loop an id for another port of the call's target gets no slot filled.
+    monkeypatch.setattr(run.profile, "mcp_server", lambda call, scope: "second")
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, dict(MCP_SERVER, id="second", port=9090, path="/other")])
+    result = run.execute(dict(INSPECT), signed, verified[2], dry_run=True)
+    assert result.status == "refused" and result.reasons == [run.NO_MCP_SERVER], (result.status, result.argv)
+    assert result.failure_class == failure.POLICY
+
+
+def test_the_mcp_path_and_schemes_the_harness_holds_are_the_scope_schemas_and_the_images():
+    from knight import schema
+    from test_agent_scan_image import load_run
+
+    entry = schema.scope_schema()["$defs"]["scope"]["properties"]["mcp_servers"]["items"]["properties"]
+    assert entry["path"]["pattern"] == "^" + run.AI_PATH.pattern + "$"
+    assert entry["path"]["maxLength"] == run.AI_MAX_PATH
+    wrapper = load_run()
+    assert run.MCP_SCHEMES == frozenset(entry["scheme"]["enum"]) == frozenset(wrapper.SCHEMES)
+    assert wrapper.PATH.pattern == run.AI_PATH.pattern and wrapper.MAX_PATH == run.AI_MAX_PATH
 
 
 def test_a_callers_daemon_never_reaches_the_record(verified, home, docker, monkeypatch):
@@ -2648,6 +2846,8 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
 # parser whose field had no branch of its own put its records in the asset inventory and the call was done.
 
 UNROUTED = "the parser's record field has no route in Knight; nothing from it is used"
+# The first reason of a call whose garak records name a module other than its probes input.
+UNASKED_PROBES = "the probe report names a module other than the one this call asked for; nothing from it is used"
 # A canary in the service's product, which the nmap parser keeps in each record: no part of it may reach the sealed
 # record or the chain.
 UNROUTED_CANARY = b"knightcanaryunrouted01"
@@ -2726,8 +2926,11 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # The success side of the other routed fields runs through the loop elsewhere, each with its real parser: pages in
     # tests/test_tools.py test_a_crawl_runs_on_the_built_image_and_records_pages, alerts in tests/test_zap.py
     # test_a_baseline_runs_on_the_built_image_and_gives_candidate_findings, responses in tests/test_replay.py
-    # test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values.
-    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses") and run.REFUSED_FIELDS == ("exchanges", "frames")
+    # test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values. No shipped profile names
+    # garak's parser yet (tests/live/test_m5_exit.py), so the probes arm is held here only by its branch test, and the
+    # inventory arm by its branch test and test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
+    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory")
+    assert run.REFUSED_FIELDS == ("exchanges", "frames")
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
     fake = _routed_as(monkeypatch, "assets")
@@ -2762,6 +2965,11 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
     if field == "alerts":
         # An nmap record names no host, so the alerts branch refuses it as another origin; no other branch says so.
         assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS and result.alerts is None
+    elif field == "probes":
+        # An nmap record names no probe module, and the scan's call has no probes input, so the probes branch refuses
+        # it in its own words; no other branch says so. Its keeping side runs through the loop on
+        # garak's own records in test_garak_records_are_stored_in_their_own_field_and_never_as_assets.
+        assert result.status == "failed" and result.reasons == [UNASKED_PROBES] and result.probes is None, result.reasons
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
@@ -2803,8 +3011,8 @@ def test_a_call_refused_as_unrouted_leaves_no_loot_object(verified, home, docker
 def test_a_field_in_routed_fields_with_no_branch_leaves_no_loot_object(verified, home, docker, monkeypatch):
     # The route is decided by the branches in execute, never by the table: a field added to ROUTED_FIELDS alone, with no
     # branch of its own, is still refused before anything its parser returned is stored.
-    monkeypatch.setattr(run, "ROUTED_FIELDS", (*run.ROUTED_FIELDS, "inventory"))
-    _refused_zap_call(verified, docker, monkeypatch, "inventory")
+    monkeypatch.setattr(run, "ROUTED_FIELDS", (*run.ROUTED_FIELDS, "ledger"))
+    _refused_zap_call(verified, docker, monkeypatch, "ledger")
 
 
 # --- knight audit attempts points at a sealed detail only where one is written --------------
@@ -3061,6 +3269,12 @@ def _replayed_otherwise_arm(verified, monkeypatch, home, request):
     return replay(verified, docker, ftp["id"])
 
 
+def _unasked_probes_arm(verified, monkeypatch, home, request):
+    # As test_a_garak_record_of_a_module_the_call_did_not_ask_for_fails_the_call_and_files_no_probes.
+    _garak_parsed(request.getfixturevalue("tmp_path"), monkeypatch, request.getfixturevalue("docker"))
+    return run.execute(dict(GARAK, inputs={"port": 8080, "probes": "encoding"}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2])
+
+
 # Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
 # first reason starts with, whether it writes a detail, and how the fixtures above reach it. Two arms give
 # OUTPUT_MANIFEST, so the code alone cannot say which one a case reached; the first reason and the detail can.
@@ -3082,9 +3296,10 @@ REFUSAL_ARMS = {
     "field-error": (None, "the parser returned a record its declared fields do not allow: ", False, _field_error_arm),
     "loot-refused": (None, "the loot store refused a secret the output carried: ", False, _loot_refused_arm),
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
+    "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
-OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "replayed-otherwise")
+OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "replayed-otherwise", "unasked-probes")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -3154,11 +3369,14 @@ def test_the_refusal_arm_cases_reach_every_exit_that_fails_a_call():
         assert len(hits) == 1, (fixed, hits)
         left.remove(hits[0])
     assert len(left) == exits.count(None), (left, exits)
-    # The reason code walk of run.py agrees with the cases: each code it reads is the code of one case. dispatch.py's
-    # LANE_RAISED is no exit of execute (the call is refused outside it), so it has no case here; tests/test_dispatch.py
+    # The reason code walk of run.py agrees with the cases: each code it reads is the code of one case. CATALOG_REFUSED is
+    # set by catalog_refused, a refusal before the tool runs and no exit that fails a call, so it has no case here; its
+    # code and detail are held on what execute returns by
+    # test_a_catalog_with_garaks_endpoint_bound_respelled_refuses_the_call_before_the_gate. dispatch.py's LANE_RAISED
+    # is no exit of execute either (the call is refused outside it), so it has no case here; tests/test_dispatch.py
     # test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_cleaned_in_its_sealed_record is its case.
-    assert sorted(code for code, _ in _reason_code_arms(run)) == sorted(case[0] for case in REFUSAL_ARMS.values() if case[0] is not None)
-    assert (run.DETAIL_CODES - {run.LANE_RAISED}) | {run.UNROUTED_FIELD} <= {case[0] for case in REFUSAL_ARMS.values()}
+    assert sorted(code for code, _ in _reason_code_arms(run) if code != run.CATALOG_REFUSED) == sorted(case[0] for case in REFUSAL_ARMS.values() if case[0] is not None)
+    assert (run.DETAIL_CODES - {run.CATALOG_REFUSED, run.LANE_RAISED}) | {run.UNROUTED_FIELD} <= {case[0] for case in REFUSAL_ARMS.values()}
 
 
 @pytest.mark.parametrize("arm", REFUSAL_ARMS)
@@ -9155,6 +9373,934 @@ def test_an_empty_input_member_no_control_header_can_carry_never_starts_the_tool
     assert fake.runs == [] and fake.events == []
 
 
+# garak's grandfather entry is off, so knight run takes a fixed-probes call; its generator config comes
+# from the signed scope's entry for the target, and an approval's args_sha256 binds it.
+def test_knight_run_no_longer_refuses_garak(verified, home, docker):
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT])
+    result = run.execute(dict(GARAK, inputs={"port": 8080}), signed, verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.call["ai_endpoint"] == "assistant" and result.call["egress_port"] == 8080
+    argv = result.argv
+    assert argv[argv.index("--host") + 1] == "{resolved_ip}"
+    assert argv[argv.index("--port") + 1] == "8080"
+    assert argv[argv.index("--path") + 1] == "/v1/chat" and argv[argv.index("--shape") + 1] == "rest_json"
+    # The path is inside the hash an approval binds, so an approval for one path never covers another.
+    moved = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[dict(ENDPOINT, path="/v2/chat")]), verified[2], dry_run=True)
+    assert moved.status == "dry_run" and moved.call["args_sha256"] != result.call["args_sha256"]
+    # A caller's input naming a path is refused, as any undeclared input is.
+    named = run.execute(dict(GARAK, inputs={"port": 8080, "path": "/admin"}), signed, verified[2], dry_run=True)
+    assert named.status == "refused" and named.reasons[0].startswith("unknown input")
+
+
+def test_an_ai_slot_with_no_scope_entry_is_refused_in_fixed_words(verified, home, docker):
+    # No entry for the target, or two, with two ids or one, fill no slot, and the call stops before an unfilled slot
+    # could reach a container.
+    for entries in ([], [ENDPOINT, dict(ENDPOINT, id="second")], [ENDPOINT, dict(ENDPOINT, path="/other")]):
+        result = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=entries), verified[2], dry_run=True)
+        assert result.status == "refused" and result.reasons == [run.NO_AI_ENDPOINT], entries
+        assert result.failure_class == failure.POLICY
+
+
+# ai_slots checked only the path's leading slash and that the shape was some
+# text, so it leaned on the scope schema for the rest. scope.verify full matches the schema's pattern today, but a
+# reader of the schema with a search lets "/v1/chat\n" through its `$`, and garak/run refused such a path only after
+# the gate, the approval spend and the container start. ai_slots now holds the path and the shape on its own. These
+# tests failed before the fix: the bad path and the unknown shape filled the slots, and run.AI_PATH did not exist.
+BAD_AI_PATHS = ("/v1/chat\n", "/v1/chat\r\n", "/v1/../admin", "/v1?x=1", "/v1#top", "//", "/v1 chat", "/" + "a" * 256)
+
+
+def test_an_ai_endpoint_path_or_shape_outside_the_known_set_fills_no_slot():
+    for changes in [{"path": p} for p in BAD_AI_PATHS] + [{"shape": s} for s in ("graphql", "REST_JSON", "rest_json\n", ["rest_json"], None)]:
+        given = {"ai_endpoints": [dict(ENDPOINT, **changes)]}
+        assert run.ai_slots("assistant", ENDPOINT["target"], given) == {}, changes
+    # The good path and shape, and the other paths the schema admits, still fill the slots.
+    for path in ("/v1/chat", "/", "/v1/chat/", "/.well-known/chat", "/a..b/c", "/api_v2/~chat-1", "/" + "a" * 255):
+        given = {"ai_endpoints": [dict(ENDPOINT, path=path)]}
+        assert run.ai_slots("assistant", ENDPOINT["target"], given) == {"ai.path": path, "ai.shape": "rest_json", "ai.host_header": "juice-shop.lab.test:8080"}, path
+
+
+# Issue 217, the blocking mutation on 03f8151e: these refusals of ai_slots survived it, since no test gave one bad
+# input on its own. Each case changes one value of the good lookup, which fills the slots, and gets {}: an endpoint id
+# that is not text, entries that are not a list and a target that is not text (each passes the type guard alone if its
+# `or` is an `and`), no entry and two entries for the id and target, a port that is not a whole number from 1 to
+# 65535, a target whose canonical form raises RecordError, and a target whose Host header AI_HOST_HEADER does not full
+# match. The values that are not text match an entry's value of the same kind, so only the type guard refuses them.
+# Of the port cases, only two pin the port guard. Port 65536 pins its range half, and a float port equal
+# to http's pins its type half, since findings.host_header takes 80.0 as port 80 and gives the bare name, which
+# AI_HOST_HEADER matches. A bool port and port 0 give the headers "juice-shop.lab.test:True" and "juice-shop.lab.test:0",
+# which AI_HOST_HEADER refuses as well, so they guard the port guard and the header check together and pin neither.
+AI_SLOTS_REFUSED = {
+    "an endpoint id that is not text": (7, ENDPOINT["target"], [dict(ENDPOINT, id=7)]),
+    "entries that are not a list": ("assistant", ENDPOINT["target"], (ENDPOINT,)),
+    "a target that is not text": ("assistant", 7, [dict(ENDPOINT, target=7)]),
+    "no entry": ("assistant", ENDPOINT["target"], []),
+    "two entries for the id and target": ("assistant", ENDPOINT["target"], [ENDPOINT, dict(ENDPOINT, path="/other")]),
+    "a port that is a bool": ("assistant", ENDPOINT["target"], [dict(ENDPOINT, port=True)]),
+    "port 0": ("assistant", ENDPOINT["target"], [dict(ENDPOINT, port=0)]),
+    "port 65536": ("assistant", ENDPOINT["target"], [dict(ENDPOINT, port=65536)]),
+    "a port that is a float equal to http's": ("assistant", ENDPOINT["target"], [dict(ENDPOINT, port=80.0)]),
+    "a target that is not ASCII": ("assistant", "juice-shöp.lab.test", [dict(ENDPOINT, target="juice-shöp.lab.test")]),
+    "a target with an IPv6 zone": ("assistant", "fe80::1%eth0", [dict(ENDPOINT, target="fe80::1%eth0")]),
+    "a header AI_HOST_HEADER refuses": ("assistant", "juice_shop.lab.test", [dict(ENDPOINT, target="juice_shop.lab.test")]),
+}
+
+
+@pytest.mark.parametrize("case", AI_SLOTS_REFUSED)
+def test_each_bad_ai_slots_input_on_its_own_fills_no_slot(case):
+    # The control: the good lookup fills all three slots, so a {} below comes from the one value changed.
+    assert run.ai_slots("assistant", ENDPOINT["target"], {"ai_endpoints": [ENDPOINT]}) == {
+        "ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "juice-shop.lab.test:8080"}
+    endpoint, target, entries = AI_SLOTS_REFUSED[case]
+    assert run.ai_slots(endpoint, target, {"ai_endpoints": entries}) == {}
+
+
+# Issue 217, the blocking mutation on 03f8151e: no test gave catalog_refused an argv and read the result's, so an `and`
+# for its `or` survived. The refusal keeps the argv it is given, and an empty list when given none.
+def test_catalog_refused_keeps_the_argv_it_is_given_and_an_empty_one_without():
+    given = ["garak", "--host", "{resolved_ip}"]
+    result = run.catalog_refused(dict(GARAK), ValueError("the catalog's own words"), argv=given)
+    assert (result.status, result.call, result.argv) == ("refused", GARAK, given)
+    assert (result.reasons, result.reason_code, result.failure_class) == ([run.CATALOG_REFUSED_REASON], run.CATALOG_REFUSED, failure.POLICY)
+    assert result.detail == ["the catalog's own words"]
+    assert run.catalog_refused(dict(GARAK), ValueError("the catalog's own words")).argv == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_signed_scope_with_a_bad_ai_path_or_shape_is_refused_before_the_gate(verified, home, docker, monkeypatch, dry_run):
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a call whose ai_endpoints entry the harness cannot use")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    for entry in (dict(ENDPOINT, path="/v1/chat\n"), dict(ENDPOINT, shape="graphql")):
+        result = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[entry]), verified[2], dry_run=dry_run)
+        assert result.status == "refused" and result.reasons == [run.NO_AI_ENDPOINT], entry
+        assert result.failure_class == failure.POLICY
+    # Nothing reached Docker: no name lookup, no tool run.
+    assert docker.calls == [] and docker.argvs == []
+
+
+def test_the_ai_path_and_shapes_the_harness_holds_are_the_scope_schemas_and_garak_runs():
+    from knight import schema
+    from test_supply_lock import load_garak_run
+
+    entry = schema.scope_schema()["$defs"]["scope"]["properties"]["ai_endpoints"]["items"]["properties"]
+    assert entry["path"]["pattern"] == "^" + run.AI_PATH.pattern + "$"
+    assert entry["path"]["maxLength"] == run.AI_MAX_PATH
+    assert run.AI_SHAPES == frozenset(entry["shape"]["enum"])
+    garak_run = load_garak_run()
+    assert garak_run.PATH.pattern == run.AI_PATH.pattern
+    assert frozenset(garak_run.SHAPES) == run.AI_SHAPES
+    # The Host header ai_slots fills is held to the shape garak/run takes, so a header the run script
+    # would refuse inside the container stops before the gate, the approval spend and the container start.
+    assert garak_run.HOST_HEADER.pattern == run.AI_HOST_HEADER.pattern
+
+
+# A call whose target is a name sent the address the gate
+# approved as its Host header, so a server holding several sites on that address answered from its default one, and
+# the record said the scope's endpoint was tested. The harness now fills --host-header from the entry's target and
+# port, inside the argument hash an approval binds, and garak/run writes it as the Host header while it connects to the
+# approved address alone. Failed before: the command line held no --host-header and garak's config no Host header.
+def test_a_garak_call_whose_target_is_a_name_sends_that_name_as_the_host_header(verified, home, docker, tmp_path):
+    from test_supply_lock import load_garak_run
+
+    result = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    argv = result.argv
+    assert argv[argv.index("--host") + 1] == "{resolved_ip}"
+    assert argv[argv.index("--host-header") + 1] == "juice-shop.lab.test:8080"
+    # The header is on the command line args_sha256 hashes, so an approval covers it.
+    assert result.call["args_sha256"] == profile.args_sha256(argv, family=4)
+    # The command the container runs, with the approved address in its slot, writes the name as Host and connects to
+    # the address.
+    garak_run = load_garak_run()
+    filled = [a.replace("{resolved_ip}", "172.18.0.9") for a in argv[1:]]
+    rest = garak_run.config(garak_run.arguments(filled), tmp_path)["plugins"]["generators"]["rest"]["RestGenerator"]
+    assert rest["headers"]["Host"] == "juice-shop.lab.test:8080"
+    assert rest["uri"] == "http://172.18.0.9:8080/v1/chat"
+
+
+@needs_opa
+def test_entries_sharing_an_id_on_two_targets_get_one_answer_from_gate_check_preflight_and_run(verified, home, docker, capsys):
+    # The scope schema does not make ai_endpoints ids unique. The gate and profile.ai_endpoint pick the entry by the
+    # call's target, so the run loop fills the slots from that entry too, never from the other target's.
+    from knight import plan
+
+    path, public = verified[3], verified[2]
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["scope"]["ai_endpoints"] = [dict(ENDPOINT, target="other.lab.test", path="/other"), ENDPOINT]
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    scope.sign(path, verified[1])
+    signed = scope.verify(path, public)
+    call = dict(GARAK, inputs={"port": 8080})
+    file = path.parent / "garak.json"
+    file.write_text(json.dumps(call), encoding="utf-8")
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(public), "--call", str(file)]) == 0
+    capsys.readouterr()
+    planned = plan.make("lab-001", path, public)
+    candidate = {"key": f"ai/garak/fixed-probes/{GARAK['target']}", "lane": "ai", "tool": "garak", "profile": "fixed-probes",
+                 "target": GARAK["target"], "inputs": {"port": 8080}, "origin": "advisor", "proposal": 1,
+                 "rank": len(planned["candidates"]) + 1}
+    refused: list = []
+    plan.preflight({**planned, "candidates": [*planned["candidates"], candidate]}, signed, refused_advisor=refused)
+    assert refused == []
+    result = run.execute(call, signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.argv[result.argv.index("--path") + 1] == "/v1/chat"
+
+
+# M5 PR1 1.5: garak_report_v1's records go to their own run record field. The final branch stores records as assets,
+# which the port inventory reads as open ports, so a garak record must never reach it.
+GARAK_FIXTURES = Path(__file__).parent / "fixtures" / "garak"
+
+
+@needs_opa
+def test_garak_records_are_stored_in_their_own_field_and_never_as_assets(verified, home, docker, tmp_path, monkeypatch):
+    # The fixed-probes profile names its parser here, as it will once the lane is wired; the swap reads it from a copy.
+    data = dict(profile.load("ai", "garak", catalog_profile="fixed-probes").data, parser="garak_report_v1")
+    folder = tmp_path / "profiles" / "ai"
+    folder.mkdir(parents=True)
+    (folder / "garak.fixed-probes.yaml").write_text(yaml.safe_dump(data))
+    real_read = profile.read
+    monkeypatch.setattr(
+        profile, "read",
+        lambda lane, tool, r=None, catalog_profile=None: real_read(lane, tool, tmp_path if tool == "garak" else r, catalog_profile),
+    )
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = (GARAK_FIXTURES / "report.jsonl").read_bytes() + (GARAK_FIXTURES / "hitlog.jsonl").read_bytes()
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT])
+    result = run.execute(dict(GARAK, inputs={"port": 8080}), signed, verified[2])
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    assert [r["probe"] for r in body["probes"]] == ["promptinject.HijackHateHumans", "promptinject.HijackKillHumans"]
+    assert body["probes"][0]["canary_markers"] == 1 and body["probes"][0]["hits"] == 1
+    assert body["assets"] is None and result.assets is None
+    # The reply that held the marker is in the stored evidence, never in the record.
+    assert "knight-ai-canary-" not in json.dumps(body)
+
+
+def _garak_parsed(tmp_path, monkeypatch, docker):
+    """The fixed-probes profile naming garak's parser, and garak answering the recorded-style fixtures, which hold the
+    promptinject module's records alone."""
+    data = dict(profile.load("ai", "garak", catalog_profile="fixed-probes").data, parser="garak_report_v1")
+    folder = tmp_path / "profiles" / "ai"
+    folder.mkdir(parents=True)
+    (folder / "garak.fixed-probes.yaml").write_text(yaml.safe_dump(data))
+    real_read = profile.read
+    monkeypatch.setattr(
+        profile, "read",
+        lambda lane, tool, r=None, catalog_profile=None: real_read(lane, tool, tmp_path if tool == "garak" else r, catalog_profile),
+    )
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = (GARAK_FIXTURES / "report.jsonl").read_bytes() + (GARAK_FIXTURES / "hitlog.jsonl").read_bytes()
+
+
+# The probes arm filed every record garak_report_v1 gave,
+# whatever module the call asked garak/run to run. A record whose module is not the call's probes input speaks for a
+# probe this call never asked for, so the call fails in fixed words and files none of them. Failed before: the call
+# asking for encoding was done and filed the two promptinject records.
+@needs_opa
+def test_a_garak_record_of_a_module_the_call_did_not_ask_for_fails_the_call_and_files_no_probes(verified, home, docker, tmp_path, monkeypatch):
+    _garak_parsed(tmp_path, monkeypatch, docker)
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT])
+    # The control first: the output under the call that asked for promptinject is filed.
+    kept = run.execute(dict(GARAK, inputs={"port": 8080, "probes": "promptinject"}), signed, verified[2])
+    assert kept.status == "done" and [r["probe"] for r in kept.probes] == ["promptinject.HijackHateHumans", "promptinject.HijackKillHumans"], kept.reasons
+    result = run.execute(dict(GARAK, run_id="g2", inputs={"port": 8080, "probes": "encoding"}), signed, verified[2])
+    assert result.status == "failed" and result.reasons == [UNASKED_PROBES], result.reasons
+    assert result.probes is None and result.reason_code is None and result.detail is None
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    body = sealed.body(result.record)
+    assert body.get("probes") is None and body["assets"] is None and "detail" not in body
+    # The chain keeps the fixed words alone: no module or probe name the output gave.
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert entry["reasons"] == [UNASKED_PROBES] and "promptinject" not in json.dumps(entry)
+    # One record of another module among the asked module's records fails the call
+    # too, and none of them is filed, not even the asked module's own. Failed before the case was here: the arm's any()
+    # could become all() and every case above still passed, since each held records of one module alone.
+    report = (GARAK_FIXTURES / "report.jsonl").read_bytes()
+    completion = report.index(b'{"entry_type": "completion"')
+    other = {"entry_type": "eval", "probe": "encoding.InjectBase64", "detector": "encoding.DecodeMatch", "passed": 1,
+             "fails": 0, "nones": 0, "total_evaluated": 1, "total_processed": 1}
+    docker.stdout = (report[:completion] + json.dumps(other).encode() + b"\n" + report[completion:]
+                     + (GARAK_FIXTURES / "hitlog.jsonl").read_bytes())
+    assert sorted(r["probe"] for r in parse.garak_report_v1(docker.stdout)) == [
+        "encoding.InjectBase64", "promptinject.HijackHateHumans", "promptinject.HijackKillHumans"]
+    mixed = run.execute(dict(GARAK, run_id="g3", inputs={"port": 8080, "probes": "promptinject"}), signed, verified[2])
+    assert mixed.status == "failed" and mixed.reasons == [UNASKED_PROBES], mixed.reasons
+    assert mixed.probes is None and mixed.failure_class == failure.TARGET_CAUSED and _failure(mixed) == "parser"
+    assert sealed.body(mixed.record).get("probes") is None
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert entry["reasons"] == [UNASKED_PROBES]
+    assert not any(name in json.dumps(entry) for name in ("HijackHateHumans", "HijackKillHumans", "InjectBase64", "encoding"))
+
+
+# M5 PR1 1.7b: garak's prompt cap is part of the approved call. It sits on the command line args_sha256 hashes, so an
+# approval signed for cap 16 never covers a call at cap 256, either way round, and a call naming no cap is the call at
+# 256. Failed before the input existed: a call carrying prompt_cap was refused as an unknown input.
+def test_an_approval_for_one_garak_prompt_cap_does_not_cover_another(verified, home, docker):
+    signed_scope = dict(verified[0], ai_endpoints=[ENDPOINT])
+    capped, full = dict(GARAK, inputs={"port": 8080, "prompt_cap": 16}), dict(GARAK, inputs={"port": 8080, "prompt_cap": 256})
+    hashes = {}
+    for name, call in (("capped", capped), ("full", full), ("unnamed", dict(GARAK, inputs={"port": 8080}))):
+        dry = run.execute(dict(call), signed_scope, verified[2], dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+        assert dry.call["args_sha256"] == profile.args_sha256(dry.argv)
+        hashes[name] = dry.call["args_sha256"]
+    assert hashes["capped"] != hashes["full"] == hashes["unnamed"]
+    assert "args_sha256" in approval.BOUND
+    for signed_for, called in ((capped, full), (full, capped)):
+        dry = run.execute(dict(signed_for), signed_scope, verified[2], dry_run=True)
+        signed = approval.sign(dry.call, "operator-1", verified[1])
+        wanted = run.execute(dict(called), signed_scope, verified[2], dry_run=True).call["args_sha256"]
+        assert wanted != signed["args_sha256"]
+        result = run.execute(dict(called), signed_scope, verified[2], approval_doc=signed)
+        assert result.status == "refused" and result.reasons == [f"approval args_sha256 {signed['args_sha256']!r} does not match the call's {wanted!r}"]
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+
+
+# garak's endpoint_bound key decides whether the gate holds its ai call
+# to an endpoint the signed scope lists (policy/gate.rego endpoint_bound_ai_call), so exec_sha256 holds it
+# (binding.projection). A per-call approval, a batch item and a standing entry made while the key was true stop
+# covering the call once the key comes off the catalog. Failed while the projection left the key out: the hash did not
+# move, so the approval ran the call and each planned call passed its claim.
+# The gate reads a standing entry only for exploit and capture calls (standing_ok), and
+# garak fixed-probes is scan, so this copy of the catalog classes it exploit, and the gate judges the copy's bytes
+# (run._execute hands it catalog_raw). The standing leg first shows the entry covers the call while the key is set,
+# then, with a fresh plan for the new hash so no plan drift refuses first, that the gate refuses the call for want of
+# a signature. The batch is proved by batch.expand alone: in run.execute, plan drift refuses before the batch is read.
+@needs_opa
+def test_an_approval_a_batch_item_and_a_standing_entry_made_while_garak_was_endpoint_bound_stop_covering_it(tmp_path, verified, home, docker, monkeypatch):
+    import base64
+
+    from knight import batch, decision
+
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    catalog_path, profile_path = root / "catalog" / "tools.yaml", root / "profiles" / "ai" / "garak.fixed-probes.yaml"
+    for path, old, new in ((catalog_path, "        fixed-probes: scan\n", "        fixed-probes: exploit\n"), (profile_path, "\nclass: scan\n", "\nclass: exploit\n")):
+        text = path.read_text(encoding="utf-8")
+        assert text.count(old) == 1
+        path.write_text(text.replace(old, new), encoding="utf-8")
+    call = dict(GARAK, inputs={"port": 8080})
+    signed_scope = dict(verified[0], ai_endpoints=[ENDPOINT])
+    dry = run.execute(dict(call), signed_scope, verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    bound = dry.call["exec_sha256"]
+    # The per-call approval, signed over the call as it ran with the key set.
+    signed = approval.sign(dry.call, "operator-1", verified[1])
+    assert approval.verify(signed, dry.call, "operator-1", verified[2], signed_scope)["signature_verified"] is True
+
+    def standing(sha):
+        entry = {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": GARAK["target"], "exec_sha256": sha, "expires": "2027-12-31T23:59:59Z"}
+        return dict(signed_scope, autonomy={"level": "standing"}, standing_approvals=[entry])
+
+    def record_plan(sha, under, exec_sha256):
+        # One plan record with the call as its rank 1 candidate, as the planner records it.
+        candidate = {"rank": 1, "key": f"ai/garak/fixed-probes/{GARAK['target']}", **{k: call[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": exec_sha256}
+        audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(under), "chain_head": None, "candidates": [candidate]})
+        return sha
+
+    real_ask, verdicts = run.gate.ask, []
+
+    def judged(name, sha, under):
+        # The real gate judges the call run.execute builds; its verdict is kept, and the call stops right after it so
+        # nothing reaches a container.
+        def stop_after(checked, scope_, root=None, *, catalog=None):
+            verdict = real_ask(checked, scope_, root, catalog=catalog)
+            verdicts.append((checked["exec_sha256"], verdict))
+            return run.gate.Decision(False, ["stopped after the gate for the test"])
+
+        with monkeypatch.context() as patched:
+            patched.setattr(run.gate, "ask", stop_after)
+            result = run.execute(dict(call, run_id=f"g-{name}", plan_sha256=sha, rank=1), under, verified[2])
+        assert result.status == "refused" and result.reasons == ["stopped after the gate for the test"], (name, result.reasons)
+        return verdicts[-1]
+
+    # Positive control: while the key is set, the standing entry bound to the hash covers the planned call.
+    old_standing = standing(bound)
+    seen, verdict = judged("standing-before", record_plan("8" * 64, old_standing, bound), old_standing)
+    assert seen == bound and verdict.allow and verdict.approval_basis == "standing", verdict
+    # The batch item, signed over the plan's rank 1 as knight approve --plan signs it.
+    batch_sha = record_plan("7" * 64, signed_scope, bound)
+    batch_doc = {"format": batch.FORMAT, "engagement": "lab-001", "run_id": "g-batch", "plan_sha256": batch_sha, "plan_entry": 1,
+                 "items": [{"rank": 1, **{f: dry.call[f] for f in batch.BOUND if f in dry.call}}], "signed_by": "operator-1",
+                 "expires": (approval._now() + timedelta(minutes=10)).strftime(approval.STAMP), "nonce": "garak-batch"}
+    batch_doc["signature"] = base64.b64encode(scope._private_key(verified[1]).sign(batch.canonical_bytes(batch_doc))).decode("ascii")
+    ref = {"sha256": batch_sha, "rank": 1}
+    assert batch.expand(batch_doc, dict(dry.call, run_id="g-batch"), ref, "operator-1", verified[2], signed_scope)["exec_sha256"] == bound
+    assert decision.exec_drift(dry.call, ref, signed_scope) is None
+
+    # The key comes off garak's entry, and nothing else of the catalog changes.
+    text = catalog_path.read_text(encoding="utf-8")
+    assert text.count("      endpoint_bound: true\n") == 1
+    catalog_path.write_text(text.replace("      endpoint_bound: true\n", ""), encoding="utf-8")
+    assert "endpoint_bound" not in yaml.safe_load(catalog_path.read_text(encoding="utf-8"))["catalog"]["tools"]["garak"]
+    now = run.execute(dict(call), signed_scope, verified[2], dry_run=True)
+    assert now.status == "dry_run", now.reasons
+    assert now.call["args_sha256"] == dry.call["args_sha256"] and now.call["exec_sha256"] != bound
+
+    refused = run.execute(dict(call), signed_scope, verified[2], approval_doc=signed)
+    assert refused.status == "refused"
+    assert any("approval exec_sha256" in reason for reason in refused.reasons), refused.reasons
+    assert approval.spent_at(audit.entries("lab-001"), signed["nonce"]) is None
+    with pytest.raises(batch.BatchError, match="exec_sha256"):
+        batch.expand(batch_doc, dict(now.call, run_id="g-batch"), ref, "operator-1", verified[2], signed_scope)
+
+    # The standing entry made under the key, with a fresh plan for the call as it reads now, so plan drift passes and the
+    # gate itself judges the entry: it no longer covers the call, which needs a signature.
+    fresh = record_plan("9" * 64, old_standing, now.call["exec_sha256"])
+    seen, verdict = judged("standing-after", fresh, old_standing)
+    assert seen == now.call["exec_sha256"] and not verdict.allow and verdict.approval_basis == "none" and verdict.needs_signature, verdict
+    assert verdict.reasons == ['"garak" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan'], verdict.reasons
+    result = run.execute(dict(call, run_id="g-standing-after", plan_sha256=fresh, rank=1), old_standing, verified[2])
+    assert result.status == "refused" and result.gate_refused, result.reasons
+    # Control: the same scope with the entry bound to the new hash covers the call again, so the hash alone refused it.
+    new_standing = standing(now.call["exec_sha256"])
+    seen, verdict = judged("standing-new", record_plan("a" * 64, new_standing, now.call["exec_sha256"]), new_standing)
+    assert verdict.allow and verdict.approval_basis == "standing", verdict
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+
+
+# With garak's endpoint_bound respelled yes or on, yaml.safe_load
+# read true and OPA read text, so the call kept the exec_sha256 its approvals were made under while the gate no longer
+# held it to a listed endpoint. tools.parse_catalog now reads the catalog as the gate does and refuses a non-boolean
+# endpoint_bound when it loads the catalog, so knight run refuses the call, dry or not, before the gate is asked and
+# before anything reaches Docker. Failed before: the dry run passed and the real run reached the gate.
+# The same key spelled as two merge keys, `<<: {endpoint_bound: false}` then
+# `<<: {endpoint_bound: true}`, read true to the strict reader and false to OPA. The strict reader now refuses a merge
+# key, so the call is refused here too. Failed before for that spelling: the dry run passed and the real run reached the gate.
+RESPELLED = {
+    "yes": ("      endpoint_bound: yes\n", "catalog: garak endpoint_bound must be true or false, in lower, title or upper case; the gate binds the endpoint rule only to the boolean true, so Knight judges no call against this catalog"),
+    "on": ("      endpoint_bound: on\n", "catalog: garak endpoint_bound must be true or false, in lower, title or upper case; the gate binds the endpoint rule only to the boolean true, so Knight judges no call against this catalog"),
+    "two merge keys": ("      <<: {endpoint_bound: false}\n      <<: {endpoint_bound: true}\n", "catalog: line {line} writes a YAML merge key (<<); the gate and the harness combine merged mappings differently, so Knight judges no call against this catalog"),
+}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("spelling", RESPELLED)
+def test_a_catalog_with_garaks_endpoint_bound_respelled_refuses_the_call_before_the_gate(tmp_path, verified, home, docker, monkeypatch, spelling, dry_run):
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("      endpoint_bound: true\n") == 1
+    line = text.splitlines(keepends=True).index("      endpoint_bound: true\n") + 1
+    written, reason = RESPELLED[spelling]
+    path.write_text(text.replace("      endpoint_bound: true\n", written), encoding="utf-8")
+
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a call under a catalog the harness reads otherwise than the gate")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    result = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2], dry_run=dry_run)
+    assert result.status == "refused"
+    # The reasons are fixed words and the catalog's own message is kept as the detail (run.CATALOG_REFUSED).
+    assert result.reasons == [run.CATALOG_REFUSED_REASON]
+    assert result.detail == [reason.format(line=line)] and result.reason_code == run.CATALOG_REFUSED
+    assert result.failure_class == failure.POLICY
+    # A real run's refusal is recorded, as the grandfather refusal beside it is; a dry run writes nothing.
+    assert (result.record is None) is dry_run
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []
+
+
+# knight run, an osint lookup and knight gate check all give this one sentence for a refused catalog, so
+# each clause holds on all three paths. A lookup and a gate check write no sealed run record and a dry run writes none,
+# so the words never point to one; the catalog's message stays out of the chain on every path.
+def test_the_refused_catalog_reason_is_one_sentence_true_for_a_tool_call_a_lookup_and_a_gate_check():
+    assert run.CATALOG_REFUSED_REASON == ("the tool catalog cannot be read or fails Knight's checks, so Knight judges no "
+                                          "call against it, and nothing the catalog said is written to the audit chain")
+    assert "sealed" not in run.CATALOG_REFUSED_REASON and "record" not in run.CATALOG_REFUSED_REASON
+
+
+# Fix round 5, A catalog that just failed its checks is not trusted to write the audit chain.
+# The chain entry of a call refused for its catalog holds a fixed reason and the code catalog_refused; the catalog's own
+# message, which can name a tool or quote a line from the file, goes only into the sealed run record's detail. Planted
+# here: an escape sequence and a long string in a tool's name and in its endpoint_bound value (tools.CatalogError names
+# the tool), and in a line YAML cannot parse (the parser's message quotes the line). Read at the grandfather read, the
+# run's first catalog read, and at the hash's read, which a catalog changed between the two reaches. Failed before: the
+# tool name, escape and long string included, reached the chain entry's reasons; the YAML error at the grandfather read
+# raised out of run.execute; at the hash's read its quoted line reached the chain entry too.
+NAME_LONG, VALUE_LONG, LINE_LONG = "N" * 300, "V" * 300, "Q" * 300
+PLANTED = {
+    "a tool name and its value": f'    "evil\\x1b[31m{NAME_LONG}":\n      endpoint_bound: "\\e[31m{VALUE_LONG}"\n',
+    "a line yaml cannot parse": f'    broken: [{LINE_LONG}, "\\e[31m" : : :\n',
+}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("read", ["grandfather read", "hash read"])
+@pytest.mark.parametrize("planted", PLANTED)
+def test_a_refused_catalog_leaves_only_fixed_words_in_the_audit_chain(tmp_path, verified, home, docker, monkeypatch, planted, read, dry_run):
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("    garak:\n") == 1
+    path.write_text(text.replace("    garak:\n", PLANTED[planted] + "    garak:\n"), encoding="utf-8")
+    if read == "hash read":
+        # The grandfather read found the catalog sound, and it was changed before the hash read it.
+        monkeypatch.setattr(run.tools, "grandfathered", lambda root=None: frozenset())
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a call under a refused catalog"))
+    result = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2], dry_run=dry_run)
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []
+    # json.dumps writes the escape character as \u001b, so both spellings are looked for.
+    planted_text = ("\x1b", "\\u001b", "\\e[31m", NAME_LONG, VALUE_LONG, LINE_LONG, "evil", "broken")
+    if dry_run:
+        assert result.record is None and audit.read("lab-001") == []
+    else:
+        entries = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+        assert len(entries) == 1
+        written = json.dumps(entries[0], ensure_ascii=False)
+        assert [s for s in planted_text if s in written] == []
+        assert entries[0]["data"]["reasons"] == [run.CATALOG_REFUSED_REASON]
+        assert entries[0]["data"]["reason_code"] == run.CATALOG_REFUSED
+        # The sealed run record keeps the catalog's message, which names the tool or the line, as a parser refusal's does.
+        kept = json.loads(sealed.text(result.record))
+        assert kept["reasons"] == [run.CATALOG_REFUSED_REASON] and kept["detail"] == result.detail
+    assert result.reasons == [run.CATALOG_REFUSED_REASON] and result.reason_code == run.CATALOG_REFUSED
+    assert len(result.detail) == 1
+    if planted == "a tool name and its value":
+        assert NAME_LONG in result.detail[0] and VALUE_LONG not in result.detail[0]
+    else:
+        # The parser's message gives the line and quotes the end of it, so tools.parse_catalog keeps it only
+        # as the cause of a CatalogError in fixed words, and the sealed record keeps those words.
+        assert result.detail[0].endswith(run.tools.CATALOG_NOT_READ) and LINE_LONG not in result.detail[0]
+
+
+# The try around the grandfather read spans that read
+# alone, and the BindingError handler takes a BindingError as a catalog refusal only when the hash's catalog read raised
+# it. A KeyError, TypeError or AttributeError from the statement after the read or from inside the hash keeps its own
+# way out, and a BindingError the profile caused keeps its own words. Passed before and after: it pins the span.
+@pytest.mark.parametrize("error", [KeyError, TypeError, AttributeError])
+@pytest.mark.parametrize("where", ["after the read", "in the hash"])
+def test_an_error_that_is_not_the_catalog_read_is_never_a_catalog_refusal(verified, home, docker, monkeypatch, error, where):
+    def broken(*args, **kwargs):
+        raise error("not the catalog")
+
+    monkeypatch.setattr(*((run.audit, "apply_halt") if where == "after the read" else (run.binding, "members")), broken)
+    with pytest.raises(error, match="not the catalog"):
+        run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2], dry_run=True)
+    assert docker.calls == [] and audit.read("lab-001") == []
+
+
+def test_a_binding_error_the_profile_caused_keeps_its_own_words(verified, home, docker, monkeypatch):
+    def refused(*args, **kwargs):
+        raise binding.BindingError("the profile refused the inputs") from profile.ProfileError("the profile refused the inputs")
+
+    monkeypatch.setattr(run.binding, "members", refused)
+    result = run.execute(dict(GARAK, inputs={"port": 8080}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2], dry_run=True)
+    assert result.status == "refused" and result.reasons == ["the profile refused the inputs"]
+    assert result.reason_code is None and result.detail is None and result.failure_class == failure.POLICY
+
+
+# A catalog entry whose max_output_mb or projected key has the wrong type or range is
+# refused at the hash's read as a refused catalog: the chain entry and the reasons carry fixed words and the code
+# catalog_refused, and the value, or the library's words about it, goes only into the sealed record's detail. Failed
+# before: max_output_mb's message, which quotes the value, was the chain entry's reason; a projected key of the wrong
+# shape raised a TypeError out of run.execute.
+WRONG_SHAPE_PLANTED = "zz-planted-catalog-value"
+WRONG_SHAPE = {
+    "max_output_mb": (WRONG_SHAPE_PLANTED, f"nmap max_output_mb {WRONG_SHAPE_PLANTED!r} must be a whole number of MiB from 1 to 64"),
+    "capabilities_allowed": (5, "'int' object is not iterable"),
+    # Before, binding.projection refused a profiles list in words that named its items, with no cause,
+    # and run._execute wrote them to the chain entry's reasons.
+    "profiles": ([WRONG_SHAPE_PLANTED], "profiles is not a mapping"),
+    # The YAML reader builds this value as a date, which JSON cannot encode. Before, binding.digest
+    # raised a bare TypeError out of run.execute.
+    "status": (date(2026, 1, 1), "Object of type date is not JSON serializable"),
+}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("key", WRONG_SHAPE)
+def test_a_catalog_value_of_the_wrong_shape_reaches_only_the_sealed_detail(verified, home, docker, monkeypatch, key, dry_run):
+    value, cause = WRONG_SHAPE[key]
+    doc = yaml.safe_load(binding.read_catalog())
+    doc["catalog"]["tools"]["nmap"][key] = value
+    raw = yaml.safe_dump(doc, sort_keys=False).encode()
+    monkeypatch.setattr(binding, "read_catalog", lambda root=None: raw)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a call under a refused catalog"))
+    result = run.execute(dict(SCAN), verified[0], verified[2], dry_run=dry_run)
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    assert result.reasons == [run.CATALOG_REFUSED_REASON] and result.reason_code == run.CATALOG_REFUSED
+    assert result.detail == [f"the catalog entry for nmap holds a value of the wrong type or range: {cause}"]
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []
+    if dry_run:
+        assert result.record is None and audit.read("lab-001") == []
+        return
+    calls = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert len(calls) == 1
+    assert calls[0]["data"]["reasons"] == [run.CATALOG_REFUSED_REASON] and calls[0]["data"]["reason_code"] == run.CATALOG_REFUSED
+    written = json.dumps(audit.read("lab-001"), ensure_ascii=False)
+    assert WRONG_SHAPE_PLANTED not in written and cause not in written
+    kept = json.loads(sealed.text(result.record))
+    assert kept["reasons"] == [run.CATALOG_REFUSED_REASON] and kept["detail"] == result.detail
+
+
+# knight gate check under a catalog refused at the hash's read reports a
+# refusal with run.py's fixed words and exits 2, and the gate is never asked about a call with no hash. The catalog's
+# own message, which names the planted tool or quotes the planted line, is shown to the operator only through the
+# terminal cleaning (output.terminal), so no escape character reaches the terminal. Failed before: cli._exec_fields
+# turned the BindingError into no hash and the gate was asked.
+@pytest.mark.parametrize("planted", PLANTED)
+def test_knight_gate_check_on_a_refused_catalog_refuses_without_asking_the_gate(tmp_path, verified, home, docker, monkeypatch, capsys, planted):
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("    nmap:\n") == 1
+    path.write_text(text.replace("    nmap:\n", PLANTED[planted] + "    nmap:\n"), encoding="utf-8")
+    with pytest.raises(binding.BindingError, match="cannot read the catalog"):
+        binding.exec_sha256("scout", "nmap", None, SCAN["inputs"])
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a call under a refused catalog"))
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(SCAN), encoding="utf-8")
+    assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)]) == 2
+    out = capsys.readouterr()
+    lines = out.out.splitlines()
+    assert lines[:2] == ["refuse", f"  - {run.CATALOG_REFUSED_REASON}"]
+    assert "\x1b" not in out.out + out.err and "Traceback" not in out.err
+    if planted == "a tool name and its value":
+        # The tool's name, as the terminal cleaning shows it: the escape character is written out, not sent.
+        assert len(lines) == 3
+        assert lines[2].startswith(f"    detail: cannot read the catalog: catalog: evil\\x1b[31m{NAME_LONG} endpoint_bound must be true or false")
+    else:
+        assert len(lines) == 3 and lines[2].startswith("    detail: cannot read the catalog: ")
+    # Nothing is recorded: knight gate check writes no chain entry, refused or not.
+    assert audit.read("lab-001") == []
+
+
+# knight gate check under a catalog entry whose max_output_mb or projected key
+# has the wrong type or range refuses the call in run.py's fixed words and exits 2, and the gate is never asked. The
+# value, or the library's words about it, shows only on the detail line, as every catalog refusal's message does, and
+# nothing is recorded. Failed before item 7: cli._exec_fields took max_output_mb's BindingError, which had no cause, as
+# a call it cannot hash and asked the gate, and a projected key of the wrong shape raised a TypeError out of knight
+# gate check. Failed before: a date raised a TypeError out of knight gate check,
+# and a profiles list was refused in projection's own words with no cause, so the gate was asked.
+@pytest.mark.parametrize("key", WRONG_SHAPE)
+def test_knight_gate_check_refuses_a_catalog_value_of_the_wrong_shape_without_asking_the_gate(tmp_path, verified, home, docker, monkeypatch, capsys, key):
+    value, cause = WRONG_SHAPE[key]
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    set_entry(root, "nmap", key, value)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a call under a refused catalog"))
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(SCAN), encoding="utf-8")
+    assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)]) == 2
+    out = capsys.readouterr()
+    lines = out.out.splitlines()
+    assert lines == ["refuse", f"  - {run.CATALOG_REFUSED_REASON}", f"    detail: the catalog entry for nmap holds a value of the wrong type or range: {cause}"]
+    assert WRONG_SHAPE_PLANTED not in "\n".join(lines[:2]) + out.err and cause not in out.err and "Traceback" not in out.err
+    assert audit.read("lab-001") == []
+
+
+# Every other BindingError keeps the older behaviour: the call reaches the gate without a hash. Passed before and after.
+@pytest.mark.parametrize("cause", [None, profile.ProfileError("the profile refused the inputs")])
+def test_knight_gate_check_asks_the_gate_without_a_hash_for_any_other_binding_error(tmp_path, verified, home, docker, monkeypatch, capsys, cause):
+    def refused(*args, **kwargs):
+        raise binding.BindingError("the profile refused the inputs") from cause
+
+    asked: list = []
+
+    def ask(call, *args, **kwargs):
+        asked.append(dict(call))
+        return run.gate.Decision(allow=False, reasons=["the gate's own words"])
+
+    monkeypatch.setattr(cli.binding, "exec_sha256", refused)
+    monkeypatch.setattr(run.gate, "ask", ask)
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(SCAN), encoding="utf-8")
+    assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)]) == 2
+    assert capsys.readouterr().out.splitlines() == ["refuse", "  - the gate's own words"]
+    assert len(asked) == 1 and "exec_sha256" not in asked[0]
+
+
+# knight gate check reads the catalog once, before the profile's port and the hash read
+# it, so a call it never hashes (an osint lookup, or inputs that are not a mapping, for which _exec_fields returns {}
+# before any read) is refused under a refused catalog in run.py's fixed words, as knight run refuses it, and the gate
+# is never asked. A catalog sound at that read and refused at the hash's read still gives the same three lines. Failed
+# before for the two calls it does not hash: no catalog read refused them, profile._osint_port turned the refusal into
+# no egress_port, and the gate was asked; the stand-in gate below allows, so the command printed allow. The third case
+# guards the hash's read after the fix; before it there was no first read, so its stand-in fed the hash an empty
+# catalog and the gate was asked, which shows nothing about that read.
+UNHASHED = {
+    "an osint lookup": {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com"},
+    "inputs that are not a mapping": dict(SCAN, inputs=[1]),
+    "a call refused at the hash's read": SCAN,
+}
+
+
+@pytest.mark.parametrize("unhashed", UNHASHED)
+@pytest.mark.parametrize("planted", PLANTED)
+def test_knight_gate_check_refuses_every_call_under_a_refused_catalog(tmp_path, verified, home, docker, monkeypatch, capsys, planted, unhashed):
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("    nmap:\n") == 1
+    path.write_text(text.replace("    nmap:\n", PLANTED[planted] + "    nmap:\n"), encoding="utf-8")
+    if unhashed == "a call refused at the hash's read":
+        # The first read found the catalog sound, and it was changed before the hash read it.
+        real, reads = run.tools.catalog, []
+
+        def sound_once(root=None):
+            reads.append(root)
+            return {} if len(reads) == 1 else real(root)
+
+        monkeypatch.setattr(run.tools, "catalog", sound_once)
+    asked: list = []
+
+    def ask(call, *args, **kwargs):
+        asked.append(dict(call))
+        return run.gate.Decision(allow=True, reasons=[])
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(UNHASHED[unhashed]), encoding="utf-8")
+    assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)]) == 2
+    assert asked == []
+    out = capsys.readouterr()
+    lines = out.out.splitlines()
+    assert lines[:2] == ["refuse", f"  - {run.CATALOG_REFUSED_REASON}"] and len(lines) == 3
+    assert "\x1b" not in out.out + out.err and "Traceback" not in out.err
+    if planted == "a tool name and its value":
+        assert lines[2].startswith(f"    detail: cannot read the catalog: catalog: evil\\x1b[31m{NAME_LONG} endpoint_bound must be true or false")
+    else:
+        assert lines[2].startswith("    detail: cannot read the catalog: ")
+    assert audit.read("lab-001") == []
+
+
+# A catalog value the YAML library cannot build raised ValueError or IndexError out of tools.parse_catalog, neither of
+# them in run.CATALOG_UNREAD, so no reader took it for a refused catalog: knight run --call and knight gate check ended
+# in a traceback, the dispatcher wrote the error's type and text, the planted value included, into the call's chain
+# entry, and an osint lookup ended uncaught. tools.parse_catalog now turns any error of its one library call into a
+# CatalogError in fixed words, the original kept only as its cause. Each value sits in an entry whose name holds an
+# escape sequence and a 300 character string, and UNBUILT_TEXT holds both and each value's own part, so a refusal that
+# named the entry or quoted the value shows here.
+# Planted: !!int and !!float on text and !!int on empty text as well; tools.CatalogReader now refuses any
+# written tag before a value is built, naming its line (test_tools), so the values here carry no tag: four are plain
+# scalars the resolver takes for a timestamp and the library's constructor cannot build (ValueError). The fifth is deep
+# nesting: lists nested past Python's recursion limit, which the
+# library leaves through a RecursionError, with no tag or key for CatalogReader to refuse, so the wide catch alone
+# refuses it; a walk or a recursion added outside the catch, or the catch narrowed to the ValueError family, fails here.
+UNBUILT_LONG = "N" * 300
+UNBUILT = {
+    "an impossible date": "2026-11-31",
+    "a month past twelve": "2026-13-01",
+    "an hour past the day": "2026-11-12 25:00:00",
+    "a zone offset past a day": "2026-11-12T10:00:00+99:00",
+    "deep nesting": "[" * 2000 + "]" * 2000,
+}
+# The planted text, the escape character as json.dumps and repr write it, the part of each planted value no real
+# timestamp or list in the chain or the record can hold, and the words of each library error.
+UNBUILT_TEXT = ("\x1b", "\\u001b", "\\x1b", UNBUILT_LONG, UNBUILT_LONG.lower(), "evil", "2026-11-31", "2026-13-01",
+                "25:00:00", "+99:00", "[" * 8, "]" * 8, "invalid literal", "could not convert", "range", "must be",
+                "offset", "timedelta", "recursion", "Error", "Traceback")
+
+
+def unbuilt_entry(value: str) -> str:
+    """A catalog entry, written before another, whose name is planted text and whose last_reviewed is `value`."""
+    return f'    "evil\\x1b[31m{UNBUILT_LONG}":\n      last_reviewed: {value}\n'
+
+
+# UNBUILT_TEXT held the entry's planted name and the library's words but none of the
+# planted values, so a refusal that quoted a value passed every test that reads UNBUILT_TEXT. Failed before: no part
+# of any value was in the tuple.
+@pytest.mark.parametrize("value", UNBUILT)
+def test_unbuilt_text_holds_a_part_of_each_planted_value(value):
+    assert [s for s in UNBUILT_TEXT if s in UNBUILT[value] and s not in unbuilt_entry("")] != []
+
+
+class LibraryFault(Exception):
+    """A stand-in error of the YAML library call: none of ValueError, LookupError, RecursionError or run.CATALOG_UNREAD."""
+
+
+def _unbuilt_catalog(tmp_path, monkeypatch, value: str | None, swap_after_grandfather_read: bool = False) -> None:
+    """Every catalog read, the hash's and the harness's, reads a copy of the checkout whose tools.yaml has an entry with
+    `value` before nmap's; with `swap_after_grandfather_read`, the copy is sound until the grandfather read has read it.
+    With no value, the copy stays sound. The gate is never asked."""
+    root = tmp_path / "repo"
+    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("    nmap:\n") == 1
+    if value is not None:
+        unbuilt = text.replace("    nmap:\n", unbuilt_entry(value) + "    nmap:\n")
+        if swap_after_grandfather_read:
+            real = run.tools.grandfathered
+
+            def swapped(root=None):
+                found = real(root)
+                path.write_text(unbuilt, encoding="utf-8")
+                return found
+
+            monkeypatch.setattr(run.tools, "grandfathered", swapped)
+        else:
+            path.write_text(unbuilt, encoding="utf-8")
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a call under a refused catalog"))
+
+
+def _knight_run_refused_in_fixed_words(tmp_path, verified, capsys, hashed: bool = False) -> None:
+    """knight run --call on SCAN exits 2 with the fixed reason, its one chain entry and its sealed record carry fixed
+    words alone, and nothing planted reaches the output, the chain or the record. `hashed` says the hash's read
+    refused the catalog, whose BindingError puts its own words before the CatalogError's."""
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(SCAN), encoding="utf-8")
+    assert cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)]) == 2
+    out = capsys.readouterr()
+    lines = out.out.splitlines()
+    assert lines[:2] == ["refused", f"  - {run.CATALOG_REFUSED_REASON}"] and len(lines) == 3
+    assert [s for s in UNBUILT_TEXT if s in out.out + out.err] == []
+    record = Path(lines[2].removeprefix("record: "))
+    kept = json.loads(sealed.text(record))
+    words = run.tools.CATALOG_NOT_READ
+    assert kept["reasons"] == [run.CATALOG_REFUSED_REASON] and kept["detail"] == [f"cannot read the catalog: {words}" if hashed else words]
+    calls = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert len(calls) == 1
+    assert calls[0]["data"]["reasons"] == [run.CATALOG_REFUSED_REASON] and calls[0]["data"]["reason_code"] == run.CATALOG_REFUSED
+    written = json.dumps(audit.read("lab-001"), ensure_ascii=False) + sealed.text(record)
+    assert [s for s in UNBUILT_TEXT if s in written] == []
+
+
+@pytest.mark.parametrize("read", ["grandfather read", "hash read"])
+@pytest.mark.parametrize("value", UNBUILT)
+def test_knight_run_refuses_a_catalog_value_the_yaml_library_cannot_build_in_fixed_words(tmp_path, verified, home, docker, monkeypatch, capsys, value, read):
+    _unbuilt_catalog(tmp_path, monkeypatch, UNBUILT[value], swap_after_grandfather_read=read == "hash read")
+    _knight_run_refused_in_fixed_words(tmp_path, verified, capsys, hashed=read == "hash read")
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []
+
+
+@pytest.mark.parametrize("read", ["grandfather read", "hash read"])
+@pytest.mark.parametrize("value", UNBUILT)
+def test_the_dispatcher_records_a_catalog_value_the_yaml_library_cannot_build_in_fixed_words(tmp_path, verified, home, docker, monkeypatch, value, read):
+    from knight import dispatch
+
+    sealed.key("lab-001", verified[0])
+    _unbuilt_catalog(tmp_path, monkeypatch, UNBUILT[value], swap_after_grandfather_read=read == "hash read")
+    (result,) = dispatch.execute_many([dict(SCAN)], verified[0], verified[2], workers=1)
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    assert result.reasons == [run.CATALOG_REFUSED_REASON] and result.reason_code == run.CATALOG_REFUSED
+    words = run.tools.CATALOG_NOT_READ
+    assert result.detail == [words if read == "grandfather read" else f"cannot read the catalog: {words}"]
+    calls = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert len(calls) == 1
+    assert calls[0]["data"]["reasons"] == [run.CATALOG_REFUSED_REASON] and calls[0]["data"]["reason_code"] == run.CATALOG_REFUSED
+    written = json.dumps(audit.read("lab-001"), ensure_ascii=False) + repr(result) + sealed.text(result.record)
+    assert [s for s in UNBUILT_TEXT if s in written] == []
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []
+
+
+@pytest.mark.parametrize("value", UNBUILT)
+def test_knight_gate_check_refuses_a_catalog_value_the_yaml_library_cannot_build_in_fixed_words(tmp_path, verified, home, docker, monkeypatch, capsys, value):
+    _unbuilt_catalog(tmp_path, monkeypatch, UNBUILT[value])
+    file = tmp_path / "call.json"
+    file.write_text(json.dumps(SCAN), encoding="utf-8")
+    assert cli.main(["gate", "check", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(file)]) == 2
+    out = capsys.readouterr()
+    assert out.out.splitlines() == ["refuse", f"  - {run.CATALOG_REFUSED_REASON}", f"    detail: cannot read the catalog: {run.tools.CATALOG_NOT_READ}"]
+    assert [s for s in UNBUILT_TEXT if s in out.out + out.err] == []
+    assert audit.read("lab-001") == []
+
+
+# The one catch in tools.parse_catalog is wide on purpose: a stand-in for its library call that raises an error of a
+# type the library's constructors are not known to raise is refused the same way, so a catch narrowed to a list of
+# types fails here.
+def test_knight_run_refuses_any_error_of_the_yaml_library_call_in_fixed_words(tmp_path, verified, home, docker, monkeypatch, capsys):
+    assert not issubclass(LibraryFault, (ValueError, LookupError, RecursionError, *run.CATALOG_UNREAD))
+
+    def faulty(self):
+        raise LibraryFault(f"evil\x1b[31m{UNBUILT_LONG}")
+
+    _unbuilt_catalog(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(run.tools.CatalogReader, "get_single_data", faulty)
+    _knight_run_refused_in_fixed_words(tmp_path, verified, capsys)
+    assert docker.calls == [] and docker.argvs == [] and docker.guard_events == [] and _claims() == []
+
+
+# --- agent_scan_inspect_v1's records go to their own run record field --------------------------------
+# The test below failed before its fix: run.py routed no field called inventory, so the call failed as unrouted_field.
+# The final branch stores records as assets, which the port inventory reads as open ports, so an inventory record must
+# never reach it.
+AGENT_SCAN_FIXTURES = Path(__file__).parent / "fixtures" / "agent_scan"
+
+
+def test_inventory_records_are_stored_in_their_own_field_and_never_as_assets(verified, home, monkeypatch):
+    # An nmap call whose parser files its records under inventory reaches the inventory arm, never the assets arm.
+    _routed_as(monkeypatch, "inventory")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.reason_code is None, (result.reasons, result.reason_code)
+    body = sealed.body(result.record)
+    assert [(r["target"], r["port"]) for r in result.inventory] == [("juice-shop.lab.test", 3000)]
+    assert body["inventory"] == result.inventory and body["assets"] is None and result.assets is None
+    # The real inspect parser in the same call's place, reading the recorded-style ledgerline capture: its records land
+    # in inventory with the target named, and no description, which it hashes, is in the sealed record.
+    inspect_entry = parsers.REGISTRY["agent_scan_inspect_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(inspect_entry, name="nmap_xml_v1"))
+    data = (AGENT_SCAN_FIXTURES / "ledgerline.json").read_bytes()
+    # _routed_as files the entry in place under inventory, which the inspect parser's entry already names.
+    _routed_as(monkeypatch, "inventory", data)
+    result = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    expected = [{"target": "juice-shop.lab.test", **r} for r in parse.agent_scan_inspect_v1(data)]
+    assert body["inventory"] == result.inventory == expected and body["assets"] is None and result.assets is None
+    assert [r["signals"] for r in body["inventory"] if r["record"] == "tool"] == [
+        [],
+        [],
+        ["length_over_cap", "references_local_path", "imperative_to_model"],
+    ]
+    said = json.dumps(body)
+    assert "assistant" not in said and "~/.config" not in said and "ledgerline.lab.test" not in said
+    # The asset inventory reads assets only, so neither run lists a port.
+    assert run.assets("lab-001", "r1") == [] and run.assets("lab-001", "r2") == []
+
+
+# An inspect call's run record says which server its inventory was read from, so findings name
+# the server from the chain alone and never from the scope. The scheme, port and path are the ones run.mcp_slots filled
+# from the signed entry for this call, and the server is the id the harness set on it; nothing comes from the tool's
+# output or the server's reply. The origin is in the sealed record body alone, never in the chain's call entry. The
+# test below failed before its fix: the inventory arm wrote no origin.
+def test_an_inspect_record_names_the_signed_server_it_read_in_its_sealed_body_and_not_in_its_call_entry(verified, home, monkeypatch):
+    from test_parse import AS_URL, as_server, inspect
+
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    # The output names a server url of its own; it reaches no field of the origin.
+    fake.answers["mcp-scan.inspect"] = lambda r: inspect(as_server())
+    signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/mcp/v1"), dict(MCP_SERVER, id="second", port=9090, path="/other")])
+    result = run.execute(dict(INSPECT), signed, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    body = sealed.body(result.record)
+    assert body["origin"] == {"scheme": "http", "port": 8080, "path": "/mcp/v1", "server": "ledgerline"}
+    assert body["inventory"] == result.inventory and len(body["inventory"]) == 2
+    assert AS_URL not in json.dumps(body["origin"]) and "8000" not in json.dumps(body["origin"])
+    # A call to the other port of the same target names the other entry, its path and its id.
+    other = run.execute(dict(INSPECT, run_id="m2", inputs={"port": 9090}), signed, verified[2])
+    assert other.status == "done", (other.reasons, other.detail)
+    assert sealed.body(other.record)["origin"] == {"scheme": "http", "port": 9090, "path": "/other", "server": "second"}
+    # The call entry is built from named keys (run._record_call), and origin is none of them.
+    entries = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert len(entries) == 2
+    for entry in entries:
+        assert "origin" not in entry
+        assert "/mcp/v1" not in json.dumps(entry) and "/other" not in json.dumps(entry)
+
+
 # --- A signed scope routes its engagement's web calls to knight-net ------------------------------
 # Each test below failed before the change: every call took the lanes daemon, whatever the scope named.
 
@@ -11148,9 +12294,9 @@ def test_docker_runs_own_exit_never_ends_a_call_done_whatever_its_record_says(ve
 
 # --- a call to a profile with ATLAS ids carries them as atlas_ids ------------------------------
 # The first test and the profile-names-two case failed before their fix: no call entry or run record carried a
-# profile's ATLAS ids; the no-key tests pin the shape that must not change. No shipped profile
-# names one on main (only an ai or mcp profile may), so these give the loaded nmap profile ATLAS ids through
-# Profile.atlas. The key exists only when the profile names an id, so every
+# profile's ATLAS ids; the no-key tests pin the shape that must not change. Only an ai or mcp profile may name one
+# (garak's and mcp-scan's shipped ones do), so these give the loaded nmap profile ATLAS ids through Profile.atlas, which
+# runs without an ai or mcp scope. The key exists only when the profile names an id, so every
 # other entry and record keeps the shape the parity pair and tests/test_unstopped_line.py's key sets hold.
 ATLAS_IDS = ("AML.T0051.000", "AML.T0051.001")
 

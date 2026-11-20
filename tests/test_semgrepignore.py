@@ -30,7 +30,7 @@ GUARD_SAYS = "no scan runs while a .semgrepignore file is in the tree"
 SHELL_CALL = 'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n'
 # The top folders and files the policy scan reads. test_the_docs_name_the_folders_the_scan_reads holds the Semgrep
 # bullet in docs/maintenance.md to the same list.
-SCANNED_TOP = {"broker", "crawler", "evals", "lab", "osint", "replay", "scripts", "setup.py", "src", "zap"}
+SCANNED_TOP = {"agent-scan", "broker", "crawler", "evals", "lab", "osint", "replay", "scripts", "setup.py", "src", "zap"}
 
 
 def _module(root: Path):

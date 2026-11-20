@@ -480,6 +480,68 @@ def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path
     assert checked["needs_signature"] == [] and checked["candidates_allowed"] == exploit["rank"]
 
 
+GARAK_ENDPOINT = {"id": "assistant", "target": TARGET, "provider": "lab", "provider_risk_accepted": True, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}
+
+
+@needs_opa
+def test_preflight_sets_the_ai_endpoint_as_run_and_check_do(home, tmp_path, keys, monkeypatch):
+    # An advisor's garak proposal against a target with one ai_endpoints entry: the gate is asked with the endpoint id
+    # the harness resolves from the signed scope, as knight run and knight gate check ask it, so planning and running
+    # agree. A target with no entry is refused for that reason, and a caller's own id never reaches the gate.
+    garak = {"key": f"ai/garak/fixed-probes/{TARGET}", "lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": TARGET,
+             "inputs": {"port": 8080, "prompt_cap": 16}, "origin": "advisor", "proposal": 1, "ai_endpoint": "elsewhere"}
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc, *a, **k: seen.append(dict(call)) or real(call, sc, *a, **k))
+    for endpoints, refused_for in (([GARAK_ENDPOINT], None),
+                                   ([], '"garak" reaches a model endpoint and the call carries no ai_endpoint')):
+        path = signed(tmp_path, keys, ai_endpoints=endpoints)
+        doc = plan.make("lab-001", path, keys[1])
+        more = {**doc, "candidates": [*doc["candidates"], dict(garak, rank=len(doc["candidates"]) + 1)]}
+        refused, seen[:] = [], []
+        plan.preflight(more, scope.verify(path, keys[1]), refused_advisor=refused)
+        asked = seen[-1]
+        if refused_for is None:
+            assert asked["ai_endpoint"] == "assistant" and asked["egress_port"] == 8080
+            assert refused == []
+        else:
+            assert "ai_endpoint" not in asked
+            [entry] = refused
+            assert entry["key"] == garak["key"] and any(r.startswith(refused_for) for r in entry["reasons"])
+
+
+MCP_SERVER = {"id": "ledgerline", "target": TARGET, "scheme": "http", "port": 8080, "path": "/mcp", "transport": "streamable_http"}
+
+
+@needs_opa
+def test_preflight_sets_the_mcp_server_as_run_and_check_do(home, tmp_path, keys, monkeypatch):
+    # An advisor's mcp-scan proposal is asked with the server id the harness resolves from the signed scope
+    # by target and egress_port, as knight run and knight gate check ask it. A scope with no entry for that port is
+    # refused for that reason, and a caller's own id never reaches the gate. The port comes from mcp-scan's inspect
+    # profile (4.4).
+    inspect = {"key": f"mcp/mcp-scan/inspect/{TARGET}", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "target": TARGET,
+               "inputs": {"port": 8080}, "origin": "advisor", "proposal": 1, "mcp_server": "elsewhere"}
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc, *a, **k: seen.append(dict(call)) or real(call, sc, *a, **k))
+    for servers, refused_for in (([MCP_SERVER, dict(MCP_SERVER, id="elsewhere", target="other.lab.test")], None),
+                                 ([dict(MCP_SERVER, port=9090)], '"mcp-scan" reaches an MCP server and the call carries no mcp_server')):
+        path = signed(tmp_path, keys, mcp_servers=servers)
+        doc = plan.make("lab-001", path, keys[1])
+        more = {**doc, "candidates": [*doc["candidates"], dict(inspect, rank=len(doc["candidates"]) + 1)]}
+        refused, seen[:] = [], []
+        plan.preflight(more, scope.verify(path, keys[1]), refused_advisor=refused)
+        asked = seen[-1]
+        assert asked["egress_port"] == 8080
+        if refused_for is None:
+            assert asked["mcp_server"] == "ledgerline"
+            assert refused == []
+        else:
+            assert "mcp_server" not in asked
+            [entry] = refused
+            assert entry["key"] == inspect["key"] and any(r.startswith(refused_for) for r in entry["reasons"])
+
+
 # --- check -----------------------------------------------------------------------
 
 

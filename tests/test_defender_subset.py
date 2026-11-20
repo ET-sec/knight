@@ -188,7 +188,10 @@ def test_the_layer_validates_against_the_pinned_layer_schema(verified, home, doc
 def test_the_layer_names_only_ids_the_shipped_profiles_declare(verified, home, docker, clock, tmp_path, capsys):  # noqa: F811
     declared: dict[str, list[str]] = {}
     for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
-        declared[f"{path.parent.name}/{path.stem}"] = yaml.safe_load(path.read_text(encoding="utf-8"))["attack"]
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        # An ai or mcp profile may name MITRE ATLAS ids under atlas alone, and then declares no ATT&CK id
+        # for the layer. attack is read whenever it is there, as before, so a profile that names neither still fails.
+        declared[f"{path.parent.name}/{path.stem}"] = data["attack"] if "attack" in data or "atlas" not in data else []
     assert declared["scout/nmap"] and declared["scout/naabu"]
     engagement(verified)
     doc, _ = navigator(tmp_path, capsys)

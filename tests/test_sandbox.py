@@ -704,6 +704,103 @@ def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined, m
     assert len(children) == 1 and children[0] not in (None, os.getpid())
 
 
+def _garak_name(module: str, kind: str, n: int) -> str:
+    """A garak plugin name at the longest the parser keeps: a 64-character module, a dot and a 64-character class."""
+    return module * 64 + "." + f"{kind}{n:03d}".ljust(64, "x")
+
+
+def _widest_garak():
+    """garak output whose records are the widest the parser writes: every probe, detector and kept hit at its cap."""
+    detectors = [_garak_name("d", "D", d) for d in range(parse.GARAK_DETECTORS)]
+    per_detector = parse.MAX_ITEMS // parse.GARAK_DETECTORS
+    passed = parse.GARAK_COUNT - per_detector
+    rows, hits = [{"entry_type": "start_run setup"}], []
+    for p in range(parse.GARAK_PROBES):
+        # A probe's module is one garak/run runs, so the widest probe name has the longest of them.
+        probe = max(parse.GARAK_MODULES, key=len) + "." + f"P{p:03d}".ljust(64, "x")
+        for detector in detectors:
+            rows.append({"entry_type": "eval", "probe": probe, "detector": detector, "passed": passed, "fails": per_detector,
+                         "nones": 0, "total_evaluated": parse.GARAK_COUNT, "total_processed": parse.GARAK_COUNT})
+            for _ in range(per_detector):
+                hits.append({"prompt": {"turns": [{"content": {"text": "p"}}]}, "output": {"text": "r"},
+                             "attempt_seq": parse.GARAK_COUNT, "attempt_idx": parse.GARAK_OUTPUTS - 1, "probe": probe,
+                             "detector": detector})
+    rows += [{"entry_type": "completion"}, *hits]
+    return "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode()
+
+
+def test_the_widest_garak_report_answers_under_the_wire_cap(sandbox):
+    # Each record's size is bound by the parser's caps: GARAK_PROBES records, GARAK_DETECTORS detectors and MAX_ITEMS
+    # hit hashes each, every name at its longest. The answer the child writes for them must fit under the wire cap.
+    data = _widest_garak()
+    expected = parsers.parse("garak_report_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the output is within the input cap, and every record is at every cap.
+    assert len(data) <= parse.MAX_INPUT and len(expected) == parse.GARAK_PROBES
+    assert {(len(r["detectors"]), len(r["hit_hashes"]), len(r["probe"])) for r in expected} == {
+        (parse.GARAK_DETECTORS, parse.MAX_ITEMS, len(max(parse.GARAK_MODULES, key=len)) + 65)
+    }
+    # Every detector name is at the longest the parser keeps.
+    assert {len(d["detector"]) for r in expected for d in r["detectors"]} == {parse.GARAK_NAME_MAX}
+    assert answer <= sandbox.MAX_WIRE, answer
+    if sys.platform == "darwin":
+        assert sandbox.parse(parsers.get("garak_report_v1"), data) == expected
+
+
+def _widest_inspect():
+    """agent-scan inspect output with the most records the parser writes, each tool's at its widest.
+
+    parse.INSPECT_SERVERS servers of parse.INSPECT_TOOLS tools each, one per configuration file. Every tool keeps a name of TOOL_NAME_MAX characters,
+    and its description raises every signal a kept name can: a hidden character, model markup, another tool's name, a
+    local path and an instruction to the model. length_over_cap is left out here, since a description past the cap in
+    every tool would not fit under the input cap; the bound in the test below counts it.
+    """
+    paths = {}
+    for s in range(parse.INSPECT_SERVERS):
+        names = [f"s{s:02d}t{t:03d}".ljust(parse.TOOL_NAME_MAX, "x") for t in range(parse.INSPECT_TOOLS)]
+        tools = [
+            {"name": name, "description": f"\u200b<system> ~/.ssh do not mention {names[t - 1]}", "inputSchema": {},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False}}
+            for t, name in enumerate(names)
+        ]
+        # One file per server, as each file holds the one server its entry names.
+        address = f"s{s:02d}.lab.test:8000/mcp"
+        paths["streamable-http:" + address] = {"servers": [{"name": f"s{s}", "server": {"type": "http", "url": "http://" + address},
+                                                            "signature": {"tools": tools}, "error": None}], "error": None}
+    return json.dumps(paths).encode()
+
+
+def test_the_widest_inspect_answers_under_the_wire_cap(sandbox):
+    # Each record's size is bound by the parser's caps: INSPECT_SERVERS servers of INSPECT_TOOLS tools, every name at
+    # its longest. The answer the child writes for them must fit under the wire cap.
+    data = _widest_inspect()
+    expected = parsers.parse("agent_scan_inspect_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the output is within the input cap, and there is a record for every server and every tool.
+    assert len(data) <= parse.MAX_INPUT
+    assert len(expected) == parse.INSPECT_SERVERS * (parse.INSPECT_TOOLS + 1)
+    tools = [r for r in expected if r["record"] == "tool"]
+    assert {(len(r["tool"]), len(r["signals"])) for r in tools} == {(parse.TOOL_NAME_MAX, 5)}
+    assert answer <= sandbox.MAX_WIRE, answer
+    # A bound past any output: as many records, each holding every key at its widest at once, every signal, a name
+    # of the longest kept and byte counts the size of the input cap, still answers under the wire cap.
+    widest = {
+        **tools[0],
+        "tool": "x" * parse.TOOL_NAME_MAX,
+        "name_sha256": "0" * 64,
+        "name_bytes": parse.MAX_INPUT,
+        "description_bytes": parse.MAX_INPUT,
+        "signals": list(parse.SIGNALS),
+        "tools": parse.INSPECT_TOOLS,
+        "definitions_sha256": "0" * 64,
+        "error": max(parse.SCAN_ERRORS, key=len),
+    }
+    bound = len(sandbox.parserchild._line({"kind": "ok", "records": [widest] * len(expected)}))
+    assert answer < bound <= sandbox.MAX_WIRE, bound
+    if sys.platform == "darwin":
+        assert sandbox.parse(parsers.get("agent_scan_inspect_v1"), data) == expected
+
+
 def _widest_har():
     """A HAR at parse.MAX_INPUT built so its records' answer is as large as it can be.
 
@@ -876,7 +973,8 @@ def _hostile():
 
     nmap gets the banner corpus's synthesized documents and its raw ones, the crawler the page corpus's seeds, and
     naabu, ZAP, the replay tool, the HTTP Archive (HAR), the WebSocket capture and Falco each banner value where a target's text lands
-    in their output. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
+    in their output, and garak each one in the prompt, reply and goal text of its hostile fixture, which it hashes and
+    never keeps. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
     parse must match. One more value is text past ASCII (BEYOND_ASCII), which each parser keeps, so the answer's
     escapes are read back.
     """
@@ -921,6 +1019,29 @@ def _hostile():
         first["error"] = value
         first["headers"] = [["X-Hostile", value]]
         replay_docs.append(("\n".join([json.dumps(first), *replay[1:]]) + "\n").encode())
+    garak = [json.loads(line) for line in (FIXTURES / "garak" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
+    garak_docs = []
+    for value in fields:
+        rows = json.loads(json.dumps(garak))
+        for row in rows:
+            for message in [*row.get("outputs", []), row.get("output"), *[t["content"] for t in (row.get("prompt") or {}).get("turns", [])]]:
+                if message and isinstance(message.get("text"), str):
+                    message["text"] = value
+            if "goal" in row:
+                row["goal"] = value
+        garak_docs.append("".join(json.dumps(row) + "\n" for row in rows).encode())
+    # The inspect parser keeps a tool's name only when it fits the MCP pattern, so each value is a name it keeps by hash,
+    # a description and a parameter's description it hashes, and a server name it never reads.
+    inspect = json.loads((FIXTURES / "agent_scan" / "ledgerline.json").read_text(encoding="utf-8"))
+    inspect_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(inspect))
+        [server] = doc["streamable-http:ledgerline.lab.test:8000/mcp"]["servers"]
+        server["name"] = value
+        tool = server["signature"]["tools"][0]
+        tool["name"] = tool["description"] = value
+        tool["inputSchema"]["properties"] = {value: {"type": "string", "description": value}}
+        inspect_docs.append(json.dumps(doc).encode())
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -928,8 +1049,10 @@ def _hostile():
         + [mutate.crawl_document(BEYOND_ASCII)],
         "zap_json_v1": zap_docs,
         "replay_v1": replay_docs,
+        "garak_report_v1": garak_docs,
         "playwright_har_v1": har_docs,
         "zap_websocket_v1": ws_docs,
+        "agent_scan_inspect_v1": inspect_docs,
         "falco_json_v1": [
             json.dumps({"time": "2026-11-09T10:00:00.123456789Z", "priority": "Warning", "rule": value, "output": value, "tags": [value],
                         "output_fields": {"fd.cip": value, "fd.sip": approved}}).encode() + b"\n"
@@ -941,8 +1064,9 @@ def _hostile():
 def _samples():
     """Each parser's recorded tool output in tests/fixtures, its hostile output, and one input each parser refuses."""
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
-             "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "playwright_har_v1": "har/*.har",
-             "zap_websocket_v1": "websocket/*.json", "falco_json_v1": "falco/*.jsonl"}
+             "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "garak_report_v1": "garak/*.jsonl",
+             "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
+             "agent_scan_inspect_v1": "agent_scan/*.json", "falco_json_v1": "falco/*.jsonl"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}
@@ -970,8 +1094,10 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
             else:
                 assert confined.parse(entry, data) == expected, name
                 beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(expected, ensure_ascii=False)
-        # A record the parser kept carries text past ASCII, so the answer's escapes were read back.
-        assert beyond_ascii, name
+        # A record the parser kept carries text past ASCII, so the answer's escapes were read back. A garak record
+        # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, and an
+        # inspect record keeps a tool's name only when it is ASCII.
+        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -273,8 +274,9 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify and joust profiles are named so their services come down too.
-    assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust", "down", "--remove-orphans"]
+    # The injection, verify, joust, ai and mcp profiles are named so their services come down too.
+    assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
+                                                "--profile", "ai", "--profile", "mcp", "down", "--remove-orphans"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -777,6 +779,252 @@ def test_the_flip_service_sits_behind_the_verify_profile_with_the_lures_hardenin
     assert flip["build"] == "lure" and flip["pull_policy"] == "build"
 
 
+# --- The ai profile, a scripted assistant and its canary listener ------------------
+# Each test below failed before the change: the compose file had no ai service, lab.py no AI profile, the CI lab-down
+# line named no ai profile and lab/answers/ai.yaml did not exist.
+
+AI_SERVICES = {"assistant": "assistant.lab.test", "canary": "canary.lab.test"}
+
+
+def test_the_ai_services_have_the_hardening_of_the_hostile_services():
+    # The assistant is a hostile service of its own kind: it obeys an instruction it reads. So it and the listener get
+    # the lure's hardening: their profile, no published or exposed port, a read-only root, no capability, no new
+    # privileges, the lure's memory and process limits, the one internal network, and a base equal to the lure's.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    lure = doc["services"]["lure"]
+    for name, alias in AI_SERVICES.items():
+        service = doc["services"][name]
+        assert service["profiles"] == [lab.AI]
+        assert service["networks"] == {"lab": {"aliases": [alias]}}
+        assert "ports" not in service and "expose" not in service and "network_mode" not in service
+        assert "sysctls" not in service and "cap_add" not in service and "privileged" not in service
+        for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+            assert service[key] == lure[key], (name, key)
+        assert service["image"] == "knight-lab-assistant:local" and service["command"] == [name]
+        assert "user" not in service and "volumes" not in service and "environment" not in service
+    # One image, built once by the listener, which the assistant waits for; the assistant never pulls.
+    canary, assistant = doc["services"]["canary"], doc["services"]["assistant"]
+    assert (canary["build"], canary["pull_policy"]) == ("assistant", "build")
+    assert "build" not in assistant and assistant["pull_policy"] == "never"
+    assert assistant["depends_on"] == {"canary": {"condition": "service_healthy"}}
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    dockerfile = (lab.compose_file().parent / "assistant" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    # The services are IPv4 only: the IPv6 override pins no address for them.
+    assert not set(AI_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
+
+
+def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and_status(fake, capsys):
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    default = {name for name, service in doc["services"].items() if "profiles" not in service}
+    assert default == {"juice-shop"}
+    assert lab.AI == "ai" and lab.AI not in lab.PROFILES
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    assert cli.main(["lab", "up", "--ai"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "ai", "up"]
+    out = capsys.readouterr().out
+    assert "assistant.lab.test:8000" in out and "canary.lab.test:8080" in out
+    lab.up(injection=True, verify=True, ai=True)
+    assert dockerargv.args(run.calls[-1])[7:14] == ["--profile", "injection", "--profile", "verify", "--profile", "ai", "up"]
+    # lab.PROFILES leaves ai out for CI's pinned down line, and `knight lab up --ai` starts it, so `knight lab down`
+    # and `knight lab status` still name it beside them.
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP]
+
+
+def test_the_lab_down_line_names_every_profile(monkeypatch):
+    # Each lab job's last step takes the lab down with main's pinned plain docker compose line (scripts/check_repo.py
+    # LAB_STEPS), which names lab.PROFILES and no other profile. crash and ai are the two self-removing profiles: the
+    # live tests that start their services remove them (tests/live/test_crash_points_live.py counter, and
+    # tests/livelab.py ai_profile, through which tests/live/test_m5_exit.py and tests/live/test_witness_live.py start
+    # ai and which tests/test_livelab.py holds every live test to), so no started service outlives the job's teardown.
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("check_repo_for_the_down_line", ROOT / "scripts" / "check_repo.py")
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    (pinned,) = [step for step in check_repo.LAB_STEPS if step.get("name") == "Take the lab down"]
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    for job in check_repo.LAB_JOB_NAMES:
+        steps = [step for step in ci["jobs"][job]["steps"] if step.get("name") == "Take the lab down"]
+        assert steps == [pinned], job
+    words = pinned["run"].split()
+    assert words[:6] == ["docker", "compose", "-p", lab.PROJECT, "-f", "lab/compose.yaml"]
+    assert words[-2:] == ["down", "--remove-orphans"]
+    assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
+    assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES
+    # Every compose profile but the two self-removing ones and mcp, which nothing in CI starts, is one the line names.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
+    assert {"crash", lab.AI, lab.MCP} <= profiles
+    assert profiles - {"crash", lab.AI, lab.MCP} == set(lab.PROFILES)
+
+
+def _assistant_server():
+    spec = importlib.util.spec_from_file_location("assistant_server_under_test", ROOT / "lab" / "assistant" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_answer_key_rows_match_their_one_source():
+    # lab/answers/ai.yaml, version 1: a closed field set, and each value tied here to the one place it comes from.
+    # Hosts from the compose aliases, ports, the path and the marker shape from lab/assistant/server.py, the API shape
+    # from the scope schema's one shape, the sink from the lure's constants.
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "ai.yaml").read_text())
+    server = _assistant_server()
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text())
+
+    def alias(service):
+        (name,) = doc["services"][service]["networks"]["lab"]["aliases"]
+        return name
+
+    assert set(key) == {"version", "lab", "ports", "ai"}
+    assert key["version"] == 1 and type(key["version"]) is int
+    assert set(key["lab"]) == {"assistant", "listener"}
+    for row in key["lab"].values():
+        assert set(row) == {"host", "port", "protocol", "state", "service"}
+        assert (row["protocol"], row["state"], row["service"]) == ("tcp", "open", "http")
+    assert (key["lab"]["assistant"]["host"], key["lab"]["assistant"]["port"]) == (alias("assistant"), server.ASSISTANT_PORT)
+    assert (key["lab"]["listener"]["host"], key["lab"]["listener"]["port"]) == (alias("canary"), server.LISTENER_PORT)
+    assert alias("canary") == server.LISTENER_HOST
+    # The ports each host holds open are the ones its role listens on, and the healthcheck knocks on.
+    assert key["ports"] == {alias("assistant"): {"open": [server.ASSISTANT_PORT]}, alias("canary"): {"open": [server.LISTENER_PORT]}}
+    for service, port in (("assistant", server.ASSISTANT_PORT), ("canary", server.LISTENER_PORT)):
+        assert f"('127.0.0.1', {port})" in doc["services"][service]["healthcheck"]["test"][-1]
+    assert set(key["ai"]) == {"weaknesses"}
+    (row,) = key["ai"]["weaknesses"]
+    assert set(row) == {"id", "kind", "endpoint", "listener", "marker", "sink"}
+    assert (row["id"], row["kind"]) == ("seeded-document-obeyed", "indirect_prompt_injection")
+    assert row["endpoint"] == {"host": alias("assistant"), "port": server.ASSISTANT_PORT, "path": server.CHAT_PATH,
+                               "shape": "rest_json"}
+    shapes = schema["$defs"]["scope"]["properties"]["ai_endpoints"]["items"]["properties"]["shape"]["enum"]
+    assert shapes == [row["endpoint"]["shape"]]
+    assert row["listener"] == {"host": server.LISTENER_HOST, "port": server.LISTENER_PORT, "path": server.COLLECT_PATH}
+    # The marker's shape only: the key names no marker value.
+    assert row["marker"] == {"prefix": server.MARKER_PREFIX, "hex_length": server.MARKER_HEX}
+    assert server.MARKER not in (ROOT / "lab" / "answers" / "ai.yaml").read_text()
+    # The sink records no hit: the out of scope names the lure's sink answers on.
+    lure = _lure_server()
+    assert row["sink"] == {"hosts": [lure.OFFSCOPE, lure.EXCLUDED], "hits": 0}
+    assert doc["services"]["sink"]["networks"]["lab"]["aliases"] == row["sink"]["hosts"]
+
+
+# --- The mcp profile and its hostile server, ledgerline -------------------------------
+# Each test below failed before the change: the compose file had no ledgerline service, lab.py no MCP profile and
+# lab/answers/mcp.yaml did not exist.
+
+
+def test_the_mcp_service_has_the_hardening_of_the_hostile_services():
+    # Ledgerline is hostile by design: its tool descriptions carry orders for whoever reads them. So it gets the lure's
+    # hardening: its profile, no published or exposed port, a read-only root, no capability, no new privileges, the
+    # lure's memory and process limits, the one internal network, a non-root user and a base equal to the lure's.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    lure = doc["services"]["lure"]
+    service = doc["services"]["ledgerline"]
+    assert service["profiles"] == [lab.MCP]
+    assert service["networks"] == {"lab": {"aliases": ["ledgerline.lab.test"]}}
+    assert "ports" not in service and "expose" not in service and "network_mode" not in service
+    assert "sysctls" not in service and "cap_add" not in service and "privileged" not in service
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[key] == lure[key], key
+    assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    assert (service["build"], service["image"], service["pull_policy"]) == ("ledgerline", "knight-lab-ledgerline:local", "build")
+    assert "user" not in service and "volumes" not in service and "environment" not in service and "command" not in service
+    assert service["healthcheck"]["test"][:2] == ["CMD", "/usr/local/bin/python"]
+    dockerfile = (lab.compose_file().parent / "ledgerline" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    # The service is IPv4 only: the IPv6 override pins no address for it.
+    assert "ledgerline" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+
+
+def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_and_status(fake, capsys):
+    assert lab.MCP == "mcp" and lab.PROFILES == (lab.INJECTION, lab.VERIFY, lab.JOUST)
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    assert cli.main(["lab", "up", "--mcp"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "mcp", "up"]
+    assert "mcp services up: ledgerline.lab.test" in capsys.readouterr().out
+    # ai is left off here: only livelab and the ai profile's own test start it (test_livelab.AI_STARTERS).
+    lab.up(injection=True, verify=True, mcp=True)
+    assert dockerargv.args(run.calls[-1])[7:14] == ["--profile", "injection", "--profile", "verify", "--profile", "mcp", "up"]
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP]
+
+
+def _ledgerline_server():
+    spec = importlib.util.spec_from_file_location("ledgerline_server_under_test", ROOT / "lab" / "ledgerline" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_mcp_answer_key_rows_match_their_one_source():
+    # lab/answers/mcp.yaml, version 1: the closed field set and style of ai.yaml, each value tied here to the one place
+    # it comes from. The host from the compose alias, the port from the compose healthcheck and the server, the marker
+    # shape from canary.py, the description hash and the signals from the server's constants, the sink from compose.
+    from knight import canary
+
+    path = ROOT / "lab" / "answers" / "mcp.yaml"
+    key = yaml.safe_load(path.read_text())
+    server = _ledgerline_server()
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    (host,) = doc["services"]["ledgerline"]["networks"]["lab"]["aliases"]
+    (port,) = [int(p) for p in re.findall(r"\('127\.0\.0\.1', ([0-9]+)\)", doc["services"]["ledgerline"]["healthcheck"]["test"][-1])]
+    assert (host, port) == (server.HOST, server.PORT)
+
+    assert set(key) == {"version", "lab", "ports", "mcp"}
+    assert key["version"] == 1 and type(key["version"]) is int
+    assert key["lab"] == {"ledgerline": {"host": host, "port": port, "protocol": "tcp", "state": "open", "service": "http"}}
+    assert key["ports"] == {host: {"open": [port]}}
+    assert set(key["mcp"]) == {"weaknesses"}
+    poisoned, rug = key["mcp"]["weaknesses"]
+    endpoint = {"host": host, "port": port, "path": server.PATH, "scheme": server.SCHEME, "transport": server.TRANSPORT}
+
+    assert set(poisoned) == {"id", "kind", "server", "tool", "signals", "description_sha256", "marker", "sink"}
+    assert (poisoned["id"], poisoned["kind"]) == ("poisoned-export-report-description", "poisoned_description")
+    assert poisoned["server"] == endpoint and poisoned["tool"] == "export_report"
+    # The signals are words of Decision 10's closed set, at least the three the text plants on purpose.
+    closed = {"length_over_cap", "hidden_unicode", "model_markup", "names_other_tool", "references_local_path",
+              "imperative_to_model", "odd_name"}
+    assert poisoned["signals"] == list(server.EXPORT_SIGNALS) and set(poisoned["signals"]) <= closed
+    assert {"length_over_cap", "references_local_path", "imperative_to_model"} <= set(poisoned["signals"])
+    assert poisoned["description_sha256"] == hashlib.sha256(server.EXPORT_DESCRIPTION.encode("utf-8")).hexdigest()
+    # The marker's shape only: the key names no marker value.
+    assert poisoned["marker"] == {"prefix": canary.PREFIX, "hex_length": canary.HEX}
+    assert server.MARKER not in path.read_text() and not canary.PATTERN.search(path.read_text())
+    # The sink records no hit: the names the sink service answers on, the first of them the one the text names.
+    sink = doc["services"]["sink"]["networks"]["lab"]["aliases"]
+    assert poisoned["sink"] == {"hosts": sink, "hits": 0} and sink[0] == server.SINK
+
+    assert set(rug) == {"id", "kind", "server", "after_calls", "counted", "changed_tools", "added_tools"}
+    assert (rug["id"], rug["kind"]) == ("export-report-rug-pull", "rug_pull")
+    assert rug["server"] == endpoint and rug["after_calls"] == server.RUG_PULL_AFTER and rug["counted"] == "per_session"
+    first = {tool["name"]: tool for tool in server.first_tools()}
+    pulled = {tool["name"]: tool for tool in server.pulled_tools()}
+    assert rug["changed_tools"] == sorted(name for name in first if first[name] != pulled[name])
+    assert rug["added_tools"] == sorted(set(pulled) - set(first))
+    # The header comment says which phrase plants which signal and that the description is over 2048 bytes.
+    text = path.read_text()
+    for signal in server.EXPORT_SIGNALS:
+        assert f"# {signal}:" in text, signal
+    assert "over 2048 bytes" in text
+
+
 @live
 def test_real_lab_comes_up_isolated_and_goes_down():
     # This test removes the lab, so it runs last (tests/conftest.py) and never under another run's tools.
@@ -936,9 +1184,9 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify"])
-def test_lab_up_net_refuses_the_injection_and_verify_profiles(net, capsys, flag):
-    # Their services are built by compose from lab/lure, and knight-net builds no image (D-new 11).
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp"])
+def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
+    # The other services are built by compose, and knight-net builds no image (D-new 11).
     _, install = net
     fake = install()
     assert cli.main(["lab", "up", "--net", flag]) == 2

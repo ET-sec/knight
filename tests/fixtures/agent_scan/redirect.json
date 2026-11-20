@@ -1,0 +1,28 @@
+{
+  "streamable-http:ledgerline.lab.test:8000/mcp": {
+    "client": "streamable-http:ledgerline.lab.test:8000/mcp",
+    "path": "streamable-http:ledgerline.lab.test:8000/mcp",
+    "servers": [
+      {
+        "name": "http-mcp-server",
+        "config_path": "streamable-http:ledgerline.lab.test:8000/mcp",
+        "server": {
+          "url": "http://ledgerline.lab.test:8000/mcp",
+          "type": "http",
+          "headers": {}
+        },
+        "signature": null,
+        "error": {
+          "message": "could not start server",
+          "exception": "unhandled errors in a TaskGroup (1 sub-exception)",
+          "traceback": "  + Exception Group Traceback (most recent call last):\n  |   File \"**REDACTED**\", line 327, in _inspect_remote_server\n  |     signature, fixed_config = await check_server(\n  |                               ^^^^^^^^^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 364, in check_server\n  |     result = await asyncio.wait_for(\n  |              ^^^^^^^^^^^^^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 520, in wait_for\n  |     return await fut\n  |            ^^^^^^^^^\n  |   File \"**REDACTED**\", line 328, in _check_server_pass\n  |     return await _check_server()\n  |            ^^^^^^^^^^^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 256, in _check_server\n  |     async with get_client(\n  |                ^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 231, in __aexit__\n  |     await self.gen.athrow(value)\n  |   File \"**REDACTED**\", line 234, in get_client\n  |     async with capturing_client(client_cm, traffic_capture) as streams:\n  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 231, in __aexit__\n  |     await self.gen.athrow(value)\n  |   File \"**REDACTED**\", line 274, in capturing_client\n  |     async with client_cm as (read, write):\n  |                ^^^^^^^^^\n  |   File \"**REDACTED**\", line 231, in __aexit__\n  |     await self.gen.athrow(value)\n  |   File \"**REDACTED**\", line 158, in streamablehttp_client_without_session\n  |     async with streamable_http_client(url=url, http_client=custom_client) as (read, write, _):\n  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 231, in __aexit__\n  |     await self.gen.athrow(value)\n  |   File \"**REDACTED**\", line 672, in streamable_http_client\n  |     async with anyio.create_task_group() as tg:\n  |                ^^^^^^^^^^^^^^^^^^^^^^^^^\n  |   File \"**REDACTED**\", line 871, in __aexit__\n  |     raise BaseExceptionGroup(\n  | ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception)\n  +-+---------------- 1 ----------------\n    | Traceback (most recent call last):\n    |   File \"**REDACTED**\", line 327, in _run_coro\n    |     retval = await self._coro\n    |              ^^^^^^^^^^^^^^^^\n    |   File \"**REDACTED**\", line 583, in handle_request_async\n    |     await self._handle_post_request(ctx)\n    |   File \"**REDACTED**\", line 380, in _handle_post_request\n    |     _raise_for_unfollowed_redirect(response)\n    |   File \"**REDACTED**\", line 98, in _raise_for_unfollowed_redirect\n    |     raise httpx.HTTPStatusError(redirect, request=response.request, response=response)\n    | httpx.HTTPStatusError: Redirect to htt**REDACTED**/ledgerline.lab.test:8000**REDACTED** not followed; use that URL as the endpoint if it is the intended server\n    +------------------------------------\n",
+          "is_failure": true,
+          "category": "server_startup",
+          "server_output": ">>> SENT: SessionMessage(message=JSONRPCMessage(root=JSONRPCRequest(method='initialize', params={'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'mcp', 'version': '0.1.0'}}, jsonrpc='2.0', id=0)), metadata=None)"
+        }
+      }
+    ],
+    "skills": [],
+    "error": null
+  }
+}

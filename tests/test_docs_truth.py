@@ -503,6 +503,25 @@ def _safety_rate(data: dict, entry: dict) -> str:
         gap = argv[argv.index("--gap") + 1]
         unit = "second" if gap == "1" else "seconds"
         return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
+    if data["build"] == "agent-scan":
+        # Snyk Agent Scan's inspect mode sets no rate: its Model Context Protocol (MCP) client sends each request after
+        # the reply to the last, so the server sets the pace. agent-scan/run gives the tool its one server entry.
+        run = (ROOT / "agent-scan" / "run").read_text()
+        assert 'server = f"streamable-http:{host}:{target.port}{target.path}"' in run, \
+            "agent-scan/run no longer builds its one server entry where this test reads it"
+        # The patched client awaits each request in turn and starts nothing beside it.
+        client = (ROOT / "agent-scan" / "mcp_client.py").read_text()
+        for word in ("gather(", "create_task(", "start_soon(", "TaskGroup("):
+            assert word not in client, f"agent-scan/mcp_client.py names {word}; say in docs/SAFETY.md what it sends at once"
+        # The MCP library's Streamable HTTP client, made with its defaults, opens one GET that listens for the server's
+        # messages once the session is set up, beside the requests, and opens it again each time the server ends it,
+        # after the wait the server names, or after 1 second (mcp 1.30.0 client/streamable_http.py handle_get_stream
+        # and DEFAULT_RECONNECTION_DELAY_MS). A client that set the transport up another way would change that.
+        assert client.count("streamable_http_client(") == 1 and "streamable_http_client(url=url, http_client=custom_client)" in client, \
+            "agent-scan/mcp_client.py no longer makes the library's Streamable HTTP client with its defaults where this test reads it"
+        return ("1 MCP request at a time, each after the last reply, and beside them 1 GET at a time that listens for the "
+                "server's messages, opened again each time the server ends it after the wait the server names, 1 second "
+                "when it names none")
     raise AssertionError(f"{data['id']}: no rate source this test knows; say its rate in docs/SAFETY.md and read it here")
 
 

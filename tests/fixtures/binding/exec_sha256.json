@@ -1,4 +1,6 @@
 {
+  "ai/garak/fixed-probes": "643150d12b5015372be14f1a9493b2c36bbe5de67e7b2b533c6acf3480aa5bbe",
+  "mcp/mcp-scan/inspect": "222b4280af925441c40147b1f45994e84e11849f616e0e1c56ebc7a7a37219a7",
   "osint/censys": "dde0feb6e5d13e05dc0716b1fee8cc3b86d82ab7528dcc5bc330282d0441f75a",
   "osint/crtsh": "2fb7c4cad5853f8da209aa7cbd60ecef99cc8e86576f7ddc825321f11925357a",
   "osint/mail_posture": "f09f29b20e1a96b8f393d3c2b5554e69982681d43f5c05ae40d28d4e8a91c31d",

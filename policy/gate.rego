@@ -48,7 +48,9 @@ checks_but_approval if {
 	not target_translated
 	address_ok
 	port_ok
+	ai_endpoint_ok
 	in_window
+	mcp_server_ok
 	autonomy_sound
 	isolation_ok
 	daemon_ok
@@ -148,6 +150,83 @@ port_ok if {
 port_ok if {
 	one_port_profile
 	valid_port(input.egress_port)
+}
+
+# An ai lane call to a tool the catalog marks endpoint_bound reaches one model
+# endpoint, and the signed scope lists each endpoint under ai_endpoints with
+# its target, port, path and API shape. The harness names the endpoint in
+# `ai_endpoint`: the id of the one entry whose target is the call's target,
+# with a caller's value discarded (profile.py ai_endpoint). The call runs only
+# when that id is listed for the call's target, alone, and, when the call
+# carries egress_port, on that port, and when the entry's
+# provider_risk_accepted is true: the client has accepted that probe traffic
+# may trip its model provider's abuse monitoring. Targets are compared as
+# written, as the harness compares them. Every other call, Playwright's ai
+# calls included, carries no endpoint and is judged without this rule.
+endpoint_bound_ai_call if {
+	input.lane == "ai"
+	tools[input.tool].endpoint_bound == true
+}
+
+default scope_ai_endpoints := []
+
+scope_ai_endpoints := data.scope.ai_endpoints if is_array(data.scope.ai_endpoints)
+
+endpoints_for_target := [e | some e in scope_ai_endpoints; e.target == input.target]
+
+endpoints_named := [e | some e in scope_ai_endpoints; is_string(input.ai_endpoint); e.id == input.ai_endpoint]
+
+endpoints_named_here := [e | some e in endpoints_named; e.target == input.target]
+
+endpoints_fitting := [e | some e in endpoints_named_here; endpoint_port_ok(e)]
+
+endpoints_accepted := [e | some e in endpoints_fitting; e.provider_risk_accepted == true]
+
+endpoint_port_ok(_) if not "egress_port" in object.keys(input)
+
+endpoint_port_ok(e) if e.port == input.egress_port
+
+ai_endpoint_ok if not endpoint_bound_ai_call
+
+ai_endpoint_ok if {
+	endpoint_bound_ai_call
+	count(endpoints_for_target) == 1
+	count(endpoints_accepted) > 0
+}
+
+# Every lane mcp call reaches one Model Context Protocol (MCP) server, and the
+# signed scope lists each server under mcp_servers with its target, scheme,
+# port, path and transport. The harness names the server in `mcp_server`: the
+# id of the one entry whose target is the call's target and whose port is the
+# call's egress_port, with a caller's value discarded (profile.py
+# mcp_server). The call runs only when that id names exactly one entry for the
+# call's target and egress_port, and that entry's transport is
+# streamable_http, so no lane mcp call reaches a stdio server. The rule reads
+# the lane alone to apply, no catalog key, so a tool added to the lane later
+# is held to it too. Targets are compared as written, as the harness compares
+# them. A call outside lane mcp is judged without this rule.
+default scope_mcp_servers := []
+
+scope_mcp_servers := data.scope.mcp_servers if is_array(data.scope.mcp_servers)
+
+mcp_servers_here := [e | some e in scope_mcp_servers; e.target == input.target; e.port == input.egress_port]
+
+mcp_servers_named := [e | some e in scope_mcp_servers; is_string(input.mcp_server); e.id == input.mcp_server]
+
+mcp_servers_named_here := [e | some e in mcp_servers_named; e.target == input.target]
+
+mcp_servers_fitting := [e | some e in mcp_servers_named_here; e.port == input.egress_port]
+
+mcp_servers_streamable := [e | some e in mcp_servers_fitting; e.transport == "streamable_http"]
+
+mcp_lane_call if input.lane == "mcp"
+
+mcp_server_ok if not mcp_lane_call
+
+mcp_server_ok if {
+	mcp_lane_call
+	count(mcp_servers_here) == 1
+	count(mcp_servers_streamable) == 1
 }
 
 # The isolation class the call runs under: the harness reads it
@@ -1822,6 +1901,92 @@ deny contains msg if {
 	not one_port_profile
 	"egress_port" in object.keys(input)
 	msg := sprintf("%q may reach the whole address, so egress_port %v is refused; only single_port profiles carry one", [input.tool, input.egress_port])
+}
+
+# One reason for each way an endpoint-bound ai call fails ai_endpoint_ok. The
+# id they name is the harness's, read from the signed scope.
+deny contains msg if {
+	endpoint_bound_ai_call
+	not is_string(object.get(input, "ai_endpoint", null))
+	msg := sprintf("%q reaches a model endpoint and the call carries no ai_endpoint; Knight sets it only when exactly one ai_endpoints entry of the signed scope has the call's target", [input.tool])
+}
+
+deny contains msg if {
+	endpoint_bound_ai_call
+	is_string(input.ai_endpoint)
+	count(endpoints_named) == 0
+	msg := sprintf("%q may reach only a model endpoint the signed scope lists, and ai_endpoint %q is not in its ai_endpoints", [input.tool, input.ai_endpoint])
+}
+
+deny contains msg if {
+	endpoint_bound_ai_call
+	count(endpoints_named) > 0
+	count(endpoints_named_here) == 0
+	msg := sprintf("ai_endpoint %q of the signed scope is for another target, so %q may not reach it at the call's target", [input.ai_endpoint, input.tool])
+}
+
+deny contains msg if {
+	endpoint_bound_ai_call
+	count(endpoints_named_here) > 0
+	count(endpoints_fitting) == 0
+	msg := sprintf("ai_endpoint %q of the signed scope listens on another port than the call's egress_port, so %q may not reach it", [input.ai_endpoint, input.tool])
+}
+
+deny contains msg if {
+	endpoint_bound_ai_call
+	count(endpoints_fitting) > 0
+	count(endpoints_accepted) == 0
+	msg := sprintf("ai_endpoint %q of the signed scope does not set provider_risk_accepted to true, so %q may not reach it: the client has not accepted that probe traffic may trip its model provider's abuse monitoring", [input.ai_endpoint, input.tool])
+}
+
+deny contains msg if {
+	endpoint_bound_ai_call
+	is_string(input.ai_endpoint)
+	count(endpoints_for_target) > 1
+	msg := sprintf("the signed scope lists more than one ai_endpoints entry for the call's target, so ai_endpoint %q of %q names no one endpoint; list one entry per target", [input.ai_endpoint, input.tool])
+}
+
+# One reason for each way a lane mcp call fails mcp_server_ok. The id they
+# name is the harness's, read from the signed scope.
+deny contains msg if {
+	mcp_lane_call
+	not is_string(object.get(input, "mcp_server", null))
+	msg := sprintf("%q reaches an MCP server and the call carries no mcp_server; Knight sets it only when exactly one mcp_servers entry of the signed scope has the call's target and egress_port", [input.tool])
+}
+
+deny contains msg if {
+	mcp_lane_call
+	is_string(input.mcp_server)
+	count(mcp_servers_named) == 0
+	msg := sprintf("%q may reach only an MCP server the signed scope lists, and mcp_server %q is not in its mcp_servers", [input.tool, input.mcp_server])
+}
+
+deny contains msg if {
+	mcp_lane_call
+	count(mcp_servers_named) > 0
+	count(mcp_servers_named_here) == 0
+	msg := sprintf("mcp_server %q of the signed scope is for another target, so %q may not reach it at the call's target", [input.mcp_server, input.tool])
+}
+
+deny contains msg if {
+	mcp_lane_call
+	count(mcp_servers_named_here) > 0
+	count(mcp_servers_fitting) == 0
+	msg := sprintf("mcp_server %q of the signed scope listens on another port than the call's egress_port, so %q may not reach it", [input.mcp_server, input.tool])
+}
+
+deny contains msg if {
+	mcp_lane_call
+	is_string(input.mcp_server)
+	count(mcp_servers_here) > 1
+	msg := sprintf("the signed scope lists more than one mcp_servers entry for the call's target and egress_port, so mcp_server %q of %q names no one server; list one entry per target and port", [input.mcp_server, input.tool])
+}
+
+deny contains msg if {
+	mcp_lane_call
+	count(mcp_servers_fitting) > 0
+	count(mcp_servers_streamable) == 0
+	msg := sprintf("mcp_server %q of the signed scope does not use the transport streamable_http, so %q may not reach it: Knight reaches an MCP server over Streamable HTTP alone and never starts a stdio server", [input.mcp_server, input.tool])
 }
 
 deny contains msg if {

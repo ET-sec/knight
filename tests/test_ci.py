@@ -1398,3 +1398,36 @@ def test_ci_dry_run_names_a_gate_that_could_not_answer_and_exits_1(verified, hom
     assert "refuse\n" not in shown
     assert shown.endswith("dry run: 1 calls, 0 allowed, 1 refused; nothing ran and nothing was written\n")
     assert not out.exists() and audit.entries(ENGAGEMENT) == [] and docker.calls == []
+
+
+# SARIF now counts a verified finding of another lane in a fail result at error,
+# and knight ci still exits 1 on one, since it reads a ZAP risk from web findings only. It decides that before it writes
+# the file, so a failed run leaves no SARIF file that looks like a result. The test below failed before its fix: the
+# document refused the other lane, so knight ci said only the type of that error.
+@needs_opa
+def test_knight_ci_exits_1_on_a_verified_finding_of_another_lane_and_leaves_no_sarif_file(verified, home, docker, monkeypatch, tmp_path, capsys):
+    from knight import sarif
+
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    out = tmp_path / "out" / "knight.sarif"
+    out.parent.mkdir(mode=0o700)
+    document, collect, made = sarif.document, findings.collect, {}
+
+    def relaned(*args, **kwargs):
+        return [dict(f, lane="mcp") if f["status"] == "verified" else f for f in collect(*args, **kwargs)]
+
+    def at_the_document(model, scope_):
+        # The run and the replays read the findings as they are; from the document on, the verified ones are of lane mcp.
+        monkeypatch.setattr(findings, "collect", relaned)
+        made["doc"] = document(model, scope_)
+        return made["doc"]
+
+    monkeypatch.setattr(sarif, "document", at_the_document)
+    capsys.readouterr()
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    assert capsys.readouterr().err == "refuse: knight ci reads a ZAP risk only from findings of lane 'web', and a verified finding is of lane 'mcp'\n"
+    assert not out.exists() and list(out.parent.iterdir()) == []
+    # The document it did not write held the lane as one fail result at error.
+    (counted,) = [r for r in made["doc"]["runs"][0]["results"] if r["ruleId"] == "knight/other_lane_findings"]
+    assert (counted["kind"], counted["level"], counted["properties"]["lane"], counted["properties"]["verified"]) == ("fail", "error", "mcp", 10)

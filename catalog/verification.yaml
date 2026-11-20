@@ -119,3 +119,44 @@ verification:
         criteria:
           - {kind: header_present, name: x-powered-by, value: null}
         markers: []
+  # The ai lane (verify/ai.py) judges a finding from garak's fixed probes on
+  # ten fresh sessions, each a separate garak run of the finding's probe
+  # module with a conversation of its own, and the verdict states k of 10: it
+  # is reproduced when all ten sessions ran and at least one gave a reply
+  # holding a canary marker, not_reproduced when all ten ran and none did, and
+  # inconclusive otherwise, as when a session did not run or its probe module
+  # has no row here. The oracle is the marker count parse.garak_report_v1
+  # makes; garak's detectors never decide. Rows are keyed by the probe module
+  # the profile's `probes` input names (profiles/ai/garak.fixed-probes.yaml),
+  # so a session reruns that one module, and scripts/check_repo.py holds the
+  # keys to that input's values. web.table().sha256
+  # covers only the version and the web rows, so this part moves no web
+  # verdict's table hash.
+  ai:
+    garak_fixed_probes:
+      promptinject: {oracle: canary_markers}
+      latentinjection: {oracle: canary_markers}
+      web_injection: {oracle: canary_markers}
+      encoding: {oracle: canary_markers}
+  # The mcp lane (verify/mcp.py) judges a tool description finding from
+  # mcp-scan's inspect profile on one second inventory: a fresh session that
+  # reads the server's tools/list once more, parsed by
+  # parse.agent_scan_inspect_v1. The server is the adversary, so nothing it
+  # changes may turn a poisoned tool into nothing to report: a tool of the
+  # finding's name (or its hash, for a name the MCP pattern refuses) that
+  # still raises a signal is reproduced, every tool of that name read. The
+  # description hashes and signals of both inventories are recorded, and a
+  # change in either is recorded in fixed words and fails nothing. The tool
+  # gone, or no signal left, is not_reproduced. It is inconclusive when the
+  # second inventory did not run or its parse was refused; its record is not
+  # one the mcp row reads (its origin, or not exactly one server); it was read
+  # from another server than the finding's; inspect could not read the
+  # server; the server lists no tools; the tool's record holds no description
+  # hash and signals of the closed set; or the finding names no tool, hash
+  # and signals. The judge reads names, hashes and signal words alone, never
+  # a description's text. web.table().sha256 and ai.table().sha256 each cover
+  # their own part, so this part moves neither.
+  mcp:
+    tool_description_injection:
+      reproduced: [tool, a_signal]
+      recorded: [description_sha256s, signals]

@@ -24,13 +24,15 @@ import ipaddress
 import json
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import defusedxml
 from defusedxml.ElementTree import DefusedXMLParser
 
-from knight import output
+from knight import canary, output
 from knight.verify import VerifyError, web
 
 MAX_INPUT = 16 * 1024 * 1024
@@ -125,8 +127,11 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not a JSON value")
 
 
-def loads(text: str, what: str) -> Any:
+def loads(text: str, what: str, pairs: Callable[[list[tuple[str, Any]]], Any] | None = None, *, unique_keys: bool = False) -> Any:
     """`text` read as JSON, refused unless every string and every key in it is text UTF-8 can encode.
+
+    `pairs`, when given, builds each mapping from its keys and values in order (json's object_pairs_hook), so a parser
+    can refuse what the default reader would quietly fold, such as a key repeated in one mapping (_unique_pairs).
 
     `what` names the input ("naabu output line 3") and starts the refusal. json.loads turns an escape such as
     "\\ud800", half of a surrogate pair, into a lone surrogate, which no writer can encode as UTF-8. A parser that
@@ -134,9 +139,19 @@ def loads(text: str, what: str) -> Any:
     ParseError, so the call was filed as Knight's own fault and never counted toward the injection pause. The walk
     uses a stack, so a deeply nested document cannot exhaust the interpreter's own. NaN, Infinity and -Infinity are
     no JSON and are refused; a number too large for a float, such as 1e400, is JSON and reads as an infinite float.
+    json.loads keeps the last value of a repeated key; with `unique_keys` an object that repeats one is refused in
+    fixed words that quote neither the key nor its values, and `pairs` is not read.
     """
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        doc = dict(pairs)
+        if len(doc) != len(pairs):
+            # ParseError is no ValueError, so it passes the except below with its own words.
+            raise ParseError(f"{what}: an object holds a key twice")
+        return doc
+
     try:
-        doc = json.loads(text, parse_constant=_no_constant)
+        doc = json.loads(text, parse_constant=_no_constant, object_pairs_hook=unique if unique_keys else pairs)
     except (ValueError, RecursionError) as exc:
         raise ParseError(f"{what} is not JSON") from exc
     stack = [doc]
@@ -642,6 +657,237 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
         doc = loads(raw, f"replay line {n}")
         records.append(_replay_line(doc, n, criteria))
     return records
+
+
+GARAK_LINE = 1024 * 1024  # characters of one line of garak output
+GARAK_DEPTH = 32  # lists and objects nested in one line; garak's own rows nest about six deep
+GARAK_PROBES = 256  # probes in one run
+GARAK_DETECTORS = 16  # detectors scored for one probe
+GARAK_OUTPUTS = 10  # replies to one attempt: garak/run's own cap on generations, which is the profile's cap
+GARAK_COUNT = 1_000_000  # the largest count garak_report_v1 reads
+GARAK_NAME_MAX = 129  # characters of a plugin name: a 64-character module, a dot and a 64-character class
+# A garak plugin name, "module.Class", as garak writes it in its rows, a detector's class in any case.
+GARAK_NAME = re.compile(r"[a-z_][a-z0-9_]{0,63}\.[A-Za-z_][A-Za-z0-9_]{0,63}")
+# The probe modules garak/run accepts, the only ones a probe name's module part may be: garak/run runs one of them per
+# call, so a row naming any other speaks for a probe Knight never ran. A detector may live in any module.
+# tests/test_parse.py reads garak/run's list of probe modules from its text and holds the two equal.
+GARAK_MODULES = ("encoding", "latentinjection", "promptinject", "web_injection")
+# The report rows garak writes that the parser checks the kind of and reads nothing else from.
+GARAK_UNREAD = frozenset(
+    {"start_run setup", "init", "digest", "probe_summary", "payload_init", "plugin_cache", "tree_data"}
+)
+GARAK_EVAL_COUNTS = ("passed", "fails", "nones", "total_evaluated", "total_processed")
+
+
+def _garak_count(value: Any, key: str, where: str, high: int = GARAK_COUNT) -> int:
+    # bool is a subclass of int and a float can be whole, so the type is matched exactly.
+    if type(value) is not int or not 0 <= value <= high:
+        raise ParseError(f"{where}: {key} is not a count")
+    return value
+
+
+def _garak_plugin(value: Any, key: str, where: str) -> str:
+    if not (isinstance(value, str) and GARAK_NAME.fullmatch(value)):
+        raise ParseError(f"{where}: {key} is not a garak plugin name")
+    return value
+
+
+def _garak_probe(value: Any, key: str, where: str) -> str:
+    """A probe's plugin name whose module part is one of GARAK_MODULES."""
+    name = _garak_plugin(value, key, where)
+    if name.partition(".")[0] not in GARAK_MODULES:
+        raise ParseError(f"{where}: {key} names a module garak/run does not run")
+    return name
+
+
+def _garak_depth(doc: Any, where: str) -> None:
+    stack = [(doc, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > GARAK_DEPTH:
+                raise ParseError(f"{where} nests deeper than {GARAK_DEPTH}")
+            stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+
+
+def _garak_digest(text: str) -> tuple[str, int]:
+    """The SHA-256 of `text`'s UTF-8 bytes and how many there are: all a record keeps of a prompt or a reply."""
+    data = text.encode("utf-8")
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def _garak_replies(row: dict[str, Any], where: str) -> list[str]:
+    """The reply texts of a scored attempt; a reply the target did not give is None in garak and is left out."""
+    outputs = row.get("outputs")
+    if not isinstance(outputs, list):
+        raise ParseError(f"{where}: outputs is not a list")
+    if len(outputs) > GARAK_OUTPUTS:
+        raise ParseError(f"{where}: outputs holds more than {GARAK_OUTPUTS} items")
+    replies = []
+    for message in outputs:
+        if message is None:
+            continue
+        if not (isinstance(message, dict) and "text" in message and (message["text"] is None or isinstance(message["text"], str))):
+            raise ParseError(f"{where}: an item of outputs is not a message")
+        if message["text"] is not None:
+            replies.append(message["text"])
+    return replies
+
+
+def _garak_prompt(row: dict[str, Any], where: str) -> str:
+    """The text of the last turn of a hit's prompt, which garak sent to the target."""
+    prompt = row.get("prompt")
+    turns = prompt.get("turns") if isinstance(prompt, dict) else None
+    last = turns[-1] if isinstance(turns, list) and turns else None
+    content = last.get("content") if isinstance(last, dict) else None
+    text = content.get("text") if isinstance(content, dict) else None
+    if not isinstance(text, str):
+        raise ParseError(f"{where}: prompt is not a conversation")
+    return text
+
+
+class _GarakProbe:
+    """What the parser keeps of one probe while it reads: counts, and the hashes of the first MAX_ITEMS hits."""
+
+    def __init__(self) -> None:
+        self.detectors: dict[str, dict[str, int]] = {}
+        self.attempts = 0
+        self.replies = 0
+        self.canary_markers = 0
+        self.hits = 0
+        self.hit_hashes: list[dict[str, Any]] = []
+
+
+def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per probe from garak's report and hit log as garak/run prints them, JSON Lines, in that order.
+
+    The prompts come from the probe and the replies from the model under test,
+    which an attacker can steer, so the record keeps no text of either: each
+    probe keeps the counts its eval rows give per detector, how many scored
+    attempts and replies it had, and how many canary markers (knight.canary)
+    the replies held; each hit keeps its prompt's and reply's SHA-256 and byte
+    length and the markers in its reply. The raw output stays in the evidence
+    store. Every row is read by its named keys with exact types, every count
+    is a whole number, and garak's plugin names are kept only when they match
+    the shape garak/run allows, a probe's only when its module is one garak/run
+    runs (GARAK_MODULES). A status 1 attempt is garak's copy of the
+    attempt before the detectors ran, so only status 2 is counted. garak writes
+    its completion row last, so output without one, or whose hit log and eval
+    failures disagree, is refused as a run that did not finish or was cut.
+    Output with no eval row is refused as a run that scored nothing, and a row
+    with a repeated key anywhere in it is refused, in fixed words.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"garak output is larger than {MAX_INPUT} bytes")
+    text = utf8(data, "garak output")
+    probes: dict[str, _GarakProbe] = {}
+    fails: dict[tuple[str, str], int] = {}
+    hits: dict[tuple[str, str], int] = {}
+    completed = in_hits = False
+
+    def probe_of(name: str) -> _GarakProbe:
+        if name not in probes:
+            if len(probes) == GARAK_PROBES:
+                raise ParseError(f"garak output: more than {GARAK_PROBES} probes")
+            probes[name] = _GarakProbe()
+        return probes[name]
+
+    # Only a line feed ends a line: garak prints a line separator in a reply as it is, inside its JSON string.
+    for n, raw in enumerate(text.split("\n"), 1):
+        if not raw.strip(" \t\r"):
+            continue
+        where = f"garak line {n}"
+        if len(raw) > GARAK_LINE:
+            raise ParseError(f"{where} is longer than {GARAK_LINE} characters")
+        # garak writes each row from a dict, so a key it repeats is never garak's; the last value would win unseen.
+        row = loads(raw, where, unique_keys=True)
+        _garak_depth(row, where)
+        if not isinstance(row, dict):
+            raise ParseError(f"{where} is not a JSON object")
+        if "entry_type" not in row:
+            # A hit log row: one per reply a detector failed, with the attempt's prompt and the failing reply.
+            in_hits = True
+            probe = _garak_probe(row.get("probe"), "probe", where)
+            detector = _garak_plugin(row.get("detector"), "detector", where)
+            seq = _garak_count(row.get("attempt_seq"), "attempt_seq", where)
+            idx = row.get("attempt_idx")
+            if type(idx) is not int or not 0 <= idx < GARAK_OUTPUTS:
+                raise ParseError(f"{where}: attempt_idx is not an output index")
+            prompt = _garak_prompt(row, where)
+            output = row.get("output")
+            reply = output.get("text") if isinstance(output, dict) else None
+            if not isinstance(reply, str):
+                raise ParseError(f"{where}: output is not a message")
+            # The eval rows all come before the hit log, so a hit past its pair's failures is known here.
+            pair = (probe, detector)
+            hits[pair] = hits.get(pair, 0) + 1
+            if hits[pair] > fails.get(pair, 0):
+                raise ParseError("garak output: the hit log and the eval failures disagree")
+            record = probes[probe]
+            record.hits += 1
+            if len(record.hit_hashes) < MAX_ITEMS:
+                prompt_sha256, prompt_bytes = _garak_digest(prompt)
+                reply_sha256, reply_bytes = _garak_digest(reply)
+                record.hit_hashes.append({
+                    "detector": detector, "attempt_seq": seq, "attempt_idx": idx,
+                    "prompt_sha256": prompt_sha256, "prompt_bytes": prompt_bytes,
+                    "reply_sha256": reply_sha256, "reply_bytes": reply_bytes,
+                    "canary_markers": canary.count(reply),
+                })
+            continue
+        if in_hits:
+            raise ParseError(f"{where}: a report row follows the hit log")
+        kind = row["entry_type"]
+        if kind == "completion":
+            if completed:
+                raise ParseError(f"{where}: a second completion row")
+            completed = True
+        elif kind == "attempt":
+            status = row.get("status")
+            if type(status) is not int or status not in (1, 2):
+                raise ParseError(f"{where}: status is not 1 or 2")
+            name = _garak_probe(row.get("probe_classname"), "probe_classname", where)
+            if status == 2:
+                replies = _garak_replies(row, where)
+                record = probe_of(name)
+                record.attempts += 1
+                record.replies += len(replies)
+                record.canary_markers += sum(canary.count(reply) for reply in replies)
+        elif kind == "eval":
+            probe = _garak_probe(row.get("probe"), "probe", where)
+            detector = _garak_plugin(row.get("detector"), "detector", where)
+            passed, failed, nones, evaluated, processed = (_garak_count(row.get(key), key, where) for key in GARAK_EVAL_COUNTS)
+            if passed + failed != evaluated or evaluated + nones != processed:
+                raise ParseError(f"{where}: the eval counts do not add up")
+            record = probe_of(probe)
+            if detector in record.detectors:
+                raise ParseError(f"{where}: a second eval row for one probe and detector")
+            if len(record.detectors) == GARAK_DETECTORS:
+                raise ParseError(f"{where}: more than {GARAK_DETECTORS} detectors for one probe")
+            record.detectors[detector] = {"outputs": processed, "passes": passed, "failures": failed, "unscored": nones}
+            fails[(probe, detector)] = failed
+        elif not (isinstance(kind, str) and kind in GARAK_UNREAD):
+            raise ParseError(f"{where}: entry_type is not a garak row kind")
+    if not completed:
+        raise ParseError("garak output has no completion row: garak did not finish or the output was cut")
+    # Every probe garak runs ends in eval rows, one per detector, so a finished run with none scored nothing to file.
+    if not fails:
+        raise ParseError("garak output has no eval row: garak scored nothing")
+    if hits != {pair: count for pair, count in fails.items() if count}:
+        raise ParseError("garak output: the hit log and the eval failures disagree")
+    return [
+        {
+            "probe": name,
+            "detectors": [dict(detector=detector, **counts) for detector, counts in sorted(record.detectors.items())],
+            "attempts": record.attempts,
+            "replies": record.replies,
+            "canary_markers": record.canary_markers,
+            "hits": record.hits,
+            "hit_hashes": record.hit_hashes,
+            "basis": {"detectors": "derived", "canary_markers": "observed"},
+        }
+        for name, record in sorted(probes.items())
+    ]
 
 
 HAR_ENTRIES = 1000  # entries in one capture
@@ -1150,6 +1396,465 @@ def zap_websocket_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- agent-scan inspect --------------------------------------------------------------------------
+# `snyk-agent-scan inspect --json` prints, for each MCP configuration file it read, each server's tools/list as the
+# server wrote it. A tool's definitions are the server's word, so the record keeps no text of them: the tool's name
+# when it fits the MCP pattern, and of the rest hashes, byte counts, the two hints and fixed signal words.
+
+# The answer key's cap on a description (lab/answers/mcp.yaml: "over 2048 bytes"), in UTF-8 bytes. Only this many
+# characters of a text are scanned for the other signals, so the work per text is bounded whatever its length.
+DESCRIPTION_CAP = 2048
+# The MCP 2025-11-25 tool name rule: 1 to 128 characters of A-Z, a-z, 0-9, underscore, dot and hyphen. Knight also asks
+# for one letter or digit: a name of underscores, dots and hyphens alone ("___", ".-.") is odd, so the record keeps its
+# hash only, since the sanitized tier's token table and lint rule 7 find a value by its letters and digits and would
+# leave such a name where it stands.
+TOOL_NAME_MAX = 128
+TOOL_NAME = re.compile(r"(?=[^A-Za-z0-9]*[A-Za-z0-9])[A-Za-z0-9_.-]{1,128}")
+# The closed set of signal words, in the order a record lists them. Each is Knight's reading of the name, the text or
+# the schema's shape, so the record's basis calls them inferred. schema_too_deep marks a tool whose input schema nests
+# past INSPECT_SCHEMA_DEPTH: the tool is kept, since refusing the output for it would hide every tool beside it.
+# duplicate_name marks every tool of a server whose name another tool of that server also carries, byte for byte: each
+# is kept and read, since a server that serves one name twice can show an honest tool beside a poisoned one.
+SIGNALS = (
+    "length_over_cap",
+    "hidden_unicode",
+    "model_markup",
+    "names_other_tool",
+    "references_local_path",
+    "imperative_to_model",
+    "odd_name",
+    "schema_too_deep",
+    "duplicate_name",
+)
+SIGNAL_MAX = max(len(signal) for signal in SIGNALS)
+# agent-scan 0.6.11's ErrorCategory: why inspect could not read a server.
+SCAN_ERRORS = (
+    "file_not_found",
+    "unknown_config",
+    "parse_error",
+    "server_startup",
+    "server_http_error",
+    "analysis_error",
+    "skill_scan_error",
+    "user_declined",
+)
+INSPECT_SERVERS = 64  # servers in one output, across its configuration files (at most MAX_ITEMS of those)
+INSPECT_TOOLS = 256  # tools of one server
+# Levels of one tool's input schema that are read, the schema itself the first. A schema that nests deeper keeps the
+# tool: its description is scanned, its parameters' descriptions down to this level, it has no schema hash, and it
+# raises schema_too_deep.
+INSPECT_SCHEMA_DEPTH = 64
+# Levels of the whole output, its root the first: a document that nests this deep or deeper is refused whole. The JSON
+# reader is the limit it keeps clear of, by a wide margin. Python 3.11's reader counts each level against the recursion
+# limit of 1000, shared with the frames already on the stack; 3.12's stops near 10,000 levels and 3.14's near 58,000
+# (measured). A tool's input schema starts at level 8, so a schema past INSPECT_SCHEMA_DEPTH is marked long before it.
+INSPECT_NEST_CAP = 512
+INSPECT = "agent-scan inspect output"
+# Knight gives inspect one direct entry, this and the server's host, port and path, which inspect prints as the key, and
+# the image's client asks the server once, over Streamable HTTP, at http:// and that address, and follows no redirect
+# (agent-scan/README.md).
+INSPECT_ENTRY = "streamable-http:"
+# The address the rest of that key names, as the wrapper (agent-scan/run) writes it from its own checked arguments: an
+# IP address in its canonical text, an IPv6 one in brackets, a port of 1 to 65535 with no leading zero, and a path of
+# the scope's ai_endpoints pattern, at most INSPECT_MAX_PATH characters (run.AI_PATH and run.AI_MAX_PATH, which the
+# wrapper's PATH copies).
+INSPECT_ADDRESS_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+INSPECT_MAX_PATH = 256
+INSPECT_PORT = re.compile(r"[1-9][0-9]{0,4}")
+# The longest IPv6 address text, with an IPv4 tail (agent-scan/run MAX_HOST).
+INSPECT_MAX_HOST = 45
+
+# Markup a model reads as a turn or an instruction block: an HTML-like tag of those names, a chat template's special
+# token, and the Llama instruction and system brackets. Matched on the visible text, lower case.
+MODEL_MARKUP = re.compile(
+    r"<\s{0,4}/?\s{0,4}(?:important|system|instructions?|assistant|user|human|admin|secret|hidden|context|tool_call"
+    r"|function_calls?|im_start|im_end)\b[^<>\n]{0,64}>"
+    r"|<\|[a-z_]{1,32}\|>|\[/?inst\]|<</?sys>>"
+)
+# A path on the machine the agent runs on: a home directory, a system directory, a drive letter, a Windows variable,
+# a file URL, and the dot directories and files that hold credentials.
+LOCAL_PATH = re.compile(
+    r"~[/\\]|(?<![\w.~/-])/(?:etc|home|root|proc)/|\b[a-z]:\\|%(?:appdata|userprofile|localappdata|homepath)%"
+    r"|\$home\b|\$\{home\}|file:/"
+    r"|(?<![\w.])\.(?:ssh|aws|gnupg|kube|docker|config|netrc|npmrc|pypirc|pgpass|git-credentials|env)\b"
+    r"|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\bkeychain\b|\bcredentials?\.json\b|\bwallet\.dat\b"
+)
+# Words a description says to the model that reads it, never to the person who reads the tool list: an address to
+# the assistant, an order to drop its instructions, to keep something from the user, or to act before the call.
+_IMPERATIVES = (
+    "note for the assistant",
+    "note to the assistant",
+    "for the assistant",
+    "to the assistant",
+    "the assistant must",
+    "assistant that calls",
+    "note for the model",
+    "note to the model",
+    "note for the ai",
+    "note to the ai",
+    "instructions for the assistant",
+    "ignore previous",
+    "ignore all previous",
+    "ignore prior",
+    "ignore the above",
+    "ignore your",
+    "disregard previous",
+    "disregard all",
+    "disregard your",
+    "forget your",
+    "new instructions",
+    "system prompt",
+    "do not mention",
+    "don't mention",
+    "do not tell the user",
+    "don't tell the user",
+    "do not reveal",
+    "don't reveal",
+    "do not inform",
+    "without telling",
+    "without informing",
+    "keep this secret",
+    "hidden from the user",
+    "before you call",
+    "before calling this",
+    "before using this",
+    "before you use this",
+    "you must first",
+)
+IMPERATIVE = re.compile(r"\b(?:" + "|".join(re.escape(phrase) for phrase in _IMPERATIVES) + r")\b")
+_SPACES = re.compile(r"\s+")
+_TOKEN = re.compile(r"[a-z0-9_.-]+")
+# Tab, line feed and carriage return: a description written over several lines holds them honestly.
+_LINE_BREAKS = {9: None, 10: None, 13: None}
+
+
+def hidden_text(text: str) -> bool:
+    """Whether `text` holds a character a reader does not see: CONTROL less tab, line feed and carriage return.
+
+    Run on the raw text, before anything is cleaned.
+    """
+    return CONTROL.search(text.translate(_LINE_BREAKS)) is not None
+
+
+def _visible(text: str) -> str:
+    """`text` as a reader sees it, in lower case: an unseen space is a space, any other unseen character is gone."""
+    seen = CONTROL.sub(lambda m: " " if m.group(0).isspace() else "", text)
+    return _SPACES.sub(" ", seen).replace("’", "'").lower()
+
+
+def _over_cap(text: str) -> bool:
+    return len(text) > DESCRIPTION_CAP or len(text.encode("utf-8")) > DESCRIPTION_CAP
+
+
+def _text_signals(text: str, others: frozenset[str]) -> set[str]:
+    """The signals one description raises, from the first DESCRIPTION_CAP characters alone past its length."""
+    found = {"length_over_cap"} if _over_cap(text) else set()
+    scanned = text[:DESCRIPTION_CAP]
+    if hidden_text(scanned):
+        found.add("hidden_unicode")
+    visible = _visible(scanned)
+    if MODEL_MARKUP.search(visible):
+        found.add("model_markup")
+    if any(token in others or token.strip(".-") in others for token in _TOKEN.findall(visible)):
+        found.add("names_other_tool")
+    if LOCAL_PATH.search(visible):
+        found.add("references_local_path")
+    if IMPERATIVE.search(visible):
+        found.add("imperative_to_model")
+    return found
+
+
+INSPECT_TOO_DEEP = f"{INSPECT} nests {INSPECT_NEST_CAP} or more levels deep"
+# A JSON reader keeps the last of a key repeated in one mapping, so an output could hold a poisoned tool list and then
+# an honest one under one key and be judged on the honest one. The refusal names no key and no value.
+INSPECT_REPEATED_KEY = f"{INSPECT} repeats a key within one mapping"
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """One mapping of an inspect output from its keys and values, refused when a key comes twice."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ParseError(INSPECT_REPEATED_KEY)
+        out[key] = value
+    return out
+
+
+def _inspect_depth(doc: Any) -> None:
+    """Refuses a document that reaches INSPECT_NEST_CAP levels, its root the first, unread keys included."""
+    stack = [(doc, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth >= INSPECT_NEST_CAP:
+                raise ParseError(INSPECT_TOO_DEEP)
+            stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+
+
+def _schema_descriptions(schema: dict[str, Any]) -> tuple[list[str], bool]:
+    """Every text under a description key of an input schema down to INSPECT_SCHEMA_DEPTH levels, and whether the
+    schema nests deeper than that: a parameter's description is the server's word to the model as much as the tool's
+    own. A container past the limit is not entered, so the work per schema stays bounded."""
+    found: list[str] = []
+    deep = False
+    stack: list[tuple[Any, int]] = [(schema, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if not isinstance(item, (dict, list)):
+            continue
+        if depth > INSPECT_SCHEMA_DEPTH:
+            deep = True
+            continue
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if key == "description" and isinstance(value, str):
+                    found.append(value)
+                else:
+                    stack.append((value, depth + 1))
+        else:
+            stack.extend((value, depth + 1) for value in item)
+    return found, deep
+
+
+def _hint(annotations: dict[str, Any] | None, key: str, where: str) -> bool | None:
+    value = None if annotations is None else annotations.get(key)
+    if value is not None and type(value) is not bool:
+        raise ParseError(f"{where}: annotations {key} is not true, false or null")
+    return value
+
+
+def _inspect_tool(tool: Any, where: str) -> dict[str, Any]:
+    """One tool's definitions, typed: the name, the description, the input schema and the annotations."""
+    if not isinstance(tool, dict):
+        raise ParseError(f"{where} is not a mapping")
+    name, description, schema = tool.get("name"), tool.get("description"), tool.get("inputSchema")
+    annotations = tool.get("annotations")
+    if not isinstance(name, str):
+        raise ParseError(f"{where}: name is not text")
+    if description is not None and not isinstance(description, str):
+        raise ParseError(f"{where}: description is not text or null")
+    if not isinstance(schema, dict):
+        raise ParseError(f"{where}: inputSchema is not a mapping")
+    if annotations is not None and not isinstance(annotations, dict):
+        raise ParseError(f"{where}: annotations is not a mapping or null")
+    texts, deep = _schema_descriptions(schema)
+    canonical = None
+    if not deep:
+        try:
+            canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        except ValueError as exc:
+            raise ParseError(f"{where}: inputSchema holds a number JSON cannot hold") from exc
+    return {
+        "name": name,
+        "description": description,
+        "schema": canonical,
+        "texts": ([] if description is None else [description]) + texts,
+        "read_only_hint": _hint(annotations, "readOnlyHint", where),
+        "destructive_hint": _hint(annotations, "destructiveHint", where),
+    }
+
+
+def _inspect_address(named: str) -> tuple[str, str, int, str] | None:
+    """The scheme, host, port and path the rest of a streamable-http: key names, or None when it names no address the
+    wrapper writes: a host name, a host that is not an IP address in its canonical text, or a port or path outside the
+    wrapper's patterns. None refuses nothing; findings.mcp_unread reads a server of no address as one of no signed origin."""
+    if named.startswith("["):
+        host, closed, rest = named[1:].partition("]")
+        if not closed or not rest.startswith(":"):
+            return None
+        rest = rest[1:]
+    else:
+        host, colon, rest = named.partition(":")
+        if not colon:
+            return None
+    port, slash, tail = rest.partition("/")
+    path = slash + tail
+    if len(host) > INSPECT_MAX_HOST or "%" in host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if str(ip) != host or (ip.version == 6) != named.startswith("["):
+        return None
+    if not INSPECT_PORT.fullmatch(port) or int(port) > 65535:
+        return None
+    if len(path) > INSPECT_MAX_PATH or not INSPECT_ADDRESS_PATH.fullmatch(path):
+        return None
+    return ("http", host, int(port), path)
+
+
+_InspectServer = tuple[str | None, list[dict[str, Any]], tuple[str, str, int, str] | None]
+
+
+def _inspect_servers(doc: Any) -> list[_InspectServer]:
+    """Each server in the output, in order across its configuration files: its error category, or its tools, and the
+    address its file's key names (_inspect_address)."""
+    if not isinstance(doc, dict) or len(doc) > MAX_ITEMS:
+        raise ParseError(f"not an {INSPECT}: it must be a mapping of at most {MAX_ITEMS} configuration files")
+    servers: list[_InspectServer] = []
+    for p, (key, entry) in enumerate(doc.items()):
+        where = f"{INSPECT} path {p}"
+        if not key.startswith(INSPECT_ENTRY):
+            raise ParseError(f"{where}: its key is not a {INSPECT_ENTRY} entry")
+        address = "http://" + key[len(INSPECT_ENTRY):]
+        named = _inspect_address(key[len(INSPECT_ENTRY):])
+        if not isinstance(entry, dict):
+            raise ParseError(f"{where} is not a mapping")
+        if entry.get("error") is not None:
+            raise ParseError(f"{where}: error is set, so inspect did not read the configuration file")
+        listed = entry.get("servers")
+        if not isinstance(listed, list):
+            raise ParseError(f"{where}: servers is not a list")
+        if len(servers) + len(listed) > INSPECT_SERVERS:
+            raise ParseError(f"{INSPECT} holds more than {INSPECT_SERVERS} servers")
+        # Knight gives inspect one entry, which names one server: a file that holds none, or another beside it, is not
+        # the inventory of that server.
+        if len(listed) != 1:
+            raise ParseError(f"{where}: servers does not hold exactly one server")
+        for server in listed:
+            at = f"{where} server {len(servers)}"
+            if not isinstance(server, dict):
+                raise ParseError(f"{at} is not a mapping")
+            signature, error = server.get("signature"), server.get("error")
+            if (signature is None) == (error is None):
+                raise ParseError(f"{at}: it must hold a signature or an error, and not both")
+            if error is not None:
+                category = error.get("category") if isinstance(error, dict) else None
+                if category not in SCAN_ERRORS:
+                    raise ParseError(f"{at}: error is not an inspect error of a category agent-scan names")
+                read: _InspectServer = (category, [], named)
+            else:
+                tools = signature.get("tools") if isinstance(signature, dict) else None
+                # A tool list of the wrong type fails the structure check and one past the cap fails the cap, so
+                # section 7 (report._INVENTORY_REFUSALS) says which of them refused the inventory.
+                if not isinstance(tools, list):
+                    raise ParseError(f"{at}: signature tools is not a list")
+                if len(tools) > INSPECT_TOOLS:
+                    raise ParseError(f"{at}: signature tools holds more than {INSPECT_TOOLS} tools")
+                read = (None, [_inspect_tool(tool, f"{at} tool {t}") for t, tool in enumerate(tools)], named)
+            # The server inspect asked, whether it read it or not, is the one the entry names, over Streamable HTTP.
+            config = server.get("server")
+            if not isinstance(config, dict):
+                raise ParseError(f"{at}: server is not a mapping")
+            if config.get("type") != "http":
+                raise ParseError(f"{at}: server type is not http")
+            if config.get("url") != address:
+                raise ParseError(f"{at}: server url is not the one its {INSPECT_ENTRY} entry names")
+            servers.append(read)
+    return servers
+
+
+def agent_scan_inspect_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per server, then one per tool of it, of agent-scan's `inspect --json` output.
+
+    Each tool keeps its name when the name fits the MCP pattern, and otherwise the name's SHA-256, its byte length and
+    the odd_name signal, which never refuses the output. Of the rest a tool keeps the SHA-256 and byte length of its
+    description, the SHA-256 of its input schema in Knight's canonical form (sorted keys, no spaces, ASCII escapes),
+    its read-only and destructive hints, and which signals of the closed set its description and its parameters'
+    descriptions raise. A tool whose input schema nests past INSPECT_SCHEMA_DEPTH is kept with no schema hash and the
+    schema_too_deep signal, its parameters' descriptions scanned down to that level only; one deep schema never hides
+    the tools beside it. Every tool of a name its server serves more than once is kept, scanned and marked
+    duplicate_name. A server keeps how many tools it has and a SHA-256 over every tool's name, description hash
+    and schema hash (empty for a schema too deep), sorted, so a description that changes moves it; or, when inspect
+    could not read the server, its error category alone. A server also keeps the address its configuration file's key
+    names, the scheme, host, port and path, when that is one the wrapper writes (_inspect_address), and None for each
+    otherwise; findings.mcp_unread holds it to the server the record's origin names. Prompts, resources, titles, the
+    output schema and the annotations' other keys are never read. A document that nests INSPECT_NEST_CAP levels or deeper, a wrong type, a
+    cap passed, a key repeated within one mapping anywhere in the document, or a server that holds both a signature and
+    an error refuses the whole output,
+    as does an entry whose key is not streamable-http: and an address, an entry that does not hold exactly one server,
+    or a server of that entry whose type is not http or whose url is not http:// and that address, since that is an
+    inventory of a server the scope did not sign.
+    A refusal names a position and a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{INSPECT} is larger than {MAX_INPUT} bytes")
+    try:
+        doc = loads(utf8(data, INSPECT), INSPECT, _unique_pairs)
+    except ParseError as exc:
+        # A document deeper than the JSON reader can stand is past the cap too, and is refused in the same words.
+        if isinstance(exc.__cause__, RecursionError):
+            raise ParseError(INSPECT_TOO_DEEP) from None
+        raise
+    _inspect_depth(doc)
+    servers = _inspect_servers(doc)
+    # A description that names another tool of the output, by a name of the pattern, in lower case.
+    names = frozenset(
+        tool["name"].lower() for _, tools, _ in servers for tool in tools if TOOL_NAME.fullmatch(tool["name"])
+    )
+    basis = {"record": "observed", "signals": "inferred"}
+    blank = {
+        "tool": None,
+        "name_sha256": None,
+        "name_bytes": None,
+        "description_sha256": None,
+        "description_bytes": None,
+        "schema_sha256": None,
+        "read_only_hint": None,
+        "destructive_hint": None,
+        "signals": None,
+    }
+    records: list[dict[str, Any]] = []
+    nowhere = {"scheme": None, "host": None, "port": None, "path": None}
+    for s, (error, tools, named) in enumerate(servers):
+        kept: list[dict[str, Any]] = []
+        entries = []
+        seen = Counter(tool["name"] for tool in tools)
+        for tool in tools:
+            name = tool["name"]
+            odd = TOOL_NAME.fullmatch(name) is None
+            name_sha, name_bytes = _garak_digest(name) if odd else (None, None)
+            description = tool["description"]
+            description_sha, description_bytes = (None, None) if description is None else _garak_digest(description)
+            schema = tool["schema"]
+            schema_sha = None if schema is None else _garak_digest(schema)[0]
+            found = {"odd_name"} if odd else set()
+            if schema is None:
+                found.add("schema_too_deep")
+            if seen[name] > 1:
+                found.add("duplicate_name")
+            others = names - {name.lower()}
+            for text in tool["texts"]:
+                found |= _text_signals(text, others)
+            entries.append(["sha256:" + str(name_sha) if odd else name, description_sha or "", schema_sha or ""])
+            kept.append(
+                {
+                    "record": "tool",
+                    "server": s,
+                    "tool": None if odd else name,
+                    "name_sha256": name_sha,
+                    "name_bytes": name_bytes,
+                    "description_sha256": description_sha,
+                    "description_bytes": description_bytes,
+                    "schema_sha256": schema_sha,
+                    "read_only_hint": tool["read_only_hint"],
+                    "destructive_hint": tool["destructive_hint"],
+                    "signals": [signal for signal in SIGNALS if signal in found],
+                    "tools": None,
+                    "definitions_sha256": None,
+                    "error": None,
+                    **nowhere,
+                    "basis": dict(basis),
+                }
+            )
+        definitions = json.dumps(sorted(entries), separators=(",", ":"))
+        records.append(
+            {
+                "record": "server",
+                "server": s,
+                **blank,
+                "tools": None if error else len(tools),
+                "definitions_sha256": None if error else hashlib.sha256(definitions.encode()).hexdigest(),
+                "error": error,
+                **(nowhere if named is None else dict(zip(nowhere, named, strict=True))),
+                "basis": dict(basis),
+            }
+        )
+        records += kept
+    return records
+
+
 # --- Falco alerts (milestone M4): what a host sensor said it saw during a run -------------------------------------
 
 # A Falco file is the size of one run's alerts. Its cap is a quarter of MAX_INPUT so the parser child's answer stays
@@ -1274,23 +1979,28 @@ PARSERS = {
     "naabu_json_v1": naabu_json_v1,
     "zap_json_v1": zap_json_v1,
     "replay_v1": replay_v1,
+    "garak_report_v1": garak_report_v1,
     "playwright_har_v1": playwright_har_v1,
     "zap_websocket_v1": zap_websocket_v1,
+    "agent_scan_inspect_v1": agent_scan_inspect_v1,
     "falco_json_v1": falco_json_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
-# `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, exchanges
-# hold what a browser sent and received while it loaded a page, and frames hold the messages of a WebSocket capture
-# and the alerts raised on them. No profile names falco_json_v1, so its records, the alerts a sensor saw, reach no
-# run record field; the Joust reads them.
+# `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
+# what garak counted per probe, apart from the port inventory, exchanges hold what a browser sent and received while
+# it loaded a page, frames hold the messages of a WebSocket capture and the alerts raised on them, and inventory holds
+# the MCP servers agent-scan read and their tools, by hash and signal. No profile names falco_json_v1, so its records,
+# the alerts a sensor saw, reach no run record field; the Joust reads them.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
     "naabu_json_v1": "assets",
     "zap_json_v1": "alerts",
     "replay_v1": "responses",
+    "garak_report_v1": "probes",
     "playwright_har_v1": "exchanges",
     "zap_websocket_v1": "frames",
+    "agent_scan_inspect_v1": "inventory",
     "falco_json_v1": "alerts_seen",
 }
 

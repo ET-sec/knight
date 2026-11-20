@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -51,6 +52,7 @@ import sealed
 from knight import audit, cli, commit, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, images, keystore, observe, osint, osint_parse, parse, parsers, paths, profile, reconcile, records, run, scope, supply
 from knight import broker as kbroker
 from test_observe import inflight_writes
+from test_run import UNBUILT, UNBUILT_TEXT, unbuilt_entry
 from knight.schema import check_scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
@@ -5781,7 +5783,7 @@ def censys_lookup(box, doc, **stops):
     return go(box, call("censys", "ip_range", "198.51.100.7"), doc, **stops)
 
 
-def no_source_lock(tool):
+def no_source_lock(tool, src=None):
     pytest.fail(f"the lookup took the {tool} source lock")
 
 
@@ -6330,12 +6332,12 @@ def test_a_lookup_of_the_same_key_that_spends_the_budget_first_is_counted_under_
     inner: list[osint.Result] = []
 
     @contextlib.contextmanager
-    def raced(tool):
+    def raced(tool, src=None):
         # On its first entry, a whole lookup of the same key runs, taking this lock (its second entry) for itself.
         entered.append(tool)
         if len(entered) == 1:
             inner.append(go(box, call("censys", "ip_range", "198.51.100.7"), doc))
-        with real_lock(tool) as held:
+        with real_lock(tool, src) as held:
             yield held
 
     monkeypatch.setattr(osint, "source_lock", raced)
@@ -7041,6 +7043,347 @@ def test_a_catalog_parser_the_profile_does_not_name_is_refused(
     monkeypatch.setattr(profile, "load", unreadable)
     with pytest.raises(osint.OsintError, match="no usable profile for osint/rdap"):
         osint.parser_name("rdap")
+
+
+# Fix round 5, A catalog the strict reader refuses (tools.CatalogError) gives a lookup one
+# osint_query refusal with the code catalog_refused and run.py's fixed words, and nothing of the catalog reaches the
+# chain. Planted here: an entry whose name holds an escape sequence and a 300 character string, with endpoint_bound set
+# to the same kind of text, so CatalogError's message names that entry. Failed before: knight osint run raised
+# CatalogError out of osint.execute with nothing recorded. Under the dispatcher the lookup's in-memory reasons held
+# "CatalogError: " and the message, and the chain held no osint_query entry at all: osint.record_refusal raised in
+# _is_source and dispatch.raised dropped it as best effort. So the dispatcher test failed first on its reasons and on
+# the missing entry, and its check that no planted text reaches the chain passed before the fix too; the case where
+# that check can fail is a catalog refused after the source read, which no test here plants.
+CATALOG_NAME_LONG, CATALOG_VALUE_LONG = "N" * 300, "V" * 300
+PLANTED_ENTRY = f'    "evil\\x1b[31m{CATALOG_NAME_LONG}":\n      endpoint_bound: "\\e[31m{CATALOG_VALUE_LONG}"\n'
+PLANTED_TEXT = ("\x1b", "\\u001b", "\\e[31m", CATALOG_NAME_LONG, CATALOG_VALUE_LONG, "evil")
+
+
+def planted_catalog(tmp_path, planted: str = PLANTED_ENTRY) -> Path:
+    """The root of a copy of catalog/ whose tools.yaml has `planted` written before crt.sh's entry."""
+    root = tmp_path / "repo"
+    shutil.copytree(ROOT / "catalog", root / "catalog")
+    path = root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("    crtsh:\n") == 1
+    path.write_text(text.replace("    crtsh:\n", planted + "    crtsh:\n"), encoding="utf-8")
+    return root
+
+
+def refused_catalog(tmp_path, monkeypatch) -> None:
+    """Every catalog read reads a copy of catalog/ with PLANTED_ENTRY before crt.sh's entry; the gate is never asked."""
+    root = planted_catalog(tmp_path)
+    monkeypatch.setattr(osint.tools, "repo_root", lambda: root)
+    with pytest.raises(osint.tools.CatalogError, match="endpoint_bound must be true or false") as caught:
+        osint.tools.catalog()
+    # The message names the planted entry, so each check below that the planted text reaches no entry and no output
+    # can fail: a message that stopped naming the tool would leave those checks with nothing to find.
+    assert "\x1b" in str(caught.value) and CATALOG_NAME_LONG in str(caught.value) and "evil" in str(caught.value)
+    monkeypatch.setattr(gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a lookup under a refused catalog"))
+
+
+def assert_one_catalog_refusal(box, planted: tuple[str, ...] = PLANTED_TEXT) -> None:
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "refused" and q["sent"] is False and q["failure_class"] == failure.POLICY
+    assert q["reasons"] == [run.CATALOG_REFUSED_REASON] and q["reason_code"] == run.CATALOG_REFUSED
+    # Recorded as the lane's own source only when the catalog says so, and a refused catalog says nothing.
+    assert q["source"] == osint.WITHHELD
+    written = chain_text()
+    assert [s for s in planted if s in written] == []
+    assert entries(osint.FACTS) == [] and [e["kind"] for e in audit.read("lab-001")].count(osint.QUERY) == 1
+    assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__ and box.sleeps == []
+
+
+def test_knight_osint_run_on_a_refused_catalog_records_one_fixed_refusal(signed, box, monkeypatch, capsys, tmp_path):
+    path, public = signed
+    refused_catalog(tmp_path, monkeypatch)
+    argv = ["osint", "run", "--scope", str(path), "--pub", str(public), "--run-id", "r1", "--source", "crtsh", "--kind", "domain", "--subject", "example.com"]
+    assert cli.main(argv) == 2
+    out = capsys.readouterr()
+    assert out.out.splitlines()[:2] == ["refused", f"  - {run.CATALOG_REFUSED_REASON}"]
+    assert [s for s in PLANTED_TEXT if s in out.out + out.err] == []
+    assert_one_catalog_refusal(box)
+
+
+def test_a_lookup_under_the_dispatcher_on_a_refused_catalog_records_the_same_fixed_refusal(signed, box, monkeypatch, tmp_path):
+    refused_catalog(tmp_path, monkeypatch)
+    results = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    assert results[0].status == "refused" and results[0].reasons == [run.CATALOG_REFUSED_REASON]
+    assert results[0].failure_class == failure.POLICY and results[0].queries == 1
+    assert_one_catalog_refusal(box)
+
+
+# One call where two rules meet: _keep_raised asks _is_source which tool name a raised lookup's secrets go to loot
+# under, and _is_source says False for a catalog the strict reader refuses. So the text is kept sealed, its secret is
+# moved to loot under WITHHELD, and no byte of the secret is in the sealed object. Failed before: the same lookup
+# raised in _is_source and recorded no osint_query at all.
+RAISED_SECRET = "KNIGHTCANARYTOKEN0815"
+LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):(L-[0-9a-f]{12})\}")
+
+
+def test_a_raised_lookup_under_a_refused_catalog_keeps_its_text_and_sends_its_secret_to_loot_as_withheld(signed, monkeypatch, tmp_path):
+    sealed.key("lab-001")
+    refused_catalog(tmp_path, monkeypatch)
+    said = f"the source wrote /account?token={RAISED_SECRET} here"
+
+    def broken(c, *a, **k):
+        raise RuntimeError(said)
+
+    monkeypatch.setattr(osint, "execute", broken)
+    (result,) = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    assert result.status == "refused" and result.reasons == ["the call raised RuntimeError out of its lane"]
+    (q,) = entries(osint.QUERY)
+    assert (q["source"], q["reason_code"], q["detail_kept"]) == (osint.WITHHELD, osint.LANE_RAISED, True)
+    body = sealed.evidence_bytes("lab-001", q["detail_sha256"])
+    assert RAISED_SECRET.encode() not in body
+    error = json.loads(body)["error"]
+    ((kind, handle),) = LOOT_HANDLE.findall(error)
+    assert error == f"RuntimeError: the source wrote /account?token={{loot:{kind}:{handle}}} here"
+    # The one loot row, opened with the engagement's key against the bytes it must hold: its tool is WITHHELD.
+    (path,) = records.loot_dir("lab-001").iterdir()
+    plain = (json.dumps({"handle": handle, "kind": kind, "value": RAISED_SECRET, "first_run": "r1", "tool": osint.WITHHELD},
+                        indent=2, sort_keys=True) + "\n").encode()
+    with keystore.unwrapped("lab-001", keystore.configured()) as keys:
+        opened = evidence.open_(keys.private_key, path.read_bytes(), evidence.Header("lab-001", "loot"), hashlib.sha256(plain).hexdigest())
+    assert opened == plain
+    assert RAISED_SECRET not in chain_text()
+
+
+# The branch of osint._execute that J1 rewrote beside the catalog refusal keeps its own
+# fixed reason, its policy class and no reason code for a tool the catalog lists outside the osint lane and for one it
+# does not list, and the gate is never asked. Passed before and after: it pins the words the blocking mutation needs a
+# test for, so a change that sends such a tool down the catalog refusal or rewords it fails here.
+@pytest.mark.parametrize("tool", ["nmap", "Jane Doe"])
+def test_a_tool_that_is_no_osint_source_keeps_its_fixed_reason_and_no_reason_code(signed, box, monkeypatch, tool):
+    monkeypatch.setattr(gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a tool that is no osint source"))
+    result = go(box, {**call(), "tool": tool}, verified(signed))
+    assert result.status == "refused" and result.reasons == ["the call names no osint source in the catalog"]
+    assert result.failure_class == failure.POLICY and result.queries == 1
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "refused" and q["sent"] is False and q["failure_class"] == failure.POLICY
+    assert q["reasons"] == ["the call names no osint source in the catalog"] and "reason_code" not in q
+    assert q["source"] == osint.WITHHELD
+    assert entries(osint.FACTS) == [] and box.cmds == [] and box.guards == [] and box.sleeps == []
+
+
+# A catalog that cannot be read at all, as well as one the strict reader
+# refuses, gives a lookup one osint_query refusal with the code catalog_refused and run.py's fixed words, and nothing
+# of its error reaches the entry or the output. The comment above the first test below says how each case failed first.
+UNREADABLE = ("yaml_syntax", "os_error", "bad_utf8")
+
+
+def unreadable_catalog(tmp_path, monkeypatch, how: str) -> tuple[str, ...]:
+    """Every catalog read reads a copy of catalog/ that cannot be read in the way `how` names; the gate is never asked.
+
+    Gives back the pieces of the read's error message (for a YAML syntax error, its cause's), each checked to be in it,
+    that must reach no entry and no output.
+    """
+    if how == "yaml_syntax":
+        root = planted_catalog(tmp_path, f"    evil\\e[31m: @{CATALOG_VALUE_LONG}\n")
+        named: tuple[str, ...] = ("evil", "\\e[31m", "@VVVV", "cannot start any token")
+    elif how == "bad_utf8":
+        root = planted_catalog(tmp_path, "    evil: placeholder\n")
+        path = root / "catalog" / "tools.yaml"
+        path.write_bytes(path.read_bytes().replace(b"evil: placeholder", b"evil\xff: placeholder"))
+        named = ("0xff", "codec", "invalid start byte")
+    else:
+        root = planted_catalog(tmp_path, "")
+        path = root / "catalog" / "tools.yaml"
+        path.unlink()
+        path.mkdir()
+        named = (str(root), "Errno", "Is a directory")
+    monkeypatch.setattr(osint.tools, "repo_root", lambda: root)
+    with pytest.raises(run.CATALOG_UNREAD) as caught:
+        osint.tools.catalog()
+    # An error of the YAML library call is a CatalogError in fixed words, the library's error its cause.
+    assert isinstance(caught.value, osint.tools.CatalogError) is (how == "yaml_syntax")
+    error = caught.value.__cause__ if how == "yaml_syntax" else caught.value
+    assert [s for s in named if s not in str(error)] == []
+    monkeypatch.setattr(gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a lookup under an unreadable catalog"))
+    return named
+
+
+# How each case failed first, at 755e5bbb: knight osint run raised the error out of cli.main, a ScannerError from the
+# source read in _execute, and an IsADirectoryError and a UnicodeDecodeError from refuse() in the outer handlers of
+# that block, whose _is_source read the catalog again. Under the dispatcher, the lookup's reasons held the error's type
+# name and its text, the planted line and the catalog's path included, where the fixed words belong.
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_knight_osint_run_on_a_catalog_that_cannot_be_read_records_one_fixed_refusal(signed, box, monkeypatch, capsys, tmp_path, how):
+    path, public = signed
+    named = unreadable_catalog(tmp_path, monkeypatch, how)
+    argv = ["osint", "run", "--scope", str(path), "--pub", str(public), "--run-id", "r1", "--source", "crtsh", "--kind", "domain", "--subject", "example.com"]
+    assert cli.main(argv) == 2
+    out = capsys.readouterr()
+    assert out.out.splitlines()[:2] == ["refused", f"  - {run.CATALOG_REFUSED_REASON}"]
+    assert [s for s in named if s in out.out + out.err] == []
+    assert_one_catalog_refusal(box, PLANTED_TEXT + named)
+
+
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_a_lookup_under_the_dispatcher_on_a_catalog_that_cannot_be_read_records_the_same_fixed_refusal(signed, box, monkeypatch, tmp_path, how):
+    named = unreadable_catalog(tmp_path, monkeypatch, how)
+    results = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    assert results[0].status == "refused" and results[0].reasons == [run.CATALOG_REFUSED_REASON]
+    assert results[0].failure_class == failure.POLICY and results[0].queries == 1
+    assert_one_catalog_refusal(box, PLANTED_TEXT + named)
+
+
+# A catalog value the YAML library cannot build (test_run.UNBUILT) gives a lookup one osint_query refusal with the code
+# catalog_refused and run.py's fixed words, and nothing planted reaches the entry, the result or the output. Failed
+# before: the library's ValueError or IndexError, which neither _execute's catch nor _is_source's names, left knight
+# osint run uncaught, and under the dispatcher the lookup's reasons held the error's type name and its text.
+@pytest.mark.parametrize("entry", ["knight osint run", "the dispatcher"])
+@pytest.mark.parametrize("value", UNBUILT)
+def test_a_lookup_on_a_catalog_value_the_yaml_library_cannot_build_records_one_fixed_refusal(signed, box, monkeypatch, capsys, tmp_path, value, entry):
+    root = planted_catalog(tmp_path, unbuilt_entry(UNBUILT[value]))
+    monkeypatch.setattr(osint.tools, "repo_root", lambda: root)
+    monkeypatch.setattr(gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a lookup under a refused catalog"))
+    if entry == "knight osint run":
+        path, public = signed
+        argv = ["osint", "run", "--scope", str(path), "--pub", str(public), "--run-id", "r1", "--source", "crtsh", "--kind", "domain", "--subject", "example.com"]
+        assert cli.main(argv) == 2
+        out = capsys.readouterr()
+        assert out.out.splitlines()[:2] == ["refused", f"  - {run.CATALOG_REFUSED_REASON}"]
+        said = out.out + out.err
+    else:
+        results = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+        assert results[0].status == "refused" and results[0].reasons == [run.CATALOG_REFUSED_REASON]
+        assert results[0].failure_class == failure.POLICY and results[0].queries == 1
+        said = repr(results[0])
+    assert [s for s in UNBUILT_TEXT if s in said] == []
+    assert_one_catalog_refusal(box, PLANTED_TEXT + UNBUILT_TEXT)
+
+
+# A lookup makes one tools.catalog read, at osint.source in _execute, and parser_name and source_lock make none after
+# it: its parser and its rate bound come from that read. A counting stand-in for tools.catalog serves the sound catalog
+# on its first read and the planted, refused one on every read after it. A read osint._is_source makes to record a
+# query's source is not the lookup's own and is not counted; it reads the swapped catalog, so the lookup's one query
+# records its source as withheld. The stand-in sees only the tools.catalog route: the egress port (profile._osint_port,
+# which reads the file's bytes itself) and both gate.ask calls (OPA loads catalog/ from disk) read the file again by
+# routes it does not see, and are served the sound file here. The test after this one swaps the file itself.
+# Failed first at 755e5bbb: parser_name read the swapped catalog and raised CatalogError, which _execute does not
+# catch, so the lookup was refused, not done, and its reasons were "CatalogError: " and the message, with the escape
+# character, the 300 character name and "evil"; dispatch.raised once wrote the same
+# reasons into the chain's osint_query entry.
+@needs_opa
+def test_parser_name_and_source_lock_make_no_tools_catalog_read_after_the_lookups_source_read(signed, box, monkeypatch, tmp_path):
+    sound = osint.source("crtsh")
+    parser, bound = osint.parser_name("crtsh"), osint.interval_seconds(sound) + osint.SOURCE_LOCK_SLACK_SECONDS
+    planted = planted_catalog(tmp_path)
+    real_catalog, real_wait = osint.tools.catalog, osint.audit.wait_lock
+    reads: list[str] = []
+    served: list[Path | None] = []
+    bounds: list[float] = []
+
+    def counting(root=None):
+        if not any(frame.name == "_is_source" for frame in traceback.extract_stack()):
+            reads.append(traceback.extract_stack()[-2].name)
+        served.append(root if not served else planted)
+        return real_catalog(served[-1])
+
+    def waiting(fd, operation, seconds, what):
+        if what == "the lock of source crtsh":
+            bounds.append(seconds)
+        return real_wait(fd, operation, seconds, what)
+
+    monkeypatch.setattr(osint.tools, "catalog", counting)
+    monkeypatch.setattr(osint.audit, "wait_lock", waiting)
+    monkeypatch.setattr(osint.socket, "getaddrinfo", lambda host, port, **_: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (PUBLIC, port, 0, 0))])
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    results = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    assert results[0].status == "done", results[0].reasons
+    assert reads == ["source"]
+    assert sealed.body(results[0].record)["parser"] == parser
+    assert bounds == [bound]
+    cmd = box.cmds[0]
+    assert cmd[cmd.index("--interval") + 1] == f"{osint.interval_seconds(sound):g}"
+    assert [s for s in PLANTED_TEXT if s in chain_text()] == []
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "done" and q["sent"] is True and q["source"] == osint.WITHHELD
+    assert "reason_code" not in q
+
+
+# The file itself swapped after the lookup's one tools.catalog read. tools and profile
+# read a copy of catalog/ and profiles/, and right after the first tools.catalog read, which is osint.source's, the
+# copy's tools.yaml is rewritten with PLANTED_ENTRY. profile._osint_port then reads the swapped file, which the strict
+# reader refuses, and gives no port, so the lookup is refused on the egress port before the gate is asked. That is
+# what a real swap does today: the refusal's words say the catalog gives no port 443, though the swapped catalog does
+# give one, and one read of the bytes for the gate and the port as well is not built. Passed before and after: it pins
+# that no planted text reaches the chain or the result, that nothing is sent and that the gate is not asked, so a
+# change to _osint_port that let catalog text through, or let the lookup reach the gate on the swapped file, fails here.
+def test_a_catalog_file_swapped_after_the_lookups_source_read_puts_no_catalog_text_in_the_chain(signed, box, monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT / "catalog", repo / "catalog")
+    shutil.copytree(ROOT / "profiles", repo / "profiles")
+    swapped = (planted_catalog(tmp_path / "planted") / "catalog" / "tools.yaml").read_bytes()
+    real_catalog = osint.tools.catalog
+    reads: list[str] = []
+
+    def swapping(root=None):
+        if not any(frame.name == "_is_source" for frame in traceback.extract_stack()):
+            reads.append(traceback.extract_stack()[-2].name)
+        served = real_catalog(root)
+        (repo / "catalog" / "tools.yaml").write_bytes(swapped)
+        return served
+
+    monkeypatch.setattr(osint.tools, "repo_root", lambda: repo)
+    monkeypatch.setattr(profile, "repo_root", lambda: repo)
+    monkeypatch.setattr(osint.tools, "catalog", swapping)
+    monkeypatch.setattr(gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a lookup whose catalog file was swapped"))
+    results = dispatch.execute_many([call()], verified(signed), signed[1], workers=1)
+    assert reads == ["source"]
+    assert (repo / "catalog" / "tools.yaml").read_bytes() == swapped
+    said = f"the catalog gives crtsh no egress_port of {osint.EGRESS_PORT}, the one port the osint guard opens"
+    assert results[0].status == "refused" and results[0].reasons == [said]
+    assert results[0].failure_class == failure.POLICY and results[0].queries == 1
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "refused" and q["sent"] is False and q["failure_class"] == failure.POLICY
+    assert q["reasons"] == [said] and "reason_code" not in q and q["source"] == osint.WITHHELD
+    assert [s for s in PLANTED_TEXT if s in chain_text() + repr(results[0])] == []
+    assert entries(osint.FACTS) == [] and box.cmds == [] and box.guards == [] and box.sleeps == []
+    assert "resolved" not in box.__dict__
+
+
+# The callers of parser_name and source_lock that pass no source map read the
+# catalog as before, once each; given the map, neither reads it and each answers from the map given, so parser_name
+# still holds that map's parser to the profile's. Failed first at 755e5bbb: neither took a second argument (TypeError).
+def test_parser_name_and_source_lock_read_the_catalog_only_when_given_no_source_map(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    sound = osint.source("crtsh")
+    real_catalog, real_wait = osint.tools.catalog, osint.audit.wait_lock
+    reads: list[Path | None] = []
+    bounds: list[float] = []
+
+    def waiting(fd, operation, seconds, what):
+        bounds.append(seconds)
+        return real_wait(fd, operation, seconds, what)
+
+    monkeypatch.setattr(osint.audit, "wait_lock", waiting)
+    monkeypatch.setattr(osint.tools, "catalog", lambda root=None: reads.append(root) or real_catalog(root))
+    assert osint.parser_name("crtsh") == "crtsh_json_v1" and reads == [None]
+    with osint.source_lock("crtsh") as held:
+        assert held.last_sent(100.0) is None
+    assert reads == [None, None] and bounds == [osint.interval_seconds(sound) + osint.SOURCE_LOCK_SLACK_SECONDS]
+    monkeypatch.setattr(osint.tools, "catalog", lambda root=None: pytest.fail("read the catalog though given the source map"))
+    assert osint.parser_name("crtsh", sound) == "crtsh_json_v1"
+    with pytest.raises(osint.OsintError, match="names osint parser 'rdap_json_v1' for 'crtsh', and its profile names 'crtsh_json_v1'"):
+        osint.parser_name("crtsh", {**sound, "parser": "rdap_json_v1"})
+    with osint.source_lock("crtsh", {**sound, "rate": {"requests": 1, "per_seconds": 7}}) as held:
+        assert held.last_sent(100.0) is None
+    assert bounds[1:] == [7 + osint.SOURCE_LOCK_SLACK_SECONDS]
+
+
+# The source's lock file is Knight's own, outside the catalog, so one that cannot
+# be opened raises out of the lookup as it did before the one-read change, and is never a catalog_refused refusal.
+# A guard, passed before and after: no catch was put around source_lock.
+@needs_opa
+def test_a_lock_file_that_cannot_be_opened_still_raises_and_is_no_catalog_refusal(signed, box):
+    folder = paths.private_dir(run.knight_home() / "osint-locks")
+    (folder / "crtsh.lock").mkdir()
+    with pytest.raises(IsADirectoryError):
+        go(box, call(), verified(signed))
+    assert [q for q in entries(osint.QUERY) if q.get("reason_code") == run.CATALOG_REFUSED] == []
+    assert box.cmds == [] and box.sleeps == []
 
 
 def test_a_fetcher_line_that_is_not_json_keeps_the_words_it_had():

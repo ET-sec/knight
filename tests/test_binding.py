@@ -1,5 +1,6 @@
 """exec_sha256: one hash over everything that decides what a call runs, known before any build (src/knight/binding.py)."""
 
+import datetime
 import hashlib
 import json
 import re
@@ -73,8 +74,11 @@ def test_the_members_name_what_runs_and_never_the_address(root):
     assert members["guard_image"].startswith("build:guard@")
     assert members["limits"]["max_output_mb"] == 64
     assert members["catalog"]["class"] == "scan" and members["catalog"]["single_port"] is True
-    # The projection holds these keys and no others: a key added to it has to get a row in EDITS below.
+    # The projection holds these keys and no others: a key added to it has to get a row in EDITS below. zap is not
+    # endpoint_bound, so its projection has no such key; garak's holds it.
     assert set(members["catalog"]) == CATALOG_KEYS
+    garak = binding.members("ai", "garak", "fixed-probes", inputs_for("ai", "garak", "fixed-probes"))
+    assert set(garak["catalog"]) == CATALOG_KEYS | OPTIONAL_CATALOG_KEYS and garak["catalog"]["endpoint_bound"] is True
     # A many-port profile opens the whole address, which the gate approves later and the hash never holds.
     assert binding.members("scout", "nmap", None, {}, root=root)["network_mode"] == {"kind": "guarded", "port": None}
     # The resolver a lab name is looked up with: the scout lane's nmap profile and its image, for a profile with no
@@ -88,6 +92,9 @@ def test_the_members_name_what_runs_and_never_the_address(root):
 
 # Every key of the catalog projection; each has a row in EDITS that moves the hash by editing it alone.
 CATALOG_KEYS = {"class", "status", "lanes", "isolation_min", "capabilities_allowed", "single_port", "never_auto", "profile_never_auto", "egress_port"}
+# Keys the projection holds only for an entry that sets them: endpoint_bound appears only when the entry holds the
+# boolean true, the one value the gate's endpoint_bound_ai_call reads, so every other tool's hash keeps its value.
+OPTIONAL_CATALOG_KEYS = {"endpoint_bound"}
 
 EDITS = {
     "profile_byte": lambda root, mp: append(root / "profiles" / "web" / "zap.baseline.yaml", "# a comment\n"),
@@ -114,12 +121,51 @@ EDITS = {
     "catalog_isolation_min": lambda root, mp: set_entry(root, "zap", "isolation_min", "gvisor"),
     "catalog_single_port": lambda root, mp: set_entry(root, "zap", "single_port", []),
     "catalog_profile_never_auto": lambda root, mp: set_entry(root, "zap", "profile_never_auto", {"baseline": ["data_change"]}),
+    # zap's entry has no endpoint_bound key, so this edit takes its projection from the shape without the key to the
+    # shape with it.
+    "catalog_endpoint_bound": lambda root, mp: set_entry(root, "zap", "endpoint_bound", True),
 }
 
 
 def test_every_catalog_key_the_hash_holds_has_an_edit_that_moves_it():
     # zap is no osint source, so egress_port has its own test on crtsh below.
-    assert {k.removeprefix("catalog_") for k in EDITS if k.startswith("catalog_")} | {"egress_port"} == CATALOG_KEYS
+    assert {k.removeprefix("catalog_") for k in EDITS if k.startswith("catalog_")} | {"egress_port"} == CATALOG_KEYS | OPTIONAL_CATALOG_KEYS
+
+
+def drop_entry_key(root: Path, tool: str, key: str) -> None:
+    path = root / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    del doc["catalog"]["tools"][tool][key]
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+
+# The gate holds an ai lane call of a tool whose entry sets
+# endpoint_bound to true to a model endpoint the signed scope lists (policy/gate.rego endpoint_bound_ai_call), so the
+# key decides how the gate treats the call and sits in the projection. Each test below failed while the projection
+# left it out.
+def test_garaks_projection_holds_endpoint_bound_only_while_its_entry_sets_it_true():
+    entry = tools.catalog()["garak"]
+    assert entry["endpoint_bound"] is True
+    bound = binding.projection("garak", entry, "fixed-probes")
+    unbound = binding.projection("garak", {k: v for k, v in entry.items() if k != "endpoint_bound"}, "fixed-probes")
+    assert bound != unbound
+    assert bound == {**unbound, "endpoint_bound": True}
+    assert set(unbound) == CATALOG_KEYS and set(bound) == CATALOG_KEYS | OPTIONAL_CATALOG_KEYS
+    # Only the boolean true binds the gate's rule, so any other value leaves the key out, as an absent key does.
+    for value in (False, None, 1, "true", [True]):
+        assert binding.projection("garak", dict(entry, endpoint_bound=value), "fixed-probes") == unbound, value
+
+
+def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    before = every_hash(whole_root)
+    assert before == recorded
+    drop_entry_key(whole_root, "garak", "endpoint_bound")
+    after = every_hash(whole_root)
+    assert {key for key in before if before[key] != after[key]} == {"ai/garak/fixed-probes"}
+    # Put back, the key gives the recorded row again.
+    set_entry(whole_root, "garak", "endpoint_bound", True)
+    assert every_hash(whole_root) == recorded
 
 
 def osint_port(root: Path, port: int) -> None:
@@ -202,11 +248,61 @@ def test_an_absent_max_output_mb_hashes_the_harness_cap(root):
     assert set(binding.members("web", "zap", "baseline", {}, root=root)["catalog"]) == CATALOG_KEYS
 
 
+# binding.members refuses a catalog value of the wrong type or range in fixed words
+# first, raised from a TypeError, one of run.CATALOG_UNREAD, so run._execute files the call as CATALOG_REFUSED and the
+# value reaches only the sealed record's detail. Failed before for max_output_mb: the message started with the tool and
+# quoted the value, and the error had no cause, so knight run wrote it to the chain entry's reasons.
+WRONG_SHAPE = "the catalog entry for zap holds a value of the wrong type or range: "
+
+
 @pytest.mark.parametrize("value", [0, -1, 65, True, "64", 1.5, None], ids=["zero", "negative", "over-the-cap", "bool", "string", "fraction", "null"])
 def test_a_malformed_max_output_mb_is_refused(root, value):
     set_entry(root, "zap", "max_output_mb", value)
-    with pytest.raises(binding.BindingError, match=r"^zap max_output_mb .* must be a whole number of MiB from 1 to 64$"):
+    with pytest.raises(binding.BindingError) as refused:
         zap(root)
+    assert str(refused.value) == f"{WRONG_SHAPE}zap max_output_mb {value!r} must be a whole number of MiB from 1 to 64"
+    assert type(refused.value.__cause__) is TypeError
+    assert str(refused.value.__cause__) == f"zap max_output_mb {value!r} must be a whole number of MiB from 1 to 64"
+
+
+def type_error_text(probe) -> str:
+    """The words this Python's TypeError gives when `probe` runs. The `in` operator's words for a value that holds
+    nothing changed in Python 3.14, and CI runs 3.12, so a case that raises them reads them here, never as a literal."""
+    with pytest.raises(TypeError) as raised:
+        probe()
+    return str(raised.value)
+
+
+# An entry of the wrong shape is refused the same way. Failed before: an
+# AttributeError or a TypeError came out of binding.projection, which run._execute does not catch.
+@pytest.mark.parametrize(("key", "value", "cause"), [
+    ("profile_never_auto", ["a"], "'list' object has no attribute 'get'"),
+    ("capabilities_allowed", 5, "'int' object is not iterable"),
+    # binding.projection asks whether the call's catalog profile is in single_port.
+    ("single_port", 5, type_error_text(lambda: "baseline" in 5)),
+    # A profiles value that is not a mapping. Failed before: binding.projection refused it in its own
+    # words with no cause, which named the list's items or the string's characters, so run._execute filed that text.
+    ("profiles", ["x"], "profiles is not a mapping"),
+    ("profiles", "x", "profiles is not a mapping"),
+    # A projected value the YAML reader builds as a date, which JSON cannot encode. Failed before:
+    # binding.members returned, and binding.digest raised a bare TypeError that run._execute does not catch.
+    ("status", datetime.date(2026, 1, 1), "Object of type date is not JSON serializable"),
+], ids=["profile_never_auto-list", "capabilities_allowed-number", "single_port-number", "profiles-list", "profiles-string", "status-date"])
+def test_a_catalog_entry_of_the_wrong_shape_is_refused_in_fixed_words_from_a_type_error(root, key, value, cause):
+    set_entry(root, "zap", key, value)
+    with pytest.raises(binding.BindingError) as refused:
+        zap(root)
+    assert str(refused.value) == WRONG_SHAPE + cause
+    assert type(refused.value.__cause__) is TypeError and str(refused.value.__cause__) == cause
+
+
+# A call that names a catalog profile its tool does not have keeps its own words and has no TypeError cause, so it
+# stays the call's refusal, never a catalog refusal. Passed before and after: it pins what the wrapping leaves alone.
+def test_a_profile_the_catalog_entry_does_not_have_keeps_its_own_words(root):
+    prof, _, raw = profile.read("web", "zap", root, "baseline")
+    with pytest.raises(binding.BindingError, match=r"^zap has no catalog profile 'nothing'$") as refused:
+        binding.members("web", "zap", "nothing", {}, root=root, read=(prof, raw))
+    assert refused.value.__cause__ is None
 
 
 def test_the_max_output_mb_ceiling_is_the_harness_cap(root, monkeypatch):
@@ -436,9 +532,9 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 
 # The in-image wrapper (wrapper/) is hashed into the folder hash of every folder whose image carries it
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
-# nmap looks a name up for, since that call binds the nmap image as its resolver: all eight rows.
+# nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/naabu", "scout/nmap", "web/replay/request",
+WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/naabu", "scout/nmap", "web/replay/request",
                  "web/scrapling/fetch", "web/zap/baseline"}
 
 
@@ -567,3 +663,23 @@ def test_profiles_with_no_broker_keep_their_hashes(whole_root):
     append(whole_root / "broker" / "serve.py", "# rebuilt\n")
     after = every_hash(whole_root)
     assert {key for key in before if before[key] != after[key]} == brokered
+
+
+# Spelled `yes` or `on`, garak's endpoint_bound read true to
+# yaml.safe_load, so binding.projection held the key and exec_sha256 was the golden row, while OPA read the text and
+# the gate dropped the endpoint rule. The strict reader (tools.parse_catalog) refuses such a catalog when it loads it,
+# so no hash is made for it. Failed before: the respelled catalog gave the golden row.
+@pytest.mark.parametrize("spelling", ["yes", "on"])
+def test_garaks_endpoint_bound_respelled_is_refused_at_load_and_never_hashes_as_its_golden_row(whole_root, spelling):
+    call = ("ai", "garak", "fixed-probes")
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))["ai/garak/fixed-probes"]
+    assert binding.exec_sha256(*call, inputs_for(*call), root=whole_root) == recorded
+    path = whole_root / "catalog" / "tools.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("      endpoint_bound: true\n") == 1
+    path.write_text(text.replace("      endpoint_bound: true\n", f"      endpoint_bound: {spelling}\n"), encoding="utf-8")
+    with pytest.raises(binding.BindingError) as caught:
+        binding.exec_sha256(*call, inputs_for(*call), root=whole_root)
+    assert str(caught.value) == ("cannot read the catalog: catalog: garak endpoint_bound must be true or false, in lower, "
+                                 "title or upper case; the gate binds the endpoint rule only to the boolean true, so Knight "
+                                 "judges no call against this catalog")

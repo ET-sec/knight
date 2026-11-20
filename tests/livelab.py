@@ -40,7 +40,7 @@ from typing import Any
 import pytest
 import yaml
 
-from knight import daemons, scope
+from knight import daemons, lab, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 ENABLED = os.environ.get("KNIGHT_LAB_TESTS") == "1" and shutil.which("docker") is not None
@@ -115,6 +115,38 @@ def tool_running(engagement_id: str) -> bool:
 def attached() -> list[str]:
     """Engagements whose Knight tool or guard containers are running on the lanes daemon right now."""
     return sorted(set(ps("--filter", "label=knight.engagement", "--format", '{{.Label "knight.engagement"}}')))
+
+
+def ai_services() -> list[str]:
+    """The services of the lab's ai profile, in the compose file's order."""
+    doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
+    return [name for name, row in doc["services"].items() if lab.AI in row.get("profiles", [])]
+
+
+def remove_ai_services() -> None:
+    """Stop and remove the ai profile's services, and only those, so the rest of the lab stays up for the live tests
+    after this one, as tests/live/test_crash_points_live.py removes the crash profile's counter. A removal touches no
+    network, so the IPv6 override is not named, as lab.down names none."""
+    out = docker("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.AI,
+                 "rm", "--stop", "--force", *ai_services(), timeout=lab.WAIT_SECONDS + 60)
+    if out.returncode != 0:
+        raise AssertionError(f"the ai services were not removed: {out.stderr.strip()[-300:]}")
+
+
+@contextmanager
+def ai_profile(**profiles: bool):
+    """The lab up with the ai profile and `profiles` for the block, and the ai services removed after it.
+
+    The lab jobs take the lab down with main's pinned line, which names lab.PROFILES and so leaves ai out, as it
+    leaves crash out. The removal is in a finally, so it runs when the block raises and when the lab does not come
+    up. Every live test that starts the ai profile does it here, through an ai_lab fixture of its module
+    (tests/test_livelab.py test_only_livelab_starts_the_ai_profile).
+    """
+    try:
+        lab.up(ai=True, **profiles)
+        yield
+    finally:
+        remove_ai_services()
 
 
 def wait_stopped(engagement_id: str, started: float, seconds: float) -> float:

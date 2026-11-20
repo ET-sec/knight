@@ -15,7 +15,9 @@ home; the other tests hand admission a commit service directly in the test's own
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import json
 import os
 import stat
@@ -293,6 +295,63 @@ def test_a_caller_cannot_choose_a_call_id(service, signed):
     # Sent again, the same document gets new ids, so no caller can name a row.
     again = admission.submit(request(signed, batch), CLIENT, service)
     assert not set(again["admitted"]) & set(found["admitted"]) and chosen not in again["admitted"]
+
+
+def _execute_drops():
+    """The fields run._execute drops from a caller's call, read from its source: the one dict comprehension over
+    call.items() that keeps a key `not in` a tuple of names, run.HARNESS_ONLY, gate.EMBEDDED_FIELDS and run.EXEC_FIELDS."""
+    tree = ast.parse(inspect.getsource(run._execute))
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.DictComp) and ast.unparse(node.generators[0].iter) == "call.items()"):
+            continue
+        for test in node.generators[0].ifs:
+            if isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.NotIn) and isinstance(test.comparators[0], ast.Tuple):
+                found.append(test.comparators[0])
+    assert len(found) == 1, "run._execute no longer drops a caller's fields with one tuple; read it again"
+    named = {"HARNESS_ONLY": run.HARNESS_ONLY, "gate.EMBEDDED_FIELDS": gate.EMBEDDED_FIELDS, "EXEC_FIELDS": run.EXEC_FIELDS}
+    dropped = []
+    for element in found[0].elts:
+        if isinstance(element, ast.Constant) and isinstance(element.value, str):
+            dropped.append(element.value)
+        elif isinstance(element, ast.Starred) and ast.unparse(element.value) in named:
+            dropped.extend(named[ast.unparse(element.value)])
+        else:
+            raise AssertionError(f"run._execute drops {ast.unparse(element)}, which this test cannot read")
+    return dropped
+
+
+def test_the_harness_fields_and_approval_are_what_run_execute_drops():
+    # The queue keeps a call as run.execute will read it, so the two lists cannot drift apart. The list run._execute
+    # drops is read from its own source, so the test holds the code that runs.
+    dropped = _execute_drops()
+    assert len(dropped) == len(set(dropped))
+    assert sorted((*admission.HARNESS_FIELDS, "approval")) == sorted(dropped)
+    assert "mcp_server" in dropped
+
+
+def test_a_callers_ai_endpoint_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
+    # The harness sets ai_endpoint from the signed scope (run._execute), so two calls that differ only in a caller's
+    # value are one call, and the sealed document holds neither value.
+    base = kf.calls(1)[0]
+    batch = [{**base, "ai_endpoint": "endpoint-a"}, {**base, "ai_endpoint": "endpoint-b"}]
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    rows = stored()
+    assert [opened(r) for r in rows] == [base, base]
+    assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
+
+
+def test_a_callers_mcp_server_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
+    # The harness sets mcp_server from the signed scope (run._execute), so two calls that differ only in a caller's
+    # value are one call, and the sealed document holds neither value.
+    base = kf.calls(1)[0]
+    batch = [{**base, "mcp_server": "server-a"}, {**base, "mcp_server": "server-b"}]
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    rows = stored()
+    assert [opened(r) for r in rows] == [base, base]
+    assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
 
 
 def test_a_callers_daemon_is_not_stored(service, signed):

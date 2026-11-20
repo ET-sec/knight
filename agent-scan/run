@@ -1,0 +1,173 @@
+#!/usr/local/bin/python
+"""Knight's Snyk Agent Scan runner, run inside the hardened agent-scan image.
+
+It takes four typed arguments, each exactly once and nothing else: --scheme
+(http), --host (an IP address), --port (1 to 65535) and --path (the scope
+schema's endpoint path). Anything else, a repeated argument or a missing one
+is refused with fixed words before anything runs, and the refusal echoes no
+value it was given.
+
+From those four it builds the one direct server entry the tool takes on its
+command line, streamable-http:HOST:PORT/PATH, so no config file comes in from
+outside, and runs the tool's inspect mode on it with --json and --no-skills.
+inspect connects to the server and lists its tools, prompts and resources; it
+sends nothing to Snyk's service and needs no token. No other mode, and none of
+the flags that name an analysis or control server, a push key, a config or
+token file, the stdio consent or a skipped certificate check, can be named.
+
+The tool asks once on stdin before it connects to a remote server. This
+script answers "y" to that one prompt and closes stdin, so any later prompt
+reads as declined. The tool runs with a fixed environment (ENV), so no proxy,
+certificate bundle, Snyk token or other variable reaches it. Its stdout, the
+JavaScript Object Notation (JSON) result, passes through up to MAX_OUTPUT
+bytes; its stderr passes through up to MAX_STDERR bytes.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import subprocess
+import sys
+import threading
+from typing import BinaryIO, NamedTuple
+
+FLAGS = ("--scheme", "--host", "--port", "--path")
+SCHEMES = ("http",)
+# The scope schema's ai_endpoints path pattern and its maxLength (src/knight/run.py AI_PATH and AI_MAX_PATH).
+PATH = re.compile(
+    r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?"
+)
+MAX_PATH = 256
+PORT = re.compile(r"[1-9][0-9]{0,4}")
+# The longest IPv6 address text, with an IPv4 tail.
+MAX_HOST = 45
+TOOL = "/usr/local/bin/snyk-agent-scan"
+# Seconds the tool waits on its one connection attempt, at the one address and
+# transport the patched client asks; its own default.
+SERVER_TIMEOUT = "10"
+# The answer to the one prompt inspect asks before it connects to a remote server.
+CONSENT = b"y\n"
+ENV = {
+    "PATH": "/usr/local/bin",
+    "HOME": "/tmp",
+    "USER": "nobody",
+    "LOGNAME": "nobody",
+    "LANG": "C.UTF-8",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+MAX_OUTPUT = 32 * 1024 * 1024
+MAX_STDERR = 64 * 1024
+CHUNK = 64 * 1024
+
+SHAPE = (
+    "the image takes --scheme, --host, --port and --path, each once, and nothing else"
+)
+SCHEME = "the scheme must be http"
+HOST = "the host must be an IP address with no zone"
+PORT_WORDS = "the port must be a whole number from 1 to 65535"
+PATH_WORDS = "the path must be an endpoint path of at most 256 characters"
+REFUSALS = (SHAPE, SCHEME, HOST, PORT_WORDS, PATH_WORDS)
+
+
+class Refused(Exception):
+    """An argument list the image does not take; its message is one of REFUSALS."""
+
+
+class Target(NamedTuple):
+    host: ipaddress.IPv4Address | ipaddress.IPv6Address
+    port: int
+    path: str
+
+
+def arguments(argv: list[str]) -> Target:
+    if len(argv) != 2 * len(FLAGS):
+        raise Refused(SHAPE)
+    given: dict[str, str] = {}
+    for flag, value in zip(argv[0::2], argv[1::2], strict=True):
+        if flag not in FLAGS or flag in given:
+            raise Refused(SHAPE)
+        given[flag] = value
+    if given["--scheme"] not in SCHEMES:
+        raise Refused(SCHEME)
+    host = given["--host"]
+    if len(host) > MAX_HOST or "%" in host:
+        raise Refused(HOST)
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise Refused(HOST) from None
+    port = given["--port"]
+    if not PORT.fullmatch(port) or int(port) > 65535:
+        raise Refused(PORT_WORDS)
+    path = given["--path"]
+    if len(path) > MAX_PATH or not PATH.fullmatch(path):
+        raise Refused(PATH_WORDS)
+    return Target(address, int(port), path)
+
+
+def command(target: Target) -> list[str]:
+    """The tool's command line: inspect, one direct entry for the network server, and the fixed flags."""
+    host = f"[{target.host}]" if target.host.version == 6 else str(target.host)
+    server = f"streamable-http:{host}:{target.port}{target.path}"
+    return [
+        TOOL,
+        "inspect",
+        server,
+        "--json",
+        "--no-skills",
+        "--server-timeout",
+        SERVER_TIMEOUT,
+    ]
+
+
+def pump(source: BinaryIO, sink: BinaryIO, limit: int) -> None:
+    """Copy source to sink up to limit bytes, then read the rest and drop it, so the tool never blocks on a full pipe."""
+    left = limit
+    while chunk := source.read1(CHUNK):
+        if left > 0:
+            kept = chunk[:left]
+            sink.write(kept)
+            sink.flush()
+            left -= len(kept)
+    source.close()
+
+
+def main(argv: list[str]) -> int:
+    try:
+        target = arguments(argv)
+    except Refused as refused:
+        sys.stderr.write(f"run: refused: {refused}\n")
+        return 2
+    child = subprocess.Popen(
+        command(target),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(ENV),
+        cwd="/tmp",
+        close_fds=True,
+    )
+    readers = [
+        threading.Thread(
+            target=pump, args=(child.stdout, sys.stdout.buffer, MAX_OUTPUT)
+        ),
+        threading.Thread(
+            target=pump, args=(child.stderr, sys.stderr.buffer, MAX_STDERR)
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        child.stdin.write(CONSENT)
+        child.stdin.close()
+    except BrokenPipeError:
+        pass
+    for reader in readers:
+        reader.join()
+    status = child.wait()
+    return status if status >= 0 else 128 - status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

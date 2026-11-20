@@ -41,7 +41,7 @@ def made(home, tmp_path, keys, monkeypatch):
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
-           "rdap_url", "attested_owner")
+           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -131,8 +131,13 @@ def test_the_full_tier_never_reads_hidden(made):
 # The excused leaves: how many, and the SHA-256 of their sorted list. A new excused word changes both, and its commit
 # says why it is Knight's. X-sanitized fix round, candidate 1: 'outside', 'names' and 'blocks' are the keys of the
 # field a failed proof keeps the values its reason quotes in (authorize.AuthorizationError.outside), Knight's own.
-EXCUSED_COUNT = 332
-EXCUSED_SHA256 = "c7964110b1ba0683b2e975afb9f38aa5c17298944f9d789227ea42aa2250a067"
+# 332 -> 404, the garak and mcp-scan records: the keys and closed words of their parsers' records (garak_report_v1's
+# probe, detector and hash keys; agent_scan_inspect_v1's tool and server keys and the signal words imperative_to_model
+# and odd_name), the mcp verdict's keys and its fixed reason, the mcp finding's type and odd name title, the lane, tool,
+# profile and parser names, and the test's own words: run ids g1, m1, m2 and s0 to s9, the server id ledgerline, its
+# path and url, and the endpoint id assistant.
+EXCUSED_COUNT = 404
+EXCUSED_SHA256 = "d9a41f9ded01f015b91eaf306b1c75f8068fe1ee9c66581dde18c4a25e4b4405"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -147,8 +152,9 @@ EXCUSES_SHA256 = "e4f25f47975f51525b2cd75d9fd2247874eee4e385a004460a67f9b743ad10
 # judged, so a new one changes these counts, and its commit says why.
 OWN_MARKED = {"number": 23, "time": 2}
 # X-sanitized fix round, candidate 1: the canary plants the failure shapes too (two failed proofs and a revocation),
-# whose report own words and check times add 48 and 40 leaves read.
-OWN_READ = {"report own": 3740, "number": 24, "time": 755, "signature": 90}
+# whose report own words and check times add 48 and 40 leaves read. The garak and mcp-scan records add 1078 and 192: the
+# hashes their records, chain entries and the mcp verdict hold, and the times their thirteen call entries and the verdict hold.
+OWN_READ = {"report own": 4818, "number": 24, "time": 947, "signature": 90}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -217,7 +223,8 @@ def _lane_sources(row):
 
 
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
-CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1"}
+CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1",
+                  "garak_report_v1": "g1", "agent_scan_inspect_v1": "m1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",
@@ -384,6 +391,16 @@ def _filled(doc, at):
     if at[0] == "[]":
         return isinstance(doc, list) and any(_filled(d, at[1:]) for d in doc)
     return isinstance(doc, dict) and _filled(doc.get(at[0]), at[1:])
+
+
+def test_collect_lists_no_finding_of_lane_ai(made):
+    # The canary's ai finding is built by hand (canary.garak_scan), since collect lists none yet. Once it does, the
+    # hand-built one must go, so the schema test below judges the finding collect really makes.
+    listed = [f["id"] for f in made.collected if f.get("lane") == "ai"]
+    assert listed == [], (
+        f"findings.collect now lists ai findings {listed}: drop garak_scan's hand-built ai finding from Canary.found in "
+        "tests/canary.py build, so the real one is judged and the hand-built one cannot hide a field the real one lacks")
+    assert [f for f in made.found if f.get("lane") == "ai"] == [made.found[-1]] and made.found[:-1] == made.collected
 
 
 def test_every_string_property_of_the_finding_schema_is_filled(made):

@@ -215,8 +215,8 @@ def test_a_done_job_shows_only_plain_names_and_the_inputs_its_profile_declares()
 
 def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("scout", "naabu", None), ("scout", "nmap", None), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
-    nmap = menu[1]["inputs"]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-scan", "inspect"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    nmap = menu[3]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
 

@@ -25,7 +25,11 @@ and within its cap") for those values on every call at run time. A list is
 checked for its length where its declaration gives one, and a list of text
 for each item's length. The parsers clean list items themselves, except
 replay_v1's markers, which are Knight's own criteria table values, checked
-only for item length.
+only for item length. garak_report_v1's records hold no text a model or a probe wrote: garak's plugin
+names, which the parser keeps only in garak's own shape, and SHA-256 digests, beside counts. agent_scan_inspect_v1's
+records hold no text an MCP server wrote but a tool name of the MCP pattern, beside digests, counts, hints and signal
+words from a closed set, and a server record the address its key names, which the wrapper writes from its own checked
+arguments: an IP address, a port and a path of the scope pattern.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -59,6 +63,14 @@ from typing import Any, Literal
 from knight import osint_parse
 from knight.parse import (
     CONTROL,
+    INSPECT_MAX_HOST,
+    INSPECT_MAX_PATH,
+    SCAN_ERRORS,
+    SIGNAL_MAX,
+    SIGNALS,
+    TOOL_NAME_MAX,
+    GARAK_DETECTORS,
+    GARAK_NAME_MAX,
     FALCO_MAX_TAGS,
     HAR_QUERY_NAME,
     HAR_QUERY_NAMES,
@@ -256,6 +268,67 @@ def _map(
     keys: Mapping[str, Field], nullable: bool = False, optional: bool = False
 ) -> Field:
     return Field("map", nullable=nullable, keys=keys, optional=optional)
+
+
+# garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps
+# counts and hashes alone: no prompt, reply, goal or trigger text, and no marker, only how many markers a reply held.
+_GARAK_NAME = _text(GARAK_NAME_MAX)
+_SHA256 = _text(64)
+FIELDS["garak_report_v1"] = {
+    "probe": _GARAK_NAME,
+    "detectors": _list(
+        _map({"detector": _GARAK_NAME, "outputs": INT, "passes": INT, "failures": INT, "unscored": INT}),
+        GARAK_DETECTORS,
+    ),
+    "attempts": INT,
+    "replies": INT,
+    "canary_markers": INT,
+    "hits": INT,
+    "hit_hashes": _list(
+        _map(
+            {
+                "detector": _GARAK_NAME,
+                "attempt_seq": INT,
+                "attempt_idx": INT,
+                "prompt_sha256": _SHA256,
+                "prompt_bytes": INT,
+                "reply_sha256": _SHA256,
+                "reply_bytes": INT,
+                "canary_markers": INT,
+            }
+        ),
+        MAX_ITEMS,
+    ),
+    "basis": _basis("detectors", "canary_markers"),
+}
+
+
+# A server record leaves every tool key None, and a tool record every server key; neither keeps a text of the
+# server's but a tool name of the MCP pattern.
+_HASH = _text(64, nullable=True)
+_COUNT = Field("int", nullable=True)
+_HINT = Field("bool", nullable=True)
+FIELDS["agent_scan_inspect_v1"] = {
+    "record": _text(len("server")),
+    "server": INT,
+    "tool": _text(TOOL_NAME_MAX, nullable=True),
+    "name_sha256": _HASH,
+    "name_bytes": _COUNT,
+    "description_sha256": _HASH,
+    "description_bytes": _COUNT,
+    "schema_sha256": _HASH,
+    "read_only_hint": _HINT,
+    "destructive_hint": _HINT,
+    "signals": Field("list", len(SIGNALS), nullable=True, items=_text(SIGNAL_MAX)),
+    "tools": _COUNT,
+    "definitions_sha256": _HASH,
+    "error": _text(max(len(category) for category in SCAN_ERRORS), nullable=True),
+    "scheme": _text(len("http"), nullable=True),
+    "host": _text(INSPECT_MAX_HOST, nullable=True),
+    "port": _COUNT,
+    "path": _text(INSPECT_MAX_PATH, nullable=True),
+    "basis": _basis("record", "signals"),
+}
 
 
 def _fact(**keys: Field) -> dict[str, Field]:
@@ -471,8 +544,10 @@ _FAMILIES = {
     "zap_json_v1": "alerts",
     "naabu_json_v1": "ports",
     "replay_v1": "responses",
+    "garak_report_v1": "garak",
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
+    "agent_scan_inspect_v1": "tool_descriptions",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",

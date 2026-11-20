@@ -48,11 +48,18 @@ install_seconds = 195
 "tests/test_plan.py" = 116.626
 # PROJECTION, not a measured CI number: the measured 14.123 plus 80 for the two crawler live tests added beside the
 # file's other live tests (a closed port and a listener that never answers), which ran 7.1 s and 70.5 s on a
-# workstation (2026-11-15). Replace it with the measured number after the lab-2 job's first run with them.
-"tests/test_tools.py" = 94.123
+# workstation (2026-11-15), plus 60 for M5 pull request 4's four Python images in the live probe (garak's and Snyk
+# Agent Scan's, which the install already built, walked whole; the lab's assistant and ledgerline built by compose
+# on the lure's base) and the read of Snyk Agent Scan's two patched files. Replace it with the measured number after
+# the lab-2 job's first run with them.
+"tests/test_tools.py" = 154.123
 # A PROJECTION, not a CI measurement: 55.381 s measured on run 43456971983 plus 45 s projected for the live test of
 # the baseline image on a closed and an open port (43.18 s measured locally); replaced after lab-2's first run.
 "tests/test_zap.py" = 100.381
+# Projected, not measured: the garak image build at 1.5 x 2.7 min (243 s), which the job pays
+# in its install, plus the upper bound of the plan's projection for eleven garak runs (741 s), counted here in full
+# so the record runs high. Replaced with the measured number after lab-2's first run with this module.
+"tests/live/test_m5_exit.py" = 984
 "tests/live/test_crash_points_live.py" = 103.213
 # A projection, eight calls of a few seconds each with the alpine pull: replaced by the measured number after lab-2's first run.
 "tests/live/test_memory_record_live.py" = 60.0
