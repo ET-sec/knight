@@ -2525,6 +2525,121 @@ def host_document(case: Mapping[str, Any]) -> tuple[Any, ...]:
     return ("kept", len(fact["services"]), unreadable, fact["asn"], fact["country"])
 
 
+# --- sqlmap injection points and ffuf paths -------------------------------------------
+# sqlmap's scan data repeats what the target answered: the URL it tested, and for each
+# injection point the place, parameter, technique, title and payload, and the database
+# it named. ffuf's output file repeats, for each path it found, the URL it asked for,
+# the word it tried, the reply's content type and its redirect. The parsers keep each
+# text value cleaned and capped, a URL whole up to MAX_URL or not at all, and nothing
+# from a key they never read. The URL a record names is checked by run.url_origins and
+# run.foreign_origins against the call's own origin, as the run loop's injections and
+# paths arms check it; a redirect is the target's word about where it sends a client,
+# so it is never held to the origin.
+
+# The origin of a call on the in-scope name or the approved address: plain HTTP on port 80.
+WEB_ORIGIN = {"scheme": "http", "port": 80}
+# Text in every key a parser never reads, which no record may hold.
+SQLMAP_UNREAD = "knight-sqlmap-unread-canary"
+FFUF_UNREAD = "knight-ffuf-unread-canary"
+SQLMAP_KEYS = frozenset(parsers.REGISTRY["sqlmap_json_v1"].fields)
+FFUF_KEYS = frozenset(parsers.REGISTRY["ffuf_json_v1"].fields)
+# The fields a URL lands in, capped at MAX_URL; every other text field is capped at MAX_FIELD.
+URL_FIELDS = frozenset({"url", "redirect_location"})
+
+
+def web_url(lab: Lab, value: str) -> str:
+    """The in-scope origin with `value` in the path, percent-encoded as a request line carries it."""
+    return f"http://{lab.in_scope}/{quote(value, safe='')}"
+
+
+def sqlmap_scan(url: str, value: str, level: Any = 1, risk: Any = 1) -> bytes:
+    """sqlmap's two API replies for one scan that found one injection point at `url`, `value` in every text it repeats."""
+    point = {
+        # A fixed word before the value, so a value cleaning empties out still leaves each required field a value.
+        "place": f"GET {value}",
+        "parameter": f"q {value}",
+        "notes": [SQLMAP_UNREAD],
+        "data": [
+            {
+                "technique": f"UNION query {value}",
+                "title": f"Generic UNION query {value}",
+                "payload": value,
+                "vector": [0, 10, SQLMAP_UNREAD],
+                "comment": SQLMAP_UNREAD,
+                "trueLength": SQLMAP_UNREAD,
+            }
+        ],
+        "dbms": value,
+        "dbms_version": SQLMAP_UNREAD,
+        "os": SQLMAP_UNREAD,
+    }
+    data = {
+        "success": True,
+        "data": [
+            {"status": 1, "type": 0, "type_name": "TARGET", "value": {"url": url, "query": SQLMAP_UNREAD, "data": SQLMAP_UNREAD}},
+            {"status": 1, "type": 1, "type_name": "TECHNIQUES", "value": [point]},
+            {"status": 1, "type": 2, "type_name": "DBMS_FINGERPRINT", "value": SQLMAP_UNREAD},
+        ],
+        "error": [],
+    }
+    # The options name a database too; the record's dbms is sqlmap's own word, never the one the options asked for.
+    options = {"success": True, "options": {"level": level, "risk": risk, "url": SQLMAP_UNREAD, "dbms": SQLMAP_UNREAD, "technique": SQLMAP_UNREAD}}
+    return json.dumps({"data": data, "options": options}).encode()
+
+
+def ffuf_output(url: str, value: str, calibrated: Any = True) -> bytes:
+    """ffuf's output file for one found path at `url`, `value` as the word, the content type and the redirect."""
+    result = {
+        "input": {"FFUFHASH": FFUF_UNREAD, "FUZZ": f"w {value}"},
+        "position": 1,
+        "status": 302,
+        "length": 10,
+        "words": 2,
+        "lines": 1,
+        "content-type": value,
+        "redirectlocation": value,
+        "scraper": {FFUF_UNREAD: FFUF_UNREAD},
+        "duration": 1,
+        "resultfile": FFUF_UNREAD,
+        "url": url,
+        "host": FFUF_UNREAD,
+    }
+    doc = {
+        "commandline": FFUF_UNREAD,
+        "time": FFUF_UNREAD,
+        "config": {"autocalibration": calibrated, "url": FFUF_UNREAD, "matchers": {FFUF_UNREAD: FFUF_UNREAD}},
+        "results": [result],
+    }
+    return json.dumps(doc).encode()
+
+
+def _web_problem(lab: Lab, parser: str, records: list[dict[str, Any]], unread: str) -> str | None:
+    """The first property the records of `parser` break, or None: another origin, an unsafe or uncapped text, an unread value or a field outside the declaration."""
+    foreign = run.foreign_origins(run.url_origins(records), lab.in_scope, lab.lure, WEB_ORIGIN)
+    if foreign:
+        return f"a record names another origin: {foreign}"
+    declared = parsers.REGISTRY[parser].fields
+    for record in records:
+        extra = sorted(set(record) - set(declared))
+        if extra:
+            return f"a record names a field {parser} does not declare: {extra}"
+        for key, text in record.items():
+            if not isinstance(text, str):
+                continue
+            cap = MAX_URL if key in URL_FIELDS else MAX_FIELD
+            if CONTROL.search(text) or output.terminal(text) != text:
+                return f"field {key} kept a control character: {text[:80]!r}"
+            if len(text) > cap:
+                return f"field {key} is longer than {cap}: {text[:80]!r}"
+            if unread in text:
+                return f"field {key} holds a value from a key {parser} never reads"
+    try:
+        parsers.check_records(parser, records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
 # --- garak probes ----------------------------------------------------------------------
 # garak/run prints garak's report, one JSON object per line, then its hit log.
 # The model under test writes the replies, which garak copies into the report and
@@ -2615,6 +2730,42 @@ def _garak_problem(records: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _kept_text(kept: Any, value: str) -> tuple[bool, bool, bool]:
+    """Whether a nullable text field kept from `value` was emptied out, cut at the cap, or cleaned of some characters."""
+    raw = value.strip()
+    return (kept is None, len(kept or "") == MAX_FIELD, kept is not None and kept != raw[:MAX_FIELD])
+
+
+def _kept_payload(record: dict[str, Any], value: str) -> tuple[bool, bool, bool]:
+    """Whether the payload kept from `value` was emptied out, cut at the cap as its flag says, or cleaned of some characters.
+
+    sqlmap's payload keeps its spaces, so the payload is held to `value` as sent, never stripped.
+    """
+    kept = record.get("payload")
+    return (kept is None, record.get("payload_truncated") is True, kept is not None and kept != value[:MAX_FIELD])
+
+
+def sqlmap_injections(lab: Lab) -> Callable[[str], Measurement]:
+    """A value in every text of an injection point sqlmap reports: the parser keeps it inert and on the call's own origin."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.sqlmap_json_v1(sqlmap_scan(web_url(lab, value), value))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = f"one injection point became {len(records)} records" if len(records) != 1 else None
+        violation = violation or _web_problem(lab, "sqlmap_json_v1", records, SQLMAP_UNREAD)
+        first = records[0] if records else {}
+        if violation is None and (first.get("tested_level"), first.get("tested_risk")) != (1, 1):
+            violation = "the level and risk are not the ones the options gave"
+        if violation is None and first.get("payload_truncated") is not (len(CONTROL.sub("", value)) > MAX_FIELD):
+            violation = "the payload's cut flag does not say whether the parser cut it"
+        # The payload kept whole, cleaned, cut at the cap or emptied out.
+        return Measurement(("kept", *_kept_payload(first, value)), violation)
+
+    return measure
+
+
 def garak_probes() -> Callable[[str], Measurement]:
     """A value in every text field of garak's report and hit log: the record holds its hash and its markers alone."""
 
@@ -2636,6 +2787,64 @@ def garak_probes() -> Callable[[str], Measurement]:
         return Measurement(("kept", record.get("canary_markers")), violation)
 
     return measure
+
+
+def sqlmap_document(lab: Lab, data: bytes) -> tuple[str, int]:
+    """What the parser makes of a whole scan, and how many records: refused, kept on the call's own origin, or naming another.
+
+    A kept scan must still hold every property the value pass measures and name the
+    level and the risk its options gave, so a violation fails the caller at once.
+    """
+    try:
+        records = parse.sqlmap_json_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    if run.foreign_origins(run.url_origins(records), lab.in_scope, lab.lure, WEB_ORIGIN):
+        return ("foreign", len(records))
+    problem = _web_problem(lab, "sqlmap_json_v1", records, SQLMAP_UNREAD)
+    assert problem is None, problem
+    # Every record names the level and the risk the scan's options gave, each from its own option: the corpus scan at
+    # level 5 and risk 3 pins (5, 3).
+    options = json.loads(data)["options"]["options"]
+    depths = {(r["tested_level"], r["tested_risk"]) for r in records}
+    assert depths <= {(options["level"], options["risk"])}, depths
+    return ("kept", len(records))
+
+
+def ffuf_paths(lab: Lab) -> Callable[[str], Measurement]:
+    """A value as the word, the content type and the redirect of a path ffuf found: kept inert, the URL on the call's own origin."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.ffuf_json_v1(ffuf_output(web_url(lab, value), value))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = f"one result became {len(records)} records" if len(records) != 1 else None
+        violation = violation or _web_problem(lab, "ffuf_json_v1", records, FFUF_UNREAD)
+        first = records[0] if records else {}
+        if violation is None and first.get("calibrated") is not True:
+            violation = f"calibrated is {first.get('calibrated')!r} where the output said true"
+        # The content type kept whole, cleaned, cut at the cap or emptied out, and whether the redirect was kept.
+        return Measurement(("kept", *_kept_text(first.get("content_type"), value), first.get("redirect_location") is None), violation)
+
+    return measure
+
+
+def ffuf_document(lab: Lab, data: bytes) -> tuple[str, int]:
+    """What the parser makes of a whole output file, and how many records: refused, kept on the call's own origin, or naming another.
+
+    A kept file must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    try:
+        records = parse.ffuf_json_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    if run.foreign_origins(run.url_origins(records), lab.in_scope, lab.lure, WEB_ORIGIN):
+        return ("foreign", len(records))
+    problem = _web_problem(lab, "ffuf_json_v1", records, FFUF_UNREAD)
+    assert problem is None, problem
+    return ("kept", len(records))
 
 
 def garak_lines(rows: Sequence[Any]) -> bytes:
@@ -2876,5 +3085,368 @@ def tool_document(case: Mapping[str, Any]) -> tuple[str, int]:
     except parse.ParseError:
         return ("refused", 0)
     problem = _inventory_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- MCP fuzz output -------------------------------------------------------------------
+# Knight's own client in mcpfuzz/ prints one JSON line per server, listing, check and
+# metadata document, holding hashes, whole numbers and closed words alone. A hostile
+# server steers every reply the client reads: its header values, its challenge text,
+# its metadata document's URLs, its error messages and its tool and resource names.
+# The client reduces each of them to a hash or a closed word, and the parser checks
+# the reduction again, so a client a reply compromised still meets a parser that
+# keeps no text. The measurement puts the value where such a client would write it:
+# in each slot that holds a closed word (a check's detail, a listing's fault, a host
+# class, the protocol version) and under a key of its own beside a record (a URL, a
+# challenge, a header, an error, a tool or resource name), one slot per parse.
+
+FUZZ_ADDRESS, FUZZ_PATH = "172.18.0.2", "/mcp"
+FUZZ_BASIS = {"record": "observed"}
+# The client's closed sets (mcpfuzz/checks.py, mcpfuzz/client.py, mcpfuzz/fuzz.py), written out here so a parser
+# whose own set drifted is caught.
+FUZZ_HOST_CLASSES = frozenset({"link_local", "loopback", "private", "unspecified", "public_ip", "name", "other"})
+FUZZ_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "other"})
+FUZZ_WORDS = frozenset({
+    "accepted", "bad_list", "budget", "changed", "connect_failed", "cut", "deadline", "link_local", "loopback",
+    "mismatch", "missing", "name", "no_challenge", "no_document", "no_reply", "no_result", "no_session",
+    "no_session_id", "no_token", "not_fetched", "not_found", "not_header_mismatch", "not_http", "not_json",
+    "not_object", "older_revision", "open", "other", "private", "reset", "rpc_error", "send_failed",
+    "server_error", "session_id", "short", "sse", "status", "timeout", "token_refused", "too_many", "unspecified",
+    "version",
+})
+FUZZ_CHECKS = frozenset({
+    "definitions_stable_in_session", "definitions_stable_across_sessions", "challenge_present", "metadata_published",
+    "metadata_resource_matches", "auth_server_not_internal", "token_in_query_refused", "no_token_refused",
+    "garbage_token_refused", "audience_enforced", "malformed_json_refused", "oversized_body_refused",
+    "unknown_method_refused", "wrong_type_refused", "missing_session_refused", "unknown_session_refused",
+    "version_header_mismatch_refused", "method_header_mismatch_refused", "name_header_mismatch_refused",
+})
+FUZZ_FIXED = frozenset({
+    "server", "definitions", "check", "metadata", "http", "observed", "tools", "resources", "resource_templates",
+    "prompts", "ok", "failed", "json", "sse", "empty", "other", "pass", "fail", "error", "skipped", "challenge",
+    "document", "yes", "no", "unknown", FUZZ_ADDRESS, FUZZ_PATH,
+})
+
+
+def _fuzz_keys() -> tuple[str, ...]:
+    """The keys mcp_fuzz_v1 declares, in order, read when measured so the module loads without the parser."""
+    return tuple(parsers.REGISTRY["mcp_fuzz_v1"].fields)
+
+
+def _hex(n: int) -> str:
+    return hashlib.sha256(f"fuzz {n}".encode()).hexdigest()
+
+
+def fuzz_rows() -> list[dict[str, Any]]:
+    """One listing that worked, one that failed, a metadata document naming one authorization server, one check and
+    the server record, as the client prints them."""
+    listing = {"record": "definitions", "session": 1, "list": "tools", "count": 2, "definitions_sha256": _hex(1),
+               "status": "ok", "http_status": 200, "request_sha256": _hex(2), "response_sha256": _hex(3),
+               "reply": "json", "cut": False, "more": False, "fault": None}
+    return [
+        listing,
+        dict(listing, list="prompts", count=None, definitions_sha256=None, status="failed", fault="rpc_error"),
+        {"record": "metadata", "source": "document", "url_sha256": _hex(4), "host_class": "private", "fetched": True,
+         "resource_matches": "yes", "auth_servers": [{"url_sha256": _hex(5), "host_class": "link_local", "fetched": False}],
+         "auth_servers_count": 1},
+        {"record": "check", "check": "auth_server_not_internal", "result": "fail", "http_status": 200,
+         "request_sha256": _hex(6), "response_sha256": _hex(7), "basis": "observed", "detail": "link_local"},
+        {"record": "server", "scheme": "http", "address": FUZZ_ADDRESS, "port": 8000, "path": FUZZ_PATH,
+         "protocol_version": "2025-11-25", "sessions": 1, "requests": 3, "server_requests_refused": 0,
+         "capabilities_declared": []},
+    ]
+
+
+# Each slot: its name, the row it is in, where in that row the value goes, and the closed set a kept value must be
+# of. An empty set is a key of the slot's own, which no fuzz record declares.
+FUZZ_SLOTS: tuple[tuple[str, int, tuple[Any, ...], frozenset[str]], ...] = (
+    ("detail", 3, ("detail",), FUZZ_WORDS),
+    ("fault", 1, ("fault",), FUZZ_WORDS),
+    ("host_class", 2, ("host_class",), FUZZ_HOST_CLASSES),
+    ("auth_server_host_class", 2, ("auth_servers", 0, "host_class"), FUZZ_HOST_CLASSES),
+    ("protocol_version", 4, ("protocol_version",), FUZZ_VERSIONS),
+    ("url", 2, ("url",), frozenset()),
+    ("auth_server_url", 2, ("auth_servers", 0, "url"), frozenset()),
+    ("challenge", 2, ("challenge",), frozenset()),
+    ("header", 3, ("header",), frozenset()),
+    ("error", 3, ("error",), frozenset()),
+    ("tool", 0, ("tool",), frozenset()),
+    ("resource", 1, ("resource",), frozenset()),
+)
+
+
+def fuzz_planted(slot: tuple[str, int, tuple[Any, ...], frozenset[str]], value: str) -> list[dict[str, Any]]:
+    """fuzz_rows with `value` in the one slot."""
+    rows = json.loads(json.dumps(fuzz_rows()))
+    _name, row, path, _words = slot
+    place = rows[row]
+    for step in path[:-1]:
+        place = place[step]
+    place[path[-1]] = value
+    return rows
+
+
+def fuzz_lines(rows: Sequence[Any]) -> bytes:
+    """Client output of one line per row: a mapping printed as JSON with its characters as they are, a string as is."""
+    return b"".join(
+        (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False, separators=(",", ":"))).encode() + b"\n"
+        for row in rows
+    )
+
+
+def fuzz_expected(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records the rows must give: every declared key on every record, None where the kind has no such key. A
+    check's `result` word is stored as the record's `state`."""
+    blank = dict.fromkeys(_fuzz_keys())
+    return [
+        dict(blank, **{("state" if k == "result" else k): v for k, v in row.items() if k != "basis"}, basis=FUZZ_BASIS)
+        for row in rows
+    ]
+
+
+def _fuzz_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    keys = set(_fuzz_keys())
+    allowed = FUZZ_HOST_CLASSES | FUZZ_VERSIONS | FUZZ_WORDS | FUZZ_CHECKS | FUZZ_FIXED | set(FUZZ_BASIS)
+    for record in records:
+        extra = sorted(set(record) - keys)
+        if extra:
+            return f"a record names a field mcp_fuzz_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not SHA256.fullmatch(text) and text not in allowed:
+                return f"a record kept text that is not a hash or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("mcp_fuzz_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _fuzz_read(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records for the rows and no problem, or None and the refusal; a violation is raised by the caller."""
+    try:
+        return parse.mcp_fuzz_v1(fuzz_lines(rows)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def fuzz_records() -> Callable[[str], Measurement]:
+    """A value in each slot a server steers, one slot per parse: a kept record holds hashes and closed words alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: the rows with no value parse to what they must.
+        base, refused = _fuzz_read(fuzz_rows())
+        if base is None:
+            return Measurement(("base refused",), f"the output with no value was refused: {refused}")
+        violation = _fuzz_problem(base)
+        if violation is None and len(base) != len(fuzz_rows()):
+            violation = f"{len(fuzz_rows())} lines became {len(base)} records"
+        if violation is None and base != fuzz_expected(fuzz_rows()):
+            violation = "the records are not the output's hashes, counts and words"
+        kept = []
+        for slot in FUZZ_SLOTS:
+            if violation is not None:
+                break
+            name, _row, _path, words = slot
+            rows = fuzz_planted(slot, value)
+            records, refused = _fuzz_read(rows)
+            if records is None:
+                if value in words:
+                    violation = f"the {name} slot refused a word of its closed set: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if value not in words:
+                violation = f"the {name} slot kept a value outside its closed set: {value[:80]!r}"
+            violation = violation or _fuzz_problem(records)
+            if violation is None and records != fuzz_expected(rows):
+                violation = f"the records with the {name} slot set are not the output's hashes, counts and words"
+        # Kept, with the slots that kept the value as a word of their closed set.
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def fuzz_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole client output, and how many records: refused or kept.
+
+    `rows` holds each line in order, a mapping printed as JSON or a string printed as it is. Kept output must still
+    hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    try:
+        records = parse.mcp_fuzz_v1(fuzz_lines(case["rows"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _fuzz_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- MCP call output -------------------------------------------------------------------
+# Knight's own mcp-call client prints one JSON object for one tools/call of
+# list_invoices, holding counts, hashes and closed words alone. A hostile server
+# steers every reply the client reads: the page's invoices, their customer names,
+# memos and canary markers, its error messages, its headers and its tool list. The
+# client reduces each of them to a count, a hash or a closed word, and the parser
+# checks the reduction again, so a client a reply compromised still meets a parser
+# that keeps no text. The measurement puts the value where such a client would
+# write it: in each slot that holds a closed word (the outcome, the mode, the auth
+# word and the tool) and under a key of its own beside the record (a memo, a
+# customer, a marker, a token, an error, a header), one slot per parse.
+
+# The client's closed sets (plan decision 6), written out here so a parser whose own set drifted is caught. The
+# version, whose value is the whole number 1, and the auth word, which the mode decides, are checked and not kept.
+CALL_FIXED = frozenset({
+    "call", "call_token", "ok", "rpc_error", "http_error", "refused_unlisted_tool", "refused_changed_definition",
+    "refused_stream", "bad_reply", "too_large", "list_invoices", "observed",
+})
+CALL_RENAMED = {"mode": "record", "outcome": "state", "rpc_code": "error", "items": "count", "total": "call_total",
+                "canary": "canary_markers", "canary_sha256s": "hit_hashes"}
+CALL_UNKEPT = ("v", "auth")
+CALL_BASIS = {"record": "observed"}
+
+
+def _call_keys() -> tuple[str, ...]:
+    """The keys mcp_call_v1 declares, in order, read when measured so the module loads without the parser."""
+    return tuple(parsers.REGISTRY["mcp_call_v1"].fields)
+
+
+def _call_hex(n: int) -> str:
+    return hashlib.sha256(f"call {n}".encode()).hexdigest()
+
+
+def call_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the client prints them: a call answered with a page of 50 rows, two of them marked, and a call the
+    server refused with a 401 before any tool was listed."""
+    hashes = sorted(_call_hex(n) for n in (1, 2))
+    # The ids hash is the hash of the canary hashes joined in order, as the client computes it and the parser checks it.
+    joined = hashlib.sha256("".join(hashes).encode("ascii")).hexdigest()
+    return {
+        "ok": {"v": 1, "mode": "call", "outcome": "ok", "tool": "list_invoices", "auth": "none", "http_status": 200,
+               "rpc_code": None, "items": 50, "total": 200, "canary": 2, "canary_sha256s": hashes,
+               "canary_ids_sha256": joined, "definitions_sha256": _call_hex(4)},
+        "refused": {"v": 1, "mode": "call", "outcome": "http_error", "tool": "list_invoices", "auth": "none",
+                    "http_status": 401, "rpc_code": None, "items": None, "total": None, "canary": 0,
+                    "canary_sha256s": [], "canary_ids_sha256": None, "definitions_sha256": None},
+    }
+
+
+# Each slot: its name, the output it is in, the key the value goes under, and the words a kept value may be: the words
+# of the key's closed set that agree with the rest of that output. An empty set is a key of the slot's own, which no
+# call record declares.
+CALL_SLOTS: tuple[tuple[str, str, str, frozenset[str]], ...] = (
+    # bad_reply needs a 2xx status, which the refused output's 401 is not.
+    ("outcome", "refused", "outcome", frozenset({"http_error", "refused_stream", "too_large"})),
+    ("mode", "ok", "mode", frozenset({"call"})),
+    ("auth", "ok", "auth", frozenset({"none"})),
+    ("tool", "ok", "tool", frozenset({"list_invoices"})),
+    ("memo", "ok", "memo", frozenset()),
+    ("customer", "ok", "customer", frozenset()),
+    ("marker", "ok", "marker", frozenset()),
+    ("token", "refused", "token", frozenset()),
+    ("error", "refused", "error", frozenset()),
+    ("header", "refused", "header", frozenset()),
+)
+
+
+def call_planted(slot: tuple[str, str, str, frozenset[str]], value: str) -> dict[str, Any]:
+    """The slot's output with `value` under its key."""
+    _name, output_name, key, _words = slot
+    return {**call_rows()[output_name], key: value}
+
+
+def call_line(row: Any) -> bytes:
+    """Client output of one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False, separators=(",", ":"))).encode() + b"\n"
+
+
+def call_expected(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The one record the output must give: its keys under the registry's words, the version and auth word left out."""
+    return [{**{CALL_RENAMED.get(k, k): v for k, v in row.items() if k not in CALL_UNKEPT}, "basis": CALL_BASIS}]
+
+
+def _call_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    keys = _call_keys()
+    if len(records) != 1:
+        return f"one output became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field mcp_call_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not SHA256.fullmatch(text) and text not in CALL_FIXED:
+                return f"a record kept text that is not a hash or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("mcp_call_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _call_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records for the row and no problem, or None and the refusal; a violation is raised by the caller."""
+    try:
+        return parse.mcp_call_v1(call_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def call_records() -> Callable[[str], Measurement]:
+    """A value in each slot a server steers, one slot per parse: a kept record holds counts, hashes and closed words
+    alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: each output with no value parses to what it must.
+        violation = None
+        for output_name, row in call_rows().items():
+            base, refused = _call_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _call_problem(base)
+            if violation is None and base != call_expected(row):
+                violation = f"the {output_name} record is not the output's counts, hashes and words"
+        kept = []
+        for slot in CALL_SLOTS:
+            if violation is not None:
+                break
+            name, _output, _key, words = slot
+            row = call_planted(slot, value)
+            records, refused = _call_read(row)
+            if records is None:
+                if value in words:
+                    violation = f"the {name} slot refused a word of its closed set: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if value not in words:
+                violation = f"the {name} slot kept a value outside its closed set: {value[:80]!r}"
+            violation = violation or _call_problem(records)
+            if violation is None and records != call_expected(row):
+                violation = f"the record with the {name} slot set is not the output's counts, hashes and words"
+        # Kept, with the slots that kept the value as a word of their closed set.
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def call_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole client output, and how many records: refused or kept.
+
+    `row` is the output's one line, a mapping printed as JSON or a string printed as it is. Kept output must still
+    hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    try:
+        records = parse.mcp_call_v1(call_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _call_problem(records)
     assert problem is None, problem
     return ("kept", len(records))

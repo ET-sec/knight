@@ -307,3 +307,13 @@ def test_the_gate_input_row_names_both_places_the_kill_and_its_gaps():
     assert f"| {title} |" in (REPO / "LIMITATIONS.md").read_text(encoding="utf-8")
     tmp = _real_row("knightd-tmp")
     assert "gate" in tmp.holds, tmp.holds
+
+
+def test_the_sealed_evidence_row_names_the_proxys_exchange_log_and_its_bound():
+    """run.proxy_facts seals a proxied call's decrypted exchange log in the sealed store, bounded by the
+    profile's max_log_bytes and not by container.MAX_OUTPUT, and the egress proxy's image is outside the check."""
+    sealed = _real_row("sealed-evidence")
+    assert "the egress proxy's decrypted exchange log" in sealed.holds, sealed.holds
+    assert "container.MAX_OUTPUT per call for tool output" in sealed.cap, sealed.cap
+    assert "max_log_bytes (egress.MAX_LOG_BYTES at most) for a proxied call's exchange log" in sealed.cap, sealed.cap
+    assert "the egress proxy in `egress/`" in (REPO / PAGE).read_text(encoding="utf-8")

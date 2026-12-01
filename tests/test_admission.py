@@ -1310,3 +1310,11 @@ def test_a_halt_file_that_is_a_link_to_nowhere_refuses_the_submission_halted(ser
     # Refused as a halt is: the refusal is recorded, and the link is left as it was.
     assert [(d["op"], d["reason"]) for d in sched()] == [("refuse", "halted")]
     assert halt.is_symlink()
+
+
+def test_the_field_is_dropped_in_both_hand_kept_lists():
+    # egress_proxy is set by the harness alone, for a profile that opts in to the egress proxy,
+    # so run._execute drops a caller's value and the queue drops the same field. Failed before 1b.4: it was in neither.
+    dropped = _execute_drops()
+    assert "egress_proxy" in run.HARNESS_ONLY and "egress_proxy" in admission.HARNESS_FIELDS and "egress_proxy" in dropped
+    assert sorted((*admission.HARNESS_FIELDS, "approval")) == sorted(dropped)

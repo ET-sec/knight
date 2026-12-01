@@ -232,7 +232,7 @@ def test_a_decoy_stops_its_lane_and_only_its_lane(monkeypatch, home):
     rec = Recorder(decoys={"lure.lab.test"})
     killed = []
     monkeypatch.setattr(run, "execute", rec)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or audit.Killed(["c1"], [], ["s1"], ["l1"], ["docker ps did not finish in 10 seconds"]))
     calls = [
         ranked("lure.lab.test", 0, rank=1),
         ranked("a.lab.test", 1, rank=2),
@@ -246,6 +246,12 @@ def test_a_decoy_stops_its_lane_and_only_its_lane(monkeypatch, home):
     assert killed == [("lab-001", "scout")]
     stops = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
     assert len(stops) == 1 and stops[0]["data"]["lane"] == "scout" and stops[0]["data"]["containers_killed"] == ["c1"]
+    # The lease-aware stopped removals a lane stop makes are recorded apart from the killed, and the
+    # leftovers it would not remove without a free lease and a call id are recorded beside them.
+    assert stops[0]["data"]["containers_swept"] == ["s1"] and stops[0]["data"]["containers_left"] == ["l1"]
+    # A stopped listing that failed on a daemon whose kill answered is recorded in its own field, never as a kill
+    # error.
+    assert stops[0]["data"]["stopped_error"] == "docker ps did not finish in 10 seconds" and stops[0]["data"]["kill_error"] is None
 
 
 def test_two_decoys_in_one_lane_stop_it_once(monkeypatch, home):
@@ -254,7 +260,9 @@ def test_two_decoys_in_one_lane_stop_it_once(monkeypatch, home):
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
     calls = [ranked("l1.lab.test", 0, rank=1), ranked("l2.lab.test", 1, rank=1)]
     dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=2)
-    assert len([e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]) == 1
+    (stop,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    # A stop with no stopped step failure records none, as it records no kill error: never an empty text.
+    assert stop["stopped_error"] is None and stop["kill_error"] is None
 
 
 def test_an_ordinary_refusal_does_not_stop_the_lane(monkeypatch):
@@ -443,11 +451,14 @@ def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(container.subprocess.run))
     audit.stop_containers("lab-001", "scout")
     audit.stop_containers("lab-001")
-    # Each stop lists running containers, then created ones, with the same label filters.
+    # Each stop lists running containers, then created ones, then the stopped leftovers, with
+    # the same label filters: the lane-scoped stop carries the lane filter on every listing, the engagement-wide one does not.
     listed = [argv for argv in seen if "ps" in argv]
-    assert [argv[-4:] for argv in listed[:2]] == [["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"]] * 2
-    assert [argv[-2:] for argv in listed[2:]] == [["--filter", "label=knight.engagement=lab-001"]] * 2
-    assert "status=created" in listed[1] and "status=created" in listed[3]
+    assert len(listed) == 6
+    assert all(argv[-4:] == ["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"] for argv in listed[:3])
+    assert all(argv[-2:] == ["--filter", "label=knight.engagement=lab-001"] for argv in listed[3:])
+    assert "status=created" in listed[1] and "status=exited" in listed[2] and "status=dead" in listed[2]
+    assert "status=created" in listed[4] and "status=exited" in listed[5] and "status=dead" in listed[5]
 
 
 def test_a_decoy_with_no_engagement_still_stops_the_lane(monkeypatch):
@@ -1821,7 +1832,7 @@ def test_a_decoy_stops_its_lane_with_hooks_given(monkeypatch, home):
     rec = Recorder(decoys={"lure.lab.test"})
     killed = []
     monkeypatch.setattr(run, "execute", rec)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or audit.Killed(["c1"], [], ["s1"], ["l1"]))
     calls = [
         ranked("lure.lab.test", 0, rank=1),
         ranked("a.lab.test", 1, rank=2),
@@ -2078,7 +2089,7 @@ def test_a_decoy_stops_its_lane_with_a_pick_hook_given(monkeypatch, home):
     rec = Recorder(decoys={"lure.lab.test"})
     killed = []
     monkeypatch.setattr(run, "execute", rec)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or audit.Killed(["c1"], [], ["s1"], ["l1"]))
     calls = [
         ranked("lure.lab.test", 0, rank=1),
         ranked("a.lab.test", 1, rank=2),

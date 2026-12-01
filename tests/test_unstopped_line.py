@@ -63,7 +63,8 @@ def test_a_done_call_whose_guard_removal_stalled_says_so_beneath_done(tmp_path, 
     fake.answers = {"nmap.service_scan": _stalls(fake)}
     code, out, err = _run(tmp_path, *two_targets, dict(SCAN), capsys)
     (tool,) = fake.tools
-    why = f"egress guard {tool.guard_box.name} may not have been removed: {RM_STALLED}"
+    # OOM-FC: the holder's removal stalls too, and its cleanup folds in before the guard's (both_left in Docker._run).
+    why = f"holder {tool.holder_box.name} may not have been removed: {RM_STALLED}; egress guard {tool.guard_box.name} may not have been removed: {RM_STALLED}"
     lines = out.splitlines()
     assert code == 0 and lines[0] == "done" and err == "", out + err
     assert lines[1] == f"  - {FINISHED}{why}", out

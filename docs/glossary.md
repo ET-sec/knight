@@ -1,6 +1,6 @@
 # Glossary
 
-Terms used across Knight's docs, in plain English. Acronyms in this table: Domain Name System (DNS), virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC), Zed Attack Proxy (ZAP).
+Terms used across Knight's docs, in plain English. Acronyms in this table: Domain Name System (DNS), virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC), Zed Attack Proxy (ZAP), temporary directory (TMPDIR).
 
 | Term | Meaning |
 |------|---------|
@@ -13,6 +13,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | CWE | Common Weakness Enumeration, MITRE's numbered list of software weakness types, which a report's findings cite |
 | OWASP | Open Worldwide Application Security Project, the foundation that publishes the Top 10 list of web application risks a report's findings cite |
 | OSINT | Open source intelligence: facts read from public sources, the work of Knight's OSINT lane |
+| OOM | Out of memory: the kernel finds no memory left for a process in the system or a cgroup and kills a process (an OOM kill). OOM-FC is the work that runs each call's container under a Knight-owned parent cgroup and reads that cgroup's own kill count, so a call fails when a process under it was killed for memory |
 | Squire | A separate defender project (an agent that works like a security operations center analyst) that Knight can be scored against; any detection tool can take its place |
 | Joust | Comparing what Knight did with what the defender detected, step by step ([joust.md](joust.md)) |
 | Joust pull | One read of a sensor's alert file by `knight joust ingest`, recorded as a `joust_pull` entry in the audit chain before any verdict it writes |

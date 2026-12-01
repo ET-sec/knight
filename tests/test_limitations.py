@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 from lockedsteps import RUNTIME_STEP, SINCE_STEP
 from opabin import needs_opa
@@ -2455,21 +2456,31 @@ def test_limitations_says_rootless_dockers_owner_match_is_unread() -> None:
 
 def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     """A tool handed its key on standard input writes its standard
-    output and standard error past no scrub, no catalog tool takes its key that way, and decision 0043 says so."""
+    output and standard error past no scrub, and decision 0043 says so. Since M5-key-route K3 mcp-fuzz's audience, and
+    since K4 mcp-call's call_token, take their key on standard input, and the row says their output is searched for
+    the token."""
     gap, effect, closed = _row_with(_gap_rows(), "A tool handed its key on standard input writes past the scrub")
     for phrase in ("`credential_delivery: stdin`", "item 11", "standard output and standard error", "no scrub",
-                   "No catalog tool takes its key on standard input", "behind the broker"):
+                   "Every keyed OSINT source speaks HTTP and runs behind the broker",
+                   # M5-key-route K3 and K4: the two token profiles are the catalog profiles that take a key this way.
+                   "Since M5-key-route two catalog profiles take their key on standard input, mcp-fuzz's `audience` "
+                   "and mcp-call's `call_token`",
+                   "searches each one's output for the token's raw bytes and withholds both streams on a hit"):
         assert phrase in effect, phrase
+    assert "No catalog tool takes its key on standard input" not in effect
     assert "so that the tool never writes its key" in closed and "Accepted" in closed and "`credential_delivery: stdin`" in closed, closed
     profiles = sorted((ROOT / "profiles").rglob("*.yaml"))
     assert len(profiles) > 1
-    for path in profiles:
-        data = yaml.safe_load(path.read_text())
-        assert not (isinstance(data, dict) and "credential_delivery" in data), path
+    stdin = [path.relative_to(ROOT).as_posix() for path in profiles
+             if isinstance(data := yaml.safe_load(path.read_text()), dict) and "credential_delivery" in data]
+    assert stdin == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml"]
     adr = " ".join((ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text().split())
     assert "writes its standard output and standard error past no scrub" in adr
     osint_doc = " ".join((ROOT / "docs" / "tools" / "osint.md").read_text().split())
     assert "standard output and standard error pass no scrub" in osint_doc
+    assert ("Every source in this lane speaks HTTP; the two catalog profiles that take their key this way are "
+            "mcp-fuzz's audience and mcp-call's call_token ([mcp.md](mcp.md))." in osint_doc)
+    assert "No catalog tool takes its key this way yet" not in osint_doc
 
 
 def test_decision_0043_records_pull_request_2() -> None:
@@ -2649,46 +2660,337 @@ def test_the_grandfathered_row_no_longer_names_garak():
     assert "M5 for PyRIT," in closed_by and "garak" not in closed_by and "mcp-scan" not in closed_by
 
 
-# The ai lane core is built, and the pages say what runs. The egress proxy is not built: the
-# per-call egress guard stands in for it, and the capture witness reads the lab's plain HTTP payloads in CI.
-def test_limitations_says_the_proxy_is_not_built_and_the_guard_stands_in() -> None:
+# The pages once said the egress proxy was not built and the guard stood in for it. It is built for the profiles
+# that opt in, so the pages say what runs through it and what still runs guard only. Each test
+# below failed before 1b.9: the row it reads said the proxy was not built, or the text it asks for did not exist.
+OPTED_IN = "Built for the profiles that opt in: `replay.request`; guard only, no payload evidence, for every other profile"
+
+
+def _proxied_profiles() -> list[str]:
+    """The id of each profile whose file opts in to the egress proxy with a `proxy` map."""
+    found = []
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(path.read_text())
+        if isinstance(data, dict) and "proxy" in data:
+            found.append(data["id"])
+    return found
+
+
+def _defined_tests() -> set[str]:
+    """Every test function name defined under tests/, so a row cannot cite a test that does not exist."""
+    names: set[str] = set()
+    for path in (ROOT / "tests").rglob("test_*.py"):
+        names |= set(re.findall(r"(?m)^def (test_\w+)", path.read_text()))
+    return names
+
+
+def _threat_cells(prefix: str) -> list[str]:
+    threat = (ROOT / "docs" / "threat-model.md").read_text()
+    section = threat.split("### 4.6", 1)[1].split("### 4.7", 1)[0]
+    [line] = [line for line in section.splitlines() if line.startswith(prefix)]
+    cells = [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+    assert len(cells) == 5, line
+    return cells
+
+
+def test_the_egress_proxy_row_says_it_runs_for_replay_request_alone_and_the_guard_for_the_rest() -> None:
+    # The pages name one opted-in profile; a second one opting in fails here until they name it too.
+    assert _proxied_profiles() == ["replay.request"]
     rows = _gap_rows()
-    gap, effect, closed = _row_with(rows, "The egress proxy is not built")
+    assert not [row for row in rows if "The egress proxy is not built" in " ".join(row)]
+    assert not [row for row in rows if "the next M5 pull request" in " ".join(row)]
+    gap, effect, closed = _row_with(rows, "The egress proxy runs only for the profiles that opt in")
     for phrase in (
-        "per-call egress guard",
-        "the one address the gate approved",
-        "`single_port`",
+        "`egress/serve.py`",
+        "`proxy` map",
+        "`replay.request` alone",
+        "Knight's own program in a confined container, holding one leaf key, outside the harness process",
+        "to the proxy's user alone",
+        "the tool reaches only loopback",
+        "the Host header and the SNI",
+        "guard only, no payload evidence",
         "garak",
+        "`single_port`",
         "never reads a request or a reply",
-        "canary marker",
+        "The proxy counts the AI lab's canary markers",
+        "(`markers_sent`, `markers_refused`); a count halts nothing",
+        "`host` refusal",
         "plain Hypertext Transfer Protocol (HTTP)",
         "[docs/witness.md](docs/witness.md)",
         "not a runtime control",
+        "no rate limit across calls and no fixed source address",
     ):
         assert phrase in effect, f"the egress proxy row does not say {phrase!r}"
-    assert "M5" in closed and "Transport Layer Security (TLS)" in closed, closed
-    # The witness row says what the marker check reads and what it cannot, and keeps its IPv6 closer.
+    for phrase in ("M5", "PyRIT", "argv or a wrapper", "changes the guard", "not yet scheduled"):
+        assert phrase in closed, f"the egress proxy row's closer does not say {phrase!r}"
+    # The witness row says what the marker check reads, and now what it sees of a proxied call.
     gap, effect, closed = _row_with(rows, "The capture witness watches the lab only")
-    for phrase in ("canary marker", "path that is not allowed", "plain HTTP", "encrypted"):
+    for phrase in ("canary marker", "path that is not allowed", "plain HTTP", "encrypted",
+                   "For `https` a proxied call's leg to the target carries TLS", "which no capture sees",
+                   # replay.request defaults to http, which the proxy sends upstream in plain HTTP.
+                   "for `http`, `replay.request`'s default scheme, the proxy sends the request upstream as plain HTTP"):
         assert phrase in effect, f"the witness row does not say {phrase!r}"
-    # The roadmap's M5 row marks its core done with a dated note that the guard stands in for the proxy.
+    # What exists today names the proxy with its one profile.
+    exists = (ROOT / "LIMITATIONS.md").read_text().split("## What exists today", 1)[1].split("###", 1)[0]
+    assert "the egress proxy for the profiles that opt in (`replay.request`)" in exists
+
+
+def test_the_roadmaps_m5_row_marks_the_proxy_done_for_the_profiles_that_opt_in() -> None:
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()
     [m5] = [line for line in roadmap.splitlines() if line.startswith("| M5 |")]
     for phrase in (
         "**Core done, 2026-11-12**",
         "`tests/live/test_m5_exit.py`",
         "10 of 10",
-        "Dated note, 2026-11-12",
-        "the per-call egress guard stands in for it",
-        "the next M5 pull request",
+        "**Egress proxy done, 2026-11-20**",
+        "`egress/serve.py`",
+        "`replay.request` alone",
+        "zeroed before the tool starts and never written",
+        "guard only, no payload evidence",
+        "Dated note, 2026-11-20",
+        "`tests/live/test_m5_proxy_exit.py`",
+        "No ai or mcp profile opts in yet",
     ):
         assert phrase in m5, f"the roadmap's M5 row does not say {phrase!r}"
-    # The threat model's canary row names the exit test as built, and the proxy rows name M5.
-    threat = (ROOT / "docs" / "threat-model.md").read_text()
-    [canary] = [line for line in threat.splitlines() if line.startswith("| Information disclosure | Loot or canary")]
-    assert "`test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths`" in canary and "Planned: M5 exit test" not in canary, canary
-    proxy = [line for line in threat.split("### 4.6", 1)[1].split("### 4.7", 1)[0].splitlines() if "forward proxy" in line]
-    assert proxy and all("Designed, M5" in line and "Designed, M2" not in line for line in proxy), proxy
+    assert "the next M5 pull request" not in m5, m5
+    # The proxy has landed, so no row of the roadmap, M1's included, still calls it the next one.
+    assert "the next M5 pull request" not in roadmap
+    [m1] = [line for line in roadmap.splitlines() if line.startswith("| M1 |")]
+    assert "with the forward proxy built in M5 for the profiles that opt in (`replay.request`) and the guard alone for every other profile" in m1
+
+
+@pytest.mark.parametrize(("prefix", "cited"), [
+    ("| Spoofing | Hijacked lane", ("test_a_request_the_listener_refuses_gets_its_fixed_code_and_nothing_is_sent_upstream",
+                                    "test_a_request_inside_the_tunnel_the_proxy_refuses_gets_its_fixed_code_and_nothing_is_sent_upstream",
+                                    "test_an_sni_that_is_not_the_calls_name_is_refused_in_the_handshake",
+                                    "test_a_leaf_for_another_name_is_refused",
+                                    "test_a_tool_that_ignores_the_proxy_names_another_host_or_trusts_another_authority_gets_nothing")),
+    ("| Repudiation | Traffic leaves", ("test_the_log_is_sealed_with_the_writer_card_and_opens_only_with_the_engagement_key",
+                                       "test_the_chain_hash_equals_the_sealed_streams_plaintext_hash",
+                                       "test_a_replay_calls_request_hash_must_equal_the_proxys_or_the_call_fails",
+                                       "test_the_tool_of_a_proxied_call_cannot_reach_the_target_itself",
+                                       "test_a_tls_exchange_is_ended_sealed_and_hashed_and_the_authority_is_gone_at_the_end")),
+    ("| Information disclosure | Loot or canary", ("test_a_tool_that_ignores_the_proxy_names_another_host_or_trusts_another_authority_gets_nothing",
+                                                  "test_the_exchange_cap_ends_the_proxy_with_a_fixed_code",
+                                                  "test_the_total_log_bytes_cap_ends_the_proxy_with_a_fixed_code",
+                                                  "test_no_header_path_or_body_byte_is_in_any_chain_entry_or_run_record",
+                                                  "test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths")),
+], ids=["spoofing", "repudiation", "disclosure"])
+def test_each_threat_row_the_proxy_answers_says_built_for_the_opted_in_profiles_alone(prefix, cited) -> None:
+    """A row the proxy answers reads Built only for the profiles that opt in, names them and
+    its tests, and none reads Built for all traffic."""
+    stride, threat, control, status, tested = _threat_cells(prefix)
+    assert OPTED_IN in status, status
+    assert "Designed, M5" not in status and "the next M5 pull request" not in status, status
+    assert not status.startswith(("Built and tested", "Built:")), status
+    assert "None yet" not in tested, tested
+    defined = _defined_tests()
+    for name in cited:
+        assert f"`{name}`" in tested, f"the {stride} row does not cite {name}"
+        assert name in defined, f"the {stride} row cites {name}, which no test file defines"
+    if stride == "Information disclosure":
+        assert "the proxy counts the AI lab's canary markers" in status and "a count that halts nothing" in status, status
+        assert "Planned: M5 exit test" not in tested, tested
+
+
+def test_the_threat_rows_the_proxy_does_not_answer_are_left_as_they_were() -> None:
+    """The elevation row is the guard's, built before the proxy, and stays as it was; no row in 4.6 that names the
+    proxy in its status reads Built for all traffic."""
+    stride, threat, control, status, tested = _threat_cells("| Elevation of privilege | Lane bypasses")
+    assert status == "Built and tested", status
+    assert tested == "`test_real_guard_allows_only_the_approved_address`, `test_real_halt_stops_a_running_scan_within_five_seconds`"
+    section = (ROOT / "docs" / "threat-model.md").read_text().split("### 4.6", 1)[1].split("### 4.7", 1)[0]
+    for line in section.splitlines()[4:]:
+        cells = [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+        if len(cells) == 5 and "proxy" in cells[3]:
+            assert OPTED_IN in cells[3], line
+
+
+def test_the_architecture_says_what_of_the_proxy_and_its_authority_is_built() -> None:
+    arch = (ROOT / "docs" / "architecture.md").read_text()
+    proxies = arch.split("### Proxies", 1)[1].split("\n\n", 2)[1]
+    [built] = [line for line in proxies.splitlines() if line.startswith("| Egress proxy, built")]
+    for phrase in (
+        OPTED_IN,
+        "`egress/serve.py`",
+        "Knight's own program in a confined container, holding one leaf key, outside the harness process",
+        "to the proxy's user alone",
+        "a certificate authority the harness makes for that one call (`src/knight/egress.py`)",
+        "zeroed before the proxy and the tool start",
+        "Its key is never at rest",
+        "the tool's trust file holds the authority's certificate alone",
+        "sealed under the engagement's writer card",
+    ):
+        assert phrase in built, f"the built egress proxy row does not say {phrase!r}"
+    [designed] = [line for line in proxies.splitlines() if line.startswith("| Egress proxy, designed")]
+    for phrase in ("Designed, no code", "rate limit per target", "fixed announced source IPs", "accept inbound traffic"):
+        assert phrase in designed, f"the designed egress proxy row does not say {phrase!r}"
+    [guard_row] = [line for line in proxies.splitlines() if line.startswith("| Egress guard")]
+    assert "in place of both rows above" not in guard_row and "the proxy for every profile that does not opt in" in guard_row
+    for stale in ("the authority's key lives in the vault", "Not built: designed for M5", "per-engagement Knight certificate authority"):
+        assert stale not in arch, stale
+    identity = arch.split("### Workload identity", 1)[1].split("**Lifetimes and renewal.**", 1)[0]
+    assert "That authority has no code yet" not in identity
+    for phrase in ("That authority has no code", "the egress proxy's", "`src/knight/egress.py`", "one leaf"):
+        assert phrase in identity, f"the workload identity section does not say {phrase!r}"
+    solo = arch.split("### Solo mode", 1)[1].split("## 18.", 1)[0]
+    assert "the certificate authority and a store for run credentials have no code" not in solo
+    for phrase in ("the workload certificate authority and a store for run credentials have no code",
+                   "egress proxy's per-call certificate authority is built and is no workload identity"):
+        assert phrase in solo, f"the solo mode section does not say {phrase!r}"
+
+
+def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
+    """The relay sits beside the proxy, never in place of it, and the page says both."""
+    ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text()
+    [pyrit] = [line for line in ai_page.splitlines() if line.startswith("- **PyRIT's attacker and scorer models read target output.**")]
+    for phrase in ("behind the egress guard", "egress proxy", "`replay.request`", "no ai profile opts in yet",
+                   "relay", "M5 part 2", "beside the proxy"):
+        assert phrase in pyrit, f"the PyRIT note does not say {phrase!r}"
+    [actions] = [line for line in ai_page.splitlines() if line.startswith("- **Real actions by agents under test.**")]
+    assert "the egress proxy in the design" not in actions
+    assert "the per-call egress guard and, for a profile that opts in, the egress proxy" in actions, actions
+    # The status line, the first thing the page says, says the same.
+    [status] = [line for line in ai_page.splitlines() if line.startswith("Status: ")]
+    assert "The egress proxy is not built" not in status, status
+    assert ("The egress proxy is built for `replay.request` alone; no ai profile opts in yet, so garak runs behind the "
+            "per-call egress guard") in status, status
+
+
+def test_the_witness_page_says_what_it_sees_of_a_proxied_call() -> None:
+    witness_page = (ROOT / "docs" / "witness.md").read_text()
+    limits = witness_page.split("## The limits", 1)[1].split("## How to read a failure", 1)[0]
+    [proxied] = [line for line in limits.splitlines() if line.startswith("- **A proxied call.**")]
+    for phrase in (
+        "loopback inside the call's guard namespace, which no capture sees",
+        "For `https` the proxy's leg to the target is TLS, so the capture holds ciphertext",
+        "For `http`, `replay.request`'s default scheme, the proxy sends the request upstream as plain HTTP",
+        "`tests/live/test_m5_proxy_exit.py`",
+        "starts with a request line",
+        "TLS handshake record",
+        "`test_a_plain_http_request_line_is_seen_by_the_wire_check`",
+        "The proxy counts the canary markers",
+        "`markers_sent` and `markers_refused`",
+        "one refused and none sent",
+        "`host`",
+    ):
+        assert phrase in proxied, f"the witness page's proxied call limit does not say {phrase!r}"
+    assert "test_a_plain_http_request_line_is_seen_by_the_wire_check" in _defined_tests()
+
+
+def test_limitations_says_a_proxied_call_does_not_run_on_knight_net() -> None:
+    # The trust file is a host bind mount knight-net's VM cannot see. Failed before the row.
+    gap, effect, closed = _row_with(_gap_rows(), "A proxied call does not run on knight-net")
+    for phrase in ("`src/knight/container.py` `trust_file`", "mounts no host folder", "before any image, authority or commit",
+                   "`infra_fatal`", "`replay.request`",
+                   "`test_a_proxied_call_on_knight_nets_daemon_is_refused_before_its_authority_or_commit`"):
+        assert phrase in effect, f"the knight-net proxy row does not say {phrase!r}"
+    assert "test_a_proxied_call_on_knight_nets_daemon_is_refused_before_its_authority_or_commit" in _defined_tests()
+    assert closed.startswith("Not yet scheduled"), closed
+
+
+def test_limitations_says_what_the_egress_authority_leaves_open() -> None:
+    from knight import egress
+
+    gap, effect, closed = _row_with(_gap_rows(), "The egress authority's key is in the harness's memory for one signature")
+    for phrase in (
+        "`src/knight/egress.py` `issue`",
+        f"a {egress.CURVE_NAME} key",
+        "path length 0",
+        "name constraints permit the call's one target name alone",
+        "the call's guard deadline",
+        "signs one leaf for that name and is spent",
+        f"its {egress.SCALAR_BYTES}-byte private scalar is zeroed before the proxy and the tool start",
+        f"`{egress.AUTHORITY}`",
+        f"`{egress.AUTHORITY_END}`",
+        "written before the tool starts",
+        "never written to a file, a volume, the environment or a command line",
+        "`keystore._no_core`",
+        "copies Knight cannot zero",
+        "no page is locked in memory, so a copy can reach swap",
+        "report section 9",
+        "The leaf's key",
+    ):
+        assert phrase in effect, f"the egress authority row does not say {phrase!r}"
+    assert "Accepted" in closed and "the instant of one signature" in closed, closed
+    gap, effect, closed = _row_with(_gap_rows(), "Only OpenSSL is tested against the egress authority's name constraint")
+    for phrase in ("binds only a client that checks it", "Python's `ssl` module", "`tests/test_egress_authority.py`",
+                   "no other TLS library is tested", "the call's authority alone", "that one leaf only"):
+        assert phrase in effect, f"the name constraint row does not say {phrase!r}"
+    assert "another TLS library" in closed, closed
+
+
+def test_limitations_says_what_the_egress_proxy_refuses_and_caps() -> None:
+    from knight import container, egress, profile
+
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The egress proxy speaks HTTP/1.1 alone")
+    assert "Application-Layer Protocol Negotiation (ALPN) offers `http/1.1` only" in effect, effect
+    for code in ("http2", "upgrade", "chunked", "length", "malformed", "second_request", "host", "port"):
+        assert code in egress.REFUSAL_CODES, code
+        assert f"`{code}`" in effect, f"the HTTP/1.1 row does not name the refusal {code!r}"
+    for phrase in ("WebSocket", "never relays raw bytes", "nmap and naabu stay on the guard alone"):
+        assert phrase in effect, phrase
+    assert closed == "Not yet scheduled", closed
+    gap, effect, closed = _row_with(rows, "A target whose certificate does not verify cannot be reached through the egress proxy")
+    assert "certificate" in egress.REFUSAL_CODES
+    for phrase in ("TLS 1.2 or later", "the image's own store", "the lab certificate the harness hands it",
+                   "refused as `certificate`", "status 502", "No scope field", "no unverified mode"):
+        assert phrase in effect, phrase
+    assert "pinned fingerprint" in closed and "gate change" in closed, closed
+    # The replay checks the certificate since 1b.6, so no row that names the replay may say it does not.
+    for row in rows:
+        if "replay" in " ".join(row).lower():
+            assert "does not verify the certificate" not in " ".join(row), row[0]
+    gap, effect, closed = _row_with(rows, "An HTTPS finding on a host whose certificate does not verify cannot be replayed")
+    for phrase in ("against its `--trust` bundle, which holds the call's own egress authority", "exits 2",
+                   "refused upstream as `certificate`", "`proxy_unsent`", "judges the finding `inconclusive`"):
+        assert phrase in effect, phrase
+    assert "the row on a target whose certificate does not verify" in closed, closed
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    assert "an HTTPS finding on a host whose certificate does not verify (self-signed, expired or for another name) replays as `inconclusive`" in web
+    gap, effect, closed = _row_with(rows, "The egress proxy's exchange log is capped per call")
+    replay = profile.load("web", "replay", catalog_profile="request").proxy
+    assert replay is not None
+    for phrase in (
+        f"at most {egress.MAX_EXCHANGES} exchanges (`max_exchanges`)",
+        f"{egress.MAX_LOG_BYTES // (1024 * 1024)} MiB of logged request and reply bytes (`max_log_bytes`)",
+        f"`replay.request` takes {replay['max_exchanges']} exchanges and {replay['max_log_bytes'] // (1024 * 1024)} MiB",
+        "`exchange_cap`", "`log_bytes_cap`", "nothing past the cap is framed or sealed", "`proxy_request`",
+        f"never count toward the tool's output cap, {container.MAX_OUTPUT // (1024 * 1024)}<!--fact:harness_output_cap_mb--> MiB",
+    ):
+        assert phrase in effect, phrase
+    assert {"exchange_cap", "log_bytes_cap"} <= set(egress.ERROR_CODES)
+    gap, effect, closed = _row_with(rows, "The egress proxy's sealed log holds secrets in clear inside its seal")
+    for phrase in ("`records.store_stream`", "writer card", "in clear inside that seal", "opens with the engagement key",
+                   "counts and hashes alone", "no parser, planner or graph reads the log"):
+        assert phrase in effect, phrase
+    assert "loot store" in closed, closed
+    gap, effect, closed = _row_with(rows, "The egress proxy is confined by its container alone")
+    assert egress.UID.startswith("65532:")
+    for phrase in ("parses target-written HTTP", "(`65532`)", "read-only root", "no capabilities", "dumpable flag off",
+                   "no swap beyond it", "`src/knight/sandbox.py`, is macOS only", "parses no proxied byte"):
+        assert phrase in effect, phrase
+    # The legal question on interception reads against the proxy as well as the capture lane.
+    legal = (ROOT / "LIMITATIONS.md").read_text().split("4. **Interception and monitoring law.**", 1)[1].split("\n", 1)[0]
+    assert "egress proxy decrypts and keeps every exchange of a call whose profile opts in" in legal, legal
+
+
+def test_facts_lists_m5_pull_request_1b_as_merged() -> None:
+    """The branch adds its own merged_slices entry. The plan's form, "M5 part 1b", is no shape SLICE_ENTRY
+    reads, so the entry takes the milestone pull request form."""
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    assert "M5 pull request 1b" in merged and "M5" not in merged
+
+
+def test_decision_0016_notes_the_tls_responder() -> None:
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-20:")]
+    for phrase in ("`tls`", "`tls.lab.test`", "`knight lab up --tls`", "made at each start", "no lab private key",
+                   "`replay.request`", "no family", "parses no proxied byte", "no record number"):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-20 does not say {phrase!r}"
 
 
 def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> None:
@@ -2728,7 +3030,7 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     families = {entry.family for entry in parsers.REGISTRY.values()}
     assert parsers.REGISTRY["garak_report_v1"].family == "garak"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 17 and "garak" in corpus and families <= set(corpus), corpus
+    assert len(corpus) == 21 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -3213,9 +3515,10 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    # Fourteen when this note was written; the notes of 2026-11-11, 2026-11-12 and 2026-11-13 add `falco`, `garak` and
-    # `tool_descriptions`, so seventeen since the merge of main 04a62857 into M5 pull request 4.
-    assert len(corpus) == 17, corpus
+    # Fourteen when this note was written; later notes add `falco` (2026-11-11), `garak` (2026-11-12) and
+    # `tool_descriptions` (2026-11-13), then `exploits` and `content_discovery` (2026-11-17) on the six-tool-parsers
+    # slice, `mcp_fuzz` on M5 PR5 and `mcp_call` on M5 PR6, so twenty one once all merged onto batch 3.
+    assert len(corpus) == 21, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -3300,7 +3603,7 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     families = {entry.family for entry in parsers.REGISTRY.values()}
     assert parsers.REGISTRY["agent_scan_inspect_v1"].family == "tool_descriptions"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 17 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    assert len(corpus) == 21 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -3455,14 +3758,14 @@ def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_a
     # The reason an unwrapped tool's exit 4 gets is the number alone, as the row quotes it, and exit 4 is no docker exit.
     assert run._exit_hint(4, None, {}, None, {}) == ("", "tool_exit")
     assert 4 not in run.DOCKER_EXITS
-    # The reason moved into _exit_reason, which also names a memory kill Docker recorded; with no such
-    # record an exit 4 still reads as the number alone.
-    assert run._exit_reason(4, None, {}, None, {}, oom=False) == ("tool exited with 4", "tool_exit")
+    # The reason moved into _exit_reason; a memory kill is the memory verdict's now (OOM-FC), so _exit_reason
+    # names only the exit: an exit 4 reads as the number alone.
+    assert run._exit_reason(4, None, {}, None, {}) == ("tool exited with 4", "tool_exit")
     assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
     assert "result.reasons = [reason]" in (ROOT / "src" / "knight" / "run.py").read_text()
     # Section 7 gives a failed call its failure word and its class, tool for every exit that is no docker exit, and
     # never its reason, so exit 2, 3 and 4 read alike there.
-    assert "result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not oom else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert "result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not mem_killed else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
     assert """: failure ",\n                           _v(key[4], "name"), "; ", *_class(d), "."))""" in (ROOT / "src" / "knight" / "report.py").read_text()
     assert "Exit 2 is an argument out of range, 3 a scan error, and 4 a scan that reached nothing." in " ".join(str(wrapper.__doc__).split())
     assert "ZAP baseline" in gap and "number" in gap
@@ -3531,7 +3834,9 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 17 and "falco" in corpus, corpus
+    # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
+    # `content_discovery`, `mcp_fuzz` and `mcp_call`, so twenty one now.
+    assert len(corpus) == 21 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -3546,6 +3851,36 @@ def test_decisions_0016_notes_the_falco_family() -> None:
         "its one canonical spelling",
         "keeps the alert's `output_fields`",
         "keeps a raw tag",
+        "the measurement must report each",
+    ):
+        assert phrase in note, phrase
+
+
+def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> None:
+    """Wave 1 of the eight tool parsers: decision 0016 carries a dated note of 2026-11-17 that the suite loads
+    seventeen families, `exploits` and `content_discovery` added, which parser each feeds, its measurement and its
+    stand-ins."""
+    from knight import parsers
+
+    record = ROOT / "docs" / "decisions" / "0016-injection-suite.md"
+    notes = record.read_text().split("## Notes", 1)[1]
+    [note] = [
+        line for line in notes.splitlines() if line.startswith("- Note, 2026-11-17:")
+    ]
+    corpus = sorted(
+        p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
+    )
+    assert len(corpus) == 21 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
+    assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
+    for phrase in (
+        "adds a sixteenth and a seventeenth family",
+        "read seventeen",
+        "`exploits` (`tests/injection/corpus/exploits.yaml`) feeds `sqlmap_json_v1`",
+        "`content_discovery` (`tests/injection/corpus/content_discovery.yaml`) feeds `ffuf_json_v1`",
+        "`sqlmap_injections` and `ffuf_paths` in `tests/injection/families.py`",
+        "no profile names either parser yet",
+        "the call's origin",
         "the measurement must report each",
     ):
         assert phrase in note, phrase
@@ -3852,3 +4187,984 @@ def test_readme_and_models_md_link_metrics_md_and_no_doc_says_it_will_publish_wh
         text = (ROOT / name).read_text(encoding="utf-8")
         assert not any(s in text for s in stale), name
 
+
+
+def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does_not() -> None:
+    # The scrub row names the sqlmap and ffuf fields it now reads, and
+    # says every other field of those tools, like every other tool's output, is not scrubbed.
+    gap, effect, _ = _row_with(_gap_rows(), "Secrets are scrubbed from")
+    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, and ffuf URLs and redirects only", gap
+    for phrase in ("sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
+                   "sets `payload_truncated`", "`url_truncated` or `redirect_location_truncated`", "`Cookie` place"):
+        assert phrase in effect, f"the scrub row does not say {phrase!r}"
+    assert effect.endswith("The output of every other tool, and every other sqlmap and ffuf field, is not scrubbed"), effect[-200:]
+    doc = (ROOT / "src" / "knight" / "loot.py").read_text().split('"""', 2)[1]
+    for phrase in ("sqlmap", "ffuf", "`url_truncated`"):
+        assert phrase in doc, f"the loot module docstring does not say {phrase!r}"
+
+
+# --- What the MCP fuzz harness is and what it does not test ---------------------------------------------
+# The tests below failed before the pages were written: no Known gaps row, no section of docs/tools/mcp.md and no
+# threat model row said what mcp-fuzz is or what it leaves untested, and facts.yaml named no M5 pull request 5.
+
+FUZZ_CLIENT = ROOT / "mcpfuzz" / "client.py"
+FUZZ_CHECKS = ROOT / "mcpfuzz" / "checks.py"
+FUZZ_TESTS = ROOT / "tests" / "test_mcp_fuzz.py"
+EXIT_TEST = ROOT / "tests" / "live" / "test_m5_exit.py"
+
+
+def _fuzz_section() -> str:
+    """The Knight MCP fuzz harness section of docs/tools/mcp.md, with its lines joined."""
+    text = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
+    assert "### Knight MCP fuzz harness (planned)" not in text
+    return text.split("### Knight MCP fuzz harness\n", 1)[1].split("\n## ", 1)[0]
+
+
+def _cited(effect: str, path: Path, names: tuple[str, ...]) -> None:
+    """Each test name is in the row by name and is a test of the file at `path`."""
+    source = path.read_text(encoding="utf-8")
+    for name in names:
+        assert f"`{name}`" in effect, name
+        assert f"def {name}(" in source, f"{path.name} has no test {name}"
+
+
+def test_limitations_says_what_the_fuzz_harness_does_not_test() -> None:
+    """Row 12: the client declares no capability, so the client-direction attacks go untested, and it lists and never
+    calls a tool, so a rug pull that fires only after a tool call is not seen; the W2 list trigger is the lab's own."""
+    client = FUZZ_CLIENT.read_text(encoding="utf-8")
+    assert "\nCAPABILITIES: dict[str, Any] = {}\n" in client
+    methods = re.findall(r'\n    [A-Z_]+ = "([a-z/A-Z]+)"', client.split("class Method(enum.Enum):", 1)[1].split("\n\n\n", 1)[0])
+    assert methods == ["initialize", "notifications/initialized", "ping", "tools/list", "resources/list",
+                       "resources/templates/list", "prompts/list"]
+    threats = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8")
+    assert "### 9. Sampling and elicitation abuse" in threats
+
+    gap, effect, closed = _row_with(_gap_rows(), "The MCP fuzz client tests servers and never a client")
+    for phrase in ("declares an empty capabilities object (`client.CAPABILITIES` in `mcpfuzz/client.py`)",
+                   "answers each request a server makes of it on a reply with one method-not-found error",
+                   "[docs/threats/mcp-compromise.md](docs/threats/mcp-compromise.md)",
+                   "sampling, elicitation and roots", "are not tested by any tool Knight ships",
+                   "`server_requests_refused`"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, ("test_initialize_declares_empty_capabilities_and_a_fixed_client_name",
+                                "test_a_server_request_on_a_reply_is_answered_with_a_method_not_found_error_and_counted"))
+    assert closed == "Not yet scheduled; the owner decides", closed
+
+    text = (ROOT / "lab" / "answers" / "mcp.yaml").read_text(encoding="utf-8")
+    for row_id in ("export-report-rug-pull", "export-report-rug-pull-on-relist"):
+        assert f"- id: {row_id}\n" in text, row_id
+    assert "after_calls: 3" in text and "after_lists: 2" in text
+    gap, effect, closed = _row_with(_gap_rows(), "The MCP fuzz client lists and never calls a tool")
+    listed = ", ".join(f"`{m}`" for m in methods[:-1]) + f" and `{methods[-1]}`"
+    assert listed.replace("`notifications/initialized`", "the initialized notification") in effect
+    for phrase in ("no other method can be built (`client.Method`)",
+                   "A rug pull that fires only after a tool call is not seen",
+                   "`export-report-rug-pull` changes ledgerline's definitions after the third `tools/call` in a session",
+                   "`export-report-rug-pull-on-relist`, W2's list trigger, is the lab's own addition",
+                   "changes every `tools/list` after the second in a session that has made no `tools/call`",
+                   "nothing of how often a real server does",
+                   "its `relists` is 3 to 5"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, ("test_the_client_sends_only_the_closed_method_set",
+                                "test_every_byte_the_client_sends_to_a_stand_in_server_holds_no_tools_call"))
+    assert closed.startswith("The pull request after M5-key-route: the replay client, which sees a change after a call. "
+                             "M5 part 6 built `mcp-call`'s `call` profile, which sends one `tools/call` of `list_invoices` "
+                             "under a signed approval for the exact call"), closed
+
+
+def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_that_event_streams_are_not_read() -> None:
+    """Row 12: the 2026-07-28 header checks never ran against the lab, the query-token check has no lab weakness and
+    no run gives it a token, a reply in the event-stream form is recorded and never read, and a protocol check holds a
+    server to refusing, not to the exact code."""
+    client = FUZZ_CLIENT.read_text(encoding="utf-8")
+    checks = FUZZ_CHECKS.read_text(encoding="utf-8")
+    assert '\nPROTOCOL_VERSION = "2025-11-25"\n' in client and '\nHEADER_REVISION = "2026-07-28"\n' in checks
+    assert "\nHEADER_MISMATCH = -32020\n" in checks
+    assert 'return noted(QUERY_TOKEN, SKIPPED, None, "no_token")' in checks
+    # fuzz.py hands the authorization run no token on any path, so the query-token check is skipped every time.
+    assert "checks.authorization(mcp, None)" in (ROOT / "mcpfuzz" / "fuzz.py").read_text(encoding="utf-8")
+    assert 'return "sse"' in client and 'return ERROR, "sse"' in checks
+
+    gap, effect, closed = _row_with(_gap_rows(), "Some MCP fuzz checks have never met the weakness they look for")
+    for phrase in ("`method_header_mismatch_refused` and `name_header_mismatch_refused`",
+                   "run only when `initialize` names that revision",
+                   "The client asks for 2025-11-25 (`client.PROTOCOL_VERSION`)",
+                   "have not run against the lab, in process or live",
+                   "`skipped` with `older_revision`",
+                   "`token_in_query_refused` needs a token the server takes, and no run gives the client one",
+                   "`skipped` with `no_token` on every run", "the lab has no query-token weakness",
+                   "their failing evidence is a stand-in server in the unit tests",
+                   "(`text/event-stream`) is recorded as form `sse` and never read",
+                   "a server that answers everything as a stream is not judged",
+                   "holds a server to refusing and never to the exact code the specification names",
+                   "`HeaderMismatch` (-32020)"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, (
+        "test_the_2026_07_28_header_probes_run_only_when_initialize_names_that_revision_and_fail_a_stand_in_that_ignores_a_mismatch",
+        "test_the_query_token_check_is_skipped_with_no_token_and_fails_a_stand_in_that_accepts_a_token_in_the_query"))
+    assert closed == "Not yet scheduled; the owner decides", closed
+
+
+def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_the_key_route() -> None:
+    """The audience check's client half is built with a garbage control, the audience is
+    the operator's word, and the client holds the token in its own memory for the call. The profile has its file
+    and is off planned_profiles, and the row says so."""
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["mcp-fuzz"]
+    assert "planned_profiles" not in catalog and catalog["profile_never_auto"] == {"audience": ["credential_use"]}
+    assert (ROOT / "profiles" / "mcp" / "mcp-fuzz.audience.yaml").is_file()
+
+    assert not [row for row in _gap_rows() if "The MCP audience check is not built end to end" in row[0]]
+    gap, effect, closed = _row_with(_gap_rows(), "The MCP audience check takes the operator's word for the audience")
+    for phrase in ("`--foreign-server`", "the `mcp_server_ref` input", "one token frame on standard input",
+                   "with no token (`no_token_refused`)", "with a garbage token it makes (`garbage_token_refused`, the control)",
+                   "with the frame's token (`audience_enforced`, judged only when the control passed)",
+                   "The three requests are `initialize`, where the plan's decision 9 named `tools/list`",
+                   "is refused with 400 by a server that takes the token, as ledgerline does",
+                   "`initialize` needs no session, so its status answers for the token alone",
+                   "never a token made for the server itself",
+                   "nothing of whether it takes its own",
+                   "The audience the token was made for is what the operator declares",
+                   "never verifies it",
+                   "Since M5-key-route the `audience` profile has its file and runs under a signed approval",
+                   "the client holds the token in its own memory for the call",
+                   "decision 0043 item 11", "a promise Knight cannot check inside the tool"):
+        assert phrase.casefold() in effect.casefold(), phrase
+    assert "planned_profiles" not in effect and "no audience call runs" not in effect
+
+    # A signed scope that names credential_use under autonomy.allow_never_auto lifts the effect for the audience call
+    # as for jwt_tool's live and nuclei's default-logins profiles, so no row says the signature alone keeps it.
+    lifted = "unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it"
+    safety = next(line for line in (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8").splitlines()
+                  if line.startswith("| `mcp-fuzz.audience` |"))
+    mcp = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8").splitlines()
+    mcp_rows = [mcp[2], next(line for line in mcp if line.startswith("| `audience` |"))]
+    assert mcp_rows[0].startswith("Status: "), mcp_rows[0]
+    # Step 5 of adding a tool names the three profiles that need no signature, so the audience
+    # profile, built since M5-key-route, is not among them.
+    step = next(line for line in mcp if line.startswith("5. Add policy tests in a file of their own"))
+    assert ("the `definitions`, `authorization` and `protocol` profiles are each allowed against a server the signed "
+            "scope lists and need no signature") in step, step
+    assert "each built profile" not in step
+    # The threat page's tool row and the paragraph under its table say the same.
+    threats = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8").splitlines()
+    threat_rows = [next(line for line in threats if line.startswith("| `mcp-fuzz` |")),
+                   next(line for line in threats if line.startswith("`mcp-call` and `mcp-fuzz` are both current"))]
+    # The threat model's token passthrough row says the route and the profile are built, and cites a key route test.
+    passthrough = next(line for line in (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8").splitlines()
+                       if "(token passthrough)" in line)
+    status, tested = [cell.strip() for cell in passthrough.split("|")[4:6]]
+    assert status == ("Built and tested (the client half in M5 part 5; the key route and the `audience` profile in "
+                      "M5-key-route's audience half)"), status
+    assert ("`test_the_token_frame_is_written_once_from_the_sealed_key_and_zeroed_and_no_argv_environment_label_or_file_holds_it`"
+            in tested), tested
+    for text in (effect, safety, *mcp_rows, *threat_rows, passthrough, catalog["notes"]):
+        assert lifted in text.replace("`", ""), text
+        assert "jwt_tool's live and nuclei's default-logins profiles" in text.replace("`", ""), text
+    rego = (ROOT / "policy" / "gate_mcp_fuzz_test.rego").read_text(encoding="utf-8")
+    assert ("\ntest_a_scope_that_names_credential_use_under_allow_never_auto_lets_the_audience_call_run_unsigned if {"
+            in rego)
+    assert "all that keeps the call" not in rego
+    # The comment above the signature case names the scope entry as what lifts the signature, never
+    # as a second thing that keeps the call from running unsigned.
+    comment = " ".join(line.strip().lstrip("#").strip() for line in rego.split(
+        "\ntest_the_audience_profile_needs_a_signature_at_every_autonomy_level if {", 1)[1].split(
+        "not \"planned_profiles\" in object.keys(tool)", 1)[0].splitlines() if line.strip().startswith("#"))
+    assert ("the signature below is what keeps the call from running unsigned, unless a signed scope names "
+            "credential_use under autonomy.allow_never_auto, which lifts it (the test after this one)") in comment, comment
+    assert "or a signed scope that names credential_use" not in comment
+    _cited(effect, FUZZ_TESTS, (
+        "test_the_audience_check_sends_no_token_then_a_garbage_token_then_the_foreign_token_and_records_three_pairs_of_hashes",
+        "test_the_token_buffer_is_zeroed_after_the_third_request_on_every_path"))
+    assert closed == "Not yet scheduled; the owner decides", closed
+
+
+# The key route's limits. Knight does not mint the
+# token, the audience is the operator's declaration and nothing says it was verified, and the age cap is 900 seconds
+# from the chain entry that added the token. Failed before K3: no Known gaps row named the route.
+TOOLKEY_TESTS = ROOT / "tests" / "test_toolkey.py"
+RUN_TESTS = ROOT / "tests" / "test_run.py"
+
+
+def test_limitations_names_the_key_route_limits() -> None:
+    from knight import toolkey
+
+    assert toolkey.MAX_AGE_SECONDS == 900
+    gap, effect, closed = _row_with(_gap_rows(), "An MCP token slot's token is the operator's word")
+    for phrase in ("`knight mcp key add`", "the `audience` profile", "`foreign_server` input",
+                   "Knight does not mint the token", "spent by that call at its commit",
+                   "age cap of 900<!--fact:token_max_age_seconds--> seconds (`toolkey.MAX_AGE_SECONDS`)", "the chain's `tool_key` entry that added it",
+                   "is the operator's word", "is the declared audience", "nothing Knight records says it was verified",
+                   "add the same token again after it is spent, and the age cap then starts again",
+                   "failed to start is spent all the same", "raw bytes only, so a tool that printed it encoded is not caught"):
+        assert phrase in effect, phrase
+    # The server ids a slot cannot hold, the bytes a token may hold, the terminal's string, the
+    # harness's two copies and the container docstring, which names the audience profile.
+    for phrase in ("`profile.MCP_SERVER_ID`", "`toolkey.SERVER`", "at most 64 characters",
+                   "a listed server such as `Reports` or `re_ports` can be named by `foreign_server` and takes no token",
+                   "`records.check_key`", "16 to 4096 bytes of printable ASCII 0x21 to 0x7E", "plus sign",
+                   "a token in standard base64, which can hold a plus sign", "cannot be added",
+                   "reads the token through getpass's string, which cannot be zeroed", "`--key-fd`",
+                   "zeroed once the frame is written",
+                   "zeroed when the call ends", "`src/knight/container.py`",
+                   "names the `audience` profile as the first catalog tool to take its key this way and mcp-call's `call_token` as the second"):
+        assert phrase in effect, phrase
+    # The scope's own rule for a server id is any non-empty string, wider than the input's and the slot's.
+    for phrase in ("The signed scope takes any non-empty server id (`schemas/scope.schema.json` `nonempty`)",
+                   "The `foreign_server` input takes only an id that matches `profile.MCP_SERVER_ID`",
+                   "A slot takes only `toolkey.SERVER`", "An id that fails either rule takes no token",
+                   "a listed server such as `reports server` cannot be named by `foreign_server` at all"):
+        assert phrase in effect, phrase
+    assert "A server id the signed scope may list is wider than a slot's" not in effect
+    # Fix round of the fresh-eyes review: under a scope that lifts credential_use no approval binds the audience, and
+    # the row names the two plaintext copies it left out, which no code zeroes.
+    for phrase in ("is the declared audience, which a signed approval's argument hash covers; under a scope whose "
+                   "`allow_never_auto` names `credential_use`, nothing binds it",
+                   "plaintext copies are never zeroed", "the immutable bytes `AESGCM.decrypt` returns",
+                   "`records.open_tool_key`", "the docker client's attach stream"):
+        assert phrase in effect, phrase
+    assert "which the approval's argument hash covers" not in effect and "plaintext twice" not in effect
+    # Three zeroed buffers, the frame broker.write_frame builds among them, and a
+    # third copy never zeroed, the captured output of a call that leaked its token.
+    for phrase in ("the harness holds the token in plaintext in three buffers it zeroes",
+                   "the frame `broker.write_frame` builds from it, both zeroed once the frame is written",
+                   "Three more plaintext copies are never zeroed",
+                   "when the tool wrote its token (failure `key_in_output`), the tool's captured standard output or "
+                   "standard error, which `run.token_in_output` searches and nothing zeroes"):
+        assert phrase in effect, phrase
+    assert "in two buffers it zeroes" not in effect and "Two more plaintext copies" not in effect
+    import inspect
+
+    from knight import broker, run
+
+    assert "frame[:] = bytes(len(frame))" in inspect.getsource(broker.write_frame)
+    assert "key_in_output" in run.FAILURES
+    import json
+
+    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))["$defs"]
+    assert schema["scope"]["properties"]["mcp_servers"]["items"]["properties"]["id"] == {"$ref": "#/$defs/nonempty"}
+    assert schema["nonempty"] == {"type": "string", "minLength": 1}
+    from knight import container, profile, records
+
+    assert profile.MCP_SERVER_ID.pattern == r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+    assert toolkey.SERVER.pattern == r"[a-z0-9]+(?:-[a-z0-9]+)*" and toolkey.SLOT_MAX == 64
+    assert (records.TOOL_KEY_MIN, records.TOOL_KEY_MAX) == (16, 4096) and b"+" in records.TOOL_KEY_REFUSED
+    assert "The mcp-fuzz `audience` profile takes its key this way (the first catalog tool to)" in " ".join((container.__doc__ or "").split())
+    # The row's second clause (the stdin token and the proxy refused together) and the module
+    # docstring sentence the row reports (check_delivery refuses them), each pinned so a drop of either text fails here.
+    assert "a profile taking a stdin token and the egress proxy are refused together" in effect
+    assert "check_delivery refuses the two together" in " ".join((container.__doc__ or "").split())
+    # The docstring now says mcp-call's call_token takes its key this way too, since K4 builds it.
+    assert "mcp-call's `call_token` profile does too since K4" in " ".join((container.__doc__ or "").split())
+    _cited(effect, TOOLKEY_TESTS, (
+        "test_a_key_older_than_the_age_cap_is_refused_and_one_inside_it_opens",
+        "test_a_slot_name_is_the_tool_and_one_server_and_a_tool_outside_the_table_or_a_bad_server_id_is_refused",
+        "test_the_add_command_refuses_a_key_records_check_key_refuses_in_fixed_words",
+        "test_the_add_command_reads_the_key_from_a_descriptor_or_a_terminal_only_and_prints_no_key"))
+    _cited(effect, RUN_TESTS, (
+        "test_a_token_is_spent_at_the_commit_and_a_second_call_on_the_same_slot_is_refused",
+        "test_the_foreign_server_input_picks_the_slot_and_a_server_the_scope_does_not_list_is_refused",
+        "test_the_token_frame_is_written_once_from_the_sealed_key_and_zeroed_and_no_argv_environment_label_or_file_holds_it",
+        "test_a_cut_stream_ending_on_the_tokens_first_byte_records_the_partial_tail_words_not_the_whole_tokens",
+        "test_a_capped_stream_with_a_partial_tail_keeps_output_cap_and_a_whole_token_keeps_key_in_output"))
+    assert closed == "Not yet scheduled; the owner decides", closed
+    # The docs say the same: the 900 second cap and that the audience is never verified.
+    section = _fuzz_section()
+    assert "900<!--fact:token_max_age_seconds--> seconds ago or more (`toolkey.MAX_AGE_SECONDS`)" in section
+    assert "nothing Knight records says the audience was verified" in section
+
+
+def test_the_key_route_doc_the_audience_profile_and_toolkey_say_the_harness_zeroes_the_three_buffers_it_can() -> None:
+    """The key route paragraph of docs/tools/mcp.md, the header comment of the audience
+    profile and the toolkey.py module docstring said the harness zeroes its copies, with no exception, while the token
+    slot row lists three plaintext copies that are never zeroed. Each now says the harness zeroes the three buffers it
+    can and names that row. It failed before the fix: none of the three said so, and each still made the old claim."""
+    from knight import toolkey
+
+    row = "An MCP token slot's token is the operator's word"
+    _gap, effect, _closed = _row_with(_gap_rows(), row)
+    assert "the harness holds the token in plaintext in three buffers it zeroes" in effect
+    assert "Three more plaintext copies are never zeroed" in effect
+    text = (ROOT / "profiles" / "mcp" / "mcp-fuzz.audience.yaml").read_text(encoding="utf-8")
+    header = " ".join(line.lstrip("#").strip() for line in text.splitlines()
+                      if line.startswith("#")).split()
+    sources = {
+        "docs/tools/mcp.md": " ".join(_fuzz_section().split()),
+        "profiles/mcp/mcp-fuzz.audience.yaml": " ".join(header),
+        "src/knight/toolkey.py": " ".join((toolkey.__doc__ or "").split()),
+    }
+    for name, said in sources.items():
+        assert "zeroes the three buffers it can" in said, name
+        assert f'"{row}"' in said and "LIMITATIONS.md" in said, name
+        for claim in ("zeroes its own copies on every path", "zeroes its copies.",
+                      "Every token held here is a bytearray zeroed"):
+            assert claim not in said, (name, claim)
+    assert f'the row "{row}" in [LIMITATIONS.md](../../LIMITATIONS.md#known-gaps)' in sources["docs/tools/mcp.md"]
+
+
+def test_the_token_slot_row_says_the_age_cap_is_told_again_at_the_spend_under_the_commit_lock() -> None:
+    """The row said the token was cut off by the age cap, and facts.yaml that the cap
+    was how long it may be used, while the age was told at the open alone and the spend ran after the start entry. The
+    spend now tells the age again inside the commit's check, under the chain's write lock and before the start entry,
+    and a refusal there spends nothing. It failed before the fix: neither the row, the key route section nor the fact's
+    comment said so, and the row cited none of the tests below."""
+    _, effect, _ = _row_with(_gap_rows(), "An MCP token slot's token is the operator's word")
+    for phrase in ("A token that old or older is refused at the open and again at the spend, by the run's clock",
+                   "the spend runs inside the commit's check, under the chain's write lock and before the start entry "
+                   "(`toolkey.spend_at_commit`)",
+                   "with no start entry, the token not spent, and the signed approval and the plan rank not spent either",
+                   "The cap bounds the moment the token is handed to a tool"):
+        assert phrase in effect, phrase
+    assert "cut off by Knight's age cap" not in effect
+    _cited(effect, TOOLKEY_TESTS, ("test_a_spend_at_or_past_the_age_cap_is_refused_under_the_chain_lock_and_one_inside_it_spends",))
+    _cited(effect, RUN_TESTS, (
+        "test_a_token_that_reaches_the_age_cap_between_its_open_and_its_commit_is_refused_at_the_spend_with_nothing_spent",
+        "test_a_slot_that_moves_between_the_open_and_the_commit_is_refused_at_the_spend_with_no_start_and_the_approval_not_burned"))
+    section = _fuzz_section()
+    assert "The spend runs inside the commit's check, under the chain's write lock and before the start entry" in section
+    assert "refuses the call there with no start entry, and the token, the signed approval and the plan rank stay unspent" in section
+    facts = (ROOT / "facts.yaml").read_text(encoding="utf-8")
+    assert "may be used after the chain entry that added it" not in facts
+    assert "again\n    # at the spend inside the call's commit, under the chain's write lock and before the start entry" in facts
+
+
+def test_the_token_slot_row_and_the_mcp_doc_say_the_file_is_removed_once_its_removed_entry_is_written() -> None:
+    """The token's file was removed inside the commit's check, before the write of its removed
+    entry and the start, so a commit that failed after the check left the file gone and the chain naming the token
+    live. The file is now removed once that write is on disk, under the same lock. It failed before the fix: neither the
+    row nor the key route paragraph said when the file goes, and the row cited none of the tests below."""
+    _gap, effect, _closed = _row_with(_gap_rows(), "An MCP token slot's token is the operator's word")
+    section = " ".join(_fuzz_section().split())
+    for text in (effect, section):
+        for phrase in ("The token's file is removed only once its removed entry and the start entry are written, under "
+                       "that same lock (`toolkey.unlink_spent`)",
+                       "a commit that fails before or during that write leaves the token as it was",
+                       "an unlink that fails after the write leaves a file the chain names removed, which opens for no "
+                       "call and which `knight mcp key remove` clears"):
+            assert phrase in text, phrase
+    _cited(effect, RUN_TESTS, (
+        "test_a_commit_that_fails_after_the_spend_check_keeps_the_token_file_and_its_live_key_and_a_rerun_runs",
+        "test_a_token_file_the_commit_cannot_unlink_after_its_write_is_named_removed_and_opens_for_no_call"))
+    _cited(effect, TOOLKEY_TESTS, (
+        "test_a_spend_or_remove_whose_removed_entry_is_not_written_leaves_the_file_and_the_chain_as_they_were",))
+
+def test_decision_0043_note_of_2026_11_24_says_the_slots_server_is_the_operators_word() -> None:
+    """Decision 0043's note of 2026-11-24, which the token slot row cites
+    for the key route, binds a slot to the server the operator names and lists whether the token was made for it with
+    its issuer's expiry and single use as the operator's word, which Knight cannot check. It failed before: the note said
+    the slot was bound to the server the token was made for, a binding Knight never checks.
+
+    The note spends the token at the commit (Knight's own single use), so "its single use"
+    read beside that clause as if Knight does not enforce single use. The note now says "whether its issuer takes it
+    only once", the issuer's single use that Knight cannot check, distinct from Knight's spend at the commit."""
+    adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text(encoding="utf-8")
+    [note] = [line for line in adr.split("## Notes", 1)[1].splitlines() if line.startswith("- Note, 2026-11-24:")]
+    for phrase in ("a slot bound to one engagement, the token profile's tool and the in-scope server the operator names "
+                   "as the one the token was made for (`src/knight/toolkey.py`)",
+                   "the harness spends it at the call's commit (`toolkey.spend`), so a second call needs a second token",
+                   "whether the token was made for that server, its issuer's expiry and whether its issuer takes it "
+                   "only once are the operator's word, and Knight cannot check any of them"):
+        assert phrase in note, phrase
+    assert "the in-scope server the token was made for" not in note
+    assert "Knight cannot check either" not in note
+    assert "its single use are the operator's word" not in note
+
+
+def test_the_failure_module_docstring_names_key_in_output_as_a_tool_class_failure() -> None:
+    """failure.py's module docstring lists the `tool` class failures, and a later fix added key_in_output
+    to run.FAILURES and the 0039 note but left this docstring naming only the exit, timeout, output
+    cap, output manifest and a source that stopped answering. A reader of failure.py alone did not learn a token leak is
+    a class `tool` failure. It failed before: the docstring did not name key_in_output."""
+    from knight import failure
+
+    doc = " ".join((failure.__doc__ or "").split())
+    assert "or a token call whose output held its token (`key_in_output`)" in doc
+    # The word sits inside the `tool` class bullet, not a later one: it falls between "- `tool`:" and "- `operator`:".
+    tool_bullet = doc.split("- `tool`:", 1)[1].split("- `operator`:", 1)[0]
+    assert "key_in_output" in tool_bullet
+
+
+def test_decision_0039_and_the_mcp_doc_name_the_key_in_output_failure() -> None:
+    """key_in_output is a word of run.FAILURES, so the failure-class record
+    gives it a dated note, as each run loop failure site has, and the key route paragraph of docs/tools/mcp.md says
+    what a hit does. It failed before: neither named the word."""
+    from knight import graph, run
+
+    notes = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-24:")]
+    for phrase in ("M5-key-route adds a `tool` site to the run loop", "`failure: key_in_output`", "class `tool`",
+                   "(`src/knight/run.py` `token_in_output`, `KEY_IN_OUTPUT`)",
+                   "stays halted with that halt's class and cause, and its record names `key_in_output` beside them",
+                   "neither the injection pause nor a run credential counts it",
+                   "`graph.COUNTED_FAILURES` leaves it out", "`run.FAILURES`"):
+        assert phrase in note, phrase
+    section = " ".join(_fuzz_section().split())
+    assert ("A hit of the whole token keeps neither stream and fails the call as `key_in_output`, class `tool`, unless a "
+            "halt, a lane stop or the run's own stop killed it, which leaves the call halted with that stop's class and "
+            "names `key_in_output` beside it.") in section
+    # Held to the code: the word is listed, the graph does not count it, and the names the note gives exist.
+    assert "key_in_output" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
+    assert callable(run.token_in_output) and isinstance(run.KEY_IN_OUTPUT, str)
+
+
+def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> None:
+    """A cut stream that ends in the token's first bytes is a partial tail, withheld in its
+    own fixed words and never recorded as key_in_output, and a cap overrun keeps output_cap. The rule was only in the
+    run.py docstring. It failed before: neither the LIMITATIONS token slot row nor the key route paragraph stated it.
+
+    A stdout is read to its cap and one byte more, so one of exactly its cap was written whole
+    and only one past it is cut, while a stderr at its cap may have been cut; the rows say which stream counts at its
+    cap and which past it.
+
+    Weighs the memory verdict, the docs gave the old "its cap or its exit"
+    rule while the code (and its pins, the memory_kill_clean and unknown_neither/unknown_nocount sites of
+    test_run.py's tail test) failed a tailed memory kill as the tool's exit and an unknown verdict closed as Docker's.
+    Both docs now state the memory-verdict rule, and this pin holds them to it."""
+    from knight import graph, run
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "An MCP token slot's token is the operator's word")
+    section = " ".join(_fuzz_section().split())
+    for text in (effect, section):
+        for phrase in ("A stream a cap",
+                       "that ends in the token's first bytes",
+                       "may be the token's start or chance",
+                       "the output ends in what may be the start of the token, never `key_in_output`",
+                       # The memory verdict is weighed before the scan and any verdict but clean cuts
+                       # both streams, so a memory kill at exit 0 or 1 makes a tail; and the failure follows that verdict,
+                       # not the old "its cap or its exit" rule.
+                       "any verdict but clean cuts both streams",
+                       # Any non-zero exit cuts both streams, fail closed; a signal death is one
+                       # (docker gives it above 128, subprocess as a negative code), as is a docker run failure 125 to 127.
+                       # The full "subprocess gives a signal as a negative code" is pinned, not the bare "a negative code",
+                       # which the residual's "or a negative code" would also satisfy.
+                       "any non-zero exit cuts both streams too",
+                       "subprocess gives a signal as a negative code",
+                       "keeps the reason its memory verdict, its exit or its cap gives it",
+                       "a memory kill either source counted",
+                       "fails it as the tool's exit, `tool_exit`",
+                       "whatever the tool exited",
+                       # The docker branch is one source unreadable with no kill counted, not both.
+                       "a verdict a source could not read, with no kill counted",
+                       "fails it closed as Docker's, `docker`, class `infra_transient`, unless a `docker run` exit of 125 "
+                       "to 127 classes it as Docker's own",
+                       # Each clause a probe could delete while the old pin stayed green. The non-zero
+                       # exit's own failure after the verdict, the sealed unknown source, the halt recording the verdict
+                       # beside the stop's words, and the "recorded beside ... the tail exits and a halt" flip.
+                       "otherwise a non-zero exit gives its own failure",
+                       # The halt clause's sealed-source is pinned by its unique lead "recorded beside the stop's", so
+                       # deleting "and the unreadable source of an unknown verdict sealed" from the halt clause of either
+                       # doc fails here; the bare phrase appears thrice and caught no single deletion.
+                       "recorded beside the stop's and the unreadable source of an unknown verdict sealed",
+                       "the tail exits and a halt",
+                       # The whole-token and cap exits keep their class in the built order, the
+                       # verdict's fact recorded beside them.
+                       "keep that class",
+                       "the whole token, then the cap, then the verdict",
+                       # "never lost" is narrowed to an exit whose tool returned,
+                       # since a call Knight kills at its timeout or the window end reads no memory record and stores
+                       # nothing. Both docs carry the new words; each fails on the pre-row-12 text (the bare "is never
+                       # lost" without "whose tool returned", and no "reads no memory record" clause at all).
+                       "so a memory kill at any token-call exit whose tool returned is never lost",
+                       "at its timeout or at the window end reads no memory record",
+                       "A stream the tool wrote whole that ends so is chance, and only the whole token is a hit there"):
+            assert phrase.lower() in text.lower(), phrase
+        # The old "its cap or its exit" rule is gone from both docs; a stray copy anywhere in either would fail here.
+        assert "the failure its cap or its exit gives it" not in text.lower()
+    # Two clauses the LIMITATIONS row carries and the mcp doc does not. Item 2, the
+    # partial-token residual: a tool that writes part of its token (a preview, a cut log line) is stored on a clean
+    # exit 0 in sealed evidence only, never in the record or the chain. Item 3, the process-1 clause now holds only
+    # where the daemon adds no init. Each fails on the pre-row-12 row (the residual named only the mid-stream causes,
+    # and the old clause claimed process 1 outright with no daemon-init carve-out).
+    for phrase in ("on a clean exit 0 they are stored, in sealed evidence only, never in the record or the chain",
+                   "unless the daemon's own settings turn init on",
+                   # A token call does not run behind the egress proxy, and a
+                   # profile that names both is refused by validation and the run guard, for the reason (the sealed log
+                   # the watch never searches). The whole sentence fails on the pre-merge row, which never met the proxy.
+                   "A token call does not run behind the egress proxy",
+                   "leave it in the proxy's sealed exchange log, which the harness watch never searches",
+                   "a profile that names both a `proxy` map and a stdin credential is refused, by profile validation and a `run._execute` guard"):
+        assert phrase in effect, phrase
+    assert "about one time in 94" in effect
+    # Held to the code: the words are run.py's own, and no new failure word joined the lists.
+    assert "ends in what may be the start of the token" in run.KEY_TAIL_IN_OUTPUT
+    assert run.TOKEN_WHOLE != run.TOKEN_TAIL
+    assert len(run.FAILURES) == 11 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
+
+
+def test_the_token_slot_row_says_the_stdin_token_container_runs_with_swap_and_core_dumps_off() -> None:
+    """The container handed a token on its standard input ran with no swap or core limit,
+    and the row listed the plaintext copies with nothing on swap or a core dump. That container now runs with
+    `--memory-swap` equal to its memory and `--ulimit core=0`, as the broker does. It failed before the fix: the row
+    said nothing of either and cited no container test."""
+    _gap, effect, _closed = _row_with(_gap_rows(), "An MCP token slot's token is the operator's word")
+    for phrase in ("The tool's container that takes the token on its standard input runs with swap and core dumps off",
+                   "`--memory-swap` equal to its memory and `--ulimit core=0`, as the broker does",
+                   "the copies this row names are buffers outside that container, which those flags do not reach"):
+        assert phrase in effect, phrase
+    _cited(effect, ROOT / "tests" / "test_container.py", ("test_a_stdin_token_container_runs_with_no_swap_and_no_core_dump",))
+
+
+def test_limitations_says_doctor_names_no_token_slot_and_mcp_key_list_names_an_aged_one() -> None:
+    """Doctor's broker keys row skips a token slot, so an aged slot is not told to take the osint command."""
+    gap, effect, closed = _row_with(_gap_rows(), "`knight doctor` names no MCP token slot's age")
+    for phrase in ("doctor's `broker keys` row", "`knight osint key add`", "a command that refuses a slot. The row now",
+                   "only when its source is a keyed osint source", "`doctor._is_keyed`", "whatever the token table holds",
+                   "named only by `knight mcp key list`", "age cap of 900<!--fact:token_max_age_seconds--> seconds",
+                   "Under the owner's veto, an empty `toolkey.PROFILES`", "named by no mcp command"):
+        assert phrase in effect, phrase
+    # The row states its rule in words anybody can follow.
+    assert "decision" not in effect, effect
+    _cited(effect, TOOLKEY_TESTS, ("test_doctor_names_no_aged_token_slot_as_an_osint_key_and_still_names_the_aged_osint_key",
+                                   "test_list_names_a_token_past_the_age_cap_and_refuses_a_clock_with_no_time_zone"))
+    assert closed == "Not yet scheduled; the owner decides", closed
+    # The doctor row the gap names is the one that skips a slot.
+    doctor = (ROOT / "src" / "knight" / "doctor.py").read_text(encoding="utf-8")
+    assert "if _is_keyed(s, keyed)" in doctor.split("def _broker_problems(", 1)[1].split("\ndef ", 1)[0]
+
+
+def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_on_question_6() -> None:
+    """Live W2 and the clean reports pass skip naming Question 6 of M5-key-route's plan, since the lab
+    refuses an MCP request with no token and the definitions and protocol runs carry none. W4 runs live, and since M5-key-route K3
+    so does W3."""
+    exit_test = EXIT_TEST.read_text(encoding="utf-8")
+    key_route = exit_test.split("\nKEY_ROUTE = ", 1)[1].split("\n\n", 1)[0]
+    assert "Question 6 of M5-key-route's plan" in key_route and "audience profile alone" not in key_route
+    # The skip reason names call_token once, as a row of the token table, and never as what the runs wait on.
+    assert "audience and call_token" in key_route
+    assert key_route.count("call_token") == 1, key_route
+    gap, effect, closed = _row_with(_gap_rows(), "Live, the MCP exit test finds W4 and W3 alone")
+    for phrase in ("`tests/live/test_m5_exit.py`", "which needs no token",
+                   "no packet to a link-local or sink address",
+                   "cannot see an address inside the tool's namespace, loopback among them",
+                   "The lab refuses every other MCP request that carries no token, on ledgerline and reports alike",
+                   "the `definitions` and `protocol` runs carry none",
+                   "live W2 (the rug pull on a relist) and the clean pass on reports are skips whose reason names M5-key-route",
+                   "Live W3 (the audience) runs since M5-key-route's audience half",
+                   "find W3 on ledgerline and pass on reports",
+                   "the capture, judged against the chain, shows each run reached only its own server's address, "
+                   "never the server its token was made for",
+                   "neither its audience half nor its call_token half reaches those runs",
+                   "`audience` and `call_token`, both with a profile file since its call_token half",
+                   "neither runs the definitions or protocol checks",
+                   "they wait on a lab change, the lab answering `initialize` and the list methods without a token",
+                   "(`Lab` in `tests/test_mcp_fuzz.py`) that adds the lab token to every request",
+                   "covers a lab the live run does not meet"):
+        assert phrase in effect, phrase
+    _cited(effect, EXIT_TEST, ("test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
+                               "test_the_rug_pull_is_found_by_listing_alone_and_reports_keeps_its_definitions",
+                               "test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
+                               "test_every_check_passes_on_the_clean_reports_server"))
+    _cited(effect, FUZZ_TESTS, ("test_the_client_dials_only_the_approved_address",))
+    # The row and its closing column state the rule and the planned fix in words anybody can follow.
+    for text in (effect, closed):
+        assert "decision" not in text and "Question 6" not in text and "audience` profile alone" not in text, text
+    assert closed.startswith("Live W2 and the reports pass, once the lab answers ") and "W3" not in closed, closed
+    assert "list methods without a token" in closed and "call_token" not in closed, closed
+
+
+def test_limitations_says_fuzz_findings_are_unverified_candidates_and_the_two_hashes_are_one_observation() -> None:
+    """Row 12 and decision 12: the fuzz finding types are candidates knight verify never replays, verdicts for W2 and
+    W3 are part 6's and W4 has none, and the fuzz hash and the mcp-scan hash read the same bytes."""
+    from knight import findings
+
+    assert set(findings.MCP_FUZZ_TYPES) == {"mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server"}
+    assert "was not found by mcp-scan's inspect, so no second inventory can judge it" in (ROOT / "src" / "knight" / "findings.py").read_text(encoding="utf-8")
+    gap, effect, closed = _row_with(_gap_rows(), "MCP fuzz findings are candidates that nothing verifies")
+    for phrase in ("`mcp.rug_pull`, `mcp.token_audience_not_validated` or `mcp.auth_metadata_internal_server` (`findings.MCP_FUZZ_TYPES`)",
+                   "`knight verify` replays none of them",
+                   "A rug pull is also made when two mcp-fuzz records of the same server hold whole tools lists with "
+                   "different hashes",
+                   "the first record's hash is the first contact, and later ones fold into the same finding",
+                   "Verdicts for the first two, W2 and W3, come with the replay client in the pull request after "
+                   "M5-key-route",
+                   "W4 has no verdict",
+                   "two readings of the same bytes by two tools Knight ships",
+                   "one observation and not a second source"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, ("test_the_definitions_hash_equals_the_agent_scan_parser_hash_on_one_document",))
+    _cited(effect, ROOT / "tests" / "test_findings.py", ("test_two_vouched_definitions_records_of_one_origin_with_different_hashes_make_a_rug_pull_candidate_and_the_first_record_is_first_contact",))
+    assert closed.startswith("The pull request after M5-key-route: "), closed
+
+
+def test_limitations_says_the_fuzz_clients_network_rules_are_its_own_code_behind_the_guard() -> None:
+    """The egress proxy is built but no MCP profile opts into it, so the guard and the
+    witness hold the fuzz client's traffic, and the parser sandbox is macOS only, for the fuzz call too."""
+    rows = _gap_rows()
+    _row_with(rows, "The egress proxy runs only for the profiles that opt in")
+    _row_with(rows, "A tool's parser is confined only on macOS")
+    gap, effect, closed = _row_with(rows, "The MCP fuzz client's network rules are its own code")
+    for phrase in ("behind the per-call egress guard, which opens the one approved address and port and reads no request",
+                   "and no MCP profile opts into the egress proxy, so the proxy does not frame its traffic",
+                   "follows no redirect, sends no cursor back and dials no URL a reply or a metadata document names",
+                   "by the capture witness, which reads the lab's capture in CI and is not a runtime control",
+                   "Off macOS `mcp_fuzz_v1` runs in the harness process with Knight's own rights",
+                   "`parser_sandbox: none`"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, ("test_the_client_dials_only_the_approved_address",
+                                "test_a_link_local_authorization_server_is_classified_hashed_and_never_dialled"))
+    assert closed.startswith("an MCP profile opting into the egress proxy"), closed
+
+
+def test_the_mcp_doc_names_each_check_word_the_parser_declares() -> None:
+    """Row 22: the check table of docs/tools/mcp.md names each word parse.MCP_FUZZ_CHECKS declares, once, in the
+    registry's order and no other, and gives each the requirement it tests. The registry is the one source."""
+    from knight import parse
+
+    header = "| Check | Run | Passes when | What it tests |\n"
+    section = _fuzz_section()
+    assert section.count(header) == 1
+    table = section.split(header, 1)[1].split("\n\n", 1)[0].splitlines()[1:]
+    words = [re.match(r"\| `([a-z_]+)` \| ", line).group(1) for line in table]
+    assert words == list(parse.MCP_FUZZ_CHECKS)
+    for line in table:
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        assert len(cells) == 4 and all(cells), line
+
+
+def test_the_mcp_doc_describes_the_fuzz_harness_as_built() -> None:
+    """Plan 5.10: the status line, the four profiles and their classes, the audience signature and why it departs from
+    the design line, the token route as ruled, the garbage control, the lab names and what M5-key-route brings."""
+    text = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
+    status = text.splitlines()[2]
+    assert status.startswith("Status: ") and "`mcp-fuzz`" in status and "`mcp-call`" in status and "proposed" in status
+    assert "do not run yet" not in status and "Status: design." not in status
+    section = _fuzz_section()
+    for profile in ("definitions", "authorization", "protocol", "audience"):
+        assert re.search(rf"(?m)^\| `{profile}` \| scan", section), profile
+    for phrase in ("[mcpfuzz/](../../mcpfuzz/)", "never sends `tools/call`", "`mcp_fuzz_v1`", "`state`",
+                   "`profile_never_auto: {audience: [credential_use]}`", "departs from the design",
+                   "one signature per audience call", "decision 0043", "a garbage token",
+                   "never a token made for the server itself", "M5-key-route", "`ledgerline.lab.test`",
+                   "`reports.lab.test`", "`lab/ledgerapi/`", "`export-report-rug-pull-on-relist`",
+                   "`mcp.rug_pull`", "`mcp.token_audience_not_validated`", "`mcp.auth_metadata_internal_server`"):
+        assert phrase in section, phrase
+    assert "Both are in the catalog as `proposed`" not in text
+    assert "for example for the proposed fuzz harness" not in text and "policy/gate_mcp_fuzz_test.rego" in text
+    assert (ROOT / "policy" / "gate_mcp_fuzz_test.rego").is_file()
+
+
+def test_the_threat_model_rows_for_mcp_name_this_part_and_the_key_route() -> None:
+    """Section 4.5 holds a row each for tool poisoning, the rug pull, request forgery through discovery
+    metadata and token passthrough, each naming M5 part 5, the token row M5-key-route, and every test it names exists.
+    Since M5-key-route's audience half the token row says the route is built and cites a key route test too."""
+    threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    lanes = threat.split("### 4.5 Lane containers", 1)[1].split("\n### ", 1)[0]
+    source = FUZZ_TESTS.read_text(encoding="utf-8") + RUN_TESTS.read_text(encoding="utf-8")
+    for marker, status in (("tool poisoning", "Built and tested (for `mcp-fuzz`)"),
+                           ("rug pull", "Built and tested for a change on a relist (M5 part 5)"),
+                           ("request forgery through discovery metadata", "Built and tested (M5 part 5)"),
+                           ("token passthrough", "Built and tested (the client half in M5 part 5; the key route and "
+                                                 "the `audience` profile in M5-key-route")):
+        (row,) = [line for line in lanes.splitlines() if line.startswith("| ") and marker in line]
+        cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+        assert len(cells) == 5, row
+        assert cells[3].startswith(status), cells[3]
+        names = re.findall(r"`(test_\w+)`", cells[4])
+        assert names, row
+        for name in names:
+            assert f"def {name}(" in source, name
+
+
+def test_facts_lists_m5_pull_request_5_as_merged() -> None:
+    """Plan 5.10: this branch adds its own merged_slices entry in the M form check_repo takes."""
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    assert "M5 pull request 5" in merged
+
+
+# mcp_call_v1 joins the registry with the nineteenth family, mcp_call. The test below failed
+# before its fix: the row and decision 0016 named no such family.
+def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
+    from knight import parsers
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    entry = parsers.REGISTRY["mcp_call_v1"]
+    assert (entry.family, entry.kind, entry.record_field) == ("mcp_call", "tool", "tool_calls")
+    for phrase in (
+        "`mcp_call_v1` for the output of Knight's own MCP call client (`mcp_call`)",
+        "The `mcp_call` family reads a document the test builds as well",
+        "never an invoice, a customer name, a memo, a marker or a token",
+    ):
+        assert phrase in effect, phrase
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-23:")]
+    for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
+        assert phrase in note, phrase
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 21 and "mcp_call" in corpus, corpus
+
+
+# --- The limits of mcp-call, and the docs say what it runs ----------------------------------
+# Each test below failed before 6.5: no Known gaps row named these limits, docs/tools/mcp.md still called mcp-call
+# proposed, the threat doc and the roadmap held no note of it and facts.yaml did not list the pull request.
+MCP_CALL_TOOL_TESTS = ROOT / "tests" / "test_mcp_call_tool.py"
+MCP_CALL_PROFILE_TESTS = ROOT / "tests" / "test_mcp_call_profiles.py"
+MCP_CALL_GATE_TESTS = ROOT / "policy" / "gate_mcp_call_test.rego"
+MCP_CALL_ROWS = (
+    "An mcp-call approval binds the call's arguments and leaves the server's tool definition unbound",
+    "The MCP call client calls `list_invoices` alone",
+    "The MCP call client's token audience is the operator's word, and the replay client is not built",
+    "A copy of the token call's token that Python or the kernel makes cannot be zeroed",
+    "The MCP call client's network rules are its own code, and its parser is confined only on macOS",
+    "Knight does not prove a token an exposed MCP Inspector hands out",
+)
+
+
+def _rego_cited(effect: str, path: Path, names: tuple[str, ...]) -> None:
+    """Each Rego test name is in the row by name and is a rule of the file at `path`."""
+    source = path.read_text(encoding="utf-8")
+    for name in names:
+        assert f"`{name}`" in effect, name
+        assert re.search(rf"(?m)^{name} if \{{", source), f"{path.name} has no test {name}"
+
+
+def test_every_mcp_call_approval_claim_names_the_autonomous_path_past_it() -> None:
+    """The gate has a second way past a signed approval, a scope at autonomy
+    level autonomous that allows every never-auto effect of the call (autonomous_ok, which binds no hash), and the
+    exploit class reaches it. Each place that tells the reader what an mcp-call call needs says so."""
+    gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
+    assert 'gated_classes := {"exploit", "capture"}' in gate
+    assert re.search(r'(?m)^autonomous_ok if \{\n\tcall_class in gated_classes\n\tautonomy_level == "autonomous"\n\tcount\(uncovered\) == 0\n\}', gate)
+    assert re.search(r"(?m)^approved if autonomous_ok$", gate)
+    said = ("A scope at autonomy level `autonomous` whose `autonomy.allow_never_auto` names both effects is a second way "
+            "past the approval: the gate lets the call through unsigned (`autonomous_ok` in `policy/gate.rego`), binding "
+            "neither the argument hash nor `exec_sha256`, so any page or page size runs.")
+    # The Known gaps row is read whole from the file: each row of MCP_CALL_ROWS has one reader of its own
+    # (test_each_mcp_call_row_has_a_test_of_its_own), and this sentence sits in the first one's effect.
+    assert said in (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    assert said in (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["mcp-call"]
+    assert "at autonomy level autonomous, which binds no argument hash" in catalog["notes"]
+    comment = " ".join(line.lstrip("# ") for line in (ROOT / "profiles" / "mcp" / "mcp-call.call.yaml").read_text(encoding="utf-8").splitlines() if line.startswith("#"))
+    assert "or autonomy level autonomous, which binds no hash" in comment
+
+
+def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_meet_the_planted_set() -> None:
+    """mcp_call.markers counts every string of the marker's public shape in a tools/call reply,
+    an error's message and a reply that answers no request included, and only the live exit test compares the hit
+    hashes with the planted set. The Known gaps row and the tool page say so, and the code still has no such compare."""
+    said = ("The count is of strings of the marker's public shape wherever the `tools/call` reply holds them, a JSON-RPC "
+            "error's message and a reply that answers no request of the client's included, so it is the server's word "
+            "until its hashes are compared with the set the lab planted: the live exit test "
+            "(`tests/live/test_m5_exit.py`) compares them with the answer key's reach block, and nothing in `src/knight` "
+            "does.")
+    limitations = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    (row,) = [line for line in limitations.splitlines() if line.startswith("| The canary count trusts any marker of its shape |")]
+    assert "The `mcp-call` client's `canary_markers` is such a count. " + said in row
+    assert said in (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
+    client = (ROOT / "mcp-call" / "mcp_call.py").read_text(encoding="utf-8")
+    assert re.search(r'(?m)^MARKER = re\.compile\(rb"knight-ai-canary-\[0-9a-f\]\{24\}"\)', client), "the marker shape moved"
+    live = (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")
+    assert 'hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]' in live
+    # No module of the harness reads the hit hashes, so none compares them with a planted set.
+    assert not [p.name for p in (ROOT / "src" / "knight").rglob("*.py") if "hit_hashes" in p.read_text(encoding="utf-8")
+                and p.name not in ("parse.py", "parsers.py")]
+
+
+def test_the_roadmap_and_the_threat_page_put_the_replay_client_after_m5_key_route() -> None:
+    """Every page puts the replay client in the
+    pull request after M5-key-route, and the call_token profile with M5-key-route; the roadmap's M5 row and the threat
+    page's dated note say the same."""
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    threat = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8")
+    assert "the `call_token` profile comes with M5-key-route and the replay client with the pull request after it" in roadmap
+    assert ("the profile and the token route come with M5-key-route, and the replay client with the pull request after it"
+            in threat)
+    assert "the `call_token` profile and the replay client come with M5-key-route" not in roadmap
+    assert "the token route and the replay client are not built, and they come with M5-key-route" not in threat
+
+
+def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> None:
+    """Decision 8 and Question 3: the approval binds the argument list and the exec hash, and nothing the
+    server says about the tool; the in-session tools/list check is a safety net a hostile server can defeat. The
+    token call takes its token on standard input under decision 0043's note, since
+    M5-key-route K4 off planned_profiles with its file, and the replay client is not built."""
+    from knight import approval
+
+    assert approval.BOUND == ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, MCP_CALL_ROWS[0])
+    for phrase in ("binds the engagement, run, lane, tool, profile, target, the hash of the filled argument list and "
+                   "the `exec_sha256` of what the call runs",
+                   "another page, page size or tool is another call that needs its own approval",
+                   "It binds nothing the server says about the tool",
+                   "lists the tools in the same session",
+                   "`list_invoices` is listed once, says it only reads (`readOnlyHint` true, `destructiveHint` not true)",
+                   "`refused_changed_definition`", "`refused_unlisted_tool`",
+                   "a safety net a hostile server can defeat",
+                   "Pinning the definition hash into the approval would need a profile input type Knight does not have"):
+        assert phrase in effect, phrase
+    _rego_cited(effect, MCP_CALL_GATE_TESTS, ("test_an_approval_for_another_argument_hash_is_denied",))
+    _cited(effect, ROOT / "tests" / "test_run.py",
+           ("test_a_changed_page_or_page_size_changes_the_args_hash_so_an_approval_for_one_never_covers_another",))
+    _cited(effect, MCP_CALL_TOOL_TESTS,
+           ("test_the_tool_checks_its_own_tools_list_before_it_calls_and_sends_nothing_when_the_tool_changed",))
+    assert closed == "Not yet scheduled; the owner decides", closed
+
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["mcp-call"]
+    assert "planned_profiles" not in catalog and set(catalog["profiles"]) == {"call", "call_token"}
+    assert (ROOT / "profiles" / "mcp" / "mcp-call.call_token.yaml").is_file()
+    adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text(encoding="utf-8")
+    [note] = [line for line in adr.splitlines() if line.startswith("- Note, 2026-11-23:")]
+    assert "`profiles/mcp/mcp-call.call_token.yaml`" in note
+    gap, effect, closed = _row_with(rows, MCP_CALL_ROWS[2])
+    for phrase in ("The `call` profile presents no token",
+                   "the catalog's `call_token` profile (`profiles/mcp/mcp-call.call_token.yaml`), left "
+                   "`planned_profiles` with M5-key-route's call_token half",
+                   "decision 0043's note of 2026-11-23",
+                   "one frame on standard input, for that profile and the mcp-fuzz `audience` profile alone",
+                   "the slot `mcp-call--ID` that `knight mcp key add --tool mcp-call --server ID` fills",
+                   "never the call's own", "checks it is a server id and never sends it",
+                   "Knight never verifies what the token was made for",
+                   "The lab refuses every MCP request that carries no token",
+                   "live a `call` run shows only that refusal",
+                   "the exit test's four approved `call_token` calls prove reach on the canary invoices",
+                   "started with `--downstream`, forwards each call's token to the lab's downstream API",
+                   "on the real gate and run loop with a fake container backend",
+                   "The read-only replay client of the design",
+                   "holds no verdict row for `mcp.rug_pull` or `mcp.token_audience_not_validated`",
+                   # `presented` means a token frame was taken, not that a request went out.
+                   "The output's `auth` word `presented` means the run took a token frame, not that any request went "
+                   "out: a run whose first connect fails prints `presented` all the same",
+                   # The bearer token travels over plain HTTP.
+                   "The token travels as a bearer header over plain HTTP (the client speaks `http` only), so on the leg "
+                   "to the approved address it is readable to anything on that path"):
+        assert phrase in effect, phrase
+    _cited(effect, MCP_CALL_PROFILE_TESTS,
+           ("test_the_call_token_profile_names_stdin_delivery_reads_key_once_no_capability_and_the_declared_audience_slot",))
+    _cited(effect, EXIT_TEST,
+           ("test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
+            "test_an_mcp_call_with_no_approval_or_with_its_page_changed_after_signing_is_refused"))
+    assert closed.startswith("The pull request after M5-key-route: the replay client"), closed
+    from knight.verify import mcp as verify_mcp
+
+    assert verify_mcp.TYPE == "mcp.tool_description_injection"
+
+
+def test_limitations_says_the_mcp_call_client_calls_list_invoices_alone() -> None:
+    """Plan 6.5 and decision 4: one tool, typed page and page size, four requests at most, no write-capable tool."""
+    source = (ROOT / "mcp-call" / "mcp_call.py").read_text(encoding="utf-8")
+    assert '\nTOOLS = ("list_invoices",)\n' in source and "\nMAX_REQUESTS = 4\n" in source
+    gap, effect, closed = _row_with(_gap_rows(), MCP_CALL_ROWS[1])
+    for phrase in ("names one tool, `list_invoices` (`TOOLS` in `mcp-call/mcp_call.py`)",
+                   "an enum of that one value with a whole-number page and page size",
+                   "`initialize`, the initialized notification, `tools/list` and one `tools/call`",
+                   "can build a `tools/call` of no other name",
+                   "no write-capable tool is tested",
+                   "takes four runs, each under its own approval"):
+        assert phrase in effect, phrase
+    _cited(effect, MCP_CALL_TOOL_TESTS, ("test_the_tool_sends_no_tools_call_for_any_name_but_list_invoices",))
+    _cited(effect, MCP_CALL_PROFILE_TESTS, ("test_the_tool_enum_holds_only_list_invoices",))
+    assert closed.startswith("Not yet scheduled"), closed
+
+
+def test_limitations_says_a_python_string_of_the_later_token_cannot_be_zeroed() -> None:
+    """Plan 6.5 and decision 15: the token path waits for the key route, and once built a str made from the token
+    cannot be zeroed, so the client keeps it as bytes and the token dies with the call's container."""
+    profile = yaml.safe_load((ROOT / "profiles" / "mcp" / "mcp-call.call.yaml").read_text(encoding="utf-8"))
+    assert "--token" in profile["forbidden_flags"] and "credential_delivery" not in profile
+    gap, effect, closed = _row_with(_gap_rows(), MCP_CALL_ROWS[3])
+    for phrase in ("decision 0043 item 11", "Python `str` made from it", "cannot be zeroed", "(`bytearray`)",
+                   "the token dies with the call's container and not before",
+                   "takes no `--token` flag and the profile forbids one",
+                   "reads the frame into one, builds each request with its bearer header in another",
+                   "zeroes both, whichever way the call ends"):
+        assert phrase in effect, phrase
+    _cited(effect, MCP_CALL_TOOL_TESTS, ("test_the_tool_refuses_every_argument_it_does_not_list_and_starts_no_process",
+                                         "test_a_call_token_run_reads_the_frame_once_presents_the_token_as_bearer_and_zeroes_it"))
+    assert closed.startswith("By design"), closed
+
+
+def test_limitations_says_the_call_clients_network_rules_are_its_own_code_and_its_parser_is_confined_only_on_macos() -> None:
+    """The egress proxy is built but no MCP profile opts into it, so the guard
+    holds the call client's traffic, and off macOS mcp_call_v1 parses in the harness process with the run record
+    saying so."""
+    rows = _gap_rows()
+    _row_with(rows, "The egress proxy runs only for the profiles that opt in")
+    _row_with(rows, "A tool's parser is confined only on macOS")
+    gap, effect, closed = _row_with(rows, MCP_CALL_ROWS[4])
+    for phrase in ("behind the per-call egress guard, which opens the one approved address and port and reads no request",
+                   "and no MCP profile opts into the egress proxy, so the proxy does not frame its traffic",
+                   "follows no redirect, refuses an event stream reply unread, dials no URL a reply names and never "
+                   "answers a request the server makes of it",
+                   "Off macOS `mcp_call_v1` runs in the harness process with Knight's own rights",
+                   "`parser_sandbox: none`"):
+        assert phrase in effect, phrase
+    _cited(effect, MCP_CALL_TOOL_TESTS, ("test_a_redirect_is_not_followed", "test_an_event_stream_reply_is_refused",
+                                         "test_a_request_the_server_makes_on_a_reply_is_never_answered"))
+    _cited(effect, ROOT / "tests" / "test_run.py", ("test_mcp_call_records_are_stored_in_their_own_field_and_never_as_assets",))
+    assert closed.startswith("an MCP profile opting into the egress proxy"), closed
+
+
+def test_limitations_says_the_inspector_token_step_is_not_built() -> None:
+    """Decision 19: the step that proves an exposed Inspector's token is work of its own, not built yet;
+    nothing in the tree takes it, and no MCP parser feeds the loot scrub."""
+    from knight import loot
+
+    assert not {"mcp_call_v1", "mcp_fuzz_v1"} & set(loot.FIELDS)
+    for folder in ("catalog", "profiles", "lab"):
+        named = [p for p in (ROOT / folder).rglob("*") if p.is_file() and "inspector" in p.read_bytes().lower().decode("utf-8", "replace")]
+        assert named == [], named
+    gap, effect, closed = _row_with(_gap_rows(), MCP_CALL_ROWS[5])
+    for phrase in ("verify class under the never-auto effect `credential_use`", "the sealed `loot` store",
+                   "one authenticated read that changes nothing", "None of that is built",
+                   "the lab serves no Inspector", "The `call` client presents no token at all"):
+        assert phrase in effect, phrase
+    assert closed.startswith("A pull request of its own, after M5 part 7"), closed
+
+
+def test_each_mcp_call_row_has_a_test_of_its_own() -> None:
+    """Plan 6.5: each row 6.5 adds is in the Known gaps table once and is read by exactly one test of this module."""
+    import ast
+
+    rows = _gap_rows()
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    tests = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+             and node.name != "test_each_mcp_call_row_has_a_test_of_its_own"]
+    for n, lead in enumerate(MCP_CALL_ROWS):
+        assert sum(row[0] == lead for row in rows) == 1, lead
+        readers = [t.name for t in tests if any(
+            isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "MCP_CALL_ROWS"
+            and isinstance(node.slice, ast.Constant) and node.slice.value == n for node in ast.walk(t))]
+        assert len(readers) == 1, (lead, readers)
+
+
+def test_the_mcp_doc_describes_the_call_client_as_built() -> None:
+    """The status line names the call profile as built, the call section says what one run sends and
+    prints, the replay is named as not built, and no line still calls mcp-call proposed and refused. Since
+    M5-key-route K4 the token profile is built too."""
+    text = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
+    status = text.splitlines()[2]
+    assert "`mcp-call` `call` profile" in status and "`call_token`" in status
+    section = text.split("### Knight MCP call client\n", 1)[1].split("\n## ", 1)[0]
+    for phrase in ("[mcp-call/](../../mcp-call/)", "shares no module with `mcp-fuzz`", "one `tools/call`",
+                   "`list_invoices`", "`refused_changed_definition`", "`refused_unlisted_tool`", "`mcp_call_v1`",
+                   "`tool_calls`", "`canary_ids_sha256`", "`profiles/mcp/mcp-call.call.yaml`",
+                   "`profiles/mcp/mcp-call.call_token.yaml`", "`planned_profiles`", "`--declared-audience`",
+                   "M5-key-route", "decision 0043's note of 2026-11-23", "`data_change`", "never proposes",
+                   "only the lab's refusal", "The design's replay client"):
+        assert phrase in section, phrase
+    assert re.search(r"(?m)^\| `call` \| exploit \| Yes", section) and re.search(r"(?m)^\| `call_token` \| exploit \| Yes", section)
+    for stale in ("`mcp-fuzz` is `current` and `mcp-call` is `proposed`", "and `mcp-call` stays `proposed` and refused",
+                  "and `mcp-call` as `proposed`, which the gate refuses"):
+        assert stale not in text, stale
+
+
+def test_the_threat_doc_and_the_roadmap_note_what_mcp_call_runs() -> None:
+    """Plan 6.5: a dated note in each, on what is built and nothing more; the threat doc's tool table calls mcp-call
+    current; decision 0043 keeps its one note of 2026-11-23, which the docs link."""
+    threats = (ROOT / "docs" / "threats" / "mcp-compromise.md").read_text(encoding="utf-8")
+    assert "| `mcp-call` | current | exploit |" in threats
+    [note] = [line for line in threats.splitlines() if line.startswith("Dated note, 2026-11-23:")]
+    for phrase in ("`mcp-call`", "`call` profile", "`list_invoices`", "M5-key-route", "not built", "[../tools/mcp.md]"):
+        assert phrase in note, phrase
+    m5 = [line for line in (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8").splitlines() if line.startswith("| M5 |")][0]
+    note = m5.split("Dated note, 2026-11-23:", 1)[1]
+    for phrase in ("`mcp-call`", "`call` profile", "M5-key-route", "[tools/mcp.md](tools/mcp.md)"):
+        assert phrase in note, phrase
+    adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text(encoding="utf-8")
+    assert adr.count("- Note, 2026-11-23:") == 1
+
+
+def test_facts_lists_m5_pull_request_6_as_merged() -> None:
+    """Plan 6.5: this branch adds its own merged_slices entry in the M form check_repo takes."""
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    assert "M5 pull request 6" in merged

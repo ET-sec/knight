@@ -1265,3 +1265,354 @@ def test_validate_takes_an_atlas_list_up_to_its_cap():
     full = [f"AML.T{1000 + n}" for n in range(profile.MAX_ATLAS_IDS - 1)] + ["AML.T0051.001"]
     profile.validate(_in_lane("mcp", atlas=full), "mcp", "nmap")
     assert profile.Profile(_in_lane("mcp", atlas=full)).atlas == tuple(full)
+
+
+# M5 PR5 5.7: the three mcp-fuzz profiles take typed inputs only, a port, the one mode word and for the definitions
+# run a bounded relist count, so no text from a model or a server reaches the command line; and each names ATLAS ids
+# under `atlas` and no ATT&CK list, since an `attack` list reaches call entries, Joust verdicts and the Navigator layer
+# (decision 14). Failed before: no mcp-fuzz profile existed.
+FUZZ_RUNS = ("authorization", "definitions", "protocol")
+
+
+def test_no_fuzz_profile_input_is_free_text_and_none_names_an_attack_list():
+    # The audience profile's file is held by the M5-key-route test below.
+    found = sorted(p.name for p in (ROOT / "profiles" / "mcp").glob("mcp-fuzz.*.yaml"))
+    assert found == sorted(f"mcp-fuzz.{run}.yaml" for run in (*FUZZ_RUNS, "audience"))
+    for run in FUZZ_RUNS:
+        loaded = profile.load("mcp", "mcp-fuzz", catalog_profile=run)
+        data = loaded.data
+        assert data["catalog_profile"] == run and data["class"] == "scan" and data["build"] == "mcpfuzz"
+        assert "attack" not in data and loaded.attack == ()
+        assert loaded.atlas and all(re.fullmatch(profile.ATLAS_ID, i) for i in loaded.atlas)
+        assert data["capabilities"] == [] and data["parser"] == "mcp_fuzz_v1"
+        assert data["egress_port"] == "port" and data["inputs"]["port"] == {"type": "port"}
+        # One mode word, the run itself, and an argument list of fixed words, typed inputs and the harness's slots.
+        mode = data["mode_input"]
+        assert data["inputs"][mode] == {"type": "enum", "values": [run], "default": run}
+        assert list(data["argv_by_profile"]) == [run]
+        types = {spec["type"] for spec in data["inputs"].values()}
+        assert types <= {"enum", "port", "int"}, run
+        argv = data["argv_by_profile"][run]
+        slots = {m.group(1) for arg in argv if (m := profile.SLOT.match(arg))}
+        assert slots == {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.path", "limits.requests_per_second_per_target"} | (
+            {"inputs.relists"} if run == "definitions" else set())
+        assert argv[argv.index("--run") + 1] == run
+        # The client spaces its requests by the signed scope's per-target rate, as every other lane's tool does.
+        assert argv[argv.index("--rate") + 1] == "{limits.requests_per_second_per_target}"
+    relists = profile.load("mcp", "mcp-fuzz", catalog_profile="definitions").data["inputs"]["relists"]
+    assert relists == {"type": "int", "min": 3, "max": 5, "default": 3}
+
+
+# --- the mcp_server_ref input (5.4) -------------------------------------------------------------------------------
+# The audience profile names the other in-scope MCP server by its id in the signed scope's mcp_servers. The test below
+# failed before 5.4: profile.py had no mcp_server_ref input type, so validate refused the input's type.
+
+MCP_SERVER_ID = "the foreign_server input is not an MCP server id: a letter or digit, then up to 127 letters, digits, dots, dashes or underscores"
+
+
+def _audience() -> dict:
+    """The authorization profile with a foreign_server input passed in its one template."""
+    data = yaml.safe_load((ROOT / "profiles" / "mcp" / "mcp-fuzz.authorization.yaml").read_text())
+    data["inputs"]["foreign_server"] = {"type": "mcp_server_ref"}
+    data["argv_by_profile"]["authorization"] += ["--foreign-server", "{inputs.foreign_server}"]
+    return data
+
+
+@pytest.mark.parametrize("value", [
+    "the reports server", "/mcp", "reports\n", "reports ", " reports", "-reports", ".reports", "", "a" * 129,
+    "rep/orts", "reports\x00", "répports", None, 7, ["reports"], True,
+], ids=["sentence", "path", "trailing-newline", "trailing-space", "leading-space", "leading-dash", "leading-dot",
+        "empty", "long", "slash", "nul", "not-ascii", "missing", "int", "list", "bool"])
+def test_an_mcp_server_ref_input_takes_an_id_and_no_text(value):
+    data = _audience()
+    profile.validate(data, "mcp", "mcp-fuzz")
+    prof = profile.Profile(data)
+    inputs = {"port": 8080} | ({} if value is None else {"foreign_server": value})
+    with pytest.raises(profile.ProfileError) as refused:
+        prof.values(inputs)
+    # Fixed words: the refusal quotes nothing it was given.
+    assert str(refused.value) == MCP_SERVER_ID
+    for good in ("reports", "a", "a" * 128, "Lab-2.reports_B"):
+        assert prof.values({"port": 8080, "foreign_server": good})["foreign_server"] == good
+    # No default: the call names the server.
+    with_default = _audience()
+    with_default["inputs"]["foreign_server"]["default"] = "reports"
+    with pytest.raises(profile.ProfileError, match="^mcp_server_ref input foreign_server takes no default; the call names the server$"):
+        profile.validate(with_default, "mcp", "mcp-fuzz")
+    # In every template, so args_sha256 binds it.
+    unbound = _audience()
+    unbound["argv_by_profile"]["authorization"] = unbound["argv_by_profile"]["authorization"][:-2]
+    with pytest.raises(profile.ProfileError, match="^mcp_server_ref input foreign_server must be passed in every argument template, so args_sha256 binds it$"):
+        profile.validate(unbound, "mcp", "mcp-fuzz")
+    # Only a whole argument: inside other text an id could join a flag or a path.
+    joined = _audience()
+    joined["argv_by_profile"]["authorization"][-1] = "--foreign-server={inputs.foreign_server}"
+    with pytest.raises(profile.ProfileError, match="^mcp_server_ref input foreign_server must be passed in every argument template, so args_sha256 binds it$"):
+        profile.validate(joined, "mcp", "mcp-fuzz")
+
+
+
+
+# --- The audience profile file (the audience half) --------------------------------
+# The audience profile takes its token once on standard input from the token route (toolkey.PROFILES, run.token_route):
+# it names credential_delivery: stdin and reads_key_once, no broker, no output, no environment or key file and no slot
+# that names a key, and its inputs are typed: the one mode word, the port and the foreign server by its scope id.
+# Failed before K3: the catalog kept audience under planned_profiles and no profile file existed.
+AUDIENCE_SLOTS = {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.path", "limits.requests_per_second_per_target",
+                  "inputs.foreign_server"}
+
+
+def test_the_audience_profile_names_credential_delivery_stdin_and_reads_key_once_and_no_broker():
+    path = ROOT / "profiles" / "mcp" / "mcp-fuzz.audience.yaml"
+    assert path.is_file()
+    loaded = profile.load("mcp", "mcp-fuzz", catalog_profile="audience")
+    data = loaded.data
+    assert (data["id"], data["tool"], data["lane"], data["catalog_profile"]) == ("mcp-fuzz.audience", "mcp-fuzz", "mcp", "audience")
+    # The token route: one frame on standard input, read once, and no other way in.
+    assert loaded.credential_delivery == "stdin" and data["reads_key_once"] is True
+    assert not {"broker", "output", "env", "environment", "key_file", "wrapper", "resolve_argv", "family_args"} & data.keys()
+    # Built and run as the other three runs are: scan class, Knight's own image, one port, no capability, ATLAS ids only.
+    authorization = profile.load("mcp", "mcp-fuzz", catalog_profile="authorization").data
+    for key in ("class", "build", "binary", "upstream", "license", "parser", "evidence", "memory", "pids", "egress_port",
+                "forbidden_flags", "mode_input"):
+        assert data[key] == authorization[key], key
+    assert data["class"] == "scan" and data["build"] == "mcpfuzz" and data["capabilities"] == []
+    assert "attack" not in data and loaded.attack == ()
+    assert loaded.atlas and all(re.fullmatch(profile.ATLAS_ID, i) for i in loaded.atlas)
+    # Small limits, an estimate for the one run, and no timeout above the other runs'.
+    assert data["timeout_seconds"] <= 300 and data["memory"] == "128m" and data["pids"] == 16
+    assert set(data["estimate"]["requests_at_least"]) == {"authorization"} and data["estimate"]["more_when"].strip()
+    # Typed inputs only: the one mode word, the port and the foreign server, which takes no default.
+    assert data["inputs"] == {"run": {"type": "enum", "values": ["authorization"], "default": "authorization"},
+                              "port": {"type": "port"}, "foreign_server": {"type": "mcp_server_ref"}}
+    # The command line is the authorization run's with the foreign server added as one whole argument, and no slot
+    # names a key, a token or a credential.
+    (argv,) = data["argv_by_profile"].values()
+    assert argv == [*authorization["argv_by_profile"]["authorization"], "--foreign-server", "{inputs.foreign_server}"]
+    slots = {m.group(1) for arg in argv if (m := profile.SLOT.match(arg))}
+    assert slots == AUDIENCE_SLOTS
+    assert not [arg for arg in argv if re.search(r"key|token|credential|secret|broker", arg, re.IGNORECASE)]
+    # The table row the token route hands the frame to is this profile's.
+    from knight import toolkey
+
+    assert toolkey.row("mcp", "mcp-fuzz", data["catalog_profile"]) == toolkey.Row("mcp", "mcp-fuzz", "audience")
+
+
+# The call_token profile takes its token once on standard input from the token route, as the audience profile does:
+# credential_delivery: stdin and reads_key_once, no broker, no output, no environment or key file and no slot that
+# names a key, and typed inputs: the one mode word, the port, the tool, the page and its size and the declared
+# audience by its scope id. Failed before K4: the catalog kept call_token under planned_profiles and no file existed.
+CALL_TOKEN_SLOTS = {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.path", "limits.requests_per_second_per_target",
+                    "inputs.tool", "inputs.page", "inputs.page_size", "inputs.foreign_server"}
+
+
+def test_the_call_token_profile_names_credential_delivery_stdin_and_reads_key_once_and_no_capability():
+    path = ROOT / "profiles" / "mcp" / "mcp-call.call_token.yaml"
+    assert path.is_file()
+    loaded = profile.load("mcp", "mcp-call", catalog_profile="call_token")
+    data = loaded.data
+    assert (data["id"], data["tool"], data["lane"], data["catalog_profile"]) == (
+        "mcp-call.call_token", "mcp-call", "mcp", "call_token")
+    assert loaded.credential_delivery == "stdin" and data["reads_key_once"] is True
+    assert not {"broker", "output", "env", "environment", "key_file", "wrapper", "resolve_argv", "family_args"} & data.keys()
+    # Built and run as the call profile is: exploit class, the same image, one port, no capability, ATLAS ids only.
+    plain = profile.load("mcp", "mcp-call", catalog_profile="call").data
+    for key in ("class", "build", "binary", "upstream", "license", "parser", "evidence", "memory", "pids", "egress_port",
+                "forbidden_flags", "mode_input", "atlas", "timeout_seconds"):
+        assert data[key] == plain[key], key
+    assert data["class"] == "exploit" and data["build"] == "mcp-call" and data["capabilities"] == []
+    assert "attack" not in data and loaded.attack == ()
+    assert data["cleanup"].strip() and set(data["estimate"]["requests_at_least"]) == {"call_token"}
+    assert data["inputs"] == {**plain["inputs"], "port_profile": {"type": "enum", "values": ["call_token"],
+                                                                  "default": "call_token"},
+                              "foreign_server": {"type": "mcp_server_ref"}}
+    (argv,) = data["argv_by_profile"].values()
+    assert argv == [*plain["argv_by_profile"]["call"], "--declared-audience", "{inputs.foreign_server}"]
+    slots = {m.group(1) for arg in argv if (m := profile.SLOT.match(arg))}
+    assert slots == CALL_TOKEN_SLOTS
+    assert not [arg for arg in argv if re.search(r"key|token|credential|secret|broker", arg, re.IGNORECASE)]
+    from knight import toolkey
+
+    assert toolkey.row("mcp", "mcp-call", data["catalog_profile"]) == toolkey.Row("mcp", "mcp-call", "call_token")
+
+
+# --- The token table and the repository check's allowlist are one list -------------
+# toolkey.PROFILES is the one table of profiles a token frame is handed to, and
+# scripts/check_repo.py STDIN_KEY_PROFILES is the allowlist beside it. A row added to one and not the
+# other, or a profile file that names credential_delivery outside the table, fails here, before a commit hook sees it.
+
+
+def _check_repo():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_for_the_table", ROOT / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _shipped() -> list[tuple[str, dict]]:
+    """Each profile file under profiles/, by its repository path, with its data."""
+    return [(f.relative_to(ROOT).as_posix(), yaml.safe_load(f.read_text(encoding="utf-8")))
+            for f in sorted((ROOT / "profiles").glob("*/*.yaml"))]
+
+
+def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_the_table():
+    from knight import run, toolkey
+
+    table = sorted(f"profiles/{r.lane}/{r.tool}.{r.profile}.yaml" for r in toolkey.PROFILES)
+    assert table == sorted(_check_repo().STDIN_KEY_PROFILES)
+    shipped = _shipped()
+    assert len(shipped) >= 16
+    named = [(rel, data) for rel, data in shipped if "credential_delivery" in data]
+    # The two files of the table name it: the audience file since K3 and the call_token file since K4.
+    assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml"]
+    for rel, data in named:
+        assert rel in table, rel
+        row = toolkey.row(data["lane"], data["tool"], data["catalog_profile"])
+        assert row is not None and f"profiles/{row.lane}/{row.tool}.{row.profile}.yaml" == rel, rel
+        loaded = profile.load(data["lane"], data["tool"], catalog_profile=data["catalog_profile"])
+        servers = [name for name, spec in loaded.data["inputs"].items() if spec["type"] == "mcp_server_ref"]
+        inputs = dict.fromkeys(servers, "reports")
+        assert run.token_route(loaded, {"lane": data["lane"], "tool": data["tool"]}, inputs) == (row, "reports"), rel
+
+
+def test_every_other_profile_that_names_credential_delivery_stdin_is_refused_by_the_table():
+    from knight import run, toolkey
+
+    table = {f"profiles/{r.lane}/{r.tool}.{r.profile}.yaml" for r in toolkey.PROFILES}
+    others = [(rel, data) for rel, data in _shipped() if rel not in table]
+    assert len(others) >= 15
+    for rel, data in others:
+        # A stand-in of the shipped profile that takes its key on standard input: no row of the table is its own, so the
+        # token route refuses it before any slot is picked, whatever its inputs hold.
+        stand_in = {k: v for k, v in data.items() if k != "broker"}
+        stand_in.update(credential_delivery="stdin", reads_key_once=True)
+        prof = profile.Profile(stand_in)
+        assert prof.credential_delivery == "stdin", rel
+        assert toolkey.row(data["lane"], data["tool"], data.get("catalog_profile")) is None, rel
+        with pytest.raises(profile.ProfileError) as refused:
+            run.token_route(prof, {"lane": data["lane"], "tool": data["tool"]}, {"foreign_server": "reports"})
+        assert str(refused.value) == run.STDIN_OUTSIDE_TABLE, rel
+    # The table's own rows are taken, and each has a shipped file: the audience and the call_token profiles.
+    assert {(r.lane, r.tool, r.profile) for r in toolkey.PROFILES} == {("mcp", "mcp-fuzz", "audience"), ("mcp", "mcp-call", "call_token")}
+    for r in toolkey.PROFILES:
+        assert (ROOT / "profiles" / r.lane / f"{r.tool}.{r.profile}.yaml").is_file(), r
+
+
+# --- Commit 1b.4: a profile may opt in to the egress proxy ----------------------------------------------
+# A profile of the web, identity, ai or mcp lane may name a `proxy` map: the proxy's one mode and the four caps it runs
+# under, each held to egress/serve.py's own. Its templates may then use {proxy.url} and {proxy.trust}, which the harness
+# alone fills: the proxy's loopback address and the path of the call's trust file inside the tool's container. A tool
+# whose traffic goes through the proxy adds no capability, since `SETUID` or `SETGID` would let it become the proxy's
+# user, whose sockets alone its guard lets out. Each test below failed before 1b.4: validate read no `proxy` key, so
+# every refused profile loaded and the two slots were unknown.
+
+PROXY_MAP = {"mode": "terminate", "max_exchanges": 8, "max_log_bytes": 1 << 20, "max_body": 0, "max_reply": 1 << 20}
+PROXY_WORDS = ["--proxy", "{proxy.url}", "--trust", "{proxy.trust}"]
+
+
+def _unproxied(data: dict) -> dict:
+    """A replay profile with its proxy map and the two proxy slots at the end of each template taken away."""
+    data.pop("proxy")
+    for argv in data["argv_by_profile"].values():
+        assert argv[-4:] == PROXY_WORDS
+        del argv[-4:]
+    return data
+
+
+# replay.request opts in to the proxy since 1b.6; these tests start from its file as it was before, with no proxy map.
+REPLAY_DATA = _unproxied(yaml.safe_load((ROOT / "profiles" / "web" / "replay.request.yaml").read_text(encoding="utf-8")))
+
+
+def _proxied(proxy=PROXY_MAP, *, lane: str = "web", slots: bool = False, **extra) -> dict:
+    """replay.request's shipped profile moved to `lane`, with `proxy` as its proxy map when it is not None, the two
+    proxy slots at the end of every template when `slots` is set, and `extra` keys laid over it (None removes one)."""
+    data = json.loads(json.dumps(REPLAY_DATA))
+    data["lane"] = lane
+    if proxy is not None:
+        data["proxy"] = dict(proxy) if isinstance(proxy, dict) else proxy
+    if slots:
+        for argv in data["argv_by_profile"].values():
+            argv += PROXY_WORDS
+    data.update(extra)
+    return {k: v for k, v in data.items() if v is not None}
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_the_opt_in_key_is_refused_on_a_scout_or_osint_profile(lane):
+    with pytest.raises(profile.ProfileError, match=rf"^proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane$"):
+        profile.validate(_proxied(lane=lane), lane, "replay")
+    # The same map loads in each of the four lanes, so the refusal is the lane's alone.
+    for allowed in ("web", "identity", "ai", "mcp"):
+        profile.validate(_proxied(lane=allowed, slots=True), allowed, "replay")
+    assert profile.PROXY_LANES == frozenset({"web", "identity", "ai", "mcp"})
+
+
+def test_a_profile_with_the_opt_in_key_and_an_added_capability_is_refused_at_load():
+    profile.validate(_proxied(capabilities=[]), "web", "replay")
+    for caps in (["CHOWN"], ["SETUID"], ["SETGID"], "SETUID"):
+        with pytest.raises(profile.ProfileError, match=r"^a profile whose tool reaches its target through the egress proxy adds no capability$"):
+            profile.validate(_proxied(capabilities=caps), "web", "replay")
+    # A profile without the key keeps the capability rule it had: replay's own file adds one and loads.
+    profile.validate(_proxied(None, capabilities=["CHOWN"]), "web", "replay")
+
+
+@pytest.mark.parametrize(
+    ("proxy", "extra", "message"),
+    [
+        ("terminate", {}, r"^proxy must be a map of mode, max_exchanges, max_log_bytes, max_body and max_reply$"),
+        ({**PROXY_MAP, "scope": "x"}, {}, r"^proxy must be a map of mode, max_exchanges, max_log_bytes, max_body and max_reply$"),
+        ({k: v for k, v in PROXY_MAP.items() if k != "max_reply"}, {}, r"^proxy must be a map of mode, max_exchanges"),
+        ({**PROXY_MAP, "mode": "tunnel"}, {}, r"^proxy mode 'tunnel' must be terminate$"),
+        ({**PROXY_MAP, "max_exchanges": 0}, {}, r"^proxy max_exchanges 0 must be a whole number from 1 to 64$"),
+        ({**PROXY_MAP, "max_exchanges": 65}, {}, r"^proxy max_exchanges 65 must be a whole number from 1 to 64$"),
+        ({**PROXY_MAP, "max_exchanges": True}, {}, r"^proxy max_exchanges True must be a whole number"),
+        ({**PROXY_MAP, "max_log_bytes": (64 << 20) + 1}, {}, r"^proxy max_log_bytes 67108865 must be a whole number from 1 to 67108864$"),
+        ({**PROXY_MAP, "max_body": -1}, {}, r"^proxy max_body -1 must be a whole number from 0 to 1048576$"),
+        ({**PROXY_MAP, "max_reply": "1024"}, {}, r"^proxy max_reply '1024' must be a whole number from 1 to 16777216$"),
+        # A reply cap past the bound tied to the proxy's 128 MiB (over egress.MAX_REPLY = MEMORY_BYTES // 8, one conservative eighth) is refused before any call.
+        ({**PROXY_MAP, "max_reply": (16 << 20) + 1}, {}, r"^proxy max_reply 16777217 must be a whole number from 1 to 16777216$"),
+        (PROXY_MAP, {"egress_port": None, "inputs": {k: v for k, v in REPLAY_DATA["inputs"].items() if k != "finding"}},
+         r"^a profile that opts in to the egress proxy names its one port under egress_port$"),
+        (PROXY_MAP, {"broker": {"host": "api.example.com"}}, r"^a profile runs a credential broker or the egress proxy beside its tool, not both$"),
+        # A token call never runs behind the egress proxy, since the tool's token would land in
+        # the proxy's sealed log the watch never searches; a profile that names both is refused here, before any call.
+        (PROXY_MAP, {"credential_delivery": "stdin", "reads_key_once": True},
+         r"^a profile takes a token on its standard input or runs behind the egress proxy, not both$"),
+    ],
+    ids=["not-a-map", "a-scope-key", "a-missing-cap", "another-mode", "no-exchanges", "too-many-exchanges", "a-bool",
+         "a-log-past-the-cap", "a-negative-body", "a-cap-as-text", "a-reply-past-the-cap", "no-one-port", "a-broker-beside-it",
+         "a-stdin-credential-beside-it"],
+)
+def test_the_proxy_map_is_fully_checked(proxy, extra, message):
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(_proxied(proxy, **extra), "web", "replay")
+    good = _proxied()
+    profile.validate(good, "web", "replay")
+    assert profile.Profile(good).proxy == PROXY_MAP and profile.Profile(REPLAY_DATA).proxy is None
+
+
+def test_the_proxy_slots_need_the_opt_in_key_and_are_no_slot_every_profile_knows():
+    assert not profile.PROXY_SLOTS & profile.KNOWN_SLOTS
+    assert profile.PROXY_SLOTS == {"proxy.url", "proxy.trust"}
+    for lane in ("web", "scout"):
+        data = _proxied(None, lane=lane, slots=True)
+        with pytest.raises(profile.ProfileError, match=r"^slot \{proxy\.url\} is filled only for a profile with a proxy map, and this profile names none$"):
+            profile.validate(data, lane, "replay")
+    prof = profile.Profile(_proxied(slots=True))
+    filled = prof.argv({"finding": "F-" + "0" * 24, "port": 443, "scheme": "https"}, {"proxy.url": profile.PROXY_URL, "proxy.trust": profile.PROXY_TRUST})
+    assert filled[-4:] == ["--proxy", "http://127.0.0.1:9488", "--trust", "/knight/egress/trust.pem"]
+
+
+def test_the_profiles_proxy_bounds_are_the_proxys():
+    # egress.py imports what this module's callers import, so its port and caps are written again here: one table.
+    from knight import egress
+
+    assert profile.PROXY_URL == f"http://127.0.0.1:{egress.PORT}"
+    assert profile.PROXY_CAPS == {
+        "max_exchanges": (1, egress.MAX_EXCHANGES), "max_log_bytes": (1, egress.MAX_LOG_BYTES),
+        "max_body": (0, egress.MAX_BODY), "max_reply": (1, egress.MAX_REPLY),
+    }
+    assert profile.PROXY_MODES == ("terminate",)
+    assert profile.PROXY_TRUST == container.TRUST_TARGET

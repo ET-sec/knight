@@ -209,6 +209,9 @@ AI_LIVE_TESTS = {
     "live/test_witness_live.py::test_a_marker_sent_to_the_sink_is_seen_and_named",
     "live/test_m5_exit.py::test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths",
     "live/test_m5_exit.py::test_a_marker_posted_to_the_lab_sink_is_logged_there_and_named_by_the_witness",
+    "live/test_m5_exit.py::test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
+    "live/test_m5_exit.py::test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
+    "live/test_m5_exit.py::test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
 }
 
 
@@ -292,6 +295,102 @@ def test_ai_profile_removes_the_ai_services_when_the_body_fails_and_when_the_lab
     monkeypatch.setattr(lab, "up", up)
     monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
     with pytest.raises(AssertionError, match="no such service"), livelab.ai_profile():
+        pass
+
+
+# --- the mcp profile removes its own services -----------------------
+# main's pinned down line leaves mcp out as it leaves ai out, so a live test that starts the mcp profile removes its
+# services itself, through livelab.mcp_profile, by the ai profile's rules above. Each test below failed before
+# livelab.mcp_profile existed: there was no helper to find.
+# The calls that may name the mcp profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
+MCP_STARTERS = {
+    "livelab.py::mcp_profile",
+    "test_lab.py::test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_and_status",
+}
+# Every live test that needs the mcp profile's services. Each takes its module's mcp_lab fixture. Live W3 joined with
+# M5-key-route K3, and live reach with K4.
+MCP_LIVE_TESTS = {
+    "live/test_m5_exit.py::test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
+    "live/test_m5_exit.py::test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
+    "live/test_m5_exit.py::test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
+}
+
+
+def _starts_mcp(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the mcp profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "mcp" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_mcp_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_mcp(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        if any(_starts_mcp(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    # livelab's own call is in the list, so the scan is seen to find a call it should.
+    assert found == MCP_STARTERS
+
+
+def test_every_live_test_that_needs_the_mcp_profile_takes_an_mcp_lab_that_removes_it():
+    taking, fixtures = set(), {}
+    for path, node, tree in _live_functions():
+        rel = path.relative_to(TESTS).as_posix()
+        if "mcp_lab" in {a.arg for a in node.args.args}:
+            taking.add(f"{rel}::{node.name}")
+            (fixture,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "mcp_lab"]
+            fixtures[rel] = fixture
+    assert taking == MCP_LIVE_TESTS
+    for rel, fixture in fixtures.items():
+        assert any("fixture" in ast.unparse(d) for d in fixture.decorator_list), rel
+        assert any(isinstance(n, ast.Call) and ast.unparse(n.func) == "livelab.mcp_profile" for n in ast.walk(fixture)), rel
+
+
+def test_mcp_profile_removes_the_mcp_services_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    # Docker is stood in through livelab.docker and lab.up, so nothing reaches a daemon; the order of the services is
+    # the compose file's.
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    assert livelab.mcp_services() == ["ledgerline", "reports-server", "ledgerapi"]
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.MCP,
+               "rm", "--stop", "--force", "ledgerline", "reports-server", "ledgerapi")
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.mcp_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "mcp": True}), removed], profiles
+    asked.clear()
+    with livelab.mcp_profile():
+        pass
+    assert asked == [("up", {"mcp": True}), removed]
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.mcp_profile():
+        pass
+    assert asked == [("up", {"mcp": True}), removed]
+    # A removal that fails fails the test, since it would leave the services past the job's teardown.
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="the mcp services were not removed: no such service"), livelab.mcp_profile():
         pass
 
 

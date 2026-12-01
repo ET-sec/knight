@@ -54,11 +54,24 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   (`output_cap` below gives it in bytes), so the cap a call runs under is
   the cap its hash records;
 - `capabilities`: the ones the profile adds;
+- `holder_image`: the OOM-FC holder's image,
+  `build:holder@<hash of every file in the folder>`, read as the egress
+  guard's is. Every call binds it, though the holder runs only beside a
+  call that carries an id and attempt (container.py `_run`), to count the
+  call's parent cgroup, so an edit to the holder program moves every
+  call's hash;
 - `broker`: only for a profile that names a broker map (profile.py),
   the broker's image, `build:broker@<hash of every file in the folder>`,
   and the map itself, so an edit to the broker program or to what it may
   forward moves the hash of every call run through it. A profile with no
-  map has no such member, so its hash is the one it had before.
+  map has no such member, so its hash is the one it had before;
+- `egress_proxy`: only for a profile that opts in to the egress proxy
+  with a `proxy` map (profile.py), the proxy's mode, its
+  image, `build:egress@<hash of every file in the folder>`, and the four
+  caps it runs under, so a call approved without the proxy is not covered
+  with it, and an edit to the proxy program or to a cap moves the hash. A
+  profile with no map has no such member, so its hash is the one it had
+  before.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
 to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
@@ -95,6 +108,8 @@ MIB = 1024 * 1024
 GUARD_FOLDER = "guard"
 # The credential broker's build folder (tools.HARNESS_IMAGES), bound for a profile with a broker map.
 BROKER_FOLDER = "broker"
+# The egress proxy's build folder (tools.HARNESS_IMAGES), bound for a profile with a proxy map.
+EGRESS_FOLDER = "egress"
 # The profile whose list scan looks a lab name up for a profile with no resolve step of its own (run.resolver).
 RESOLVER = ("scout", "nmap")
 
@@ -153,7 +168,13 @@ def members(
         port = prof.egress_port(inputs)
         image = _image(prof, root)
         guard_image = _build_ref(GUARD_FOLDER, root)
+        holder_image = _build_ref(container.HOLDER_FOLDER, root)
         brokered = None if prof.broker is None else {"image": _build_ref(BROKER_FOLDER, root), "map": prof.broker}
+        proxied = None if prof.proxy is None else {
+            "mode": prof.proxy["mode"],
+            "image": _build_ref(EGRESS_FOLDER, root),
+            "limits": {key: prof.proxy[key] for key in profile.PROXY_CAPS},
+        }
         if "resolve_argv" in prof.data:
             lookup = None
         else:
@@ -185,6 +206,7 @@ def members(
         "catalog": catalog,
         "image": image,
         "guard_image": guard_image,
+        "holder_image": holder_image,
         "resolver": lookup,
         "isolation": str(prof.data.get("isolation", ISOLATION)),
         "network_mode": {"kind": NETWORK_MODE, "port": port},
@@ -199,6 +221,8 @@ def members(
     }
     if brokered is not None:
         bound["broker"] = brokered
+    if proxied is not None:
+        bound["egress_proxy"] = proxied
     return bound
 
 

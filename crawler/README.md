@@ -20,7 +20,7 @@ browser binaries are installed.
 |------|--------|
 | Scrapling (fetcher and spider) | Third party: [D4Vinci/Scrapling](https://github.com/D4Vinci/Scrapling), BSD-3-Clause, version and hashes pinned in `requirements.txt` |
 | `crawl.py` | In house: the same-host crawl, the JSON Lines output and the limits |
-| Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile` |
+| Base image | `python:3.15-slim-trixie`, pinned by digest in `Dockerfile` |
 
 A crawl that reaches nothing fails. The crawl reached its target when at
 least one seed (`/robots.txt`, `/sitemap.xml`, `/.well-known/security.txt`

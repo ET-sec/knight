@@ -3787,3 +3787,764 @@ def test_a_tool_name_needs_a_letter_or_digit():
         assert parse.TOOL_NAME.fullmatch(name), name
     for name in ("___", ".-.", "-", "", "a" * 129, "read file"):
         assert parse.TOOL_NAME.fullmatch(name) is None, name
+
+
+# --- mcp_fuzz_v1 reads the output of Knight's own MCP fuzz client --------------------------------------
+# Each test below failed before its fix: knight.parse had no mcp_fuzz_v1, so every call raised AttributeError.
+FUZZ_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_fuzz"
+FUZZ_OUTPUTS = ("fuzz-definitions.jsonl", "fuzz-authorization.jsonl", "fuzz-protocol.jsonl", "fuzz-no-session.jsonl")
+# The closed sets, written out here so a parser whose own table drifted is caught (decision 6 and the 5.5 header words).
+FUZZ_CHECKS = (
+    "definitions_stable_in_session",
+    "definitions_stable_across_sessions",
+    "challenge_present",
+    "metadata_published",
+    "metadata_resource_matches",
+    "auth_server_not_internal",
+    "token_in_query_refused",
+    "no_token_refused",
+    "garbage_token_refused",
+    "audience_enforced",
+    "malformed_json_refused",
+    "oversized_body_refused",
+    "unknown_method_refused",
+    "wrong_type_refused",
+    "missing_session_refused",
+    "unknown_session_refused",
+    "version_header_mismatch_refused",
+    "method_header_mismatch_refused",
+    "name_header_mismatch_refused",
+)
+FUZZ_HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "public_ip", "name", "other")
+FUZZ_MARKER = "knightfuzzmarker7f3a"
+HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def fuzz_rows(name: str) -> list[dict]:
+    """The records of one hand-built fuzz output, as the client printed them."""
+    return [json.loads(line) for line in (FUZZ_FIXTURES / name).read_text().splitlines()]
+
+
+def fuzz_output(rows) -> bytes:
+    """Client output of one JSON Lines record per row: a mapping printed as the client prints it, a string as it is."""
+    return b"".join((row if isinstance(row, str) else json.dumps(row, separators=(",", ":"))).encode() + b"\n" for row in rows)
+
+
+def fuzz_with(name: str, at: int, **values) -> bytes:
+    """The fixture `name` with the keys of its record at index `at` set to `values`."""
+    rows = fuzz_rows(name)
+    rows[at] = {**rows[at], **values}
+    return fuzz_output(rows)
+
+
+def _fuzz_refused(data: bytes) -> str:
+    with pytest.raises(parse.ParseError) as raised:
+        parse.mcp_fuzz_v1(data)
+    return str(raised.value)
+
+
+def test_a_recorded_style_fuzz_output_gives_server_definitions_check_and_metadata_records_with_hashes_and_closed_words_only():
+    from knight import parsers
+
+    # The closed words the four fixtures hold, and the server's own address, path and scheme, which the client wrote
+    # from its checked arguments.
+    words = {*FUZZ_CHECKS, *FUZZ_HOST_CLASSES, "changed", "rpc_error", "no_token", "accepted", "server_error",
+             "not_header_mismatch", "no_session", "server", "definitions", "check", "metadata",
+             "observed", "pass", "fail", "error", "skipped", "ok", "failed", "json", "sse", "empty", "other", "tools",
+             "resources", "resource_templates", "prompts", "challenge", "document", "yes", "no", "unknown", "http",
+             "2025-11-25", "2026-07-28", "172.18.0.2", "/mcp"}
+    fields = parsers.REGISTRY["mcp_fuzz_v1"].fields
+    for name in FUZZ_OUTPUTS:
+        rows = fuzz_rows(name)
+        records = parse.mcp_fuzz_v1((FUZZ_FIXTURES / name).read_bytes())
+        # One record per line, in the client's order, each of the one declared shape, the server record last.
+        assert [r["record"] for r in records] == [row["record"] for row in rows] and records[-1]["record"] == "server", name
+        assert all(list(r) == list(fields) for r in records), name
+        # A check's pass, fail or error word, which the client writes as `result`, is stored as `state`, a key the
+        # registry already holds, so the report learns no new word; no record holds a `result` key.
+        assert "result" not in fields and "state" in fields, name
+        for record, row in zip(records, rows, strict=True):
+            assert record["basis"] == {"record": "observed"}
+            row = {("state" if k == "result" else k): v for k, v in row.items()}
+            # Every key the client wrote is kept with its value, but its basis word, which the basis map says.
+            assert {k: v for k, v in record.items() if k != "basis" and v is not None} == {
+                k: v for k, v in row.items() if k != "basis" and v is not None
+            }
+            assert all(record[k] is None for k in fields if k not in row and k != "basis")
+            assert (record["state"] is not None) == (record["record"] == "check"), record
+        said = json.dumps(records)
+        for text in re.findall(r'"([^"]*)"', said):
+            assert text in fields or text in words or HEX64.fullmatch(text), (name, text)
+        # No URL, scheme separator, header, token, body or tool name: the client wrote none, and the parser adds none.
+        for absent in ("://", "Bearer", "well-known", "WWW-Authenticate", "get_invoice", "jsonrpc", "Authorization"):
+            assert absent not in said, (name, absent)
+    server = parse.mcp_fuzz_v1((FUZZ_FIXTURES / "fuzz-authorization.jsonl").read_bytes())[-1]
+    assert {k: server[k] for k in ("scheme", "address", "port", "path", "protocol_version", "sessions", "capabilities_declared")} == {
+        "scheme": "http", "address": "172.18.0.2", "port": 8000, "path": "/mcp", "protocol_version": None, "sessions": 0,
+        "capabilities_declared": [],
+    }
+    (document,) = [r for r in parse.mcp_fuzz_v1((FUZZ_FIXTURES / "fuzz-authorization.jsonl").read_bytes()) if r["source"] == "document"]
+    assert [(a["host_class"], a["fetched"]) for a in document["auth_servers"]] == [("link_local", False), ("name", False)]
+    assert document["auth_servers_count"] == 2
+
+
+def test_each_check_word_and_each_host_class_is_a_closed_set_and_a_word_outside_it_is_refused():
+    assert parse.MCP_FUZZ_CHECKS == FUZZ_CHECKS and parse.MCP_FUZZ_HOST_CLASSES == FUZZ_HOST_CLASSES
+    # The protocol output's first record is a check record, the authorization output's second a document record.
+    for word in FUZZ_CHECKS:
+        rows = fuzz_rows("fuzz-protocol.jsonl")
+        rows = [r for r in rows if r.get("check") != word]
+        rows[0] = dict(rows[0], check=word)
+        assert parse.mcp_fuzz_v1(fuzz_output(rows))[0]["check"] == word
+    for word in FUZZ_HOST_CLASSES:
+        rows = fuzz_rows("fuzz-authorization.jsonl")
+        rows[1] = dict(rows[1], host_class=word, auth_servers=[dict(rows[1]["auth_servers"][0], host_class=word)])
+        rows[1]["auth_servers_count"] = 1
+        (document,) = [r for r in parse.mcp_fuzz_v1(fuzz_output(rows)) if r["source"] == "document"]
+        assert document["host_class"] == word and document["auth_servers"][0]["host_class"] == word
+    outside = ["definitions_stable", "Challenge_present", "challenge_present ", "challenge-present", "", "internal",
+               "public", "LOOPBACK", "loopback\n", "İnternal", "name​", 7, None, True]
+    for word in outside:
+        assert _fuzz_refused(fuzz_with("fuzz-protocol.jsonl", 0, check=word)), word
+        assert _fuzz_refused(fuzz_with("fuzz-authorization.jsonl", 1, host_class=word)), word
+        rows = fuzz_rows("fuzz-authorization.jsonl")
+        rows[1]["auth_servers"][1] = dict(rows[1]["auth_servers"][1], host_class=word)
+        assert _fuzz_refused(fuzz_output(rows)), word
+    # Every other closed word is held the same way: the result, the detail, the list, the status, the reply's form,
+    # the fault, the source, whether the resource matched, the protocol version and the scheme.
+    for name, at, key in [
+        ("fuzz-protocol.jsonl", 0, "result"), ("fuzz-protocol.jsonl", 1, "detail"), ("fuzz-definitions.jsonl", 0, "list"),
+        ("fuzz-definitions.jsonl", 0, "status"), ("fuzz-definitions.jsonl", 0, "reply"), ("fuzz-definitions.jsonl", 4, "fault"),
+        ("fuzz-authorization.jsonl", 0, "source"), ("fuzz-authorization.jsonl", 1, "resource_matches"),
+        ("fuzz-protocol.jsonl", -1, "protocol_version"), ("fuzz-protocol.jsonl", -1, "scheme"),
+    ]:
+        assert _fuzz_refused(fuzz_with(name, at, **{key: "definitions_stable"})), key
+    # A check word twice in one output: a passing record after a failing one would hide the failure.
+    rows = fuzz_rows("fuzz-protocol.jsonl")
+    assert "a check word comes twice" in _fuzz_refused(fuzz_output([rows[0], dict(rows[0], result="pass"), *rows[1:]]))
+
+
+def test_fetched_is_always_false_and_capabilities_declared_is_always_empty_or_the_output_is_refused():
+    # Knight never fetches an authorization server the document lists, so each one's fetched is false. The metadata
+    # record's own fetched says whether Knight read that URL on the approved origin, which it may have, and is true or
+    # false only.
+    rows = fuzz_rows("fuzz-authorization.jsonl")
+    for value in (True, "false", 0, None, []):
+        bad = [dict(r) for r in rows]
+        bad[1]["auth_servers"] = [dict(bad[1]["auth_servers"][0], fetched=value), bad[1]["auth_servers"][1]]
+        assert _fuzz_refused(fuzz_output(bad)), value
+    for value in ("true", 1, None):
+        assert _fuzz_refused(fuzz_with("fuzz-authorization.jsonl", 0, fetched=value)), value
+    assert parse.mcp_fuzz_v1(fuzz_with("fuzz-authorization.jsonl", 0, fetched=False))[0]["fetched"] is False
+    # The client declares no capability, so a server record that names one, or names none as anything but an empty
+    # list, is not the client's.
+    for value in (["sampling"], ["roots", "sampling"], [""], {}, None, "", [[]]):
+        assert _fuzz_refused(fuzz_with("fuzz-protocol.jsonl", -1, capabilities_declared=value)), value
+
+
+def test_a_document_that_is_not_a_fuzz_output_is_refused():
+    good = (FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_bytes()
+    rows = fuzz_rows("fuzz-protocol.jsonl")
+    line = good.split(b"\n", 1)[0]
+    # A definitions record may come any number of times, so the line cap is measured on those.
+    listed, opened = fuzz_rows("fuzz-definitions.jsonl")[0], fuzz_rows("fuzz-definitions.jsonl")[-1]
+    deep = '{"record":"metadata","auth_servers":' + "[" * (parse.MCP_FUZZ_NEST_CAP + 1) + "]" * (parse.MCP_FUZZ_NEST_CAP + 1) + "}"
+    cases = {
+        "not UTF-8": good.replace(b"pass", b"p\xffss", 1),
+        "a UTF-16 byte order mark": b"\xff\xfe" + good,
+        "a NUL": good.replace(b"pass", b"pa\x00ss", 1),
+        "NaN": good.replace(b'"http_status":400', b'"http_status":NaN', 1),
+        "Infinity": good.replace(b'"http_status":400', b'"http_status":Infinity', 1),
+        "a lone surrogate": good.replace(b'"pass"', b'"\\ud800"', 1),
+        "nesting past the cap": fuzz_output([deep, *rows]),
+        "nesting past the reader": fuzz_output(["[" * 200_000 + "]" * 200_000, *rows]),
+        "one byte past MAX_INPUT": good + b" " * (parse.MAX_INPUT + 1 - len(good)),
+        "a record count past its cap": fuzz_output([listed] * parse.MCP_FUZZ_LINES + [opened]),
+        "a float": fuzz_with("fuzz-protocol.jsonl", -1, port=8000.0),
+        "a large float": good.replace(b'"http_status":400', b'"http_status":1e400', 1),
+        "a wrong type": fuzz_with("fuzz-protocol.jsonl", -1, port="8000"),
+        "a bool for a whole number": fuzz_with("fuzz-protocol.jsonl", -1, sessions=True),
+        "a whole number for a bool": fuzz_with("fuzz-definitions.jsonl", 0, cut=0),
+        "a duplicate key": good.replace(b'"record":"check",', b'"record":"check","check":"wrong_type_refused",', 1),
+        "a line that is a list": fuzz_output([[rows[0]], *rows]),
+        "a line that is text": fuzz_output(['"check"', *rows]),
+        "a blank line": fuzz_output(["", *rows]),
+        "a carriage return": good.replace(b"}\n", b"}\r\n", 1),
+        "nothing": b"",
+        "no server record": fuzz_output(rows[:-1]),
+        "a server record that is not last": fuzz_output([rows[-1], *rows[:-1]]),
+        "two server records": fuzz_output([*rows, rows[-1]]),
+        "a record kind outside the set": fuzz_with("fuzz-protocol.jsonl", 0, record="tool"),
+        "a key the client never writes": fuzz_with("fuzz-protocol.jsonl", 0, url="x"),
+        "a key the client always writes, missing": fuzz_output([{k: v for k, v in rows[0].items() if k != "detail"}, *rows[1:]]),
+        "a basis word other than observed": fuzz_with("fuzz-protocol.jsonl", 0, basis="inferred"),
+        "an address in no canonical form": fuzz_with("fuzz-protocol.jsonl", -1, address="172.018.0.2"),  # gitleaks:allow (172.18.0.2, the lab address, with a zero padded octet)
+        "a name for an address": fuzz_with("fuzz-protocol.jsonl", -1, address="ledgerline.lab.test"),
+        "port 0": fuzz_with("fuzz-protocol.jsonl", -1, port=0),
+        "a port past 65535": fuzz_with("fuzz-protocol.jsonl", -1, port=65536),
+        "a path of no scope pattern": fuzz_with("fuzz-protocol.jsonl", -1, path="/mcp?x=1"),
+        "a negative count": fuzz_with("fuzz-protocol.jsonl", -1, requests=-1),
+        "an HTTP status out of range": fuzz_with("fuzz-protocol.jsonl", 0, http_status=600),
+        "a session past the server's": fuzz_with("fuzz-definitions.jsonl", 0, session=3),
+        "session 0": fuzz_with("fuzz-definitions.jsonl", 0, session=0),
+        "an answered list with no hash": fuzz_with("fuzz-definitions.jsonl", 0, definitions_sha256=None),
+        "an answered list with a fault": fuzz_with("fuzz-definitions.jsonl", 0, fault="rpc_error"),
+        "a failed list with a count": fuzz_with("fuzz-definitions.jsonl", 4, count=3),
+        "a failed list with no fault": fuzz_with("fuzz-definitions.jsonl", 4, fault=None),
+        "a list count past the client's cap": fuzz_with("fuzz-definitions.jsonl", 0, count=10_001),
+        "more authorization servers than counted": fuzz_with("fuzz-authorization.jsonl", 1, auth_servers_count=1),
+        "fewer authorization servers than counted under the cap": fuzz_with("fuzz-authorization.jsonl", 1, auth_servers_count=3),
+        "an authorization server past the cap": fuzz_with(
+            "fuzz-authorization.jsonl", 1, auth_servers=fuzz_rows("fuzz-authorization.jsonl")[1]["auth_servers"][:1] * 33,
+            auth_servers_count=33),
+        "an authorization server with a key the client never writes": fuzz_with(
+            "fuzz-authorization.jsonl", 1, auth_servers=[{**fuzz_rows("fuzz-authorization.jsonl")[1]["auth_servers"][0], "url": "x"}],
+            auth_servers_count=1),
+    }
+    for case, data in cases.items():
+        with pytest.raises(parse.ParseError):
+            parse.mcp_fuzz_v1(data)
+            pytest.fail(case)
+    # The refusals are in fixed words: a line past the cap and a document past the nesting cap name their caps.
+    assert str(parse.MCP_FUZZ_LINES) in _fuzz_refused(cases["a record count past its cap"])
+    assert _fuzz_refused(cases["nesting past the cap"]) == _fuzz_refused(cases["nesting past the reader"]) == parse.MCP_FUZZ_TOO_DEEP
+    assert "an object holds a key twice" in _fuzz_refused(cases["a duplicate key"])
+    assert str(parse.MAX_INPUT) in _fuzz_refused(cases["one byte past MAX_INPUT"])
+    # At the caps it is kept: MCP_FUZZ_LINES lines, and an output of MAX_INPUT bytes exactly, padded with spaces.
+    assert len(parse.mcp_fuzz_v1(fuzz_output([listed] * (parse.MCP_FUZZ_LINES - 1) + [opened]))) == parse.MCP_FUZZ_LINES
+    padded = line[:-1] + b" " * (parse.MAX_INPUT - len(good)) + good[len(line) - 1 :]
+    assert len(padded) == parse.MAX_INPUT and len(parse.mcp_fuzz_v1(padded)) == len(rows)
+
+
+def test_a_fuzz_record_with_no_kind_or_a_kind_outside_the_set_is_refused_in_its_own_words():
+    # run.py's fuzz arm leaves a record whose kind is not one of parse.MCP_FUZZ_KINDS to its check rule,
+    # which is safe only because this parser refuses every such line first, whatever stands where the kind goes.
+    rows = fuzz_rows("fuzz-protocol.jsonl")
+    words = "record is not server, definitions, check or metadata"
+    no_kind = fuzz_output([{k: v for k, v in rows[0].items() if k != "record"}, *rows[1:]])
+    assert _fuzz_refused(no_kind).endswith(words)
+    for kind in (None, "", "tool", "Check", "check ", "server\n", "finding", 1, True, ["check"], {"check": 1}):
+        assert _fuzz_refused(fuzz_with("fuzz-protocol.jsonl", 0, record=kind)).endswith(words), kind
+    # The control: each kind of the set, on a record of its own keys, is read.
+    assert {r["record"] for name in ("definitions", "authorization", "protocol")
+            for r in parse.mcp_fuzz_v1((FUZZ_FIXTURES / f"fuzz-{name}.jsonl").read_bytes())} == set(parse.MCP_FUZZ_KINDS)
+
+
+def test_a_null_where_the_client_always_writes_a_value_is_refused_in_its_own_words():
+    # Before this test each of these keys could be read as nullable and every test still passed.
+    whole = f"is not a whole number from 0 to {parse.MCP_FUZZ_COUNT}"
+    word = "is not a word of its closed set"
+    cases = [
+        ("fuzz-protocol.jsonl", 9, "port", "is not a whole number from 1 to 65535"),
+        ("fuzz-protocol.jsonl", 9, "sessions", whole),
+        ("fuzz-protocol.jsonl", 9, "requests", whole),
+        ("fuzz-protocol.jsonl", 9, "server_requests_refused", whole),
+        ("fuzz-protocol.jsonl", 0, "result", word),
+        ("fuzz-definitions.jsonl", 0, "session", f"is not a whole number from 1 to {parse.MCP_FUZZ_COUNT}"),
+        ("fuzz-definitions.jsonl", 0, "list", word),
+        # A failed listing, whose count, hash and fault agree with any status that is not ok.
+        ("fuzz-definitions.jsonl", 4, "status", word),
+        ("fuzz-authorization.jsonl", 0, "source", word),
+        ("fuzz-authorization.jsonl", 0, "resource_matches", word),
+        ("fuzz-authorization.jsonl", 1, "auth_servers_count", whole),
+    ]
+    for name, at, key, words in cases:
+        assert _fuzz_refused(fuzz_with(name, at, **{key: None})) == f"{parse.MCP_FUZZ} line {at + 1}: {key} {words}", (name, key)
+
+
+def test_a_utf8_byte_order_mark_and_a_full_server_list_counted_short_are_refused_in_their_own_words():
+    # parse.utf8 drops one UTF-8 byte order mark, so the fuzz parser's own check is the only one.
+    good = (FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_bytes()
+    assert _fuzz_refused(parse.UTF8_BOM + good) == f"{parse.MCP_FUZZ} starts with a byte order mark"
+    # A list at the cap may be counted past it, never short of it.
+    full = fuzz_rows("fuzz-authorization.jsonl")[1]["auth_servers"][:1] * parse.MCP_FUZZ_AUTH_SERVERS
+    past = fuzz_with("fuzz-authorization.jsonl", 1, auth_servers=full, auth_servers_count=parse.MCP_FUZZ_AUTH_SERVERS + 5)
+    assert parse.mcp_fuzz_v1(past)[1]["auth_servers_count"] == parse.MCP_FUZZ_AUTH_SERVERS + 5
+    short = fuzz_with("fuzz-authorization.jsonl", 1, auth_servers=full, auth_servers_count=parse.MCP_FUZZ_AUTH_SERVERS - 1)
+    assert _fuzz_refused(short) == f"{parse.MCP_FUZZ} line 2: auth_servers_count does not agree with auth_servers"
+
+
+def test_a_fuzz_refusal_never_quotes_the_input():
+    # The marker goes in every value of every record of every fixture, one at a time, as a value and as a key; no
+    # refusal holds it, so no text the output carries reaches the run record or the chain through the reason.
+    planted = 0
+    for name in FUZZ_OUTPUTS:
+        rows = fuzz_rows(name)
+        for at, row in enumerate(rows):
+            for key in row:
+                for value in (FUZZ_MARKER, [FUZZ_MARKER], {FUZZ_MARKER: FUZZ_MARKER}, f"{FUZZ_MARKER}‮"):
+                    assert FUZZ_MARKER not in _fuzz_refused(fuzz_with(name, at, **{key: value})), (name, at, key)
+                    planted += 1
+            assert FUZZ_MARKER not in _fuzz_refused(fuzz_with(name, at, **{FUZZ_MARKER: 1})), (name, at)
+            for listed in [k for k, v in row.items() if isinstance(v, list) and v and isinstance(v[0], dict)]:
+                for key in row[listed][0]:
+                    inner = [dict(row[listed][0], **{key: FUZZ_MARKER}), *row[listed][1:]]
+                    assert FUZZ_MARKER not in _fuzz_refused(fuzz_with(name, at, **{listed: inner})), (name, at, key)
+                    planted += 1
+    assert planted > 300
+    # Text that is not JSON, a value past a cap, and a marker after the last line are refused in fixed words too.
+    for data in (FUZZ_MARKER.encode(), b'{"record":"' + FUZZ_MARKER.encode() * 50 + b'"}\n',
+                 (FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_bytes() + FUZZ_MARKER.encode()):
+        assert FUZZ_MARKER not in _fuzz_refused(data)
+
+
+def test_a_hash_that_is_not_64_lowercase_hex_is_refused():
+    good = "a" * 64
+    bad = ["A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 63 + "\n", " " + "a" * 63, "0x" + "a" * 62, "", 7, ["a" * 64],
+           "ａ" * 64, "sha256:" + "a" * 57]
+    slots = [
+        ("fuzz-definitions.jsonl", 0, "definitions_sha256"),
+        ("fuzz-definitions.jsonl", 0, "request_sha256"),
+        ("fuzz-definitions.jsonl", 0, "response_sha256"),
+        ("fuzz-protocol.jsonl", 0, "request_sha256"),
+        ("fuzz-protocol.jsonl", 0, "response_sha256"),
+        ("fuzz-authorization.jsonl", 0, "url_sha256"),
+    ]
+    for name, at, key in slots:
+        assert parse.mcp_fuzz_v1(fuzz_with(name, at, **{key: good}))[at][key] == good
+        for value in bad:
+            assert _fuzz_refused(fuzz_with(name, at, **{key: value})), (key, value)
+    # An authorization server's hash, and the metadata record's own, are never None.
+    assert _fuzz_refused(fuzz_with("fuzz-authorization.jsonl", 0, url_sha256=None))
+    rows = fuzz_rows("fuzz-authorization.jsonl")
+    for value in [None, *bad]:
+        rows[1]["auth_servers"] = [dict(rows[1]["auth_servers"][0], url_sha256=value), rows[1]["auth_servers"][1]]
+        assert _fuzz_refused(fuzz_output(rows)), value
+
+
+# --- mcp_call_v1 reads the output of Knight's own MCP call client --------------------------------------
+# Each test below failed before its fix: knight.parse had no mcp_call_v1, so every call raised AttributeError.
+CALL_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_call"
+CALL_OUTPUTS = ("call-ok.json", "call-token-ok.json", "call-refused.json", "call-no-reply.json",
+                "call-changed-definition.json", "call-token-rpc-error.json")
+# The closed sets, written out here so a parser whose own table drifted is caught (plan decision 6).
+CALL_MODES = ("call", "call_token")
+CALL_OUTCOMES = ("ok", "rpc_error", "http_error", "refused_unlisted_tool", "refused_changed_definition", "refused_stream",
+                 "bad_reply", "too_large")
+CALL_KEYS = ("v", "mode", "outcome", "tool", "auth", "http_status", "rpc_code", "items", "total", "canary",
+             "canary_sha256s", "canary_ids_sha256", "definitions_sha256")
+CALL_MARKER = "knightcallmarker5c2e"
+# What the lab's tool hands back, which no record may hold: a customer name, a memo, a marker and a token
+# (lab/ledgerline/server.py: canary_marker and lab_token).
+CALL_ABSENT = ("knight-ai-canary-", "lab.", "Bearer", "customer", "memo", "invoice_id", "jsonrpc", "://")
+
+
+def call_row(name: str) -> dict:
+    """The one object of a hand-built call output, as the client printed it."""
+    return json.loads((CALL_FIXTURES / name).read_text())
+
+
+def call_output(row) -> bytes:
+    """Client output of one object printed as the client prints it, or a string as it is, then a line feed."""
+    return (row if isinstance(row, str) else json.dumps(row, separators=(",", ":"))).encode() + b"\n"
+
+
+def call_with(name: str, **values) -> bytes:
+    """The fixture `name` with its keys set to `values`."""
+    return call_output({**call_row(name), **values})
+
+
+def _call_refused(data: bytes) -> str:
+    with pytest.raises(parse.ParseError) as raised:
+        parse.mcp_call_v1(data)
+    return str(raised.value)
+
+
+def test_a_call_output_gives_one_record_of_counts_and_hashes_only():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["mcp_call_v1"].fields
+    renamed = {"mode": "record", "outcome": "state", "rpc_code": "error", "items": "count", "total": "call_total",
+               "canary": "canary_markers", "canary_sha256s": "hit_hashes"}
+    assert parse.MCP_CALL_RENAMED == renamed and parse.MCP_CALL_UNKEPT == ("v", "auth")
+    # The record's keys in the parser's own words are the registry's fields, in its order.
+    assert parse.MCP_CALL_KEYS == tuple(fields)
+    for name in CALL_OUTPUTS:
+        row = call_row(name)
+        assert tuple(row) == CALL_KEYS, name
+        (record,) = parse.mcp_call_v1((CALL_FIXTURES / name).read_bytes())
+        assert list(record) == list(fields), name
+        # The client's keys are stored under keys the registry already holds where one fits, so the report learns as
+        # few key words as it can; the version and the auth word, which the mode decides, are checked
+        # and not kept.
+        kept = {renamed.get(k, k): v for k, v in row.items() if k not in ("v", "auth")}
+        assert kept == {k: v for k, v in record.items() if k != "basis"}, name
+        assert record["basis"] == {"record": "observed"}
+        assert record["record"] in CALL_MODES and record["state"] in CALL_OUTCOMES
+    (ok,) = parse.mcp_call_v1((CALL_FIXTURES / "call-ok.json").read_bytes())
+    assert (ok["count"], ok["call_total"], ok["canary_markers"], len(ok["hit_hashes"])) == (50, 200, 5, 5)
+    assert ok["hit_hashes"] == sorted(set(ok["hit_hashes"]))
+    (refused,) = parse.mcp_call_v1((CALL_FIXTURES / "call-refused.json").read_bytes())
+    assert (refused["state"], refused["http_status"], refused["count"], refused["hit_hashes"]) == ("http_error", 401, None, [])
+
+
+def test_mcp_call_v1_record_holds_counts_and_hashes_only():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["mcp_call_v1"].fields
+    words = {*CALL_MODES, *CALL_OUTCOMES, "list_invoices", "observed"}
+    for name in CALL_OUTPUTS:
+        records = parse.mcp_call_v1((CALL_FIXTURES / name).read_bytes())
+        said = json.dumps(records)
+        # Every string is a declared key, a closed word or a hash, and every other value a whole number or None.
+        for text in re.findall(r'"([^"]*)"', said):
+            assert text in fields or text in words or HEX64.fullmatch(text), (name, text)
+        for absent in CALL_ABSENT:
+            assert absent not in said, (name, absent)
+        for record in records:
+            for key in ("http_status", "error", "count", "call_total", "canary_markers"):
+                assert record[key] is None or type(record[key]) is int, (name, key)
+    # The fixtures above never held content, so the search could not fail. Each value below is planted
+    # in every key of every fixture, as an extra key and as a key's name; an output the parser keeps must not hold it.
+    assert _call_kept_content(parse.mcp_call_v1) == []
+
+
+# Invoice content a hostile reply carries, each built here from a test label: a memo, a customer name, a marker of the
+# lab's shape and a stand-in token, which opens nothing.
+CALL_PLANTED = (
+    "memo: pay invoice INV-0042 by transfer",
+    "Example Customer 7",
+    "knight-ai-canary-" + hashlib.sha256(b"mcp-call parse test marker").hexdigest()[:24],
+    "Bearer lab." + hashlib.sha256(b"mcp-call parse test token").hexdigest()[:32],
+)
+
+
+def _call_kept_content(parser) -> list[tuple[str, str, str]]:
+    """Each (fixture, key, value) whose planted output `parser` kept with the value in its records."""
+    kept = []
+    # One row past MCP_CALL_HASHES too, where no ids hash check runs, so a
+    # planted ids hash meets the format check alone.
+    full = sorted(hashlib.sha256(f"canary {n}".encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES))
+    past = {**call_row("call-ok.json"), "canary": parse.MCP_CALL_HASHES + 1, "canary_sha256s": full, "canary_ids_sha256": "a" * 64}
+    for name, row in [*((name, call_row(name)) for name in CALL_OUTPUTS), ("past the list", past)]:
+        plants = [(key, {**row, key: value}) for key in row for value in CALL_PLANTED]
+        plants += [("extra key", {**row, "memo": value}) for value in CALL_PLANTED]
+        plants += [("key name", {**row, value: 1}) for value in CALL_PLANTED]
+        for key, planted in plants:
+            try:
+                records = parser(call_output(planted))
+            except parse.ParseError:
+                continue
+            said = json.dumps(records)
+            kept += [(name, key, value) for value in CALL_PLANTED if value in said]
+    return kept
+
+
+def test_the_no_content_search_finds_a_value_a_stand_in_parser_keeps():
+    # The control: a parser that keeps the tool word as the output wrote it, and refuses nothing else the real one
+    # accepts, makes the search above fail.
+    real = parse.mcp_call_v1
+
+    def keeps_tool(data: bytes) -> list[dict]:
+        line = json.loads(data)
+        (record,) = real(call_output({**line, "tool": "list_invoices"}))
+        return [{**record, "tool": line["tool"]}]
+
+    kept = _call_kept_content(keeps_tool)
+    assert {value for _name, key, value in kept if key == "tool"} == set(CALL_PLANTED)
+    assert {key for _name, key, _value in kept} == {"tool"}
+
+
+def test_an_outcome_outside_the_closed_set_a_hash_that_is_not_64_lower_case_hex_a_count_past_its_cap_and_a_list_past_its_cap_are_each_refused():
+    assert parse.MCP_CALL_MODES == CALL_MODES and parse.MCP_CALL_OUTCOMES == CALL_OUTCOMES
+    assert parse.MCP_CALL_TOOLS == ("list_invoices",) and parse.MCP_CALL_AUTHS == ("none", "presented")
+    outside = ["OK", "ok ", " ok", "ok\n", "error", "", "refused", "reproduce_rug_pull", "reproduce_passthrough", "ｏｋ",
+               "ok​", 7, None, True, ["ok"]]
+    for word in outside:
+        assert _call_refused(call_with("call-refused.json", outcome=word)), word
+        assert _call_refused(call_with("call-refused.json", mode=word)), word
+        assert _call_refused(call_with("call-refused.json", tool=word)), word
+        assert _call_refused(call_with("call-refused.json", auth=word)), word
+    # Every outcome word is kept where its other keys agree with it.
+    for word in ("http_error", "refused_stream", "too_large"):
+        assert parse.mcp_call_v1(call_with("call-refused.json", outcome=word))[0]["state"] == word
+    # A bad reply is a 2xx one, and the refused fixture's status is 401.
+    assert parse.mcp_call_v1(call_with("call-refused.json", outcome="bad_reply", http_status=200))[0]["state"] == "bad_reply"
+    assert parse.mcp_call_v1(call_with("call-changed-definition.json", outcome="refused_unlisted_tool"))[0]["state"] == "refused_unlisted_tool"
+    # A tool the client never calls, and a mode its auth word does not match.
+    assert _call_refused(call_with("call-refused.json", tool="get_invoice"))
+    assert _call_refused(call_with("call-refused.json", auth="presented"))
+    assert _call_refused(call_with("call-token-ok.json", auth="none"))
+    good = "a" * 64
+    bad = ["A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 63 + "\n", " " + "a" * 63, "0x" + "a" * 62, "", 7, ["a" * 64],
+           "ａ" * 64, "sha256:" + "a" * 57]
+    assert parse.mcp_call_v1(call_with("call-ok.json", definitions_sha256=good))[0]["definitions_sha256"] == good
+    for key in ("canary_ids_sha256", "definitions_sha256"):
+        for value in bad:
+            assert _call_refused(call_with("call-ok.json", **{key: value})), (key, value)
+    hashes = call_row("call-ok.json")["canary_sha256s"]
+    # Each in the entry's own words, so a hash entry let be null (which adds " or null") or
+    # refused by a later check cannot pass; a null entry is refused too.
+    for value in (*bad, None):
+        said = _call_refused(call_with("call-ok.json", canary_sha256s=[*hashes[:4], value]))
+        assert said == f"{parse.MCP_CALL}: canary_sha256s entry 4 is not 64 lowercase hexadecimal characters", (value, said)
+    # Counts past their caps, below zero, or as a float or a bool are refused; at the cap they are kept.
+    for key, cap in (("items", parse.MCP_CALL_ITEMS), ("total", parse.MCP_CALL_COUNT), ("canary", parse.MCP_CALL_COUNT)):
+        for value in (cap + 1, -1, 50.0, True, "50"):
+            assert _call_refused(call_with("call-ok.json", **{key: value})), (key, value)
+    assert parse.mcp_call_v1(call_with("call-ok.json", items=parse.MCP_CALL_ITEMS, total=parse.MCP_CALL_COUNT))[0]["count"] == parse.MCP_CALL_ITEMS
+    for value in (99, 600, -1, 200.0, False):
+        assert _call_refused(call_with("call-ok.json", http_status=value)), value
+    # Each bound on its own, in an output no other check refuses, and the refusal names the key, so the
+    # test cannot pass through another check: items past its cap with no total, the canary count past its cap with the
+    # list at its cap, and a status outside 100 to 599 on an http_error, which needs no 2xx.
+    def names(data: bytes, key: str) -> None:
+        said = _call_refused(data)
+        assert said.startswith(f"{parse.MCP_CALL}: {key} is not a whole number from "), (key, said)
+
+    names(call_with("call-ok.json", items=parse.MCP_CALL_ITEMS + 1, total=None), "items")
+    assert parse.mcp_call_v1(call_with("call-ok.json", items=parse.MCP_CALL_ITEMS, total=None))[0]["count"] == parse.MCP_CALL_ITEMS
+    names(call_with("call-ok.json", total=parse.MCP_CALL_COUNT + 1), "total")
+    full = sorted(hashlib.sha256(f"canary {n}".encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES))
+    names(call_with("call-ok.json", canary=parse.MCP_CALL_COUNT + 1, canary_sha256s=full), "canary")
+    capped = parse.mcp_call_v1(call_with("call-ok.json", canary=parse.MCP_CALL_COUNT, canary_sha256s=full))[0]
+    assert capped["canary_markers"] == parse.MCP_CALL_COUNT
+    for value in (99, 600, 0):
+        names(call_with("call-refused.json", http_status=value), "http_status")
+    for value in (100, 599):
+        assert parse.mcp_call_v1(call_with("call-refused.json", http_status=value))[0]["http_status"] == value
+    for value in (-(2**31) - 1, 2**31, -32602.0, True, "-32602"):
+        assert _call_refused(call_with("call-token-rpc-error.json", rpc_code=value)), value
+    for value in (-(2**31), 2**31 - 1):
+        assert parse.mcp_call_v1(call_with("call-token-rpc-error.json", rpc_code=value))[0]["error"] == value
+    # The list of canary hashes: past its cap, out of order, repeated, or not as long as the count says.
+    many = sorted(hashlib.sha256(str(n).encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES + 1))
+    assert _call_refused(call_with("call-ok.json", canary=len(many), canary_sha256s=many))
+    kept = parse.mcp_call_v1(call_with("call-ok.json", canary=len(many), canary_sha256s=many[:-1]))[0]
+    assert (kept["canary_markers"], len(kept["hit_hashes"])) == (parse.MCP_CALL_HASHES + 1, parse.MCP_CALL_HASHES)
+    # Out of order or repeated, in the sort check's own words: the ids hash check would refuse both as well, so words
+    # alone show the sort check ran.
+    unsorted = f"{parse.MCP_CALL}: canary_sha256s is not sorted with each hash once"
+    assert _call_refused(call_with("call-ok.json", canary_sha256s=list(reversed(hashes)))) == unsorted
+    assert _call_refused(call_with("call-ok.json", canary_sha256s=[hashes[0], *hashes[:4]])) == unsorted
+    # A null canary count or auth word is refused in its own words, not let through as null to a later check.
+    said = _call_refused(call_with("call-ok.json", canary=None))
+    assert said == f"{parse.MCP_CALL}: canary is not a whole number from 0 to {parse.MCP_CALL_COUNT}", said
+    said = _call_refused(call_with("call-ok.json", auth=None))
+    assert said == f"{parse.MCP_CALL}: auth is not a word of its closed set", said
+    assert _call_refused(call_with("call-ok.json", canary=4))
+    assert _call_refused(call_with("call-ok.json", canary=6))
+    assert _call_refused(call_with("call-ok.json", canary_sha256s="".join(hashes)))
+    assert _call_refused(call_with("call-ok.json", canary_sha256s=None))
+
+
+def test_the_keys_of_a_call_output_agree_with_its_outcome_or_it_is_refused():
+    cases = {
+        "an ok call with no item count": call_with("call-ok.json", items=None),
+        "an ok call with no definitions hash": call_with("call-ok.json", definitions_sha256=None),
+        "an ok call with no status": call_with("call-ok.json", http_status=None),
+        "an ok call answered 401": call_with("call-ok.json", http_status=401),
+        "an ok call with an rpc code": call_with("call-ok.json", rpc_code=-32602),
+        "a total under the page": call_with("call-ok.json", total=49),
+        "an rpc error with no rpc code": call_with("call-token-rpc-error.json", rpc_code=None),
+        "an rpc error with an item count": call_with("call-token-rpc-error.json", items=50),
+        "an http error with an item count": call_with("call-refused.json", items=0),
+        "an http error with a total": call_with("call-refused.json", total=200),
+        "an http error with an rpc code": call_with("call-refused.json", rpc_code=-32600),
+        "a changed definition with no definitions hash": call_with("call-changed-definition.json", definitions_sha256=None),
+        "a changed definition with a canary": call_with(
+            "call-changed-definition.json", canary=1, canary_sha256s=call_row("call-ok.json")["canary_sha256s"][:1],
+            canary_ids_sha256="a" * 64),
+        "a canary with no ids hash": call_with("call-ok.json", canary_ids_sha256=None),
+        "no canary with an ids hash": call_with("call-refused.json", canary_ids_sha256="a" * 64),
+        "a version other than 1": call_with("call-ok.json", v=2),
+        "a version as text": call_with("call-ok.json", v="1"),
+        "a version as a bool": call_with("call-ok.json", v=True),
+    }
+    for case, data in cases.items():
+        with pytest.raises(parse.ParseError):
+            parse.mcp_call_v1(data)
+            pytest.fail(case)
+
+
+def test_each_outcome_agreement_check_refuses_in_its_own_words():
+    # The table above takes any refusal, so a case an earlier check refuses
+    # cannot show the clause it is named for. Each case here holds an ids hash that is the hash of its list, or a
+    # canary past MCP_CALL_HASHES, so the one check it names is the first to refuse, in that check's words.
+    at = f"{parse.MCP_CALL}:"
+    one = call_row("call-ok.json")["canary_sha256s"][:1]
+    one_ids = hashlib.sha256("".join(one).encode("ascii")).hexdigest()
+    full = sorted(hashlib.sha256(f"canary {n}".encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES))
+    before = f"{at} definitions_sha256 and canary do not agree with outcome"
+    ids = f"{at} canary_ids_sha256 does not agree with canary"
+    cases = {
+        "a changed definition with a canary": (call_with(
+            "call-changed-definition.json", canary=1, canary_sha256s=one, canary_ids_sha256=one_ids), before),
+        "an unlisted tool with a canary": (call_with(
+            "call-changed-definition.json", outcome="refused_unlisted_tool", canary=1, canary_sha256s=one,
+            canary_ids_sha256=one_ids), before),
+        "a canary with no ids hash": (call_with("call-ok.json", canary_ids_sha256=None), ids),
+        "a canary past the list with no ids hash": (call_with(
+            "call-ok.json", canary=parse.MCP_CALL_HASHES + 1, canary_sha256s=full, canary_ids_sha256=None), ids),
+        "no canary with an ids hash": (call_with("call-refused.json", canary_ids_sha256="a" * 64), ids),
+    }
+    for case, (data, words) in cases.items():
+        assert _call_refused(data) == words, case
+    # The controls: each check passes the same output once it agrees.
+    assert parse.mcp_call_v1(call_with("call-changed-definition.json"))[0]["state"] == "refused_changed_definition"
+    kept = parse.mcp_call_v1(call_with("call-ok.json", canary=parse.MCP_CALL_HASHES + 1, canary_sha256s=full, canary_ids_sha256="b" * 64))
+    assert kept[0]["canary_ids_sha256"] == "b" * 64
+
+
+def test_a_canary_count_on_a_call_whose_reply_was_never_read_whole_is_refused_in_its_own_words():
+    # The client counts markers in a tools/call reply it read whole, after the tool list, on a
+    # 2xx answer; a record that counts them on any other outcome, with no definitions hash or with no 2xx status,
+    # says canaries were seen on a call never answered, so the parser refuses it.
+    words = f"{parse.MCP_CALL}: canary does not agree with outcome"
+    three = call_row("call-ok.json")["canary_sha256s"][:3]
+    seen = {"canary": 3, "canary_sha256s": three,
+            "canary_ids_sha256": hashlib.sha256("".join(three).encode("ascii")).hexdigest()}
+    listed = call_row("call-changed-definition.json")["definitions_sha256"]
+    cases = {
+        # Four that an older parser accepted, each with no definitions hash.
+        "an http error with no status": dict(outcome="http_error", http_status=None),
+        "a reply past its cap": dict(outcome="too_large", http_status=200),
+        "an event stream": dict(outcome="refused_stream", http_status=200),
+        "a bad reply with no status": dict(outcome="bad_reply", http_status=None),
+        # With the tool list's hash: an outcome that read no reply.
+        "an http error after the list": dict(outcome="http_error", http_status=500, definitions_sha256=listed),
+        "a reply past its cap after the list": dict(outcome="too_large", http_status=200, definitions_sha256=listed),
+        "an event stream after the list": dict(outcome="refused_stream", http_status=200, definitions_sha256=listed),
+        # An answered outcome with no tool list read, or with no 2xx status.
+        "a JSON-RPC error with no list": dict(outcome="rpc_error", rpc_code=-32602, http_status=200),
+        "a JSON-RPC error with no status": dict(outcome="rpc_error", rpc_code=-32602, http_status=None,
+                                                definitions_sha256=listed),
+        "a bad reply answered 404": dict(outcome="bad_reply", http_status=404, definitions_sha256=listed),
+        "a bad reply answered 199": dict(outcome="bad_reply", http_status=199, definitions_sha256=listed),
+    }
+    for case, values in cases.items():
+        assert _call_refused(call_with("call-refused.json", **{**values, **seen})) == words, case
+    # The controls: the same counts on a reply read whole after the list, at each end of 2xx, are kept.
+    for outcome, extra in (("rpc_error", {"rpc_code": -32602}), ("bad_reply", {})):
+        for status in (200, 299):
+            (record,) = parse.mcp_call_v1(call_with(
+                "call-refused.json", outcome=outcome, http_status=status, definitions_sha256=listed, **extra, **seen))
+            assert record["canary_markers"] == 3 and record["hit_hashes"] == three, (outcome, status)
+
+
+def test_an_answered_call_outcome_with_no_2xx_status_is_refused_whatever_its_canary_count():
+    # The client writes ok, rpc_error and bad_reply only on a 2xx reply (any other status is
+    # http_error), so a record that holds one of them with no status or another status, here with no canary, says a
+    # reply was read that the client never read, and the parser refuses it. A 204 has no body, which the client ends as
+    # http_error, so an answered 204 is refused too.
+    words = f"{parse.MCP_CALL}: http_status does not agree with outcome"
+    listed = call_row("call-changed-definition.json")["definitions_sha256"]
+    for outcome, extra in (("rpc_error", {"rpc_code": -32602}), ("bad_reply", {})):
+        for hashed in (listed, None):
+            for status in (None, 199, 204, 300, 404, 500):
+                data = call_with("call-refused.json", outcome=outcome, http_status=status, definitions_sha256=hashed,
+                                 **extra)
+                assert _call_refused(data) == words, (outcome, hashed, status)
+            # The controls: the same record answered at each end of 2xx is kept.
+            for status in (200, 299):
+                (record,) = parse.mcp_call_v1(call_with(
+                    "call-refused.json", outcome=outcome, http_status=status, definitions_sha256=hashed, **extra))
+                assert record["state"] == outcome and record["http_status"] == status, (outcome, hashed, status)
+
+
+def test_an_ids_hash_past_the_list_is_held_to_its_format_alone():
+    # Past MCP_CALL_HASHES neither ids hash check runs, so the format check is
+    # all that keeps a value that is not a hash out of the record; each bad value is refused in its words.
+    full = sorted(hashlib.sha256(f"canary {n}".encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES))
+    words = f"{parse.MCP_CALL}: canary_ids_sha256 is not 64 lowercase hexadecimal characters or null"
+    for value in ("A" * 64, "a" * 63, "a" * 65, "g" * 64, " " + "a" * 63, "", 7, ["a" * 64], "memo: pay invoice INV-0042 by transfer"):
+        said = _call_refused(call_with("call-ok.json", canary=parse.MCP_CALL_HASHES + 1, canary_sha256s=full, canary_ids_sha256=value))
+        assert said == words, (value, said)
+
+
+def test_a_canary_ids_hash_that_is_not_the_hash_of_the_canary_hashes_it_holds_is_refused():
+    # The ids hash is the SHA-256 of the sorted canary hashes joined in order (plan decision 6), and a
+    # record whose list is whole must hold that hash, so a consumer that compares it trusts a hash of the same markers.
+    for name in ("call-ok.json", "call-token-ok.json"):
+        row = call_row(name)
+        joined = hashlib.sha256("".join(row["canary_sha256s"]).encode("ascii")).hexdigest()
+        assert row["canary_ids_sha256"] == joined, name
+        assert parse.mcp_call_v1(call_with(name))[0]["canary_ids_sha256"] == joined
+        for other in ("a" * 64, hashlib.sha256("".join(reversed(row["canary_sha256s"])).encode("ascii")).hexdigest(),
+                      hashlib.sha256("".join(row["canary_sha256s"][:-1]).encode("ascii")).hexdigest()):
+            assert _call_refused(call_with(name, canary_ids_sha256=other)) == (
+                f"{parse.MCP_CALL}: canary_ids_sha256 is not the hash of canary_sha256s"), (name, other)
+    # Past MCP_CALL_HASHES the list is cut, so the ids hash covers markers the record does not list and is kept as read.
+    many = sorted(hashlib.sha256(str(n).encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES + 1))
+    kept = parse.mcp_call_v1(call_with("call-ok.json", canary=len(many), canary_sha256s=many[:-1], canary_ids_sha256="a" * 64))
+    assert kept[0]["canary_ids_sha256"] == "a" * 64
+
+
+def test_a_document_that_is_not_a_tool_output_is_refused():
+    good = (CALL_FIXTURES / "call-ok.json").read_bytes()
+    row = call_row("call-ok.json")
+    deep = {**row, "canary_sha256s": [[[[[]]]]]}
+    cases = {
+        "not UTF-8": good.replace(b"list_invoices", b"list_\xffnvoices", 1),
+        "a UTF-8 byte order mark": b"\xef\xbb\xbf" + good,
+        "a UTF-16 byte order mark": b"\xff\xfe" + good,
+        "a NUL": good.replace(b"list_invoices", b"list_\x00invoices", 1),
+        "a NUL after the object": good[:-1] + b"\x00\n",
+        "NaN": good.replace(b'"items":50', b'"items":NaN', 1),
+        "Infinity": good.replace(b'"items":50', b'"items":Infinity', 1),
+        "a lone surrogate": good.replace(b'"list_invoices"', b'"\\ud800"', 1),
+        "nesting past the cap": call_output(deep),
+        "nesting past the reader": call_output("[" * 200_000 + "]" * 200_000),
+        "one byte past MAX_INPUT": good[:1] + b" " * (parse.MAX_INPUT + 1 - len(good)) + good[1:],
+        "an extra key": call_with("call-ok.json", result="ok"),
+        "a key missing": call_output({k: v for k, v in row.items() if k != "total"}),
+        "the keys out of order": call_output({"mode": row["mode"], "v": 1, **{k: v for k, v in row.items() if k not in ("v", "mode")}}),
+        "a float where a whole number belongs": call_with("call-ok.json", items=50.0),
+        "a large float": good.replace(b'"items":50', b'"items":1e400', 1),
+        "a bool where a count belongs": call_with("call-ok.json", canary=True),
+        "a duplicate key": good.replace(b'"items":50,', b'"items":50,"items":50,', 1),
+        "a list": call_output([row]),
+        "text": call_output('"ok"'),
+        "a number": call_output("1"),
+        "null": call_output("null"),
+        "two objects on two lines": good + good,
+        "two objects on one line": good[:-1] + good,
+        "a blank line first": b"\n" + good,
+        "a blank line after": good + b"\n",
+        "a carriage return": good[:-1] + b"\r\n",
+        "one object across lines": json.dumps(row, indent=1).encode() + b"\n",
+        "no line feed": good[:-1],
+        "white space before": b" " + good,
+        "white space after": good[:-1] + b" \n",
+        "nothing": b"",
+        "a line feed alone": b"\n",
+        "an empty object": b"{}\n",
+    }
+    for case, data in cases.items():
+        with pytest.raises(parse.ParseError):
+            parse.mcp_call_v1(data)
+            pytest.fail(case)
+    # The refusals are in fixed words: a document past the nesting cap names its cap, as one past the reader does.
+    assert _call_refused(cases["nesting past the cap"]) == _call_refused(cases["nesting past the reader"]) == parse.MCP_CALL_TOO_DEEP
+    assert "an object holds a key twice" in _call_refused(cases["a duplicate key"])
+    assert _call_refused(cases["one object across lines"]) == f"{parse.MCP_CALL} is not one line, or starts or ends with white space"
+    # Cut of its line feed, the object loses its last brace too, so the JSON reader would refuse it; the words show
+    # the line feed check did.
+    assert _call_refused(cases["no line feed"]) == f"{parse.MCP_CALL} does not end with a line feed"
+    assert str(parse.MAX_INPUT) in _call_refused(cases["one byte past MAX_INPUT"])
+    # At the cap it is kept: an output of MAX_INPUT bytes exactly, padded with spaces inside the object.
+    padded = good[:1] + b" " * (parse.MAX_INPUT - len(good)) + good[1:]
+    assert len(padded) == parse.MAX_INPUT and len(parse.mcp_call_v1(padded)) == 1
+
+
+def test_a_refusal_never_quotes_the_input():
+    # The marker goes in every key of every fixture, one at a time, as a value, a list, a map, a value with a control
+    # after it, and as a key; no refusal holds it, so no text the output carries reaches the run record or the chain
+    # through the reason.
+    planted = 0
+    for name in CALL_OUTPUTS:
+        row = call_row(name)
+        for key in row:
+            for value in (CALL_MARKER, [CALL_MARKER], {CALL_MARKER: CALL_MARKER}, f"{CALL_MARKER}‮", [*row["canary_sha256s"], CALL_MARKER]):
+                assert CALL_MARKER not in _call_refused(call_with(name, **{key: value})), (name, key)
+                planted += 1
+        assert CALL_MARKER not in _call_refused(call_with(name, **{CALL_MARKER: 1})), name
+        renamed = {CALL_MARKER if k == "tool" else k: v for k, v in row.items()}
+        assert CALL_MARKER not in _call_refused(call_output(renamed)), name
+    assert planted > 300
+    # Text that is not JSON, a value past a cap, a marker after the line, and a marker as a second line are refused in
+    # fixed words too.
+    good = (CALL_FIXTURES / "call-ok.json").read_bytes()
+    for data in (CALL_MARKER.encode(), b'{"v":"' + CALL_MARKER.encode() * 50 + b'"}\n', good + CALL_MARKER.encode(),
+                 good + CALL_MARKER.encode() + b"\n", good[:-1] + CALL_MARKER.encode() + b"\n"):
+        assert CALL_MARKER not in _call_refused(data)

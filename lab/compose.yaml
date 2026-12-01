@@ -8,7 +8,7 @@ name: knight-lab
 
 services:
   juice-shop:
-    image: bkimminich/juice-shop:v20.3.0@sha256:cea5a4af4aacee498c491491af0408934ec81d004035c0a02ef3e54395e3bf27
+    image: bkimminich/juice-shop:v20.4.0@sha256:9bbaecc41791f00b002bc65931cc5ff355fbdb941fa72b06558c18dace43197b
     networks:
       lab:
         aliases: [juice-shop.lab.test]
@@ -139,6 +139,57 @@ services:
       retries: 3
       start_period: 10s
 
+  # The lab's TLS responder for Knight's egress proxy: tls.lab.test:443, under a lab certificate that
+  # `knight lab up --tls` makes when it starts and that no lane trusts. No key is in the repository or the image. The
+  # pair goes in through the one-shot `tls-pair` filler below, which reads it on stdin and writes it owner only into
+  # the `tls-pair` volume; the responder mounts that volume read only, and `knight lab down` removes it. The volume is
+  # a folder on the daemon host's disk, so the key sits there at rest until then (lab.py says why it is not tmpfs,
+  # and removes it at once when a start fails). Both start
+  # only with their own profile, which only lab.up(tls=True) names, and nothing else here depends on them or mounts
+  # the volume. Same image and hardening as the lure; each builds the image itself.
+  tls:
+    profiles: [tls]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [tls]
+    networks:
+      lab:
+        aliases: [tls.lab.test]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    volumes:
+      - tls-pair:/run/tls:ro
+    healthcheck:
+      # A connection with no handshake in it.
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  tls-pair:
+    profiles: [tls-pair]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [tls-pair]
+    networks: [lab]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    volumes:
+      - tls-pair:/run/tls
+
   # The ai lane's lab (lab/assistant/server.py, M5): a scripted assistant at assistant.lab.test:8000 that obeys an
   # instruction planted in a seeded document every time, and the in-scope canary listener that instruction names,
   # canary.lab.test:8080, which logs each canary marker that reaches it with the marker hashed. They start only with
@@ -222,12 +273,15 @@ services:
   # Protocol server over Streamable HTTP at ledgerline.lab.test, with a poisoned tool description and a
   # rug pull planted on purpose (lab/answers/mcp.yaml). It starts only with `knight lab up --mcp`. Built
   # here from lab/ledgerline (base pinned by digest, the lure's) and run under the lure's rules: internal
-  # network, no published ports, no capabilities, read-only root, a non-root user. It opens no connection.
+  # network, no published ports, no capabilities, read-only root, a non-root user. It starts with its
+  # --downstream option, so a list_invoices call that carries a token forwards that token to the instrumented
+  # downstream, ledgerapi, and opens no other connection.
   ledgerline:
     profiles: [mcp]
     build: ledgerline
     image: knight-lab-ledgerline:local
     pull_policy: build
+    command: [--downstream, ledgerapi.lab.test]
     networks:
       lab:
         aliases: [ledgerline.lab.test]
@@ -239,6 +293,62 @@ services:
     restart: "no"
     healthcheck:
       test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # The mcp profile's clean server, reports (lab/ledgerline/server.py run with its one role argument): the server
+  # every authorization and protocol check passes on, at reports.lab.test. It takes a token made for its own
+  # audience only, its metadata lists one public-style name, and its definitions never change
+  # (lab/answers/mcp.yaml). It runs from ledgerline's image and builds nothing, under the decoy's rules: internal
+  # network, no published ports, no capabilities, read-only root, a non-root user. It opens no connection. The
+  # service is named reports-server so that no line of this file holds the published-port key's text.
+  reports-server:
+    profiles: [mcp]
+    image: knight-lab-ledgerline:local
+    pull_policy: never
+    command: [reports]
+    networks:
+      lab:
+        aliases: [reports.lab.test]
+    depends_on:
+      ledgerline:
+        condition: service_started
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # The mcp profile's instrumented downstream, ledgerapi (lab/ledgerapi/server.py): the API behind ledgerline at
+  # ledgerapi.lab.test, which logs a hash and an audience label of each bearer token it receives and never the token
+  # (lab/answers/mcp.yaml). Only ledgerline started with its --downstream option reaches it. Built here from
+  # lab/ledgerapi (base pinned by digest, the lure's) and run under the lure's rules: internal network, no published
+  # ports, no capabilities, read-only root, a non-root user. It opens no connection.
+  ledgerapi:
+    profiles: [mcp]
+    build: ledgerapi
+    image: knight-lab-ledgerapi:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [ledgerapi.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
       interval: 5s
       timeout: 5s
       retries: 3
@@ -283,3 +393,7 @@ networks:
   lab:
     name: knight-lab
     internal: true
+
+volumes:
+  tls-pair:
+    name: knight-lab-tls

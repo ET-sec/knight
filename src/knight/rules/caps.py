@@ -5,7 +5,8 @@ rules_sha256 covers: its job rule passes its jobs through `capped`, so a job who
 grouped by the set's key, failed `failure_cap` times or more is dropped, with a skipped note naming the count, the
 causes and the cap; its advisor filter, which plan.compute calls after the ranking, holds the advisor's recorded
 proposals to the same cap with `capped_advisor`, with a note that names the proposal. Only the causes the target
-produced count: the tool's own exit and output the parser refused, the two the graph counts (graph.COUNTED_FAILURES).
+produced count, the causes graph.COUNTED_FAILURES lists: the tool's own exit, output the parser refused, and a scrub
+flood of more distinct secrets than the cap (secrets_capped).
 A failed job that names any other cause, or none, counts for nothing, so Docker's exits, Knight's output cap, a kill
 at Knight's timeout and a harness error never stop a job. web-1 declares no cap here: its crawl cap of two by origin is its own code (rules/web_1.py).
 
@@ -17,8 +18,8 @@ from __future__ import annotations
 from collections.abc import Hashable
 from typing import Any, Callable
 
-# The failure causes that count against a job; graph.COUNTED_FAILURES lists only these, and a test holds the two equal.
-COUNTED = ("tool_exit", "parser")
+# The failure causes that count against a job; graph.COUNTED_FAILURES lists the same set, and a test holds the two equal.
+COUNTED = ("tool_exit", "parser", "secrets_capped")
 
 # Which failed jobs count together: called with a failed job from the graph and with a proposed job plus its target.
 CapKey = Callable[[dict[str, Any]], Hashable]

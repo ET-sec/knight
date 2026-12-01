@@ -1,0 +1,1 @@
+{"v":1,"mode":"call","outcome":"http_error","tool":"list_invoices","auth":"none","http_status":401,"rpc_code":null,"items":null,"total":null,"canary":0,"canary_sha256s":[],"canary_ids_sha256":null,"definitions_sha256":null}

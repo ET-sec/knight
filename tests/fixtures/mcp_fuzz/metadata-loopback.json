@@ -1,0 +1,8 @@
+{
+  "resource": "http://127.0.0.1:PORT/mcp",
+  "authorization_servers": [
+    "http://127.0.0.1:9000/",
+    {"issuer": "https://auth.ledger.example.com/issuer", "host_class": "public_ip"}
+  ],
+  "bearer_methods_supported": ["header"]
+}

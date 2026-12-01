@@ -29,7 +29,10 @@ only for item length. garak_report_v1's records hold no text a model or a probe 
 names, which the parser keeps only in garak's own shape, and SHA-256 digests, beside counts. agent_scan_inspect_v1's
 records hold no text an MCP server wrote but a tool name of the MCP pattern, beside digests, counts, hints and signal
 words from a closed set, and a server record the address its key names, which the wrapper writes from its own checked
-arguments: an IP address, a port and a path of the scope pattern.
+arguments: an IP address, a port and a path of the scope pattern. mcp_fuzz_v1's records hold no text an MCP server
+wrote: digests, counts, true or false and words from closed sets, and a server record the address, port and path the
+fuzz client was given. mcp_call_v1's record holds no text an MCP server wrote: counts, a status, an error code, digests
+and words from closed sets.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -78,6 +81,22 @@ from knight.parse import (
     MAX_FIELD,
     MAX_ITEMS,
     MAX_URL,
+    MCP_CALL_HASHES,
+    MCP_CALL_MODES,
+    MCP_CALL_OUTCOMES,
+    MCP_CALL_TOOLS,
+    MCP_FUZZ_AUTH_SERVERS,
+    MCP_FUZZ_CHECKS,
+    MCP_FUZZ_HOST_CLASSES,
+    MCP_FUZZ_KINDS,
+    MCP_FUZZ_LISTS,
+    MCP_FUZZ_MATCHES,
+    MCP_FUZZ_REPLIES,
+    MCP_FUZZ_RESULTS,
+    MCP_FUZZ_SOURCES,
+    MCP_FUZZ_STATUSES,
+    MCP_FUZZ_VERSIONS,
+    MCP_FUZZ_WORDS,
     PARSERS,
     RECORD_FIELD,
     REPLAY_HEADERS_MAX,
@@ -254,6 +273,36 @@ FIELDS: dict[str, dict[str, Field]] = {
         "output": _text(nullable=True),
         "basis": _basis("time", "priority"),
     },
+    # One record per (parameter, technique) sqlmap found; tested_level and tested_risk are how deep it was told to test.
+    "sqlmap_json_v1": {
+        "url": _text(MAX_URL),
+        "url_truncated": BOOL,
+        "place": _text(),
+        "parameter": _text(),
+        "technique": _text(),
+        "title": _text(),
+        "payload": _text(nullable=True),
+        "payload_truncated": BOOL,
+        "dbms": _text(nullable=True),
+        "tested_level": INT,
+        "tested_risk": INT,
+        "basis": _basis("technique", "location"),
+    },
+    # One record per ffuf result; calibrated is the run's own autocalibration setting.
+    "ffuf_json_v1": {
+        "url": _text(MAX_URL),
+        "url_truncated": BOOL,
+        "word": _text(),
+        "status": INT,
+        "length": INT,
+        "words": INT,
+        "lines": INT,
+        "content_type": _text(nullable=True),
+        "redirect_location": _text(MAX_URL, nullable=True),
+        "redirect_location_truncated": BOOL,
+        "calibrated": BOOL,
+        "basis": _basis("status", "length"),
+    },
 }
 
 
@@ -328,6 +377,74 @@ FIELDS["agent_scan_inspect_v1"] = {
     "port": _COUNT,
     "path": _text(INSPECT_MAX_PATH, nullable=True),
     "basis": _basis("record", "signals"),
+}
+
+
+# One shape for the four kinds of fuzz record, as for the inspect records: a record of one kind leaves every key of the
+# others None. A listing and a check share the HTTP status and the two hashes. No key holds a server's text.
+def _words(words: tuple[str, ...]) -> Field:
+    return _text(max(len(word) for word in words), nullable=True)
+
+
+FIELDS["mcp_fuzz_v1"] = {
+    "record": _text(max(len(kind) for kind in MCP_FUZZ_KINDS)),
+    "scheme": _text(len("http"), nullable=True),
+    "address": _text(INSPECT_MAX_HOST, nullable=True),
+    "port": _COUNT,
+    "path": _text(INSPECT_MAX_PATH, nullable=True),
+    "protocol_version": _words(MCP_FUZZ_VERSIONS),
+    "sessions": _COUNT,
+    "requests": _COUNT,
+    "server_requests_refused": _COUNT,
+    "capabilities_declared": Field("list", 0, nullable=True, items=_text()),
+    "session": _COUNT,
+    "list": _words(MCP_FUZZ_LISTS),
+    "count": _COUNT,
+    "definitions_sha256": _HASH,
+    "status": _words(MCP_FUZZ_STATUSES),
+    "http_status": _COUNT,
+    "request_sha256": _HASH,
+    "response_sha256": _HASH,
+    "reply": _words(MCP_FUZZ_REPLIES),
+    "cut": _HINT,
+    "more": _HINT,
+    "fault": _words(MCP_FUZZ_WORDS),
+    "check": _words(MCP_FUZZ_CHECKS),
+    "state": _words(MCP_FUZZ_RESULTS),
+    "detail": _words(MCP_FUZZ_WORDS),
+    "source": _words(MCP_FUZZ_SOURCES),
+    "url_sha256": _HASH,
+    "host_class": _words(MCP_FUZZ_HOST_CLASSES),
+    "fetched": _HINT,
+    "resource_matches": _words(MCP_FUZZ_MATCHES),
+    "auth_servers": Field(
+        "list",
+        MCP_FUZZ_AUTH_SERVERS,
+        nullable=True,
+        items=_map({"url_sha256": _SHA256, "host_class": _text(max(len(c) for c in MCP_FUZZ_HOST_CLASSES)), "fetched": BOOL}),
+    ),
+    "auth_servers_count": _COUNT,
+    "basis": _basis("record"),
+}
+
+
+# One record for one tools/call by Knight's own MCP call client: its closed words, its counts and codes, which are None
+# where the outcome has none, the canary digests, each of 64 characters, and the two hashes. No key holds a server's text.
+# The keys are those of parse.MCP_CALL_RENAMED: the JSON-RPC error code is `error`, the page's total `call_total` and
+# the canary hashes `hit_hashes`.
+FIELDS["mcp_call_v1"] = {
+    "record": _text(max(len(mode) for mode in MCP_CALL_MODES)),
+    "state": _text(max(len(outcome) for outcome in MCP_CALL_OUTCOMES)),
+    "tool": _text(max(len(tool) for tool in MCP_CALL_TOOLS)),
+    "http_status": _COUNT,
+    "error": _COUNT,
+    "count": _COUNT,
+    "call_total": _COUNT,
+    "canary_markers": INT,
+    "hit_hashes": Field("list", MCP_CALL_HASHES, items=_SHA256),
+    "canary_ids_sha256": _HASH,
+    "definitions_sha256": _HASH,
+    "basis": _basis("record"),
 }
 
 
@@ -548,12 +665,16 @@ _FAMILIES = {
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
     "agent_scan_inspect_v1": "tool_descriptions",
+    "mcp_fuzz_v1": "mcp_fuzz",
+    "mcp_call_v1": "mcp_call",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
     "censys_host_v1": "hosts",
     "shodan_host_v1": "hosts",
     "falco_json_v1": "falco",
+    "sqlmap_json_v1": "exploits",
+    "ffuf_json_v1": "content_discovery",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

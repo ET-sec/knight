@@ -5,7 +5,7 @@
 # fetcher use, so one pin serves all three. Knight builds this locally and
 # tags it by the hash of this folder. pip, ensurepip and every shell are
 # removed, and the build fails if pip or ensurepip is left.
-FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \

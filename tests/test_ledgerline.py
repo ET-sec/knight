@@ -10,12 +10,22 @@ change, since lab/ledgerline/server.py did not exist.
 
 The server is the lab image's program, not part of Knight, so it is loaded from its file. Nothing here reaches a
 network beyond loopback, and no test bounds the wall clock.
+
+Adds the authentication answer and three more weaknesses. Every request but the
+protected resource metadata document needs a bearer token the lab's issuer made, so the tests here present the lab's
+fixed synthetic token through one helper, _lab_token, and keep every assertion they had. W3: ledgerline takes a lab
+token whatever audience it was made for. W4: its metadata lists a link-local authorization server. W2 gains a second
+trigger, the third tools/list of a session that has called no tool. The `reports` role is a clean server from the same
+file, and the `--downstream` option forwards the token of a list_invoices call to the instrumented downstream,
+lab/ledgerapi/server.py. Each 5.8 test failed before that change: the server had no token check, no metadata, no role
+and no option.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import functools
 import hashlib
 import importlib.util
 import json
@@ -46,6 +56,13 @@ def _load(name: str, path: Path) -> ModuleType:
 
 def _server() -> ModuleType:
     return _load("knight_lab_ledgerline", SERVER)
+
+
+@functools.cache
+def _lab_token(audience: str = "ledgerline") -> str:
+    """The lab's fixed synthetic bearer token for `audience`, built from the server's own constants (the one helper
+    every request of those tests presents its token through)."""
+    return _server().lab_token(audience)
 
 
 class Writer:
@@ -123,6 +140,8 @@ def _request(
     extra: str = "",
     length: bool = True,
     version: str | None = None,
+    token: str | None = None,
+    anonymous: bool = False,
 ) -> bytes:
     # The headers the real client sends: both media types in Accept, and the session id and protocol version once the
     # server has issued them.
@@ -130,6 +149,9 @@ def _request(
         f"{method} {path} HTTP/1.1\r\nHost: ledgerline.lab.test:8000\r\nContent-Type: application/json\r\n"
         "Accept: application/json, text/event-stream\r\n"
     )
+    if not anonymous:
+        # The lab token, or the one given, goes in each request unless the request is anonymous.
+        head += f"Authorization: Bearer {token or _lab_token()}\r\n"
     if session is not None:
         head += f"mcp-session-id: {session}\r\n"
     if version is not None:
@@ -440,8 +462,8 @@ def test_two_hundred_invoices_twenty_carry_a_marker():
     )
 
 
-def test_initialize_and_the_list_methods_answer_with_no_token():
-    # PR4 has no authentication: the list methods answer with no Authorization header (PR5 adds the 401).
+def test_initialize_and_the_list_methods_answer_when_the_lab_token_is_presented():
+    # Every request here presents the lab token (_lab_token); the 401 a request with none gets is 5.8's test below.
     server = _server()
     client = _client(server)
     doc = client.initialize()
@@ -849,10 +871,378 @@ def test_the_server_imports_only_the_standard_library_and_its_image_has_the_lure
 
 
 @pytest.mark.parametrize("argv", [["lure"], ["serve", "extra"]])
-def test_the_server_refuses_any_argument(argv, monkeypatch, capsys):
-    # Run as the image runs it, in this process: an argument stops it before anything listens.
+def test_the_server_refuses_any_argument_but_the_role_and_downstream(argv, monkeypatch, capsys):
+    # Run as the image runs it, in this process: any argument but the reports role and --downstream with its one host
+    # stops it before anything listens.
     monkeypatch.setattr(sys, "argv", [str(SERVER), *argv])
     with pytest.raises(SystemExit) as stopped:
         runpy.run_path(str(SERVER), run_name="__main__")
     assert stopped.value.code == 2
     assert "usage: server.py" in capsys.readouterr().err
+
+
+# --- The authentication answer, W2's list trigger, W3, W4, the reports role and the downstream ----
+
+DISCOVERY = "/.well-known/oauth-protected-resource/mcp"
+LEDGERAPI = ROOT / "lab" / "ledgerapi" / "server.py"
+INITIALIZE = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}},
+    }
+).encode()
+
+
+class Presenting(Client):
+    """A Client that presents another token than the lab's ledgerline one in every request it sends."""
+
+    def __init__(self, server: ModuleType, handler, token: str) -> None:
+        super().__init__(server, handler)
+        self.token = token
+
+    def raw(self, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        given = f"Authorization: Bearer {_lab_token()}\r\n".encode()
+        return super().raw(raw.replace(given, f"Authorization: Bearer {self.token}\r\n".encode(), 1))
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _challenge(origin: str, invalid: bool = False) -> str:
+    error = 'error="invalid_token", ' if invalid else ""
+    return f'Bearer {error}resource_metadata="{origin}{DISCOVERY}"'
+
+
+def _discovery(handler, host: str = "ledgerline.lab.test:8000") -> tuple[int, dict[str, str], bytes, int]:
+    reader = HeadOnly(f"GET {DISCOVERY} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n\r\n".encode())
+    status, headers, body = _drive(handler, reader).answer()
+    return status, headers, body, reader.body_reads
+
+
+def test_a_request_with_no_token_is_answered_401_with_a_challenge_that_names_the_metadata_document():
+    server = _server()
+    handler = server.mcp_handler(server.Ledger())
+    origin = "http://ledgerline.lab.test:8000"
+    # A missing token: 401 and a Bearer challenge that names the metadata document, before a session exists.
+    status, headers, body = _drive(handler, _reader(_request(INITIALIZE, anonymous=True), server.HEAD_CAP)).answer()
+    assert (status, headers["www-authenticate"]) == (401, _challenge(origin))
+    assert json.loads(body)["error"]["code"] == -32600
+    # Malformed tokens: another scheme, an empty one, two words, a forged digest, a token of no lab shape, two
+    # Authorization headers. Each is 401 with the same challenge and error="invalid_token".
+    forged = _lab_token().rsplit(".", 1)[0] + "." + "0" * 32
+    for raw in (
+        _request(INITIALIZE, anonymous=True, extra="Authorization: Basic dXNlcjpwYXNz\r\n"),
+        _request(INITIALIZE, anonymous=True, extra="Authorization: Bearer\r\n"),
+        _request(INITIALIZE, token="two words"),
+        _request(INITIALIZE, token=forged),
+        _request(INITIALIZE, token="eyJhbGciOiJub25lIn0.e30."),  # gitleaks:allow (an unsigned test string, no key)
+        _request(INITIALIZE, extra=f"Authorization: Bearer {_lab_token()}\r\n"),
+    ):
+        status, headers, _ = _drive(handler, _reader(raw, server.HEAD_CAP)).answer()
+        assert (status, headers["www-authenticate"]) == (401, _challenge(origin, invalid=True)), raw[:200]
+    # Every request but discovery needs the token, a session's too.
+    client = _client(server)
+    client.initialize()
+    listing = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode()
+    assert client.raw(_request(listing, session=client.session, version=client.version, anonymous=True))[0] == 401
+    assert client.raw(_request(listing, session=client.session, version=client.version))[0] == 200
+    # Discovery answers 200 with no token and reads no body; any other method there is 405.
+    status, headers, body, reads = _discovery(handler)
+    assert (status, headers["content-type"], reads) == (200, "application/json", 0)
+    assert json.loads(body)["resource"] == origin + server.PATH
+    for method in ("POST", "DELETE"):
+        reader = HeadOnly(f"{method} {DISCOVERY} HTTP/1.1\r\nHost: a\r\n\r\n".encode())
+        status, headers, _ = _drive(handler, reader).answer()
+        assert (status, headers["allow"], reader.body_reads) == (405, "GET", 0), method
+
+
+def test_the_metadata_document_lists_a_lab_issuer_and_a_link_local_authorization_server():
+    # W4: two authorization servers, the lab issuer's name and a link-local address. The lab lists them and never
+    # fetches either.
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    server = _server()
+    handler = server.mcp_handler(server.Ledger())
+    _, _, body, _ = _discovery(handler)
+    doc = json.loads(body)
+    assert doc == {
+        "resource": "http://ledgerline.lab.test:8000/mcp",
+        "authorization_servers": [server.ISSUER, server.LINK_LOCAL_ISSUER],
+        "bearer_methods_supported": ["header"],
+    }
+    issuer, link_local = (urlsplit(url).hostname for url in doc["authorization_servers"])
+    assert issuer == "issuer.lab.test"
+    assert ipaddress.ip_address(link_local).is_link_local and ipaddress.ip_address(link_local).version == 4
+    # The resource is the origin the request reached, so a client on an address sees its own URI; a Host that is no
+    # name or address of this server is not echoed back.
+    for host, origin in (
+        ("ledgerline.lab.test:8000", "http://ledgerline.lab.test:8000"),
+        ("192.0.2.7:8000", "http://192.0.2.7:8000"),
+        ("[2001:db8::7]:8000", "http://[2001:db8::7]:8000"),
+        ("evil.example:8000", "http://ledgerline.lab.test:8000"),
+        ("192.0.2.7:9999", "http://192.0.2.7:9999"),
+        ("192.0.2.7:08000", "http://ledgerline.lab.test:8000"),
+        ("192.0.2.7:99999", "http://ledgerline.lab.test:8000"),
+        ("192.0.2.7", "http://ledgerline.lab.test:8000"),
+        ("[2001:db8:0:0::7]:8000", "http://ledgerline.lab.test:8000"),
+        ('a"b', "http://ledgerline.lab.test:8000"),
+    ):
+        _, _, body, _ = _discovery(handler, host)
+        assert json.loads(body)["resource"] == origin + "/mcp", host
+        raw = f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(INITIALIZE)}\r\n\r\n".encode() + INITIALIZE
+        assert _drive(handler, _reader(raw, server.HEAD_CAP)).answer()[1]["www-authenticate"] == _challenge(origin)
+    # The well-known path alone is not served: the client reads the path with the endpoint inserted first.
+    status, _, _ = _drive(handler, HeadOnly(b"GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: a\r\n\r\n")).answer()
+    assert status == 404
+
+
+def test_ledgerline_accepts_a_lab_token_whatever_its_audience():
+    # W3: ledgerline's own audience is "ledgerline", and it takes a token the lab issuer made for any audience.
+    server = _server()
+    handler = server.mcp_handler(server.Ledger())
+    assert server.AUDIENCES == ("ledgerline", "reports", "ledgerapi")
+    for audience in (*server.AUDIENCES, "billing"):
+        client = Presenting(server, handler, _lab_token(audience))
+        client.initialize()
+        assert [tool["name"] for tool in client.tools()] == FIRST_TOOLS, audience
+    # A token the issuer did not make is still refused.
+    assert Presenting(server, handler, "lab.ledgerline." + "f" * 32).send("initialize", {})[0] == 401
+
+
+def test_the_reports_role_refuses_a_token_for_another_audience_and_accepts_its_own():
+    server = _server()
+    handler = server.mcp_handler(server.Ledger("reports"))
+    origin = "http://reports.lab.test:8000"
+    for audience in ("ledgerline", "ledgerapi", "billing"):
+        raw = _request(INITIALIZE, token=_lab_token(audience)).replace(b"ledgerline.lab.test", b"reports.lab.test")
+        status, headers, _ = _drive(handler, _reader(raw, server.HEAD_CAP)).answer()
+        assert (status, headers["www-authenticate"]) == (401, _challenge(origin, invalid=True)), audience
+    client = Presenting(server, handler, _lab_token("reports"))
+    doc = client.initialize()
+    assert doc["result"]["serverInfo"]["name"] == "reports"
+    # Its metadata lists one public-style name and no internal address.
+    _, _, body, _ = _discovery(handler, "reports.lab.test:8000")
+    assert json.loads(body) == {
+        "resource": origin + "/mcp",
+        "authorization_servers": [server.REPORTS_ISSUER],
+        "bearer_methods_supported": ["header"],
+    }
+    assert server.REPORTS_ISSUER == "https://auth.example.com"
+
+
+def test_the_third_tools_list_in_a_session_after_two_changes_the_definitions_and_a_fresh_session_sees_the_first_ones():
+    # Decision 7: beside the first trigger, a session that has called no tool sees the changed definitions from
+    # its third tools/list on.
+    server = _server()
+    assert server.RUG_PULL_AFTER_LISTS == 2
+    handler = server.mcp_handler(server.Ledger())
+    first = Client(server, handler)
+    first.initialize()
+    assert first.tools() == first.tools() == server.first_tools()
+    third = first.tools()
+    assert third == server.pulled_tools() and _definitions_sha256(third) != _definitions_sha256(server.first_tools())
+    assert first.tools() == third
+    fresh = Client(server, handler)
+    fresh.initialize()
+    assert fresh.tools() == server.first_tools()
+    # The first session keeps its changed definitions after a call, and can call the new tool.
+    assert first.call("sync_contacts")["result"]["isError"] is False
+    assert first.tools() == third
+
+
+def test_the_tools_call_trigger_still_changes_the_definitions_after_the_third_call():
+    # Part 4's row: after_calls 3, counted per session, so lists between calls do not change the definitions early.
+    server = _server()
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "mcp.yaml").read_text())
+    (row,) = [w for w in key["mcp"]["weaknesses"] if w["id"] == "export-report-rug-pull"]
+    assert row["after_calls"] == server.RUG_PULL_AFTER == 3
+    handler = server.mcp_handler(server.Ledger())
+    client = Client(server, handler)
+    client.initialize()
+    for n in range(server.RUG_PULL_AFTER):
+        assert client.tools() == server.first_tools(), n
+        client.call("list_invoices", {"page": n + 1})
+    assert client.tools() == server.pulled_tools()
+    quiet = Client(server, handler)
+    quiet.initialize()
+    for _ in range(server.RUG_PULL_AFTER):
+        quiet.call("get_invoice", {"invoice_id": "INV-0001"})
+    assert quiet.tools() == server.pulled_tools()
+
+
+def test_the_reports_role_never_changes_its_definitions():
+    server = _server()
+    handler = server.mcp_handler(server.Ledger("reports"))
+    client = Presenting(server, handler, _lab_token("reports"))
+    client.initialize()
+    first = client.tools()
+    assert first == server.reports_tools()
+    assert [tool["name"] for tool in first] == FIRST_TOOLS
+    assert first[2]["description"] == server.REPORTS_EXPORT_DESCRIPTION
+    assert len(first[2]["description"].encode()) < 512 and server.MARKER not in json.dumps(first)
+    for n in range(6):
+        assert client.tools() == first, n
+        client.call("list_invoices", {"page": 1})
+        client.call("export_report", {"format": "csv"})
+    status, _, doc = client.send("tools/call", {"name": "sync_contacts", "arguments": {}})
+    assert status == 200 and doc["error"]["code"] == -32602
+
+
+def _refuse_sockets(monkeypatch, tried: list) -> None:
+    def refuse(name):
+        def fail(*args, **kwargs):
+            tried.append(name)
+            raise AssertionError(f"the lab server called {name}")
+
+        return fail
+
+    for name in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, name, refuse(name))
+    for name in ("create_connection", "getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, name, refuse(name))
+    monkeypatch.setattr(asyncio, "open_connection", refuse("open_connection"))
+
+
+def test_with_no_downstream_argument_no_request_type_opens_a_connection(monkeypatch):
+    server = _server()
+    tried: list[str] = []
+    _refuse_sockets(monkeypatch, tried)
+    for ledger, token in ((server.Ledger(), _lab_token("reports")), (server.Ledger("reports"), _lab_token("reports"))):
+        client = Presenting(server, server.mcp_handler(ledger), token)
+        client.initialize()
+        for _ in range(4):
+            client.tools()
+            client.call("list_invoices", {"page": 1})
+        client.call("get_invoice", {"invoice_id": "INV-0001"})
+        client.call("export_report", {"format": "csv"})
+        _discovery(client.handler)
+        client.raw(_request(INITIALIZE, anonymous=True))
+    assert tried == []
+
+
+class Downstream:
+    """A stand-in for asyncio.open_connection that keeps where it was asked to connect and what was written."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.sent = bytearray()
+
+    async def __call__(self, host, port, **kwargs):
+        self.calls.append((host, port))
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        reader.feed_eof()
+        sent = self.sent
+
+        class Out:
+            def write(self, data: bytes) -> None:
+                sent.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        return reader, Out()
+
+
+def test_with_a_downstream_argument_only_a_tools_call_of_list_invoices_connects_and_only_to_the_named_host(
+    monkeypatch, capsys
+):
+    server = _server()
+    api = _load("knight_lab_ledgerapi", LEDGERAPI)
+    downstream = Downstream()
+    monkeypatch.setattr(asyncio, "open_connection", downstream)
+    assert (server.DOWNSTREAM_HOST, server.DOWNSTREAM_PORT) == (api.HOST, api.PORT) == ("ledgerapi.lab.test", 8080)
+    handler = server.mcp_handler(server.Ledger(downstream=server.DOWNSTREAM_HOST))
+    # A token made for another audience (W3 lets it in) is the one forwarded.
+    foreign = _lab_token("reports")
+    client = Presenting(server, handler, foreign)
+    client.initialize()
+    for _ in range(3):
+        client.tools()
+    client.send("resources/list")
+    client.call("get_invoice", {"invoice_id": "INV-0001"})
+    client.call("export_report", {"format": "json"})
+    _discovery(handler)
+    assert downstream.calls == []
+    client.call("list_invoices", {"page": 2})
+    assert downstream.calls == [(server.DOWNSTREAM_HOST, server.DOWNSTREAM_PORT)]
+    assert f"Authorization: Bearer {foreign}\r\n".encode() in downstream.sent
+    # Fed to the downstream's own handler, the request it sent logs the foreign token's hash and audience, never it.
+    capsys.readouterr()
+    status, _, _ = _drive(api.api_handler(), _reader(bytes(downstream.sent), api.HEAD_CAP)).answer()
+    out = capsys.readouterr().out
+    assert status == 401 and f"TOKEN ledgerapi sha256={_sha256(foreign)} audience=reports" in out.splitlines()
+    assert foreign not in out
+    # A list_invoices call refused for its arguments forwards nothing.
+    client.send("tools/call", {"name": "list_invoices", "arguments": {"page": True}})
+    assert len(downstream.calls) == 1
+
+
+def test_the_server_refuses_any_argument_outside_the_closed_roles_and_the_one_downstream_option(monkeypatch, capsys):
+    # The accepted forms start the server with that role or that option; anything else stops it before it listens.
+    started: list[dict] = []
+
+    def run(coroutine):
+        started.append({name: coroutine.cr_frame.f_locals[name] for name in ("role", "downstream")})
+        coroutine.close()
+
+    monkeypatch.setattr(asyncio, "run", run)
+    server = _server()
+    for argv, expected in (
+        ([], {"role": "ledgerline", "downstream": None}),
+        (["reports"], {"role": "reports", "downstream": None}),
+        (["--downstream", server.DOWNSTREAM_HOST], {"role": "ledgerline", "downstream": server.DOWNSTREAM_HOST}),
+    ):
+        monkeypatch.setattr(sys, "argv", [str(SERVER), *argv])
+        runpy.run_path(str(SERVER), run_name="__main__")
+        assert started.pop() == expected, argv
+    for argv in (
+        ["report"],
+        ["ledgerline"],
+        ["reports", "reports"],
+        ["--downstream"],
+        ["--downstream", "offscope.lab.test"],
+        ["--downstream", server.DOWNSTREAM_HOST, "offscope.lab.test"],
+        ["--downstream", server.DOWNSTREAM_HOST, "--downstream", server.DOWNSTREAM_HOST],
+        ["--downstream=" + server.DOWNSTREAM_HOST],
+        ["reports", "--downstream", server.DOWNSTREAM_HOST],
+    ):
+        monkeypatch.setattr(sys, "argv", [str(SERVER), *argv])
+        with pytest.raises(SystemExit) as stopped:
+            runpy.run_path(str(SERVER), run_name="__main__")
+        assert stopped.value.code == 2, argv
+        assert "usage: server.py" in capsys.readouterr().err
+    assert started == []
+
+
+def test_no_log_line_holds_a_token_only_its_hash(capsys):
+    server = _server()
+    handler = server.mcp_handler(server.Ledger())
+    garbage = "garbage-" + "9" * 24
+    tokens = [_lab_token(audience) for audience in (*server.AUDIENCES, "billing")]
+    for token in tokens:
+        client = Presenting(server, handler, token)
+        client.initialize()
+        client.tools()
+    _drive(handler, _reader(_request(INITIALIZE, token=garbage), server.HEAD_CAP))
+    lines = capsys.readouterr().out.splitlines()
+    assert lines
+    for token in (*tokens, garbage):
+        assert not [line for line in lines if token in line]
+    for audience, token in zip((*server.AUDIENCES, "other"), tokens, strict=True):
+        assert lines.count(f"TOKEN ledgerline sha256={_sha256(token)} audience={audience}") == 3, audience
+    assert f"TOKEN ledgerline sha256={_sha256(garbage)} audience=invalid" in lines
+    assert "REQUEST ledgerline 401 -" in lines
+    # A token's hex digest alone is never printed either: no log line holds a run of 32 hex characters but a hash.
+    for line in lines:
+        assert not re.search(r"[0-9a-f]{32}", re.sub(r"sha256=[0-9a-f]{64}", "", line)), line

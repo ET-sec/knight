@@ -111,6 +111,10 @@ class FakeDaemon:
         elif args[0] == "info":
             # doctor's two checks read the same reply a call's identity does.
             out = INFO.decode()
+        elif args[0] == "exec" and str(args[1]).endswith("-holder"):
+            # OOM-FC: the holder reads its parent cgroup, a clean fresh parent (counted False), through the same bounded
+            # reader a tool container uses; the before and after reads give the same answer here.
+            out = "oom_kill 0\noom 0\nprocs 1\nlocalevents 0\n"
         elif args[0] == "exec" and args[2:] == ["/bin/sh", "/usr/local/bin/guard.sh", "ready"]:
             # A guard's ready probe exits 1 on the first look and 0 on the second, so the start loop also asks whether
             # it is still there.
@@ -134,13 +138,19 @@ class FakeDaemon:
             return Container(cmd, done.stdout, False)
         self.calls.append((list(cmd), kwargs.get("env")))
         if dockerargv.args(cmd)[0] == "info":
-            # Each call asks its daemon who it is, through the same bounded reader a tool container uses.
-            return Container(cmd, INFO, False)
+            # Each call asks its daemon who it is, through the same bounded reader a tool container uses. The
+            # default-runtime read (OOM-FC M1, _default_runtime) is answered runc, so a holder-path call is not refused
+            # on this daemon, as every other info fake answers it (dockerinfo, test_run, test_reconcile).
+            return Container(cmd, b"runc\n" if "{{.DefaultRuntime}}" in cmd else INFO, False)
         if dockerargv.args(cmd)[0] in ("inspect", "rm"):
             # Each tool container that returned has its State read and is then removed; every one of them exited 0.
             answered = dockerinfo.after_run(list(cmd))
             assert answered is not None, cmd
             return Container(cmd, answered.stdout.getvalue(), False)
+        if dockerargv.args(cmd)[0] == "run" and any(str(w).endswith("-holder") for w in cmd):
+            # OOM-FC: the holder's own docker run (--detach), started before the tool. It carries the call's labels, so it
+            # must be answered here, before the hang and flood branches below that match those labels on the tool.
+            return Container(cmd, b"", False)
         if "-sL" in cmd:
             return Container(cmd, ADDRESS, False)
         if "/opt/knight/fetch.py" in cmd:
@@ -249,7 +259,8 @@ def test_every_container_knight_starts_keeps_no_log(verified, monkeypatch, real_
     assert any("-d" in args for args in runs) and any("-d" not in args for args in runs)
     for args in runs:
         driver = args.index("--log-driver")
-        assert args[driver + 1] == "none" and args[:driver] in (["run"], ["run", "-d", "--rm"], ["run", "-i", "--rm"]), args
+        # OOM-FC: the holder's run leads with --detach (no --rm; Knight removes it itself, as it does a tool's container).
+        assert args[driver + 1] == "none" and args[:driver] in (["run"], ["run", "-d", "--rm"], ["run", "-i", "--rm"], ["run", "--detach"]), args
 
 
 # --- the lanes daemon, from the operator's knight.toml ------------------------------------

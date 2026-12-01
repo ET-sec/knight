@@ -21,9 +21,10 @@ HEX = re.compile(r"[0-9a-f]{64}")
 
 @pytest.fixture
 def root(tmp_path):
-    """A copy of the parts of the repository the hash reads: the catalog, the profiles, four build folders and the
-    wrapper tree the nmap folder hash covers (images.WRAPPED)."""
-    for name in ("catalog", "profiles", "guard", "nmap", "zap", "osint", "wrapper"):
+    """A copy of the parts of the repository the hash reads: the catalog, the profiles, the build folders every call's
+    exec_sha256 covers (the guard's and the holder's, among the tools') and the wrapper tree the nmap folder hash
+    covers (images.WRAPPED)."""
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "osint", "wrapper"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -68,10 +69,13 @@ def test_the_hash_is_canonical_json_with_a_format_member(root):
 
 def test_the_members_name_what_runs_and_never_the_address(root):
     members = binding.members("web", "zap", "baseline", {"port": 8080}, root=root)
-    assert set(members) == {"format", "profile", "catalog", "image", "guard_image", "resolver", "isolation", "network_mode", "limits", "capabilities"}
+    assert set(members) == {"format", "profile", "catalog", "image", "guard_image", "holder_image", "resolver", "isolation", "network_mode", "limits", "capabilities"}
     assert members["network_mode"] == {"kind": "guarded", "port": 8080}
     assert members["image"].startswith("build:zap@") and HEX.fullmatch(members["image"].split("@", 1)[1])
     assert members["guard_image"].startswith("build:guard@")
+    # The holder image joins the binding as the guard's does: a holder/ folder that changed
+    # after the call's exec_sha256 was taken no longer runs under the old approval.
+    assert members["holder_image"].startswith("build:holder@") and HEX.fullmatch(members["holder_image"].split("@", 1)[1])
     assert members["limits"]["max_output_mb"] == 64
     assert members["catalog"]["class"] == "scan" and members["catalog"]["single_port"] is True
     # The projection holds these keys and no others: a key added to it has to get a row in EDITS below. zap is not
@@ -223,7 +227,7 @@ def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
     hashes = {"start": zap(root)}
     for name, edit in MATRIX.items():
         copy = tmp_path / "edits" / name
-        for folder in ("catalog", "profiles", "guard", "nmap", "zap", "wrapper"):
+        for folder in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "wrapper"):
             shutil.copytree(root / folder, copy / folder)
         with pytest.MonkeyPatch.context() as mp:
             edit(copy, mp)
@@ -382,9 +386,10 @@ def runnable():
 
 
 def inputs_for(lane, tool, prof):
-    """Inputs a call to this profile could carry: a finding id and a port wherever the profile gives no default."""
+    """Inputs a call to this profile could carry: a finding id, a port and an MCP server id wherever the profile gives
+    no default."""
     specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
-    fill = {"finding": "F-" + "0" * 24, "port": 80}
+    fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports"}
     return {k: fill[s["type"]] for k, s in specs.items() if "default" not in s and s["type"] in fill}
 
 
@@ -534,7 +539,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/naabu", "scout/nmap", "web/replay/request",
+WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/naabu", "scout/nmap", "web/replay/request",
                  "web/scrapling/fetch", "web/zap/baseline"}
 
 
@@ -683,3 +688,92 @@ def test_garaks_endpoint_bound_respelled_is_refused_at_load_and_never_hashes_as_
     assert str(caught.value) == ("cannot read the catalog: catalog: garak endpoint_bound must be true or false, in lower, "
                                  "title or upper case; the gate binds the endpoint rule only to the boolean true, so Knight "
                                  "judges no call against this catalog")
+
+
+# --- Commit 1b.4: the egress proxy's mode, image and caps are bound ------------------------------------
+# A profile that opts in to the egress proxy hashes an `egress_proxy` member: its mode, the proxy's image named from its
+# build folder, `build:egress@<hash of every file in the folder>`, and the four caps it runs under. Each test below
+# failed before 1b.4: no profile could name a proxy map, so the map would not load and no member was bound.
+
+PROXY_MAP = {"mode": "terminate", "max_exchanges": 8, "max_log_bytes": 1 << 20, "max_body": 0, "max_reply": 1 << 20}
+REPLAY = ("web", "replay", "request")
+REPLAY_INPUTS = {"finding": "F-" + "0" * 24, "port": 443, "scheme": "https"}
+# The map the shipped replay profile names since 1b.6: three sends, no body, a reply up to 4 MiB, a log up to 16 MiB.
+REPLAY_PROXY = {"mode": "terminate", "max_exchanges": 3, "max_log_bytes": 16 << 20, "max_body": 0, "max_reply": 4 << 20}
+
+
+def proxied_replay(root: Path, proxy: dict) -> None:
+    """Give the replay profile under `root` a proxy map, written at the end of its file."""
+    path = root / "profiles" / "web" / "replay.request.yaml"
+    text = path.read_text(encoding="utf-8").split("\nproxy: ", 1)[0].rstrip("\n")
+    path.write_text(text + "\nproxy: " + json.dumps(proxy) + "\n", encoding="utf-8")
+
+
+def replay(root: Path) -> dict:
+    return binding.members(*REPLAY, REPLAY_INPUTS, root=root)
+
+
+# The two proxy flags the shipped replay profile passes since 1b.6, which only a profile with a proxy map may name.
+PROXY_WORDS = ', --proxy, "{proxy.url}", --trust, "{proxy.trust}"'
+
+
+def unproxied_replay(root: Path) -> None:
+    """Take the replay profile under `root` back to no proxy map and no proxy flags, as it was before 1b.6."""
+    path = root / "profiles" / "web" / "replay.request.yaml"
+    text = path.read_text(encoding="utf-8").split("\nproxy: ", 1)[0].rstrip("\n")
+    assert text.count(PROXY_WORDS) == 2
+    path.write_text(text.replace(PROXY_WORDS, "") + "\n", encoding="utf-8")
+
+
+def test_the_proxy_changes_exec_sha256(whole_root):
+    unproxied_replay(whole_root)
+    plain = replay(whole_root)
+    assert "egress_proxy" not in plain
+    proxied_replay(whole_root, PROXY_MAP)
+    bound = replay(whole_root)
+    image = images.build_ref("egress", images.source_sha256("egress", whole_root))
+    assert bound["egress_proxy"] == {"mode": "terminate", "image": image, "limits": {k: v for k, v in PROXY_MAP.items() if k != "mode"}}
+    assert image.startswith("build:egress@") and HEX.fullmatch(image.split("@", 1)[1])
+    # An approval for the call without the proxy does not cover it with the proxy: beside the profile's bytes, the
+    # proxy member is all the map added.
+    assert binding.digest(bound) != binding.digest(plain)
+    assert {m for m in bound if bound.get(m) != plain.get(m)} == {"profile", "egress_proxy"}
+    # An edit to the proxy's build folder moves the hash, and nothing but the proxy member.
+    append(whole_root / "egress" / "serve.py", "# rebuilt\n")
+    rebuilt = replay(whole_root)
+    assert binding.digest(rebuilt) != binding.digest(bound)
+    assert {m for m in rebuilt if rebuilt[m] != bound[m]} == {"egress_proxy"}
+
+
+def test_the_proxys_caps_are_in_exec_sha256(whole_root):
+    proxied_replay(whole_root, PROXY_MAP)
+    seen = {binding.digest(replay(whole_root))}
+    for key, value in (("max_exchanges", 9), ("max_log_bytes", 2 << 20), ("max_body", 4096), ("max_reply", 2 << 20)):
+        proxied_replay(whole_root, {**PROXY_MAP, key: value})
+        moved = replay(whole_root)
+        assert moved["egress_proxy"]["limits"][key] == value
+        assert binding.digest(moved) not in seen, key
+        seen.add(binding.digest(moved))
+
+
+def test_the_exec_sha256_golden_moves_for_replay_request_only(whole_root):
+    # 1b.6: web/replay/request is the one shipped profile that opts in to the proxy, so it alone hashes a proxy member
+    # and its golden row moved with the map and the two proxy flags. Every other profile hashes none and keeps its row,
+    # and an edit to the proxy's build folder moves the replay row alone. Failed before 1b.6: no shipped profile named a
+    # proxy map, so the set below was empty.
+    proxied = set()
+    for call in runnable():
+        if profile.load(call[0], call[1], catalog_profile=call[2]).proxy is not None:
+            proxied.add(golden_key(*call))
+            assert "egress_proxy" in binding.members(*call, inputs_for(*call))
+            continue
+        assert "egress_proxy" not in binding.members(*call, inputs_for(*call))
+    assert proxied == {"web/replay/request"}
+    assert profile.load(*REPLAY[:2], catalog_profile=REPLAY[2]).proxy == REPLAY_PROXY
+    before = every_hash(whole_root)
+    assert before == json.loads(GOLDEN.read_text(encoding="utf-8"))
+    # The row the replay profile hashed before it opted in, in 1b.4's golden file.
+    assert before["web/replay/request"] != "8703480dae87cf2bd59a6f5a464c77c90ba120bdc7e5282cda312cfe270fc6fe"
+    append(whole_root / "egress" / "serve.py", "# rebuilt\n")
+    after = every_hash(whole_root)
+    assert {key for key in before if before[key] != after[key]} == proxied

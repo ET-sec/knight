@@ -678,7 +678,7 @@ def test_the_config_garak_run_writes_names_no_parallel_setting(tmp_path, monkeyp
 # What would turn on one of LiteLLM's logging callbacks, each of which runs pip install for its package when it is
 # missing (litellm_logging.py's sentry and slack, integrations/supabase.py), and the image has no pip; and the otel
 # callback, beside which three Arize Phoenix variables (`PHOENIX_API_KEY` and two more) add Arize Phoenix
-# (litellm_logging.py:5394).
+# (litellm_logging.py:6428).
 LITELLM_WORDS = re.compile(r"litellm|callback|sentry|slack|supabase|phoenix|arize|otel", re.IGNORECASE)
 
 
@@ -857,8 +857,8 @@ PIN_EDITS = {
                      "naabu/tool.lock: artifact module github.com/projectdiscovery/naabu/v2 v2.7.0 is not a line of naabu/go.sum"),
     "zap image": ("zap", "Dockerfile", "zaproxy:2.17.0@sha256:9624", "zaproxy:2.17.0@sha256:8624",
                   "zap/tool.lock: artifact image ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624"),
-    "scrapling wheel": ("crawler", "requirements.txt", "sha256:ae66bde9", "sha256:be66bde9",
-                        "crawler/tool.lock: artifact scrapling-0.4.15-py3-none-any.whl is not a hash crawler/requirements.txt pins"),
+    "scrapling wheel": ("crawler", "requirements.txt", "sha256:c9eb0ef2", "sha256:d9eb0ef2",
+                        "crawler/tool.lock: artifact scrapling-0.5.1-py3-none-any.whl is not a hash crawler/requirements.txt pins"),
 }
 
 

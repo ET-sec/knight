@@ -149,6 +149,37 @@ def ai_profile(**profiles: bool):
         remove_ai_services()
 
 
+def mcp_services() -> list[str]:
+    """The services of the lab's mcp profile, in the compose file's order."""
+    doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
+    return [name for name, row in doc["services"].items() if lab.MCP in row.get("profiles", [])]
+
+
+def remove_mcp_services() -> None:
+    """Stop and remove the mcp profile's services, and only those, as remove_ai_services removes the ai profile's. A
+    removal touches no network, so the IPv6 override is not named."""
+    out = docker("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.MCP,
+                 "rm", "--stop", "--force", *mcp_services(), timeout=lab.WAIT_SECONDS + 60)
+    if out.returncode != 0:
+        raise AssertionError(f"the mcp services were not removed: {out.stderr.strip()[-300:]}")
+
+
+@contextmanager
+def mcp_profile(**profiles: bool):
+    """The lab up with the mcp profile and `profiles` for the block, and the mcp services removed after it.
+
+    The lab jobs take the lab down with main's pinned line, which names lab.PROFILES and so leaves mcp out, as it
+    leaves ai out. The removal is in a finally, so it runs when the block raises and when the lab does not come up.
+    Every live test that starts the mcp profile does it here, through an mcp_lab fixture of its module
+    (tests/test_livelab.py test_only_livelab_starts_the_mcp_profile).
+    """
+    try:
+        lab.up(mcp=True, **profiles)
+        yield
+    finally:
+        remove_mcp_services()
+
+
 def wait_stopped(engagement_id: str, started: float, seconds: float) -> float:
     """Seconds from `started` (a time.monotonic reading) until no container of this engagement runs on the lanes daemon.
 

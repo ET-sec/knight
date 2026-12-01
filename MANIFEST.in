@@ -3,6 +3,7 @@ graft catalog
 graft profiles
 graft guard
 graft broker
+graft egress
 graft crawler
 graft zap
 graft garak

@@ -181,7 +181,7 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
     method and path, and the param `_append` also reads) that this grouping, `_append` and `Group` read, or route those
     reads through its row first; a finding whose location lacks one of them, or holds one of another type, is refused
     by name (NO_LOCATION) before any group is made."""
-    candidates = [f for f in findings.collect(engagement) if f["status"] == "candidate"]
+    candidates = [f for f in findings.collect_complete(engagement) if f["status"] == "candidate"]
     if only:
         ids = {f["id"] for f in candidates}
         for fid in only:
@@ -363,7 +363,7 @@ def _listed(engagement: str) -> dict[str, dict[str, Any]] | str:
     """The findings collect lists at the chain's head, by id, or why it lists none."""
     head, _entries = records.counted(engagement)
     try:
-        return {f["id"]: f for f in findings.collect(engagement, upto=head["seq"] if head is not None else None)}
+        return {f["id"]: f for f in findings.collect_complete(engagement, upto=head["seq"] if head is not None else None)}
     except findings.FindingError as exc:
         return f"findings.collect lists no finding at the head, so no verdict is written: {exc}"
 

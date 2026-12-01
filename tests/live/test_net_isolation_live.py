@@ -293,11 +293,10 @@ def tool(net, script, *, memory="512m", pids=128, stdin=None):
 @needs_opa
 @pytest.mark.parametrize("case", list(f3.CASES))
 def test_a_tool_over_its_memory_limit_is_killed(net, tmp_path, monkeypatch, request, case):
-    """Knight's own call on knight-net's daemon: run.execute of the nmap call through F3's Probe
+    """Knight's own call on knight-net's daemon: run.execute of the nmap call through the Probe
     (tests/live/test_memory_record_live.py), whose real backend is container.Docker(net). The tool container runs
-    under runc with no --rm, docker inspect reads Docker's record and docker rm -f removes it. Run 3 on the Mac failed
-    the old raw exit check on case B, exit 0 with "Killed" on stderr, since it judged docker run's exit; this test
-    judges Knight's call, which reads Docker's record of the kill."""
+    under runc with no --rm, docker inspect reads its State and docker rm -f removes it. This test judges Knight's call
+    by the memory verdict, which weighs Docker's record and the call's own parent cgroup count."""
     result, probe, states, eng = f3._call(tmp_path, monkeypatch, case, "runc", container.Docker(net))
     f3._print(request, "runc", case, result, probe, states)
     # Knight removed the tool container once it read the record, a failed call's as well as the control's. Checked
@@ -306,23 +305,19 @@ def test_a_tool_over_its_memory_limit_is_killed(net, tmp_path, monkeypatch, requ
     code = f3.CASES[case][1]
     assert len(probe.outcomes) == 1 and len(states) == 1
     record = probe.outcomes[0].memory
-    assert record is not None and record.oom_killed is (case != "control"), (record, states)
+    assert record is not None and result.record is not None, (record, states)
     assert json.loads(states[0])["ExitCode"] == code
-    assert result.record is not None
     failure = json.loads(sealed.text(result.record)).get("failure")
     if case == "control":
+        assert record.oom_killed is False and record.counted is False, (record, states)
         assert result.status == "done", result.reasons
         # The one port of the scan the probe prints, read from the scan's own XML.
         port = int(ElementTree.fromstring(f3.NMAP_XML).find(".//port").get("portid"))
         assert [a["port"] for a in run.assets(eng, "r1")] == [port]
     else:
-        # The reason and the failure F3's merged run._exit_reason gives this exit with Docker's record of a kill.
-        reason, failed = run._exit_reason(code, None, {}, None, {}, oom=True)
-        assert failed == "tool_exit"
-        assert result.status == "failed"
-        assert result.reasons == [reason]
-        assert failure == failed
-        assert result.assets is None
+        # The memory verdict fails an over-limit call: killed whether Docker recorded it or only knight-net's own parent
+        # cgroup counted it (f3.outcome_problems), failed as the tool's exit with nothing kept.
+        assert f3.outcome_problems(record.oom_killed, record.counted, result.status, result.reasons, failure, result.assets) == [], (record, states)
     calls = [e["data"] for e in audit.read(eng) if e["kind"] == "call"]
     assert calls[-1]["status"] == result.status
 

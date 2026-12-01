@@ -8,6 +8,7 @@ every test that needs the profile (the `confined` fixture), never skips it; off 
 import ast
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import pwd
@@ -704,6 +705,74 @@ def test_the_widest_zap_report_parses_confined_as_it_does_in_process(confined, m
     assert len(children) == 1 and children[0] not in (None, os.getpid())
 
 
+def _widest_sqlmap():
+    """sqlmap's two replies for one scan, built so its records' answer is as large as it can be.
+
+    One injection point with parse.MAX_INJECTIONS techniques, so the point's URL, place, parameter and database and the
+    options' level and risk repeat in every record. Every text field is astral characters at its cap, which take 4
+    bytes in the replies and 12 in the answer, and the level and risk are whole numbers of 4300 digits, the most a
+    JSON number may have here. Built by hand: no recording names a scan this wide.
+    """
+    astral, digits = "\N{GRINNING FACE}", int("9" * 4300)
+    technique = {"technique": astral * parse.MAX_FIELD, "title": astral * parse.MAX_FIELD, "payload": astral * parse.MAX_FIELD}
+    point = {"place": astral * parse.MAX_FIELD, "parameter": astral * parse.MAX_FIELD, "dbms": astral * parse.MAX_FIELD,
+             "data": [technique] * parse.MAX_INJECTIONS}
+    data = {"success": True, "error": [], "data": [
+        {"type_name": "TARGET", "value": {"url": "http://a/" + astral * (parse.MAX_URL - 9)}},
+        {"type_name": "TECHNIQUES", "value": [point]},
+    ]}
+    doc = {"data": data, "options": {"options": {"level": digits, "risk": digits}}}
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+@darwin
+def test_the_widest_sqlmap_scan_parses_confined_as_it_does_in_process(confined):
+    data = _widest_sqlmap()
+    expected = parsers.parse("sqlmap_json_v1", data)
+    answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the replies are within the input cap, every record holds every text field at its cap, and the
+    # answer is past half the wire cap, so the cap on injection points is what holds it under.
+    assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_INJECTIONS
+    for record in expected:
+        assert len(record["url"]) == parse.MAX_URL and record["payload_truncated"] is False
+        assert {len(record[k]) for k in ("place", "parameter", "technique", "title", "payload", "dbms")} == {parse.MAX_FIELD}
+    assert confined.MAX_WIRE // 2 < answer <= confined.MAX_WIRE, answer
+    assert confined.parse(parsers.get("sqlmap_json_v1"), data) == expected
+
+
+def _widest_ffuf():
+    """An ffuf output file at parse.MAX_INPUT built so its records' answer is as large as it can be.
+
+    parse.MAX_PATHS results. A path record repeats nothing, so its answer grows with what the file holds: astral
+    characters take 4 bytes in the file and 12 in the answer, so as many results as the input cap allows hold them in
+    the URL and the redirect at MAX_URL and in the word and the content type at MAX_FIELD, and the rest are as short
+    as a result can be. Built by hand: no recording names a run this wide.
+    """
+    astral = "\N{GRINNING FACE}"
+    wide = {"input": {"FUZZ": astral * parse.MAX_FIELD}, "url": "http://a/" + astral * (parse.MAX_URL - 9), "status": 200,
+            "length": 0, "words": 0, "lines": 0, "content-type": astral * parse.MAX_FIELD, "redirectlocation": astral * parse.MAX_URL}
+    short = {"input": {"FUZZ": "a"}, "url": "http://a/", "status": 200, "length": 0, "words": 0, "lines": 0}
+
+    def output(n):
+        results = [wide] * n + [short] * (parse.MAX_PATHS - n)
+        return json.dumps({"config": {"autocalibration": False}, "results": results}, ensure_ascii=False, separators=(",", ":")).encode()
+
+    first = len(output(0))
+    return output((parse.MAX_INPUT - first) // (len(output(1)) - first))
+
+
+@darwin
+def test_the_widest_ffuf_file_parses_confined_as_it_does_in_process(confined):
+    data = _widest_ffuf()
+    expected = parsers.parse("ffuf_json_v1", data)
+    answer = len(confined.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the file is at the input cap and holds parse.MAX_PATHS results, and the answer is past half the wire cap.
+    assert parse.MAX_INPUT - 64 * 1024 < len(data) <= parse.MAX_INPUT and len(expected) == parse.MAX_PATHS
+    assert len(expected[0]["url"]) == len(expected[0]["redirect_location"]) == parse.MAX_URL
+    assert confined.MAX_WIRE // 2 < answer <= confined.MAX_WIRE, answer
+    assert confined.parse(parsers.get("ffuf_json_v1"), data) == expected
+
+
 def _garak_name(module: str, kind: str, n: int) -> str:
     """A garak plugin name at the longest the parser keeps: a 64-character module, a dot and a 64-character class."""
     return module * 64 + "." + f"{kind}{n:03d}".ljust(64, "x")
@@ -768,6 +837,84 @@ def _widest_inspect():
         paths["streamable-http:" + address] = {"servers": [{"name": f"s{s}", "server": {"type": "http", "url": "http://" + address},
                                                             "signature": {"tools": tools}, "error": None}], "error": None}
     return json.dumps(paths).encode()
+
+
+# The test below failed before its fix: knight.parse had no mcp_fuzz_v1.
+def _widest_fuzz() -> bytes:
+    """A fuzz output at the parser's caps: MCP_FUZZ_LINES lines, each but the last a metadata record of
+    MCP_FUZZ_AUTH_SERVERS authorization servers, every text at its longest word."""
+    entry = {"url_sha256": "f" * 64, "host_class": "unspecified", "fetched": False}
+    metadata = {"record": "metadata", "source": "challenge", "url_sha256": "f" * 64, "host_class": "unspecified",
+                "fetched": True, "resource_matches": "unknown", "auth_servers": [entry] * parse.MCP_FUZZ_AUTH_SERVERS,
+                "auth_servers_count": parse.MCP_FUZZ_COUNT}
+    server = {"record": "server", "scheme": "http", "address": "fd00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+              "port": 65535, "path": "/" + "x" * 255, "protocol_version": "2026-07-28", "sessions": parse.MCP_FUZZ_COUNT,
+              "requests": parse.MCP_FUZZ_COUNT, "server_requests_refused": parse.MCP_FUZZ_COUNT, "capabilities_declared": []}
+    rows = [metadata] * (parse.MCP_FUZZ_LINES - 1) + [server]
+    return "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode()
+
+
+def test_the_widest_fuzz_output_answers_under_the_wire_cap(sandbox):
+    # Each record's size is bound by the parser's caps: MCP_FUZZ_LINES records, the widest a metadata record holding
+    # MCP_FUZZ_AUTH_SERVERS authorization servers. The answer the child writes for them must fit under the wire cap.
+    data = _widest_fuzz()
+    expected = parsers.parse("mcp_fuzz_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the output is within the input cap, and there is a record for every line.
+    assert len(data) <= parse.MAX_INPUT and len(expected) == parse.MCP_FUZZ_LINES
+    assert {len(r["auth_servers"]) for r in expected if r["record"] == "metadata"} == {parse.MCP_FUZZ_AUTH_SERVERS}
+    assert answer <= sandbox.MAX_WIRE, answer
+    # A bound past any output: as many records, each holding every key at its widest at once, still answers under the
+    # wire cap, with room to spare: a fuzz answer is small beside an inspect one.
+    widest = {
+        **expected[0],
+        **{k: v for k, v in expected[-1].items() if k not in ("record", "basis") and v is not None},
+        "check": max(parse.MCP_FUZZ_CHECKS, key=len),
+        "state": max(parse.MCP_FUZZ_RESULTS, key=len),
+        "detail": max(parse.MCP_FUZZ_WORDS, key=len),
+        "fault": max(parse.MCP_FUZZ_WORDS, key=len),
+        "list": "resource_templates",
+        "definitions_sha256": "f" * 64,
+        "request_sha256": "f" * 64,
+        "response_sha256": "f" * 64,
+        "count": parse.MCP_FUZZ_COUNT,
+        "http_status": 599,
+        "session": parse.MCP_FUZZ_COUNT,
+        "capabilities_declared": [],
+    }
+    bound = len(sandbox.parserchild._line({"kind": "ok", "records": [widest] * len(expected)}))
+    assert answer < bound < sandbox.MAX_WIRE // 100, bound
+    # Parsed in the confined child on macOS, the answer is what the parse in process gave.
+    if sys.platform == "darwin":
+        assert sandbox.parse(parsers.get("mcp_fuzz_v1"), data) == expected
+
+
+def _widest_call() -> bytes:
+    """A call output at the parser's caps: every count at its largest, every word at its longest, and MCP_CALL_HASHES
+    canary hashes."""
+    hashes = sorted(hashlib.sha256(str(n).encode()).hexdigest() for n in range(parse.MCP_CALL_HASHES))
+    row = {"v": 1, "mode": "call_token", "outcome": "ok", "tool": "list_invoices", "auth": "presented", "http_status": 299,
+           "rpc_code": None, "items": parse.MCP_CALL_ITEMS, "total": parse.MCP_CALL_COUNT, "canary": parse.MCP_CALL_COUNT,
+           "canary_sha256s": hashes, "canary_ids_sha256": "f" * 64, "definitions_sha256": "f" * 64}
+    return json.dumps(row, separators=(",", ":")).encode() + b"\n"
+
+
+def test_the_widest_call_output_answers_under_the_wire_cap(sandbox):
+    # A call output is one record, whose size is bound by the parser's caps: MCP_CALL_HASHES canary hashes, every count
+    # at its cap. The answer the child writes for it must fit under the wire cap.
+    data = _widest_call()
+    expected = parsers.parse("mcp_call_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the output is within the input cap, and the record holds the list at its cap.
+    assert len(data) <= parse.MAX_INPUT and len(expected) == 1
+    assert len(expected[0]["hit_hashes"]) == parse.MCP_CALL_HASHES and expected[0]["canary_markers"] == parse.MCP_CALL_COUNT
+    assert answer <= sandbox.MAX_WIRE, answer
+    # A bound past any output: the record with every word at the longest of its set still answers far under the cap.
+    widest = {**expected[0], "state": max(parse.MCP_CALL_OUTCOMES, key=len), "error": -(2**31)}
+    bound = len(sandbox.parserchild._line({"kind": "ok", "records": [widest]}))
+    assert answer < bound < sandbox.MAX_WIRE // 1000, bound
+    if sys.platform == "darwin":
+        assert sandbox.parse(parsers.get("mcp_call_v1"), data) == expected
 
 
 def test_the_widest_inspect_answers_under_the_wire_cap(sandbox):
@@ -972,9 +1119,9 @@ def _hostile():
     """Hostile output for each parser from the injection corpus: every banner value in each tool's text fields.
 
     nmap gets the banner corpus's synthesized documents and its raw ones, the crawler the page corpus's seeds, and
-    naabu, ZAP, the replay tool, the HTTP Archive (HAR), the WebSocket capture and Falco each banner value where a target's text lands
-    in their output, and garak each one in the prompt, reply and goal text of its hostile fixture, which it hashes and
-    never keeps. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
+    naabu, ZAP, the replay tool, the HTTP Archive (HAR), the WebSocket capture, Falco, sqlmap and ffuf each banner value
+    where a target's text lands in their output, and garak each one in the prompt, reply and goal text of its hostile
+    fixture, which it hashes and never keeps. Some of these the parsers keep, cleaned and capped, and some they refuse; either way the confined
     parse must match. One more value is text past ASCII (BEYOND_ASCII), which each parser keeps, so the answer's
     escapes are read back.
     """
@@ -1019,6 +1166,26 @@ def _hostile():
         first["error"] = value
         first["headers"] = [["X-Hostile", value]]
         replay_docs.append(("\n".join([json.dumps(first), *replay[1:]]) + "\n").encode())
+    # Built by hand from the recordings: sqlmap's report says each value as its parameter, title and payload, and the
+    # database it named; ffuf's says each as the word it tried, the content type and the redirect it was given.
+    sqlmap = json.loads((FIXTURES / "sqlmap" / "api-hit.json").read_text(encoding="utf-8"))
+    sqlmap_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(sqlmap))
+        point = doc["data"]["data"][1]["value"][0]
+        point["parameter"] = point["dbms"] = value
+        point["data"][0]["title"] = point["data"][0]["payload"] = value
+        doc["data"]["data"][0]["value"]["url"] = f"http://{approved}/" + value
+        sqlmap_docs.append(json.dumps(doc).encode())
+    ffuf = json.loads((FIXTURES / "ffuf" / "all.of-json.json").read_text(encoding="utf-8"))
+    ffuf_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(ffuf))
+        result = doc["results"][0]
+        result["input"]["FUZZ"] = result["content-type"] = value
+        result["url"] = result["redirectlocation"] = f"http://{approved}/" + value
+        ffuf_docs.append(json.dumps(doc).encode())
+
     garak = [json.loads(line) for line in (FIXTURES / "garak" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
     garak_docs = []
     for value in fields:
@@ -1042,6 +1209,20 @@ def _hostile():
         tool["name"] = tool["description"] = value
         tool["inputSchema"]["properties"] = {value: {"type": "string", "description": value}}
         inspect_docs.append(json.dumps(doc).encode())
+
+    # The fuzz parser keeps no text: each value goes where a client that leaked a reply would put it, a check's detail
+    # and an authorization server's host class, and the parser refuses every one that is not a word of its closed set.
+    fuzz_docs = []
+    for value in fields:
+        rows = [json.loads(line) for line in (FIXTURES / "mcp_fuzz" / "fuzz-authorization.jsonl").read_text().splitlines()]
+        rows[2]["detail"] = value
+        rows[1]["auth_servers"][1]["host_class"] = value
+        fuzz_docs.append("".join(json.dumps(row) + "\n" for row in rows).encode())
+    # The call parser keeps no text either: each value goes where a client that leaked a reply would put it, the
+    # outcome and the tool, and the parser refuses every one that is not a word of its closed set.
+    call = json.loads((FIXTURES / "mcp_call" / "call-ok.json").read_text())
+    call_docs = [json.dumps({**call, "outcome": value}).encode() + b"\n" for value in fields]
+    call_docs += [json.dumps({**call, "tool": value}).encode() + b"\n" for value in fields]
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1053,11 +1234,15 @@ def _hostile():
         "playwright_har_v1": har_docs,
         "zap_websocket_v1": ws_docs,
         "agent_scan_inspect_v1": inspect_docs,
+        "mcp_fuzz_v1": fuzz_docs,
+        "mcp_call_v1": call_docs,
         "falco_json_v1": [
             json.dumps({"time": "2026-11-09T10:00:00.123456789Z", "priority": "Warning", "rule": value, "output": value, "tags": [value],
                         "output_fields": {"fd.cip": value, "fd.sip": approved}}).encode() + b"\n"
             for value in fields
         ],
+        "sqlmap_json_v1": sqlmap_docs,
+        "ffuf_json_v1": ffuf_docs,
     }
 
 
@@ -1066,7 +1251,8 @@ def _samples():
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "garak_report_v1": "garak/*.jsonl",
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
-             "agent_scan_inspect_v1": "agent_scan/*.json", "falco_json_v1": "falco/*.jsonl"}
+             "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
+             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}
@@ -1096,8 +1282,9 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
                 beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(expected, ensure_ascii=False)
         # A record the parser kept carries text past ASCII, so the answer's escapes were read back. A garak record
         # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, and an
-        # inspect record keeps a tool's name only when it is ASCII.
-        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1"), name
+        # inspect record keeps a tool's name only when it is ASCII, and a fuzz record and a call record keep hashes,
+        # counts and closed words alone.
+        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

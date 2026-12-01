@@ -67,6 +67,7 @@ def answer(docker, monkeypatch, headers, returncode=0, before=None, log=None):
         said = headers(int(ordinal)) if callable(headers) else headers
         out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": said, "body_b64": "", "body_truncated": False,
                                    "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in range(1, int(sends) + 1))
+        docker.last_replay_output = out  # the fake egress proxy frames the same reply the tool read
         code = returncode(int(ordinal)) if callable(returncode) else returncode
         # The State the docker fixture's inspect then reads for this container names the same exit.
         docker.exits[cmd[cmd.index("--name") + 1]] = code
@@ -1724,3 +1725,34 @@ def test_an_inventory_between_the_plan_and_the_second_call_leaves_the_verdict_un
     assert o.reason == (f"finding {f['id']} was reported again by audit entry {entry['seq']}, before its second inventory, so no verdict is "
                         "written on that inventory; it stays a candidate for the next knight verify")
     assert verdicts() == [] and [g["status"] for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]] == ["candidate"]
+
+
+# --- M5 key route fix round --------------------------------------------------------------------------
+# M1: a second call that failed because its output held the token it was handed (failure word key_in_output) gives an
+# inconclusive verdict that names that word, as it names every word of run.FAILURES. The record here is written by the
+# run loop as for any failed call, with its failure word set to key_in_output. This failed before the fix: the word was
+# not in run.FAILURES, so the verdict dropped it and carried no failure at all.
+def test_an_inconclusive_verdict_on_a_call_failed_for_its_token_in_its_output_names_the_failure_word(verified, home, monkeypatch):
+    f = inventoried(verified, monkeypatch)
+    runs, _asked = second_look(monkeypatch, answer=(1, b"", b"inspect stopped"))
+    real, leaked = run.write_record, []
+
+    def key_in_output(result, extra, *args, **kwargs):
+        if result.status == "failed" and result.call.get("run_id") == "v1":
+            leaked.append(extra.get("failure"))
+            extra = dict(extra, failure="key_in_output")
+        return real(result, extra, *args, **kwargs)
+
+    monkeypatch.setattr(run, "write_record", key_in_output)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    assert len(runs) == 1 and len(leaked) == 1
+    (second,) = mcp_calls("v1")
+    assert second["data"]["status"] == "failed"
+    assert records.open(ENGAGEMENT).read_record(second["data"])["failure"] == "key_in_output"
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "inconclusive")
+    (v,) = verdicts()
+    assert v["kind"] == "finding_replay_inconclusive" and v["data"]["failure"] == "key_in_output"
+    assert v["data"]["replay_entry"] == second["seq"]
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "candidate" and findings.problems(after) == []

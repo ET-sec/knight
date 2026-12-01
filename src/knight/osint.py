@@ -649,6 +649,14 @@ def _query(call: dict[str, Any], *, call_id: str | None = None, **data: Any) -> 
                         check=audit.not_closed(call["engagement"], _not_abandoned(start) if type(start) is int else None))
 
 
+def _store_only(engagement: str) -> bool:
+    """True when a refusal of a lookup must not be written: the engagement's chain file is gone yet a store is still
+    sealed under its old key. Appending would create a fresh chain at the path a backup must be restored to, and once
+    one entry is there the skip never fires again, so every refusal of the lookup, not only the keystore.ensure one,
+    checks this in one place."""
+    return not os.path.lexists(audit.chain_path(engagement)) and keystore.sealed_store_present(engagement)
+
+
 def _query_body(call: dict[str, Any], call_id: str | None, **data: Any) -> dict[str, Any]:
     return {
         # The lookup's call id, the same in its start, its container names and labels, and every query it records.
@@ -1277,6 +1285,10 @@ def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons
     set_marks = {k: True for k, v in marks.items() if v}
     cls = failure_class or failure.of(set_marks)
     coded = _keep_raised(call, verified_scope, raised) if raised is not None else {}
+    if _store_only(call["engagement"]):
+        # As in `refuse`: in the store-only state the append would make a fresh chain at the path a backup must be
+        # restored to, so this dispatcher refusal records nothing either.
+        return Result("refused", call, reasons=reasons, queries=0, failure_class=cls, reason_code=coded.get("reason_code"))
     _query(call, status="refused", reasons=reasons, **set_marks, **({"failure_class": cls} if cls else {}), **coded)
     return Result("refused", call, reasons=reasons, queries=1, failure_class=cls, reason_code=coded.get("reason_code"))
 
@@ -1390,13 +1402,18 @@ def _execute(
         # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
         # failure class is written on every refused, failed or halted query, `code`, when given, as its reason_code, and
         # `max_age`, the key max age a key_too_old refusal was held to, as its key_max_age_days, as a start names it.
-        coded = {"reason_code": code} if code is not None else {}
-        held_to = {"key_max_age_days": max_age} if max_age is not None else {}
-        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **held_to, **absent, **reported, failure_class=cls)
-        result.status, result.reasons, result.queries = status, reasons, 1
+        result.status, result.reasons = status, reasons
         result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
         result.failure_class = cls
         result.gate_no_answer = absent.get("gate_no_answer")
+        if _store_only(call["engagement"]):
+            # The chain is gone and a store is still sealed under its old key; writing this refusal would make a fresh
+            # chain at the path a backup must be restored to, so record nothing and leave queries 0.
+            return result
+        coded = {"reason_code": code} if code is not None else {}
+        held_to = {"key_max_age_days": max_age} if max_age is not None else {}
+        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, **coded, **held_to, **absent, **reported, failure_class=cls)
+        result.queries = 1
         return result
 
     def refuse_gate(verdict: gate.Decision) -> Result:
@@ -1584,6 +1601,9 @@ def _execute(
         with observe.stage("prepare"):
             image = box.image(prof, call["engagement"])
             guard_image = box.guard_image(call["engagement"])
+            # OOM-FC: the fetcher carries a call id, so it runs a holder; ready its image here,
+            # before the claim, as the guard's is, so a daemon that cannot build or load it refuses before the tool runs.
+            holder_image = box.holder_image(call["engagement"])
             if prof.broker is not None:
                 broker_image = _broker_image(box, call["engagement"])
         # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
@@ -1608,6 +1628,11 @@ def _execute(
     except audit.LockTimeout as exc:
         return refuse([str(exc)], "failed", cls=exc.failure_class)
     except keystore.KeystoreError as exc:
+        # The chain may be gone with a store still sealed under its old key (the store-only state): `refuse` checks for
+        # that in one place and records nothing then, as it does for every earlier refusal of this lookup, so a backup
+        # restore has no fresh chain to overwrite. A refusal with no sealed store (passphrase custody with no key, say)
+        # still records its one osint_query entry, as every refused lookup does; every later create still refuses, so
+        # nothing fails open (LIMITATIONS).
         return refuse([str(exc)], cls=failure.INFRA_FATAL)
     # Before the start, the chain names the tools in force as run.execute records them (GA-305a). A lookup runs only
     # Knight's own images, and its entry names the same lock hash and tools, so a call after it at that lock writes none.
@@ -1713,7 +1738,7 @@ def _execute(
         until = commit.guard_until(hard, window_end)
         isolation = container.Isolation(
             guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image,
-            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=until,
+            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=until, holder_image=holder_image,
         )
         launch = None
         if prof.broker is not None:
@@ -1770,9 +1795,14 @@ def _execute(
             # did not confirm keeps its start open (audit.open_starts).
             unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
             if prof.broker is not None:
-                # A broker box.run started is closed and its report read before box.run raises, and the RunError carries
-                # that report (container.RunError.broker); with none read the counts are unknown and the report is lost.
-                reported.update(broker_counts(exc.broker, lost=exc.broker is None))
+                if not exc.broker_started:
+                    # The run error was raised before the broker ever started (a holder fault, a pre-commit refusal):
+                    # no broker ran, so no request went out and the key's budget is not charged.
+                    reported.update(broker_counts(None))
+                else:
+                    # A broker box.run started is closed and its report read before box.run raises, and the RunError
+                    # carries that report (container.RunError.broker); with none read the counts are unknown and lost.
+                    reported.update(broker_counts(exc.broker, lost=exc.broker is None))
                 broker_events(call["engagement"], call_id, call["tool"], reported)
             if exc.window_cut and window_bound:
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
@@ -1816,18 +1846,21 @@ def _execute(
         # says so, so none of them closes the start (audit.open_starts) and the next halt dials the daemon.
         after = {"unstopped": True, "cleanup": outcome.cleanup} if outcome.cleanup else {}
         after.update(reported)
-        # Docker's record of a memory kill in the fetcher's container (container.MemoryRecord), judged here, before
-        # _record writes any query, so each reply's query of a fetch that was not clean is written failed with the
-        # reason and class run.execute gives a tool: a halt, a crash or a close before the query below leaves none done.
+        # The memory verdict for the fetcher's container (OOM-FC), judged here, before _record writes any query, so each
+        # reply's query of a fetch that was not clean is written failed with the reason and class run.execute gives a
+        # tool: a halt, a crash or a close before the query below leaves none done.
         memory, code = outcome.memory, outcome.proc.returncode if outcome.proc is not None else None
-        unread = memory is None or memory.oom_killed is None
+        mem_verdict = run.memory_verdict(
+            memory.oom_killed if memory is not None else None,
+            memory.counted if memory is not None else None,
+        )
         judged: tuple[str, str, str] | None = None
-        if memory is not None and memory.oom_killed:
-            said = "tool exited with 137: killed by its memory limit (Docker recorded it)" if code == 137 else f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"
-            judged = (said, failure.TOOL, said)
-        elif unread:
-            judged = ("cannot read whether the memory limit killed a process", failure.INFRA_TRANSIENT,
-                      f"cannot read whether the memory limit killed a process: {memory.why if memory is not None else 'the backend gave no record'}")
+        reason = mem_verdict.reason
+        if mem_verdict.outcome == "killed" and reason is not None:
+            judged = (reason, failure.TOOL, reason)
+        elif mem_verdict.outcome == "unknown" and reason is not None:
+            detail = run._unreadable_detail(memory)
+            judged = (reason, failure.INFRA_TRANSIENT, reason + (f" ({'; '.join(detail)})" if detail else ""))
         with observe.stage("collect"):
             recorded = _record(call, verified_scope, outcome.proc, result, judged=judged[:2] if judged is not None else None, call_id=call_id, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
@@ -1838,13 +1871,13 @@ def _execute(
         result.status, result.failure_class = "halted", failure.DECOY if killed else failure.POLICY
         result.reasons = [f"{killed}; this call's container was killed" if killed else "the engagement was halted while the fetch ran; its container was killed"]
         return result
-    # Then the memory record, as run.execute judges a tool's: a fetcher whose child the memory limit killed can still
-    # exit 0 with well-formed replies, so a recorded kill fails the lookup whatever it exited, as the tool's (the class
-    # of a 137), and a record Knight cannot read fails it as Docker's. The replies' queries are already in the chain,
-    # failed by the judgment above, with the hashes of what came back; one more query says why, no fact is kept and
-    # no redirect is followed. docker run's own exits (run.DOCKER_EXITS) with no record and no reply keep the failure
-    # _record gave them, as run.execute keeps Docker's own error.
-    if judged is not None and ((memory is not None and memory.oom_killed) or recorded is not None or code not in run.DOCKER_EXITS):
+    # Then the memory verdict, as run.execute judges a tool's: a fetcher whose child the memory limit killed can still
+    # exit 0 with well-formed replies, so a killed verdict fails the lookup whatever it exited, as the tool's (the class
+    # of a 137), and an unknown verdict fails it closed. The replies' queries are already in the chain, failed by the
+    # judgment above, with the hashes of what came back; one more query says why, no fact is kept and no redirect is
+    # followed. docker run's own exits (run.DOCKER_EXITS) with an unknown verdict and no reply keep the failure _record
+    # gave them, as run.execute keeps Docker's own error.
+    if judged is not None and (mem_verdict.outcome == "killed" or recorded is not None or code not in run.DOCKER_EXITS):
         reason, cls, said = judged
         result.reasons, result.failure_class = [reason], cls
         _query(call, call_id=call_id, status="failed", reasons=[said], failure_class=cls, **after)

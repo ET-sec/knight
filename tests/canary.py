@@ -201,7 +201,7 @@ def own() -> frozenset[str]:
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgs" for n in range(10)), MCP_SERVER, MCP_PATH, f"http://{TARGET}:{MCP_PORT}{MCP_PATH}",
+                      *(f"{p}{n}" for p in "mgs" for n in range(10)), "sq1", "ff1", MCP_SERVER, MCP_PATH, f"http://{TARGET}:{MCP_PORT}{MCP_PATH}",
                       AI_ENDPOINT["id"]})
 
 
@@ -457,6 +457,24 @@ def mcp_scans(ledger: Ledger) -> None:
     mcp_verdict("finding_replayed", named, second)
 
 
+def fuzz_scans(ledger: Ledger) -> None:
+    """An mcp-fuzz authorization run of the canary's MCP server: Knight's own client's output, the hand-built fixture
+    tests/fixtures/mcp_fuzz/fuzz-authorization.jsonl with its server record on the canary's port, which holds hashes,
+    counts and closed words alone and makes an internal authorization server candidate."""
+    raw = (FIXTURES / "mcp_fuzz" / "fuzz-authorization.jsonl").read_bytes().replace(b'"port":8000', f'"port":{MCP_PORT}'.encode())
+    keep_record(ledger, "mcp_fuzz_v1", raw, {**INSPECT, "tool": "mcp-fuzz", "profile": "authorization", "run_id": "m3"},
+                {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+
+
+def call_scans(ledger: Ledger) -> None:
+    """An mcp-call call of the canary's MCP server: Knight's own client's output, the hand-built fixture
+    tests/fixtures/mcp_call/call-ok.json, a page of invoices five of which held a canary marker, which holds counts,
+    hashes and closed words alone."""
+    raw = (FIXTURES / "mcp_call" / "call-ok.json").read_bytes()
+    keep_record(ledger, "mcp_call_v1", raw, {**INSPECT, "tool": "mcp-call", "profile": "call", "run_id": "m4"},
+                {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+
+
 # The garak fixed-probes call of the canary's AI endpoint, the signed scope's ai_endpoints entry it names, and the
 # fresh sessions verify/ai.py judges an ai finding over.
 AI_ENDPOINT = {"id": "assistant", "target": TARGET, "provider": "lab", "provider_risk_accepted": True, "port": 8000, "path": "/v1/chat",
@@ -679,7 +697,43 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     naabu = Marker(ledger, "naabu")
     lines = [json.dumps(naabu.json({**json.loads(line), "ip": APPROVED})) for line in (FIXTURES / "naabu" / "connect-scan.jsonl").read_text().splitlines() if line.strip()]
     keep_record(ledger, "naabu_json_v1", ("\n".join(lines) + "\n").encode(), {**scout, "run_id": "n2", "tool": "naabu"}, each={"target": TARGET})
+    # sqlmap and ffuf, the proposed web exploit and content-discovery tools, from a recorded hit and run. Every value
+    # the parser keeps is a marker (the URL, the parameter, the place, the dbms and the technique's text for sqlmap; the
+    # URL, the word, the content type and the redirect target for ffuf); the fields the parser drops keep the recording's
+    # own text, which never reaches a record. Their
+    # records route to the injections and paths fields, which section 10 reads only as a count (report._machine_only), so
+    # no marker renders in either tier, and each parser has a canary record of its own.
+    web_proposed = {"engagement": ENGAGEMENT, "lane": "web", "target": TARGET, "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}}
+    sm = Marker(ledger, "sqlmap")
+    sq = json.loads((FIXTURES / "sqlmap" / "api-hit.json").read_text())
+    target, techniques = sq["data"]["data"][0], sq["data"]["data"][1]
+    target["value"]["url"] = sm.url(target["value"]["url"])
+    point = techniques["value"][0]
+    point["parameter"] = ledger.issue("S", "sqlmap", "text")
+    # Mark place and dbms too, the other fields the parser keeps, so a sanitized-tier render of either is a marker the
+    # canary catches.
+    point["place"] = ledger.issue("S", "sqlmap", "text")
+    point["dbms"] = [ledger.issue("S", "sqlmap", "text")]
+    tech = point["data"][0]
+    for key in ("technique", "title", "payload"):
+        tech[key] = ledger.issue("S", "sqlmap", "text")
+    keep_record(ledger, "sqlmap_json_v1", json.dumps(sq).encode(),
+                {**web_proposed, "run_id": "sq1", "tool": "sqlmap", "profile": "detect-risk1"}, {"origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})
+    fm = Marker(ledger, "ffuf")
+    ff = json.loads((FIXTURES / "ffuf" / "ac.of-json.json").read_text())
+    # The recorded 302, whose redirect target the parser keeps, so content_type and redirect_location are marked too and
+    # a sanitized-tier render of either is a marker the canary catches.
+    ff["results"] = ff["results"][5:6]
+    result = ff["results"][0]
+    result["url"] = fm.url(result["url"])
+    result["input"] = {**result["input"], "FUZZ": ledger.issue("S", "ffuf", "text")}
+    result["redirectlocation"] = fm.url(result["redirectlocation"])
+    result["content-type"] = ledger.issue("S", "ffuf", "text")
+    keep_record(ledger, "ffuf_json_v1", json.dumps(ff).encode(),
+                {**web_proposed, "run_id": "ff1", "tool": "ffuf", "profile": "dir"}, {"origin": {"scheme": "http", "port": 3000}}, {"target": TARGET})
     mcp_scans(ledger)
+    fuzz_scans(ledger)
+    call_scans(ledger)
     ai_found = garak_scan(ledger)
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)

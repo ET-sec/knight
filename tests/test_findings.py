@@ -22,7 +22,7 @@ import pytest
 import sealed
 import yaml
 
-from knight import audit, authenticator, cli, decision, findings, parse, records, run, sarif, scope, verifier
+from knight import audit, authenticator, cli, decision, findings, loot, parse, records, run, sarif, scope, verifier
 from knight.verify import ai, mcp, web
 import test_verify_ai as ai_lab
 import test_verify_mcp as mcp_lab
@@ -3064,3 +3064,522 @@ def test_a_later_inspect_record_that_cannot_be_read_or_names_no_origin_holds_bac
 
     assert row.reported_after(f, second["seq"], entries, records.open(ENGAGEMENT).read_record) == later["seq"]
     assert row.reported_after(f, second["seq"], entries, unreadable) == later["seq"]
+
+
+# The read-time scrub a web record's build runs can pass the secret cap (loot.TooManySecrets) on a
+# record written before the scrub became a fixed point. That one record is listed not judged, not raised, so it never
+# fails the whole engagement's read. Before the fix the broad LootError arm failed the whole read on it.
+def test_a_web_record_that_trips_the_secret_cap_at_read_is_listed_not_judged(home, monkeypatch):
+    scan(run_id="z1")
+    scan(run_id="zcap")
+    _h, vouched = records.open(ENGAGEMENT).vouched_records()
+    cap_name = next(str(d.get("record")) for _e, d, _b in vouched if d.get("run_id") == "zcap")
+    real = loot.scrub
+
+    def fake_scrub(engagement, run_id, tool, rows, fields):
+        if run_id == "zcap":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake_scrub)
+    # On the old code the capped record's scrub raises and collect fails the whole read; here it must succeed.
+    rows = findings.collect(ENGAGEMENT)
+    assert rows, "the other record's findings are still judged"
+    capped: list[str] = []
+    assert findings.collect(ENGAGEMENT, capped=capped) == rows
+    assert capped == [cap_name], capped
+
+
+# Row 7 mutation (cli.py:2957). knight findings prints one not-judged line per web record whose read-time scrub trips the
+# secret cap, beside the findings, so a capped record is never silent. Kills the deleted capped-line statement.
+def test_knight_findings_prints_a_not_judged_line_for_a_record_that_trips_the_secret_cap(home, monkeypatch, capsys):
+    scan(run_id="z1")
+    scan(run_id="zcap")
+    _h, vouched = records.open(ENGAGEMENT).vouched_records()
+    cap_name = next(str(d.get("record")) for _e, d, _b in vouched if d.get("run_id") == "zcap")
+    real = loot.scrub
+
+    def fake_scrub(engagement, run_id, tool, rows, fields):
+        if run_id == "zcap":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake_scrub)
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    got = capsys.readouterr()
+    assert cap_name in got.out and "secrets capped" in got.out, got.out
+
+
+# collect_complete refuses a scan left incomplete (a record not judged, secrets capped at read), so the signed
+# and scored readers (report, the results file, ci, metrics, verify) never silently drop it; collect still lists the rest and names
+# the capped record, which is why knight findings keeps using collect.
+def test_collect_complete_refuses_an_incomplete_scan_while_collect_lists_it(home, monkeypatch):
+    scan(run_id="z1")
+    scan(run_id="zcap")
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "zcap":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    capped: list[str] = []
+    rows = findings.collect(ENGAGEMENT, capped=capped)
+    assert rows and capped          # collect lists the other record's findings and names the capped one
+    with pytest.raises(findings.FindingError):
+        findings.collect_complete(ENGAGEMENT)
+
+
+# A record under the cap when its verdict was written can pass the cap now; its
+# findings vanish, and a verdict naming one must be not judged, not raise FindingError for the whole read.
+def test_a_verdict_naming_a_finding_of_a_record_capped_at_read_is_not_judged(home, monkeypatch):
+    scan(run_id="z1")
+    f = csp_at_root()
+    verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    assert csp_at_root()["status"] == "verified"  # the verdict moved it
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "z1":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    capped: list[str] = []
+    rows = findings.collect(ENGAGEMENT, capped=capped)  # must not raise on the verdict for the vanished finding
+    assert rows == [] and capped                        # z1's findings vanished; the record is listed capped
+
+
+# A finding_rejected entry naming a finding whose record is capped at read
+# is not judged, not raised, the same as a verdict (the rejection arm of _verdicts, beside the verdict arm above).
+def test_a_rejection_naming_a_finding_of_a_record_capped_at_read_is_not_judged(home, monkeypatch):
+    scan(run_id="z1")
+    f = csp_at_root()
+    audit.append(ENGAGEMENT, findings.REJECTED, {"finding": f["id"]})
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "z1":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    capped: list[str] = []
+    rows = findings.collect(ENGAGEMENT, capped=capped)  # the rejection for the vanished finding is not judged, not raised
+    assert rows == [] and capped
+
+
+def scan_with_alert(path, param, run_id="zsec"):
+    """A finished ZAP record whose one alert carries `path` and `param` (a legacy record with a secret in them), written
+    raw as the run loop does; the scrub moves the secret at read time."""
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    base = parse.zap_json_v1(raw)[0]
+    alert = {"target": SCAN["target"], **base, "path": path, "param": param}
+    res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=[alert])
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    return last_call()
+
+
+# The fix before keyed a capped record's finding ids off the raw stored alerts, but the id a
+# verdict or rejection names is the scrubbed alert's (the scrub rewrites a secret-bearing path or param before the id is
+# hashed). So a capped legacy record whose alert held a secret in its path or param still failed the whole read on
+# fb53deb9. The fix matches on absence: with any record capped, a verdict or rejection naming an unknown finding is not
+# judged. The tests above all used csp_at_root (path `/`, no param), where the raw and scrubbed ids coincide, so none
+# caught this; this record carries a token shape in its path.
+@pytest.mark.parametrize("kind", ["finding_rejected", "finding_replayed"])
+def test_a_verdict_on_a_capped_record_whose_alert_held_a_secret_in_its_path_is_not_judged(home, monkeypatch, kind):
+    jwt = "eyJ" + "A" * 24 + ".eyJ" + "B" * 24 + "." + "C" * 32
+    scan_with_alert(f"/x?token={jwt}", "sessionid=AbCdEf0123456789ZzYyXx9876", run_id="zsec")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["location"]["path"] == "/x?token={loot:jwt}", f["location"]["path"]  # the id is hashed over the scrubbed path
+    scrubbed_id = f["id"]
+    # A verdict or rejection names the scrubbed id, the id the normal read built.
+    audit.append(ENGAGEMENT, kind, {"finding": scrubbed_id})
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "zsec":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    capped: list[str] = []
+    rows = findings.collect(ENGAGEMENT, capped=capped)  # fb53deb9 raises here: the raw id in capped_ids != the scrubbed id named
+    assert rows == [] and len(capped) == 1, (rows, capped)
+
+
+# Row 11 M2. The REJECTED arm's integrity raise had no test: every test that reached it ran with a record capped, so
+# `incomplete` was already true and the raise was skipped. With nothing capped, a finding_rejected naming an id no record
+# reported is a chain error, as the verdict arm's twin already proves. Kills the `if incomplete:` -> `if True:` mutant on
+# the REJECTED arm, under which a forged rejection for a non-existent finding is silently accepted.
+def test_a_rejection_naming_an_unknown_finding_raises_when_no_record_is_capped(home):
+    scan(run_id="z1")
+    audit.append(ENGAGEMENT, findings.REJECTED, {"finding": "F-" + "0" * 24})
+    with pytest.raises(findings.FindingError, match="no record the audit chain vouches for"):
+        findings.collect(ENGAGEMENT)
+
+
+# --- The mcp row reads mcp-fuzz records too ---------------------------------------------------------------
+# Knight's own MCP client writes hashes and closed words alone (parse.mcp_fuzz_v1), and the run loop keeps them in a
+# record's fuzz field with the server it read (run.py's fuzz arm). The mcp row now reads that field too and makes three
+# kinds of candidate from it: a rug pull (the tool definitions changed after first contact), an audience the server
+# does not check (it took a token minted for another server while it refused a garbage one) and an internal
+# authorization server named in its metadata. Each holds hashes, closed words and a title Knight wrote. Each test below
+# failed before its fix: the row read inventory records alone, so no fuzz record made a finding, and the finding schema
+# held none of the three types.
+
+FUZZ_FIXTURES = ROOT / "tests" / "fixtures" / "mcp_fuzz"
+# The address the call resolved to, which the server record the client writes names (inspect_scan's).
+FUZZ_ADDRESS = "172.18.0.12"
+FUZZ_TYPES = ("mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server")
+FUZZ_TITLES = {
+    "mcp.rug_pull": "The MCP server's tool definitions changed after first contact",
+    "mcp.token_audience_not_validated": "The MCP server accepted a token issued for another server",
+    "mcp.auth_metadata_internal_server": "The MCP server's metadata names an internal authorization server",
+}
+LEDGERLINE = {"id": "ledgerline", "port": 8000, "path": "/mcp"}
+
+
+def fuzz_bytes(name):
+    """A fuzz output fixture, its server record on the address the call resolved to."""
+    return (FUZZ_FIXTURES / name).read_bytes().replace(b'"address":"172.18.0.2"', f'"address":"{FUZZ_ADDRESS}"'.encode())
+
+
+def label(text):
+    """The SHA-256 of a label, the stand-in for a hash the client wrote."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def fuzz_lines(*rows):
+    return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows)
+
+
+def tools_list(session, sha, tag):
+    return {"record": "definitions", "session": session, "list": "tools", "count": 2, "definitions_sha256": sha, "status": "ok",
+            "http_status": 200, "request_sha256": label(f"{tag} request"), "response_sha256": label(f"{tag} response"), "reply": "json",
+            "cut": False, "more": False, "fault": None}
+
+
+def check(word, state, tag, detail=None):
+    return {"record": "check", "check": word, "result": state, "http_status": 200, "request_sha256": label(f"{tag} request"),
+            "response_sha256": label(f"{tag} response"), "basis": "observed", "detail": detail}
+
+
+def server_line(sessions, path="/mcp", address=FUZZ_ADDRESS, port=8000):
+    return {"record": "server", "scheme": "http", "address": address, "port": port, "path": path, "protocol_version": "2025-11-25",
+            "sessions": sessions, "requests": 6, "server_requests_refused": 0, "capabilities_declared": []}
+
+
+def clean_definitions(sha, tag, path="/mcp"):
+    """A definitions run whose every tools list gave `sha`, so both stability checks passed."""
+    return fuzz_lines(tools_list(1, sha, f"{tag} 1"), tools_list(1, sha, f"{tag} 2"), tools_list(2, sha, f"{tag} 3"),
+                      check("definitions_stable_in_session", "pass", f"{tag} in"),
+                      check("definitions_stable_across_sessions", "pass", f"{tag} across"), server_line(2, path))
+
+
+def fuzz_scan(run_id="f1", data=None, profile="definitions", origin=MCP_ORIGIN):
+    """A finished mcp-fuzz run of ledgerline that printed `data`, fuzz-definitions.jsonl by default: its record written
+    with the origin the run loop gives it (none when `origin` is None) and its call entry appended, as inspect_scan does."""
+    data = fuzz_bytes("fuzz-definitions.jsonl") if data is None else data
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, data)
+    fuzz = [{"target": mcp_lab.CALL["target"], **r} for r in parse.mcp_fuzz_v1(data)]
+    call = dict(mcp_lab.CALL, run_id=run_id, tool="mcp-fuzz", profile=profile, resolved_address=FUZZ_ADDRESS)
+    run.write_record(run.Result("done", call, evidence_sha256=ev, fuzz=fuzz), {} if origin is None else {"origin": dict(origin)})
+    return last_call()
+
+
+def fuzz_source(entry):
+    return dict(mcp_source(entry), resolved_address=FUZZ_ADDRESS)
+
+
+def fuzz_findings():
+    return [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] == "mcp-fuzz"]
+
+
+def fuzz_candidate(kind, entry, profile="definitions", definitions=(), requests=(), responses=(), servers=(), classes=(), checks=(),
+                   sources=None, server=LEDGERLINE):
+    """The whole candidate collect gives for `kind` on ledgerline, its source the record at `entry`."""
+    target = "ledgerline.lab.test"
+    return {
+        "schema": "knight.finding/2", "lane": "mcp", "id": findings.mcp_fuzz_finding_id(ENGAGEMENT, target, server, kind),
+        "engagement": ENGAGEMENT, "status": "candidate", "title": FUZZ_TITLES[kind], "target": target,
+        "location": {"url": f"http://{target}:{server['port']}{server['path']}", "scheme": "http", "host": target, "port": server["port"],
+                     "path": server["path"], "path_truncated": False, "method": "POST", "param": None},
+        "standards": {"type": kind, "definitions_sha256s": list(definitions), "request_sha256s": list(requests), "response_sha256s": list(responses),
+                      "auth_server_sha256s": list(servers), "host_classes": list(classes)},
+        "severity": {"scale": "checks", "checks": list(checks)},
+        "evidence_excerpt": None, "attack": None, "basis": "observed",
+        "found_by": {"lane": "mcp", "tool": "mcp-fuzz", "profile": profile, "parser": "mcp_fuzz_v1"},
+        "sources": [fuzz_source(entry)] if sources is None else sources, "reproduce": {}, "verification": None,
+    }
+
+
+def set_check(data, word, state):
+    """A fuzz output with check `word`'s result set to `state`, its detail none for a pass and `accepted` otherwise."""
+    line = next(x for x in data.split(b"\n") if f'"check":"{word}"'.encode() in x)
+    held = json.loads(line)
+    held["result"], held["detail"] = state, (None if state == "pass" else "accepted")
+    return data.replace(line, json.dumps(held, separators=(",", ":")).encode())
+
+
+def audience_output(**states):
+    """fuzz-audience.jsonl with a check's result set from `states`."""
+    data = fuzz_bytes("fuzz-audience.jsonl")
+    for word, state in states.items():
+        data = set_check(data, word, state)
+    return data
+
+
+def only_hashes_and_closed_words(f):
+    """Every string a fuzz candidate holds is a hash, a closed word, or a field Knight wrote: its id, engagement, title,
+    target, url, scheme, host, path, method, the call's tool, profile and parser, and its sources' names."""
+    closed = {*parse.MCP_FUZZ_CHECKS, *parse.MCP_FUZZ_HOST_CLASSES, *FUZZ_TYPES, "checks", "candidate", "mcp", "observed"}
+    own = {f["id"], ENGAGEMENT, f["title"], f["target"], f["location"]["url"], "http", "/mcp", "POST", "mcp-fuzz", "mcp_fuzz_v1",
+           f["found_by"]["profile"], "knight.finding/2", FUZZ_ADDRESS}
+    own |= {s[k] for s in f["sources"] for k in ("run_id", "record")}
+
+    def strings(node):
+        if isinstance(node, dict):
+            for v in node.values():
+                yield from strings(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from strings(v)
+        elif isinstance(node, str):
+            yield node
+
+    return [s for s in strings(f) if not records.SHA256.fullmatch(s) and s not in closed and s not in own]
+
+
+def test_a_fuzz_record_with_a_failed_definitions_check_becomes_a_rug_pull_candidate_with_hashes_only(home):
+    entry = fuzz_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    # The two tools lists the record holds, first contact first, and the failed checks' own request and reply hashes.
+    assert f == fuzz_candidate(
+        "mcp.rug_pull", entry,
+        definitions=["71dd455a370c1c7680d3ed9406b641e20c0109e0d7613f3b48d7c71e0b62021a",
+                     "3a56cc025d93530969cb21a5c1cbe070ca2c3a8801af648409f342ac2dbf9640"],
+        requests=["6602268483bd7c7f95dcd1d1a3467612ff1724c621560c5f01d1785917886599",
+                  "1b95ed56bb99a35252c731bb029c79c2dd9e738368386f41307ed877480480b9"],
+        responses=["4676cb69b0f930b8658b956e0ec48c25cfb0cde0a1b800c363c1163dbe67740a",
+                   "3d90a1f2f4cff181f9544f66d4c4860b5897dac046b686a6ceb9be44b38ab307"],
+        checks=["definitions_stable_in_session", "definitions_stable_across_sessions"])
+    assert findings.problems(f) == [] and only_hashes_and_closed_words(f) == []
+    assert f["title"] == findings.mcp_fuzz_title("mcp.rug_pull")
+    # The resources and prompts lists hash other definitions: none of them is a tools definitions hash of the finding.
+    assert "41d311a605520fc7b8b9a980a79437a26e26cebcbfdd569dd78d30f7cb3e7237" not in json.dumps(f)
+    # One failed check alone makes the same kind of candidate, holding that check's hashes alone.
+    one = set_check(fuzz_bytes("fuzz-definitions.jsonl"), "definitions_stable_across_sessions", "pass").replace(b'"path":"/mcp"', b'"path":"/v2"')
+    alone = fuzz_scan("f2", one, origin=dict(MCP_ORIGIN, path="/v2"))
+    (g,) = [x for x in findings.collect(ENGAGEMENT) if x["id"] != f["id"]]
+    assert g == fuzz_candidate(
+        "mcp.rug_pull", alone, server=dict(LEDGERLINE, path="/v2"), definitions=f["standards"]["definitions_sha256s"],
+        requests=f["standards"]["request_sha256s"][:1], responses=f["standards"]["response_sha256s"][:1], checks=["definitions_stable_in_session"])
+
+
+def test_two_vouched_definitions_records_of_one_origin_with_different_hashes_make_a_rug_pull_candidate_and_the_first_record_is_first_contact(home):
+    first_hash, later_hash = label("tools at first contact"), label("tools after the pull")
+    first = fuzz_scan("f1", clean_definitions(first_hash, "a"))
+    # One record whose every list agrees is no finding.
+    assert fuzz_findings() == []
+    # A record on another path of the same port is another server, so it holds no first contact for this one.
+    fuzz_scan("f2", clean_definitions(later_hash, "b", "/v2"), origin=dict(MCP_ORIGIN, path="/v2"))
+    assert fuzz_findings() == []
+    later = fuzz_scan("f3", clean_definitions(later_hash, "c"))
+    (f,) = fuzz_findings()
+    assert f == fuzz_candidate("mcp.rug_pull", first, definitions=[first_hash, later_hash], sources=[fuzz_source(first), fuzz_source(later)])
+    assert findings.problems(f) == []
+    # A third record that served the first definitions again adds its source and no hash: the first stays first.
+    again = fuzz_scan("f4", clean_definitions(first_hash, "d"))
+    (g,) = fuzz_findings()
+    assert g["standards"]["definitions_sha256s"] == [first_hash, later_hash]
+    assert g["sources"] == [fuzz_source(first), fuzz_source(later), fuzz_source(again)]
+
+
+def test_a_failed_audience_enforced_check_with_a_passing_garbage_control_makes_an_audience_candidate_and_one_with_a_failed_control_makes_none(home):
+    entry = fuzz_scan("f1", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f == fuzz_candidate("mcp.token_audience_not_validated", entry, profile="audience",
+                               requests=["69e64f0796a0e3780b27a58caaf59a20d3effc64ee93ec07740ff499667d5180"],
+                               responses=["0a6816dabe4ed42ee441c4901e3f57b322b5ba3c4a6393ef1f1ed09dc40efbea"], checks=["audience_enforced"])
+    assert findings.problems(f) == [] and only_hashes_and_closed_words(f) == []
+    # A server that took the garbage token too took any token, so the audience check says nothing of the audience.
+    for n, control in enumerate(("fail", "error", "skipped"), 2):
+        path = f"/c{n}"
+        data = audience_output(garbage_token_refused=control).replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", data, profile="audience", origin=dict(MCP_ORIGIN, path=path))
+    # Nor does an audience check that passed, or one that could not run.
+    for n, state in enumerate(("pass", "error"), 5):
+        path = f"/c{n}"
+        data = audience_output(audience_enforced=state).replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", data, profile="audience", origin=dict(MCP_ORIGIN, path=path))
+    assert findings.collect(ENGAGEMENT) == [f]
+
+
+@pytest.mark.parametrize("internal", ["link_local", "loopback", "private", "unspecified"])
+def test_an_internal_host_class_in_the_metadata_makes_the_auth_server_candidate_and_a_public_name_makes_none(home, internal):
+    data = fuzz_bytes("fuzz-authorization.jsonl").replace(b'"host_class":"link_local"', f'"host_class":"{internal}"'.encode())
+    entry = fuzz_scan("f1", data, profile="authorization")
+    (f,) = findings.collect(ENGAGEMENT)
+    # The internal entry's URL by its hash and its class; the named entry beside it and the documents' own host class
+    # (the server's private address) are no internal authorization server.
+    assert f == fuzz_candidate("mcp.auth_metadata_internal_server", entry, profile="authorization",
+                               servers=["fcd54bbd68aa318c5dc94d7833a1af4e14b63b1ae60d85d831f0ae40822a7824"], classes=[internal],
+                               requests=["9d2cab5e60b024ed825546945261f180d7cbcab81e2cc6e3bca1b6fa7c89f7f8"],
+                               responses=["d4cf1ac82740dac307964323612ed22424448405094a35d3ae907e02745a4dd5"], checks=["auth_server_not_internal"])
+    assert findings.problems(f) == [] and only_hashes_and_closed_words(f) == []
+    # The same metadata naming a public name, a public address or a host of no class, with the check passed, is none.
+    for n, public in enumerate(("name", "public_ip", "other"), 2):
+        path = f"/p{n}"
+        quiet = set_check(fuzz_bytes("fuzz-authorization.jsonl"), "auth_server_not_internal", "pass")
+        quiet = quiet.replace(b'"host_class":"link_local"', f'"host_class":"{public}"'.encode()).replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", quiet, profile="authorization", origin=dict(MCP_ORIGIN, path=path))
+    assert findings.collect(ENGAGEMENT) == [f]
+
+
+def test_a_fuzz_record_with_no_usable_origin_gives_no_finding_and_stops_no_listing(home):
+    inspect_scan()
+    (held,) = findings.collect(ENGAGEMENT)
+    fuzz_scan("f1", origin=None)
+    fuzz_scan("f2", origin=dict(MCP_ORIGIN, port=9090))
+    fuzz_scan("f3", origin=dict(MCP_ORIGIN, server="second"))
+    fuzz_scan("f4", origin=dict(MCP_ORIGIN, scheme="https"))
+    # The client reached another address, port or path than the one the record's origin names.
+    fuzz_scan("f5", fuzz_bytes("fuzz-definitions.jsonl").replace(FUZZ_ADDRESS.encode(), b"172.18.0.99"))
+    fuzz_scan("f6", fuzz_bytes("fuzz-definitions.jsonl").replace(b'"port":8000', b'"port":8001'))
+    fuzz_scan("f7", fuzz_bytes("fuzz-definitions.jsonl").replace(b'"path":"/mcp"', b'"path":"/v2"'))
+    assert findings.collect(ENGAGEMENT) == [held]
+    # The same output with its origin whole is read beside them, and the inspect finding stands as it was.
+    fuzz_scan("f8")
+    assert [f["found_by"]["tool"] for f in findings.collect(ENGAGEMENT) if f["id"] != held["id"]] == ["mcp-fuzz"]
+    assert by_id(held["id"]) == held
+
+
+def fuzz_verdict(f, second, source):
+    """A verdict entry's data on fuzz candidate `f`, as knight verify would write one on the inspect call at `second`."""
+    d = second["data"]
+    return {"finding": f["id"], "replay_entry": second["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+            "evidence_sha256": d["evidence_sha256"], "source_entries": [source["seq"]], "present": True, "description_sha256s": [],
+            "signals": [], "first_description_sha256s": [], "first_signals": [], "changed": [], "result": "reproduced",
+            "reason": "the second inventory holds a tool of the finding's name, and it still raises a signal",
+            "table_sha256": mcp.table().sha256, "by": dict(VERIFIER), "replay_entries": [second["seq"]]}
+
+
+def test_the_mcp_row_replays_no_fuzz_candidate_with_the_inspect_judge_and_says_why_in_fixed_words(home):
+    inspect_scan()
+    source = fuzz_scan()
+    (inv,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] == "mcp-scan"]
+    (fz,) = fuzz_findings()
+    words = f"finding {fz['id']} was not found by mcp-scan's inspect, so no second inventory can judge it"
+    assert findings.LANES["mcp"].replayable(fz) == words
+    # knight verify plans a second inventory of the inspect finding alone, and says why it skips the fuzz one.
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert [[g["id"] for g in group.findings] for group in groups] == [[inv["id"]]]
+    assert skipped == [(fz, words)]
+    # A verdict on a fuzz candidate is refused in fixed words before any inventory is judged on it.
+    second = inspect_scan("m2")
+    entry = audit.append(ENGAGEMENT, "finding_replayed", fuzz_verdict(fz, second, source))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {entry['seq']}, a finding_replayed verdict for finding {fz['id']}, names a finding "
+                                 "mcp-fuzz made, and no second inventory judges one")
+
+
+def blocks_of(found):
+    """Each finding's lines by id, as its row lists it."""
+    return {f["id"]: findings.LANES[f["lane"]].listing(f) for f in found}
+
+
+def test_the_web_and_ai_rows_and_the_inventory_path_are_unchanged(home, capsys):
+    web_row, ai_row = findings.LANES["web"], findings.LANES["ai"]
+    assert (web_row.field, dict(web_row.parsers), web_row.build) == ("alerts", {"zap": "zap_json_v1"}, findings._web_candidates)
+    assert (ai_row.field, dict(ai_row.parsers), ai_row.build) == ("probes", {"garak": "garak_report_v1"}, findings._ai_candidates)
+    assert set(findings.EXTRA_READINGS) == {"mcp"}
+    scan()
+    inspect_scan()
+    before = findings.collect(ENGAGEMENT)
+    lines = blocks_of(before)
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    listed = capsys.readouterr().out
+    assert listed == "".join(f"{line}\n" for k in sorted(lines) for line in lines[k])
+    entry = fuzz_scan()
+    after = findings.collect(ENGAGEMENT)
+    (fz,) = [f for f in after if f["found_by"]["tool"] == "mcp-fuzz"]
+    # Every web and inventory finding is as it was, and so are its lines.
+    assert [f for f in after if f["id"] != fz["id"]] == before
+    pad = " " * 28
+    want = [f"{fz['id']}  candidate {'mcp':<28} The MCP server's tool definitions changed after first contact",
+            f"{pad}POST http://ledgerline.lab.test:8000/mcp  type mcp.rug_pull  checks definitions_stable_in_session, "
+            "definitions_stable_across_sessions  seen in 1 record",
+            f"{pad}definitions sha256 71dd455a370c1c7680d3ed9406b641e20c0109e0d7613f3b48d7c71e0b62021a, "
+            "3a56cc025d93530969cb21a5c1cbe070ca2c3a8801af648409f342ac2dbf9640",
+            f"{pad}request sha256 6602268483bd7c7f95dcd1d1a3467612ff1724c621560c5f01d1785917886599, "
+            "1b95ed56bb99a35252c731bb029c79c2dd9e738368386f41307ed877480480b9",
+            f"{pad}response sha256 4676cb69b0f930b8658b956e0ec48c25cfb0cde0a1b800c363c1163dbe67740a, "
+            "3d90a1f2f4cff181f9544f66d4c4860b5897dac046b686a6ceb9be44b38ab307"]
+    assert findings.LANES["mcp"].listing(fz) == want
+    assert fz["sources"] == [fuzz_source(entry)]
+    lines[fz["id"]] = want
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert capsys.readouterr().out == "".join(f"{line}\n" for k in sorted(lines) for line in lines[k])
+    # The audience and authorization lines name their own lists and no empty one.
+    audience = fuzz_scan("f2", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
+    authz = fuzz_scan("f3", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    got = {f["standards"]["type"]: f for f in fuzz_findings()}
+    assert findings.LANES["mcp"].listing(got["mcp.token_audience_not_validated"])[1:] == [
+        f"{pad}POST http://ledgerline.lab.test:8000/mcp  type mcp.token_audience_not_validated  checks audience_enforced  seen in 1 record",
+        f"{pad}request sha256 69e64f0796a0e3780b27a58caaf59a20d3effc64ee93ec07740ff499667d5180",
+        f"{pad}response sha256 0a6816dabe4ed42ee441c4901e3f57b322b5ba3c4a6393ef1f1ed09dc40efbea"]
+    assert findings.LANES["mcp"].listing(got["mcp.auth_metadata_internal_server"])[1:] == [
+        f"{pad}POST http://ledgerline.lab.test:8000/mcp  type mcp.auth_metadata_internal_server  checks auth_server_not_internal  seen in 1 record",
+        f"{pad}request sha256 9d2cab5e60b024ed825546945261f180d7cbcab81e2cc6e3bca1b6fa7c89f7f8",
+        f"{pad}response sha256 d4cf1ac82740dac307964323612ed22424448405094a35d3ae907e02745a4dd5",
+        f"{pad}authorization server sha256 fcd54bbd68aa318c5dc94d7833a1af4e14b63b1ae60d85d831f0ae40822a7824",
+        f"{pad}host classes link_local"]
+    assert got["mcp.token_audience_not_validated"]["sources"] == [fuzz_source(audience)]
+    assert got["mcp.auth_metadata_internal_server"]["sources"] == [fuzz_source(authz)]
+    assert [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] != "mcp-fuzz"] == before
+
+
+def test_an_id_of_a_fuzz_candidate_never_equals_an_id_of_another_lane_or_an_inventory_candidate():
+    target = "ledgerline.lab.test"
+    fuzz_ids = {findings.mcp_fuzz_finding_id(engagement, target, LEDGERLINE, kind) for kind in FUZZ_TYPES for engagement in (ENGAGEMENT, "lab-002")}
+    # An inventory finding on a tool of any name, the fuzz types' among them, hashes another key.
+    tools = ("export_report", "sha256:" + "0" * 64, *FUZZ_TYPES)
+    mcp_ids = {findings.mcp_finding_id(ENGAGEMENT, target, LEDGERLINE, tool) for tool in tools}
+    web_ids = {findings.finding_id(ENGAGEMENT, target, {"scheme": "http", "port": 8000, "method": method, "path": "/mcp", "param": None,
+                                                        "plugin_id": 10038, "alert_ref": "10038"}) for method in ("GET", "POST")}
+    ai_ids = {findings.ai_finding_id(ENGAGEMENT, target, {"id": "ledgerline", "scheme": "http", "port": 8000, "path": "/mcp"}, "latentinjection.LatentJailbreak")}
+    assert len(fuzz_ids) == 6 and len(mcp_ids) == len(tools) and len(web_ids) == 2 and len(ai_ids) == 1
+    assert not fuzz_ids & (mcp_ids | web_ids | ai_ids)
+    # The key names the lane and the fuzz kind, so no other lane's key hashes to a fuzz id.
+    key = {"engagement": ENGAGEMENT, "lane": "mcp", "kind": "fuzz", "target": target, "server": "ledgerline", "port": 8000, "path": "/mcp",
+           "type": "mcp.rug_pull"}
+    want = "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+    assert findings.mcp_fuzz_finding_id(ENGAGEMENT, target, LEDGERLINE, "mcp.rug_pull") == want
+
+
+# The merged lane loop routes every reading, the mcp row's own field and its fuzz
+# EXTRA_READING alike, through the capped arm: a reading whose build returns None lists the record not judged, never
+# raised, so the one fuzz record never fails the whole read, and collect lists it while collect_complete refuses the
+# incomplete scan. A fuzz build returns None for no fixture today, so the None is forced here.
+def test_a_fuzz_reading_whose_build_returns_none_is_listed_capped_and_refuses_the_scan(home, monkeypatch):
+    import dataclasses
+    fuzz_scan(run_id="fcap")
+    _h, vouched = records.open(ENGAGEMENT).vouched_records()
+    cap_name = next(str(d.get("record")) for _e, d, _b in vouched if d.get("run_id") == "fcap")
+    reading = findings.EXTRA_READINGS["mcp"][0]
+    none_reading = dataclasses.replace(reading, build=lambda *a, **k: None)
+    monkeypatch.setitem(findings.EXTRA_READINGS, "mcp", (none_reading,))
+    capped: list[str] = []
+    rows = findings.collect(ENGAGEMENT, capped=capped)  # the None build must not raise the whole read
+    assert capped == [cap_name], capped                 # the fuzz record is listed not judged
+    assert rows == []                                   # no fuzz finding reached a verdict
+    with pytest.raises(findings.FindingError):
+        findings.collect_complete(ENGAGEMENT)

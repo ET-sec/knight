@@ -86,9 +86,10 @@ def test_the_checker_names_a_profile_with_a_duplicate(tree):
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Twelve profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and mcp
-    # lanes' two (garak and Snyk Agent Scan) name ATLAS ids under atlas, which the checker reads as well.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 12
+    # Eighteen profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and mcp
+    # lanes' eight (garak, Snyk Agent Scan, mcp-fuzz's authorization, definitions, protocol and audience, and
+    # mcp-call's call and call_token) name ATLAS ids under atlas, which the checker reads as well.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 18
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

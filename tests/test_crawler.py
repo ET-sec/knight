@@ -129,7 +129,7 @@ PATH_SAFE = ":/?[]@!$&'()*+,;=|%"
 
 
 def canonical(url):
-    """The URL Scrapling 0.4.15's scheduler fingerprints, from w3lib 2.5.0's canonicalize_url: no fragment, scheme and
+    """The URL the pinned Scrapling's scheduler fingerprints, from w3lib 2.5.0's canonicalize_url: no fragment, scheme and
     host in lower case, the query arguments sorted, and the path unquoted and quoted again with an escaped %, /, ; or ?
     kept, then its dot segments resolved. A raw and a percent-encoded form of one path are one URL."""
     parts = urlsplit(url)

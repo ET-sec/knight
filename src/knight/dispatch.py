@@ -457,7 +457,7 @@ def execute_many(
             # Fixed words and the type name, as `raised` writes: the entry is in the chain, and the text is not Knight's.
             killed, kill_error = [], f"the container sweep raised {_type_name(exc)}"
         # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
-        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "kill_error": kill_error})
+        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "containers_swept": list(getattr(killed, "swept", [])), "containers_left": list(getattr(killed, "left", [])), "kill_error": kill_error, "stopped_error": "; ".join(getattr(killed, "stopped_errors", [])) or None})
 
     def pause_if_due(n: int, result: run.Result | osint.Result) -> None:
         """Count a target_caused gate refusal or a withheld lookup; at the threshold, revoke the run credential and record why, once."""

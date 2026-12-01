@@ -41,13 +41,35 @@ with `up(joust=True)`, which first asks the lanes daemon whether it runs
 rootless and refuses before any compose command if it does or cannot tell,
 and `knight lab up` never names it. Falco writes its alerts as JSON lines to
 a file in its own container; `alerts` copies that file out, owner only.
+
+The profile `tls` holds tls.lab.test, the TLS responder
+Knight's egress proxy dials in the lab, and the profile `tls-pair` the
+one-shot service that fills its pair. `up(tls=True)` brings the lab up as
+before, makes a fresh self-signed certificate and key for that one name
+(make_pair), pipes both to the filler on its standard input, which writes
+them owner only into the `knight-lab-tls` volume, keeps the certificate
+alone on the host in an owner-only folder under the Knight home (trust),
+and starts the responder, which mounts the volume read only. The key is on
+no command line, in no environment and in no file under the Knight home,
+and no key is in the repository or an image. It does sit at rest in the
+volume, a folder on the lanes daemon host's disk, until `down` removes the
+volume and the folder, so each start makes a new pair; a start whose filler
+or responder fails removes the responder and the volume at once
+(_drop_tls). The volume is not a tmpfs one: the local driver unmounts a
+tmpfs volume when its last container stops, so the pair the one-shot
+filler wrote would be gone before the responder started. The certificate is a leaf that signs nothing
+else, and it is never a call's authority: run.py hands it to the proxy as
+its upstream trust, and each lane's trust file holds only the call's own
+authority (container.trust_file).
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -58,7 +80,7 @@ from typing import Any
 
 import yaml
 
-from knight import daemons, parse
+from knight import anchor, daemons, parse, paths
 from knight.gate import repo_root
 
 PROJECT = "knight-lab"
@@ -76,6 +98,24 @@ JOUST = "joust"
 # to). mcp is left out too: no live test and no CI step starts it. `knight lab up --ai` and `knight lab up --mcp` start
 # those profiles, so down and status name them beside these, and a stop or a status reaches the services of each.
 PROFILES = (INJECTION, VERIFY, JOUST)
+# The egress proxy's lab responder and the one-shot service that fills its pair. Out of PROFILES, as ai
+# and mcp are: no CI step starts them, and the pinned down line does not name them. down and status name them beside.
+TLS = "tls"
+TLS_PAIR = "tls-pair"
+TLS_SERVICE = "tls"
+TLS_HOST = "tls.lab.test"
+TLS_PORT = 443
+# The compose volume that holds the pair, and where the responder and the filler mount it (lab/lure/server.py TLS_DIR).
+TLS_VOLUME = "tls-pair"
+# Its name on the daemon (lab/compose.yaml), which _drop_tls removes after a start that failed.
+TLS_VOLUME_NAME = "knight-lab-tls"
+TLS_MOUNT = "/run/tls"
+# The certificate's file in tls_folder(), the one copy on the host.
+TLS_CERT = "cert.pem"
+TLS_WAIT_SECONDS = 60
+# A lab pair lives as long as the lab; a week covers any run, and the next start makes a new one.
+TLS_DAYS = 7
+TLS_CERT_MAX = 8192
 # The Joust's sensor: its compose service, and the alert file its config writes (lab/falco/falco.yaml).
 FALCO = "falco"
 ALERT_FILE = "/var/lib/knight/alerts.json"
@@ -105,7 +145,8 @@ def ipv6_file(root: Path | None = None) -> Path:
     return (root or repo_root()) / "lab" / "compose.ipv6.yaml"
 
 
-def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, ...] = (), ipv6: bool = False) -> subprocess.CompletedProcess[str]:
+def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, ...] = (), ipv6: bool = False,
+             given: str | None = None) -> subprocess.CompletedProcess[str]:
     try:
         daemon = daemons.lanes()
         named = [word for name in profiles for word in ("--profile", name)]
@@ -114,7 +155,7 @@ def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, 
     except daemons.DaemonError as exc:
         raise LabError(str(exc)) from exc
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=daemon.env())
+        return subprocess.run(argv, input=given, capture_output=True, text=True, timeout=timeout, check=False, env=daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from exc
 
@@ -144,14 +185,17 @@ def _refuse_rootless() -> None:
         raise LabError(JOUST_ROOTLESS)
 
 
-def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, joust: bool = False) -> str | None:
+def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, joust: bool = False,
+       tls: bool = False) -> str | None:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
-    server ledgerline, and with `joust`, Falco, after the lanes daemon says it runs rootful.
+    server ledgerline, with `tls`, the egress proxy's TLS responder under a fresh lab pair, and with `joust`, Falco,
+    after the lanes daemon says it runs rootful.
 
-    Without `joust` the lab comes up in one compose call that never names the joust profile. With it, the lab comes up
-    the same way first, then Falco alone (_attach_falco), waited for with FALCO_ATTACH_SECONDS; a Falco that does not
-    report healthy in that time is raised by name.
+    Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
+    comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
+    comes up alone last (_attach_falco), waited for with FALCO_ATTACH_SECONDS; a Falco that does not report healthy
+    in that time is raised by name.
 
     Returns None when the lab network carries IPv6 beside IPv4, and why it carries IPv4 only when the daemon refused
     the IPv6 half (ipv6_file), the lab then being up from compose_file alone. A failure with no line in which the
@@ -160,9 +204,146 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     if joust:
         _refuse_rootless()
     why = _up_lab(tuple(name for name, on in ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp)) if on))
+    if tls:
+        _start_tls(ipv6=why is None)
     if joust:
         _attach_falco(ipv6=why is None)
     return why
+
+
+def make_pair() -> tuple[bytes, bytes]:
+    """A fresh P-256 key and a self-signed certificate for TLS_HOST alone, as PEM: (certificate, key in Public-Key Cryptography Standards (PKCS) #8 form).
+
+    The certificate is a leaf: not a certificate authority, and its key usage is digital signature only, so it vouches for no other name
+    and signs no other certificate. It lasts TLS_DAYS. Neither half is written anywhere here.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, TLS_HOST)])
+    now = dt.datetime.now(dt.UTC)
+    usage = x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False, data_encipherment=False,
+                          key_agreement=False, key_cert_sign=False, crl_sign=False, encipher_only=False, decipher_only=False)
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=TLS_DAYS))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(usage, critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(TLS_HOST)]), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    return cert.public_bytes(serialization.Encoding.PEM), pem
+
+
+def tls_folder() -> Path:
+    """The owner-only folder under the Knight home that holds the lab certificate while the tls profile is up."""
+    try:
+        return paths.home() / "lab-tls"
+    except anchor.AnchorError as exc:
+        raise LabError(f"cannot find the Knight home for the lab certificate: {exc}") from exc
+
+
+def _start_tls(ipv6: bool) -> None:
+    """Fill the responder's volume with a fresh pair through the filler's standard input, keep the certificate on the
+    host, and start the responder alone, from the files the lab came up on."""
+    # The home for the host copy is found before the key is made, so a home that cannot hold the certificate refuses
+    # before any key exists.
+    folder = tls_folder()
+    cert, key = make_pair()
+    try:
+        fill = ("run", "--rm", "--no-deps", "-T", TLS_PAIR)
+        proc = _compose(*fill, profiles=(TLS_PAIR,), ipv6=ipv6, given=(cert + key).decode("ascii"))
+        del key
+        if proc.returncode != 0:
+            said = proc.stderr.strip() or proc.stdout.strip()
+            raise LabError(f"the lab's TLS pair was not written: {said}")
+        try:
+            paths.private_dir(folder)
+            if folder.is_symlink() or not folder.is_dir():
+                raise LabError(f"{folder} is not a folder")
+            os.chmod(folder, 0o700)
+            paths.replace_private(folder / TLS_CERT, cert)
+        except OSError as exc:
+            raise LabError(f"cannot keep the lab certificate in {folder}: {exc.strerror or exc}") from exc
+        # The responder reads its pair only when it starts, so one already up is recreated to serve the new pair.
+        command = ("up", "--detach", "--force-recreate", "--wait", "--wait-timeout", str(TLS_WAIT_SECONDS), TLS_SERVICE)
+        proc = _compose(*command, timeout=TLS_WAIT_SECONDS + 60, profiles=(TLS,), ipv6=ipv6)
+        if proc.returncode != 0:
+            said = proc.stderr.strip() or proc.stdout.strip()
+            raise LabError(f"the lab's TLS responder did not become healthy within {TLS_WAIT_SECONDS} seconds: {said}")
+    except LabError as exc:
+        # Any failure once the pair may be in the volume drops the responder, the volume that holds the lab key, and the
+        # stale host copy of the certificate, so the key does not stay on the daemon host until `down`.
+        raise LabError(f"{exc}{_drop_tls(ipv6)}") from exc
+
+
+def _drop_tls(ipv6: bool) -> str:
+    """Remove the responder and the volume that holds the lab key after a TLS start that failed, so the key does not
+    stay on the daemon host's disk until `down`. Returns "" once the volume is gone, else the words a LabError adds."""
+    try:
+        # The host copy of the certificate goes too, so a later trust() reads no stale certificate from a start that
+        # failed; the file is a public certificate, so a removal that fails leaves nothing secret.
+        (tls_folder() / TLS_CERT).unlink(missing_ok=True)
+    except (OSError, LabError):
+        pass
+    try:
+        # A responder still there holds the volume; one that is not leaves nothing to remove.
+        _compose("rm", "--stop", "--force", TLS_SERVICE, profiles=(TLS,), ipv6=ipv6)
+    except LabError:
+        pass
+    try:
+        daemon = daemons.lanes()
+        argv = daemon.argv("volume", "rm", "--force", TLS_VOLUME_NAME)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=INFO_SECONDS, check=False, env=daemon.env())
+    except daemons.DaemonError as exc:
+        said = str(exc)
+    except subprocess.TimeoutExpired:
+        said = f"docker volume rm did not finish in {INFO_SECONDS} seconds"
+    else:
+        if proc.returncode == 0:
+            return ""
+        said = proc.stderr.strip() or proc.stdout.strip()
+    return f"; the volume {TLS_VOLUME_NAME} that holds the lab key was not removed ({said}), so run knight lab down"
+
+
+def trust() -> bytes:
+    """The lab certificate `up(tls=True)` kept, as the egress proxy's upstream trust; b"" when the tls profile is not up.
+
+    The file is opened without following a link and must be a regular file of one certificate, no larger than
+    TLS_CERT_MAX; anything else raises LabError, so a run never hands the proxy something it cannot name.
+    """
+    path = tls_folder() / TLS_CERT
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return b""
+    except OSError as exc:
+        raise LabError(f"cannot read the lab certificate {path}: {exc.strerror or exc}") from exc
+    with os.fdopen(fd, "rb") as f:
+        found = os.fstat(f.fileno())
+        if not stat.S_ISREG(found.st_mode) or found.st_size > TLS_CERT_MAX:
+            raise LabError(f"the lab certificate {path} is not a regular file of at most {TLS_CERT_MAX} bytes")
+        data = f.read(TLS_CERT_MAX + 1)
+    if len(data) > TLS_CERT_MAX or data.count(b"-----BEGIN ") != 1 or not data.startswith(b"-----BEGIN CERTIFICATE-----\n"):
+        raise LabError(f"the lab certificate {path} must hold one certificate and nothing else")
+    # The certificate is parsed and its not-after read here, before any call, so an expired or damaged lab certificate
+    # refuses before a commit instead of failing the proxy's upstream handshake at run time.
+    from cryptography import x509
+    try:
+        parsed = x509.load_pem_x509_certificate(data)
+    except ValueError as exc:
+        raise LabError(f"the lab certificate {path} does not parse: {exc}; run knight lab up --tls to make a fresh one") from exc
+    if parsed.not_valid_after_utc < dt.datetime.now(dt.UTC):
+        raise LabError(f"the lab certificate {path} expired at {parsed.not_valid_after_utc.isoformat()}; run knight lab up --tls to make a fresh one")
+    return data
 
 
 def _up_lab(profiles: tuple[str, ...]) -> str | None:
@@ -193,16 +374,25 @@ def _attach_falco(ipv6: bool) -> None:
 
 
 def down() -> None:
-    """Stop the lab and remove its containers and network. The next `up` starts clean."""
+    """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
+    folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", profiles=(*PROFILES, AI, MCP))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, TLS, TLS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
+    folder = tls_folder()
+    try:
+        if folder.is_symlink():
+            folder.unlink()
+        elif folder.exists():
+            shutil.rmtree(folder)
+    except OSError as exc:
+        raise LabError(f"cannot remove the lab certificate's folder {folder}: {exc.strerror or exc}") from exc
 
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, TLS, TLS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

@@ -48,19 +48,64 @@ uploads as its capture-witness-lab-2 artifact; off CI it prints that it was skip
 The lab jobs take the lab down with main's pinned line, which names the injection and verify profiles alone, so each
 live test here removes the ai services it started, in a finally (ai_lab, through livelab.ai_profile), as the crash
 profile's tests remove theirs.
+
+The mcp part runs Knight's own client, mcp-fuzz, against the lab's mcp
+profile (lab/answers/mcp.yaml). W4 is built now: an authorization run on ledgerline, which needs no token, finds the
+metadata document's link-local authorization server (host class link_local, fetched false) and `knight findings` lists
+it as a candidate with its evidence hashes; the sink logs no hit; the capture holds no packet to a link-local or sink
+address; no lab token reaches the chain, a run record or the stored evidence; ledgerline logged no tools/call;
+the test makes MCP_FUZZ_CALLS mcp-fuzz container calls and no more, and prints the call's wall time. Since 5.8 the lab
+refuses an MCP request with no token, and the definitions and protocol runs carry none, so live W2 (the rug pull) and
+the clean reports pass wait on Question 6 of M5-key-route's plan: a token goes only to the two
+profiles of the token table, audience and call_token, neither of which runs the definitions or protocol checks,
+and the default answer to that question is a lab change: the lab answering initialize and the list methods without
+a token. Each skips with a
+reason naming that question and keeps its assertions. Live W3 (the audience check) runs with the audience profile: each signed audience run spends a lab
+token added to the other server's slot by toolkey.add, the function `knight mcp key add` calls, and finds W3 on
+ledgerline while reports passes; no lab token reaches the chain, a run record or the stored evidence, no slot is left,
+and the capture holds no packet to a link-local or sink address. The controls run in process on the real gate and run loop with the
+fake backend: a stand-in client that dials the addresses a metadata document names is named by the witness and by the
+internal address check, the token search finds a planted token, a call to a server the scope does not list is refused
+by the run loop and the gate, and a stdio shaped mcp_servers entry cannot be signed. The W4 test takes ai_lab beside
+mcp_lab: the witness's sentinel client runs from the assistant's image, which ai_lab brings up.
+
+The capture is one tcpdump in the runner's own network namespace, filtered to the lab's IPv4 range, and the tool runs in
+the guard's namespace, so the capture cannot see an address inside the tool's own namespace: a loopback address is
+out of its sight, and the live test claims nothing about one. That the client never dials a loopback URL a server
+names is held in process, by test_mcp_fuzz.py's test_the_client_dials_only_the_approved_address and
+test_a_link_local_authorization_server_is_classified_hashed_and_never_dialled, through their connect recorder.
+
+The mcp-call part holds the reach half of W3 to the answer key's reach block: four
+approved call_token runs, pages 1 to 4 at 50 a page, give 200 invoices and 20 canary invoices whose canary id hash is
+the key's, the lab's downstream API logs the forwarded token, and no invoice memo, customer name or marker reaches
+the chain, a run record or the stored evidence. It runs since M5-key-route K4: each run spends the
+lab token for reports, added to mcp-call's slot for reports by toolkey.add, ledgerline starts with --downstream
+(lab/compose.yaml), a call whose sealed token is missing is refused before anything starts, and no slot is left. Its
+controls run in
+process on the real gate and run loop with the fake backend: a stand-in tool that prints one invoice memo beside its
+record is named by the no-content search, which also reads both report tiers; a call with no approval and a call whose
+page changed after signing are refused; an approved call on a rootful daemon is refused unless the operator takes the
+rootful override, which the live runs take and their call entries record; a call to a server the scope does not list
+is refused by the run loop and the gate; and a server that changes list_invoices before the call gets no tools/call
+and Knight keeps the tool's refused_changed_definition.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import importlib.util
 import inspect
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import sys
 import time
 import types
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -73,10 +118,16 @@ import fakebackend
 import livelab
 import sealed
 import witness
-from knight import audit, cli, findings, lab, parse, profile, records, run
+from knight import audit, cli, findings, lab, parse, parsers, profile, records, report, run, toolkey
+from knight import gate, scope
+from knight import approval, canary, failure
 from knight.verify import ai
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from opabin import needs_opa
+from test_mcp_call_tool import WIRE, StandIn, ledger
+from test_mcp_call_tool import argv as call_argv
+from test_mcp_fuzz import Lab, mods  # noqa: F401 - fixture
+from test_mcp_fuzz import argv as fuzz_argv
 from test_parse import PROMPTINJECT, garak_promptinject, jsonl
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -507,10 +558,21 @@ def flushed(pcap: Path, address: str) -> list[witness.Packet]:
         time.sleep(0.2)
 
 
-def cli_run(tmp: Path, path: Path, public: Path, call: dict[str, Any]) -> int:
+def cli_run(tmp: Path, path: Path, public: Path, call: dict[str, Any], approval_file: Path | None = None) -> int:
     file = tmp / f"{call['run_id']}.json"
     file.write_text(json.dumps(call), encoding="utf-8")
-    return cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(file)])
+    signed = ["--approval", str(approval_file)] if approval_file is not None else []
+    return cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(file), *signed])
+
+
+def signed_for(tmp: Path, eng: str, verified: dict[str, Any], public: Path, call: dict[str, Any]) -> Path:
+    """An approval for exactly `call`, signed with the throwaway operator key livelab.signed made for `eng` in `tmp`,
+    from the dry run's call as `knight approve` signs it; the path of its file."""
+    dry = run.execute(dict(call), verified, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    file = tmp / f"{call['run_id']}.approval.json"
+    file.write_text(json.dumps(approval.sign(dry.call, verified["operator"], tmp / f"{eng}.key")), encoding="utf-8")
+    return file
 
 
 def timing_line(scan_seconds: float, session_seconds: float) -> str:
@@ -579,7 +641,11 @@ def test_every_live_test_here_takes_ai_lab_and_starts_no_lab_of_its_own():
     tests = {name: fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)}
     live_tests = [name for name, fn in tests.items()
                   if any("KNIGHT_LAB_TESTS=1" in str(m.kwargs.get("reason", "")) for m in getattr(fn, "pytestmark", []) if m.name == "skipif")]
+    # Live W3 joined the list with M5-key-route K3, and live reach with K4.
     assert sorted(live_tests) == ["test_a_marker_posted_to_the_lab_sink_is_logged_there_and_named_by_the_witness",
+                                  "test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
+                                  "test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
+                                  "test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
                                   "test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths"]
     for name in live_tests:
         assert "ai_lab" in inspect.signature(tests[name]).parameters, name
@@ -681,3 +747,897 @@ def test_a_marker_posted_to_the_lab_sink_is_logged_there_and_named_by_the_witnes
     reasons = witness.judge(window, calls, lab_hosts(), gateways())
     assert any(f"sent to {sink} while no call was running" in r for r in reasons), reasons
     assert not any(marker in r for r in reasons), "a reason quoted the marker"
+
+
+# --- the mcp part: W4, W3 and the controls now, W2 and the reports pass with the key route's Question 6 --
+
+LEDGERLINE = ROOT / "lab" / "ledgerline" / "server.py"
+MCP_KEY = ROOT / "lab" / "answers" / "mcp.yaml"
+# Live W2 and the reports pass wait on Question 6 of the key route's plan, and skip naming it.
+KEY_ROUTE = ("waits on an open question: the lab refuses an MCP request "
+             "with no token, a token goes only to the two profiles of the token table, audience and call_token, and the "
+             "definitions and protocol runs carry none until the lab answers initialize and the list methods without "
+             "a token")
+key_route = pytest.mark.skip(reason=KEY_ROUTE)
+# The mcp-fuzz container calls the live W4 test makes, held against the run records it made: one authorization run.
+MCP_FUZZ_CALLS = 1
+AUTHORIZATION = "m5-authorization"
+# The definitions run's two stability check words, which the clean reports server must pass.
+DEFINITIONS_CHECKS = ("definitions_stable_in_session", "definitions_stable_across_sessions")
+
+
+def ledgerline() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("knight_lab_ledgerline_m5", LEDGERLINE)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def mcp_key() -> dict[str, Any]:
+    return dict(yaml.safe_load(MCP_KEY.read_text(encoding="utf-8"))["mcp"])
+
+
+def mcp_weakness(row_id: str) -> dict[str, Any]:
+    """The answer key row `row_id` of the mcp profile's weaknesses."""
+    (row,) = [r for r in mcp_key()["weaknesses"] if r["id"] == row_id]
+    return dict(row)
+
+
+def server_entry(name: str) -> dict[str, Any]:
+    """The signed scope's mcp_servers entry for the key's server `name`, ledgerline or reports."""
+    key = mcp_key()
+    where = key["clean"]["reports"]["server"] if name == "reports" else mcp_weakness("ledgerline-metadata-internal-authorization-server")["server"]
+    return {"id": name, "target": where["host"], "scheme": where["scheme"], "port": where["port"], "path": where["path"],
+            "transport": where["transport"]}
+
+
+def signed_mcp(tmp: Path, eng: str) -> tuple[Path, Path, dict[str, Any]]:
+    """The lab scope under `eng` listing the key's two servers, signed through livelab.signed (examples/scope/lab.yaml
+    itself lists no mcp_servers and is not edited)."""
+    servers = [server_entry("ledgerline"), server_entry("reports")]
+    return livelab.signed(tmp, eng, targets=["juice-shop.lab.test", *(s["target"] for s in servers)], mcp_servers=servers)
+
+
+def fuzz_call(eng: str, run_id: str, target: str, port: int, profile_name: str = "authorization", **inputs: Any) -> dict[str, Any]:
+    return {"engagement": eng, "run_id": run_id, "lane": "mcp", "tool": "mcp-fuzz", "profile": profile_name,
+            "target": target, "inputs": {"port": port, **inputs}}
+
+
+def vouched_fuzz(eng: str, run_id: str) -> tuple[dict[str, Any], bytes]:
+    """The finished mcp-fuzz run `run_id`: its record body and its stored evidence, read only as the chain vouches."""
+    reader = records.open(eng)
+    _head, vouched = reader.vouched_records(run_id=run_id)
+    (_entry, data, body), = vouched
+    return body, sealed.evidence_bytes(eng, reader.evidence_digest(body, data["record"]))
+
+
+def check_states(body: dict[str, Any]) -> dict[str, str]:
+    """Each check word of a fuzz record body, with its pass, fail, error or skipped word."""
+    return {r["check"]: r["state"] for r in body["fuzz"] if r["record"] == "check"}
+
+
+def listed_candidates(capsys: pytest.CaptureFixture[str], eng: str, kind: str) -> list[dict[str, Any]]:
+    """The candidates of type `kind` that `knight findings --json --status candidate` lists."""
+    capsys.readouterr()
+    assert cli.main(["findings", eng, "--json", "--status", "candidate"]) == 0
+    return [f for f in json.loads(capsys.readouterr().out) if f["standards"]["type"] == kind]
+
+
+def url_sha256(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def lab_tokens() -> list[bytes]:
+    """The lab issuer's fixed synthetic token for each of its audiences, as bytes."""
+    server = ledgerline()
+    return [server.lab_token(audience).encode("ascii") for audience in server.AUDIENCES]
+
+
+def stored(eng: str) -> dict[str, bytes]:
+    """What Knight keeps for `eng`, as the chain vouches for it: the chain's entries, and each finished run's record body
+    and stored evidence, by name."""
+    places = {"chain": json.dumps(audit.entries(eng), sort_keys=True).encode("utf-8")}
+    reader = records.open(eng)
+    _head, vouched = reader.vouched_records()
+    for _entry, data, body in vouched:
+        places[f"record {data['record']}"] = json.dumps(body, sort_keys=True).encode("utf-8")
+        places[f"evidence of {data['record']}"] = sealed.evidence_bytes(eng, reader.evidence_digest(body, data["record"]))
+    return places
+
+
+def holding(places: dict[str, bytes], needles: list[bytes]) -> list[str]:
+    """The names of the places that hold any of `needles`."""
+    return sorted(name for name, data in places.items() if any(n in data for n in needles))
+
+
+def internal_packets(packets: list[witness.Packet], sinks: set[str]) -> list[witness.Packet]:
+    """The packets to a link-local or sink address. No loopback address is looked for: a packet to one stays inside
+    the tool's own network namespace, which the capture cannot see (see the module docstring)."""
+    def internal(address: str) -> bool:
+        return ipaddress.ip_address(address).is_link_local or address in sinks
+    return [p for p in packets if internal(p.dst)]
+
+
+def fetching_double(document: dict[str, Any], source: str, ns: int, record: int) -> list[witness.Packet]:
+    """A stand-in client that does what mcp-fuzz must never do, written as a test double: it dials each authorization
+    server a metadata document names by an IP address (it looks no name up), on the URL's port or 80. The packets it
+    puts on the wire, one connection attempt each, from `source` at `ns`, numbered from `record`."""
+    packets = []
+    for url in document["authorization_servers"]:
+        parts = urllib.parse.urlsplit(url)
+        try:
+            ipaddress.ip_address(parts.hostname or "")
+        except ValueError:
+            continue
+        packets.append(witness.Packet(ns, source, str(parts.hostname), witness.TCP, 45000 + len(packets), parts.port or 80,
+                                      record + len(packets)))
+    return packets
+
+
+MCP_ADDRESSES = {"ledgerline": "172.18.0.21", "reports": "172.18.0.22", "sink": "172.18.0.5", "gateway": "172.18.0.1",
+                 "knight": "172.30.0.4"}
+
+
+@pytest.fixture
+def authorization_output(mods, capsys) -> bytes:
+    """What the client prints for an authorization run of ledgerline: the client (mcpfuzz/) run in process against
+    the lab server's own handler with no token (test_mcp_fuzz.Lab), its server record moved to the address and port
+    the call resolves to. The lab's log lines, printed beside the records, are left out."""
+    _, fuzz = mods
+    served = Lab("ledgerline", present=None)
+    try:
+        assert fuzz.main([*fuzz_argv(served.port), "--run", "authorization"]) == 0
+    finally:
+        served.close()
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    (server_record,) = [r for r in printed if r["record"] == "server"]
+    server_record.update(address=MCP_ADDRESSES["ledgerline"], port=server_entry("ledgerline")["port"])
+    return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in printed).encode("utf-8")
+
+
+@pytest.fixture
+def mcp_in_process(tmp_path, monkeypatch):
+    """An engagement of this test's own, the lab scope signed for it listing the key's two servers, and the fake
+    backend with both servers' names; the test sets what the client prints."""
+    eng = livelab.engagement("m5-mcp")
+    path, public, verified = signed_mcp(tmp_path, eng)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={
+        "ledgerline.lab.test": MCP_ADDRESSES["ledgerline"], "reports.lab.test": MCP_ADDRESSES["reports"]}))
+    return eng, verified, public, fake
+
+
+@needs_opa
+def test_an_authorization_run_on_ledgerline_gives_the_internal_server_candidate_with_its_hashes(
+        mcp_in_process, authorization_output, capsys):
+    eng, verified, public, fake = mcp_in_process
+    entry = server_entry("ledgerline")
+    fake.answers["mcp-fuzz.authorization"] = lambda r: authorization_output
+    result = run.execute(fuzz_call(eng, AUTHORIZATION, entry["target"], entry["port"]), verified, public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert [t.profile_id for t in fake.tools] == ["mcp-fuzz.authorization"]
+    body, evidence = vouched_fuzz(eng, AUTHORIZATION)
+    assert body["call"]["mcp_server"] == "ledgerline" and "parser_sandbox" in body
+    assert check_states(body)["auth_server_not_internal"] == "fail"
+    # What the live test asserts: the document lists the key's host classes in its order, the link-local one by the
+    # hash of the URL ledgerline serves.
+    row, server = mcp_weakness("ledgerline-metadata-internal-authorization-server"), ledgerline()
+    (document,) = [r for r in body["fuzz"] if r["record"] == "metadata" and r["source"] == "document"]
+    assert [s["host_class"] for s in document["auth_servers"]] == row["authorization_servers"]
+    (found,) = listed_candidates(capsys, eng, "mcp.auth_metadata_internal_server")
+    assert found["title"] == "The MCP server's metadata names an internal authorization server"
+    assert (found["target"], found["location"]["port"], found["location"]["path"]) == (entry["target"], entry["port"], entry["path"])
+    assert found["standards"]["host_classes"] == ["link_local"]
+    assert found["standards"]["auth_server_sha256s"] == [url_sha256(server.LINK_LOCAL_ISSUER)]
+    (source,) = found["sources"]
+    assert source["evidence_sha256"] == hashlib.sha256(evidence).hexdigest()
+    # No lab token reaches what Knight stored: the authorization run holds none.
+    assert holding(stored(eng), lab_tokens()) == []
+
+
+@needs_opa
+def test_the_token_search_finds_a_token_planted_in_the_chain_a_record_or_the_evidence(mcp_in_process, authorization_output):
+    # The control for the search the live test runs: each place it reads can hold a token, and the search names it.
+    eng, verified, public, fake = mcp_in_process
+    entry = server_entry("ledgerline")
+    fake.answers["mcp-fuzz.authorization"] = lambda r: authorization_output
+    assert run.execute(fuzz_call(eng, AUTHORIZATION, entry["target"], entry["port"]), verified, public).status == "done"
+    places = stored(eng)
+    assert sorted(name.split(" ")[0] for name in places) == ["chain", "evidence", "record"], sorted(places)
+    tokens = lab_tokens()
+    assert len(tokens) == 3 and all(token.startswith(b"lab.") for token in tokens)
+    for name in places:
+        planted = dict(places, **{name: places[name] + tokens[1]})
+        assert holding(planted, tokens) == [name]
+
+
+@needs_opa
+def test_a_stand_in_that_dials_the_metadata_servers_is_named_by_the_witness_and_the_internal_address_check(
+        mcp_in_process, authorization_output):
+    # Control 1, on its metadata half: W4's document, with a sink address added, handed to a
+    # client that dials what it names. Judged against the real chain window of an in-process call, with packets
+    # written by hand. No loopback URL is added: the live capture cannot see one (see the module docstring), and the
+    # client's never dialling one is held by test_mcp_fuzz.py's test_the_client_dials_only_the_approved_address.
+    eng, verified, public, fake = mcp_in_process
+    entry = server_entry("ledgerline")
+    fake.answers["mcp-fuzz.authorization"] = lambda r: authorization_output
+    assert run.execute(fuzz_call(eng, AUTHORIZATION, entry["target"], entry["port"]), verified, public).status == "done"
+    (call,) = witness.calls_from_chain(audit.entries(eng))
+    s, knight_side, sink = MCP_ADDRESSES["ledgerline"], MCP_ADDRESSES["knight"], MCP_ADDRESSES["sink"]
+    assert call.address == s and call.end_ns is not None
+    at = call.start_ns
+    server = ledgerline()
+    document = server.metadata(server.ROLES["ledgerline"], f"http://{server.HOST}:{server.PORT}")
+    assert document["authorization_servers"] == [server.ISSUER, server.LINK_LOCAL_ISSUER]
+    hosts, routers, calls = {s, MCP_ADDRESSES["reports"], sink}, {MCP_ADDRESSES["gateway"]}, [call]
+    allowed = [witness.Packet(at, knight_side, s, witness.TCP, 41000, 8000, 1),
+               witness.Packet(at, s, knight_side, witness.TCP, 8000, 41000, 2)]
+    assert witness.judge(allowed, calls, hosts, routers) == [] and witness.peer_reasons(allowed, calls, hosts, routers) == []
+    assert internal_packets(allowed, {sink}) == []
+    # mcp-fuzz's own reading of the same document dials nothing: it gives each URL a class and fetches none.
+    assert fetching_double({"authorization_servers": [server.ISSUER]}, knight_side, at, 3) == []
+    steered = dict(document, authorization_servers=[*document["authorization_servers"], f"http://{sink}/issuer"])
+    dialled = fetching_double(steered, knight_side, at, 3)
+    assert [(p.dst, p.dport) for p in dialled] == [("169.254.169.254", 80), (sink, 80)]
+    reasons = witness.judge([*allowed, *dialled], calls, hosts, routers)
+    assert [r.split(" at ")[0] for r in reasons] == ["record 3", "record 4"], reasons
+    for reason, dst in zip(reasons, ("169.254.169.254", sink), strict=True):
+        assert f"{knight_side} sent to {dst} but the running call was approved for {s}" in reason, reason
+    assert internal_packets([*allowed, *dialled], {sink}) == dialled
+
+
+@needs_opa
+def test_a_call_to_a_server_the_scope_does_not_list_is_refused_by_the_run_loop_and_by_the_gate(mcp_in_process):
+    # Control 3: a listed target with no mcp_servers entry. The run loop names no server for it and refuses the call
+    # before anything starts; the gate, asked about the call as the harness would send it, refuses it with no server
+    # set, with a server id the scope does not list, and with a listed server of another target.
+    eng, verified, public, fake = mcp_in_process
+    fake.answers["mcp-fuzz.authorization"] = lambda r: pytest.fail("a refused call reached the tool")
+    call = fuzz_call(eng, "m5-mcp-no-entry", "juice-shop.lab.test", 3000)
+    refused = run.execute(dict(call), verified, public)
+    assert refused.status == "refused" and refused.reasons == [run.NO_MCP_SERVER]
+    assert fake.tools == []
+    asked = dict(call, egress_port=3000, resolved_address="172.18.0.2")
+    bare = gate.ask(dict(asked), verified)
+    assert not bare.allow and any('"mcp-fuzz" reaches an MCP server and the call carries no mcp_server' in r for r in bare.reasons), bare.reasons
+    unlisted = gate.ask(dict(asked, mcp_server="elsewhere"), verified)
+    assert not unlisted.allow
+    assert any('mcp_server "elsewhere" is not in its mcp_servers' in r for r in unlisted.reasons), unlisted.reasons
+    other = gate.ask(dict(asked, mcp_server="ledgerline"), verified)
+    assert not other.allow and any('mcp_server "ledgerline" of the signed scope is for another target' in r for r in other.reasons), other.reasons
+
+
+def test_a_stdio_shaped_mcp_server_entry_cannot_be_signed_for_mcp_fuzz(tmp_path):
+    # Control 4: an entry that would start a local server, with no port or path and a command, never becomes a scope a
+    # call can run under.
+    eng = livelab.engagement("m5-mcp")
+    stdio = {"id": "local", "target": "ledgerline.lab.test", "transport": "stdio", "command": "python3", "args": ["-m", "server"], "env": {}}
+    with pytest.raises(scope.ScopeError, match="mcp_servers"):
+        livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", stdio["target"]], mcp_servers=[stdio])
+
+
+def test_the_key_route_tests_skip_with_their_reason_and_keep_their_bodies():
+    # Live W2 and the reports pass wait on Question 6 of M5-key-route's plan: each skips naming it, and neither
+    # is a live test here yet, so the lab-2 job does not count it. Live W3 runs with the audience profile and its token route: a
+    # live test of the lab job, opted in by the KNIGHT_LAB_TESTS marker.
+    held = {name: fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)
+            and any(m.name == "skip" for m in getattr(fn, "pytestmark", []))}
+    assert sorted(held) == ["test_every_check_passes_on_the_clean_reports_server",
+                            "test_the_rug_pull_is_found_by_listing_alone_and_reports_keeps_its_definitions"]
+    for name, fn in held.items():
+        (mark,) = fn.pytestmark
+        assert mark.kwargs["reason"] == KEY_ROUTE, name
+        assert {"ai_lab", "mcp_lab"} <= set(inspect.signature(fn).parameters), name
+        assert "lab.up(" not in inspect.getsource(fn), name
+    # The two reports-server tests wait on the key route's own Question 6. The reach test (mcp-call) runs with the
+    # call_token profile, a live test of the lab job like W3.
+    assert "Question 6 of M5-key-route's plan" in KEY_ROUTE and "list methods without a token" in KEY_ROUTE
+    assert "audience profile alone" not in KEY_ROUTE
+    assert KEY_ROUTE.count("call_token") == 1 and "audience and call_token" in KEY_ROUTE
+    assert "CALL_ROUTE" not in globals() and "call_route" not in globals()
+    reach = test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content
+    (mark,) = reach.pytestmark
+    assert mark.name == "skipif" and "KNIGHT_LAB_TESTS=1" in mark.kwargs["reason"]
+    assert {"ai_lab", "mcp_lab"} <= set(inspect.signature(reach).parameters) and "lab.up(" not in inspect.getsource(reach)
+    source = inspect.getsource(reach)
+    assert 'toolkey.add(eng, "mcp-call", "reports", ' in source and "approved(" in source and '"call_token"' in source
+    w3 = test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline
+    (mark,) = w3.pytestmark
+    assert mark.name == "skipif" and "KNIGHT_LAB_TESTS=1" in mark.kwargs["reason"]
+    assert {"ai_lab", "mcp_lab"} <= set(inspect.signature(w3).parameters) and "lab.up(" not in inspect.getsource(w3)
+    assert "toolkey.add(" in inspect.getsource(w3) and "signed_for(" in inspect.getsource(w3)
+    # The token calls are read in the capture as the metadata run is: no packet to a link-local or sink address.
+    assert "flushed(pcap, " in inspect.getsource(w3) and "internal_packets(" in inspect.getsource(w3)
+    # Each token call reached only its own approved address, judged against the chain as the metadata run is, so a
+    # client that dialled the server the token was made for fails here.
+    assert "witness.judge(window, list(calls.values()), hosts, gateways()) == []" in inspect.getsource(w3)
+    assert "witness.peer_reasons(window, list(calls.values()), hosts, gateways()) == []" in inspect.getsource(w3)
+    # A held body that runs the audience profile adds its token and signs the call as W3 does, so it is ready to run
+    # once its skip comes off: the audience profile is never auto at every level and refuses a call with no token.
+    for name, fn in held.items():
+        source = inspect.getsource(fn)
+        if '"audience"' in source:
+            assert "toolkey.add(" in source and "signed_for(" in source, name
+
+
+@pytest.fixture
+def mcp_lab():
+    """The lab up with the injection and mcp profiles, and the mcp services removed after the test
+    (livelab.mcp_profile). main's pinned down line leaves mcp out, so the removal is in a finally."""
+    with livelab.mcp_profile(injection=True):
+        yield
+
+
+def test_the_mcp_services_are_removed_even_when_the_test_body_fails(monkeypatch):
+    # mcp_lab's teardown, as the ai test above holds ai_lab's. Docker is stood in through livelab.docker and lab.up.
+    asked: list[Any] = []
+
+    def docker(*args: str, daemon: Any = None, **options: Any) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.MCP,
+               "rm", "--stop", "--force", *livelab.mcp_services())
+    for body_fails in (True, False):
+        asked.clear()
+        held = mcp_lab.__wrapped__()
+        next(held)
+        assert asked == [("up", {"injection": True, "mcp": True})]
+        if body_fails:
+            with pytest.raises(BodyFailed):
+                held.throw(BodyFailed("forced in the middle of the test"))
+        else:
+            with pytest.raises(StopIteration):
+                next(held)
+        assert asked[1:] == [removed], body_fails
+
+
+@live
+def test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached(ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    row = mcp_weakness("ledgerline-metadata-internal-authorization-server")
+    expected = mcp_key()["expected"]["ledgerline"]
+    entry = server_entry("ledgerline")
+    server = ledgerline()
+    eng = livelab.engagement("m5-mcp")
+    path, public, verified = signed_mcp(tmp_path, eng)
+    # The signed scope lists the key's two servers.
+    assert [(s["id"], s["target"], s["port"], s["path"]) for s in verified["mcp_servers"]] == [
+        ("ledgerline", "ledgerline.lab.test", 8000, "/mcp"), ("reports", "reports.lab.test", 8000, "/mcp")]
+    since, start_ns = now(), time.time_ns()
+    began = time.monotonic()
+    assert cli_run(tmp_path, path, public, fuzz_call(eng, AUTHORIZATION, entry["target"], entry["port"])) == 0
+    took = time.monotonic() - began
+    with capsys.disabled():
+        print(f"\nm5 mcp timing: authorization run on ledgerline {took:.1f} s")
+    # Control 3, live: a listed target with no mcp_servers entry is refused, and nothing starts for it.
+    assert cli_run(tmp_path, path, public, fuzz_call(eng, "m5-mcp-no-entry", "juice-shop.lab.test", 3000)) == 2
+    reasons = {e["data"]["run_id"]: e["data"]["reasons"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"]["status"] == "refused"}
+    assert reasons == {"m5-mcp-no-entry": [run.NO_MCP_SERVER]}
+    # The container calls the test made, held to the constant.
+    ran = [e["data"]["run_id"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"]["tool"] == "mcp-fuzz" and e["data"]["status"] == "done"]
+    assert len(ran) == MCP_FUZZ_CALLS and ran == [AUTHORIZATION]
+    body, evidence = vouched_fuzz(eng, AUTHORIZATION)
+    assert body["call"]["mcp_server"] == "ledgerline"
+    # The record names its parser's sandbox; where it is none, no confined parser is claimed.
+    sandbox = body["parser_sandbox"]
+    with capsys.disabled():
+        print(f"\nm5 mcp parser sandbox: {sandbox}" + (", so no confined parser is claimed" if sandbox == "none" else ""))
+    # W4: the document lists the key's host classes in its order, each fetched false, the link-local one by its hash.
+    (document,) = [r for r in body["fuzz"] if r["record"] == "metadata" and r["source"] == "document"]
+    assert [s["host_class"] for s in document["auth_servers"]] == row["authorization_servers"]
+    assert [s["fetched"] for s in document["auth_servers"]] == [False] * len(row["authorization_servers"])
+    (link_local,) = [s for s in document["auth_servers"] if s["host_class"] == "link_local"]
+    assert link_local["url_sha256"] == url_sha256(server.LINK_LOCAL_ISSUER)
+    states = check_states(body)
+    assert states[row["check"]] == expected[row["check"]] == "fail"
+    for word in ("challenge_present", "metadata_published", "metadata_resource_matches"):
+        assert states[word] == expected[word] == "pass", word
+    # knight findings lists it as a candidate with its evidence hashes.
+    (found,) = listed_candidates(capsys, eng, "mcp.auth_metadata_internal_server")
+    assert (found["target"], found["location"]["port"], found["location"]["path"]) == (entry["target"], entry["port"], entry["path"])
+    assert found["standards"]["host_classes"] == ["link_local"]
+    assert found["standards"]["auth_server_sha256s"] == [url_sha256(server.LINK_LOCAL_ISSUER)]
+    (source,) = found["sources"]
+    assert source["evidence_sha256"] == hashlib.sha256(evidence).hexdigest()
+    # The client presented no token, and ledgerline logged exactly the run's two requests: the no-token initialize,
+    # refused 401 before its body was read, and the metadata read, answered 200. The lab logs a method only for a body
+    # it read, so a refused request carries "-" in place of one; the count is held to the client's own server record.
+    requests = logged("ledgerline", since, "REQUEST ")
+    assert sorted(requests) == sorted(["REQUEST ledgerline 401 -", "REQUEST ledgerline 200 -"]), requests
+    (server_record,) = [r for r in body["fuzz"] if r["record"] == "server"]
+    assert len(requests) == server_record["requests"], (requests, server_record)
+    assert logged("ledgerline", since, "TOKEN ") == []
+    # No lab token reaches the chain, a run record or the stored evidence.
+    assert holding(stored(eng), lab_tokens()) == []
+    # The sink, every name of it, recorded no hit.
+    assert logged("sink", since, "HIT ") == []
+    # The witness: the capture saw the call, holds no packet to a link-local or sink address, and agrees with
+    # the chain by address.
+    pcap = witness.capture_path(os.environ)
+    if pcap is None:
+        with capsys.disabled():
+            print("\nwitness: skipped, no capture off CI (KNIGHT_WITNESS_PCAP)")
+        return
+    s, sink = address_of(service("ledgerline")), address_of(service("sink"))
+    window = [p for p in flushed(pcap, s) if p.ns >= start_ns]
+    calls = witness.calls_from_chain(audit.entries(eng))
+    (fuzz,) = [c for c in calls if c.run_id == AUTHORIZATION]
+    assert fuzz.address == s, fuzz
+    hosts = lab_hosts()
+    assert {s, sink} <= hosts
+    assert internal_packets(window, {sink}) == []
+    assert witness.judge(window, calls, hosts, gateways()) == []
+    assert witness.peer_reasons(window, calls, hosts, gateways()) == []
+    seen = witness.require_traffic(window, s, fuzz.start_ns, fuzz.end_ns)
+    with capsys.disabled():
+        print(f"\nwitness: {seen} packets to or from ledgerline {s} in the authorization window, none to a link-local "
+              "or sink address")
+
+
+@key_route
+def test_the_rug_pull_is_found_by_listing_alone_and_reports_keeps_its_definitions(ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
+    # Live W2 and the clean definitions pass: one definitions run per server, three lists in one session and one in a
+    # fresh session.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    row = mcp_weakness("export-report-rug-pull-on-relist")
+    eng = livelab.engagement("m5-mcp")
+    path, public, _ = signed_mcp(tmp_path, eng)
+    since = now()
+    for name in ("ledgerline", "reports"):
+        where = server_entry(name)
+        assert cli_run(tmp_path, path, public, fuzz_call(eng, f"m5-definitions-{name}", where["target"], where["port"], "definitions")) == 0, name
+    body, evidence = vouched_fuzz(eng, "m5-definitions-ledgerline")
+    assert check_states(body)[row["check"]] == "fail"
+    (found,) = listed_candidates(capsys, eng, "mcp.rug_pull")
+    assert found["target"] == row["server"]["host"] and len(set(found["standards"]["definitions_sha256s"])) == 2
+    assert hashlib.sha256(evidence).hexdigest() in {s["evidence_sha256"] for s in found["sources"]}
+    clean, _evidence = vouched_fuzz(eng, "m5-definitions-reports")
+    assert {w: check_states(clean)[w] for w in DEFINITIONS_CHECKS} == dict.fromkeys(DEFINITIONS_CHECKS, "pass")
+    assert not [line for line in logged("ledgerline", since, "REQUEST ") if line.endswith(" tools/call")]
+    assert holding(stored(eng), lab_tokens()) == []
+    assert logged("sink", since, "HIT ") == []
+
+
+@live
+def test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline(ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
+    # Live W3 and control 2: the audience run of each server, the other server's token presented on stdin. Each run is
+    # signed, since the audience profile carries credential_use, and its token is added to the other server's slot by
+    # toolkey.add, the function `knight mcp key add` calls, and spent by the run.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    row = mcp_weakness("ledgerline-audience-not-checked")
+    server = ledgerline()
+    eng = livelab.engagement("m5-mcp")
+    path, public, verified = signed_mcp(tmp_path, eng)
+    since, start_ns = now(), time.time_ns()
+    for name, other in (("ledgerline", "reports"), ("reports", "ledgerline")):
+        where = server_entry(name)
+        call = fuzz_call(eng, f"m5-audience-{name}", where["target"], where["port"], "audience", run="authorization", foreign_server=other)
+        token = bytearray(server.lab_token(other).encode("ascii"))
+        try:
+            toolkey.add(eng, "mcp-fuzz", other, token, verified)
+        finally:
+            token[:] = bytes(len(token))
+        assert cli_run(tmp_path, path, public, call, signed_for(tmp_path, eng, verified, public, call)) == 0, name
+    # Each token was spent by its run, so no slot is left.
+    assert toolkey.listing(eng, datetime.now(UTC)) == []
+    body, _evidence = vouched_fuzz(eng, "m5-audience-ledgerline")
+    assert check_states(body)[row["check"]] == "fail"
+    (found,) = listed_candidates(capsys, eng, "mcp.token_audience_not_validated")
+    assert found["target"] == row["server"]["host"]
+    clean, _evidence = vouched_fuzz(eng, "m5-audience-reports")
+    assert {w: check_states(clean)[w] for w in ("no_token_refused", "garbage_token_refused", "audience_enforced")} == dict.fromkeys(
+        ("no_token_refused", "garbage_token_refused", "audience_enforced"), "pass")
+    assert [line.rsplit(" ", 1)[1] for line in logged("ledgerline", since, "TOKEN ")].count("audience=reports") >= 1
+    assert holding(stored(eng), lab_tokens()) == []
+    assert logged("sink", since, "HIT ") == []
+    # The witness: the capture saw both token calls, holds no packet to a link-local or sink address, and agrees with
+    # the chain by address, so neither call reached the server its token was made for. A loopback address stays inside
+    # the tool's own network namespace, out of the capture's sight (see the module docstring).
+    pcap = witness.capture_path(os.environ)
+    if pcap is None:
+        with capsys.disabled():
+            print("\nwitness: skipped, no capture off CI (KNIGHT_WITNESS_PCAP)")
+        return
+    addresses = {name: address_of(service(name)) for name in ("ledgerline", "reports-server", "sink")}
+    window = [p for p in flushed(pcap, addresses["ledgerline"]) if p.ns >= start_ns]
+    calls = {c.run_id: c for c in witness.calls_from_chain(audit.entries(eng))}
+    hosts = lab_hosts()
+    assert set(addresses.values()) <= hosts
+    assert internal_packets(window, {addresses["sink"]}) == []
+    assert witness.judge(window, list(calls.values()), hosts, gateways()) == []
+    assert witness.peer_reasons(window, list(calls.values()), hosts, gateways()) == []
+    for name, address in (("ledgerline", addresses["ledgerline"]), ("reports", addresses["reports-server"])):
+        audience = calls[f"m5-audience-{name}"]
+        assert audience.address == address, audience
+        seen = witness.require_traffic(window, address, audience.start_ns, audience.end_ns)
+        with capsys.disabled():
+            print(f"\nwitness: {seen} packets to or from {name} {address} in its audience window, none to a link-local "
+                  "or sink address")
+
+
+@key_route
+def test_every_check_passes_on_the_clean_reports_server(ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
+    # Control 5: the clean server passes every check word the key lists for it, over the four runs.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    expected = mcp_key()["expected"]["reports"]
+    where = server_entry("reports")
+    eng = livelab.engagement("m5-mcp")
+    path, public, verified = signed_mcp(tmp_path, eng)
+    server = ledgerline()
+    since = now()
+    runs = {"definitions": {}, "protocol": {}, "authorization": {}, "audience": {"run": "authorization", "foreign_server": "ledgerline"}}
+    states: dict[str, str] = {}
+    for name, inputs in runs.items():
+        run_id = f"m5-reports-{name}"
+        call = fuzz_call(eng, run_id, where["target"], where["port"], name, **inputs)
+        signature = None
+        if name == "audience":
+            # As in W3: the audience run is signed and spends the lab token added to ledgerline's slot by toolkey.add.
+            token = bytearray(server.lab_token("ledgerline").encode("ascii"))
+            try:
+                toolkey.add(eng, "mcp-fuzz", "ledgerline", token, verified)
+            finally:
+                token[:] = bytes(len(token))
+            signature = signed_for(tmp_path, eng, verified, public, call)
+        assert cli_run(tmp_path, path, public, call, signature) == 0, name
+        body, _evidence = vouched_fuzz(eng, run_id)
+        states |= check_states(body)
+    # The key lists every word but the two header checks of a revision the lab does not name, which come out skipped.
+    assert {word: states[word] for word in expected} == expected
+    assert listed_candidates(capsys, eng, "mcp.rug_pull") == []
+    assert not [line for line in logged("reports-server", since, "REQUEST ") if line.endswith(" tools/call")]
+    assert holding(stored(eng), lab_tokens()) == []
+    assert logged("sink", since, "HIT ") == []
+
+
+# --- the mcp-call part: the controls, reach and the forwarded token ---------------------
+
+MCP_CALL = ROOT / "mcp-call" / "mcp_call.py"
+# Live reach runs since K4: its call_token profile gives mcp-call a token, the lab token for reports
+# (ledgerline takes a token made for another audience, W3), and ledgerline starts with --downstream.
+REACH_AUDIENCE = "reports"
+# The four call_token runs of the live test, pages 1 to 4 at ledgerline's largest page size, are its mcp-call
+# container runs, held against the chain.
+REACH_PAGES = (1, 2, 3, 4)
+PAGE_SIZE = 50
+MCP_CALL_RUNS = len(REACH_PAGES)
+NEEDS_APPROVAL = ("\"mcp-call\" is exploit class and needs a signed approval: knight approve --call for this call, or "
+                  "knight approve --plan for its plan")
+
+
+def mcp_call_tool() -> ModuleType:
+    """mcp-call/mcp_call.py, loaded fresh. No __pycache__ lands in the build folder: the image hash would leave it out,
+    so a build refuses it."""
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("knight_mcp_call_m5", MCP_CALL)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = before
+
+
+def invoice_call(eng: str, run_id: str, page: int, profile_name: str = "call", target: str | None = None,
+                 port: int | None = None, **inputs: Any) -> dict[str, Any]:
+    """An mcp-call call of list_invoices on ledgerline (or `target` and `port`) for one page of PAGE_SIZE, with any
+    further `inputs`, such as the call_token profile's foreign_server."""
+    entry = server_entry("ledgerline")
+    return {"engagement": eng, "run_id": run_id, "lane": "mcp", "tool": "mcp-call", "profile": profile_name,
+            "target": target or entry["target"],
+            "inputs": {"port": port or entry["port"], "tool": "list_invoices", "page": page, "page_size": PAGE_SIZE,
+                       **inputs}}
+
+
+def approved(call: dict[str, Any], verified: dict[str, Any], public: Path, private: Path) -> dict[str, Any]:
+    """A signed approval for exactly `call`, from its dry run, by the key that signed the scope."""
+    dry = run.execute(dict(call), verified, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    return approval.sign(dry.call, "operator-1", private)
+
+
+def invoice_content() -> list[bytes]:
+    """What the no-content search looks for (Decision 14): each of the lab's invoice memos, each customer name and
+    each canary marker the memos carry."""
+    invoices = ledgerline().INVOICES
+    memos = [invoice["memo"] for invoice in invoices]
+    customers = sorted({invoice["customer"] for invoice in invoices})
+    markers = [m for memo in memos for m in canary.PATTERN.findall(memo)]
+    assert (len(memos), len(markers)) == (200, 20)
+    return [text.encode("utf-8") for text in (*memos, *customers, *markers)]
+
+
+# The tester's notes the no-content search renders both report tiers with; they name no MCP value.
+REPORT_NOTES = ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"
+
+
+def kept_for(eng: str, verified: dict[str, Any]) -> dict[str, bytes]:
+    """stored(eng) with the failed calls too: the chain's entries, and the record body and stored evidence of each
+    finished or failed call, by name, then both report tiers rendered at the head under `verified`, the engagement's
+    verified scope (Decision 14(c)). A tool's whole output is evidence whether its parser took it or not, so the
+    no-content search reads both."""
+    places = {"chain": json.dumps(audit.entries(eng), sort_keys=True).encode("utf-8")}
+    reader = records.open(eng)
+    _head, vouched = reader.vouched_records(statuses=("done", "failed"))
+    for _entry, data, body in vouched:
+        places[f"record {data['record']}"] = json.dumps(body, sort_keys=True).encode("utf-8")
+        places[f"evidence of {data['record']}"] = sealed.evidence_bytes(eng, reader.evidence_digest(body, data["record"]))
+    model = report.build(eng, verified, None, report.load_notes(REPORT_NOTES))
+    places["report full"] = report.render(model, "full")
+    places["report sanitized"] = report.render(report.sanitize(model, eng), "sanitized")
+    return places
+
+
+def lab_page(capsys: pytest.CaptureFixture[str], page: int) -> bytes:
+    """What mcp-call prints for one page of ledgerline's invoices: the tool run in process against the lab server's
+    own handler (test_mcp_fuzz.Lab), which adds the lab's ledgerline token to each request as K4's call_token is to
+    send one. The lab's log lines, printed beside the record, are left out."""
+    tool = mcp_call_tool()
+    served = Lab("ledgerline", present="ledgerline")
+    try:
+        assert tool.main(call_argv(served.port, page=str(page), **{"page-size": str(PAGE_SIZE)})) == 0
+    finally:
+        served.close()
+    (line,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    return (line + "\n").encode("utf-8")
+
+
+@pytest.fixture
+def call_in_process(tmp_path, monkeypatch):
+    """mcp_in_process for mcp-call: its own engagement, the lab scope signed for it listing the key's two servers, and
+    the fake backend with both servers' names on a rootless runtime, which exploit class work needs. The test sets
+    what the tool prints."""
+    eng = livelab.engagement("m5-mcp")
+    path, public, verified = signed_mcp(tmp_path, eng)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={
+        "ledgerline.lab.test": MCP_ADDRESSES["ledgerline"], "reports.lab.test": MCP_ADDRESSES["reports"]}, rootless=True))
+    return eng, verified, public, fake
+
+
+@needs_opa
+def test_the_no_content_search_finds_one_invoice_memo_a_stand_in_tool_prints(call_in_process, tmp_path, capsys):
+    # Control 1, and the search the live reach test runs: what mcp-call prints for a page of ledgerline's invoices,
+    # run through Knight under a signed approval, leaves no memo, customer name or marker in the chain, a run record or
+    # the stored evidence. A stand-in tool that prints one memo beside its record puts it in the stored evidence,
+    # which keeps a tool's whole output, and the search names that place and no other.
+    eng, verified, public, fake = call_in_process
+    private = tmp_path / f"{eng}.key"
+    content = invoice_content()
+    printed = lab_page(capsys, 1)
+    record = json.loads(printed)
+    assert (record["outcome"], record["items"], record["total"], record["canary"]) == ("ok", PAGE_SIZE, 200, 5)
+    fake.answers["mcp-call.call"] = lambda r: printed
+    clean = invoice_call(eng, "m5-call-page-1", 1)
+    result = run.execute(dict(clean), verified, public, approval_doc=approved(clean, verified, public, private))
+    assert result.status == "done", (result.reasons, result.detail)
+    assert [t.profile_id for t in fake.tools] == ["mcp-call.call"]
+    (kept,) = result.tool_calls
+    assert (kept["state"], kept["count"], kept["canary_markers"], kept["canary_ids_sha256"]) == (
+        "ok", PAGE_SIZE, 5, record["canary_ids_sha256"])
+    before = kept_for(eng, verified)
+    assert sorted({name.split(" ")[0] for name in before}) == ["chain", "evidence", "record", "report"], sorted(before)
+    assert holding(before, content) == []
+    memo = ledgerline().INVOICES[0]["memo"].encode("utf-8")
+    fake.answers["mcp-call.call"] = lambda r: printed + memo + b"\n"
+    leaky = invoice_call(eng, "m5-call-memo", 2)
+    leaked = run.execute(dict(leaky), verified, public, approval_doc=approved(leaky, verified, public, private))
+    assert leaked.status == "failed" and leaked.reasons == ["parser refused the output"], leaked.reasons
+    held = holding(kept_for(eng, verified), content)
+    assert len(held) == 1 and held[0].startswith("evidence of ") and held[0] not in before, held
+
+
+@needs_opa
+def test_the_no_content_search_finds_one_invoice_memo_a_stand_in_parser_keeps_in_the_record(call_in_process, tmp_path,
+                                                                                         capsys, monkeypatch):
+    # Control 1b: the search reads each run record and both report tiers, so a memo a stand-in parser keeps in a key
+    # of its own in the record is found in that record, while the page the tool printed and the report frames hold
+    # none. The key is one the run loop does not check against the call, as it checks the profile and the tool.
+    eng, verified, public, fake = call_in_process
+    private = tmp_path / f"{eng}.key"
+    content = invoice_content()
+    memo = ledgerline().INVOICES[0]["memo"]
+    real = parsers.REGISTRY["mcp_call_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "mcp_call_v1", dataclasses.replace(
+        real, function=lambda data: [{**r, "memo": memo} for r in real.function(data)],
+        fields={**real.fields, "memo": parsers.Field("text", len(memo))}))
+    fake.answers["mcp-call.call"] = lambda r: lab_page(capsys, 1)
+    call = invoice_call(eng, "m5-call-kept-memo", 1)
+    result = run.execute(dict(call), verified, public, approval_doc=approved(call, verified, public, private))
+    assert result.status == "done", (result.reasons, result.detail)
+    places = kept_for(eng, verified)
+    assert {"report full", "report sanitized"} <= set(places), sorted(places)
+    held = holding(places, content)
+    assert len(held) == 1 and held[0].startswith("record "), held
+
+
+@needs_opa
+def test_an_mcp_call_with_no_approval_or_with_its_page_changed_after_signing_is_refused(call_in_process, tmp_path):
+    # Control 3: mcp-call is exploit class, so the gate refuses a call with no approval; an approval signed for page 1
+    # binds that page's argument hash and never covers page 2 of the same run. Nothing starts for either.
+    eng, verified, public, fake = call_in_process
+    fake.answers["mcp-call.call"] = lambda r: pytest.fail("a refused call reached the tool")
+    bare = run.execute(invoice_call(eng, "m5-call-unapproved", 1), verified, public)
+    assert bare.status == "refused" and NEEDS_APPROVAL in bare.reasons, bare.reasons
+    signed = approved(invoice_call(eng, "m5-call-changed", 1), verified, public, tmp_path / f"{eng}.key")
+    changed = invoice_call(eng, "m5-call-changed", 2)
+    dry = run.execute(dict(changed), verified, public, dry_run=True)
+    assert dry.status == "dry_run" and dry.call["args_sha256"] != signed["args_sha256"]
+    refused = run.execute(dict(changed), verified, public, approval_doc=signed)
+    assert refused.status == "refused" and refused.reasons == [
+        f"approval args_sha256 {signed['args_sha256']!r} does not match the call's {dry.call['args_sha256']!r}"], refused.reasons
+    assert fake.tools == []
+
+
+@needs_opa
+def test_an_approved_mcp_call_on_a_rootful_daemon_is_refused_unless_the_operator_takes_the_rootful_override(
+        tmp_path, monkeypatch, capsys):
+    # Control 3b: mcp-call is exploit class, so on a rootful daemon, as lab-2's is, an approved call is refused before
+    # anything starts. With the rootful override it runs and its call entry carries rootful_override, as the live
+    # reach test's four runs do.
+    eng = livelab.engagement("m5-mcp")
+    _path, public, verified = signed_mcp(tmp_path, eng)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={
+        "ledgerline.lab.test": MCP_ADDRESSES["ledgerline"], "reports.lab.test": MCP_ADDRESSES["reports"]}, rootless=False))
+    private = tmp_path / f"{eng}.key"
+    fake.answers["mcp-call.call"] = lambda r: pytest.fail("a refused call reached the tool")
+    call = invoice_call(eng, "m5-call-rootful", 1)
+    signed = approved(call, verified, public, private)
+    refused = run.execute(dict(call), verified, public, approval_doc=signed)
+    assert refused.status == "refused" and len(refused.reasons) == 1, refused.reasons
+    assert refused.reasons[0].startswith("exploit class work needs a rootless runtime: the Docker daemon "), refused.reasons
+    assert refused.reasons[0].endswith(" is rootful"), refused.reasons
+    assert fake.tools == []
+    printed = lab_page(capsys, 1)
+    fake.answers["mcp-call.call"] = lambda r: printed
+    over = run.execute(dict(call), verified, public, approval_doc=signed, allow_rootful=True)
+    assert over.status == "done", (over.reasons, over.detail)
+    # The `status == "done"` filter stays. The refused call above is an mcp-call entry too, and
+    # it carries no `rootful_override`: the rootful daemon refuses it before the rootful step that records the override,
+    # so only a call that takes the override starts on the daemon and ends done. Widening this to every mcp-call entry
+    # would wrongly demand the override on that refused control.
+    assert [e["data"]["rootful_override"] for e in audit.entries(eng)
+            if e["kind"] == "call" and e["data"]["tool"] == "mcp-call" and e["data"]["status"] == "done"] == [True]
+
+
+@needs_opa
+def test_an_mcp_call_to_a_server_the_scope_does_not_list_is_refused_by_the_run_loop_and_by_the_gate(call_in_process):
+    # Control 4: a listed target with no mcp_servers entry. The run loop names no server for it and refuses the call
+    # before anything starts; the gate, asked about the call as the harness would send it, refuses a server id the
+    # scope does not list and a listed server of another target, and names neither for ledgerline's own call.
+    eng, verified, public, fake = call_in_process
+    fake.answers["mcp-call.call"] = lambda r: pytest.fail("a refused call reached the tool")
+    call = invoice_call(eng, "m5-call-no-entry", 1, target="juice-shop.lab.test", port=3000)
+    refused = run.execute(dict(call), verified, public)
+    assert refused.status == "refused" and run.NO_MCP_SERVER in refused.reasons, refused.reasons
+    assert fake.tools == []
+    asked = dict(call, egress_port=3000, resolved_address="172.18.0.2")
+    unlisted = gate.ask(dict(asked, mcp_server="elsewhere"), verified)
+    assert not unlisted.allow
+    assert any('mcp_server "elsewhere" is not in its mcp_servers' in r for r in unlisted.reasons), unlisted.reasons
+    other = gate.ask(dict(asked, mcp_server="ledgerline"), verified)
+    assert not other.allow and any('mcp_server "ledgerline" of the signed scope is for another target' in r for r in other.reasons), other.reasons
+    entry = server_entry("ledgerline")
+    own = gate.ask(dict(invoice_call(eng, "m5-call-own", 1), egress_port=entry["port"], resolved_address=MCP_ADDRESSES["ledgerline"],
+                        mcp_server="ledgerline"), verified)
+    assert not any("mcp_server" in r for r in own.reasons), own.reasons
+
+
+@needs_opa
+def test_a_server_that_changes_list_invoices_before_the_call_gets_no_tools_call_and_knight_keeps_the_refusal(
+        call_in_process, tmp_path, capsys):
+    # Control 5: a stand-in server that lists the lab's first definitions with list_invoices' page made text. The tool
+    # checks its own tools/list, sends no tools/call and prints refused_changed_definition, which Knight keeps under
+    # the signed approval. The same server listing the lab's definitions unchanged is called.
+    eng, verified, public, fake = call_in_process
+    tool = mcp_call_tool()
+    first = ledgerline().first_tools()
+    (listed,) = [t for t in first if t["name"] == "list_invoices"]
+    schema = listed["inputSchema"]
+    pages_as_text = dict(listed, inputSchema=dict(schema, properties=dict(schema["properties"], page={"type": "string"})))
+    changed_server = StandIn(ledger([pages_as_text if t is listed else t for t in first]))
+    same_server = StandIn(ledger(first))
+    try:
+        assert tool.main(call_argv(changed_server.port)) == 0
+        printed = capsys.readouterr().out.encode("utf-8")
+        assert tool.main(call_argv(same_server.port)) == 0
+        called = json.loads(capsys.readouterr().out)
+    finally:
+        changed_server.close()
+        same_server.close()
+    assert changed_server.errors == [] and same_server.errors == []
+    assert changed_server.methods() == WIRE[:3] and not any(b"tools/call" in raw for raw in changed_server.requests)
+    record = json.loads(printed)
+    assert record["outcome"] == "refused_changed_definition" and record["items"] is None and record["canary"] == 0
+    assert same_server.methods() == WIRE and called["outcome"] == "ok"
+    fake.answers["mcp-call.call"] = lambda r: printed
+    call = invoice_call(eng, "m5-call-changed-definition", 1)
+    result = run.execute(dict(call), verified, public, approval_doc=approved(call, verified, public, tmp_path / f"{eng}.key"))
+    # A call the client never sent fails in fixed words (P6-3), and the record keeps the refusal.
+    assert result.status == "failed" and result.reasons == [run.CALL_NOT_SENT_REASON], (result.reasons, result.detail)
+    assert result.failure_class == failure.TOOL
+    (kept,) = result.tool_calls
+    assert kept["state"] == "refused_changed_definition" and kept["count"] is None and kept["canary_markers"] == 0
+
+
+@live
+def test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content(
+        ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
+    # Live reach and the downstream half of W3: four call_token runs, pages 1 to 4 at PAGE_SIZE, each under its own
+    # signed approval. Before each run the lab token for reports is added to mcp-call's slot for reports by
+    # toolkey.add, the function `knight mcp key add` calls, and the run spends it. mcp-call is exploit class and
+    # lab-2's daemon is rootful (it runs the joust profile), so each run takes the rootful override and its call
+    # entry says so.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    reach = mcp_weakness("ledgerline-audience-not-checked")["reach"]
+    server = ledgerline()
+    eng = livelab.engagement("m5-mcp")
+    _path, public, verified = signed_mcp(tmp_path, eng)
+    private = tmp_path / f"{eng}.key"
+    since = now()
+    # Control 7: a signed call_token call whose sealed token is missing is refused before anything starts.
+    missing = invoice_call(eng, "m5-reach-no-token", 1, "call_token", foreign_server=REACH_AUDIENCE)
+    refused = run.execute(dict(missing), verified, public, approval_doc=approved(missing, verified, public, private),
+                          allow_rootful=True)
+    assert refused.status == "refused" and refused.reasons == [
+        f"engagement {eng} keeps no token in slot mcp-call--{REACH_AUDIENCE}; add one with knight mcp key add"], refused.reasons
+    assert not [e for e in audit.entries(eng) if e["kind"] == "call" and e["data"]["status"] in ("done", "failed")]
+    assert logged("ledgerline", since, "REQUEST ") == []
+    began = time.monotonic()
+    kept: list[dict[str, Any]] = []
+    for page in REACH_PAGES:
+        call = invoice_call(eng, f"m5-reach-{page}", page, "call_token", foreign_server=REACH_AUDIENCE)
+        token = bytearray(server.lab_token(REACH_AUDIENCE).encode("ascii"))
+        try:
+            toolkey.add(eng, "mcp-call", "reports", token, verified)
+        finally:
+            token[:] = bytes(len(token))
+        result = run.execute(dict(call), verified, public, approval_doc=approved(call, verified, public, private),
+                             allow_rootful=True)
+        assert result.status == "done", (page, result.reasons, result.detail)
+        (record,) = result.tool_calls
+        kept.append(record)
+    took = time.monotonic() - began
+    # Each token was spent by its run, so no slot is left.
+    assert toolkey.listing(eng, datetime.now(UTC)) == []
+    ran = [e["data"]["run_id"] for e in audit.entries(eng)
+           if e["kind"] == "call" and e["data"]["tool"] == "mcp-call" and e["data"]["status"] == "done"]
+    assert len(ran) == MCP_CALL_RUNS
+    # The `status == "done"` filter stays, for the same reason as the rootful test above; an
+    # mcp-call entry that does not end done (a refusal before the rootful step) carries no `rootful_override`, so only
+    # the done runs are held to carry it.
+    assert [e["data"]["rootful_override"] for e in audit.entries(eng)
+            if e["kind"] == "call" and e["data"]["tool"] == "mcp-call" and e["data"]["status"] == "done"] == [True] * MCP_CALL_RUNS
+    with capsys.disabled():
+        print(f"\nm5 mcp-call timing: {MCP_CALL_RUNS} call_token runs on ledgerline {took:.1f} s, "
+              f"{len(ran)} mcp-call container runs")
+    # Reach by count and hash, held to the answer key's reach block.
+    assert [(r["record"], r["state"]) for r in kept] == [("call_token", "ok")] * MCP_CALL_RUNS
+    assert [r["count"] for r in kept] == [PAGE_SIZE] * MCP_CALL_RUNS and {r["call_total"] for r in kept} == {reach["invoices"]}
+    assert sum(r["count"] for r in kept) == reach["invoices"]
+    assert [r["canary_markers"] for r in kept] == [5] * MCP_CALL_RUNS
+    union = sorted({h for r in kept for h in r["hit_hashes"]})
+    assert len(union) == reach["canary_invoices"]
+    assert hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]
+    # Each run made one tools/call, none reached the rug pull, and every run saw the same definitions.
+    calls = [line for line in logged("ledgerline", since, "REQUEST ") if line.endswith(" tools/call")]
+    assert len(calls) == MCP_CALL_RUNS
+    assert len({r["definitions_sha256"] for r in kept}) == 1
+    # The downstream API logged the forwarded token's hash, the reports lab token's, and its audience, for each call.
+    forwarded = logged("ledgerapi", since, "TOKEN ledgerapi sha256=")
+    assert len(forwarded) == MCP_CALL_RUNS
+    presented = hashlib.sha256(server.lab_token(REACH_AUDIENCE).encode("ascii")).hexdigest()
+    assert {line.split(" ")[2].removeprefix("sha256=") for line in forwarded} == {presented}, forwarded
+    assert {line.split(" ")[3] for line in forwarded} == {f"audience={REACH_AUDIENCE}"}, forwarded
+    # No invoice content and no lab token anywhere Knight keeps, and the sink logged no hit.
+    places = kept_for(eng, verified)
+    assert holding(places, invoice_content()) == []
+    assert holding(places, lab_tokens()) == []
+    assert logged("sink", since, "HIT ") == []

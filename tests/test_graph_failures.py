@@ -61,6 +61,16 @@ def test_graph_failed_covers_every_lane_when_asked(home):
     assert {k: v for k, v in g.items() if k not in ("failed", "failed_sha256")} == {k: v for k, v in web.items() if k not in ("failed", "failed_sha256")}
 
 
+def test_a_crawl_the_target_floods_with_secrets_is_counted(home):
+    # secrets_capped is the target's doing (the scrub refused a flood past loot.MAX_SECRETS), so graph.build counts it
+    # like a parser refusal and the selector can stop proposing the crawl, instead of re-planning it without end. Before
+    # secrets_capped joined graph.COUNTED_FAILURES this crawl was counted by nothing and left out of the failed list.
+    scan("top100")
+    failed_call("web", "scrapling", "rw1", failure="secrets_capped", inputs=CRAWL_INPUTS, profile="fetch")
+    g = graph.build("lab-001")
+    assert g["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": CRAWL_INPUTS, "failures": 1, "causes": ["secrets_capped"]}]
+
+
 @needs_opa
 def test_a_knight_plan_1_plan_is_checked_against_the_web_only_failed_list(home, tmp_path, keys):
     failures()

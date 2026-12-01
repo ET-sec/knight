@@ -1,6 +1,7 @@
 import ast
 import copy
 import dataclasses
+import errno
 import fcntl
 import functools
 import hashlib
@@ -13,15 +14,17 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unittest.mock
 import warnings
 from datetime import date, timedelta
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import dns.message
 import dns.rcode
@@ -43,7 +46,7 @@ from test_binding import read_from, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
-from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, wire
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, sandbox, toolkey, wire, egress, lab, paths
 from test_observe import inflight_writes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,6 +122,11 @@ def daemon_state(code):
         return 1, b""
     return 0, dockerinfo.state(code)
 
+# The holder's before and after reads (OOM-FC): a fresh, empty parent that counted no kill, and one whose oom_kill rose
+# because a process under it was killed for memory. holder_counted reads the fresh one then the kill one as counted True.
+FRESH_READ = b"oom_kill 0\noom 0\nprocs 1\nlocalevents 0\n"
+KILL_READ = b"oom_kill 1\noom 1\nprocs 1\nlocalevents 0\n"
+
 # The address FakeDocker gives a guard on knight-egress, apart from the one it gives on knight-lab.
 EGRESS_SOURCE = {4: "172.19.0.250", 6: "fd00:db8:1::250"}
 
@@ -148,6 +156,27 @@ class FakeDocker:
         self.stdout = stdout
         # The exit docker run gave each container, by its name, for the State docker inspect reads before its removal.
         self.exits = {}
+        # OOM-FC: when a test sets these, the tool's (count_rose) or the name lookup's (count_rose_resolve) holder reads a
+        # risen oom_kill once that container has run, so the after read shows a kill the before read did not
+        # (MemoryRecord.counted True, the lost case). _counted sets them.
+        self.count_rose = False
+        self.count_rose_resolve = False
+        # OOM-FC K4: when set, the tool's holder after read returns these raw bytes, a hostile answer the parser refuses,
+        # so MemoryRecord.counted is None (the count cannot be read). _hostile_count sets it. holder_after_exit is the
+        # exit the after read's docker exec gives: non-zero is a holder that wrote no answer. The *_resolve pair is the
+        # same for the name lookup's holder, so a lookup whose count cannot be read (verdict unknown) can be driven too.
+        self.holder_after_raw = None
+        self.holder_after_exit = 0
+        self.holder_after_raw_resolve = None
+        self.holder_after_exit_resolve = 0
+        # The holder read's docker exec flakes with a transient runtime failure (exit 125) this
+        # many times before it answers (holder_before_flakes for the before read, holder_after_flakes for the after read),
+        # and the holder's own docker run exits holder_run_exit, so a retried read, a never-clearing read and a start
+        # flake can each be driven at the record.
+        self.holder_before_flakes = 0
+        self.holder_after_flakes = 0
+        self.holder_run_exit = 0
+        self.holder_runs = 0
         # What docker inspect answers for a container's State, from its name and that exit: (exit code, stdout), as a
         # real daemon answers it (daemon_state).
         self.state = lambda name, code: daemon_state(code)
@@ -161,6 +190,9 @@ class FakeDocker:
                          "knight-egress": {"IPAddress": EGRESS_SOURCE[4], "GlobalIPv6Address": EGRESS_SOURCE[6]}}
         self.source_code = 0
         self.sources = []
+        # The raw JSON the last replay tool run printed, so the fake egress proxy can frame the same reply the tool
+        # read and the verdict reads the proxy's bytes.
+        self.last_replay_output = b""
 
     def __call__(self, cmd, **kwargs):
         if cmd[0] != "/usr/bin/docker":
@@ -176,6 +208,8 @@ class FakeDocker:
             pytest.fail(f"the fake docker answers run and kill, not {cmd!r}")
         argv, reply = fakebackend.docker_reply(cmd, self.built, self.answer)
         self.argvs.append(argv)
+        if "--sends" in argv:
+            self.last_replay_output = self.answer(argv)[1]  # the raw replay JSON, before the wrapper frames it
         self.exits[cmd[cmd.index("--name") + 1]] = reply.returncode
         if self.stderr and "-sL" not in argv:
             reply = subprocess.CompletedProcess(reply.args, reply.returncode, reply.stdout, self.stderr)
@@ -186,6 +220,51 @@ class FakeDocker:
         if cmd[0] != "/usr/bin/docker":
             return dockerinfo.REAL_POPEN(cmd, **kwargs)
         sub, args = dockerargv.sub(cmd), dockerargv.args(cmd)
+        # The out-of-memory (OOM) holder (OOM-FC): each call runs its tool under one (the resolve and osint hops too). The holder reads the driver
+        # (docker info), starts (docker run of the -holder name), is read (docker exec), and is removed. Answered here,
+        # before `after`, so the inspect and rm sequences the tests assert stay the tool's alone. Default: a clean fresh
+        # parent (one scope, no kill), so a clean tool reads counted False.
+        holder = any(isinstance(w, str) and w.endswith("-holder") for w in cmd)
+        if sub == "info":
+            # The cgroup driver (_driver) and the default runtime (_default_runtime): two reads.
+            # This daemon's default runtime is runc, so a holder-path call is not refused on it.
+            return dockerinfo.Process(list(cmd), (b"runc\n" if "{{.DefaultRuntime}}" in cmd else b"systemd\n"), b"", 0, False)
+        if holder and sub == "exec":
+            # The before read (the container has not run) is clean; the after read shows the risen count when a test set
+            # the flag for this container's kind (the tool, or the name lookup's resolve), so MemoryRecord.counted True,
+            # or a hostile answer (holder_after_raw) the parser refuses, so MemoryRecord.counted None.
+            base = next(w for w in cmd if isinstance(w, str) and w.endswith("-holder"))[: -len("-holder")]
+            is_resolve = base.endswith("-resolve")
+            after = base in self.exits
+            if not is_resolve and (self.holder_after_flakes if after else self.holder_before_flakes) > 0:
+                # The tool holder's read docker exec flakes with a transient runtime failure (exit 125) this many times
+                # before it answers, so a retried read, and its verdict, can be driven at the record.
+                if after:
+                    self.holder_after_flakes -= 1
+                else:
+                    self.holder_before_flakes -= 1
+                return dockerinfo.Process(list(cmd), b"", b"procReady not received\n", 125, False)
+            raw = self.holder_after_raw_resolve if is_resolve else self.holder_after_raw
+            after_exit = self.holder_after_exit_resolve if is_resolve else self.holder_after_exit
+            if after and (raw is not None or after_exit):
+                return dockerinfo.Process(list(cmd), raw or b"", b"", after_exit, False)
+            rose = after and (self.count_rose_resolve if is_resolve else self.count_rose)
+            return dockerinfo.Process(list(cmd), KILL_READ if rose else FRESH_READ, b"", 0, False)
+        if holder and sub == "run":
+            # The tool holder's docker run exits holder_run_exit (default 0), a non-zero in the runtime range driving a
+            # start flake; the name lookup's own holder (`-resolve-holder`) is left to start, so the fault lands on the
+            # tool call's holder, not the lookup's. holder_runs counts the tool holder's runs, to pin the retry count.
+            base = next(w for w in cmd if isinstance(w, str) and w.endswith("-holder"))[: -len("-holder")]
+            code = 0 if base.endswith("-resolve") else self.holder_run_exit
+            if not base.endswith("-resolve"):
+                self.holder_runs += 1
+            return dockerinfo.Process(list(cmd), b"", b"procReady not received\n" if code else b"", code, False)
+        if holder and sub == "rm":
+            return dockerinfo.Process(list(cmd), args[-1].encode() + b"\n", b"", 0, False)
+        if holder and sub == "inspect":
+            # The start retry's _holder_leftover inspects the name; a failed holder run leaves nothing, so it is absent and
+            # the retry goes on with no rm.
+            return dockerinfo.Process(list(cmd), b"", b"Error: No such container: holder\n", 1, False)
         self.after.append((args, cmd[2]))
         if sub == "inspect":
             code, out = self.state(args[-1], self.exits.get(args[-1]))
@@ -204,6 +283,57 @@ class FakeDocker:
         return self.returncode, self.stdout
 
 
+def framed_replies(output: bytes, sends: int) -> tuple[bytes | None, ...]:
+    """The proxy's framed reply bytes per send, reconstructed from the replay tool's own reply records, so the verdict,
+    which reads the proxy's framed bytes, sees the same reply the tool reported. One
+    close-delimited HTTP/1.1 reply per send in send order, built from the record's status, headers and body; the fake
+    answers every send, so none is None (a refused send is modelled by an explicit refused Report, not here)."""
+    import base64
+    by_send: dict[int, bytes] = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        head = b"HTTP/1.1 %d X\r\n" % rec["status"]
+        for name, value in rec.get("headers") or []:
+            head += f"{name}: {value}".encode("latin-1") + b"\r\n"
+        by_send[rec["send"]] = head + b"\r\n" + base64.b64decode(rec.get("body_b64") or "")
+    return tuple(by_send.get(n) for n in range(1, sends + 1))
+
+
+class FakeEgress:
+    """The handle fake_egress_start returns: its close reports what the tool's last argv asked the proxy to carry."""
+
+    def __init__(self, fake, launch, name):
+        self.fake, self.launch, self.name, self.host = fake, launch, name, launch.spec.host
+
+    def close(self, seconds=None):
+        # A test that answers the replay run itself (test_verifier's answer) leaves the tool's flags in its docker run
+        # command; for a run FakeDocker answered, they are in the argv it kept.
+        cmd = self.fake.calls[-1] if self.fake.calls else []
+        argv = cmd if "--sends" in cmd else (self.fake.argvs[-1] if self.fake.argvs else [])
+        if "--sends" not in argv:
+            return egress.Report(exchanges=0, refused={}, complete=True, unstopped=False)
+        word = {flag: argv[argv.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends")}
+        _, sha256 = findings.request_bytes(word["--method"], word["--path"], word["--host-header"])
+        n = int(word["--sends"])
+        # A real completed exchange always frames its reply (egress/serve.py:699, before the exchanged event at :706),
+        # so the proxy's report carries a reply hash for it, not None. This fake answers every send, so it frames a
+        # reply for each, and carries the reply bytes the verdict is read from, reconstructed from the
+        # tool's own records: a send with no reply models only a proxy that refused that send itself, and
+        # those exchanges are built with an explicit refused Report, not here.
+        reply_sha256 = hashlib.sha256(b"reply:" + sha256.encode()).hexdigest()
+        replies = framed_replies(getattr(self.fake, "last_replay_output", b"") or b"", n)
+        return egress.Report(exchanges=n, refused={}, complete=True, unstopped=False,
+                             hashes=((sha256, reply_sha256),) * n, replies=replies)
+
+
+def fake_egress_start(fake, launch, *, name, **_):
+    fake.egress.append((launch.spec, launch.trust, launch.image))
+    launch.issued.leaf.zero()
+    return FakeEgress(fake, launch, f"{name}-egress")
+
+
 @pytest.fixture
 def docker(monkeypatch):
     fake = FakeDocker()
@@ -218,6 +348,8 @@ def docker(monkeypatch):
     monkeypatch.setattr(shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
     monkeypatch.setattr(run.subprocess, "Popen", fake.popen)
+    # OOM-FC: the holder image is a tag, not a build, so _holder_start reaches the fake daemon, not images.ensure.
+    monkeypatch.setattr(container.Docker, "holder_image", lambda self, engagement=None, **k: "knight-holder:test")
 
     def start(address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, *, resolve=False, **_):
         fake.guard_events.append(("start", name))
@@ -236,6 +368,12 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.guard, "start", start)
     monkeypatch.setattr(run.guard, "stop", stop)
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: None)
+    # A proxied call's egress proxy (the replay profile's) runs no container here: the
+    # fake keeps what it was handed, zeroes the leaf's key as the real proxy does, and at the close reports one framed
+    # exchange per send the tool was asked for, each with the request the tool's arguments name, as a working proxy
+    # would. tests/test_container_egress.py holds the real start and its report.
+    fake.egress = []
+    monkeypatch.setattr(run.egress, "start", lambda launch, **kw: fake_egress_start(fake, launch, **kw))
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
     monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     # A wrapped run's tool arguments go in its control header; the fake reads them from what the header was built from.
@@ -490,6 +628,30 @@ def test_a_replay_call_takes_its_request_from_a_chain_vouched_finding(verified, 
     # A call to any other tool keeps its entry's shape: no replay_of field at all.
     zap = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert "replay_of" not in zap["data"]
+
+
+@needs_opa
+def test_a_replay_on_the_lab_network_hands_the_proxy_the_lab_certificate_and_nothing_else(verified, home, docker, monkeypatch):
+    # 1b.6: the replay profile opts in to the egress proxy, so its call starts one for the name as the gate spells it,
+    # and on the lab network the proxy's upstream trust is the certificate `knight lab up --tls` kept, or nothing when
+    # the tls profile is not up. Failed before 1b.6: replay named no proxy map, so no proxy started for it.
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    docker.stdout = replies(findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")[1])
+    result = replay(verified, docker, ftp["id"])
+    assert result.status == "done", result.reasons
+    (spec, upstream, image), = docker.egress
+    assert (spec.host, spec.port, upstream) == ("juice-shop.lab.test", 3000, b"") and image
+    cert, _ = lab.make_pair()
+    paths.private_dir(lab.tls_folder())
+    paths.replace_private(lab.tls_folder() / lab.TLS_CERT, cert)
+    result = replay(verified, docker, ftp["id"])
+    assert result.status == "done", result.reasons
+    assert docker.egress[-1][1] == cert and lab.trust() == cert
+    # A kept file that holds more than one certificate starts no proxy and no tool.
+    paths.replace_private(lab.tls_folder() / lab.TLS_CERT, cert + cert)
+    result = replay(verified, docker, ftp["id"])
+    assert result.status != "done" and len(docker.egress) == 2
+    assert result.reasons == [f"the lab certificate {lab.tls_folder() / lab.TLS_CERT} must hold one certificate and nothing else"]
 
 
 @needs_opa
@@ -816,7 +978,7 @@ def test_run_and_admission_drop_the_same_harness_fields():
 
     from knight import admission
 
-    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon")
+    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
@@ -941,7 +1103,7 @@ def test_the_profiles_isolation_class_reaches_the_gate(verified, home, docker, t
     # after the name lookup, carry it; the caller's value is still replaced, and the call, the record and the claim
     # keep no class of their own.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "wrapper"):
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "scout" / "nmap.yaml"
@@ -1098,7 +1260,7 @@ def test_the_gate_judges_the_catalog_read_the_hash_covers(verified, home, docker
     # between the hash and the gate is not what the gate reads. Here nmap is `proposed` when the hash is taken and
     # `current` by the time a second read would reach the gate.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "wrapper"):
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "nmap", "status", "proposed")
@@ -2621,9 +2783,10 @@ def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docke
 
 @needs_opa
 def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home, docker):
-    # Asked around the name lookup's guard, then before the tool's guard starts, after it is up, after the
-    # commit, and after the tool ran; the stop lands while the tool runs.
-    answers = iter([None, None, None, None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
+    # Asked around the name lookup's guard and its holder read, then before the tool's guard starts, after it is up,
+    # after the commit, after the tool's holder read, and after the tool ran; the stop lands while the tool
+    # runs (OOM-FC: the holder adds a read before the lookup's and the tool's runs, so two more asks precede the stop).
+    answers = iter([None, None, None, None, None, None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "halted"
     assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]
@@ -2631,8 +2794,9 @@ def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home,
 
 @needs_opa
 def test_a_lane_stopped_after_the_guard_started_is_marked(verified, home, docker):
-    # Two answers for the name lookup's guard, then the stop lands once the tool's guard is up.
-    answers = iter([None, None, None, "lane scout stopped: call 2 reached a flagged decoy (lure.lab.test)"])
+    # The name lookup's guard and its own holder read, the tool's guard, then the stop lands once the tool's guard is
+    # up (OOM-FC: the holder adds a read before the tool, so the stop is asked once more before the tool starts).
+    answers = iter([None, None, None, None, "lane scout stopped: call 2 reached a flagged decoy (lure.lab.test)"])
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "refused"
     assert [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]["lane_stopped"] is True
@@ -2655,8 +2819,8 @@ def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, do
     answers = iter([None, None, None, None, "run credential revoked: the owner's record was deleted"])
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: "lane scout stopped: call 1 reached a flagged decoy (x)")
     assert result.status == "refused" and result.reasons == ["lane scout stopped: call 1 reached a flagged decoy (x)"]
-    answers = iter([None, None, None, None, "run credential revoked: the owner's record was deleted"])
-    lane = iter([None, None, None, None])
+    answers = iter([None, None, None, None, None, "run credential revoked: the owner's record was deleted"])
+    lane = iter([None, None, None, None, None])
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: next(lane))
     assert result.status == "refused" and result.reasons == ["run credential revoked: the owner's record was deleted"]
     # The guard started, then stopped; no tool container ran.
@@ -2873,14 +3037,14 @@ def test_a_parser_whose_record_field_has_no_route_fails_closed_and_files_no_asse
     _routed_as(monkeypatch, field, stdout)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed", result.reasons
-    assert (result.assets, result.pages, result.alerts, result.responses) == (None, None, None, None)
+    assert (result.assets, result.pages, result.alerts, result.responses, result.injections, result.paths) == (None,) * 6
     assert result.failure_class == failure.INFRA_FATAL and result.failure_class not in failure.COUNTED
     assert result.reasons == [UNROUTED] and result.detail is None and result.reason_code == "unrouted_field"
     # A browser capture's exchanges and a WebSocket capture's frames are refused by name; any other word is simply not routed.
     assert field not in run.ROUTED_FIELDS and (field in run.REFUSED_FIELDS) == (field != "nonsense")
     record = sealed.body(result.record)
     assert record["failure"] == "harness" and record["assets"] is None and "detail" not in record
-    assert all(record.get(name) is None for name in ("pages", "alerts", "responses", field))
+    assert all(record.get(name) is None for name in ("pages", "alerts", "responses", "injections", "paths", field))
     # The sealed record is where parsed records land, so nothing from the output may be in it under any key.
     assert UNROUTED_CANARY.decode() not in json.dumps(record)
     (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
@@ -2929,7 +3093,7 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values. No shipped profile names
     # garak's parser yet (tests/live/test_m5_exit.py), so the probes arm is held here only by its branch test, and the
     # inventory arm by its branch test and test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
-    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory")
+    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls")
     assert run.REFUSED_FIELDS == ("exchanges", "frames")
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
@@ -2962,17 +3126,312 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
     assert result.reason_code != run.UNROUTED_FIELD and result.reasons != [UNROUTED], result.reasons
     misfiled = [name for name in run.ROUTED_FIELDS if name != field and (getattr(result, name) is not None or record.get(name) is not None)]
     assert not misfiled, f"the {field} records landed in {misfiled}"
-    if field == "alerts":
-        # An nmap record names no host, so the alerts branch refuses it as another origin; no other branch says so.
-        assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS and result.alerts is None
+    if field in ("alerts", "injections", "paths"):
+        # An nmap record names no host and no URL, so the alerts, injections and paths branches each refuse it as
+        # another origin; no other branch says so.
+        assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS and getattr(result, field) is None
     elif field == "probes":
         # An nmap record names no probe module, and the scan's call has no probes input, so the probes branch refuses
         # it in its own words; no other branch says so. Its keeping side runs through the loop on
         # garak's own records in test_garak_records_are_stored_in_their_own_field_and_never_as_assets.
         assert result.status == "failed" and result.reasons == [UNASKED_PROBES] and result.probes is None, result.reasons
+    elif field == "tool_calls":
+        # An nmap record names no call profile or tool, so the tool_calls branch refuses it in its own words;
+        # no other branch says so. Its keeping side runs through the loop on mcp-call's own records in
+        # test_mcp_call_records_are_stored_in_their_own_field_and_never_as_assets.
+        assert result.status == "failed" and result.reasons == [UNASKED_CALL] and result.tool_calls is None, result.reasons
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
+
+
+# --- Wave 1: sqlmap's injection points and ffuf's paths route through the loop ----------------------------------------
+# Each test below failed before the route: Result had no injections or paths, and execute refused both fields as
+# unrouted, so nothing either parser returned reached a record.
+
+SQLMAP_HIT = ROOT / "tests" / "fixtures" / "sqlmap" / "api-hit.json"
+FFUF_ALL = ROOT / "tests" / "fixtures" / "ffuf" / "all.of-json.json"
+# The redirect the recorded 302 named, which ffuf reported and did not follow: the target's word for where it sends a client, kept as said.
+FFUF_REDIRECT = "https://github.com/juice-shop/juice-shop"
+
+
+def _on_target(recorded: bytes) -> bytes:
+    """Built by hand from a recording: its lab host, rec-juice, renamed to the call's target; every other byte as recorded."""
+    assert b"rec-juice" in recorded
+    return recorded.replace(b"rec-juice", b"juice-shop.lab.test")
+
+
+def _parsed_by(monkeypatch, name, stdout):
+    """A ZAP baseline call whose profile hands its output to the `name` parser, the gate approving and the fake backend answering `stdout`.
+
+    No shipped profile names sqlmap or ffuf yet, so the ZAP profile stands in: its typed inputs give the call's origin
+    (http, port 3000) as such a profile would, and the parse, the scrub and the route all read the `name` parser.
+    """
+    monkeypatch.setitem(parsers.REGISTRY, "zap_json_v1", parsers.REGISTRY[name])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: stdout
+    return fake
+
+
+def _kept_only(result, field):
+    """The record of a done call that kept `field`, every other routed field absent from the Result and the record."""
+    assert result.status == "done" and result.failure_class is None and result.reason_code is None, result.reasons
+    record = sealed.body(result.record)
+    assert record["parser"] == parsers.REGISTRY["zap_json_v1"].name and record[field] == getattr(result, field)
+    misfiled = [name for name in run.ROUTED_FIELDS if name != field and (getattr(result, name) is not None or record.get(name) is not None)]
+    assert not misfiled, misfiled
+    return record
+
+
+# The fixed words each arm's first reason starts with, so a case shows which arm refused it.
+FOREIGN_LEAD = {"injections": "the injection test names ", "paths": "the content discovery run names "}
+
+
+def _refused_as_foreign(result, field, *origins):
+    """A failed call that kept nothing of `field` because its records name `origins`, which the gate did not approve."""
+    assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS and getattr(result, field, None) is None, result.reasons
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    assert result.reasons[0].startswith(FOREIGN_LEAD[field]), result.reasons
+    record = sealed.body(result.record)
+    assert record.get(field) is None and all(o in record["detail"][0] for o in origins), record["detail"]
+    assert not any(o in audit.chain_path("lab-001").read_text() for o in origins)
+
+
+def test_sqlmap_injection_points_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch):
+    stdout = _on_target(SQLMAP_HIT.read_bytes())
+    _parsed_by(monkeypatch, "sqlmap_json_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "injections")
+    assert result.injections == [{"target": "juice-shop.lab.test", **r} for r in parse.sqlmap_json_v1(stdout)]
+    assert [(i["place"], i["parameter"], i["technique"]) for i in record["injections"]] == [("GET", "q", "UNION query")]
+    assert record["origin"] == {"scheme": "http", "port": 3000}
+
+
+def test_sqlmap_injection_points_on_another_origin_fail_the_call(verified, home, monkeypatch):
+    # The recording as recorded names rec-juice, a host this call's gate never approved.
+    _parsed_by(monkeypatch, "sqlmap_json_v1", SQLMAP_HIT.read_bytes())
+    _refused_as_foreign(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "injections", "http://rec-juice:3000")
+
+
+def test_a_sqlmap_payload_that_carries_a_session_value_keeps_a_handle(verified, home, monkeypatch):
+    # Built by hand from the recording: the payload carries a canary as a session id query value (LOOT-01).
+    doc = json.loads(_on_target(SQLMAP_HIT.read_bytes()))
+    doc["data"]["data"][1]["value"][0]["data"][0]["payload"] = "q=apple&sid=KNIGHTCANARYINJECT0001"
+    _parsed_by(monkeypatch, "sqlmap_json_v1", json.dumps(doc).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "injections")
+    (point,) = record["injections"]
+    assert re.fullmatch(r"q=apple&sid=\{loot:url_secret:L-[0-9a-f]{12}\}", point["payload"]), point["payload"]
+    assert "KNIGHTCANARY" not in json.dumps(record)
+    assert b"KNIGHTCANARYINJECT0001" in sealed.evidence_bytes("lab-001", result.evidence_sha256)
+
+
+@pytest.mark.parametrize(("place", "payload", "kind", "kept"), [
+    # Built by hand from the recording: a Cookie place's payload is the whole cookie string sqlmap sent, its pairs split
+    # by "; ", and a GET payload the whole query, whose first pair has no `?` or `&` before it (LOOT-01).
+    ("Cookie", "id=1' AND 1=1-- -; security=low; PHPSESSID=KNIGHTCANARYINJECT0004", "cookie", "id=1' AND 1=1-- -; security=low; PHPSESSID="),
+    ("GET", "session_token=KNIGHTCANARYINJECT0005&q=apple')) AND 1=1-- -", "url_secret", "session_token="),
+])
+def test_a_session_value_a_sqlmap_payload_sends_as_a_pair_of_its_place_keeps_a_handle(verified, home, monkeypatch, place, payload, kind, kept):
+    doc = json.loads(_on_target(SQLMAP_HIT.read_bytes()))
+    point = doc["data"]["data"][1]["value"][0]
+    point["place"] = place
+    point["data"][0]["payload"] = payload
+    _parsed_by(monkeypatch, "sqlmap_json_v1", json.dumps(doc).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "injections")
+    (stored,) = record["injections"]
+    assert stored["payload"].startswith(kept) and re.search(rf"\{{loot:{kind}:L-[0-9a-f]{{12}}\}}", stored["payload"]), stored["payload"]
+    assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+def test_a_sqlmap_target_url_that_carries_a_session_value_keeps_a_handle(verified, home, monkeypatch):
+    # Built by hand from the recording: the `TARGET` URL carries a canary as a Java path parameter session id, as a target
+    # with URL rewriting hands one out (LOOT-01). The URL still names the call's origin, so the call keeps its point.
+    doc = json.loads(_on_target(SQLMAP_HIT.read_bytes()))
+    doc["data"]["data"][0]["value"]["url"] = "http://juice-shop.lab.test:3000/shop;jsessionid=KNIGHTCANARYINJECT0003/item/1"
+    _parsed_by(monkeypatch, "sqlmap_json_v1", json.dumps(doc).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "injections")
+    (point,) = record["injections"]
+    assert re.fullmatch(r"http://juice-shop\.lab\.test:3000/shop;jsessionid=\{loot:url_secret:L-[0-9a-f]{12}\}/item/1", point["url"]), point["url"]
+    assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+def test_ffuf_paths_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch):
+    stdout = _on_target(FFUF_ALL.read_bytes())
+    _parsed_by(monkeypatch, "ffuf_json_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "paths")
+    assert result.paths == [{"target": "juice-shop.lab.test", **r} for r in parse.ffuf_json_v1(stdout)] and len(result.paths) == 10
+    assert record["origin"] == {"scheme": "http", "port": 3000}
+    # A redirect target is what the target said about where it sends a client, so another host there is kept as said;
+    # only the URL ffuf asked for speaks for the call's origin.
+    assert [p["redirect_location"] for p in record["paths"] if p["redirect_location"]] == [FFUF_REDIRECT]
+
+
+def test_ffuf_paths_on_another_origin_fail_the_call(verified, home, monkeypatch):
+    _parsed_by(monkeypatch, "ffuf_json_v1", FFUF_ALL.read_bytes())
+    _refused_as_foreign(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "paths", "http://rec-juice:3000")
+
+
+def test_one_ffuf_path_on_another_port_fails_the_whole_call(verified, home, monkeypatch):
+    # Built by hand from the recording: one result's URL names port 3001, every other result is on the call's origin.
+    doc = json.loads(_on_target(FFUF_ALL.read_bytes()))
+    doc["results"][3]["url"] = doc["results"][3]["url"].replace(":3000/", ":3001/")
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    _refused_as_foreign(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "paths", "http://juice-shop.lab.test:3001")
+
+
+def test_an_ffuf_url_or_redirect_that_carries_a_session_value_keeps_a_handle(verified, home, monkeypatch):
+    # Built by hand from the recording: a canary as a session query value in one URL and in the one redirect (LOOT-01).
+    doc = json.loads(_on_target(FFUF_ALL.read_bytes()))
+    doc["results"][0]["url"] += "?session=KNIGHTCANARYPATHS0001"
+    (moved,) = [r for r in doc["results"] if r["redirectlocation"]]
+    moved["redirectlocation"] += "?sessionid=KNIGHTCANARYPATHS0002"
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "paths")
+    first, redirect = record["paths"][0], next(p for p in record["paths"] if p["redirect_location"])
+    assert re.fullmatch(r"http://juice-shop\.lab\.test:3000/robots\.txt\?session=\{loot:url_secret:L-[0-9a-f]{12}\}", first["url"]), first["url"]
+    assert re.fullmatch(re.escape(FFUF_REDIRECT) + r"\?sessionid=\{loot:url_secret:L-[0-9a-f]{12}\}", redirect["redirect_location"])
+    assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+def _refused_by_the_parser(result, field):
+    """A failed call the parser refused, counted toward the injection pause, with nothing of `field` kept."""
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser" and getattr(result, field) is None
+    assert sealed.body(result.record).get(field) is None
+
+
+def test_a_sqlmap_scan_past_the_injection_cap_is_refused_as_the_targets_doing(verified, home, monkeypatch):
+    # Built by hand from the recording (hostile): the one recorded technique repeated once past parse.MAX_INJECTIONS,
+    # which the target can make sqlmap report, and which would answer past the sandbox's wire cap long before it
+    # reached parsers.MAX_RECORDS.
+    doc = json.loads(_on_target(SQLMAP_HIT.read_bytes()))
+    point = doc["data"]["data"][1]["value"][0]
+    point["data"] = point["data"] * (parse.MAX_INJECTIONS + 1)
+    _parsed_by(monkeypatch, "sqlmap_json_v1", json.dumps(doc).encode())
+    _refused_by_the_parser(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "injections")
+    # At the cap itself every record lands.
+    point["data"] = point["data"][: parse.MAX_INJECTIONS]
+    _parsed_by(monkeypatch, "sqlmap_json_v1", json.dumps(doc).encode())
+    assert len(_kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "injections")["injections"]) == parse.MAX_INJECTIONS
+
+
+def test_an_ffuf_file_past_the_path_cap_is_refused_as_the_targets_doing(verified, home, monkeypatch):
+    # Built by hand from the recording (hostile): the first recorded result repeated once past parse.MAX_PATHS, as a
+    # target that answers every guess alike makes an uncalibrated run report.
+    doc = json.loads(_on_target(FFUF_ALL.read_bytes()))
+    doc["results"] = doc["results"][:1] * (parse.MAX_PATHS + 1)
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    _refused_by_the_parser(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "paths")
+    doc["results"] = doc["results"][: parse.MAX_PATHS]
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    assert len(_kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "paths")["paths"]) == parse.MAX_PATHS
+
+
+def test_a_scan_with_more_distinct_secrets_than_the_cap_is_refused_as_the_targets_doing(verified, home, monkeypatch):
+    # Built by hand from the recording (hostile): the target answers every guess with a 302 to a fresh session value, so
+    # the scrub would move more than loot.MAX_SECRETS distinct secrets, sealing that many store objects in the Knight
+    # parent outside the parse sandbox. The flood is the target's doing, so the call fails and counts as a counted
+    # failure (graph.COUNTED_FAILURES); this call is a ffuf-shaped scan, not a scrapling crawl, and keeps nothing; the
+    # reason names only the count, so no value leaks.
+    doc = json.loads(_on_target(FFUF_ALL.read_bytes()))
+    template = doc["results"][0]
+    doc["results"] = [{**template, "url": f"http://juice-shop.lab.test:3000/p{n}",
+                       "redirectlocation": f"https://ex.lab.test/go?session=sessionvalue{n:05d}"}
+                      for n in range(loot.MAX_SECRETS + 1)]
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert (result.status, result.failure_class) == ("failed", failure.TARGET_CAUSED), (result.status, result.failure_class, result.reasons)
+    assert result.reasons == ["the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used"]
+    assert _failure(result) == "secrets_capped" and "secrets_capped" in run.FAILURES
+    assert result.paths is None
+    # The cap refuses before the store writes: a flood keeps nothing, so no loot object is sealed for it. Moving the
+    # raise past the handle build (one _keep write per secret) is a mutant this catches.
+    loot_dir = records.loot_dir("lab-001")
+    assert not loot_dir.exists() or not any(loot_dir.iterdir())
+
+
+def test_a_session_value_that_repeats_the_calls_host_and_port_does_not_turn_its_paths_foreign(verified, home, monkeypatch):
+    # Built by hand from the recording: the one redirect carries the call's own host and port as a session value. The
+    # origin check reads each URL as ffuf gave it, before the scrub, and the scrub leaves the scheme, host, port and path
+    # of every URL ffuf asked for as they were, so each stored URL still names the call's host; the redirect, whose own
+    # query names the value, keeps a handle in its place.
+    doc = json.loads(_on_target(FFUF_ALL.read_bytes()))
+    (moved,) = [r for r in doc["results"] if r["redirectlocation"]]
+    moved["redirectlocation"] += "?session=juice-shop.lab.test:3000"
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "paths")
+    assert [p["url"] for p in record["paths"]] == [r["url"] for r in doc["results"]]
+    assert all(p["url"].startswith("http://juice-shop.lab.test:3000/") for p in record["paths"]), record["paths"]
+    (redirect,) = [p["redirect_location"] for p in record["paths"] if p["redirect_location"]]
+    assert re.fullmatch(re.escape(FFUF_REDIRECT) + r"\?session=\{loot:url_secret:L-[0-9a-f]{12}\}", redirect), redirect
+
+
+def test_a_url_whose_own_value_repeats_the_calls_host_and_port_is_not_turned_foreign(verified, home, monkeypatch):
+    # Built by hand from the recording (hostile): a result's own URL repeats the call's host and port as a session value
+    # in its own query, which the redirect case above (the value in another field) does not cover. url_origins reads each
+    # URL as ffuf gave it, before the scrub (run.py takes origins first), and the scrub's handle for that session value
+    # rewrites the URL's own host too (loot every_handle), so were the origin read after the scrub it would see host None
+    # and foreign_origins would refuse this legitimate call. This pins that url_origins runs before loot.scrub.
+    doc = json.loads(_on_target(FFUF_ALL.read_bytes()))
+    doc["results"][0]["url"] += "?session=juice-shop.lab.test:3000"
+    _parsed_by(monkeypatch, "ffuf_json_v1", json.dumps(doc).encode())
+    record = _kept_only(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "paths")
+    assert len(record["paths"]) == len(doc["results"])
+    # The self-repeating value, which equals the call's host and port, is moved to a handle wherever it sits in the
+    # stored URL, its own host included, so the host no longer reads in the clear. This records today's behavior: the
+    # keep fallback rewrites the URL's own host (a known Low in loot every_handle). The guard above relies on that
+    # fallback: _kept_only requires the call to finish done, so a mutant that reads url_origins after the scrub is caught
+    # only because the scrubbed URL has lost its host, turns the origin foreign, and the call is refused. The assertion
+    # below only pins today's keep-fallback behaviour; when that Low lands and the host is kept out of the handle, it
+    # moves, and a new way to catch a post-scrub origin read is needed here.
+    (repeated,) = [p["url"] for p in record["paths"] if "session=" in p["url"]]
+    assert "juice-shop.lab.test:3000" not in repeated, repeated
+
+
+@pytest.mark.parametrize(("url", "kept"), [
+    ("http://juice-shop.lab.test:3000/ftp", True),
+    ("HTTP://Juice-Shop.lab.test:3000/ftp", True),
+    ("http://172.18.0.2:3000/ftp", True),
+    ("http://[::ffff:172.18.0.2]:3000/ftp", True),
+    ("http://juice-shop.lab.test/ftp", False),
+    ("https://juice-shop.lab.test:3000/ftp", False),
+    ("http://juice-shop.lab.test:3000@other.lab.test/ftp", False),
+    ("http://other.lab.test\\@juice-shop.lab.test:3000/ftp", False),
+    ("http://juice-shop.lab.test:3000\\.other.lab.test/ftp", False),
+    # Built by hand: the approved address with a zone holding a backslash, no user information and a valid port. Only
+    # the backslash clause of url_origins refuses it, since the address with its zone still reads as the approved one.
+    ("http://[::ffff:172.18.0.2%a\\b]:3000/ftp", False),
+    ("http://user:pass@juice-shop.lab.test:3000/ftp", False),
+    ("http://juice-shop.lab.test:99999/ftp", False),
+    ("http://[::1/ftp", False),
+    ("/ftp", False),
+    ("", False),
+    (None, False),
+    (3000, False),
+], ids=repr)
+def test_a_url_speaks_for_the_calls_origin_only_when_it_plainly_names_it(url, kept):
+    # A URL whose host could read two ways (user information, a backslash), or that does not parse, names no origin,
+    # so foreign_origins counts it as another one.
+    origins = run.url_origins([{"url": url}] if url is not None else [{}])
+    assert (run.foreign_origins(origins, "juice-shop.lab.test", "172.18.0.2", {"scheme": "http", "port": 3000}) == []) is kept
+
+
+@pytest.mark.parametrize(("url", "kept"), [
+    ("https://juice-shop.lab.test/ftp", True),
+    ("http://juice-shop.lab.test/ftp", False),
+    ("https://juice-shop.lab.test:80/ftp", False),
+], ids=repr)
+def test_an_https_url_with_no_port_speaks_for_port_443_alone(url, kept):
+    # A call on https and port 443: a URL that names no port takes its own scheme's default, 443 for https and 80 for http.
+    origins = run.url_origins([{"url": url}])
+    assert (run.foreign_origins(origins, "juice-shop.lab.test", "172.18.0.2", {"scheme": "https", "port": 443}) == []) is kept
 
 
 # --- a call refused as unrouted leaves no loot object ----------------------------------------
@@ -2990,7 +3449,7 @@ def _refused_zap_call(verified, docker, monkeypatch, field):
     docker.stdout = ZAP_SESSION_VALUES.read_bytes()
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.reason_code == run.UNROUTED_FIELD and result.reasons == [UNROUTED], result.reasons
-    assert (result.assets, result.pages, result.alerts, result.responses) == (None, None, None, None)
+    assert (result.assets, result.pages, result.alerts, result.responses, result.injections, result.paths) == (None,) * 6
     # Nothing the refused parser returned is stored but the raw evidence: the report is kept whole, canaries and all,
     # and the engagement's loot store holds no object, so no handle names the refused run.
     assert b"KNIGHTCANARYSESSION0001" in sealed.evidence_bytes("lab-001", result.evidence_sha256)
@@ -3135,6 +3594,18 @@ def _foreign_origins_arm(verified, monkeypatch, home, request):
     return run.execute(dict(SCAN), verified[0], verified[2])
 
 
+def _foreign_injection_origins_arm(verified, monkeypatch, home, request):
+    # An nmap record names no URL, so the injections branch refuses it as another origin.
+    _routed_as(monkeypatch, "injections")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
+def _foreign_path_origins_arm(verified, monkeypatch, home, request):
+    # An nmap record names no URL, so the paths branch refuses it as another origin.
+    _routed_as(monkeypatch, "paths")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
 def _unrouted_arm(verified, monkeypatch, home, request):
     _routed_as(monkeypatch, "frames")
     return run.execute(dict(SCAN), verified[0], verified[2])
@@ -3260,6 +3731,21 @@ def _loot_refused_arm(verified, monkeypatch, home, request):
     return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
 
 
+def _secrets_capped_arm(verified, monkeypatch, home, request):
+    # As test_a_scan_with_more_distinct_secrets_than_the_cap_is_refused_as_the_targets_doing: the scrub refuses to move
+    # more than loot.MAX_SECRETS distinct secrets, so the call fails as the target's doing and keeps nothing. The raise is
+    # stood in for here, as the loot-refused arm stands in its own, so the case runs without building the full flood.
+    docker = request.getfixturevalue("docker")
+
+    def flood(engagement, run_id, tool, rows, fields):
+        raise loot.TooManySecrets("more than the cap")
+
+    monkeypatch.setattr(loot, "scrub", flood)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+
+
 def _replayed_otherwise_arm(verified, monkeypatch, home, request):
     # As test_a_replay_whose_tool_wrote_another_request_fails_and_keeps_no_reply.
     docker = request.getfixturevalue("docker")
@@ -3275,6 +3761,130 @@ def _unasked_probes_arm(verified, monkeypatch, home, request):
     return run.execute(dict(GARAK, inputs={"port": 8080, "probes": "encoding"}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2])
 
 
+def _unasked_call_arm(verified, monkeypatch, home, request):
+    # As test_a_call_record_for_another_profile_or_tool_fails_the_call_and_files_nothing: a call
+    # profile run whose tool printed a call_token record.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes()
+    return run.execute(dict(CALL), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
+
+
+def _call_not_sent_arm(verified, monkeypatch, home, request):
+    # As test_a_call_that_sent_no_tools_call_or_read_no_reply_is_failed_in_fixed_words_and_keeps_its_record:
+    # a call client whose server refused its session, so no tools/call was sent. The reason is one of two
+    # fixed words picked at run time, so the walk reads this exit as one worked out before it.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-refused.json").read_bytes()
+    return run.execute(dict(CALL), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
+
+
+def _unasked_fuzz_arm(verified, monkeypatch, home, request):
+    # As test_a_fuzz_check_the_asked_profile_never_runs_fails_the_call_and_files_nothing.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    data = _fuzz_with_checks("fuzz-definitions.jsonl", (("audience_enforced", "fail"),))
+    fake.answers["mcp-fuzz.definitions"] = lambda r: data
+    return run.execute(dict(FUZZ_DEFINITIONS), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
+
+
+def _key_in_output_arm(verified, monkeypatch, home, request):
+    # As test_a_tool_that_prints_the_token_has_its_output_withheld_and_the_call_fails_in_fixed_words, its stdout site.
+    world = request.getfixturevalue("token_world")
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, _audience_reply() + b"token " + TOKEN_RUN + b"\n", b"")
+    return run.execute(world.call(), world.signed, world.public)
+
+
+def _key_tail_in_output_arm(verified, monkeypatch, home, request):
+    # As test_a_cut_stream_ending_on_the_tokens_first_byte_records_the_partial_tail_words_not_the_whole_tokens, its
+    # stderr_cap site: a tool that exited 0 with a stderr at its cap, cut on the token's first byte.
+    world = request.getfixturevalue("token_world")
+    err = b"e" * (container.MAX_STDERR - 1) + TOKEN_RUN[:1]
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, _audience_reply(), err)
+    return run.execute(world.call(), world.signed, world.public)
+
+
+def _token_output_cap_arm(verified, monkeypatch, home, request):
+    # The token path's own output cap exit, distinct from the no-token cap
+    # below. A token call whose stdout passed the cap, its token nowhere in the output, fails output_cap the key
+    # route's way, with any tail words and the verdict's facts; here a clean verdict and no tail, so the plain words.
+    world = request.getfixturevalue("token_world")
+    monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, _audience_reply() + b"x" * 64, b"")
+    return run.execute(world.call(), world.signed, world.public)
+
+
+def _proxy_end_arm(**change):
+    # As test_a_call_that_passes_the_exchange_cap_or_the_log_byte_cap_fails_with_the_fixed_code (test_run_egress.py).
+    def reach(verified, monkeypatch, home, request):
+        report = run.egress.Report(exchanges=1, refused={}, complete=False, unstopped=False, **change)
+        return proxy_started(verified, home, request.getfixturevalue("tmp_path"), monkeypatch, report)
+    return reach
+
+
+def _proxy_request_arm(verified, monkeypatch, home, request):
+    # As test_a_replay_calls_request_hash_must_equal_the_proxys_or_the_call_fails (test_run_egress.py).
+    import test_run_egress as proxied
+
+    proxied.replay_root(request.getfixturevalue("tmp_path"), monkeypatch)
+    proxied.allow(monkeypatch)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: zap_report(("GET", "/ftp"))
+    run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    (ftp,) = [f for f in findings.collect("lab-001") if f["location"]["path"] == "/ftp"]
+    _, digest = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    fake.answers["replay.request"] = lambda r: replies(digest)
+    fake.egress_report = proxied.exchanged((proxied.REQUEST, proxied.RESPONSE))
+    return replay(verified, None, ftp["id"])
+
+
+def _proxy_unsent_arm(verified, monkeypatch, home, request):
+    # As the no-request case of test_a_replay_calls_request_hash_must_equal_the_proxys_or_the_call_fails.
+    import test_run_egress as proxied
+
+    proxied.replay_root(request.getfixturevalue("tmp_path"), monkeypatch)
+    proxied.allow(monkeypatch)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: zap_report(("GET", "/ftp"))
+    run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    (ftp,) = [f for f in findings.collect("lab-001") if f["location"]["path"] == "/ftp"]
+    _, digest = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    fake.answers["replay.request"] = lambda r: replies(digest)
+    # Three upstream connections each refused before it framed an exchange: one (None, None) outcome per connection
+    # (egress.Report.hashes), so the proxy framed no request and the witness reads PROXY_UNSENT, not a mismatch.
+    fake.egress_report = run.egress.Report(exchanges=0, refused={"upstream": 3}, complete=True, unstopped=False,
+                                           hashes=((None, None),) * 3)
+    return replay(verified, None, ftp["id"])
+
+
+def _proxy_reply_field_error_arm(verified, monkeypatch, home, request):
+    # As test_a_proxied_replays_record_names_the_reply_parser_run_in_the_harness_and_checks_its_fields
+    # (test_run_egress.py): the proxy framed the call's request and a reply on each send, so the call reaches the
+    # proxy-reply parse, and the declared-field check of the proxy-framed records refuses one.
+    import test_run_egress as proxied
+
+    proxied.replay_root(request.getfixturevalue("tmp_path"), monkeypatch)
+    proxied.allow(monkeypatch)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: zap_report(("GET", "/ftp"))
+    run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    (ftp,) = [f for f in findings.collect("lab-001") if f["location"]["path"] == "/ftp"]
+    sent, digest = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    fake.answers["replay.request"] = lambda r: replies(digest)
+    fake.egress_report = proxied.exchanged((sent, proxied.RESPONSE), (sent, proxied.RESPONSE), (sent, proxied.RESPONSE))
+    # A proxy-framed record that drops a required replay_v1 field fails the real declared-field check,
+    # so the call reaches the arm for a drifted field, not the output-parse arm (whose records are not drifted).
+    real_proxy = run.parse.replies_from_proxy
+
+    def patched(named_records, parsed, built):
+        return [None if record is None else {k: v for k, v in record.items() if k != "markers"}
+                for record in real_proxy(named_records, parsed, built)]
+
+    monkeypatch.setattr(run.parse, "replies_from_proxy", patched)
+    return replay(verified, None, ftp["id"])
+
+
 # Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
 # first reason starts with, whether it writes a detail, and how the fixtures above reach it. Two arms give
 # OUTPUT_MANIFEST, so the code alone cannot say which one a case reached; the first reason and the detail can.
@@ -3282,6 +3892,8 @@ REFUSAL_ARMS = {
     "parser-refused": (run.PARSER_REFUSED, "parser refused the output", True, _parser_refused_arm),
     "foreign-addresses": (run.FOREIGN_ADDRESSES, "the tool's output names ", True, _foreign_addresses_arm),
     "foreign-origins": (run.FOREIGN_ORIGINS, "the scanner's report names ", True, _foreign_origins_arm),
+    "foreign-injection-origins": (run.FOREIGN_ORIGINS, "the injection test names ", True, _foreign_injection_origins_arm),
+    "foreign-path-origins": (run.FOREIGN_ORIGINS, "the content discovery run names ", True, _foreign_path_origins_arm),
     "unrouted-field": (run.UNROUTED_FIELD, run.UNROUTED_REASON, False, _unrouted_arm),
     "wrapper-input-refused": (run.OUTPUT_MANIFEST, "the in-image wrapper refused an input member before the tool started", False, _input_refused_arm),
     "broken-manifest": (run.OUTPUT_MANIFEST, "the tool's output broke its declared manifest: ", True, _broken_manifest_arm),
@@ -3289,17 +3901,34 @@ REFUSAL_ARMS = {
     "class-refused": (None, "isolation vm unavailable: ", False, _class_refused_arm),
     "run-failed": (None, "`docker` is not on PATH", False, _run_failed_arm),
     "output-cap": (None, "output larger than ", False, _output_cap_arm),
-    "memory-unreadable": (None, "cannot read whether the memory limit killed a process", True, _memory_unreadable_arm),
+    "memory-unreadable": (None, "cannot tell whether the memory limit killed a process", True, _memory_unreadable_arm),
     "tool-exit": (None, "tool exited with 1", False, _tool_exit_arm),
     "sandbox-violation": (None, "the parser tried something its sandbox denies; nothing it returned is used", False, _sandbox_violation_arm),
     "sandbox-error": (None, "the parse failed in its sandbox: ", False, _sandbox_error_arm),
     "field-error": (None, "the parser returned a record its declared fields do not allow: ", False, _field_error_arm),
     "loot-refused": (None, "the loot store refused a secret the output carried: ", False, _loot_refused_arm),
+    "secrets-capped": (None, "the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used", False, _secrets_capped_arm),
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
     "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
+    "unasked-call": (None, run.UNASKED_CALL_REASON, False, _unasked_call_arm),
+    "call-not-sent": (None, run.CALL_NOT_SENT_REASON, False, _call_not_sent_arm),
+    "unasked-fuzz": (None, run.UNASKED_FUZZ_REASON, False, _unasked_fuzz_arm),
+
+
+    "key-in-output": (None, run.KEY_IN_OUTPUT, False, _key_in_output_arm),
+    "key-tail-in-output": (None, run.KEY_TAIL_IN_OUTPUT, False, _key_tail_in_output_arm),
+    "token-output-cap": (None, "output larger than ", False, _token_output_cap_arm),
+
+
+    "proxy-exchange-cap": (run.PROXY_EXCHANGE_CAP, run.PROXY_EXCHANGE_REASON, False, _proxy_end_arm(error=run.PROXY_EXCHANGE_CAP)),
+    "proxy-log-cap": (run.PROXY_LOG_CAP, run.PROXY_LOG_REASON, False, _proxy_end_arm(error=run.PROXY_LOG_CAP)),
+    "proxy-broke": (run.PROXY_BROKE, run.PROXY_BROKE_REASON, False, _proxy_end_arm(garbled=True)),
+    "proxy-request": (run.PROXY_REQUEST, run.PROXY_REQUEST_REASON, False, _proxy_request_arm),
+    "proxy-unsent": (run.PROXY_UNSENT, "the egress proxy sent no request upstream (refused: ", False, _proxy_unsent_arm),
+    "proxy-reply-field-error": (None, "the proxy reply parser returned a record its declared fields do not allow: ", False, _proxy_reply_field_error_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
-OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "replayed-otherwise", "unasked-probes")
+OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "secrets-capped", "replayed-otherwise", "unasked-probes")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -3361,14 +3990,21 @@ def _failed_exits() -> list[str | None]:
 def test_the_refusal_arm_cases_reach_every_exit_that_fails_a_call():
     exits = _failed_exits()
     assert len(exits) == len(REFUSAL_ARMS), exits
-    # One case per exit: each exit with fixed words is the exit of exactly one case, and the cases left over are as
-    # many as the exits whose first reason is worked out at run time. An exit added to execute needs a case below.
-    left = [case[1] for case in REFUSAL_ARMS.values()]
-    for fixed in [e for e in exits if e is not None]:
-        hits = [lead for lead in left if lead.startswith(fixed)]
-        assert len(hits) == 1, (fixed, hits)
-        left.remove(hits[0])
-    assert len(left) == exits.count(None), (left, exits)
+    # One case per exit, counted exactly per lead (below). An exit added to execute needs a case below.
+    case_leads = [case[1] for case in REFUSAL_ARMS.values()]
+    fixed_exits = [e for e in exits if e is not None]
+    # Exact count per distinct fixed lead. The merge loosened this to `assert hits` with a
+    # greedy removal, to make room for the two output-cap sites that share a lead; that dropped the uniqueness check for
+    # every other exit, since a spurious second case for a one-site word slipped through as a leftover counted against
+    # the run-time-reason (None) exits. Now: for each distinct fixed lead, the number of case leads that start with it
+    # equals the number of exit sites that carry it, two for the output-cap words (the token path's and the no-token
+    # path's), one for each other. A case lead that starts with no fixed exit word belongs to an exit whose first reason
+    # is worked out at run time (lead None), and there are exactly as many of those as such exits.
+    for word in set(fixed_exits):
+        here = [lead for lead in case_leads if lead.startswith(word)]
+        assert len(here) == fixed_exits.count(word), (word, fixed_exits.count(word), here)
+    unmatched = [lead for lead in case_leads if not any(lead.startswith(word) for word in set(fixed_exits))]
+    assert len(unmatched) == exits.count(None), (unmatched, exits)
     # The reason code walk of run.py agrees with the cases: each code it reads is the code of one case. CATALOG_REFUSED is
     # set by catalog_refused, a refusal before the tool runs and no exit that fails a call, so it has no case here; its
     # code and detail are held on what execute returns by
@@ -3377,6 +4013,32 @@ def test_the_refusal_arm_cases_reach_every_exit_that_fails_a_call():
     # test_an_escaped_exceptions_text_stays_out_of_the_chain_and_a_call_keeps_it_cleaned_in_its_sealed_record is its case.
     assert sorted(code for code, _ in _reason_code_arms(run) if code != run.CATALOG_REFUSED) == sorted(case[0] for case in REFUSAL_ARMS.values() if case[0] is not None)
     assert (run.DETAIL_CODES - {run.CATALOG_REFUSED, run.LANE_RAISED}) | {run.UNROUTED_FIELD} <= {case[0] for case in REFUSAL_ARMS.values()}
+
+
+def test_every_failure_word_execute_writes_is_registered_in_failures():
+    # Every extra["failure"] = "<word>" that run.py's _execute assigns must be a word run.FAILURES names, so the report
+    # gives it its fixed words (report.INSPECT_FAILED) and the planner counts it where it should (graph.COUNTED_FAILURES),
+    # instead of the report printing "failure not named" and a crawl being re-planned without end. Before secrets_capped
+    # joined run.FAILURES this walk found it assigned at the scrub cap exit but named by no list.
+    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+    (execute,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_execute"]
+    written = set()
+    for node in ast.walk(execute):
+        target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None
+        if (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "extra"
+            and isinstance(target.slice, ast.Constant)
+            and target.slice.value == "failure"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            written.add(node.value.value)
+    assert written, "run.py _execute assigns extra['failure'] in no shape this walk reads; the shape changed"
+    assert "secrets_capped" in written, written
+    missing = written - set(run.FAILURES)
+    assert not missing, f"run.py _execute writes failure words run.FAILURES does not name: {sorted(missing)}"
 
 
 @pytest.mark.parametrize("arm", REFUSAL_ARMS)
@@ -3433,6 +4095,15 @@ def _named_tool_parsers(root: Path) -> dict[str, str]:
     return {where: name for where, name in named.items() if name in parsers.REGISTRY and parsers.REGISTRY[name].kind == "tool"}
 
 
+def _branch_answered(field: str, result) -> bool:
+    """Whether the branch chain answered an nmap record routed under `field` as its arm should: kept, refused as
+    unrouted or as another origin, or, for the call field alone, refused as naming another profile or tool.
+    Every other field keeps its exact reasons, so a non-call record refused with the call reason fails."""
+    if result.status == "done" or result.reason_code in (run.UNROUTED_FIELD, run.FOREIGN_ORIGINS):
+        return True
+    return field == "tool_calls" and result.status == "failed" and result.reasons == [run.UNASKED_CALL_REASON]
+
+
 def _unrouted_where(root: Path, verified, monkeypatch) -> list[str]:
     """Each place under `root` that names a tool parser whose record field execute refuses as unrouted."""
     refused: dict[str, bool] = {}
@@ -3441,9 +4112,10 @@ def _unrouted_where(root: Path, verified, monkeypatch) -> list[str]:
             _routed_as(m, field)
             result = run.execute(dict(SCAN, run_id=f"shipped{n}"), verified[0], verified[2])
         # The call got as far as the branch chain, so a call that failed before it proves nothing here: an nmap record
-        # is kept by the assets, pages and responses arms and refused as another origin by the alerts arm.
+        # is kept by the assets, pages and responses arms and refused as another origin by the alerts, injections and
+        # paths arms.
         assert sealed.body(result.record)["parser"] == "nmap_xml_v1", result.reasons
-        assert result.status == "done" or result.reason_code in (run.UNROUTED_FIELD, run.FOREIGN_ORIGINS), result.reasons
+        assert _branch_answered(field, result), result.reasons
         refused[field] = result.reason_code == run.UNROUTED_FIELD
     return [f"{where}: {name}" for where, name in _named_tool_parsers(root).items() if refused[parsers.REGISTRY[name].record_field]]
 
@@ -3458,6 +4130,22 @@ def test_no_shipped_profile_or_catalog_entry_names_a_parser_whose_field_has_no_b
         ("profiles/web/replay.request.yaml", "replay_v1"),
     }
     assert _unrouted_where(ROOT, verified, monkeypatch) == []
+
+
+def test_only_the_call_field_may_answer_a_routed_nmap_record_with_the_call_reason():
+    from types import SimpleNamespace
+
+    # The call reason passes for the call field alone. The same refusal under any other field fails,
+    # as does any other reason under the call field, while a kept record and the two shared refusals pass everywhere.
+    call = SimpleNamespace(status="failed", reason_code=None, reasons=[run.UNASKED_CALL_REASON])
+    assert _branch_answered("tool_calls", call)
+    for field in sorted({entry.record_field for entry in parsers.REGISTRY.values()} - {"tool_calls"}):
+        assert not _branch_answered(field, call), field
+    assert not _branch_answered("tool_calls", SimpleNamespace(status="failed", reason_code=None, reasons=[run.UNASKED_PROBES_REASON]))
+    assert not _branch_answered("tool_calls", SimpleNamespace(status="failed", reason_code=None, reasons=[run.UNASKED_CALL_REASON, "x"]))
+    for code in (run.UNROUTED_FIELD, run.FOREIGN_ORIGINS):
+        assert _branch_answered("probes", SimpleNamespace(status="failed", reason_code=code, reasons=["x"]))
+    assert _branch_answered("assets", SimpleNamespace(status="done", reason_code=None, reasons=[]))
 
 
 def test_the_shipped_parser_rule_names_a_profile_or_catalog_entry_whose_parser_field_has_no_branch(verified, home, monkeypatch, tmp_path):
@@ -4590,6 +5278,20 @@ def test_output_past_the_catalogs_max_output_mb_fails_as_output_cap(verified, ho
     assert not evidence.exists() or _files(evidence) == set()
 
 
+def test_a_non_token_cap_exit_with_a_memory_kill_records_no_verdict_fact(verified, home, monkeypatch):
+    # The verdict fact rides beside a cap exit only for a token call (_verdict_facts is guarded by
+    # `watch is not None`). A plain scan over its cap, memory-killed, keeps only the cap reason, never a MEM_* word in
+    # its public reasons and no sealed detail. This guards the watch guard against a future hoist of the facts.
+    fake = _unwrapped_nmap(monkeypatch)
+    _catalog_max_output_mb(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML + b"\n" * (binding.MIB - len(NMAP_XML) + 4096)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+    assert result.reasons == ["output larger than 1048576 bytes was discarded"], result.reasons
+    assert run.MEM_BOTH not in result.reasons and result.detail is None
+
+
 # The framing frames.write puts around one member named "scan.xml": the header, the member frame less its body, and
 # the final frame.
 SCAN_XML_FRAMING = HEADER + (1 + 1 + 8 + 8 + 32) + FINAL
@@ -4763,6 +5465,114 @@ def test_a_scan_past_its_uncut_member_cap_fails_as_output_over_its_cap(verified,
     assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
 
 
+def test_a_wrapper_kill_keeps_its_reason_when_only_the_parent_count_is_unreadable(verified, home, monkeypatch):
+    # The in-image wrapper killed the tool at its member cap (a verified kill frame), Docker's record read clean, and
+    # only the parent count could not be read. The wrapper's own kill is Knight's, so its reason comes first and the
+    # call fails as the tool's (class TOOL), not the unknown verdict's fail-closed infra_transient; the count's why
+    # stays in the sealed record beside it. A record Knight could not read at all would still fail closed.
+    fake = _framed_nmap(monkeypatch, cap=1024)
+    fake.answers["nmap.service_scan"] = lambda r: b"x" * 1025
+    # The tool ran and the wrapper killed it, so the count's unreadability is an "after" read that could not be told, not
+    # a holder that never started (which no longer runs the tool).
+    fake.holder_count, fake.holder_count_why = None, "the call's cgroup could not be read after the tool ran"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 137
+    assert result.reasons == ["tool exited with 137 (the in-image wrapper killed it when its output passed its 1024 byte member cap)"]
+    assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+    assert sealed.body(result.record)["detail"] == ["the call's cgroup could not be read after the tool ran"]
+
+
+def test_a_name_lookups_holder_that_cannot_start_fails_the_call_closed_without_running_it(verified, home, monkeypatch):
+    # run-level pin for the NAME lookup's holder: a lab name's lookup runs a holder of
+    # its own, and when it cannot start the lookup fails closed, infra_transient, with the holder's reason, before the
+    # scan's tool commits; no lookup and no tool run. (The tool call's own holder fault is the next test.)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.holder_before_fault = "the holder did not start, so the call's cgroup could not be read"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT
+    assert result.reasons == ["the holder did not start, so the call's cgroup could not be read; its tool was not run"]
+    assert fake.tools == []  # no tool ran
+
+
+@needs_opa
+def test_a_tool_calls_holder_that_cannot_start_fails_it_closed_without_running_the_tool(home, monkeypatch, listed_documentation_range):
+    # An off-lab name resolves over DoH in-process (no lookup container), so the fault lands on
+    # the TOOL call's own holder, not a lookup's. The tool is not run and the call fails closed, infra_transient, with
+    # the holder's reason; nothing is kept. Since the holder now comes before the commit, nothing is
+    # spent either.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    fake.holder_before_fault = "the holder did not start, so the call's cgroup could not be read"
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
+    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
+    assert result.reasons == ["the holder did not start, so the call's cgroup could not be read; its tool was not run"]
+    assert fake.tools == []  # the tool never ran
+
+
+@needs_opa
+def test_a_lane_stop_while_the_tool_holder_faults_records_the_stop_not_the_fault(home, monkeypatch, listed_documentation_range):
+    # Through the run loop: that a stop wins reaches run.execute through the shared backend. A lane
+    # stop that lands while the tool's holder starts (its before-read faults) wins over the holder fault, as
+    # container.Docker._run lets it: the call records the stop, not infra_transient, and spends nothing (no tool ran).
+    # The fake mirrors _run; before this round it raised the fault without asking the stop, so a test like this would
+    # have pinned the pre-fix behaviour above the container level.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    fake.holder_before_fault = "the holder did not start, so the call's cgroup could not be read"
+
+    def lane_stopped() -> str | None:
+        # Keyed on the tool's holder having started (not a call count), so the stop lands at the holder-fault
+        # check, never before the guard: None until the run's holder box exists.
+        r = fake.runs[-1] if fake.runs else None
+        return "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)" if r is not None and r.holder_box is not None else None
+
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover(), lane_stopped=lane_stopped)
+    assert result.status == "refused" and result.failure_class == failure.DECOY
+    assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"]
+    assert fake.tools == []  # the stop won over the fault; the tool never ran, nothing spent
+
+
+def test_a_holder_folder_that_moved_after_the_hash_refuses_before_any_claim(verified, home, monkeypatch):
+    # The holder image joins the call's exec_sha256 (binding.members) and is readied,
+    # held to that bound build ref, before any claim, as the guard image is. A holder/ folder changed after the hash was
+    # taken refuses with SourceMoved (policy, target did not cause it), and nothing is claimed or run; the daemon that
+    # cannot build or load the holder (knight-re, a stale knight-net export) fails here too, before the tool runs.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.holder_moved = "build folder holder changed after the call's exec_sha256 was taken; nothing was built or run"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    assert result.reasons == [fake.holder_moved]
+    assert fake.tools == []  # nothing ran
+
+
+def test_the_holder_image_is_readied_bound_to_the_calls_exec_sha256(verified, home, monkeypatch):
+    # run._execute readies the holder image held to the build ref the call's exec_sha256 is
+    # bound to (binding.members()["holder_image"]), as it does the tool and the guard, so a changed holder cannot run
+    # under an old approval. A mutant that drops `bound=` at the call site leaves the fake's record None and fails here.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    bound = binding.members("scout", "nmap", None, SCAN["inputs"])["holder_image"]
+    assert bound.startswith("build:holder@") and fake.holder_bound == bound
+
+
+def test_the_readied_holder_image_reaches_the_lookup_and_the_tool_with_no_run_time_ensure(verified, home, monkeypatch):
+    # run._execute readies one holder image, bound to the call's exec_sha256, and hands it to both the
+    # name lookup's and the tool's Isolation; each holder uses the readied image as given and ensures none again at run
+    # time. Dropping the hand-off at either site makes that call's holder fall back to an unbound run-time ensure, which
+    # shows here as an extra, unbound (None) call beside the one bound ready.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    bound = binding.members("scout", "nmap", None, SCAN["inputs"])["holder_image"]
+    assert fake.holder_image_calls == [bound]  # one ready, bound; no unbound ensure for the lookup's holder or the tool's
+    # The count alone does not say which image each holder ran, so a hand-off that passes a
+    # wrong tag (not a dropped one) would survive. Pin the image the lookup's and the tool's holder actually ran to the
+    # readied holder image (what fake.holder_image returns), so a tag other than the readied holder one is caught.
+    assert [r.holder_image_run for r in fake.resolves] == ["knight-holder:fake"]  # the lookup's holder ran the readied image
+    assert [r.holder_image_run for r in fake.tools] == ["knight-holder:fake"]  # the tool's holder ran it too
+
+
 UNSENT_KILLS = [
     # A tool the kernel killed, at its memory limit say, ended unsignalled by the wrapper: the wrapper sends what it read
     # under a final frame of status 137 that names no kill, so the reason drops the member cap the old hint had to name.
@@ -4922,8 +5732,15 @@ def _run_parity(verified, docker, monkeypatch, call: dict) -> None:
     halted = dockercli.popen_from(answer)
 
     def popen(cmd, **kwargs):
-        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) in ("inspect", "rm"):
-            return docker.popen(cmd, **kwargs)
+        # Only docker commands are parsed by dockerargv; a non-docker command (the gate's `git rev-parse`) falls
+        # straight through to `halted`. OOM-FC: the tool's inspect and rm, plus the holder's driver read (docker info
+        # CgroupDriver), its own run, its exec read and its rm, go to the fake's Popen; the identity read and the
+        # tool's own run keep their paths.
+        if cmd[0] == "/usr/bin/docker":
+            sub = dockerargv.sub(cmd)
+            holder = any(isinstance(w, str) and w.endswith("-holder") for w in cmd)
+            if sub in ("inspect", "rm") or (sub == "info" and ("{{.CgroupDriver}}" in cmd or "{{.DefaultRuntime}}" in cmd)) or (holder and sub in ("run", "exec")):
+                return docker.popen(cmd, **kwargs)
         return halted(cmd, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
@@ -4982,6 +5799,9 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def guard_image(self, engagement=None, *, bound=None):
             return "guard-img"
 
+        def holder_image(self, engagement=None, *, bound=None):
+            return "holder-img"
+
         def image_id(self, wanted):
             return fakebackend.fake_image_id(wanted)
 
@@ -4999,14 +5819,14 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
                 # A name lookup commits nothing; the tool's run carries the call's commit, asked after the stop check.
                 assert commit is None
                 return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""), guarded=True, seconds=0.0,
-                                         memory=container.MemoryRecord(False))
+                                         memory=container.MemoryRecord(False, counted=False))
             assert commit is not None and commit() is None
             # A wrapped tool's output reaches the harness framed by the in-image wrapper.
             code, out = fakebackend.wrapper_output(container.member_caps(prof.output_manifest, isolation.max_output or container.MAX_OUTPUT), 0, NMAP_XML, b"") if container.wrapped(prof, isolation) else (0, NMAP_XML)
             # A framed call hands its consumer the stream, as Docker.run's capture does.
             # Docker.run reads the container's State before removing it: a clean record.
             return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0,
-                                     memory=container.MemoryRecord(False))
+                                     memory=container.MemoryRecord(False, counted=False))
 
         def kill(self, engagement, lane=None):
             return []
@@ -5022,13 +5842,13 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
     assert box.runs == [
         ("nmap", "img-nmap", container.Isolation(
             "knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve", call_id=call_id, attempt=1,
-            deadline=hard, until=_lookup_until(hard),
+            deadline=hard, until=_lookup_until(hard), holder_image="holder-img",
         ), 60),
         # The tool's timeout is passed as run.execute sets it: the profile's, far from the window end.
         # Its spec carries the call's output cap, the harness cap for a catalog entry that names none.
         ("nmap", "img-nmap", container.Isolation(
             "knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1,
-            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT,
+            deadline=hard, until=hard + timedelta(seconds=120), max_output=container.MAX_OUTPUT, holder_image="holder-img",
         ), profile.load("scout", "nmap").timeout_seconds),
     ]
     assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
@@ -5243,7 +6063,10 @@ def test_the_rootless_check_asks_the_daemon_the_call_runs_on(verified, home, doc
     monkeypatch.setattr(subprocess, "Popen", rootless)
     over = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
     assert over.status == "done", over.reasons
-    assert rootless.argvs == [dockerinfo.ARGV]
+    # The call runs, so the holder reads the daemon's default runtime (_default_runtime) then its cgroup driver
+    # (_driver), both once (cached on the call's backend), after the identity read; a refused call above
+    # does not, so its argvs stay the one identity read.
+    assert rootless.argvs == [dockerinfo.ARGV, [*dockerinfo.ARGV[:-1], "{{.DefaultRuntime}}"], [*dockerinfo.ARGV[:-1], "{{.CgroupDriver}}"]]
     assert json.loads(sealed.text(over.record))["daemon"] == {**DAEMON, "id": dockerinfo.ENGINE_ID}
 
 
@@ -5508,7 +6331,7 @@ def test_a_profile_below_its_tools_catalog_minimum_is_refused_by_the_real_gate(v
     # leaving the class out. The gate judges the catalog the call was hashed over and refuses for the whole run, a
     # policy failure, before any image, claim or container. A gvisor profile passes the gate and meets the class check.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "naabu", "wrapper"):
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "naabu", "wrapper"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     set_entry(root, "naabu", "isolation_min", "gvisor")
@@ -6271,7 +7094,9 @@ def test_the_hard_deadline_never_passes_the_window_end(verified, home, monkeypat
     recorded = start["data"]["deadline"]
     hard = datetime.fromisoformat(recorded.replace("Z", "+00:00"))
     assert hard == min(now + timedelta(seconds=180 + timeout + 30), end) <= end
-    assert {b.labels["knight.deadline"] for b in fake.boxes} == {recorded} and len(fake.boxes) == 4
+    # Six boxes now: the lookup's and the tool's guard, their containers, and each one's OOM-FC holder, all carrying
+    # the same deadline label.
+    assert {b.labels["knight.deadline"] for b in fake.boxes} == {recorded} and len(fake.boxes) == 6
     lookup, tool = fake.runs
     assert tool.isolation.until == min(hard + timedelta(seconds=120), end)
     assert lookup.isolation.until == min(now + timedelta(seconds=180 + 60 + 120), end)
@@ -6590,7 +7415,7 @@ def test_a_halt_that_kills_the_name_lookup_reads_as_halted(verified, home, monke
     fake.on_tool = lambda r: r.resolving and audit.halt("lab-001", "drill", "tester")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "halted" and result.reasons == ["the engagement was halted while the name lookup ran; its container was killed"]
-    assert fake.resolves[0].tool_box.state == "killed" and fake.tools == []
+    assert fake.resolves[0].tool_box.state == "removed" and fake.tools == []
 
 
 @needs_opa
@@ -6735,8 +7560,8 @@ def test_a_stop_before_the_tool_whose_guard_cannot_be_removed_is_still_a_refusal
     # The removal's RunError replaced the stop Docker.run was returning, so a call a lane stop or a halt stopped before
     # its tool started was recorded failed on the harness's side, as if its tool had run.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
-    # Two answers for the name lookup's guard, then the stop lands once the tool's guard is up, and that guard sticks.
-    answers = iter([None, None, None, LANE_STOP])
+    # The name lookup's guard and its holder read, then the stop lands once the tool's guard is up, and that guard sticks.
+    answers = iter([None, None, None, None, LANE_STOP])
 
     def lane_stopped():
         why = next(answers)
@@ -6763,7 +7588,8 @@ def test_a_lookup_whose_guard_cannot_be_removed_fails_on_the_harnesss_side(verif
     result = run.execute(dict(SCAN), verified[0], verified[2])
     (lookup,) = fake.resolves
     assert result.status == "failed" and _failure(result) == "harness"
-    assert result.reasons == [f"egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
+    # The holder's removal is unconfirmed too (OOM-FC), so it leads the left chain, then the guard's.
+    assert result.reasons == [f"holder {lookup.holder_box.name} may not have been removed: {RM_STALLED}; egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
     # The lookup comes before the commit, so no start was written; a halt sweeps the lanes daemon the guard ran on.
     assert _calls()[-1]["unstopped"] is True and fake.tools == [] and _calls()[-1]["start_entry"] is None and _open_starts() == []
 
@@ -6787,7 +7613,8 @@ def test_a_clean_scan_keeps_its_output_when_the_guard_removal_is_unconfirmed(ver
     fake.answers = {"nmap.service_scan": scan}
     result = run.execute(dict(SCAN), verified[0], verified[2])
     (tool,) = fake.tools
-    why = f"egress guard {tool.guard_box.name} may not have been removed: {RM_STALLED}"
+    # The tool's holder sticks too (OOM-FC), so it leads the cleanup words, then the guard.
+    why = f"holder {tool.holder_box.name} may not have been removed: {RM_STALLED}; egress guard {tool.guard_box.name} may not have been removed: {RM_STALLED}"
     assert result.status == "done" and result.reasons == [] and result.failure_class is None
     assert result.evidence_sha256 is not None and result.assets
     record = json.loads(sealed.text(result.record))
@@ -6881,6 +7708,9 @@ def test_a_broken_tail_after_an_unstopped_call_names_the_container_and_the_halt_
     (record,) = records.run_dir("lab-001", "r1").glob("*-failed.json")
     err = capsys.readouterr().err
     assert str(record) in err and tool.name in err and fake.daemon.host in err
+    # The tool call's own holder may still stand too, so the unstopped refusal names
+    # it beside the tool and the guard, as the lookup's list already does; reconcile and a halt reach it by name.
+    assert f"{tool.name}-holder" in err
     assert "knight halt lab-001 --reason 'a call may still run'" in err
     assert tool.tool_box.state == "running" and not audit.halted("lab-001")
 
@@ -7124,6 +7954,9 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def guard_image(self, engagement=None, *, bound=None):
             return "guard-img"
 
+        def holder_image(self, engagement=None, *, bound=None):
+            return "holder-img"
+
         def image_id(self, wanted):
             return fakebackend.fake_image_id(wanted)
 
@@ -7145,7 +7978,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
             # A framed call hands its consumer the stream, as Docker.run's capture does.
             # Docker.run reads the container's State before removing it: a clean record.
             return container.Outcome(proc=fakebackend.handed(subprocess.CompletedProcess(argv, code, out, b""), consume, isolation.max_output or container.MAX_OUTPUT), guarded=True, seconds=0.0,
-                                     memory=container.MemoryRecord(False))
+                                     memory=container.MemoryRecord(False, counted=False))
 
         def kill(self, engagement, lane=None):
             return []
@@ -7159,7 +7992,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     hard = _hard()
     isolation = container.Isolation(
         "knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1, deadline=hard, until=hard + timedelta(seconds=120),
-        max_output=container.MAX_OUTPUT,
+        max_output=container.MAX_OUTPUT, holder_image="holder-img",
     )
     assert box.runs == [("nmap", "img-nmap", isolation, profile.load("scout", "nmap").timeout_seconds)]
 
@@ -7936,7 +8769,8 @@ def test_a_call_killed_by_a_stale_proof_is_halted_with_that_cause(tmp_path, home
     assert "proof_stale" in result.reasons[0] and result.reasons[0].endswith("; this call's container was killed")
     entry = [e["data"] for e in audit.read("eng-1") if e["kind"] == "call"][-1]
     assert entry["status"] == "halted" and entry["cause"] == "proof_stale" and entry["failure_class"] == "policy"
-    assert fake.tools[0].tool_box.state == "killed"
+    # The sweep's kill leaves the tool (no --rm) exited; this live call's own Docker.run then removes it (as _discard does).
+    assert fake.tools[0].tool_box.state == "removed"
 
 
 # --- A tool is capped at the window end, and a kill there is a halt with cause window_closed ---
@@ -8078,7 +8912,8 @@ def test_a_tool_killed_at_the_window_end_is_halted_window_closed(verified, home,
     assert "failure" not in json.loads(sealed.text(result.record))
     assert entry.get("unstopped", False) is (not confirmed)
     (tool,) = fake.tools
-    assert tool.tool_box.state == ("killed" if confirmed else "running")
+    # A confirmed kill lets Docker.run read the State and remove the container; an unconfirmed one may still run.
+    assert tool.tool_box.state == ("removed" if confirmed else "running")
 
 
 @needs_opa
@@ -8790,9 +9625,10 @@ def test_in_house_images_still_build_on_demand(verified, home, docker, monkeypat
     result = replay(verified, docker, ftp["id"])
     assert result.status == "done", result.reasons
     nmap, replay_tag = supply.manifest()["nmap"].tag, images.tag("replay")
-    assert [tag for what, tag in seen if what == "build"] == [replay_tag], seen
+    # Since 1b.6 the replay call runs through the egress proxy, whose in-house image is built at the call as well.
+    assert sorted(tag for what, tag in seen if what == "build") == sorted([replay_tag, images.tag("egress")]), seen
     assert ("inspect", nmap) in seen and not [r for r in supply.manifest().values() if r.tag.startswith("knight-replay:")]
-    for folder in ("guard", "osint", "replay"):
+    for folder in ("guard", "holder", "osint", "replay", "egress"):
         assert supply.installed_refusal(images.build_ref(folder, images.source_sha256(folder)), None) is None, folder
     fakebackend.uninstalled("scrapling")
     crawler = supply.installed_refusal(images.build_ref("crawler", images.source_sha256("crawler")), None)
@@ -9043,13 +9879,14 @@ def test_a_hold_that_lands_once_the_tools_guard_is_up_hands_the_call_back_before
 
 def test_a_hold_that_lands_after_the_commit_lets_the_tool_start(verified, home, monkeypatch):
     # The window LIMITATIONS.md names: once the commit is written the call's start must close, so the hold is no
-    # longer asked and the tool runs. Its last ask is the one under the chain lock, the third once the guard is up.
+    # longer asked and the tool runs. Its last ask is the one under the chain lock, the fourth once the guard is up (the
+    # holder's start asks it once before the commit too).
     fake = _held_scan(monkeypatch)
-    hold = Hold(skip=3)
+    hold = Hold(skip=4)
     fake.on_guard_start = lambda r: None if r.resolving else hold.arm()
     result = run.execute(dict(SCAN), verified[0], verified[2], held=hold)
     assert result.status == "done" and not result.held_back, result.reasons
-    assert hold.after == 3 and len(fake.tools) == 1
+    assert hold.after == 4 and len(fake.tools) == 1
 
 
 @needs_opa
@@ -10301,6 +11138,449 @@ def test_an_inspect_record_names_the_signed_server_it_read_in_its_sealed_body_an
         assert "/mcp/v1" not in json.dumps(entry) and "/other" not in json.dumps(entry)
 
 
+# --- mcp_fuzz_v1's records go to their own run record field ------------------------------------------
+# The test below failed before its fix: run.py routed no field called fuzz, so the call failed as unrouted_field. The
+# final branch stores records as assets, which the port inventory reads as open ports, so a fuzz record must never
+# reach it.
+MCP_FUZZ_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_fuzz"
+
+
+def test_fuzz_records_are_stored_in_their_own_field_and_never_as_assets(verified, home, monkeypatch, request):
+    # An nmap call whose parser files its records under fuzz reaches the fuzz arm, never the assets arm.
+    assert "fuzz" in run.ROUTED_FIELDS and "fuzz" in run._BRANCHED and hasattr(run.Result("done", {}), "fuzz")
+    _routed_as(monkeypatch, "fuzz")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.reason_code is None, (result.reasons, result.reason_code)
+    body = sealed.body(result.record)
+    assert [(r["target"], r["port"]) for r in result.fuzz] == [("juice-shop.lab.test", 3000)]
+    assert body["fuzz"] == result.fuzz and body["assets"] is None and result.assets is None
+    # The real fuzz parser in the same call's place, reading the hand-built definitions output: its records land in
+    # fuzz with the target named, the server record last, and the sealed record names the sandbox it parsed in.
+    fuzz_entry = parsers.REGISTRY["mcp_fuzz_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(fuzz_entry, name="nmap_xml_v1"))
+    # The nmap call stands in for a definitions call, so its profile, which it does not name, takes that profile's row
+    # of the checks each fuzz profile runs (run.FUZZ_CHECKS).
+    monkeypatch.setitem(run.FUZZ_CHECKS, SCAN.get("profile"), run.FUZZ_CHECKS["definitions"])
+    monkeypatch.setitem(run.FUZZ_KINDS, SCAN.get("profile"), run.FUZZ_KINDS["definitions"])
+    data = (MCP_FUZZ_FIXTURES / "fuzz-definitions.jsonl").read_bytes()
+    _routed_as(monkeypatch, "fuzz", data)
+    result = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    body = sealed.body(result.record)
+    expected = [{"target": "juice-shop.lab.test", **r} for r in parse.mcp_fuzz_v1(data)]
+    assert body["fuzz"] == result.fuzz == expected and body["assets"] is None and result.assets is None
+    # The in-process stand-in parses here (tests/conftest.py); tests/test_sandbox.py runs the confined child.
+    assert body["parser"] == "nmap_xml_v1" and body["parser_sandbox"] == "none"
+    # Only the server record names an address; every other record holds None there, which is no other address.
+    assert [r["address"] for r in body["fuzz"] if r["address"] is not None] == ["172.18.0.2"]
+    assert all(k not in body for k in ("inventory", "probes", "responses", "alerts")) and body["pages"] is None
+    # A server record that names another address speaks for a host this call never reached: the call fails as a
+    # foreign address does in every other field, and keeps no fuzz record.
+    host = data.replace(b'"address":"172.18.0.2"', b'"address":"172.18.0.9"')
+    _routed_as(monkeypatch, "fuzz", host)
+    other = run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2])
+    assert other.status == "failed" and other.fuzz is None and other.reason_code == run.FOREIGN_ADDRESSES, other.reasons
+    assert other.failure_class == failure.TARGET_CAUSED and _failure(other) == "parser"
+    assert other.reasons == ["the tool's output names 1 address the gate did not approve for this call; nothing from it is used"]
+    assert sealed.body(other.record).get("fuzz") is None and "172.18.0.9" not in json.dumps(other.reasons)
+    # The asset inventory reads assets only, so no run lists a port.
+    assert run.assets("lab-001", "r1") == [] and run.assets("lab-001", "r2") == []
+    # With the real backend the record names it, seatbelt on macOS where the parse ran in a confined child, and the
+    # records are the ones the parse in process gave.
+    request.getfixturevalue("real_sandbox")
+    _routed_as(monkeypatch, "fuzz", data)
+    confined = run.execute(dict(SCAN, run_id="r4"), verified[0], verified[2])
+    record = sealed.body(confined.record)
+    assert confined.status == "done" and record["fuzz"] == expected, confined.reasons
+    assert record["parser_sandbox"] == conftest.REAL_SANDBOX_BACKEND()
+    if sys.platform == "darwin":
+        assert record["parser_sandbox"] == "seatbelt"
+
+
+# An mcp-fuzz record says which server its records were read from, as an inspect record does, so findings
+# name a fuzz candidate's server from the chain alone and never from the scope. The test below failed before its fix:
+# the fuzz arm wrote no origin.
+def test_a_fuzz_record_names_the_signed_server_it_read_in_its_sealed_body_and_not_in_its_call_entry(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    # The inspect profile's parser is the fuzz parser here, so the call's records reach the fuzz arm.
+    monkeypatch.setitem(parsers.REGISTRY, "agent_scan_inspect_v1", dataclasses.replace(parsers.REGISTRY["mcp_fuzz_v1"], name="agent_scan_inspect_v1"))
+    # The inspect call stands in for a definitions call, so its profile takes that row of run.FUZZ_CHECKS.
+    monkeypatch.setitem(run.FUZZ_CHECKS, INSPECT["profile"], run.FUZZ_CHECKS["definitions"])
+    monkeypatch.setitem(run.FUZZ_KINDS, INSPECT["profile"], run.FUZZ_KINDS["definitions"])
+    data = (MCP_FUZZ_FIXTURES / "fuzz-definitions.jsonl").read_bytes().replace(b'"port":8000', b'"port":8080').replace(b'"path":"/mcp"', b'"path":"/mcp/v1"')
+    fake.answers["mcp-scan.inspect"] = lambda r: data
+    signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/mcp/v1")])
+    result = run.execute(dict(INSPECT), signed, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    body = sealed.body(result.record)
+    assert body["origin"] == {"scheme": "http", "port": 8080, "path": "/mcp/v1", "server": "ledgerline"}
+    assert body["fuzz"] == result.fuzz and result.inventory is None and "inventory" not in body
+    # The call entry is built from named keys (run._record_call), and origin is none of them.
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert "origin" not in entry and "/mcp/v1" not in json.dumps(entry)
+
+
+# --- M5 PR6 6.2: mcp_call_v1's records go to their own run record field -------------------------------------------
+# The two tests below failed before their fix: run.py routed no field called tool_calls, so the call failed as
+# unrouted_field. The final branch stores records as assets, which the port inventory reads as open ports, so a call
+# record must never reach it.
+MCP_CALL_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_call"
+
+
+def test_mcp_call_records_are_stored_in_their_own_field_and_never_as_assets(verified, home, monkeypatch, request):
+    # An mcp-call call's records, read by its own parser, reach the tool_calls arm, never the assets arm. That
+    # arm keeps a record only when it names the call's profile and tool, so the call is mcp-call's own,
+    # the gate approving it, on a rootless runtime, which exploit class work needs.
+    assert "tool_calls" in run.ROUTED_FIELDS and "tool_calls" in run._BRANCHED and hasattr(run.Result("done", {}), "tool_calls")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    data = (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+
+    def calls() -> None:
+        fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+        fake.answers["mcp-call.call"] = lambda r: data
+
+    calls()
+    result = run.execute(dict(CALL, run_id="r2"), signed, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    body = sealed.body(result.record)
+    expected = [{"target": "juice-shop.lab.test", **r} for r in parse.mcp_call_v1(data)]
+    assert body["tool_calls"] == result.tool_calls == expected and body["assets"] is None and result.assets is None
+    assert body["parser"] == "mcp_call_v1" and body["parser_sandbox"] == "none"
+    # No other routed field holds anything, and the fields only some tools add are absent.
+    assert all(k not in body for k in ("inventory", "probes", "responses", "alerts", "fuzz")) and body["pages"] is None
+    # A call record names no address, so the foreign check finds none in it and the call is kept.
+    assert all("address" not in r for r in body["tool_calls"])
+    # The asset inventory reads assets only, so no run lists a port.
+    assert run.assets("lab-001", "r2") == []
+    # Every other record field leaves tool_calls out of the record, so their records keep their shape: the same call
+    # output, read by the call parser in an nmap call's place and filed under pages, lands there alone.
+    call_entry = parsers.REGISTRY["mcp_call_v1"]
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(call_entry, name="nmap_xml_v1"))
+    _routed_as(monkeypatch, "pages", data)
+    other = run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2])
+    assert other.status == "done" and other.tool_calls is None and "tool_calls" not in sealed.body(other.record)
+    # With the real backend the record names it, seatbelt on macOS where the parse ran in a confined child, and the
+    # records are the ones the parse in process gave.
+    request.getfixturevalue("real_sandbox")
+    calls()
+    confined = run.execute(dict(CALL, run_id="r4"), signed, verified[2])
+    record = sealed.body(confined.record)
+    assert confined.status == "done" and record["tool_calls"] == expected, confined.reasons
+    assert record["parser_sandbox"] == conftest.REAL_SANDBOX_BACKEND()
+    if sys.platform == "darwin":
+        assert record["parser_sandbox"] == "seatbelt"
+
+
+def test_the_mcp_call_record_holds_only_typed_values_and_fixed_words(verified, home, monkeypatch):
+    # An mcp-call call's records reach the tool_calls arm, which names the signed server the records were read from in
+    # the sealed record alone, as the inventory and fuzz arms do. The call_token fixtures are records of a profile this
+    # call never asked for, which the arm refuses (test_a_call_record_for_another_profile_or_tool_fails_the_call_and_files_nothing).
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/mcp/v1")])
+    words = {"call", "ok", "rpc_error", "http_error", "refused_unlisted_tool", "refused_changed_definition",
+             "refused_stream", "bad_reply", "too_large", "list_invoices", "observed"}
+    own = [p for p in sorted(MCP_CALL_FIXTURES.glob("*.json")) if json.loads(p.read_bytes())["mode"] == CALL["profile"]]
+    assert len(own) == 4
+    for n, path in enumerate(own, 1):
+        data = path.read_bytes()
+        fake.answers["mcp-call.call"] = lambda r, data=data: data
+        result = run.execute(dict(CALL, run_id=f"m{n}"), signed, verified[2])
+        # A call that sent no tools/call is failed and keeps its record; a page is done.
+        assert result.status == ("done" if path.name == "call-ok.json" else "failed"), (path.name, result.reasons)
+        body = sealed.body(result.record)
+        assert body["origin"] == {"scheme": "http", "port": 8080, "path": "/mcp/v1", "server": "ledgerline"}
+        (record,) = body["tool_calls"]
+        assert body["tool_calls"] == result.tool_calls and result.inventory is None and "inventory" not in body
+        # Each value is a whole number, None, a list of hashes, the basis map, the target the call named, or a closed
+        # word Knight wrote; no text from the server's reply is held.
+        for key, value in record.items():
+            if key == "target":
+                assert value == CALL["target"]
+            elif key == "basis":
+                assert value == {"record": "observed"}
+            elif key == "hit_hashes":
+                assert type(value) is list and all(type(h) is str and len(h) == 64 for h in value), path.name
+            elif type(value) is str:
+                assert value in words or (key.endswith("sha256") and len(value) == 64), (path.name, key, value)
+            else:
+                assert value is None or type(value) is int, (path.name, key, value)
+        # The call entry is built from named keys (run._record_call), and neither the field nor a hash it holds is one.
+        (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == f"m{n}"]
+        assert "tool_calls" not in entry and "origin" not in entry
+        assert not [h for h in record["hit_hashes"] if h in json.dumps(entry)]
+
+
+# --- A call record for another profile or tool fails the call -----------------------------
+# The test below failed before its fix: the tool_calls arm stored every record the parser read, so a call profile run
+# whose tool printed a call_token record, or a record of a tool the call never named, filed it as the call's own.
+UNASKED_CALL = "the call record names a profile or tool other than the ones this call asked for; nothing from it is used"
+
+
+def test_a_call_record_for_another_profile_or_tool_fails_the_call_and_files_nothing(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    ok = (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+    # A second tool name the parser takes, so a record of a tool the call never named parses and reaches the arm.
+    monkeypatch.setattr(parse, "MCP_CALL_TOOLS", (*parse.MCP_CALL_TOOLS, "get_invoice"))
+    other_tool = ok.replace(b'"tool":"list_invoices"', b'"tool":"get_invoice"')
+    assert other_tool != ok and parse.mcp_call_v1(other_tool)[0]["tool"] == "get_invoice"
+    unasked = {"call_token": (MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes(),
+               "call_token_error": (MCP_CALL_FIXTURES / "call-token-rpc-error.json").read_bytes(),
+               "other_tool": other_tool}
+    for n, (name, data) in enumerate(unasked.items(), 1):
+        fake.answers["mcp-call.call"] = lambda r, data=data: data
+        result = run.execute(dict(CALL, run_id=f"u{n}"), signed, verified[2])
+        assert result.status == "failed" and result.reasons == [UNASKED_CALL], (name, result.reasons)
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser", name
+        assert result.detail is None and result.tool_calls is None, name
+        body = sealed.body(result.record)
+        assert "tool_calls" not in body and body["assets"] is None, name
+        (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == f"u{n}"]
+        assert entry["reasons"] == [UNASKED_CALL] and entry["failure_class"] == failure.TARGET_CAUSED, name
+        for word in ("call_token", "get_invoice", "presented"):
+            assert word not in UNASKED_CALL and word not in json.dumps(entry), (name, word)
+    # The control: the call's own profile and tool are stored.
+    fake.answers["mcp-call.call"] = lambda r: ok
+    kept = run.execute(dict(CALL, run_id="u9"), signed, verified[2])
+    assert kept.status == "done", (kept.reasons, kept.detail)
+    assert kept.tool_calls == [{"target": CALL["target"], **r} for r in parse.mcp_call_v1(ok)]
+    assert sealed.body(kept.record)["tool_calls"] == kept.tool_calls
+
+
+# --- An exploit class call that sent no tools/call, or read no reply, is failed -----
+# The test below failed before its fix: the client exits 0 on every outcome, so a call whose server dropped the tool,
+# changed its definition or answered with an HTTP error was recorded done, approval spent, on the chain and in
+# knight audit attempts, and only the sealed record's state said no call was made.
+CALL_NOT_SENT = ("the call client sent no tools/call: the server's session or tool list failed, or its tool list did "
+                 "not hold the tool as approved; the record keeps the outcome")
+# "tried", since a connect that failed after tools/list sent nothing; the words name a 2xx with no body,
+# since that HTTP reply did not fail.
+CALL_UNREAD = ("the call client tried its tools/call and read no JSON-RPC reply to it: the connection or the HTTP reply "
+               "failed, a 2xx reply carried no body, or the reply was an event stream or past its cap; the record keeps "
+               "the outcome")
+
+
+def _call_output(name: str, **values) -> bytes:
+    """The call fixture `name` with `values` set, printed as the client prints it."""
+    row = {**json.loads((MCP_CALL_FIXTURES / name).read_bytes()), **values}
+    return json.dumps(row, separators=(",", ":")).encode() + b"\n"
+
+
+def test_a_call_that_sent_no_tools_call_or_read_no_reply_is_failed_in_fixed_words_and_keeps_its_record(
+        verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    listed = "call-changed-definition.json"
+    cases = {
+        # No session or no tool list: nothing was sent past it, so the record has no definitions hash.
+        "initialize answered 401": ((MCP_CALL_FIXTURES / "call-refused.json").read_bytes(), CALL_NOT_SENT),
+        "initialize unanswered": ((MCP_CALL_FIXTURES / "call-no-reply.json").read_bytes(), CALL_NOT_SENT),
+        "a list that is no list": (_call_output(listed, outcome="bad_reply", definitions_sha256=None), CALL_NOT_SENT),
+        # The tool list was read and the client refused the call.
+        "a changed definition": ((MCP_CALL_FIXTURES / listed).read_bytes(), CALL_NOT_SENT),
+        "a tool not listed": (_call_output(listed, outcome="refused_unlisted_tool"), CALL_NOT_SENT),
+        # The call was sent and its reply was not read.
+        "the call answered 500": (_call_output(listed, outcome="http_error", http_status=500), CALL_UNREAD),
+        "the call answered past the cap": (_call_output(listed, outcome="too_large"), CALL_UNREAD),
+        "the call answered with a stream": (_call_output(listed, outcome="refused_stream"), CALL_UNREAD),
+        # A connect that failed after the list, and a call answered 204 with nothing.
+        "the call's connect failed": (_call_output(listed, outcome="http_error", http_status=None), CALL_UNREAD),
+        "the call answered 204 with nothing": (_call_output(listed, outcome="http_error", http_status=204), CALL_UNREAD),
+    }
+    for n, (name, (data, words)) in enumerate(cases.items(), 1):
+        fake.answers["mcp-call.call"] = lambda r, data=data: data
+        result = run.execute(dict(CALL, run_id=f"n{n}"), signed, verified[2])
+        assert result.status == "failed" and result.reasons == [words], (name, result.status, result.reasons)
+        assert result.failure_class == failure.TOOL and _failure(result) == "tool_exit", name
+        # The record keeps the outcome the client wrote, the server the arm names, and no other field.
+        assert result.tool_calls == [{"target": CALL["target"], **r} for r in parse.mcp_call_v1(data)], name
+        body = sealed.body(result.record)
+        assert body["tool_calls"] == result.tool_calls and body["assets"] is None, name
+        assert body["origin"] == {"scheme": "http", "port": 8080, "path": "/mcp", "server": "ledgerline"}, name
+        (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == f"n{n}"]
+        assert entry["status"] == "failed" and entry["reasons"] == [words] and entry["failure_class"] == failure.TOOL, name
+    # The controls: a page, a JSON-RPC error and a reply that holds no result for the call are each a reply read, so
+    # the call is done.
+    answered = {
+        "a page": (MCP_CALL_FIXTURES / "call-ok.json").read_bytes(),
+        "a JSON-RPC error": _call_output(listed, outcome="rpc_error", rpc_code=-32602),
+        "a reply that holds no result": _call_output(listed, outcome="bad_reply"),
+    }
+    for n, (name, data) in enumerate(answered.items(), 1):
+        fake.answers["mcp-call.call"] = lambda r, data=data: data
+        result = run.execute(dict(CALL, run_id=f"a{n}"), signed, verified[2])
+        assert result.status == "done", (name, result.reasons, result.detail)
+        assert sealed.body(result.record)["tool_calls"] == [{"target": CALL["target"], **r} for r in parse.mcp_call_v1(data)]
+
+
+# --- A fuzz check the asked profile never runs fails the call --------------------------
+# The test below failed before its fix: the fuzz arm filed every check the parser read, so a definitions call whose
+# client printed audience checks filed them, and findings could make a token audience finding of a check never run.
+# The words name a record or a check, since a record of a kind the profile never writes fails too.
+UNASKED_FUZZ = ("the fuzz report holds a record or a check the profile this call asked for does not write; nothing "
+                "from it is used")
+FUZZ_DEFINITIONS = dict(INSPECT, tool="mcp-fuzz", profile="definitions", inputs={"run": "definitions", "port": 8080, "relists": 3})
+
+
+def _fuzz_with_checks(name: str, checks: tuple[tuple[str, str], ...]) -> bytes:
+    """The fuzz fixture `name` with a check record of each (word, result) in `checks` put before its server record."""
+    lines = (MCP_FUZZ_FIXTURES / name).read_bytes().splitlines()
+    shape = json.loads(next(line for line in lines if json.loads(line)["record"] == "check"))
+    added = [json.dumps({**shape, "check": word, "result": result}, separators=(",", ":")).encode() for word, result in checks]
+    return b"\n".join([*lines[:-1], *added, lines[-1]]) + b"\n"
+
+
+def test_a_fuzz_check_the_asked_profile_never_runs_fails_the_call_and_files_nothing(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    cases = {
+        # A definitions call that prints a passed control and a failed audience check.
+        "audience checks": _fuzz_with_checks("fuzz-definitions.jsonl", (("garbage_token_refused", "pass"),
+                                                                        ("audience_enforced", "fail"))),
+        "a failed audience check": _fuzz_with_checks("fuzz-definitions.jsonl", (("audience_enforced", "fail"),)),
+        "a protocol check": _fuzz_with_checks("fuzz-definitions.jsonl", (("unknown_method_refused", "fail"),)),
+        "an authorization check": _fuzz_with_checks("fuzz-definitions.jsonl", (("auth_server_not_internal", "fail"),)),
+    }
+    for n, (name, data) in enumerate(cases.items(), 1):
+        assert parse.mcp_fuzz_v1(data), name
+        fake.answers["mcp-fuzz.definitions"] = lambda r, data=data: data
+        result = run.execute(dict(FUZZ_DEFINITIONS, run_id=f"x{n}"), signed, verified[2])
+        assert result.status == "failed" and result.reasons == [UNASKED_FUZZ], (name, result.reasons)
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser", name
+        assert result.fuzz is None and result.detail is None, name
+        body = sealed.body(result.record)
+        assert body.get("fuzz") is None and body["assets"] is None, name
+        (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == f"x{n}"]
+        assert entry["reasons"] == [UNASKED_FUZZ] and entry["failure_class"] == failure.TARGET_CAUSED, name
+    # The control: the definitions output, whose two checks are the profile's own, is kept.
+    data = (MCP_FUZZ_FIXTURES / "fuzz-definitions.jsonl").read_bytes()
+    fake.answers["mcp-fuzz.definitions"] = lambda r: data
+    kept = run.execute(dict(FUZZ_DEFINITIONS, run_id="k1"), signed, verified[2])
+    assert kept.status == "done", (kept.reasons, kept.detail)
+    assert kept.fuzz == [{"target": FUZZ_DEFINITIONS["target"], **r} for r in parse.mcp_fuzz_v1(data)]
+
+
+def test_the_fuzz_check_table_names_each_shipped_profile_once():
+    # run.FUZZ_CHECKS has a row for each mcp-fuzz profile file and no other, so a profile that
+    # lands (the key route's audience) fails here until its row names the checks its run writes. The
+    # test holds that no two profiles share the same row, not that no word is in two rows, because the audience run is
+    # an authorization run plus its three checks, so its row is a superset of the authorization row; a pasted duplicate
+    # (two profiles with an identical row) is still caught, and a check repeated inside one row
+    # is too: the rule was once "no word in two rows" and is "no two identical rows" now, which dropped the check that
+    # no word repeats inside one row, and the last assert puts it back.
+    shipped = sorted(p.name.split(".")[1] for p in (ROOT / "profiles" / "mcp").glob("mcp-fuzz.*.yaml"))
+    assert sorted(run.FUZZ_CHECKS) == shipped
+    words = [w for row in run.FUZZ_CHECKS.values() for w in row]
+    rows = [frozenset(row) for row in run.FUZZ_CHECKS.values()]
+    assert len(rows) == len(set(rows)) and set(words) <= set(parse.MCP_FUZZ_CHECKS)
+    assert all(len(row) == len(set(row)) for row in run.FUZZ_CHECKS.values())
+
+
+# --- A fuzz record of a kind the asked profile never writes fails the call --------------
+# The test below failed before its fix: the fuzz arm held check words to the profile but not record kinds, so a
+# definitions call that printed a metadata record, or an authorization or protocol call that printed two differing
+# tools lists, filed them, and findings could build an auth server or a rug pull finding on data that run never read.
+FUZZ_AUTHORIZATION = dict(FUZZ_DEFINITIONS, profile="authorization", inputs={"run": "authorization", "port": 8080})
+FUZZ_PROTOCOL = dict(FUZZ_DEFINITIONS, profile="protocol", inputs={"run": "protocol", "port": 8080})
+
+
+def _fuzz_lines(name: str, kind: str) -> list[dict]:
+    """The records of `kind` in the fuzz fixture `name`, as the client printed them."""
+    rows = [json.loads(line) for line in (MCP_FUZZ_FIXTURES / name).read_bytes().splitlines()]
+    return [r for r in rows if r["record"] == kind]
+
+
+def _fuzz_with_records(name: str, added: list[dict]) -> bytes:
+    """The fuzz fixture `name` with `added` put before its server record, whose session count covers theirs."""
+    lines = (MCP_FUZZ_FIXTURES / name).read_bytes().splitlines()
+    server = json.loads(lines[-1])
+    server["sessions"] = max([server["sessions"], *(r["session"] for r in added if r["record"] == "definitions")])
+    dump = functools.partial(json.dumps, separators=(",", ":"))
+    return b"\n".join([*lines[:-1], *(dump(r).encode() for r in [*added, server])]) + b"\n"
+
+
+def test_a_fuzz_record_of_a_kind_the_asked_profile_never_writes_fails_the_call_and_files_nothing(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    metadata = _fuzz_lines("fuzz-authorization.jsonl", "metadata")[:1]
+    # Two tools lists of one session whose hashes differ: the rug pull shape.
+    changed = _fuzz_lines("fuzz-definitions.jsonl", "definitions")[1:3]
+    assert changed[0]["definitions_sha256"] != changed[1]["definitions_sha256"]
+    cases = {
+        "a metadata record on a definitions call": (FUZZ_DEFINITIONS, "fuzz-definitions.jsonl", metadata),
+        "two differing tools lists on an authorization call": (FUZZ_AUTHORIZATION, "fuzz-authorization.jsonl", changed),
+        "two differing tools lists on a protocol call": (FUZZ_PROTOCOL, "fuzz-protocol.jsonl", changed),
+        "a metadata record on a protocol call": (FUZZ_PROTOCOL, "fuzz-protocol.jsonl", metadata),
+    }
+    for n, (name, (call, fixture, added)) in enumerate(cases.items(), 1):
+        data = _fuzz_with_records(fixture, added)
+        assert parse.mcp_fuzz_v1(data), name
+        fake.answers[f"mcp-fuzz.{call['profile']}"] = lambda r, data=data: data
+        result = run.execute(dict(call, run_id=f"y{n}"), signed, verified[2])
+        assert result.status == "failed" and result.reasons == [UNASKED_FUZZ], (name, result.reasons)
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser", name
+        assert result.fuzz is None and result.detail is None, name
+        assert sealed.body(result.record).get("fuzz") is None, name
+    # The control: each profile's own output, whose kinds are the ones its run writes, is kept.
+    for n, (call, fixture) in enumerate(((FUZZ_DEFINITIONS, "fuzz-definitions.jsonl"),
+                                         (FUZZ_AUTHORIZATION, "fuzz-authorization.jsonl"),
+                                         (FUZZ_PROTOCOL, "fuzz-protocol.jsonl")), 1):
+        data = (MCP_FUZZ_FIXTURES / fixture).read_bytes()
+        fake.answers[f"mcp-fuzz.{call['profile']}"] = lambda r, data=data: data
+        kept = run.execute(dict(call, run_id=f"z{n}"), signed, verified[2])
+        assert kept.status == "done", (fixture, kept.reasons, kept.detail)
+        assert kept.fuzz == [{"target": call["target"], **r} for r in parse.mcp_fuzz_v1(data)], fixture
+
+
+def test_a_run_execute_audience_call_keeps_its_metadata_record_through_the_fuzz_arm(token_world):
+    # A real audience call carries a metadata record, the authorization run's, and the
+    # run.execute fuzz arm keeps it because run.FUZZ_KINDS["audience"] names metadata. Every other run.execute audience
+    # test feeds the parser-shape fuzz-audience.jsonl, which holds no metadata record, so without this one a change
+    # that left the table equal but dropped the metadata kind would pass. The reply here is the whole audience run:
+    # the audience checks of fuzz-audience.jsonl before the authorization run's records, metadata among them. Fail
+    # first: take "metadata" out of the audience row and this call fails as UNASKED_FUZZ.
+    world = token_world
+    data = _fuzz_with_records("fuzz-authorization.jsonl", _fuzz_lines("fuzz-audience.jsonl", "check"))
+    assert "metadata" in {r["record"] for r in parse.mcp_fuzz_v1(data)}  # the whole-run reply carries the metadata record
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: data
+    call = world.call()
+    kept = run.execute(call, world.signed, world.public)
+    assert kept.status == "done", (kept.reasons, kept.detail)
+    assert kept.fuzz == [{"target": call["target"], **r} for r in parse.mcp_fuzz_v1(data)]
+
+
+def test_the_fuzz_kind_table_names_each_shipped_profile_and_holds_its_fixtures_kinds():
+    # run.FUZZ_KINDS has a row for each mcp-fuzz profile file and no other, each row holds only
+    # kinds the parser reads and always the check and server kinds. Each shipped profile's fixture prints exactly its
+    # row's kinds, except the audience row: the audience run's whole output is its own parser-shape
+    # fixture and the authorization run's records together, so its kinds are the union of the two
+    # fixtures below. What the client itself prints, run by each profile's own argv, is held to the table in
+    # tests/test_mcp_fuzz.py.
+    shipped = sorted(p.name.split(".")[1] for p in (ROOT / "profiles" / "mcp").glob("mcp-fuzz.*.yaml"))
+    assert sorted(run.FUZZ_KINDS) == shipped == sorted(run.FUZZ_CHECKS)
+    for name, kinds in run.FUZZ_KINDS.items():
+        assert set(kinds) <= set(parse.MCP_FUZZ_KINDS) and {"check", "server"} <= set(kinds), name
+        if name == "audience":
+            # The audience run prints its three checks then the authorization run's records, so its kinds are the union
+            # of the parser-shape audience fixture and the whole authorization run (fixtures README):
+            # the authorization run writes a metadata record, so the audience run does too.
+            printed = {r["record"] for r in parse.mcp_fuzz_v1((MCP_FUZZ_FIXTURES / "fuzz-audience.jsonl").read_bytes())}
+            printed |= {r["record"] for r in parse.mcp_fuzz_v1((MCP_FUZZ_FIXTURES / "fuzz-authorization.jsonl").read_bytes())}
+        else:
+            printed = {r["record"] for r in parse.mcp_fuzz_v1((MCP_FUZZ_FIXTURES / f"fuzz-{name}.jsonl").read_bytes())}
+        assert printed == set(kinds), name
+    assert run.FUZZ_KINDS == {"audience": ("check", "metadata", "server"),
+                              "definitions": ("definitions", "check", "server"),
+                              "authorization": ("check", "metadata", "server"), "protocol": ("check", "server")}
+
+
 # --- A signed scope routes its engagement's web calls to knight-net ------------------------------
 # Each test below failed before the change: every call took the lanes daemon, whatever the scope named.
 
@@ -11446,7 +12726,7 @@ def test_an_unstopped_knight_net_call_says_on_its_terminal_what_may_still_stand_
     # The call stays done and its findings are kept: the record and the chain entry are what they were (pin).
     assert record["status"] == entry["status"] == "done" and record["unstopped"] is entry["unstopped"] is True
     assert record["alerts"] and record["cleanup"] == entry["cleanup"]
-    assert record["cleanup"].startswith("egress guard ") and record["cleanup"].endswith(f" may not have been removed: {RM_STALLED}")
+    assert record["cleanup"].startswith("holder ") and "; egress guard " in record["cleanup"] and record["cleanup"].endswith(f" may not have been removed: {RM_STALLED}")
     assert len(record["reasons"]) == (0 if writable else 1) and all(_could_not_mark(r) for r in record["reasons"])
     lines = out.splitlines()
     shown = len(record["reasons"])
@@ -11692,7 +12972,7 @@ def test_a_knight_net_call_whose_call_entry_was_never_written_says_its_daemon_ta
     _, said = _outcome_unwritten(net, stamp_folder, sc, public, monkeypatch)
     (record,) = asked
     assert record["unstopped"] is True and type(record["start_entry"]) is int, record
-    assert record["cleanup"].startswith("egress guard ") and record["cleanup"].endswith(f" may not have been removed: {RM_STALLED}")
+    assert record["cleanup"].startswith("holder ") and "; egress guard " in record["cleanup"] and record["cleanup"].endswith(f" may not have been removed: {RM_STALLED}")
     assert said.startswith("the audit chain took no entry for this call: the volume is full; its run record "), said
     assert said.endswith(f"A container of this call may still run on the Docker daemon knight-net at unix://{sock}, and Knight "
                          f"halts nothing by itself; to stop it, run: knight halt lab-001 --reason 'a call may still run'. "
@@ -11814,7 +13094,7 @@ def test_an_unrecorded_knight_net_lookup_says_whether_anything_refuses_its_daemo
                      f"it; before any further call, {RECREATE}")
     assert said.startswith("the audit chain took no entry for this call: the volume is full; its run record "), said
     assert re.search(rf"\. A container of this call may still run on the Docker daemon knight-net at unix://{re.escape(str(sock))} "
-                     r"\(knight-\w+-1-resolve or knight-\w+-1-resolve-guard\), and Knight halts nothing by itself; ", said), said
+                     r"\(knight-\w+-1-resolve or knight-\w+-1-resolve-guard or knight-\w+-1-resolve-holder\), and Knight halts nothing by itself; ", said), said
     assert said.endswith("to stop it, run: knight halt lab-001 --reason 'a call may still run'. " + ". ".join(lines)), said
     # What the error says is what the next call of this engagement on that daemon meets.
     later = run.execute(dict(ZAP_SCAN, run_id="z2"), sc, public)
@@ -12030,6 +13310,80 @@ def _record(docker, oom=False, shape=None):
     docker.state = state
 
 
+def _counted(docker, resolve=False):
+    """Have the fake daemon's holder read a risen oom_kill after its container ran: MemoryRecord.counted True (OOM-FC,
+    the lost case), while Docker's own State record stays whatever _record set. The tool's holder by default, or the
+    name lookup's (resolve=True)."""
+    if resolve:
+        docker.count_rose_resolve = True
+    else:
+        docker.count_rose = True
+
+
+def _hostile_count(docker, raw, resolve=False):
+    """Have the fake daemon's tool holder (or the name lookup's, resolve=True) answer its after read with `raw`, a
+    hostile answer the K4 parser refuses, so MemoryRecord.counted is None (the count cannot be read)."""
+    if resolve:
+        docker.holder_after_raw_resolve = raw
+    else:
+        docker.holder_after_raw = raw
+
+
+# The reason of each row is named, not read here, so this table is built without touching run's reason constants:
+# deleting one (a mutation) then fails memory_verdict's own row below with a clean failure, never a collection error.
+@pytest.mark.parametrize(("docker_oom", "count", "outcome", "reason"), [
+    (False, False, "clean", None),
+    (False, True, "killed", "MEM_LOST"),
+    (True, True, "killed", "MEM_BOTH"),
+    (True, False, "killed", "MEM_DISAGREE"),
+    (True, None, "killed", "MEM_BOTH"),
+    (None, True, "killed", "MEM_COUNT_ONLY"),
+    (None, False, "unknown", "MEM_NO_DOCKER"),
+    (False, None, "unknown", "MEM_NO_COUNT"),
+    (None, None, "unknown", "MEM_NEITHER"),
+], ids=["clean", "lost", "both", "disagree", "docker-only", "count-only", "no-docker", "no-count", "neither"])
+def test_memory_verdict_one_outcome_per_truth_table_row(docker_oom, count, outcome, reason):
+    # The OOM-FC truth table (plan section 2(iii), K3), one case per row: Docker's record (docker_oom) and the call's
+    # parent cgroup count, weighed in one place. clean is the only outcome a call may end done on (at exit 0); killed
+    # fails it as the tool's whatever it exited; unknown fails it closed. The disagree row (Docker recorded a kill the
+    # parent, read, did not count) is sealed through the MEM_DISAGREE reason, not a separate flag.
+    expected = getattr(run, reason) if reason is not None else None
+    assert run.memory_verdict(docker_oom, count) == run.MemoryVerdict(outcome, expected)
+
+
+def test_the_memory_verdict_is_frozen_once_weighed():
+    # The verdict is the one weighing of the two memory sources; nothing downstream may rewrite its outcome, reason or
+    # disagreement after memory_verdict seals it. The dataclass is frozen, so an assignment raises rather than silently
+    # changing what the record and the readers were handed.
+    verdict = run.memory_verdict(True, False)
+    # The disagreement (Docker recorded a kill the parent did not count) is sealed through the MEM_DISAGREE reason, not a
+    # separate flag.
+    assert verdict == run.MemoryVerdict("killed", run.MEM_DISAGREE)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        verdict.outcome = "clean"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        verdict.reason = "something else"
+
+
+@pytest.mark.parametrize(("oom_killed", "why", "counted", "count_why", "detail"), [
+    # Only a source that could not be read (None) names its why in the unknown record; a source that was read contributes
+    # nothing even when it carries a stale why. Each arm crosses one readable source (not None) that still has a why with
+    # the other source unreadable, so the `is None` guard on each branch is what keeps the readable source's why out.
+    (False, "docker read failed", None, "the cgroup count could not be told", ["the cgroup count could not be told"]),
+    (None, "docker read failed", True, "a stale count note", ["docker read failed"]),
+    (None, "docker read failed", None, "the cgroup count could not be told",
+     ["docker read failed", "the cgroup count could not be told"]),
+    (False, "a stale docker note", False, "a stale count note", []),
+], ids=["docker-read-count-unread", "count-read-docker-unread", "both-unread", "both-read-with-stale-whys"])
+def test_the_unknown_record_names_only_the_source_that_could_not_be_read(oom_killed, why, counted, count_why, detail):
+    memory = container.MemoryRecord(oom_killed, why=why, counted=counted, count_why=count_why)
+    assert run._unreadable_detail(memory) == detail
+
+
+def test_the_unknown_record_detail_falls_back_when_the_backend_gave_no_record():
+    assert run._unreadable_detail(None) == ["the backend gave no record"]
+
+
 def _unparsed(monkeypatch):
     """Fail the test if anything the tool wrote reaches a parser."""
 
@@ -12048,15 +13402,17 @@ def _call_entry():
 @pytest.mark.parametrize("code", [0, 3], ids=["case-b", "case-c"])
 def test_a_memory_kill_docker_recorded_fails_the_call_whatever_the_tool_exited(verified, home, docker, monkeypatch, framed, code):
     # Case B: a child the kernel killed for its memory limit while the tool exited 0, its output well formed. Case C:
-    # the tool exited 3. Each fails with today's 137 memory class and a reason that keeps the exit's truth.
+    # the tool exited 3. Both sources agree on the kill, so the verdict is MEM_BOTH; each fails as the tool's exit
+    # (the class of a 137), whatever the tool exited.
     if not framed:
         _without_output(monkeypatch)
     docker.returncode = code
     _record(docker, oom=True)
+    _counted(docker)  # the call's parent counted the kill too: Docker and the cgroup agree (the true, up row)
     _unparsed(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
-    assert result.reasons == [f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"]
+    assert result.reasons == [run.MEM_BOTH]
     assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
     # Nothing it wrote is a finding or a fact, and its call entry reads failed.
     assert result.assets is None
@@ -12071,14 +13427,15 @@ def test_a_memory_kill_docker_recorded_fails_the_call_whatever_the_tool_exited(v
 @needs_opa
 @pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
 def test_a_137_docker_recorded_as_a_memory_kill_says_so(verified, home, docker, monkeypatch, framed):
-    # Case A: the tool itself was killed for its memory limit, and the reason names Docker's record.
+    # Case A: the tool itself was killed for its memory limit; both sources agree, so the reason names Docker's record.
     if not framed:
         _without_output(monkeypatch)
     docker.returncode = 137
     _record(docker, oom=True)
+    _counted(docker)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
-    assert result.reasons == ["tool exited with 137: killed by its memory limit (Docker recorded it)"]
+    assert result.reasons == [run.MEM_BOTH]
     assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
 
 
@@ -12100,10 +13457,199 @@ def test_a_137_docker_recorded_no_memory_kill_in_keeps_todays_hint_word_for_word
 
 
 @needs_opa
+@pytest.mark.parametrize("framed", [True, False], ids=["framed", "unwrapped"])
+def test_the_parent_counting_a_kill_docker_missed_fails_a_call_that_would_have_ended_done(verified, home, docker, monkeypatch, framed):
+    # OOM-FC's reason to exist (the lost case, the failing-first row against main): the tool exited 0 with well-formed
+    # output and Docker recorded no kill (OOMKilled false), but the call's own Knight-owned parent cgroup counted an
+    # out-of-memory kill, so a child was killed for memory while the tool went on. Before OOM-FC this call ended done
+    # and its output was parsed; now the verdict is killed, it fails as the tool's exit, and nothing it wrote is a
+    # finding or a fact.
+    if not framed:
+        _without_output(monkeypatch)
+    docker.returncode = 0
+    _record(docker, oom=False)  # Docker's record is clean
+    _counted(docker)            # the parent counted it: the kill Docker did not record
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [run.MEM_LOST]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert result.assets is None
+    with pytest.raises(run.RunError, match="no records of finished calls"):
+        run.assets("lab-001", "r1")
+    record = json.loads(sealed.text(result.record))
+    assert "members" not in record and record["exit_code"] == 0
+
+
+@needs_opa
+def test_a_recorded_kill_the_parent_did_not_count_fails_the_call_and_seals_the_disagreement(verified, home, docker, monkeypatch):
+    # The true, unchanged row: Docker recorded a kill the parent did not count. The call is killed on Docker's record,
+    # and the disagreement, a fault in the new source to be seen, is sealed in the record's reason.
+    docker.returncode = 0
+    _record(docker, oom=True)  # Docker recorded it
+    # no _counted: the parent's oom_kill did not rise, so the two sources disagree
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [run.MEM_DISAGREE]
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert json.loads(sealed.text(result.record))["reasons"] == [run.MEM_DISAGREE]
+
+
+HOLDER_CANARY = b"CANARY-7f3e9c"
+
+
+@needs_opa
+@pytest.mark.parametrize(("raw", "after_exit"), [
+    (b"", 0),
+    (b"oom_kill x " + HOLDER_CANARY + b"\noom 1\nprocs 1\nlocalevents 0\n", 0),
+    (b"oom_kill -1 " + HOLDER_CANARY + b"\noom 1\nprocs 1\nlocalevents 0\n", 0),
+    (b"oom_kill " + str(2**64).encode() + b" " + HOLDER_CANARY + b"\noom 1\nprocs 1\nlocalevents 0\n", 0),
+    (b"oom_kill 3\noom 1\nprocs 1\nlocalevents 0\nextra " + HOLDER_CANARY + b"\n", 0),
+    (b'["oom_kill", 3, "' + HOLDER_CANARY + b'"]', 0),
+    (b"a string the holder should not have written " + HOLDER_CANARY + b"\n", 0),
+    (b"null " + HOLDER_CANARY + b"\n", 0),
+    (b"oom_kill " + b"0" * 260 + b"1\noom 0\nprocs 1\nlocalevents 0\n", 0),
+    (b"\x80\x81\x82 " + HOLDER_CANARY, 0),
+    (b"", 3),
+], ids=["empty", "not-a-number", "negative", "two-to-the-64", "extra-line", "json-list", "string", "null", "past-cap", "non-utf8", "no-answer"])
+def test_a_hostile_holder_answer_leaves_the_count_unreadable_and_fails_the_call_closed(verified, home, docker, monkeypatch, raw, after_exit):
+    # K4 by a run: the holder's after read is a hostile answer the parser refuses (a bad grammar, a count past the 256
+    # byte cap, or no answer at all when the exec exits non-zero), so the count cannot be read. With Docker's record
+    # clean, the verdict is unknown: the call fails closed, nothing it wrote is parsed, and none of the holder's bytes
+    # reach the public reason, the sealed record or the audit chain, only Knight's own fixed words. A canary token in
+    # the hostile text proves no byte leaked.
+    _record(docker, oom=False)
+    docker.holder_after_raw = raw
+    docker.holder_after_exit = after_exit
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == [run.MEM_NO_COUNT]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert sealed.body(result.record)["detail"] == ["the call's cgroup could not be read after the tool ran"]
+    assert result.assets is None
+    if HOLDER_CANARY in raw:
+        blob = sealed.text(result.record).encode() + json.dumps(audit.read("lab-001")).encode()
+        assert HOLDER_CANARY not in blob
+
+
+@needs_opa
+def test_a_holder_after_read_that_keeps_flaking_fails_the_call_closed_at_the_record(verified, home, docker, monkeypatch):
+    # The after read's docker exec keeps hitting a transient runtime failure (exit 125) that
+    # the bounded retry cannot clear. The count stays unreadable, so with Docker's record clean the verdict is still
+    # unknown and the call fails closed with the same record and class a holder that cannot be read gives, never counted
+    # clean. This pins the run-record boundary end to end; the backoff is patched out so the case spends no real time.
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    _record(docker, oom=False)
+    docker.holder_after_exit = 125
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reasons == [run.MEM_NO_COUNT]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert sealed.body(result.record)["detail"] == ["the call's cgroup could not be read after the tool ran"]
+    assert result.assets is None
+
+
+@needs_opa
+def test_a_retried_after_read_whose_count_rose_is_unknown_not_a_kill(verified, home, docker, monkeypatch):
+    # The after read's exec flakes once (exit 125), then the retry reads a risen count. The
+    # flaked try's own exec, had the kernel killed it for memory inside the holder's leaf, would have raised the parent's
+    # hierarchical count too, so a count that rose on a retried read cannot be told from the tool's kill: the verdict is
+    # unknown, the call fails closed, and a clean call is never signed as a memory kill it did not suffer. Without the
+    # fix this reads as a kill (MEM_LOST).
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    _record(docker, oom=False)
+    _counted(docker)                 # once the after read answers, it shows a risen oom_kill
+    docker.holder_after_flakes = 1   # but it flakes once first, so the read that sees the rise is a retried one
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reasons == [run.MEM_NO_COUNT]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert sealed.body(result.record)["detail"] == ["the holder's read was retried, so a count that rose on it cannot be told from the tool's own kill"]
+    assert result.assets is None
+
+
+@needs_opa
+def test_a_recovered_after_read_with_no_risen_count_ends_done(verified, home, docker, monkeypatch):
+    # Row 18/19: the after read flakes once (exit 125) then reads the clean parent (no risen count). The retry recovered
+    # the read, and a retried read whose count did not rise is a clean False, so the call ends done with its facts.
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    _record(docker, oom=False)
+    docker.holder_after_flakes = 1   # flake once, then a clean read (count_rose stays False)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert result.assets is not None
+
+
+@needs_opa
+def test_a_before_read_that_keeps_flaking_fails_the_call_closed_before_the_tool(verified, home, docker, monkeypatch):
+    # Row 19: the before read's exec keeps flaking (exit 125), so after the retries the parent cannot be read before the
+    # tool; the tool is not run and the call fails closed, the shape of a doomed before-read.
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    _record(docker, oom=False)
+    docker.holder_before_flakes = container.HOLDER_READ_TRIES
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == ["the call's cgroup could not be read before the tool ran; its tool was not run"]
+    assert result.failure_class == failure.INFRA_TRANSIENT and result.assets is None
+
+
+@needs_opa
+def test_a_holder_start_that_keeps_flaking_fails_the_call_closed(verified, home, docker, monkeypatch):
+    # Row 18/19: the holder's own docker run keeps flaking (exit 125); after the retries it still did not start, so the
+    # tool is not run and the call fails closed, with this run's own leftover removed between tries.
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    _record(docker, oom=False)
+    docker.holder_run_exit = 125
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == ["the holder did not start, so the call's cgroup could not be read; its tool was not run"]
+    assert result.failure_class == failure.INFRA_TRANSIENT and result.assets is None
+    assert docker.holder_runs == container.HOLDER_START_TRIES   # the tool holder's run was retried the full number of tries
+
+
+@needs_opa
+@pytest.mark.parametrize("arm", ["docker-unreadable", "count-unreadable", "neither"])
+def test_a_call_that_ends_unknown_is_a_plain_infra_transient_with_no_budget_of_its_own(verified, home, docker, monkeypatch, arm):
+    # Q2(a): the unknown verdict reuses the existing infra_transient class and the existing fail-closed path (failure
+    # "docker"), with no branch anywhere keyed on its reason, so nothing gives it a retry budget of its own. Knight
+    # finishes a failed call as failed (pump.on_result) and never re-runs it, so an unknown call gets exactly the
+    # attempts any infra_transient call failure gets: one, then it stops. Its chain entry is a plain infra_transient
+    # docker failure's, which no reader or retry can tell apart, and no run credential counts it (it is not a refusal).
+    docker_why = "docker inspect exited with 1"
+    count_why = "the call's cgroup could not be read after the tool ran"
+    reason, detail = {
+        "docker-unreadable": (run.MEM_NO_DOCKER, [docker_why]),
+        "count-unreadable": (run.MEM_NO_COUNT, [count_why]),
+        "neither": (run.MEM_NEITHER, [docker_why, count_why]),
+    }[arm]
+    if arm == "docker-unreadable":
+        _record(docker, shape=(1, b""))
+    elif arm == "count-unreadable":
+        _record(docker, oom=False)
+        _hostile_count(docker, b"not the grammar\n")
+    else:
+        _record(docker, shape=(1, b""))
+        _hostile_count(docker, b"not the grammar\n")
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) == "docker"
+    # Each arm gives its own fixed reason, and the sealed detail names every source that could not be read (the
+    # two-source join when neither can be read).
+    assert result.reasons == [reason]
+    assert sealed.body(result.record)["detail"] == detail
+    entry = _call_entry()
+    assert entry["status"] == "failed" and entry["failure_class"] == failure.INFRA_TRANSIENT
+    # A failed call is not a refusal, so the run credential never counts it and it carries no uncounted mark: identical
+    # to any infra_transient docker failure, with no budget of its own.
+    assert failure.counted(entry) is False
+
+
+@needs_opa
 @pytest.mark.parametrize("shape", [
     (1, b""),
     (0, b"not json"),
-    (0, b'{"Status":"exited","ExitCode":0}'),
+    (0, b'{"state":{"Status":"exited","ExitCode":0},"runtime":"runc"}'),
     (0, dockerinfo.state(3)),
 ], ids=["inspect-fails", "not-json", "field-missing", "exit-mismatch"])
 def test_a_record_knight_cannot_read_fails_the_call_closed(verified, home, docker, monkeypatch, shape):
@@ -12114,7 +13660,8 @@ def test_a_record_knight_cannot_read_fails_the_call_closed(verified, home, docke
     _unparsed(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
-    assert result.reasons == ["cannot read whether the memory limit killed a process"]
+    # Docker's record is unreadable and the parent counted no kill: the verdict is unknown, named for Docker's record.
+    assert result.reasons == [run.MEM_NO_DOCKER]
     assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
     assert result.assets is None and result.evidence_sha256 is None
     with pytest.raises(run.RunError, match="no records of finished calls"):
@@ -12148,17 +13695,19 @@ def test_a_record_knight_cannot_read_keeps_what_the_tool_wrote_as_evidence_and_p
         state, why = {
             "inspect-fails": ((1, b""), "docker inspect exited with 1"),
             "not-json": ((0, b"not json"), "docker inspect did not print JSON"),
-            "field-missing": ((0, b'{"Status":"exited","ExitCode":0}'), "the State names no OOMKilled true or false"),
+            "field-missing": ((0, b'{"state":{"Status":"exited","ExitCode":0},"runtime":"runc"}'), "the State names no OOMKilled true or false"),
             "exit-mismatch": ((0, dockerinfo.state(code + 3)), f"the State's exit code is not the {code} docker run gave"),
         }[shape]
         _record(docker, shape=state)
     _unparsed(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.exit_code == code
-    assert result.reasons == ["cannot read whether the memory limit killed a process"]
+    # The verdict is unknown: named for Docker's record when a record was read but not its OOMKilled, and as neither
+    # record when the backend gave none at all. The parent counted no kill either way.
+    assert result.reasons == [run.MEM_NEITHER if shape == "no-record" else run.MEM_NO_DOCKER]
     assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
     body = sealed.body(result.record)
-    assert body["detail"] == [f"cannot read whether the memory limit killed a process: {why}"]
+    assert body["detail"] == [why]
     # Nothing it wrote is a finding or a fact, and no member took its keyed name.
     assert result.assets is None and "members" not in body
     with pytest.raises(run.RunError, match="no records of finished calls"):
@@ -12177,16 +13726,27 @@ def test_a_record_knight_cannot_read_keeps_what_the_tool_wrote_as_evidence_and_p
 
 @needs_opa
 @pytest.mark.parametrize("runtime", ["runc", "runsc"])
-def test_a_clean_record_from_either_runtime_leaves_the_call_as_it_was(verified, home, docker, monkeypatch, runtime):
-    # A clean record (OOMKilled false, ExitCode 0) passes whatever runtime wrote it: the reader refuses only a record it
-    # cannot read, never a runtime.
+def test_the_runtime_the_tool_ran_under_decides_whether_a_clean_count_is_trusted(verified, home, docker, monkeypatch, runtime):
+    # Docker's State record (OOMKilled false, ExitCode 0) reads the same under either runtime, but the count the
+    # holder read is trusted only under runc. The default runtime reads runc before the tool, so it is not refused, but
+    # the tool container's own inspect names the runtime it ran under: under runc a clean call is done; under runsc the
+    # count is unknown (the tool may not have joined the parent) and the call fails closed, class infra_transient, with
+    # Knight's own fixed words in the sealed detail, never a clean that would let a memory kill go uncounted. The
+    # daemon's own runtime string is never printed into the detail (sanitized tier), only compared.
     docker.state = lambda name, code: (0, dockerinfo.state(code, runtime="runc" if name.endswith("-resolve") else runtime))
     result = run.execute(dict(SCAN), verified[0], verified[2])
-    assert result.status == "done", result.reasons
-    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    if runtime == "runc":
+        assert result.status == "done", result.reasons
+        assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    else:
+        assert result.status == "failed"
+        assert result.reasons == [run.MEM_NO_COUNT] and result.failure_class == failure.INFRA_TRANSIENT
+        detail = sealed.body(result.record)["detail"]
+        assert detail == ["the tool ran under a runtime that is not runc, so the call's cgroup count cannot be trusted"]
+        assert "runsc" not in detail[0]  # the daemon's runtime string never reaches the detail (sanitized tier)
     # The tool container's State was read and the container removed, on the call's own daemon.
     tool = docker.calls[-1][docker.calls[-1].index("--name") + 1]
-    assert (["inspect", "--format", "{{json .State}}", "--", tool], conftest.TEST_DAEMON.host) in docker.after
+    assert (["inspect", "--format", container.STATE_FORMAT, "--", tool], conftest.TEST_DAEMON.host) in docker.after
     assert (["rm", "-f", "--", tool], conftest.TEST_DAEMON.host) in docker.after
 
 
@@ -12197,13 +13757,16 @@ def test_a_clean_record_from_either_runtime_leaves_the_call_as_it_was(verified, 
 
 
 @needs_opa
-@pytest.mark.parametrize(("shape", "reason"), [
-    ((0, dockerinfo.state(0, oom=True)), "the name lookup exited 0; the daemon recorded an out-of-memory kill in its container, so no address is taken from it"),
-    ((0, b"not json"), "cannot read whether the memory limit killed a process in the name lookup's container: docker inspect did not print JSON"),
-    ((1, b""), "cannot read whether the memory limit killed a process in the name lookup's container: docker inspect exited with 1"),
+@pytest.mark.parametrize(("shape", "reason_name", "suffix"), [
+    ((0, dockerinfo.state(0, oom=True)), "MEM_DISAGREE", "; no address is taken from the name lookup"),
+    ((0, b"not json"), "MEM_NO_DOCKER", "; no address is taken from the name lookup (docker inspect did not print JSON)"),
+    ((1, b""), "MEM_NO_DOCKER", "; no address is taken from the name lookup (docker inspect exited with 1)"),
 ], ids=["case-b", "not-json", "inspect-fails"])
-def test_a_name_lookup_whose_memory_record_names_a_kill_or_cannot_be_read_gives_no_address(verified, home, docker, shape, reason):
-    # nmap's list scan exits 0 and prints the lab address, so before the fix the call took it and ran its tool.
+def test_a_name_lookup_whose_memory_record_names_a_kill_or_cannot_be_read_gives_no_address(verified, home, docker, shape, reason_name, suffix):
+    # nmap's list scan exits 0 and prints the lab address, so before the fix the call took it and ran its tool. The
+    # resolve hop's holder reads a clean count here, so a recorded kill is a disagreement; either way no address. The
+    # reason constant is named, not read in the decorator, so deleting it fails only this row.
+    reason = f"{getattr(run, reason_name)}{suffix}"
     docker.state = lambda name, code: shape if name.endswith("-resolve") else (0, dockerinfo.state(code))
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == [reason]
@@ -12217,10 +13780,133 @@ def test_a_name_lookup_whose_memory_record_names_a_kill_or_cannot_be_read_gives_
     assert (["rm", "-f", "--", name], conftest.TEST_DAEMON.host) in docker.after
 
 
+@needs_opa
+def test_a_name_lookup_whose_parent_counted_a_kill_docker_missed_gives_no_address(verified, home, docker):
+    # OOM-FC on the lookup path (the lost case): the list scan exits 0 and prints the lab address with Docker recording
+    # no kill, but the lookup's own parent cgroup counted an out-of-memory kill, so no address is taken and no tool runs.
+    _counted(docker, resolve=True)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.reasons == [f"{run.MEM_LOST}; no address is taken from the name lookup"]
+    assert result.failure_class == failure.INFRA_TRANSIENT
+    assert "resolved_address" not in result.call
+    # Only the lookup's container ran; no tool started.
+    (lookup,) = [c for c in docker.calls if dockerargv.sub(c) == "run"]
+    assert lookup[lookup.index("--name") + 1].endswith("-resolve")
+
+
+@needs_opa
+def test_a_name_lookup_whose_parent_count_cannot_be_read_gives_no_address(verified, home, docker):
+    # OOM-FC on the lookup path (the unknown case): the list scan exits 0 and prints the lab address with Docker
+    # recording no kill, but the lookup's own parent cgroup count cannot be read (a hostile after read), so the verdict
+    # is unknown, no address is taken (fail closed), and no tool runs. The sealed reason names the count's own why.
+    _hostile_count(docker, b"not a grammar\n", resolve=True)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.reasons == [f"{run.MEM_NO_COUNT}; no address is taken from the name lookup (the call's cgroup could not be read after the tool ran)"]
+    assert result.failure_class == failure.INFRA_TRANSIENT
+    assert "resolved_address" not in result.call
+    # Only the lookup's container ran; no tool started.
+    (lookup,) = [c for c in docker.calls if dockerargv.sub(c) == "run"]
+    assert lookup[lookup.index("--name") + 1].endswith("-resolve")
+
+
+def test_a_resolve_not_tied_to_a_call_takes_its_address_with_no_holder_to_watch():
+    # run.resolve with no call_id and attempt (a lookup a test or a setup step makes, not a call) runs no holder, since
+    # container._run gates the holder on both; its record then carries counted None with no count_why. The memory
+    # verdict is read only for a holder-path lookup, the same condition the holder runs on, so this one takes its
+    # address as it did before OOM-FC rather than being refused for a verdict it never had. A real call's lookup always
+    # names both (run._execute), so the verdict is always read there; this is the lead the lab's guard tests tripped on.
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box)
+    assert address == "172.18.0.2"
+    # No holder watched it (the fake gates it on call_id and attempt, as container._run does), so its count stayed None
+    # with no why; before the fix that unknown verdict refused the lookup.
+    (lookup,) = box.resolves
+    assert lookup.holder_box is None and lookup.counted is None and lookup.count_why is None
+
+
+def test_a_resolve_not_tied_to_a_call_gives_no_address_when_the_daemon_killed_its_lookup():
+    # A killed verdict rests on the daemon's own OOMKilled flag, which no holder is needed for, so a lookup the daemon
+    # recorded a kill in takes no address whether or not one watched it (row 27 change 1): this holder-less resolve's
+    # Docker record names a kill, and the verdict is killed (memory_verdict reads docker True with the count None).
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    box.memory = lambda run, code: container.MemoryRecord(True)
+    with pytest.raises(run.RunError, match=r"no address is taken from the name lookup$"):
+        run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box)
+    # No holder ran for it (neither call_id nor attempt), so the daemon's own flag alone refused it.
+    assert all(r.holder_box is None for r in box.resolves)
+
+
+def test_a_holder_less_resolve_whose_memory_record_cannot_be_read_gives_no_address_on_a_clean_exit():
+    # A holder-less lookup that exited 0 with an inspect Knight could not read has an unknown verdict that
+    # rests on the daemon's own kill flag being unreadable, which needs no holder; it is refused as before.
+    # Before the fix the holder-less gate skipped the unknown verdict and took an address from an unread record.
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    box.memory = lambda run, code: container.MemoryRecord(None)  # oom_killed unreadable, no count (no holder)
+    with pytest.raises(run.RunError, match=r"no address is taken from the name lookup"):
+        run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box)
+    assert all(r.holder_box is None for r in box.resolves)
+
+
+def test_a_holder_less_resolve_whose_backend_gave_no_memory_record_gives_no_address_on_a_clean_exit():
+    # A holder-less lookup that exited 0 while the
+    # backend handed back no memory record at all (`memory is None`) is refused in Knight's own words, as one whose
+    # kill flag could not be read is. Without that clause the next one reads `memory.oom_killed` on None and the lookup
+    # dies of an AttributeError instead: still no address, but a crash, not the refusal with its sealed reason.
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    box.memory = lambda run, code: None  # the backend gave no record
+    with pytest.raises(run.RunError, match=r"no address is taken from the name lookup \(the backend gave no record\)$"):
+        run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box)
+    assert all(r.holder_box is None for r in box.resolves)
+
+
+@pytest.mark.parametrize(("call_id", "attempt"), [("a" * 32, None), (None, 1)], ids=["call-id-alone", "attempt-alone"])
+def test_a_half_named_resolve_that_got_past_the_spec_check_is_still_refused_by_the_memory_gate(monkeypatch, call_id, attempt):
+    # The unknown verdict's gate reads a lookup as tied to a call when it names its call_id or its attempt, either one.
+    # The spec check refuses a half-named lookup first (the test below), so the gate is defense only, and nothing pinned
+    # that it holds alone:
+    # with `and` there, a half-named lookup that got past the spec check, ran no holder, and so has a clean flag with no
+    # count, took its address from a run whose memory verdict is unknown. Here the spec check is stood down, and the
+    # gate itself refuses.
+    monkeypatch.setattr(container, "check_isolation", lambda *args, **kwargs: None)
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    box.memory = lambda run, code: container.MemoryRecord(False)  # flag read clean; no holder ran, so no count
+    with pytest.raises(run.RunError, match=rf"^{re.escape(run.MEM_NO_COUNT)}; no address is taken from the name lookup$"):
+        run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box, call_id=call_id, attempt=attempt)
+    assert all(r.holder_box is None for r in box.resolves)
+
+
+def test_a_holder_less_resolve_that_read_a_clean_flag_with_no_count_still_takes_its_address():
+    # The other side: a holder-less lookup that read the daemon's flag clean (no kill) but had no count
+    # (MEM_NO_COUNT) is not the unreadable case; it takes its address as before OOM-FC, so the fix does not over-refuse.
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    box.memory = lambda run, code: container.MemoryRecord(False)  # flag read clean, no holder so no count
+    assert run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box) == "172.18.0.2"
+    assert all(r.holder_box is None for r in box.resolves)
+
+
+@pytest.mark.parametrize(("call_id", "attempt", "match"), [
+    # A half-named spec (one of call_id and attempt) is a caller error container.check_isolation refuses before the
+    # lookup's container runs, so it never reaches the memory verdict: a call_id with no attempt fails the attempt check,
+    ("a" * 32, None, r"attempt None is not a whole number from 1"),
+    # and an attempt with no call_id fails the check that an attempt belongs to a call. Either way no holder, no address.
+    (None, 1, r"an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id"),
+], ids=["call-id-alone", "attempt-alone"])
+def test_a_resolve_that_names_one_of_call_id_and_attempt_is_refused_before_the_memory_verdict(call_id, attempt, match):
+    # The unknown verdict's gate (call_id or attempt set) is never reached by a half-named call: the spec check above
+    # refuses it first, so a lookup that names one without the other takes no address whatever the gate reads (with
+    # the finding that the gate is defense only, not the thing that refuses a half-named call).
+    box = fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"})
+    with pytest.raises(run.RunError, match=match):
+        run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "r1", "lab-001", backend=box, call_id=call_id, attempt=attempt)
+    assert all(r.holder_box is None for r in box.resolves)
+
+
 # A start that failed after the create (a guard's network that went away, a runtime error): the daemon keeps the
 # container with a State of its own, whose exit code is never the 125 docker run gave.
 START_FAILED = json.dumps(
-    {**json.loads(dockerinfo.state(128)), "Error": "cannot join network of a non running container", "StartedAt": "0001-01-01T00:00:00Z"},
+    {"state": {**json.loads(dockerinfo.state(128))["state"], "Error": "cannot join network of a non running container", "StartedAt": "0001-01-01T00:00:00Z"}, "runtime": "runc"},
     separators=(",", ":"),
 ).encode()
 
@@ -12248,7 +13934,7 @@ def test_docker_runs_own_failure_keeps_its_reason_and_stderr_when_its_record_can
     body = sealed.body(result.record)
     assert body["stderr_sha256"] == hashlib.sha256(docker.stderr).hexdigest()
     # Why the record could not be read stays beside it, in the sealed record.
-    assert body["detail"] == [f"cannot read whether the memory limit killed a process: {why}"]
+    assert body["detail"] == [why]
     assert "members" not in body and result.assets is None
 
 
@@ -12274,15 +13960,15 @@ def test_docker_runs_own_exit_never_ends_a_call_done_whatever_its_record_says(ve
     assert result.status == "failed" and result.exit_code == code
     body = sealed.body(result.record)
     if record == "kill":
-        # A recorded kill is the tool's exit, as case C's is.
-        assert result.reasons == [f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"]
+        # A recorded kill the parent did not count is a disagreement, still the tool's exit, as case C's is.
+        assert result.reasons == [run.MEM_DISAGREE]
         assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
     else:
         # The one place an unread record does not change the reason: a clean record and an unreadable one give the
         # same reason and class, Docker's, and only the sealed record's detail says the record could not be read.
         assert result.reasons == [f"tool exited with {code}"]
         assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
-        assert body.get("detail") == (["cannot read whether the memory limit killed a process: docker inspect exited with 1"] if record == "unreadable" else None)
+        assert body.get("detail") == (["docker inspect exited with 1"] if record == "unreadable" else None)
     # Nothing it wrote is a finding or a fact, no member took its keyed name, and its call entry reads failed.
     assert result.assets is None and "members" not in body
     assert body["stderr_sha256"] == hashlib.sha256(docker.stderr).hexdigest()
@@ -12369,3 +14055,2284 @@ def test_a_call_the_gate_refuses_after_its_profile_loaded_carries_the_same_atlas
     record, entry = _record_and_entry(result)
     assert record["atlas_ids"] == entry["atlas_ids"] == list(ATLAS_IDS)
     assert record["attack_ids"] == entry["attack_ids"] == ["T1046", "T1595.001"]
+
+
+# --- The foreign server of the mcp-fuzz audience profile ------------------------------
+# The audience profile names another in-scope MCP server by id; the harness takes that id from the signed scope's
+# mcp_servers and refuses the call's own entry, an id no entry has and an id two entries share, before anything starts.
+# These tests read the shipped profile file, which arrived in M5-key-route K3; before it they read a stand-in built
+# from the authorization profile. Each failed before 5.4: profile.py had no mcp_server_ref input type, so the
+# stand-in's input was refused, and run.py had no resolver or its fixed words.
+FOREIGN = dict(MCP_SERVER, id="reports", target="reports.lab.test", port=8443, path="/reports/mcp")
+AUDIENCE = dict(INSPECT, tool="mcp-fuzz", profile="audience", inputs={"run": "authorization", "port": 8080, "foreign_server": "reports"})
+
+
+@pytest.fixture
+def audience_profile(monkeypatch):
+    """The shipped mcp-fuzz audience profile as a dict a test may change. While the dict is the file's own, a read for
+    catalog profile audience is the real read, with the file's own bytes; once a test changes it, the read gives the
+    changed dict."""
+    real = profile.read
+    shipped, relpath, _ = real("mcp", "mcp-fuzz", None, "audience")
+    assert relpath == "profiles/mcp/mcp-fuzz.audience.yaml"
+    data = copy.deepcopy(shipped.data)
+    original = copy.deepcopy(data)
+
+    def read(lane, tool, root=None, catalog_profile=None):
+        if (lane, tool, catalog_profile) == ("mcp", "mcp-fuzz", "audience") and data != original:
+            return profile.Profile(copy.deepcopy(data)), relpath, yaml.safe_dump(data).encode()
+        return real(lane, tool, root, catalog_profile)
+
+    monkeypatch.setattr(profile, "read", read)
+    return data
+
+
+def test_a_foreign_server_id_resolves_from_the_signed_scope_and_a_callers_value_is_discarded(verified, home, docker, audience_profile):
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, FOREIGN])
+    result = run.execute(copy.deepcopy(AUDIENCE), signed, verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    # The call's own server is the one for its target and port; the foreign one is named by id alone, and the client
+    # never connects to it, so nothing of its entry but the id reaches the command line.
+    assert result.call["mcp_server"] == "ledgerline" and result.call["inputs"]["foreign_server"] == "reports"
+    assert result.argv[-4:] == ["--run", "authorization", "--foreign-server", "reports"]
+    for value in ("reports.lab.test", "8443", "/reports/mcp"):
+        assert not any(value in arg for arg in result.argv), value
+    # The input names the id in full: another spelling, or text around it, is not an id the scope lists.
+    for given in ("Reports", "reports.", "report"):
+        other = run.execute(dict(AUDIENCE, inputs=dict(AUDIENCE["inputs"], foreign_server=given)), signed, verified[2], dry_run=True)
+        assert other.status == "refused" and other.reasons == [run.FOREIGN_NONE], given
+    # A caller's field naming the foreign server's entry, its target or its path is discarded: the argv holds the
+    # scope's id, and the hash is the one the plain call gives.
+    forged = run.execute({**copy.deepcopy(AUDIENCE), "mcp_server": "reports", "foreign_server": "elsewhere",
+                          "mcp": {"foreign_server": "elsewhere", "path": "/admin"}}, signed, verified[2], dry_run=True)
+    assert forged.status == "dry_run" and forged.argv == result.argv and forged.call["args_sha256"] == result.call["args_sha256"]
+    assert forged.call["mcp_server"] == "ledgerline"
+    # A profile with no such input is untouched by the resolver, whatever the scope lists.
+    plain = run.execute(dict(INSPECT), signed, verified[2], dry_run=True)
+    assert plain.status == "dry_run" and plain.call["inputs"] == {"port": 8080}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_call_own_entry_zero_several_or_an_unlisted_id_is_refused_before_anything_starts_in_fixed_words(
+        verified, home, docker, audience_profile, monkeypatch, dry_run):
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a call whose foreign server the harness cannot name")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    cases = [
+        # The call's own entry: a token made for it shows nothing of the audience.
+        ([MCP_SERVER, FOREIGN], "ledgerline", run.FOREIGN_OWN),
+        # The own entry alone, so no entry has the id the call names.
+        ([MCP_SERVER], "reports", run.FOREIGN_NONE),
+        # An id no entry has.
+        ([MCP_SERVER, FOREIGN], "billing", run.FOREIGN_NONE),
+        # Two entries with the one id.
+        ([MCP_SERVER, FOREIGN, dict(FOREIGN, target="reports-2.lab.test")], "reports", run.FOREIGN_SEVERAL),
+        # An entry the harness cannot read.
+        ([MCP_SERVER, "reports"], "reports", run.FOREIGN_NONE),
+    ]
+    for entries, given, words in cases:
+        call = dict(AUDIENCE, inputs=dict(AUDIENCE["inputs"], foreign_server=given))
+        result = run.execute(call, dict(verified[0], mcp_servers=entries), verified[2], dry_run=dry_run)
+        assert result.status == "refused" and result.reasons == [words], (entries, given, result.reasons)
+        assert result.failure_class == failure.POLICY and result.argv == []
+    # A scope with no mcp_servers at all.
+    result = run.execute(dict(AUDIENCE), verified[0], verified[2], dry_run=dry_run)
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    # Nothing reached Docker: no name lookup, no tool run.
+    assert docker.calls == [] and docker.argvs == []
+    # Fixed words: no refusal names an id, a target, a port or a path.
+    for words in (run.FOREIGN_OWN, run.FOREIGN_NONE, run.FOREIGN_SEVERAL):
+        for value in ("ledgerline", "reports", "billing", "lab.test", "8080", "8443", "/mcp", "{"):
+            assert value not in words, (words, value)
+    assert len({run.FOREIGN_OWN, run.FOREIGN_NONE, run.FOREIGN_SEVERAL}) == 3
+
+
+def test_a_call_with_no_server_input_and_no_inputs_key_keeps_its_call_document_as_given(verified, home, docker):
+    # With no mcp_server_ref input, foreign_servers hands back the inputs it was given, so the caller leaves
+    # call["inputs"] alone. knight run --call
+    # loads a call with no schema check, so a call that names no inputs key reaches run.execute as written, and its
+    # call document, which the record keeps and knight approve signs, must not gain one. Deleting the early return
+    # (run.py, foreign_servers) handed back a copy, which the caller took as resolved and wrote back as "inputs": {}.
+    given = {k: v for k, v in SCAN.items() if k != "inputs"}
+    result = run.execute(dict(given), verified[0], verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert "inputs" not in result.call, result.call
+
+
+def test_changing_the_foreign_server_changes_the_args_hash(verified, home, docker, audience_profile):
+    billing = dict(FOREIGN, id="billing", target="billing.lab.test")
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER, FOREIGN, billing])
+    first = run.execute(copy.deepcopy(AUDIENCE), signed, verified[2], dry_run=True)
+    second = run.execute(dict(AUDIENCE, inputs=dict(AUDIENCE["inputs"], foreign_server="billing")), signed, verified[2], dry_run=True)
+    assert first.status == second.status == "dry_run", (first.reasons, second.reasons)
+    assert first.call["args_sha256"] == profile.args_sha256(first.argv)
+    assert second.call["args_sha256"] == profile.args_sha256(second.argv)
+    assert first.call["args_sha256"] != second.call["args_sha256"]
+    # An approval's hash for one foreign server never covers the other.
+    held = dict(AUDIENCE, inputs=dict(AUDIENCE["inputs"], foreign_server="billing"), args_sha256=first.call["args_sha256"])
+    with pytest.raises(run.RunError, match="call args_sha256 does not match the profile's arguments for these inputs"):
+        run.execute(held, signed, verified[2], dry_run=True)
+    # The foreign server's own entry is outside the hash: moving its path or port leaves the hash as it was.
+    moved = dict(verified[0], mcp_servers=[MCP_SERVER, dict(FOREIGN, path="/elsewhere", port=9443), billing])
+    again = run.execute(copy.deepcopy(AUDIENCE), moved, verified[2], dry_run=True)
+    assert again.status == "dry_run" and again.call["args_sha256"] == first.call["args_sha256"]
+
+
+# --- M5 PR6 6.1: mcp-call runs only under a signed approval for the exact call ------------------------------------
+# Both tests failed before 6.1: mcp-call was proposed with no profile file, so every call was refused before the gate
+# with the profile missing, and no dry run gave an args hash to sign.
+CALL = dict(INSPECT, run_id="c1", tool="mcp-call", profile="call", inputs={"port": 8080, "tool": "list_invoices", "page": 1, "page_size": 50})
+CALL_NEEDS_APPROVAL = "\"mcp-call\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+
+
+def test_knight_run_runs_an_mcp_call_under_a_signed_approval_and_refuses_it_without_one(verified, home, monkeypatch):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    data = (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+    fake.answers["mcp-call.call"] = lambda r: data
+    signed_scope = dict(verified[0], mcp_servers=[MCP_SERVER])
+    # With no approval the gate refuses it, naming the class, and nothing starts.
+    bare = run.execute(copy.deepcopy(CALL), signed_scope, verified[2])
+    assert bare.status == "refused" and CALL_NEEDS_APPROVAL in bare.reasons, bare.reasons
+    assert fake.tools == []
+    # The dry run names the server the harness matched and the hashes an approval binds.
+    dry = run.execute(copy.deepcopy(CALL), signed_scope, verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    assert dry.call["mcp_server"] == "ledgerline" and dry.call["egress_port"] == 8080
+    assert dry.call["args_sha256"] == profile.args_sha256(dry.argv)
+    assert dry.argv[dry.argv.index("--tool") + 1:] == ["list_invoices", "--page", "1", "--page-size", "50"]
+    signed = approval.sign(dry.call, "operator-1", verified[1])
+    result = run.execute(copy.deepcopy(CALL), signed_scope, verified[2], approval_doc=signed)
+    assert result.status == "done", (result.reasons, result.detail)
+    (tool_run,) = fake.tools
+    argv = tool_run.argv
+    assert argv[argv.index("--host") + 1] == "172.18.0.2" and argv[argv.index("--port") + 1] == "8080"
+    assert argv[argv.index("--path") + 1] == "/mcp" and argv[argv.index("--scheme") + 1] == "http"
+    assert tool_run.prof.data["id"] == "mcp-call.call" and tool_run.image == "knight-mcp-call:fake"
+    assert [r["target"] for r in result.tool_calls] == ["juice-shop.lab.test"]
+    assert sealed.body(result.record)["tool_calls"] == result.tool_calls
+    # The approval covers that one call once.
+    again = run.execute(copy.deepcopy(CALL), signed_scope, verified[2], approval_doc=signed)
+    assert again.status == "refused" and "already used" in again.reasons[0]
+    assert len(fake.tools) == 1
+
+
+def test_a_changed_page_or_page_size_changes_the_args_hash_so_an_approval_for_one_never_covers_another(verified, home, docker):
+    signed_scope = dict(verified[0], mcp_servers=[MCP_SERVER])
+    calls = {
+        "first": dict(CALL, inputs={"port": 8080, "tool": "list_invoices", "page": 1, "page_size": 50}),
+        "second": dict(CALL, inputs={"port": 8080, "tool": "list_invoices", "page": 2, "page_size": 50}),
+        "small": dict(CALL, inputs={"port": 8080, "tool": "list_invoices", "page": 1, "page_size": 10}),
+        "defaults": dict(CALL, inputs={"port": 8080}),
+    }
+    hashes = {}
+    for name, call in calls.items():
+        dry = run.execute(copy.deepcopy(call), signed_scope, verified[2], dry_run=True)
+        assert dry.status == "dry_run", (name, dry.reasons)
+        assert dry.call["args_sha256"] == profile.args_sha256(dry.argv)
+        hashes[name] = dry.call["args_sha256"]
+    # Page 1 of 50 is the profile's default, so naming it or not is one call.
+    assert hashes["first"] == hashes["defaults"]
+    assert len({hashes["first"], hashes["second"], hashes["small"]}) == 3
+    assert "args_sha256" in approval.BOUND
+    for signed_for, called in (("first", "second"), ("second", "first"), ("first", "small"), ("small", "first")):
+        dry = run.execute(copy.deepcopy(calls[signed_for]), signed_scope, verified[2], dry_run=True)
+        signed = approval.sign(dry.call, "operator-1", verified[1])
+        result = run.execute(copy.deepcopy(calls[called]), signed_scope, verified[2], approval_doc=signed)
+        assert result.status == "refused" and result.reasons == [
+            f"approval args_sha256 {signed['args_sha256']!r} does not match the call's {hashes[called]!r}"], result.reasons
+    # A value outside the profile's range or set is refused before any hash is taken.
+    for inputs in ({"port": 8080, "page": 0}, {"port": 8080, "page_size": 51}, {"port": 8080, "tool": "export_report"}):
+        refused = run.execute(dict(CALL, inputs=inputs), signed_scope, verified[2], dry_run=True)
+        assert refused.status == "refused", inputs
+    assert docker.calls == [] and docker.guard_events == [] and _claims() == []
+
+
+def _mcp_call_client() -> ModuleType:
+    """mcp-call/mcp_call.py, loaded as tests/test_mcp_call_tool.py loads it, with no __pycache__ in the build folder."""
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("mcp_call_for_run", ROOT / "mcp-call" / "mcp_call.py")
+        assert spec is not None and spec.loader is not None
+        client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client)
+        return client
+    finally:
+        sys.dont_write_bytecode = before
+
+
+@pytest.mark.parametrize(("family", "address"), [(4, "172.18.0.2"), (6, "fd00:db8::5")])
+def test_the_dry_runs_filled_argv_is_one_the_call_client_reads_as_the_calls_own_values(verified, home, monkeypatch, family, address):
+    # The profile's argv and the client's flags were each tested alone. The argv a dry run fills, with
+    # an IPv4 and an IPv6 resolved address, must be one the client takes, and its Target must hold the call's inputs,
+    # the address the gate approved, the scope's port, path and scheme for the server, and the scope's rate. A dry run
+    # resolves nothing, so its argv holds every slot but {resolved_ip}, which the run fills with the address it
+    # resolved; the approved run below shows the tool got that argv. The profile names no family 6 arguments, so the
+    # approved run of the IPv6 call is refused as untested and the client never sees that address today.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": address}, rootless=True,
+                                                                    subnets=["172.18.0.0/16", "fd00:db8::/64"]))
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+    signed_scope = dict(verified[0], mcp_servers=[MCP_SERVER], address_families=[4, 6],
+                        limits={"requests_per_second_per_target": 37})
+    inputs = {"port": 8080, "tool": "list_invoices", "page": 7, "page_size": 20}
+    call = dict(CALL, inputs=inputs, address_family=family)
+    dry = run.execute(copy.deepcopy(call), signed_scope, verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    assert dry.argv[0] == "mcp-call" and [a for a in dry.argv if "{" in a] == ["{resolved_ip}"]
+    filled = [address if a == "{resolved_ip}" else a for a in dry.argv]
+    done = run.execute(copy.deepcopy(call), signed_scope, verified[2], approval_doc=approval.sign(dry.call, "operator-1", verified[1]))
+    if family == 4:
+        assert done.status == "done", (done.reasons, done.detail)
+        assert [t.argv for t in fake.tools] == [filled]
+    else:
+        assert done.status == "refused" and done.reasons == [
+            "the mcp/mcp-call/call profile names no family 6 arguments (family_args), so a family 6 call to it is recorded untested"]
+        assert fake.tools == []
+    target = _mcp_call_client().arguments(filled[1:])
+    assert target.address == address and target.port == inputs["port"] == MCP_SERVER["port"]
+    assert (target.path, target.scheme) == (MCP_SERVER["path"], MCP_SERVER["scheme"])
+    assert target.rate == 37
+    assert (target.tool, target.page, target.page_size) == (inputs["tool"], inputs["page"], inputs["page_size"])
+
+
+# --- M5 key route K2: a token call is handed its sealed token once -----------------
+# A profile of toolkey.PROFILES that names credential_delivery: stdin takes one token: the sealed slot of its tool and
+# of the server its mcp_server_ref input names. The harness opens it after the gate and the argument vector, spends it
+# at the call's commit, hands it to box.run, scans the tool's output for it before any evidence is kept, and zeroes both
+# copies it holds. These tests read the shipped audience profile file and the shipped two-row token table, on the
+# stand-in backend; before K3 they read a stand-in built from the authorization profile. Each failed before K2: run.py handed box.run no credential, so
+# container.check_delivery refused every stdin call as the harness's, and a tool that printed its token would have put
+# it in evidence.
+TOKEN_RUN = b"knightruntokenmarker5c2d8e1f4a9b"  # gitleaks:allow
+TOKEN_NEXT = b"knightruntokenmarker0b7e3a6c9d21"  # gitleaks:allow
+BILLING = dict(FOREIGN, id="billing", target="billing.lab.test")
+REPORTS_SLOT = "mcp-fuzz--reports"
+# A line of the stand-in tool's output that no record, reason or report may quote.
+QUOTED = b"knightquotedmarker"
+
+
+def _frame(key):
+    """The one frame broker.write_frame writes: the key's length in four bytes, big end first, then the key."""
+    return struct.pack(">I", len(key)) + key
+
+
+def _fuzz_reply():
+    return (MCP_FUZZ_FIXTURES / "fuzz-authorization.jsonl").read_bytes()
+
+
+def _audience_reply():
+    return (MCP_FUZZ_FIXTURES / "fuzz-audience.jsonl").read_bytes()
+
+
+@pytest.fixture
+def token_profile(audience_profile):
+    """The shipped audience profile, which takes its token on its standard input, under the shipped token table."""
+    assert audience_profile["credential_delivery"] == "stdin" and audience_profile["reads_key_once"] is True
+    return audience_profile
+
+
+# The token tests read the shipped file through the real read, with its own bytes,
+# under the shipped table of two rows. Failed before: the fixture served a stand-in's dumped bytes under a table of the
+# audience row alone.
+def test_the_token_tests_read_the_shipped_audience_file_under_the_two_row_table(token_profile):
+    read, relpath, raw = profile.read("mcp", "mcp-fuzz", None, "audience")
+    assert relpath == "profiles/mcp/mcp-fuzz.audience.yaml"
+    assert raw == (ROOT / relpath).read_bytes() and read.data == token_profile
+    assert set(toolkey.PROFILES) == {toolkey.Row("mcp", "mcp-fuzz", "audience"), toolkey.Row("mcp", "mcp-call", "call_token")}
+
+
+@pytest.fixture
+def token_world(tmp_path, home, token_profile, monkeypatch):
+    """A signed scope listing three MCP servers, the reports slot holding TOKEN_RUN, the gate allowing, the stand-in
+    backend answering, and spies on what the harness opens and stores: a SimpleNamespace."""
+    path = tmp_path / "token.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["mcp_servers"] = [MCP_SERVER, FOREIGN, BILLING]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "token.key", tmp_path / "token.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    signed = scope.verify(path, public)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-fuzz.audience"] = lambda r: _audience_reply()
+    key_id = toolkey.add("lab-001", "mcp-fuzz", "reports", bytearray(TOKEN_RUN), signed)
+    world = SimpleNamespace(fake=fake, signed=signed, public=public, path=path, key_id=key_id, opened=[], stored=[], watches=[])
+    real_open, real_store = toolkey.open_for_call, run.store_evidence
+
+    def opened(*args, **kwargs):
+        got = real_open(*args, **kwargs)
+        world.opened.append(got)
+        return got
+
+    def stored(engagement, data):
+        world.stored.append(bytes(data))
+        return real_store(engagement, data)
+
+    monkeypatch.setattr(toolkey, "open_for_call", opened)
+    monkeypatch.setattr(run, "store_evidence", stored)
+    world.call = lambda **given: dict(copy.deepcopy(AUDIENCE), inputs=dict(AUDIENCE["inputs"], **given))
+    return world
+
+
+def _spy_watches(monkeypatch, world):
+    """Keep each watch copy run.token_watch makes, so a test can see it zeroed."""
+    real = run.token_watch
+
+    def watch(token):
+        got = real(token)
+        world.watches.append(got)
+        return got
+
+    monkeypatch.setattr(run, "token_watch", watch)
+
+
+def _tools(fake):
+    """The stand-in backend's runs that are the call's tool, never a name lookup."""
+    return [r for r in fake.runs if not r.resolving]
+
+
+def _started(fake):
+    return [r for r in _tools(fake) if r.tool_box is not None]
+
+
+def _slot_entries():
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == "tool_key"]
+
+
+def _zeroed(buffer):
+    return len(buffer) > 0 and bytes(buffer) == bytes(len(buffer))
+
+
+def _token_places(world, result, tmp_path, token=TOKEN_RUN):
+    """Every place the harness could have put `token`: argv, the docker command and its environment, labels, the
+    isolation spec, any file of the test's own, the run record, the chain, the event log and the evidence. Empty when
+    the token is in none."""
+    found = []
+    for r in world.fake.runs:
+        if any(token.decode() in arg for arg in r.argv):
+            found.append("argv")
+        if token.decode() in repr(r.isolation):
+            found.append("isolation")
+        # The docker command Docker.run builds for this run (container.container_argv, as it calls it), and the
+        # environment it runs that command with (Daemon.env): the tool's container is started from these two alone.
+        # The docker binary is named by its word alone, as no docker is on PATH here.
+        guarded = r.isolation.mode != container.NONE
+        with unittest.mock.patch.object(daemons, "docker", lambda: "docker"):
+            docker = container.container_argv(
+                r.prof, r.argv, f"container:{r.name}-guard" if guarded else container.NONE, r.name, r.isolation.run_id, r.isolation.engagement,
+                r.isolation.lane, r.image, daemon=world.fake.daemon, call_id=r.isolation.call_id, attempt=r.isolation.attempt,
+                deadline=r.isolation.deadline, wrapped=container.wrapped(r.prof, r.isolation), stdin=r.key_stdin is not None,
+            )
+        if any(token.decode() in arg for arg in docker):
+            found.append("docker argv")
+        if any(token.decode() in k or token.decode() in v for k, v in world.fake.daemon.env().items()):
+            found.append("environment")
+    # The test process's own environment too, which the docker command's is drawn from.
+    if any(token.decode() in v for v in os.environ.values()):
+        found.append("environment")
+    for f in sorted(p for p in tmp_path.rglob("*") if p.is_file()):
+        if token in f.read_bytes():
+            found.append(f"file {f.relative_to(tmp_path)}")
+    if result.record is not None and token.decode() in sealed.text(result.record):
+        found.append("record")
+    if token.decode() in json.dumps(audit.read("lab-001")):
+        found.append("chain")
+    events = Path(os.environ["KNIGHT_HOME"]) / "events"
+    if events.exists() and any(token in e.read_bytes() for e in events.rglob("*") if e.is_file()):
+        found.append("event log")
+    if any(token in data for data in world.stored):
+        found.append("evidence")
+    for digest in (result.evidence_sha256,):
+        if digest and token in sealed.evidence_bytes("lab-001", digest):
+            found.append("evidence")
+    if any(token.decode() in reason for reason in result.reasons + list(result.detail or [])):
+        found.append("reason")
+    return found
+
+
+def test_a_stdin_credential_is_handed_only_to_a_profile_in_the_table(token_world):
+    world = token_world
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    (ran,) = _tools(world.fake)
+    # The tool read one frame of the slot's token, and the credential the harness opened is zeroed.
+    assert ran.key_stdin == _frame(TOKEN_RUN)
+    (opened,) = world.opened
+    assert opened.key_id == world.key_id and _zeroed(opened.key)
+    # A profile that names no stdin delivery opens no slot and is handed no credential.
+    world.fake.answers["mcp-fuzz.authorization"] = lambda r: _fuzz_reply()
+    plain = run.execute(dict(AUDIENCE, profile="authorization", inputs={"run": "authorization", "port": 8080}), world.signed, world.public)
+    assert plain.status == "done", (plain.reasons, plain.detail)
+    assert _tools(world.fake)[-1].key_stdin is None and len(world.opened) == 1
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("table", [(), (toolkey.Row("mcp", "mcp-call", "call_token"),)], ids=["empty", "another-row"])
+def test_a_profile_outside_the_table_that_names_stdin_delivery_is_refused_before_anything_starts(token_world, monkeypatch, dry_run, table):
+    world = token_world
+
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a stdin profile outside the token table")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    monkeypatch.setattr(toolkey, "PROFILES", table)
+    result = run.execute(world.call(), world.signed, world.public, dry_run=dry_run)
+    assert result.status == "refused" and result.reasons == [run.STDIN_OUTSIDE_TABLE], result.reasons
+    assert result.failure_class == failure.POLICY and result.argv == []
+    # Nothing started and nothing opened, and the slot keeps its token.
+    assert world.fake.runs == [] and world.fake.boxes == [] and world.opened == []
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    assert (result.record is None) == dry_run
+    # Fixed words: nothing of the profile, the slot or a server.
+    for value in ("audience", "mcp-fuzz", "reports", "ledgerline", "{"):
+        assert value not in run.STDIN_OUTSIDE_TABLE, value
+
+
+def test_a_call_with_no_key_a_stale_key_or_a_key_the_chain_does_not_name_is_refused_in_fixed_words_before_the_tool_starts(token_world, monkeypatch):
+    world = token_world
+    clock = credential._now
+    now = clock()
+    # Stale: the run's clock is past the age cap from the chain entry that added the token.
+    monkeypatch.setattr(credential, "_now", lambda: now + timedelta(seconds=toolkey.MAX_AGE_SECONDS + 1))
+    stale = run.execute(world.call(), world.signed, world.public)
+    monkeypatch.setattr(credential, "_now", clock)
+    assert stale.status == "refused" and stale.failure_class == failure.POLICY, stale.reasons
+    (why,) = stale.reasons
+    assert f"key {world.key_id} of slot {REPORTS_SLOT} in engagement lab-001 was added" in why and f"at most {toolkey.MAX_AGE_SECONDS} seconds" in why
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    # No key: the slot was removed.
+    toolkey.remove("lab-001", "mcp-fuzz", "reports", world.signed)
+    missing = run.execute(world.call(), world.signed, world.public)
+    assert missing.status == "refused" and missing.failure_class == failure.POLICY
+    assert missing.reasons == [f"engagement lab-001 keeps no token in slot {REPORTS_SLOT}; add one with knight mcp key add"]
+    # A key file no chain entry names.
+    filed = records.write_tool_key("lab-001", REPORTS_SLOT, bytearray(TOKEN_NEXT))
+    unnamed = run.execute(world.call(), world.signed, world.public)
+    assert unnamed.status == "refused" and unnamed.failure_class == failure.POLICY
+    assert unnamed.reasons == [f"engagement lab-001 slot {REPORTS_SLOT} holds key file {filed}, and no tool_key entry in the audit chain names it, so it is never used"]
+    # No tool started for any of the three, no key was opened, and no reason or record holds a byte of a token.
+    assert _started(world.fake) == [] and world.opened == []
+    for result in (stale, missing, unnamed):
+        assert result.record is not None
+        for token in (TOKEN_RUN, TOKEN_NEXT):
+            assert token.decode() not in json.dumps(result.reasons) and token.decode() not in sealed.text(result.record)
+
+
+def test_a_call_refused_before_its_commit_spends_no_token_and_a_dry_run_opens_no_key(token_world, monkeypatch):
+    world = token_world
+    # A dry run opens no key and starts nothing.
+    dry = run.execute(world.call(), world.signed, world.public, dry_run=True)
+    assert dry.status == "dry_run" and world.opened == [] and world.fake.runs == []
+    # The gate's refusal comes before any key is opened.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(False, ["refused by the stand-in gate"]))
+    gated = run.execute(world.call(), world.signed, world.public)
+    assert gated.status == "refused" and world.opened == []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    # A lane stop once the guard is up, before the commit: the key was opened, and is zeroed, and nothing is spent.
+    up = []
+    # The name lookup starts a guard of its own first; the stop waits for the tool's.
+    world.fake.on_guard_start = lambda r: None if r.resolving else up.append(r)
+    stopped = run.execute(world.call(), world.signed, world.public, lane_stopped=lambda: "the lane was stopped" if up else None)
+    assert stopped.status == "refused" and stopped.reasons == ["the lane was stopped"], stopped.reasons
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    (opened,) = world.opened
+    assert _zeroed(opened.key) and _started(world.fake) == []
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    # The slot it left is the one the next call spends.
+    world.fake.on_guard_start = None
+    after = run.execute(world.call(), world.signed, world.public)
+    assert after.status == "done", (after.reasons, after.detail)
+    assert _started(world.fake)[-1].key_stdin == _frame(TOKEN_RUN)
+
+
+def test_a_token_is_spent_at_the_commit_and_a_second_call_on_the_same_slot_is_refused(token_world):
+    world = token_world
+    first = run.execute(world.call(), world.signed, world.public)
+    assert first.status == "done", (first.reasons, first.detail)
+    chain = audit.read("lab-001")
+    (start,) = [e for e in chain if e["kind"] == audit.CALL_STARTED]
+    (removed,) = [e for e in chain if e["kind"] == "tool_key" and e["data"]["op"] == "removed"]
+    (entry,) = [e for e in chain if e["kind"] == "call"]
+    # The removed entry and the call's start are one write under the commit's lock, the removed entry first, and the call
+    # entry comes after both: the token was spent at the commit.
+    assert removed["seq"] + 1 == start["seq"] < entry["seq"]
+    assert removed["data"] == {"op": "removed", "source": REPORTS_SLOT, "key_id": world.key_id}
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) is None
+    # A second call on the slot is refused before its tool starts: one token, one call.
+    second = run.execute(world.call(), world.signed, world.public)
+    assert second.status == "refused" and second.failure_class == failure.POLICY
+    assert second.reasons == [f"engagement lab-001 keeps no token in slot {REPORTS_SLOT}; add one with knight mcp key add"]
+    assert len(_started(world.fake)) == 1 and len(world.opened) == 1
+
+
+def _approve_token(world, tmp_path):
+    """A signed approval of the token world's call, signed with the throwaway key that signed its scope."""
+    dry = run.execute(world.call(), world.signed, world.public, dry_run=True)
+    return approval.sign(dry.call, "operator-1", tmp_path / "token.key")
+
+
+def _nonce_spent(nonce):
+    ledger = approval.Ledger(approval.default_ledger())
+    try:
+        return ledger.is_spent(nonce)
+    finally:
+        ledger.close()
+
+
+def _commit_refusals(monkeypatch):
+    """The words each call_started append is refused in: a refusal listed here came from the commit's own check, which
+    audit.append runs under the chain's write lock."""
+    real = audit.append
+    seen: list[str] = []
+
+    def append(engagement, kind, data, check=None, **kwargs):
+        try:
+            return real(engagement, kind, data, check, **kwargs)
+        except audit.AuditError as exc:
+            if kind == audit.CALL_STARTED:
+                seen.append(str(exc))
+            raise
+
+    monkeypatch.setattr(audit, "append", append)
+    return seen
+
+
+# The token was spent after the start entry and the ledger's spend, outside the commit's lock, so a slot
+# that moved between the open and the commit refused the call with its start written and its signed approval spent,
+# and the operator had to sign again. It failed before the fix for each change: the start entry stood, the nonce was
+# spent and no call_started append was refused.
+@pytest.mark.parametrize("change", ["file_gone", "removed", "re_added"])
+def test_a_slot_that_moves_between_the_open_and_the_commit_is_refused_at_the_spend_with_no_start_and_the_approval_not_burned(
+        token_world, tmp_path, monkeypatch, change):
+    world = token_world
+    signed = _approve_token(world, tmp_path)
+    real_open = toolkey.open_for_call
+    added: list[str] = []
+
+    def open_then_move(*args, **kwargs):
+        got = real_open(*args, **kwargs)
+        if change == "file_gone":
+            # The file alone goes, as a crash inside another process's spend would leave the slot.
+            records.remove_tool_key("lab-001", REPORTS_SLOT)
+        elif change == "removed":
+            toolkey.remove("lab-001", "mcp-fuzz", "reports", world.signed)
+        else:
+            added.append(toolkey.add("lab-001", "mcp-fuzz", "reports", bytearray(TOKEN_NEXT), world.signed))
+        return got
+
+    monkeypatch.setattr(toolkey, "open_for_call", open_then_move)
+    refusals = _commit_refusals(monkeypatch)
+    result = run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.reasons, result.failure_class)
+    if change == "re_added":
+        want = f"engagement lab-001 slot {REPORTS_SLOT} holds key {added[0]}, and the call opened key {world.key_id}, so nothing is spent"
+    else:
+        want = f"engagement lab-001 slot {REPORTS_SLOT} keeps no token: it was spent or removed, so this call has none to spend"
+    assert result.reasons == [want]
+    # Refused by the commit's own check, under the chain's lock, so nothing of the commit was written: no start entry,
+    # the signed approval's nonce is not spent, and the tool never started, so no frame was written.
+    assert refusals == [want]
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert not _nonce_spent(signed["nonce"])
+    assert _started(world.fake) == [] and all(r.key_stdin is None for r in world.fake.runs)
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    # The spend removed nothing and wrote no entry: the slot is as the change left it.
+    assert [e["op"] for e in _slot_entries()] == {"file_gone": ["added"], "removed": ["added", "removed"], "re_added": ["added", "added"]}[change]
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == (added[0] if added else None)
+    # The same signed approval runs the call once the slot holds a live token: it was not burned.
+    monkeypatch.setattr(toolkey, "open_for_call", real_open)
+    if not added:
+        toolkey.add("lab-001", "mcp-fuzz", "reports", bytearray(TOKEN_NEXT), world.signed)
+    again = run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    assert again.status == "done", (again.reasons, again.detail)
+    assert _started(world.fake)[-1].key_stdin == _frame(TOKEN_NEXT) and _nonce_spent(signed["nonce"])
+
+
+# The token's spend is the last of the commit check's refusals, after
+# commit.check (a busy address, a halt that landed, an expired approval) and the hold asked under the lock (a pause
+# hand-back), so an ordinary refusal there returns before spend_at_commit is reached and the single-use token is never
+# opened for the spend. The order was unpinned: audit.append is all-or-none (the file is unlinked only by `after`, on a
+# written entry), so a spend moved ahead of those checks is behaviourless on the slot and simply runs on a call that is
+# then refused. Each case asserts spend_at_commit is never called when a pre-spend check refuses, which a spend moved
+# ahead of that check breaks: it fails first on a mutant that lifts the spend above commit.check or above the hold.
+@pytest.mark.parametrize("refusal", ["commit_check", "pause_handback"])
+def test_a_commit_refused_before_the_spend_never_reaches_the_token_and_leaves_the_slot_live(
+        token_world, tmp_path, monkeypatch, refusal):
+    # Two distinct positions before the spend: a commit.check reason (a busy address, a halt that landed, an expired
+    # approval all surface as verdict.reason, one path, so one case covers them) and the hold asked
+    # under the chain lock (a pause hand-back). The spend-after-note_counter order is pinned in its own test below.
+    world = token_world
+    tried: list[tuple] = []
+    real_spend = toolkey.spend_at_commit
+
+    def spy(*args, **kwargs):
+        tried.append(args)
+        return real_spend(*args, **kwargs)
+
+    monkeypatch.setattr(toolkey, "spend_at_commit", spy)
+    real_check = run.commit.check
+    # A hold that answers True only while the commit asks it under the chain lock (ask_under_lock): it hands the call
+    # back after commit.check has passed and before the spend, so the spend is never reached.
+    held = (lambda: run.under_chain_lock()) if refusal == "pause_handback" else None
+    if refusal == "pause_handback":
+        want = run.HELD_BEFORE_COMMIT
+    else:
+        want = "the call's address is held by another call of the lane"
+        monkeypatch.setattr(run.commit, "check", lambda *a, **k: run.commit.Verdict(want))
+    result = run.execute(world.call(), world.signed, world.public, held=held)
+    assert result.status == "refused", (result.status, result.reasons)
+    assert result.reasons == [want], result.reasons
+    # The spend was never reached, so no removed entry was built and the token was never opened for the spend.
+    assert tried == []
+    # No start entry; the slot keeps its live key; the chain is unchanged; no tool ran and none was handed a token.
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert toolkey.live_keys(audit.entries("lab-001")).get(REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    assert _started(world.fake) == [] and all(r.key_stdin is None for r in world.fake.runs)
+    # With the refusal lifted the same slot's token is spent by the next call: the ordinary refusal did not burn it.
+    monkeypatch.setattr(toolkey, "spend_at_commit", real_spend)
+    monkeypatch.setattr(run.commit, "check", real_check)
+    after = run.execute(world.call(), world.signed, world.public)
+    assert after.status == "done", (after.reasons, after.detail)
+    assert _started(world.fake)[-1].key_stdin == _frame(TOKEN_RUN)
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) is None and [e["op"] for e in _slot_entries()] == ["added", "removed"]
+
+
+def test_a_token_spend_that_refuses_runs_before_the_signature_counter(token_world, tmp_path, monkeypatch):
+    # run.py's spend comment says the spend is before the start and the signature counter. The
+    # [counter] case cannot pin the counter order, since an Ed25519 signer makes passkey.note_counter write nothing.
+    # note_counter is called whenever the approval is spent, though, so a spend that refuses must return before it is
+    # called and the counter is left untouched. This fails on a mutant that moves the token spend below note_counter.
+    world = token_world
+    signed = _approve_token(world, tmp_path)
+    counted: list[object] = []
+    real_counter = run.passkey.note_counter
+    monkeypatch.setattr(run.passkey, "note_counter", lambda signer: counted.append(signer) or real_counter(signer))
+    real_open = toolkey.open_for_call
+
+    def open_then_remove(*args, **kwargs):
+        got = real_open(*args, **kwargs)
+        records.remove_tool_key("lab-001", REPORTS_SLOT)  # the slot moves after the open, so the spend refuses
+        return got
+
+    monkeypatch.setattr(toolkey, "open_for_call", open_then_remove)
+    result = run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    assert result.status == "refused", (result.status, result.reasons)
+    # The spend refused ahead of the counter: note_counter was never called, no start was written, the approval stands.
+    assert counted == []
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert not _nonce_spent(signed["nonce"]) and _started(world.fake) == []
+
+
+# Failed before: the token's file was removed inside the commit's check, before the write of the
+# removed entry and the start, so anything that failed after the spend's check (the signature counter's file, or the
+# start's own write) left the file gone and the chain naming the token live, and the call could not run again. The file
+# is now removed once that write is on disk, under the same lock. Each case failed before the fix: the file was gone.
+@pytest.mark.parametrize("fails", ["counter", "write"])
+def test_a_commit_that_fails_after_the_spend_check_keeps_the_token_file_and_its_live_key_and_a_rerun_runs(
+        token_world, tmp_path, monkeypatch, fails):
+    world = token_world
+    signed = _approve_token(world, tmp_path)
+    real_counter, real_write = run.passkey.note_counter, audit._write_entry
+    if fails == "counter":
+        def counter(signer):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(run.passkey, "note_counter", counter)
+    else:
+
+        def full(fd, line, length, folder):
+            if b'"kind": "call_started"' in line:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(fd, line, length, folder)
+
+        monkeypatch.setattr(audit, "_write_entry", full)
+    # An OSError at the commit passes out of the run, as it did before; what it leaves behind is the point here.
+    with pytest.raises(OSError) as raised:
+        run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    assert raised.value.errno == errno.ENOSPC
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert not _nonce_spent(signed["nonce"]) and _started(world.fake) == []
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert toolkey.live_keys(audit.entries("lab-001")).get(REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    monkeypatch.setattr(run.passkey, "note_counter", real_counter)
+    monkeypatch.setattr(audit, "_write_entry", real_write)
+    again = run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    assert again.status == "done", (again.reasons, again.detail)
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) is None and [e["op"] for e in _slot_entries()] == ["added", "removed"]
+
+
+# The unlink runs once the removed entry and the start are written, so an unlink that fails
+# there leaves a file the chain names removed. The call it was spent for runs; the file opens for no later call, and a
+# remove clears it. It failed before the fix: the failed unlink refused the commit.
+def test_a_token_file_the_commit_cannot_unlink_after_its_write_is_named_removed_and_opens_for_no_call(token_world, monkeypatch):
+    world = token_world
+    real = records.remove_tool_key
+
+    def stuck(engagement, source):
+        raise records.RecordError("the stand-in unlink failed")
+
+    monkeypatch.setattr(records, "remove_tool_key", stuck)
+    first = run.execute(world.call(), world.signed, world.public)
+    assert first.status == "done", (first.reasons, first.detail)
+    # The commit cannot refuse once the start is written, so the reason the file stayed is recorded
+    # on the call (token_file_stayed), not dropped. It names the slot and the error, never a token byte.
+    body = sealed.body(first.record)
+    assert body["token_file_stayed"] == "the stand-in unlink failed"
+    for token in (TOKEN_RUN, TOKEN_NEXT):
+        assert token.decode() not in sealed.text(first.record)
+    chain = audit.read("lab-001")
+    (start,) = [e for e in chain if e["kind"] == audit.CALL_STARTED]
+    (removed,) = [e for e in chain if e["kind"] == "tool_key" and e["data"]["op"] == "removed"]
+    assert removed["seq"] + 1 == start["seq"]
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    second = run.execute(world.call(), world.signed, world.public)
+    assert second.status == "refused" and second.failure_class == failure.POLICY
+    assert second.reasons == [f"engagement lab-001 slot {REPORTS_SLOT} holds key file {world.key_id}, and no tool_key "
+                              "entry in the audit chain names it, so it is never used"]
+    assert len(_started(world.fake)) == 1
+    monkeypatch.setattr(records, "remove_tool_key", real)
+    assert toolkey.remove("lab-001", "mcp-fuzz", "reports", world.signed) == world.key_id
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) is None
+
+# The token's age was checked at the open alone, so a token opened at 899 seconds was presented past the
+# age cap once the guard started, the lock was waited for and the tool ran. It failed before the fix: the call ran,
+# its start entry was written and its approval spent.
+def test_a_token_that_reaches_the_age_cap_between_its_open_and_its_commit_is_refused_at_the_spend_with_nothing_spent(
+        token_world, tmp_path, monkeypatch):
+    world = token_world
+    signed = _approve_token(world, tmp_path)
+    clock = credential._now
+    added = toolkey.key_added_at(audit.entries("lab-001"), REPORTS_SLOT, world.key_id)
+    assert added is not None
+    real_open = toolkey.open_for_call
+    opened_at: list[bool] = []
+
+    def open_then_age(*args, **kwargs):
+        got = real_open(*args, **kwargs)
+        opened_at.append(True)
+        return got
+
+    # The run's clock reads one second inside the cap until the token opens, and the cap itself from then on.
+    monkeypatch.setattr(credential, "_now", lambda: added + timedelta(seconds=toolkey.MAX_AGE_SECONDS - (0 if opened_at else 1)))
+    monkeypatch.setattr(toolkey, "open_for_call", open_then_age)
+    refusals = _commit_refusals(monkeypatch)
+    result = run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    want = (f"key {world.key_id} of slot {REPORTS_SLOT} in engagement lab-001 was added {toolkey.MAX_AGE_SECONDS} seconds ago, "
+            f"and a token is used for at most {toolkey.MAX_AGE_SECONDS} seconds, so it is not used; add a new one with knight mcp key add")
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.reasons, result.failure_class)
+    assert result.reasons == [want]
+    # The age was told under the commit's lock, by the run's clock: no start entry, nothing spent, no tool started, and
+    # the slot keeps its token and names no removal.
+    assert opened_at and refusals == [want]
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert not _nonce_spent(signed["nonce"])
+    assert _started(world.fake) == []
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    # A new token and the same approval run the call.
+    monkeypatch.setattr(credential, "_now", clock)
+    monkeypatch.setattr(toolkey, "open_for_call", real_open)
+    toolkey.add("lab-001", "mcp-fuzz", "reports", bytearray(TOKEN_NEXT), world.signed)
+    again = run.execute(world.call(), world.signed, world.public, approval_doc=signed)
+    assert again.status == "done", (again.reasons, again.detail)
+    assert _nonce_spent(signed["nonce"])
+
+
+def test_the_foreign_server_input_picks_the_slot_and_a_server_the_scope_does_not_list_is_refused(token_world, token_profile, tmp_path):
+    world = token_world
+    billing = toolkey.add("lab-001", "mcp-fuzz", "billing", bytearray(TOKEN_NEXT), world.signed)
+    # A caller's own fields naming the reports slot are discarded: the input the scope resolves picks the slot.
+    forged = {**world.call(foreign_server="billing"), "slot": REPORTS_SLOT, "foreign_server": "reports", "mcp_server": "reports"}
+    result = run.execute(forged, world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert _started(world.fake)[-1].key_stdin == _frame(TOKEN_NEXT)
+    (opened,) = world.opened
+    assert opened.key_id == billing
+    assert records.tool_key_id("lab-001", "mcp-fuzz--billing") is None and records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    # A server id the scope does not list is refused before any key opens or anything starts.
+    tools_before = len(world.fake.runs)
+    unlisted = run.execute(world.call(foreign_server="elsewhere"), world.signed, world.public)
+    assert unlisted.status == "refused" and unlisted.reasons == [run.FOREIGN_NONE]
+    # A scope that no longer lists the slot's server refuses its slot too, though the slot keeps a token.
+    path = tmp_path / "dropped.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["mcp_servers"] = [MCP_SERVER, BILLING]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "dropped.key", tmp_path / "dropped.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    dropped = run.execute(world.call(), scope.verify(path, public), public)
+    assert dropped.status == "refused" and dropped.reasons == [run.FOREIGN_NONE]
+    assert len(world.opened) == 1 and len(world.fake.runs) == tools_before
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    # A profile of the table that names no server input picks no slot, and is refused in fixed words before the gate.
+    del token_profile["inputs"]["foreign_server"]
+    token_profile["argv_by_profile"]["authorization"] = token_profile["argv_by_profile"]["authorization"][:-2]
+    serverless = run.execute(dict(AUDIENCE, inputs={"run": "authorization", "port": 8080}), world.signed, world.public)
+    assert serverless.status == "refused" and serverless.reasons == [run.NO_TOKEN_SERVER] and serverless.failure_class == failure.POLICY
+    assert len(world.opened) == 1 and len(world.fake.runs) == tools_before
+
+
+def test_the_token_frame_is_written_once_from_the_sealed_key_and_zeroed_and_no_argv_environment_label_or_file_holds_it(token_world, tmp_path, monkeypatch):
+    world = token_world
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    (ran,) = _tools(world.fake)
+    # One frame, of the sealed key's bytes, and nothing after it.
+    assert ran.key_stdin == _frame(TOKEN_RUN)
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    # No argv, docker command, environment, label or file holds the token.
+    found = _token_places(world, result, tmp_path)
+    assert not [f for f in found if f in ("argv", "docker argv", "environment", "label", "isolation") or f.startswith("file")], found
+    # A control: the environment the docker command runs with, holding the token, is found by the same search, though
+    # the test process's own environment does not hold it.
+    monkeypatch.setattr(daemons, "lanes_env", lambda: {"KNIGHT_STAND_IN": TOKEN_RUN.decode()})
+    assert "environment" in _token_places(world, result, tmp_path)
+    assert not any(TOKEN_RUN.decode() in v for v in os.environ.values())
+
+
+def _token_path(path, world, monkeypatch):
+    """Set the stand-in backend so the call ends on `path`; the keyword arguments run.execute takes for it."""
+    if path == "refused_start":
+        def spend(engagement, slot_name, key_id, now, entries):
+            raise toolkey.ToolKeyError(f"engagement {engagement} slot {slot_name}: the stand-in spend refused")
+
+        monkeypatch.setattr(toolkey, "spend_at_commit", spend)
+    elif path == "killed_tool":
+        world.fake.hang = lambda r: not r.resolving
+    elif path == "run_error":
+        def broke(r):
+            if not r.resolving:
+                raise container.RunError("the stand-in container failed")
+
+        world.fake.on_tool = broke
+    elif path == "halt":
+        return {"run_killed": lambda: ("credential_revoke", "the run's credential was revoked")}
+    return {}
+
+
+@pytest.mark.parametrize(("path", "status"), [("refused_start", "refused"), ("killed_tool", "failed"), ("halt", "halted"),
+                                              ("run_error", "failed"), ("normal_end", "done")])
+def test_both_token_buffers_are_zeroed_on_every_path_a_refused_start_a_killed_tool_a_halt_a_run_error_and_a_normal_end(
+        token_world, monkeypatch, path, status):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    result = run.execute(world.call(), world.signed, world.public, **_token_path(path, world, monkeypatch))
+    assert result.status == status, (result.reasons, result.detail)
+    # The frame copy the backend was handed and the harness's own watch copy: one each, both zeroed.
+    (opened,) = world.opened
+    (watch,) = world.watches
+    assert _zeroed(opened.key) and _zeroed(watch)
+    assert opened.key is not watch
+    started = _started(world.fake)
+    if path == "refused_start":
+        assert started == []
+    else:
+        assert [r.key_stdin for r in started] == [_frame(TOKEN_RUN)]
+
+
+def test_a_token_calls_isolation_names_one_address_one_port_no_owner_and_no_broker(token_world):
+    world = token_world
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    world.fake.answers["mcp-fuzz.authorization"] = lambda r: _fuzz_reply()
+    plain = run.execute(dict(AUDIENCE, profile="authorization", inputs={"run": "authorization", "port": 8080}), world.signed, world.public)
+    assert plain.status == "done", (plain.reasons, plain.detail)
+    token_run, plain_run = _tools(world.fake)
+    spec = token_run.isolation
+    assert spec.allowed == "172.18.0.2" and spec.port == 8080 and spec.mode == container.GUARDED
+    assert token_run.broker_spec is None and token_run.broker_key is None
+    # The spec is the one a call of the lane without a token gets, but for the fields each call names for itself.
+    own = ("run_id", "call_id", "attempt", "deadline", "until")
+    assert {k: v for k, v in dataclasses.asdict(spec).items() if k not in own} == {k: v for k, v in dataclasses.asdict(plain_run.isolation).items() if k not in own}
+    assert not [f.name for f in dataclasses.fields(spec) if "owner" in f.name]
+
+
+def test_the_token_is_absent_from_argv_environment_labels_files_the_record_the_chain_the_event_log_and_the_evidence(token_world, tmp_path):
+    world = token_world
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert world.stored and result.evidence_sha256 is not None
+    assert _token_places(world, result, tmp_path) == []
+
+
+def test_a_control_tool_that_prints_the_token_fails_the_same_search(token_world, tmp_path, monkeypatch):
+    world = token_world
+    # The control: a tool that prints its token on stderr, with the harness's scan turned off, puts it in evidence, and
+    # the search above finds it there.
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, _audience_reply(), b"stand-in debug: " + TOKEN_RUN + b"\n")
+    monkeypatch.setattr(run, "token_in_output", lambda watch, proc, **kwargs: False)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert "evidence" in _token_places(world, result, tmp_path)
+
+
+# The mcp-call call_token profile takes the same route, from its own slot, the one of
+# mcp-call and the server its foreign_server input names. Its command line holds the declared audience and never the
+# token, the tool reads the token's one frame, and the record, the chain and the evidence hold neither the token nor any
+# text of the reply. Failed before K4: call_token had no profile file, so the call was refused before the gate.
+def _token_call(**given):
+    return dict(copy.deepcopy(CALL), run_id="t1", profile="call_token",
+                inputs=dict(CALL["inputs"], port_profile="call_token", foreign_server="reports", **given))
+
+
+def test_the_mcp_call_token_is_absent_from_the_record_the_chain_and_the_start_arguments(token_world, tmp_path, monkeypatch):
+    world = token_world
+    # mcp-call is exploit class, which runs only on a rootless runtime.
+    world.fake.rootless = True
+    key_id = toolkey.add("lab-001", "mcp-call", "reports", bytearray(TOKEN_RUN), world.signed)
+    reply = (MCP_CALL_FIXTURES / "call-token-ok.json").read_bytes()
+    world.fake.answers["mcp-call.call_token"] = lambda r: reply
+    result = run.execute(_token_call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    (ran,) = _tools(world.fake)
+    # The start arguments: the call profile's, with the declared audience as one whole argument and no token.
+    assert ran.argv[-2:] == ["--declared-audience", "reports"] and "--token" not in ran.argv
+    assert ran.key_stdin == _frame(TOKEN_RUN)
+    (opened,) = world.opened
+    assert opened.key_id == key_id and _zeroed(opened.key)
+    # The slot the call took is spent, and the audience profile's slot for the same server is left live.
+    from datetime import UTC, datetime
+
+    assert [row[0] for row in toolkey.listing("lab-001", datetime.now(UTC))] == [REPORTS_SLOT]
+    # The record holds the call_token record the parser read, and the token is in no record, chain entry, file,
+    # environment, argument or evidence.
+    body = sealed.body(result.record)
+    (record,) = body["tool_calls"]
+    assert record["record"] == "call_token" and record["target"] == CALL["target"]
+    assert _token_places(world, result, tmp_path) == []
+    # The control: a tool that prints its token on stderr, with the harness's scan turned off, is found by the search.
+    toolkey.add("lab-001", "mcp-call", "reports", bytearray(TOKEN_RUN), world.signed)
+    world.fake.answers["mcp-call.call_token"] = lambda r: (0, reply, b"stand-in debug: " + TOKEN_RUN + b"\n")
+    monkeypatch.setattr(run, "token_in_output", lambda watch, proc, **kwargs: False)
+    leaked = run.execute(_token_call(page=2), world.signed, world.public)
+    assert leaked.status == "done", (leaked.reasons, leaked.detail)
+    assert "evidence" in _token_places(world, leaked, tmp_path)
+
+
+@pytest.mark.parametrize("site", ["halt", "unread_memory", "stdout", "stderr"])
+def test_a_tool_that_prints_the_token_has_its_output_withheld_and_the_call_fails_in_fixed_words(token_world, tmp_path, monkeypatch, site):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    out, err = _audience_reply() + QUOTED + b"\n", b"stand-in stderr " + QUOTED + b"\n"
+    if site == "stderr":
+        err += TOKEN_RUN
+    else:
+        out += b"token " + TOKEN_RUN + b"\n"
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, out, err)
+    kwargs = {}
+    if site == "halt":
+        kwargs["run_killed"] = lambda: ("credential_revoke", "the run's credential was revoked")
+    if site == "unread_memory":
+        world.fake.memory = lambda r, code: container.MemoryRecord(False) if r.resolving else container.MemoryRecord(None, "docker inspect exited with 1")
+    result = run.execute(world.call(), world.signed, world.public, **kwargs)
+    if site == "halt":
+        # The run's own stop killed the tool: the call keeps its halted status, class and cause, and the record names
+        # the withheld output beside them.
+        assert result.status == "halted", (result.status, result.reasons)
+        assert result.reasons == ["the run's credential was revoked; this call's container was killed", run.KEY_IN_OUTPUT]
+        assert result.failure_class == failure.POLICY and _calls()[-1]["cause"] == "credential_revoke" and not result.detail
+    elif site == "unread_memory":
+        # A whole-token leak keeps key_in_output and its class, and the memory verdict's fact rides
+        # beside it, never lost. Docker's record is unreadable here and the count reads clean, so the verdict is the
+        # unknown MEM_NO_DOCKER, and its one unreadable source (Docker's record) is sealed.
+        assert result.status == "failed" and result.reasons == [run.KEY_IN_OUTPUT, run.MEM_NO_DOCKER], (result.reasons, result.detail)
+        assert result.failure_class == failure.TOOL and result.detail == ["docker inspect exited with 1"]
+    else:
+        # A clean verdict adds no fact and seals no detail: just the leak word.
+        assert result.status == "failed" and result.reasons == [run.KEY_IN_OUTPUT] and not result.detail, (result.reasons, result.detail)
+        assert result.failure_class == failure.TOOL
+    assert _failure(result) == "key_in_output"
+    # Neither stream is kept: nothing was stored, and the record names no evidence and no stderr.
+    assert world.stored == [] and result.evidence_sha256 is None
+    body = sealed.body(result.record)
+    assert body.get("evidence_sha256") is None and "stderr_sha256" not in body
+    # The withheld record quotes nothing the tool wrote, and the sealed detail is Knight's own words.
+    text = sealed.text(result.record)
+    assert QUOTED.decode() not in text and "stand-in stderr" not in text
+    for line in result.detail or []:
+        assert QUOTED.decode() not in line and TOKEN_RUN.decode() not in line, line
+    assert _token_places(world, result, tmp_path) == []
+    (opened,) = world.opened
+    (watch,) = world.watches
+    assert _zeroed(opened.key) and _zeroed(watch)
+    # Fixed words: no byte of a token, a slot or a server.
+    for value in (TOKEN_RUN.decode(), REPORTS_SLOT, "reports", "{"):
+        assert value not in run.KEY_IN_OUTPUT, value
+
+
+def test_a_chain_with_a_spent_token_call_still_builds_renders_and_lints_under_knight_report_1(token_world):
+    world = token_world
+    # The call is done with its token spent, so the chain holds one removed entry for its slot beside the call's own
+    # entry, which the report reads as it reads any chain.
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    chain = audit.read("lab-001")
+    assert [e["data"] for e in chain if e["kind"] == "tool_key" and e["data"]["op"] == "removed"] == [
+        {"op": "removed", "source": REPORTS_SLOT, "key_id": world.key_id}]
+    assert [e for e in chain if e["kind"] == "call"]
+    report = importlib.import_module("knight.report")
+    notes_path = ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"
+    old = report.build("lab-001", world.signed, None, report.load_notes(notes_path), renderer="knight.report/1")
+    for model, tier in ((old, "full"), (report.sanitize(old, "lab-001"), "sanitized")):
+        raw = report.render(model, tier)
+        assert b"Renderer\\: `knight.report/1`" in raw, tier
+        # A render and lint test on a done path: the token reaches none of the report's inputs here, so this search
+        # has no positive control and fails only when another test already fails.
+        assert TOKEN_RUN not in raw, tier
+        kept, written = report.write(model, tier, raw)
+        assert written["data"]["renderer"] == "knight.report/1"
+        assert report.lint(kept, "lab-001", pub=world.public, scope=world.path, notes=notes_path) == [], tier
+
+
+# --- the token's route, a first round of fixes ---------------------------------------------------------------------------------------
+
+
+def test_a_chain_lock_held_past_its_wait_while_the_token_opens_refuses_the_call_as_infra_transient(token_world, monkeypatch):
+    world = token_world
+
+    def busy(engagement, source):
+        # records._tool_card's own way out when the chain's lock stays held: ChainUnread, transient, with the lock's cause.
+        raise records.ChainUnread("the stand-in chain could not be read", audit.LockTimeout("the stand-in lock stayed held"))
+
+    monkeypatch.setattr(records, "_tool_card", busy)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, (result.reasons, result.failure_class)
+    (why,) = result.reasons
+    assert f"slot {REPORTS_SLOT}" in why and TOKEN_RUN.decode() not in why
+    # Nothing started, nothing was spent, and the slot keeps its token for the next call.
+    assert _started(world.fake) == [] and world.opened == []
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+
+
+@pytest.mark.parametrize("state", ["missing", "stale", "unnamed"])
+def test_a_token_call_whose_slot_cannot_open_is_refused_before_the_gate_and_any_name_lookup(token_world, monkeypatch, state):
+    world = token_world
+
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a call whose token slot cannot open")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    want = f"engagement lab-001 keeps no token in slot {REPORTS_SLOT}; add one with knight mcp key add"
+    if state == "stale":
+        now = credential._now()
+        monkeypatch.setattr(credential, "_now", lambda: now + timedelta(seconds=toolkey.MAX_AGE_SECONDS + 1))
+    else:
+        toolkey.remove("lab-001", "mcp-fuzz", "reports", world.signed)
+    if state == "unnamed":
+        filed = records.write_tool_key("lab-001", REPORTS_SLOT, bytearray(TOKEN_NEXT))
+        want = f"engagement lab-001 slot {REPORTS_SLOT} holds key file {filed}, and no tool_key entry in the audit chain names it, so it is never used"
+    # A dry run reads no slot, so it is not refused for one.
+    dry = run.execute(world.call(), world.signed, world.public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.POLICY, result.reasons
+    if state == "stale":
+        (why,) = result.reasons
+        assert f"key {world.key_id} of slot {REPORTS_SLOT} in engagement lab-001 was added" in why
+    else:
+        assert result.reasons == [want]
+    # Refused in open_for_call's own words before the gate was asked, and with no lookup container, no guard and no
+    # tool started and no key opened.
+    assert world.fake.runs == [] and world.fake.boxes == [] and world.opened == []
+    assert result.record is not None
+
+
+def _prefixes_stored(world, token=TOKEN_RUN, shortest=4):
+    """Whether any evidence the harness stored holds a run of `token`'s first bytes, `shortest` of them or more."""
+    return [k for k in range(shortest, len(token) + 1) if any(token[:k] in data for data in world.stored)]
+
+
+@pytest.mark.parametrize("cut", [1, 7, len(TOKEN_RUN) - 1])
+def test_a_token_cut_by_the_stderr_cap_is_found_and_neither_stream_is_kept(token_world, tmp_path, monkeypatch, cut):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # What Docker.run's capture keeps of a stderr that went past its cap mid-token: container.MAX_STDERR bytes, the
+    # last of them the token's first `cut` bytes.
+    err = b"e" * (container.MAX_STDERR - cut) + TOKEN_RUN[:cut]
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, _audience_reply(), err)
+    result = run.execute(world.call(), world.signed, world.public)
+    # A cut tail that is the token's first bytes may be its start or chance, so the call
+    # takes the partial tail's words, never the whole token's, and fails as a stream that reached its cap.
+    assert result.status == "failed" and result.reasons == [run.KEY_TAIL_IN_OUTPUT], (result.status, result.reasons)
+    assert _failure(result) == "output_cap" and result.failure_class == failure.TOOL
+    assert world.stored == [] and _prefixes_stored(world) == []
+    (watch,) = world.watches
+    assert _zeroed(watch)
+
+
+@pytest.mark.parametrize("cut", [1, 12])
+def test_a_token_cut_by_a_halt_is_found_and_no_prefix_of_it_is_kept(token_world, tmp_path, monkeypatch, cut):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # A tool killed by the run's stop while it wrote its token: its stdout ends inside the token.
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (137, _audience_reply() + b"token " + TOKEN_RUN[:cut], b"")
+    result = run.execute(world.call(), world.signed, world.public, run_killed=lambda: ("credential_revoke", "the run's credential was revoked"))
+    # The halt stays the call's outcome, with its class and its cause, and the record says the output was withheld.
+    # In the partial tail's words, with no key_in_output failure, since a cut tail is no
+    # whole token.
+    assert result.status == "halted" and result.reasons[-1] == run.KEY_TAIL_IN_OUTPUT, (result.status, result.reasons)
+    assert result.failure_class == failure.POLICY and _calls()[-1]["cause"] == "credential_revoke"
+    assert _failure(result) is None and result.exit_code == 137
+    assert world.stored == [] and _prefixes_stored(world, shortest=cut) == [] and result.evidence_sha256 is None
+    assert _token_places(world, result, tmp_path) == []
+    (watch,) = world.watches
+    assert _zeroed(watch)
+
+
+@pytest.mark.parametrize("site", ["stdout", "stderr"])
+def test_a_whole_stream_that_ends_in_the_tokens_first_byte_is_no_hit_and_the_call_stays_done(token_world, monkeypatch, site):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # A tool that exited 0 under both caps wrote each stream whole, so a last byte the token starts with is chance, and
+    # only the whole token is a hit there.
+    tail = b"warning: retrying in " + TOKEN_RUN[:1]
+    out, err = (_audience_reply() + tail, b"") if site == "stdout" else (_audience_reply(), tail)
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    if site == "stderr":
+        assert result.status == "done", (result.status, result.reasons)
+        assert err in world.stored
+    else:
+        # A JSON line cannot end in that byte, so the call reaches its parser, which refuses it, and its stdout is kept.
+        assert result.status == "failed" and result.reasons == ["parser refused the output"], (result.status, result.reasons)
+    assert out in world.stored and _failure(result) != "key_in_output"
+    (watch,) = world.watches
+    assert _zeroed(watch)
+
+
+# The capture reads stdout to its cap and one byte more, so a stdout of exactly its cap was
+# written whole, and a last byte the token starts with there is chance. It failed before the fix: token_cut counted a
+# stdout at its cap as cut, so the call was withheld as a partial tail and failed as output_cap with no byte past the cap.
+def test_a_stdout_of_exactly_its_cap_ending_in_the_tokens_first_byte_is_whole_and_no_hit(token_world, monkeypatch):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    sent: list[bytes] = []
+
+    def answer(r):
+        cap = r.isolation.max_output or container.MAX_OUTPUT
+        sent.append(b"o" * (cap - 1) + TOKEN_RUN[:1])
+        return 0, sent[0], b""
+
+    world.fake.answers["mcp-fuzz.audience"] = answer
+    result = run.execute(world.call(), world.signed, world.public)
+    (ran,) = _tools(world.fake)
+    assert len(sent[0]) == (ran.isolation.max_output or container.MAX_OUTPUT)
+    # Not JSON lines, so the parser refuses it and its stdout is kept, as for any whole stream.
+    assert result.status == "failed" and result.reasons == ["parser refused the output"], (result.status, result.reasons)
+    assert _failure(result) not in ("output_cap", "key_in_output") and run.KEY_TAIL_IN_OUTPUT not in result.reasons
+    assert sent[0] in world.stored
+    (watch,) = world.watches
+    assert _zeroed(watch)
+
+def test_token_in_output_reads_a_partial_token_at_either_streams_end_and_nowhere_else():
+    watch = bytearray(TOKEN_RUN)
+
+    def proc(out, err=b""):
+        return subprocess.CompletedProcess([], 0, out, err)
+
+    # A stream that was cut, stdout first and stderr second, is a partial tail when it ends in the token's first bytes
+    # (the search says which kind of hit it found).
+    assert run.token_in_output(watch, proc(b"x" + TOKEN_RUN[:1]), cut=(True, False)) == run.TOKEN_TAIL
+    assert run.token_in_output(watch, proc(b"", b"y" + TOKEN_RUN[:-1]), cut=(False, True)) == run.TOKEN_TAIL
+    # The whole token is a whole token hit in any stream, cut or whole.
+    assert run.token_in_output(watch, proc(TOKEN_RUN[1:] + b"\n" + TOKEN_RUN)) == run.TOKEN_WHOLE
+    assert run.token_in_output(watch, proc(b"", b"y" + TOKEN_RUN + b"z")) == run.TOKEN_WHOLE
+    assert run.token_in_output(watch, proc(TOKEN_RUN), cut=(True, True)) == run.TOKEN_WHOLE
+    # A whole token in either stream wins over a partial tail in the other, whichever stream comes first.
+    assert run.token_in_output(watch, proc(b"x" + TOKEN_RUN[:1], b"y" + TOKEN_RUN), cut=(True, False)) == run.TOKEN_WHOLE
+    assert run.token_in_output(watch, proc(b"x" + TOKEN_RUN, b"y" + TOKEN_RUN[:3]), cut=(False, True)) == run.TOKEN_WHOLE
+    # A whole stream that ends in the token's first bytes is no hit, nor is a cut one that ends in the other stream's.
+    assert run.token_in_output(watch, proc(b"x" + TOKEN_RUN[:1], b"y" + TOKEN_RUN[:-1])) is None
+    assert run.token_in_output(watch, proc(b"x" + TOKEN_RUN[:1], b""), cut=(False, True)) is None
+    assert run.token_in_output(watch, proc(b"", b"y" + TOKEN_RUN[:-1]), cut=(True, False)) is None
+    # A run of the token's bytes that is not its start, or is its start but not the stream's end, is no hit.
+    assert run.token_in_output(watch, proc(b"x" + TOKEN_RUN[1:], TOKEN_RUN[:-1] + b"\n"), cut=(True, True)) is None
+    assert run.token_in_output(bytearray(), proc(b"anything"), cut=(True, True)) is None
+    assert bytes(watch) == TOKEN_RUN
+    # The two kinds are two words, neither empty, so no caller can read one for the other or for no hit.
+    assert run.TOKEN_WHOLE != run.TOKEN_TAIL and run.TOKEN_WHOLE and run.TOKEN_TAIL
+
+
+def test_token_in_output_returns_none_on_a_clean_output():
+    # A clean output returns None itself, which no caller can read as either kind of hit.
+    watch = bytearray(TOKEN_RUN)
+
+    def proc(out, err=b""):
+        return subprocess.CompletedProcess([], 0, out, err)
+
+    assert run.token_in_output(watch, proc(b"clean stdout", b"clean stderr")) is None
+    assert run.token_in_output(watch, proc(b"", b""), cut=(True, True)) is None
+
+
+def test_a_stream_is_cut_at_its_cap_or_by_a_kill_and_whole_otherwise():
+    def proc(code, out=b"", err=b""):
+        return subprocess.CompletedProcess([], code, out, err)
+
+    # Only a clean exit 0 leaves an under-cap stream whole: the tool wrote it in full and chose to exit
+    # 0, so a trailing token prefix there is the tool's own deliberate write, not a cut.
+    assert run.token_cut(proc(0, b"o" * 9, b"e"), 10, False, False) == (False, False)
+    # Stdout is read to its cap and one byte more, so a stdout of exactly its cap was written
+    # whole and only one past it was cut; stderr is read to container.MAX_STDERR and no further, so one at that cap may
+    # have been cut. Before the fix a stdout at its cap counted as cut.
+    assert run.token_cut(proc(0, b"o" * 10), 10, False, False) == (False, False)
+    assert run.token_cut(proc(0, b"o" * 11), 10, False, False) == (True, False)
+    # Stderr one byte under the cap was read whole, so it is not cut; a `>= MAX_STDERR - 1` mutant
+    # on the stderr test is killed here, where a lone one-byte stderr left it alive.
+    assert run.token_cut(proc(0, b"", b"e" * (container.MAX_STDERR - 1)), 10, False, False) == (False, False)
+    assert run.token_cut(proc(0, b"", b"e" * container.MAX_STDERR), 10, False, False) == (False, True)
+    # Any non-zero exit cuts both streams, fail closed, since Knight cannot tell a crash mid-token from a
+    # deliberate non-zero exit. A signal death docker run gives as an exit above 128 (137 SIGKILL, 143 SIGTERM, 139
+    # SIGSEGV, 134 SIGABRT, 159 a seccomp SIGSYS) and subprocess as a negative code; docker run's own failures are 125 to
+    # 127; a plain tool exit is 1 or 2. All are cut whatever the stream length; only exit 0 above was left whole.
+    for code in (1, 2, 125, 126, 127, 128, 129, 134, 137, 139, 143, 159, 255, -9, -11):
+        assert run.token_cut(proc(code, b"o" * 9, b"e"), 10, False, False) == (True, True), code
+    assert run.token_cut(proc(0), 10, True, False) == (True, True)
+    # A memory verdict that is not clean (mem_cut True) cuts both streams at exit 0 too, where the exit
+    # alone leaves them whole; a token call memory-killed at exit 0 with a stream under its cap is still a tail, not a
+    # whole stream stored. This is the one case the exit does not already cover (the one False case above), so a dropped
+    # mem_cut survives every other row.
+    assert run.token_cut(proc(0, b"o" * 9, b"e"), 10, False, True) == (True, True)
+
+
+def test_run_pys_annotation_only_imports_stay_resolvable_for_get_type_hints():
+    # run.py carries `from __future__ import annotations`, so Callable and Sequence live only as annotation
+    # strings and never run; deleting their `from collections.abc import Callable, Sequence` breaks neither
+    # the module import nor any execution path, and run.py is not in the mypy `files` list, so no static gate
+    # catches it either. get_type_hints evaluates those strings in run's own namespace, so it is the one guard
+    # that fails the moment the import is dropped. That import also holds Sequence for the halt
+    # closure's facts parameter, so pin both bound names here.
+    import collections.abc
+    import typing
+
+    hints = typing.get_type_hints(run.ask_under_lock)
+    assert set(hints) == {"held", "return"}  # resolving the `Callable[[], bool]` annotation needs the import
+    # Sequence is used only in the nested halt() closure annotation, out of get_type_hints reach; pin the
+    # bound name directly so dropping it from the import fails here too.
+    assert run.Callable is collections.abc.Callable
+    assert run.Sequence is collections.abc.Sequence
+
+
+def test_the_opened_token_is_zeroed_by_the_harness_when_the_call_breaks_before_box_run(token_world, monkeypatch):
+    world = token_world
+
+    def broke(token):
+        raise RuntimeError("the stand-in watch copy broke")
+
+    # The watch copy fails after the open and before box.run, so the backend, whose own finally zeroes a credential it
+    # was handed, is never handed this one: only the harness's own zeroing can clear it.
+    monkeypatch.setattr(run, "token_watch", broke)
+    with pytest.raises(RuntimeError, match="the stand-in watch copy broke"):
+        run.execute(world.call(), world.signed, world.public)
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    assert _tools(world.fake) == []
+
+
+def test_a_chain_lock_held_past_its_wait_at_the_commit_refuses_a_token_call_as_infra_transient_with_nothing_spent(token_world, monkeypatch):
+    # A commit whose chain lock stays held past its wait writes no start entry and spends nothing, the token included:
+    # the spend runs inside the commit's own check, under that lock, so a lock never taken removes nothing. This
+    # does not fail first for an older fault (a start written while
+    # the spend's own later lock timed out). A LockTimeout at the CALL_STARTED append refused with nothing spent at the
+    # base too, since the pre-fix spend came after that append and so was never reached. The case of a start already
+    # written is pinned by the slot-moves test above; a mutant that drops the removed entry from the lead still kills
+    # this one.
+    world = token_world
+    real = audit.append
+
+    def busy(engagement, kind, data, check=None, **kwargs):
+        if kind == audit.CALL_STARTED:
+            raise audit.LockTimeout("the stand-in lock stayed held")
+        return real(engagement, kind, data, check, **kwargs)
+
+    monkeypatch.setattr(audit, "append", busy)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, (result.reasons, result.failure_class)
+    assert result.reasons == ["the stand-in lock stayed held"]
+    # No start entry and the tool never started; the opened token is zeroed.
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert _started(world.fake) == [] and all(r.key_stdin is None for r in world.fake.runs)
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    # The spend removes the sealed file only under the commit's lock, which it never held: the slot still keeps the
+    # token the chain names, which no tool was handed, so the next call on the slot runs and spends it.
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    monkeypatch.setattr(audit, "append", real)
+    after = run.execute(world.call(), world.signed, world.public)
+    assert after.status == "done", (after.reasons, after.failure_class)
+    assert [e["op"] for e in _slot_entries()] == ["added", "removed"]
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) is None
+
+
+def test_a_chain_lock_held_past_its_wait_at_the_open_refuses_the_call_as_infra_transient(token_world, monkeypatch):
+    world = token_world
+    wrapped, real_entries = toolkey.open_for_call, audit.entries
+
+    def busy(engagement):
+        raise audit.LockTimeout("the stand-in lock stayed held")
+
+    def opened(*args, **kwargs):
+        # The chain's lock stays held only while the token opens, after the pre-check and the gate read the chain.
+        monkeypatch.setattr(audit, "entries", busy)
+        try:
+            return wrapped(*args, **kwargs)
+        finally:
+            monkeypatch.setattr(audit, "entries", real_entries)
+
+    monkeypatch.setattr(toolkey, "open_for_call", opened)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, (result.reasons, result.failure_class)
+    assert result.reasons == ["the stand-in lock stayed held"]
+    assert _started(world.fake) == [] and world.opened == []
+    assert records.tool_key_id("lab-001", REPORTS_SLOT) == world.key_id
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+
+
+def test_a_chain_lock_held_past_its_wait_at_the_slot_pre_check_refuses_the_call_as_infra_transient_before_the_gate(token_world, monkeypatch):
+    world = token_world
+
+    def busy(*args, **kwargs):
+        raise audit.LockTimeout("the stand-in lock stayed held")
+
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked after the slot's pre-check could not read the chain")
+
+    monkeypatch.setattr(toolkey, "ready", busy)
+    monkeypatch.setattr(run.gate, "ask", asked)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, (result.reasons, result.failure_class)
+    assert result.reasons == ["the stand-in lock stayed held"] and result.record is not None
+    assert world.fake.runs == [] and world.opened == []
+
+
+# --- the token's route, a second round of fixes ---------------------------------------------------------------------------------------
+
+
+def test_a_token_that_does_not_open_after_the_gate_refuses_the_call_as_policy_and_the_tool_never_starts(token_world, monkeypatch):
+    world = token_world
+    asked = []
+
+    def ask(call, signed, **kwargs):
+        asked.append(call["tool"])
+        return run.gate.Decision(True, [])
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    # The sealed blob's last byte changed after the add: its clear head still names the chain's key id, so the slot's
+    # pre-check passes and the gate is asked, and the tag fails only at the open.
+    path = records.toolkeys_dir("lab-001") / f"{REPORTS_SLOT}.key"
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 0x01
+    path.write_bytes(bytes(raw))
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.reasons, result.failure_class)
+    (reason,) = result.reasons
+    assert reason.startswith(f"engagement lab-001 slot {REPORTS_SLOT}: key {world.key_id} does not open"), reason
+    assert result.record is not None and asked and set(asked) == {"mcp-fuzz"}
+    assert _started(world.fake) == [] and world.opened == []
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+    assert not any(TOKEN_RUN.decode() in each for each in result.reasons)
+
+
+@pytest.mark.parametrize("site", ["done", "key_in_output"])
+def test_the_watch_is_zeroed_right_after_the_search_before_anything_is_stored_or_recorded(token_world, monkeypatch, site):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # A clean call stores its output; a call whose output held its token writes its record with nothing stored. Each
+    # store or record write after the search finds the watch zeroed already, before the call's end zeroes it again.
+    target = "store_evidence" if site == "done" else "write_record"
+    real = getattr(run, target)
+    checked = []
+
+    def zeroed_first(*args, **kwargs):
+        (watch,) = world.watches
+        assert _zeroed(watch), f"run.{target} ran with the watch not zeroed"
+        checked.append(target)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(run, target, zeroed_first)
+    if site == "key_in_output":
+        world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, _audience_reply() + b"token " + TOKEN_RUN + b"\n", b"")
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == ("done" if site == "done" else "failed"), (result.status, result.reasons)
+    assert checked, f"run.{target} never ran"
+
+
+def test_a_token_profile_with_two_server_inputs_is_refused_before_the_gate_and_opens_nothing(token_world, token_profile, monkeypatch):
+    world = token_world
+    # A second mcp_server_ref input with its own place on the command line: the slot could be either server's, so the
+    # harness names none and opens no token.
+    token_profile["inputs"]["other_server"] = {"type": "mcp_server_ref"}
+    token_profile["argv_by_profile"]["authorization"] += ["--other-server", "{inputs.other_server}"]
+    profile.validate(token_profile, "mcp", "mcp-fuzz")
+
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a token call whose profile names two servers")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    result = run.execute(world.call(other_server="billing"), world.signed, world.public)
+    assert result.status == "refused" and result.reasons == [run.NO_TOKEN_SERVER], (result.status, result.reasons)
+    assert result.failure_class == failure.POLICY
+    assert world.opened == [] and _started(world.fake) == []
+    assert [e["op"] for e in _slot_entries()] == ["added"]
+
+
+# --- M5 key route fix round --------------------------------------------------------------------------
+
+
+def _names_bound_outside_assign(fn, name, read_target_ids):
+    # Every binding of `name` in `fn` that is not one of the ast.Assign targets the trace
+    # already read, as line numbers. A Store-context Name the trace did not read (a walrus, a `for` target, a `with ...
+    # as`, an annotated or augmented assignment, a comprehension target), a parameter (ast.arg) or a match capture
+    # (ast.MatchAs or ast.MatchStar) each bind the name through a form _trace_failure_words cannot follow, so a failure
+    # word reached through it would go unseen. Returns them so the trace can refuse rather than read a partial answer.
+    out = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == name and id(node) not in read_target_ids:
+            out.append(node.lineno)
+        elif isinstance(node, ast.arg) and node.arg == name:
+            out.append(node.lineno)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and getattr(node, "name", None) == name:
+            out.append(node.lineno)
+    return sorted(out)
+
+
+def _trace_failure_words(expr, fn, functions, kills, index=None, consts=None):
+    # The failure words `expr` gives, or, with `index`, the words at that position of the tuple it gives. A name is
+    # followed through its ast.Assign bindings; any other binding form fails the trace, since it could carry a word
+    # the trace never reads. `consts` maps a module-level string constant's name to its value: a failure word a function
+    # writes through such a constant (the egress proxy's `extra["failure"] = PROXY_FAILURE`) is bound
+    # nowhere in the function, so it is read from the module's constants, never from an unreadable binding form.
+    consts = consts or {}
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str) and index is None:
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return _trace_failure_words(expr.body, fn, functions, kills, index, consts) | _trace_failure_words(expr.orelse, fn, functions, kills, index, consts)
+    if isinstance(expr, ast.Tuple) and index is not None:
+        return _trace_failure_words(expr.elts[index], fn, functions, kills, consts=consts)
+    if isinstance(expr, ast.Name) and index is None and fn is not None:
+        found, read = set(), set()
+        for node in ast.walk(fn):
+            for t in node.targets if isinstance(node, ast.Assign) else ():
+                if isinstance(t, ast.Name) and t.id == expr.id:
+                    found |= _trace_failure_words(node.value, fn, functions, kills, consts=consts)
+                    read.add(id(t))
+                for k, e in enumerate(t.elts if isinstance(t, ast.Tuple) else ()):
+                    if isinstance(e, ast.Name) and e.id == expr.id:
+                        found |= _trace_failure_words(node.value, fn, functions, kills, k, consts)
+                        read.add(id(e))
+        elsewhere = _names_bound_outside_assign(fn, expr.id, read)
+        assert not elsewhere, f"{expr.id} is also bound where the trace cannot read it, at line(s) {elsewhere}"
+        if not found and expr.id in consts:
+            # The unreadable-binding guard above found no binding of this name in the function at all, so a word
+            # written through it is a module-level string constant such as PROXY_FAILURE = "egress_proxy". Reading the
+            # module value must stay after that guard, so a name bound in the function by a for target, a walrus or
+            # another form the trace cannot read is still refused, never silently read from the module.
+            return {consts[expr.id]}
+        assert found, ast.unparse(expr)
+        return found
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in functions and index is not None:
+        called = functions[expr.func.id]
+        returned = [n.value for n in ast.walk(called) if isinstance(n, ast.Return) and n.value is not None]
+        assert returned, expr.func.id
+        return set().union(*(_trace_failure_words(r, called, functions, kills, index, consts) for r in returned))
+    if isinstance(expr, ast.Subscript) and ast.unparse(expr.value) == "WRAPPER_KILLS" and index == 1:
+        return kills
+    raise AssertionError(f"no failure word read from {ast.unparse(expr)}")
+
+
+def _module_bound_names(nodes):
+    # Every name bound at module scope by the statements in `nodes` (widened):
+    # every ast.Name stored (a plain, annotated or augmented assignment target and a tuple's names among
+    # them, a `for` target, a `with ... as`, a walrus) collected by walking into a top-level if/try/for/while/with
+    # but not into a function or class body; every import alias; every top-level def and class name; every `except ...
+    # as` name; and a `global X` write inside a function, which binds the module name X. Used to tell whether a module
+    # stores a name exactly once.
+    names = []
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+            names += [name for g in ast.walk(node) if isinstance(g, ast.Global) for name in g.names]
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names += [alias.asname or alias.name.split(".")[0] for alias in node.names]
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            names.append(node.name)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.append(node.id)
+        names += _module_bound_names(ast.iter_child_nodes(node))
+    return names
+
+
+def _run_loop_failure_writes(tree, functions, kills):
+    # The failure words run.py writes to extra['failure'], alone (`written`) or in a tuple target (`through_tuples`),
+    # and the id()s of the "failure" subscript-key nodes the trace read (`traced`). `consts` carries the module's
+    # top-level string constants, so a word written through one (e.g. PROXY_FAILURE) is read from its value. A
+    # name is a constant here only when the module stores it exactly once at module scope (any binding
+    # form, _module_bound_names); a name bound more than once has no single value, so it is left out and a failure word
+    # written through it fails the trace rather than being read silently as the last assignment's value.
+    assigned = _module_bound_names(tree.body)
+    consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+              for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
+              and assigned.count(t.id) == 1}
+    written, through_tuples, traced = set(), set(), set()
+    for top in tree.body:
+        fn = top if isinstance(top, ast.FunctionDef) else None
+        for node in ast.walk(top):
+            for t in node.targets if isinstance(node, ast.Assign) else ():
+                if ast.unparse(t) == "extra['failure']":
+                    written |= _trace_failure_words(node.value, fn, functions, kills, consts=consts)
+                    traced.add(id(t.slice))
+                for k, e in enumerate(t.elts if isinstance(t, ast.Tuple) else ()):
+                    if ast.unparse(e) == "extra['failure']":
+                        through_tuples |= _trace_failure_words(node.value, fn, functions, kills, k, consts)
+                        traced.add(id(e.slice))
+    return written, through_tuples, traced
+
+
+def _literal_failure_writes(tree):
+    # Every place a string literal is written to the failure field in `tree`, as
+    # {word: lineno}. Three forms: a subscript assign to `...['failure']` (alone or in a tuple target), a dict literal's
+    # "failure" key, and a keyword `failure=`. A non-literal value (a guarded copy such as verifier.py's
+    # `{"failure": body["failure"]}`) carries no new word and is skipped, so only an out-of-list literal is flagged.
+    out = {}
+
+    def lit(v):
+        return v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and ast.unparse(t).endswith("['failure']") and lit(node.value) is not None:
+                    out[node.value.value] = node.lineno
+                for k, e in enumerate(t.elts if isinstance(t, ast.Tuple) else ()):
+                    if (isinstance(e, ast.Subscript) and ast.unparse(e).endswith("['failure']")
+                            and isinstance(node.value, ast.Tuple) and lit(node.value.elts[k]) is not None):
+                        out[node.value.elts[k].value] = node.lineno
+        elif isinstance(node, ast.Dict):
+            for key, val in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value == "failure" and lit(val) is not None:
+                    out[val.value] = node.lineno
+        elif isinstance(node, ast.keyword) and node.arg == "failure" and lit(node.value) is not None:
+            out[node.value.value] = node.lineno
+    return out
+
+
+def _out_of_list_failure_words(root, failures):
+    # The one scan both the meta test and its guard use: every module under `root`, subpackages
+    # included (rglob, not a top-level glob), for a literal failure write whose word is not in `failures`, keyed by the
+    # module's path under `root`. Reverting this rglob to a top-level glob is the regression the guard below catches.
+    return {f"{path.relative_to(root)}:{lineno}": word
+            for path in sorted(root.rglob("*.py"))
+            for word, lineno in _literal_failure_writes(ast.parse(path.read_text(encoding="utf-8"))).items()
+            if word not in failures}
+
+
+def test_every_failure_word_the_run_loop_writes_on_a_record_is_a_word_of_run_failures():
+    # Each word run.py writes in a record's `failure` field, as a literal (extra["failure"] = "...") or through the
+    # wrapper's kill table, is a word of run.FAILURES, which the report, its sanitized tier and the verifier read. This
+    # failed before the fix: key_in_output was written and not listed, so each reader took it for no word Knight knows.
+    # A tuple target such as `reason, extra["failure"] = _exit_reason(...)` writes the field too, so the
+    # words of the run.py functions it calls are traced through their returns, names and calls, and a value the trace
+    # cannot read fails the test. The trace reads only assignments to extra['failure'], alone or in a
+    # tuple target, so any other use of the string "failure" in run.py, or a keyword argument named failure, fails the
+    # test too, a read included: extra.update(failure=...), a dict literal's "failure" key, an annotated assignment or
+    # another dict's ["failure"] would each write a word the trace never sees. The name trace refuses
+    # any binding form it cannot read (_names_bound_outside_assign), and every module under src/knight
+    # is scanned for a literal failure write, not run.py alone, so a word added outside run.py is caught too.
+    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    kills = {word for _said, word in run.WRAPPER_KILLS.values()}
+    written, through_tuples, traced = _run_loop_failure_writes(tree, functions, kills)
+    untraced = [f"line {n.lineno}" for n in ast.walk(tree)
+                if (isinstance(n, ast.Constant) and n.value == "failure" and id(n) not in traced)
+                or (isinstance(n, ast.keyword) and n.arg == "failure")]
+    assert untraced == [], f"run.py uses the failure field where the trace cannot read it: {untraced}"
+    assert {"key_in_output", "harness", "knight_timeout", "sandbox_violation"} <= written, written
+    assert {"tool_exit", "docker"} <= through_tuples, through_tuples
+    assert (written | through_tuples | kills) - set(run.FAILURES) == set()
+    assert len(set(run.FAILURES)) == len(run.FAILURES)
+    # Every src/knight module, so an out-of-list literal written anywhere (a future extra["failure"] in dispatch.py,
+    # say) is caught, not only one in run.py. The scan walks the
+    # subpackages too (src/knight/verify/, src/knight/rules/), which a top-level glob left out though the comment said
+    # every module. The scan is _out_of_list_failure_words, shared with the guard test below so that a revert of its
+    # rglob to a top-level glob fails that guard. This subpackage scan sees literal failure writes
+    # only; a non-literal write in a subpackage (bad = "x"; extra["failure"] = bad, or d.update({"failure": bad}))
+    # is not followed (only run.py gets the name trace above), so it bounds what the subpackage scan catches.
+    knight_dir = Path(run.__file__).parent
+    out_of_list = _out_of_list_failure_words(knight_dir, set(run.FAILURES))
+    assert out_of_list == {}, out_of_list
+
+
+def test_the_failure_word_meta_helpers_refuse_an_unreadable_binding_and_an_out_of_list_literal():
+    # Failed before, when neither guard was there: the run-loop meta test
+    # above now follows a failure-word name only where it can read the binding and scans every module for a literal
+    # write. These crafted inputs pin both guards without depending on run.py's current shape.
+    # A word bound by a `for` target is a binding the name trace cannot read, so it must refuse rather than miss it.
+    hint = ast.parse("def _exit_hint(code):\n"
+                     "    for sig, failed in ((139, 'bogus_word'),):\n"
+                     "        if code == sig:\n"
+                     "            return ' (segfault)', failed\n").body[0]
+    returned_tuple = next(n.value for n in ast.walk(hint) if isinstance(n, ast.Return))
+    with pytest.raises(AssertionError, match="cannot read it"):
+        _trace_failure_words(returned_tuple.elts[1], hint, {"_exit_hint": hint}, set())
+    # A plain assignment the trace reads is not flagged.
+    plain = ast.parse("def f():\n    word = 'harness'\n").body[0]
+    target = plain.body[0].targets[0]
+    assert _names_bound_outside_assign(plain, "word", {id(target)}) == []
+    assert _names_bound_outside_assign(plain, "word", set()) == [2]
+    # A failure word written through a module-level string constant (the proxy's
+    # PROXY_FAILURE) is read from the module, but only when the function binds the name nowhere. The fallback stays
+    # after that guard, so a name that is also a module constant but is bound by a `for` target is still refused.
+    for_bound = ast.parse("def g():\n    for PROXY_FAILURE in ('x',):\n        pass\n").body[0]
+    with pytest.raises(AssertionError, match="cannot read it"):
+        _trace_failure_words(ast.Name(id="PROXY_FAILURE", ctx=ast.Load()), for_bound, {}, set(), consts={"PROXY_FAILURE": "egress_proxy"})
+    # Bound nowhere in the function, the constant resolves to its value.
+    empty = ast.parse("def h():\n    pass\n").body[0]
+    assert _trace_failure_words(ast.Name(id="PROXY_FAILURE", ctx=ast.Load()), empty, {}, set(), consts={"PROXY_FAILURE": "egress_proxy"}) == {"egress_proxy"}
+    # _run_loop_failure_writes reads a module name as a constant only when the module stores it
+    # exactly once. A word written through a name assigned twice at top level (its value ambiguous) fails the trace, so
+    # it is never taken silently from the last assignment; a name stored once is still read as its value.
+    doubled = ast.parse("W = 'first'\nW = 'second'\ndef f():\n    extra['failure'] = W\n")
+    with pytest.raises(AssertionError, match=r"(?m)^W$"):
+        _run_loop_failure_writes(doubled, {}, set())
+    once = ast.parse("W = 'only'\ndef f():\n    extra['failure'] = W\n")
+    assert _run_loop_failure_writes(once, {}, set())[0] == {"only"}
+    # The count is of every module-scope binding, not only a plain assign: a string constant also bound by an annotated
+    # assignment, an augmented assignment, a tuple target or a `global` write in a function is not read as a constant.
+    annotated = ast.parse("W = 'first'\nW: str = 'second'\ndef f():\n    extra['failure'] = W\n")
+    with pytest.raises(AssertionError, match=r"(?m)^W$"):
+        _run_loop_failure_writes(annotated, {}, set())
+    tupled = ast.parse("W = 'first'\nW, X = 'second', 'x'\ndef f():\n    extra['failure'] = W\n")
+    with pytest.raises(AssertionError, match=r"(?m)^W$"):
+        _run_loop_failure_writes(tupled, {}, set())
+    # The count also sees a `for` target and an import alias (and a `with ... as`, a walrus, a
+    # top-level def/class name, an `except ... as`), not only an assignment. A probe of `for PROXY_FAILURE in (...)`
+    # appended to run.py had left the failure-word test green before this widening.
+    for_bound = ast.parse("W = 'first'\nfor W in ('x',):\n    pass\ndef f():\n    extra['failure'] = W\n")
+    with pytest.raises(AssertionError, match=r"(?m)^W$"):
+        _run_loop_failure_writes(for_bound, {}, set())
+    imported = ast.parse("W = 'first'\nimport os as W\ndef f():\n    extra['failure'] = W\n")
+    with pytest.raises(AssertionError, match=r"(?m)^W$"):
+        _run_loop_failure_writes(imported, {}, set())
+    # The scan flags a literal failure write in any of the three forms and skips a non-literal guarded copy.
+    tree = ast.parse("extra['failure'] = 'not_a_word'\n"
+                     "d = {'failure': 'bad_dict'}\n"
+                     "f(failure='bad_kw')\n"
+                     "reason, extra['failure'] = ('why', 'bad_tuple')\n"
+                     "copy = {'failure': body['failure']}\n")
+    writes = _literal_failure_writes(tree)
+    # The guarded copy on line 5 (value body['failure'], not a literal) is absent: only the four literal writes show.
+    assert writes == {"not_a_word": 1, "bad_dict": 2, "bad_kw": 3, "bad_tuple": 4}
+
+
+def test_the_failure_word_meta_test_scans_subpackage_modules_not_only_the_top_level(tmp_path):
+    # The guard must exercise the real scan the meta
+    # test uses (_out_of_list_failure_words), not a re-implementation of rglob, or a revert of that scan to a top-level
+    # glob goes uncaught (the real tree carries no out-of-list word in a subpackage today, so the meta test stays
+    # silently green on the revert). It plants a bogus failure word in a subpackage module of a throwaway tree and
+    # asserts the shared scan flags it. Reverting the helper's rglob to a top-level glob stops walking subpackages, so
+    # the planted word is no longer found and this fails first on that one-line revert.
+    root = tmp_path / "knightish"
+    (root / "verify").mkdir(parents=True)
+    (root / "top.py").write_text("ok = 1\n")
+    (root / "verify" / "web.py").write_text("extra['failure'] = 'bogus_subpkg_word'\n")
+    flagged = _out_of_list_failure_words(root, set())
+    assert "bogus_subpkg_word" in flagged.values(), flagged
+    # The word is keyed by its module's path under the tree, so a subpackage module is named, not just the top level.
+    assert any(key.startswith("verify/web.py:") for key in flagged), flagged
+
+
+# --- a partial tail is not a whole token leak ------------------------------
+# token_in_output gave one bool for a whole token and for a cut stream's tail that is the token's first bytes, so a cut
+# stream ending on the token's first byte (about one in 94) was recorded in the whole token's words, KEY_IN_OUTPUT with
+# failure key_in_output, and a cap overrun read key_in_output in place of output_cap. These failed before the fix: the
+# search named no kind, run.KEY_TAIL_IN_OUTPUT did not exist, and each call below was recorded as key_in_output.
+
+
+def _withheld(world, result, tmp_path, detail=None):
+    """Neither stream of a token call is kept, nothing it wrote is quoted, and its watch is zeroed. `detail` is the
+    sealed unreadable-memory words the record may carry for an unknown verdict (Knight's own words about which source
+    could not be read, never the tool's output); None means the record carries no detail."""
+    assert world.stored == [] and result.evidence_sha256 is None and _prefixes_stored(world, shortest=1) == []
+    body = sealed.body(result.record)
+    assert body.get("evidence_sha256") is None and "stderr_sha256" not in body
+    # A tailed call parses nothing either, so no fuzz record and no parser name reach the
+    # result or its sealed record. A spy on sandbox.parse, installed by a test before the call, pins that nothing ran.
+    assert result.fuzz is None and body.get("fuzz") is None and "parser" not in body, (result.fuzz, body.get("fuzz"), body.get("parser"))
+    text = sealed.text(result.record)
+    assert QUOTED.decode() not in text
+    assert (result.detail or None) == detail
+    for line in result.detail or []:
+        assert QUOTED.decode() not in line and TOKEN_RUN.decode() not in line, line
+    assert _token_places(world, result, tmp_path) == []
+    (watch,) = world.watches
+    assert _zeroed(watch)
+
+
+@pytest.mark.parametrize("site", ["halt", "kill_exit", "memory_kill", "memory_lost", "memory_kill_clean",
+                                  "unknown_neither", "unknown_nocount", "stderr_cap", "docker_exit"])
+def test_a_cut_stream_ending_on_the_tokens_first_byte_records_the_partial_tail_words_not_the_whole_tokens(
+        token_world, tmp_path, monkeypatch, site):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    tail = b"token " + TOKEN_RUN[:1]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    code, out = 137, _audience_reply() + QUOTED + b"\n" + tail
+    kwargs = {}
+    if site == "halt":
+        kwargs["run_killed"] = lambda: ("credential_revoke", "the run's credential was revoked")
+    elif site == "memory_kill":
+        world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+    elif site == "memory_lost":
+        # The parent cgroup counted a kill Docker did not record: killed by the count alone (MEM_LOST), the count arm of
+        # the verdict a Docker-record-only check never exercises.
+        world.fake.holder_count = True
+    elif site == "unknown_neither":
+        # Neither source could be read: the verdict is unknown, so a leaked-tail call fails closed as Docker's, as the
+        # untailed path below does, not as the tool's own 137 exit (whose tool_exit would be counted against the target).
+        world.fake.memory = lambda r, c: (container.MemoryRecord(None, "docker inspect could not be read")
+                                          if not r.resolving else container.MemoryRecord(False))
+        world.fake.holder_count = None
+        world.fake.holder_count_why = "the call's cgroup count could not be read"
+    elif site in ("stderr_cap", "docker_exit", "unknown_nocount", "memory_kill_clean"):
+        # A whole stdout and a stderr at its cap, cut on the token's first byte.
+        code, out = (125 if site == "docker_exit" else 0), _audience_reply() + QUOTED + b"\n"
+        err = QUOTED + b"e" * (container.MAX_STDERR - len(QUOTED) - 1) + TOKEN_RUN[:1]
+        if site == "unknown_nocount":
+            # Docker's record reads clean but the parent count cannot be read: unknown, so a clean exit fails closed too.
+            world.fake.holder_count = None
+            world.fake.holder_count_why = "the call's cgroup count could not be read"
+        elif site == "memory_kill_clean":
+            # A memory kill with a clean (0) tool exit still fails as the tool's exit, whatever the tool exited (rule 2).
+            world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (code, out, err)
+    result = run.execute(world.call(), world.signed, world.public, **kwargs)
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    expected = {
+        "halt": ("halted", ["the run's credential was revoked; this call's container was killed", run.KEY_TAIL_IN_OUTPUT], None, failure.POLICY),
+        "kill_exit": ("failed", ["tool exited with 137 (killed: usually its memory limit, or output over the cap)", run.KEY_TAIL_IN_OUTPUT],
+                      "tool_exit", failure.TOOL),
+        # Rule 2: a memory kill on a tail call is weighed and recorded as the untailed path below records it
+        # (memory_verdict's fixed reason, failure tool_exit), whatever the tool exited, not the old oom-named exit
+        # phrase, with the tail words beside it. MEM_BOTH on a 137, MEM_LOST when only the count saw it, and still
+        # tool_exit on a clean (0) exit (memory_kill_clean).
+        "memory_kill": ("failed", [run.MEM_BOTH, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL),
+        "memory_lost": ("failed", [run.MEM_LOST, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL),
+        "memory_kill_clean": ("failed", [run.MEM_BOTH, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL),
+        # An unknown verdict fails closed as Docker's (class INFRA_TRANSIENT, failure docker, never counted), as the
+        # untailed path below does, with the tail words beside the verdict's fixed reason: MEM_NEITHER on a 137 whose
+        # both sources are unreadable, MEM_NO_COUNT on a clean exit whose parent count alone is unreadable.
+        "unknown_neither": ("failed", [run.MEM_NEITHER, run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT),
+        "unknown_nocount": ("failed", [run.MEM_NO_COUNT, run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT),
+        "stderr_cap": ("failed", [run.KEY_TAIL_IN_OUTPUT], "output_cap", failure.TOOL),
+        "docker_exit": ("failed", ["tool exited with 125", run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT),
+    }[site]
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == expected
+    if site == "halt":
+        assert _calls()[-1]["cause"] == "credential_revoke"
+    # An unknown verdict seals the unreadable-source words in the record (Knight's own words, never the tool's output):
+    # docker_exit's 125 reads them from Docker's own inspect error, the two unknown sites from the knobs set above.
+    seal_detail = {
+        "docker_exit": ["docker inspect exited with 1"],
+        "unknown_neither": ["docker inspect could not be read", "the call's cgroup count could not be read"],
+        "unknown_nocount": ["the call's cgroup count could not be read"],
+    }.get(site)
+    _withheld(world, result, tmp_path, detail=seal_detail)
+    # Fixed words: the rule's own phrase, and no byte of a token, a slot or a server.
+    assert "ends in what may be the start of the token" in run.KEY_TAIL_IN_OUTPUT
+    for value in (TOKEN_RUN.decode(), REPORTS_SLOT, "reports", "{"):
+        assert value not in run.KEY_TAIL_IN_OUTPUT, value
+
+
+# Nothing near token_world pinned that the key-tail exit runs no parser. A spy on
+# sandbox.parse must stay empty, and no fuzz record or parser name reaches the result or its sealed record. The untailed
+# path just below does parse, so a later merge could pull the parse into the tail block; this pin would catch it.
+def test_a_tail_call_runs_no_parser_and_no_fuzz_record_reaches_the_record(token_world, tmp_path, monkeypatch):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    parsed = []
+    real = run.sandbox.parse
+    monkeypatch.setattr(run.sandbox, "parse", lambda entry, data, *a, **k: parsed.append(entry) or real(entry, data, *a, **k))
+    out = _audience_reply() + QUOTED + b"\n"
+    err = QUOTED + b"e" * (container.MAX_STDERR - len(QUOTED) - 1) + TOKEN_RUN[:1]
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (0, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert (result.status, result.reasons, _failure(result)) == ("failed", [run.KEY_TAIL_IN_OUTPUT], "output_cap"), (result.reasons, _failure(result))
+    body = sealed.body(result.record)
+    assert parsed == [] and result.fuzz is None and body.get("fuzz") is None and "parser" not in body, (parsed, body.get("parser"))
+    _withheld(world, result, tmp_path)
+
+
+# The halt is a token-call exit too, so it records the memory verdict's facts like the others. A
+# token call a run kill (a credential revoke) ends while a memory kill or an unknown verdict holds: the halt keeps its
+# stop's class (a Knight kill is decided before the verdict), parses nothing, and now carries the verdict's reason beside
+# the stop's (and the tail words on a hit), with an unknown verdict's unreadable source sealed. On the pre-round tree the
+# halt wrote no verdict reason, so each case fails first. Sites: killed (MEM_BOTH) and unknown (MEM_NEITHER) with a tail,
+# nothing stored; count_only (MEM_COUNT_ONLY) with a tail, which guards the halt's unknown-seal guard (`halt_detail`, the
+# mirror of the tail block's count_only): a decided kill seals no detail; and no_hit_killed (MEM_BOTH,
+# the output holding no token), which pins the facts on the no-hit branch of `said` that the other sites never reach and
+# where a halt stores what the tool wrote.
+@pytest.mark.parametrize("verdict", ["killed", "unknown", "count_only", "no_hit_killed"])
+def test_a_halted_token_call_records_the_memory_verdict_facts(token_world, tmp_path, monkeypatch, verdict):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    parsed = []
+    real = run.sandbox.parse
+    monkeypatch.setattr(run.sandbox, "parse", lambda entry, data, *a, **k: parsed.append(entry) or real(entry, data, *a, **k))
+    # A stdout ending in the token's first byte (a tail) on every site but no_hit_killed, whose output holds no token.
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:1]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    why = "the run's credential was revoked; this call's container was killed"
+    seal_detail = None
+    if verdict in ("killed", "no_hit_killed"):
+        # Docker recorded a memory kill (MEM_BOTH): a decided kill, its reason recorded, no sealed detail.
+        world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+        fact = run.MEM_BOTH
+        if verdict == "no_hit_killed":
+            out = _audience_reply()  # holds no token: no hit, so the halt stores what the tool wrote (no leak to hide).
+    elif verdict == "count_only":
+        # The parent counted a kill, Docker's record could not be read (MEM_COUNT_ONLY): a decided kill, so no detail is
+        # sealed though _unreadable_detail has the Docker why. Flipping the halt's unknown-seal guard would seal it here.
+        world.fake.memory = lambda r, c: (container.MemoryRecord(None, "docker inspect could not be read")
+                                          if not r.resolving else container.MemoryRecord(False))
+        world.fake.holder_count = True
+        fact = run.MEM_COUNT_ONLY
+    else:  # unknown: neither source could be read (MEM_NEITHER), its reason recorded and both unreadable sources sealed.
+        world.fake.memory = lambda r, c: (container.MemoryRecord(None, "docker inspect could not be read")
+                                          if not r.resolving else container.MemoryRecord(False))
+        world.fake.holder_count, world.fake.holder_count_why = None, "the call's cgroup count could not be read"
+        fact = run.MEM_NEITHER
+        seal_detail = ["docker inspect could not be read", "the call's cgroup count could not be read"]
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (137, out, err)
+    result = run.execute(world.call(), world.signed, world.public, run_killed=lambda: ("credential_revoke", "the run's credential was revoked"))
+    # The stop owns the class (policy) and leads the reasons; the verdict's reason rides after it (and the tail word on a
+    # hit). The halt parses nothing on every site.
+    tail = [run.KEY_TAIL_IN_OUTPUT] if verdict != "no_hit_killed" else []
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, result.failure_class) == (
+        "halted", [why, *tail, fact], failure.POLICY), (result.reasons, result.failure_class)
+    assert _calls()[-1]["cause"] == "credential_revoke"
+    assert parsed == [], parsed
+    if verdict == "no_hit_killed":
+        # No token hit: the halt stores the tool's stdout, as a non-token halt does, and seals no memory detail.
+        assert result.evidence_sha256 is not None and (result.detail or None) is None, (result.evidence_sha256, result.detail)
+        (watch,) = world.watches
+        assert _zeroed(watch)
+    else:
+        _withheld(world, result, tmp_path, detail=seal_detail)
+
+
+# token_cut read no memory verdict, so a token call a memory kill ended
+# at an exit other than 137, 143 or negative, whose stream is under its cap and ends inside the token, found no tail,
+# took the untailed path, and stored both streams (the probe kept 31 of the token's 32 bytes, four ways). The fix weighs
+# memory_verdict before the scan and treats any verdict but clean as a cut of both streams, so the trailing prefix is a
+# tail and nothing the tool wrote is kept.
+@pytest.mark.parametrize("site", ["docker_exit0", "docker_exit1", "lost_exit0", "unknown_exit0"])
+def test_a_memory_killed_token_call_under_its_cap_ending_in_the_token_is_a_tail_and_nothing_is_stored(token_world, tmp_path, monkeypatch, site):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # A whole stdout and a stderr, both under their caps, the stdout ending in the token's first bytes; no stop and no
+    # kill exit. Only the memory verdict, weighed before the scan, makes this a tail; without it (the pre-fix code) the
+    # stream holding the token's prefix went to the evidence store.
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:31]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    code = 1 if site == "docker_exit1" else 0
+    if site in ("docker_exit0", "docker_exit1"):
+        # Docker recorded the memory kill (MEM_BOTH), whatever the tool exited: killed, failure tool_exit.
+        world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+        expected = ([run.MEM_BOTH, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL, None)
+    elif site == "lost_exit0":
+        # The parent cgroup counted a kill Docker did not record (MEM_LOST): still killed, failure tool_exit. (The site
+        # was once misnamed count_only_exit0; a count-only kill has Docker unreadable, not read clean, and is pinned on
+        # the tail block instead.)
+        world.fake.holder_count = True
+        expected = ([run.MEM_LOST, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL, None)
+    else:  # unknown_exit0: Docker read clean, the parent count unreadable -> unknown MEM_NO_COUNT, fails closed as docker
+        world.fake.holder_count, world.fake.holder_count_why = None, "the call's cgroup count could not be read"
+        expected = ([run.MEM_NO_COUNT, run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT, ["the call's cgroup count could not be read"])
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (code, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    reasons, word, cls, detail = expected
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == ("failed", reasons, word, cls), (result.reasons, _failure(result))
+    _withheld(world, result, tmp_path, detail=detail)
+
+
+# A token tool that dies by a signal other than SIGKILL(137) or SIGTERM(143) keeps a clean memory
+# verdict (a signal death is not an OOM kill), so the rule for a kill does not cover it. docker run gives such a death
+# as an exit above 128 (134 SIGABRT, 139 SIGSEGV, 159 a seccomp SIGSYS). token_cut now treats any non-zero exit as a cut
+# of both streams whatever the verdict, a signal death above 128 among them, so the trailing token prefix is
+# a tail and nothing the tool wrote is stored. Each leaked the prefix on the pre-fold tree.
+@pytest.mark.parametrize("code", [134, 139, 159], ids=["sigabrt", "sigsegv", "seccomp"])
+def test_a_token_tool_killed_by_a_signal_above_128_is_a_tail_and_nothing_is_stored(token_world, tmp_path, monkeypatch, code):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # The default fake record is clean: only the exit above 128 makes this a cut. Stdout under its cap, ending in the
+    # token's first bytes; a small stderr.
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:31]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (code, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    # A clean verdict at a non-zero, non-docker exit fails as the tool's own, tool_exit, beside the tail words; nothing
+    # stored, nothing the tool wrote quoted.
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == (
+        "failed", [f"tool exited with {code}", run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL), (result.reasons, _failure(result))
+    _withheld(world, result, tmp_path)
+
+
+# Before this round token_cut cut only above 128, so a clean verdict at an ordinary non-zero exit (1
+# or 2 from the tool, 125 to 127 from docker run) with a stdout under its cap ending in the token's first bytes found no
+# tail and stored the prefix. token_cut now cuts on any non-zero exit, fail closed, so each is a tail and nothing is
+# stored. The class still follows the exit: a plain non-zero is the tool's (tool_exit/tool), a docker run exit Docker's
+# own (docker/infra_transient). Each stored the 31-byte prefix on the pre-round tree; a clean exit 0 still stores it.
+@pytest.mark.parametrize("code", [1, 2, 125, 126, 127])
+def test_a_nonzero_exit_with_a_clean_verdict_and_a_token_prefix_is_a_tail_and_nothing_is_stored(token_world, tmp_path, monkeypatch, code):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # A clean verdict at every code (125's default fake record is unreadable, so a clean one is set); the stdout is whole
+    # and under its cap, ending in 31 of the token's 32 bytes, with a small stderr. Only the non-zero exit makes this a
+    # cut, so the verdict adds no fact and no exit seals a detail.
+    world.fake.memory = lambda r, c: container.MemoryRecord(False)
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:31]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (code, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    word, cls = ("docker", failure.INFRA_TRANSIENT) if code in (125, 126, 127) else ("tool_exit", failure.TOOL)
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == (
+        "failed", [f"tool exited with {code}", run.KEY_TAIL_IN_OUTPUT], word, cls), (result.reasons, _failure(result))
+    _withheld(world, result, tmp_path)
+
+
+@pytest.mark.parametrize("mem", ["clean", "memkill", "unknown"])
+@pytest.mark.parametrize("kind", ["tail", "whole"])
+def test_a_capped_stream_with_a_partial_tail_keeps_output_cap_and_a_whole_token_keeps_key_in_output(token_world, tmp_path, monkeypatch, kind, mem):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # The whole-token (key_in_output) and cap (output_cap) exits keep the class they were built
+    # with and the order unchanged (whole token, then the cap, then the verdict), and a memory kill or an unknown
+    # verdict at either is recorded beside the exit's own reason, never lost: the verdict's reason rides after it, and an
+    # unknown verdict's unreadable source is sealed. A clean verdict adds nothing. The exit still owns the class, so a
+    # memory kill here is not counted as a tool exit; the fact is on the record (_verdict_facts) for the reader.
+    if mem == "memkill":
+        world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+    elif mem == "unknown":
+        world.fake.holder_count, world.fake.holder_count_why = None, "the call's cgroup count could not be read"
+
+    def answer(r):
+        cap = r.isolation.max_output or container.MAX_OUTPUT
+        if kind == "tail":
+            # What Docker.run's capture keeps of a stdout past its cap: the cap and one byte, the last the token's first.
+            return 0, QUOTED + b"o" * (cap - len(QUOTED)) + TOKEN_RUN[:1], b"stand-in stderr " + QUOTED + b"\n"
+        return 0, QUOTED + b"o" * (cap - len(QUOTED) - len(TOKEN_RUN)) + TOKEN_RUN + b"oo", b""
+
+    world.fake.answers["mcp-fuzz.audience"] = answer
+    result = run.execute(world.call(), world.signed, world.public)
+    (ran,) = _tools(world.fake)
+    cap = ran.isolation.max_output or container.MAX_OUTPUT
+    assert result.status == "failed" and result.failure_class == failure.TOOL, (result.status, result.reasons)
+    facts = {"clean": [], "memkill": [run.MEM_BOTH], "unknown": [run.MEM_NO_COUNT]}[mem]
+    if kind == "tail":
+        # The cap check owns a cap overrun: output_cap, beside the partial tail's words, then the verdict's.
+        assert result.reasons == [f"output larger than {cap} bytes was discarded", run.KEY_TAIL_IN_OUTPUT, *facts], result.reasons
+        assert _failure(result) == "output_cap"
+    else:
+        # A whole token keeps today's words and failure, before the cap, with the verdict's reason beside it.
+        assert result.reasons == [run.KEY_IN_OUTPUT, *facts] and _failure(result) == "key_in_output", result.reasons
+    detail = ["the call's cgroup count could not be read"] if mem == "unknown" else None
+    _withheld(world, result, tmp_path, detail=detail)
+
+
+# Row-10 mutation survivor (run.py:3279, the cap branch's `and`): the cap branch seals an unreadable-source detail only
+# for an unknown verdict, never a decided one. MEM_COUNT_ONLY is the one "killed" verdict _unreadable_detail still has
+# words for (the parent count decided the kill; Docker's own record could not be read). The cap branch must record the
+# kill as a fact and leave detail None, because the verdict is decided, not unknown. Flipping the guard's `and` to `or`
+# would seal the Docker-unreadable words here though the outcome is "killed"; this pins detail None so that mutant dies.
+def test_a_token_cap_exit_with_a_count_only_kill_records_the_fact_but_seals_no_detail(token_world, tmp_path, monkeypatch):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    # MEM_COUNT_ONLY: the parent counted a kill (count True) while Docker's record could not be read (oom_killed None,
+    # with a why). Outcome "killed", not "unknown"; _unreadable_detail still has the Docker why the cap branch must not seal.
+    world.fake.memory = lambda r, c: (container.MemoryRecord(None, "docker inspect could not be read")
+                                      if not r.resolving else container.MemoryRecord(False))
+    world.fake.holder_count = True
+
+    def answer(r):
+        cap = r.isolation.max_output or container.MAX_OUTPUT
+        # Stdout past its cap, holding no token and ending in filler: no whole token, no partial tail, a plain cap overrun.
+        return 0, QUOTED + b"o" * (cap + 16), b"stand-in stderr " + QUOTED + b"\n"
+
+    world.fake.answers["mcp-fuzz.audience"] = answer
+    result = run.execute(world.call(), world.signed, world.public)
+    (ran,) = _tools(world.fake)
+    cap = ran.isolation.max_output or container.MAX_OUTPUT
+    assert run.KEY_IN_OUTPUT not in result.reasons and run.KEY_TAIL_IN_OUTPUT not in result.reasons, result.reasons
+    # The cap owns the class and reason; the count-only kill rides as a fact after it; no source is unreadable to seal.
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == (
+        "failed", [f"output larger than {cap} bytes was discarded", run.MEM_COUNT_ONLY], "output_cap", failure.TOOL), (
+        result.reasons, _failure(result))
+    _withheld(world, result, tmp_path)
+
+
+# The written tail rule had cases no site pinned. A killed
+# verdict at a docker run exit stays the tool's (tool_exit, class tool, not the docker exit's infra_transient); a clean
+# verdict takes its exit (a docker run exit 125 to 127 is docker/infra_transient, a plain non-zero tool_exit/tool) and
+# seals no memory detail; MEM_NO_DOCKER fails closed as docker with only Docker's own unreadable-why sealed. The two kill
+# verdicts an earlier round left off the tail block, MEM_COUNT_ONLY (Docker unreadable, the count a kill) and MEM_DISAGREE
+# (Docker a kill, the count not), are killed too, each tool_exit with its own reason and no sealed detail: a decided kill
+# seals none. count_only guards the tail block's `detail` `== "unknown"` guard (flipping it to `!= "clean"` would seal a detail here), and
+# the 126/127 clean cases guard DOCKER_EXITS (narrowing it to 125 would class them tool, counted, not Docker's own).
+@pytest.mark.parametrize("site", ["memory_kill_docker_exit", "clean_docker_exit_125", "clean_docker_exit_126",
+                                  "clean_docker_exit_127", "clean_exit_1", "no_docker", "count_only", "disagree"])
+def test_the_tail_rule_pins_a_killed_docker_exit_a_clean_exit_and_an_unreadable_docker_record(token_world, tmp_path, monkeypatch, site):
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    stdout_tail = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:1]
+    capped_err = QUOTED + b"e" * (container.MAX_STDERR - len(QUOTED) - 1) + TOKEN_RUN[:1]
+    plain_err = b"stand-in stderr " + QUOTED + b"\n"
+    if site == "memory_kill_docker_exit":
+        # A memory kill is the tool's exit whatever the code, a docker run exit (126) included: tool_exit, class tool,
+        # never the docker exit's own infra_transient (the killed branch does not read DOCKER_EXITS).
+        world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+        code, out, err = 126, stdout_tail, plain_err
+        expected, detail = ([run.MEM_BOTH, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL), None
+    elif site.startswith("clean_docker_exit_"):
+        # A clean verdict takes the exit: a docker run exit (125, 126, 127) is Docker's own, docker/infra_transient, no
+        # memory detail. The tail comes from the stderr cap, not the verdict. 125's default fake record is unreadable, so
+        # a clean one is set here, both sources read and neither a kill. 126 and 127 guard DOCKER_EXITS on the tail block.
+        world.fake.memory = lambda r, c: container.MemoryRecord(False)
+        code, out, err = int(site.rsplit("_", 1)[1]), _audience_reply(), capped_err
+        expected, detail = ([f"tool exited with {code}", run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT), None
+    elif site == "clean_exit_1":
+        # A clean verdict at a plain non-zero exit (1) is the tool's, tool_exit/tool, no memory detail.
+        code, out, err = 1, _audience_reply(), capped_err
+        expected, detail = (["tool exited with 1", run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL), None
+    elif site == "count_only":
+        # The count was a kill, Docker's record could not be read (MEM_COUNT_ONLY): a decided kill, tool_exit/tool, its
+        # own reason, and no sealed detail, though _unreadable_detail has the Docker why. Guards the tail block's `detail` unknown guard.
+        world.fake.memory = lambda r, c: (container.MemoryRecord(None, "docker inspect could not be read")
+                                          if not r.resolving else container.MemoryRecord(False))
+        world.fake.holder_count = True
+        code, out, err = 0, stdout_tail, plain_err
+        expected, detail = ([run.MEM_COUNT_ONLY, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL), None
+    elif site == "disagree":
+        # Docker recorded a kill, the parent count did not (MEM_DISAGREE): still killed, tool_exit/tool, its own reason,
+        # no sealed detail (both sources read).
+        world.fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+        world.fake.holder_count = False
+        code, out, err = 0, stdout_tail, plain_err
+        expected, detail = ([run.MEM_DISAGREE, run.KEY_TAIL_IN_OUTPUT], "tool_exit", failure.TOOL), None
+    else:  # no_docker: Docker's record unreadable, the count read clean -> unknown MEM_NO_DOCKER, closed as docker
+        world.fake.memory = lambda r, c: (container.MemoryRecord(None, "docker inspect could not be read")
+                                          if not r.resolving else container.MemoryRecord(False))
+        world.fake.holder_count = False
+        code, out, err = 0, stdout_tail, plain_err
+        expected, detail = ([run.MEM_NO_DOCKER, run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT), ["docker inspect could not be read"]
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (code, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    reasons, word, cls = expected
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == ("failed", reasons, word, cls), (result.reasons, _failure(result))
+    _withheld(world, result, tmp_path, detail=detail)
+
+
+# --- Commit 1b.4: a profile that opts in to the egress proxy ---------------------------------------------
+# The harness fills {proxy.url} and {proxy.trust} for a profile with a proxy map and sets the call's egress_proxy, a
+# field only it sets. Until the run loop starts the call's proxy (1b.5), a proxied call is refused after its dry run and
+# before anything is looked up, claimed or started. Each test below failed before 1b.4: the proxy map did not load.
+
+PROXY_MAP = {"mode": "terminate", "max_exchanges": 8, "max_log_bytes": 1 << 20, "max_body": 0, "max_reply": 1 << 20}
+
+
+def proxied_zap(tmp_path, monkeypatch) -> Path:
+    """A copy of the repository's catalog, profiles and build folders in which zap's baseline profile opts in to the
+    proxy and hands its tool both proxy slots, read in place of the checkout."""
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "egress", "wrapper"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    path = root / "profiles" / "web" / "zap.baseline.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["proxy"] = PROXY_MAP
+    for argv in data["argv_by_profile"].values():
+        argv += ["--proxy", "{proxy.url}", "--trust", "{proxy.trust}"]
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return root
+
+
+def test_a_callers_value_for_a_proxy_slot_is_refused_and_the_harness_value_is_used(verified, home, docker, tmp_path, monkeypatch):
+    proxied_zap(tmp_path, monkeypatch)
+    # A caller cannot name a proxy slot: no profile declares an input of that name, so each is refused before the gate.
+    for name in ("proxy.url", "proxy.trust", "proxy_url", "proxy"):
+        refused = run.execute(dict(ZAP_SCAN, inputs={**ZAP_SCAN["inputs"], name: "http://192.0.2.66:8080"}), verified[0], verified[2], dry_run=True)
+        assert refused.status == "refused" and refused.reasons[0].startswith(f"unknown input {name!r}"), refused.reasons
+    # The harness fills both slots with its own values, hashed into args_sha256, and sets egress_proxy whatever the
+    # caller sent.
+    dry = run.execute(dict(ZAP_SCAN, egress_proxy="off"), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    assert dry.argv[-4:] == ["--proxy", "http://127.0.0.1:9488", "--trust", "/knight/egress/trust.pem"]
+    assert dry.call["args_sha256"] == profile.args_sha256(dry.argv) and dry.call["egress_proxy"] == "terminate"
+    assert docker.calls == []
+    # A call to a profile with no proxy map drops a caller's egress_proxy and gets no proxy slot.
+    plain = run.execute(dict(SCAN, egress_proxy="terminate"), verified[0], verified[2], dry_run=True)
+    assert plain.status == "dry_run" and "egress_proxy" not in plain.call
+    assert not {"http://127.0.0.1:9488", "/knight/egress/trust.pem"} & set(plain.argv)
+
+
+def test_a_proxied_call_starts_its_proxy_beside_the_tool_and_is_done(verified, home, tmp_path, monkeypatch):
+    # An older Knight refused it: a proxied call was refused before the gate (run.NO_PROXY_RUN). The run loop now
+    # starts the call's proxy; tests/test_run_egress.py holds what its finish entry and run record say.
+    proxy_started(verified, home, tmp_path, monkeypatch)
+
+
+def proxy_started(verified, home, tmp_path, monkeypatch, report=None, **change):
+    """A proxied zap baseline behind the fake backend, its proxy ending as `report` says (a whole call by default)."""
+    proxied_zap(tmp_path, monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: zap_report(("GET", "/ftp"))
+    fake.egress_report = report or run.egress.Report(exchanges=0, refused={}, complete=True, unstopped=False)
+    result = run.execute(dict(ZAP_SCAN, **change), verified[0], verified[2])
+    if report is None:
+        assert result.status == "done", result.reasons
+        body = sealed.body(result.record)
+        assert body["call"]["egress_proxy"] == "terminate" and body["proxy"]["exchanges"] == 0
+        (tool,) = fake.tools
+        assert tool.egress_image == "knight-egress:test" and tool.egress_spec.max_exchanges == PROXY_MAP["max_exchanges"]
+    return result
+
+
+def test_a_token_call_that_also_asks_for_the_proxy_is_refused_before_any_token_or_authority(verified, home, tmp_path, monkeypatch):
+    # A token call never runs behind the egress proxy (its token would land in the
+    # proxy's sealed log the watch never searches). token_route is forced to name a row for a proxied call, so the first
+    # stop (the early raise in _execute's first try) refuses it; open_for_call and egress.issue must never run. That
+    # early stop fires here, before toolkey.ready and the gate, so this test pins the first stop;
+    # the below-gate stop has the same condition and is never reached while the early one stands (its presence is pinned
+    # by test_both_token_behind_proxy_stops_are_present_in_execute). An older proxy had no token route and an older
+    # token route no proxy, so this pins the two together.
+    proxied_zap(tmp_path, monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["zap.baseline"] = lambda r: zap_report(("GET", "/ftp"))
+    fake.egress_report = run.egress.Report(exchanges=0, refused={}, complete=True, unstopped=False)
+    monkeypatch.setattr(run, "token_route", lambda prof, call, inputs: (toolkey.Row("mcp", "mcp-call", "call_token"), "stand-in-server"))
+    monkeypatch.setattr(run.toolkey, "ready", lambda *a, **k: None)
+
+    def _never_open(*a, **k):
+        raise AssertionError("the token was opened past the proxy guard")
+
+    def _never_issue(*a, **k):
+        raise AssertionError("the egress authority was made past the proxy guard")
+
+    monkeypatch.setattr(run.toolkey, "open_for_call", _never_open)
+    monkeypatch.setattr(run.egress, "issue", _never_issue)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.reasons == [run.TOKEN_BEHIND_PROXY]
+
+
+def test_a_dry_run_of_a_token_call_behind_the_proxy_is_refused_not_run_as_a_dry_run(verified, home, tmp_path, monkeypatch):
+    # The token-behind-proxy refusal is raised in the first try of _execute, above the dry-run
+    # return, so a dry run of such a call is refused with TOKEN_BEHIND_PROXY, never returned as a dry run. The merge's
+    # only guard sat below the gate, long after the dry-run return, so a dry run of the same call returned dry_run and a
+    # plan batch could be signed for a call this host always refuses.
+    proxied_zap(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, "token_route", lambda prof, call, inputs: (toolkey.Row("mcp", "mcp-call", "call_token"), "stand-in-server"))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2], dry_run=True)
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.reasons == [run.TOKEN_BEHIND_PROXY]
+
+
+def test_a_token_call_behind_the_proxy_is_refused_before_the_gate_the_lookup_and_the_image(verified, home, tmp_path, monkeypatch):
+    # The refusal is raised before toolkey.ready, the gate and any image build, so a real
+    # proxied token call is refused with none of them run. The merge's guard sat below all of them (after toolkey.ready,
+    # the gate, the images and a lab-name lookup), so a real call did that work before it was refused.
+    proxied_zap(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, "token_route", lambda prof, call, inputs: (toolkey.Row("mcp", "mcp-call", "call_token"), "stand-in-server"))
+
+    def _never(what):
+        def stub(*a, **k):
+            raise AssertionError(f"{what} ran for a token call behind the proxy")
+        return stub
+
+    monkeypatch.setattr(run.toolkey, "ready", _never("toolkey.ready"))
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    monkeypatch.setattr(run.images, "ensure", _never("an image build"))
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.reasons == [run.TOKEN_BEHIND_PROXY]
+
+
+def test_a_real_token_call_with_the_proxy_added_is_refused_before_any_token_slot_or_authority(token_world, audience_profile, monkeypatch):
+    # The guard test above stubs token_route to a made-up server, so without the guard
+    # toolkey.slot refuses that server first and the never-open/never-issue stubs never run, so it proves the guard only
+    # weakly. This case adds a proxy map to the real audience profile (the fixture serves it without validation), so the
+    # real token route, the real reports slot (which holds a token) and egress.issue are all live. The images are stubbed
+    # and the fake given an egress report, so without the guards the call would reach the backend: it would open the
+    # token (world.opened), make the egress authority (issued, and an egress_authority entry in the chain) and run the
+    # tool, its token in the proxy's sealed log. So every negative assertion below bites on the guard-less path, not
+    # vacuously because a missing docker stopped the call at an image build first. The
+    # early guard fires first and before even the lab-name lookup, so `world.fake.runs == []` pins the first stop: with
+    # only the late guard the call would reach that lookup and fake.runs would hold its one resolving run.
+    world = token_world
+    audience_profile["proxy"] = dict(PROXY_MAP)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    world.fake.egress_report = run.egress.Report(exchanges=0, refused={}, complete=True, unstopped=False)
+    issued = []
+    real_issue = run.egress.issue
+
+    def _spy_issue(*a, **k):
+        # Record the call and make the real authority: a stub that returned None let a both-
+        # stops-removed run crash at launch.issued.leaf.zero() before any negative assertion ran. Delegating makes the
+        # real egress_authority entries and leaf, so the chain and the backend's own refusal are what the assertions bite.
+        issued.append(True)
+        return real_issue(*a, **k)
+
+    monkeypatch.setattr(run.egress, "issue", _spy_issue)
+    before = _slot_entries()
+    kinds_before = len([e for e in audit.read("lab-001")])
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "refused" and result.failure_class == failure.POLICY, (result.status, result.reasons)
+    assert result.reasons == [run.TOKEN_BEHIND_PROXY]
+    # Nothing opened, issued, started or looked up; the slot is untouched. fake.runs == [] pins the early guard (the
+    # lab-name lookup, the token open and egress.issue would all run without it).
+    assert world.opened == [] and issued == []
+    assert world.fake.runs == [] and world.fake.boxes == []
+    assert _slot_entries() == before
+    # No start, authority or tool_key entry joined the chain past the refusal.
+    added = {e["kind"] for e in audit.read("lab-001")[kinds_before:]}
+    assert not (added & {"call_started", run.egress.AUTHORITY, run.egress.AUTHORITY_END, toolkey.TOOL_KEY_ENTRY}), added
+    # The record is a refusal's: it keeps no evidence of the tool's output, since the tool never ran.
+    assert result.record is not None
+    rec = json.loads(sealed.text(result.record))
+    assert rec["status"] == "refused" and rec.get("evidence_sha256") is None and result.evidence_sha256 is None
+
+
+def test_both_token_behind_proxy_stops_are_present_in_execute():
+    # _execute refuses a token call behind the proxy at two stops,
+    # the early raise in the first try (before the gate) and the late guard below the gate, kept as a bug's net. The two
+    # share a condition and the early one fires first, so no black-box test can reach the second stop while the first
+    # stands; this source check pins that the second stop is still there, so dropping it is caught.
+    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+    (execute,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_execute"]
+    early = [n for n in ast.walk(execute) if isinstance(n, ast.Raise) and "TOKEN_BEHIND_PROXY" in ast.unparse(n)]
+    late = [n for n in ast.walk(execute) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id == "refuse" and "TOKEN_BEHIND_PROXY" in ast.unparse(n)]
+    assert len(early) == 1, "the early (first-try) token-behind-proxy raise is missing or duplicated"
+    assert len(late) == 1, "the late (below-gate) token-behind-proxy refuse is missing or duplicated"

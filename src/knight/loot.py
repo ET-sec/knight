@@ -22,7 +22,13 @@ keeps one id across scans that carry different session values (decision
 field's own text, or `secret` for a value only another field showed, so what
 else the scan saw never changes it. Each link of a crawl page (`location`,
 `forms[].action`, `scripts[]`) gets the kind alone too, since the graph reads
-it as a URL on the origin. The handle is `L-` and 12 hexadecimal characters
+it as a URL on the origin. A sqlmap record's `url` and `payload` and an ffuf
+record's `url` and `redirect_location` get the full handle as well; a sqlmap
+payload is also read as the pairs of the place sqlmap sent it in
+(ROW_DETECTORS), a value only another field showed is left bare in a URL only
+where it begins in the host or port, to hold the origin (KEEPS), and a field the scrub cuts back to its cap
+sets its row's `payload_truncated`, `url_truncated` or
+`redirect_location_truncated` (CUT_FLAG). The handle is `L-` and 12 hexadecimal characters
 of a hash-based message authentication code (HMAC) with SHA-256 over the kind
 and the value, under the 32-byte handle key the engagement's writer card
 holds (keystore.WriterCard.loot_key), so the same secret maps to the same
@@ -38,12 +44,14 @@ the store.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable, Iterator, Mapping
+import urllib.parse
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 
 from knight import keystore, parse, records
@@ -54,6 +62,11 @@ FIELDS: dict[str, dict[str, int]] = {
     "zap_json_v1": {"evidence": parse.MAX_FIELD, "attack": parse.MAX_FIELD, "param": parse.MAX_FIELD, "path": parse.MAX_URL},
     # `name[]` is each string in the list `name`; `name[].key` is that key of each mapping in the list.
     "scrapling_crawl_v1": {"path": parse.MAX_FIELD, "title": parse.MAX_FIELD, "location": parse.MAX_FIELD, "forms[].action": parse.MAX_FIELD, "scripts[]": parse.MAX_FIELD},
+    # The URL sqlmap tested with the payload it sent, and the URL ffuf asked for with the redirect its reply named: each
+    # can carry a session value the target handed out. Each gets the full handle, and the URLs keep the MAX_URL cap
+    # parse._said_url reads them at.
+    "sqlmap_json_v1": {"url": parse.MAX_URL, "payload": parse.MAX_FIELD},
+    "ffuf_json_v1": {"url": parse.MAX_URL, "redirect_location": parse.MAX_URL},
 }
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
 # values, and a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs.
@@ -66,14 +79,75 @@ VALID: dict[str, Callable[[str], bool]] = {
     "path": lambda text: parse.PATH.fullmatch(text) is not None,
     **{link: (lambda text: parse._local(text) == text) for link in ("location", "forms[].action", "scripts[]")},
 }
+
+
+def _same_authority(before: str, after: str) -> bool:
+    """Whether a URL keeps its scheme, host and port once scrubbed: the run loop and every reader take the URL's origin
+    from those, so a scrubbed URL that would name another one is not kept. The host and port alone, not the whole
+    netloc: a URL's authority can hold userinfo (`user:password@host`), and a password another field showed sitting
+    there must be redacted, so it is not part of the kept place. `.port` raises on a bad port, caught here as not kept."""
+    try:
+        was, now = urllib.parse.urlsplit(before), urllib.parse.urlsplit(after)
+        return (was.scheme, was.hostname, was.port) == (now.scheme, now.hostname, now.port)
+    except ValueError:
+        return False
+
+
+# Whether a field that gets the full handle still reads once every found value is replaced in it, given its text before
+# and after: the gate on whether the plain redaction is kept. A URL a tool asked for must keep its host and port, which a
+# value another field showed (a redirect's session value equal to the host and port, say) would otherwise rewrite. Only
+# the host and port are kept bare against a foreign value: the scheme, the userinfo and the path are not, so a foreign
+# value that begins in any of them is redacted, even where it runs on into the host, which then reads as a handle.
+KEEPS: dict[str, Callable[[str, str], bool]] = {"url": _same_authority}
+
+
+def _authority_span(text: str) -> tuple[int, int]:
+    """The half-open span of a URL's host and port: the place kept against a value another field showed when the plain
+    redaction broke the URL. Located by hand from an anchored scheme match, with urlsplit used only to validate, so an
+    odd scheme cannot reopen the hole. The scheme must sit at the start (the anchored match), so a `://` later in the
+    path or query is never read as the authority; the authority then runs to the first `/`, `?` or `#`. Three cases give
+    (0, 0), the whole field redactable (fail closed) so nothing another field showed is kept bare outside a real host and
+    port: no scheme at the start (no origin to keep); an authority `urlsplit` cannot parse (a port that is not a valid
+    port number, numeric and in range, or a bad bracketed host), the whole authority `text[start:end]` validated, not
+    only the host and port after the `@`, so this span and the gate `_same_authority` agree on a `[` in the userinfo too;
+    and a backslash before the first `/`, `?` or `#`, since a browser reads a backslash as a path separator
+    but `urlsplit` reads it as part of the host, so what is userinfo and what is host is ambiguous and the whole thing is
+    refused (a value before the backslash must not be kept bare as a host urlsplit reads as userinfo)."""
+    m = re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", text)
+    if m is None:
+        return (0, 0)
+    start = m.end()
+    end = len(text)
+    for i in range(start, len(text)):
+        if text[i] == "\\":
+            return (0, 0)
+        if text[i] in "/?#":
+            end = i
+            break
+    at = text.rfind("@", start, end)
+    lo = at + 1 if at != -1 else start
+    try:
+        _ = urllib.parse.urlsplit("//" + text[start:end]).port
+    except ValueError:
+        return (0, 0)
+    return (lo, end)
+
+
 # A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
 MIN_LENGTH = 8
 # A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
 # scrub is idempotent and no value in the store is a fragment of the handle text.
 HANDLE_TEXT = re.compile(r"loot:|L-[0-9a-f]{12}")
-# The flag a parser sets on a row whose field it cut, set too when the scrub cuts that field: the ZAP parser's path. A
-# crawl page has no such flag for its path (its `truncated` is about the body), and graph._page refuses one over the cap.
-CUT_FLAG = {"path": "path_truncated"}
+# The flag a parser sets on a row whose field it cut, set too when the scrub cuts that field: the ZAP parser's path,
+# sqlmap's payload, and the URLs of sqlmap and ffuf, which their parsers refuse past MAX_URL and so give as False, but
+# which a handle longer than the value it stands for can push past the cap. A crawl page has no such flag for its path
+# (its `truncated` is about the body), and graph._page refuses one over the cap.
+CUT_FLAG = {
+    "path": "path_truncated",
+    "payload": "payload_truncated",
+    "url": "url_truncated",
+    "redirect_location": "redirect_location_truncated",
+}
 # A placeholder or a handle as scrub writes it.
 WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
 
@@ -103,8 +177,43 @@ class LootError(Exception):
     """A secret the output carried could not be moved to the loot store."""
 
 
+class TooManySecrets(LootError):
+    """The output carried more distinct secrets than the scrub's cap: the target flooded a field, so the call fails as
+    the target's doing rather than build an N-way replacement and write one store object per secret in the Knight parent."""
+
+
+# The most distinct secrets one scrub moves. The detector pass is bounded by the parser's own input and record caps, but
+# the replacement alternation and the one store object written per secret both grow with the distinct count, in the
+# Knight parent outside the parse sandbox, so a target that answers every guess with a fresh session value is refused
+# past this cap (as parse's MAX_PATHS and MAX_INJECTIONS refuse their counts), well above any real scan's few session values.
+MAX_SECRETS = 1000
+# The scrub re-detects on its own output to catch a value a replacement exposed at a word boundary. A target can chain
+# this (each exposed value exposes the next), so the fixed point is bounded two ways: a handle the scrub wrote is masked
+# before each re-detection (so `{loot:cookie:...}` is never read as a `Cookie:` header), and the rounds are capped. A
+# real scan settles in one or two rounds; past the cap the whole call is refused as a flood.
+SCRUB_ROUND_CAP = 8
+# The byte a handle's span is masked to for re-detection: NUL, which no parsed tool output carries. It is not a word
+# character, so a `\b` a shape needs still forms beside it, and a header regex whose value class excludes whitespace
+# (`Authorization:` reads `[^\s,;]+`) reads it as the credential rather than skipping a space run to re-read the word
+# before it as a bare credential. `_worth` rejects any value that holds it, so a masked run is never itself
+# detected, counted or sealed, and a value spanning a masked span (a private-key block with a handle inside)
+# is dropped rather than kept as a phantom with no occurrence in the real text.
+_MASK = "\x00"
+# Every handle boundary in a captured value: a mask byte (a placeholder the scrub masked before re-detection), a whole
+# `{loot:...}` literal, or a fragment of handle text (`HANDLE_TEXT`, a bare `loot:` or `L-<hex>` a target planted). A
+# detector splits its capture here so a real secret beside handle text, masked or planted and whole or partial, is
+# isolated on either side rather than read through into one capture that `_worth` then rejects whole.
+# A value with no handle text is itself, so an ordinary secret is read exactly as before.
+_BOUNDARY = re.compile(WRITTEN.pattern + "|" + HANDLE_TEXT.pattern + "|" + re.escape(_MASK))
+
+
+def _pieces(value: str) -> list[str]:
+    """`value` split at every handle boundary (`_BOUNDARY`), so a secret beside a masked or planted handle is isolated."""
+    return _BOUNDARY.split(value)
+
+
 def _worth(value: str) -> bool:
-    return len(value) >= MIN_LENGTH and not value.isspace() and not HANDLE_TEXT.search(value)
+    return len(value) >= MIN_LENGTH and not value.isspace() and _MASK not in value and not HANDLE_TEXT.search(value)
 
 
 def _cookies(text: str) -> Found:
@@ -117,8 +226,10 @@ def _cookies(text: str) -> Found:
         for pair in pairs:
             name, equals, value = pair.partition("=")
             value = value.strip().strip('"')
-            if equals and name.strip() and " " not in value and _worth(value):
-                out.append(("cookie", value))
+            if equals and name.strip():
+                for piece in _pieces(value):
+                    if " " not in piece and _worth(piece):
+                        out.append(("cookie", piece))
     return out
 
 
@@ -127,18 +238,35 @@ def _url_values(text: str) -> Found:
     out: Found = []
     for m in URL_VALUE.finditer(text):
         name, value = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(3), m.group(4))
-        if SECRET_NAME.fullmatch(name) and _worth(value):
-            out.append(("url_secret", value))
+        if SECRET_NAME.fullmatch(name):
+            for piece in _pieces(value):
+                if _worth(piece):
+                    out.append(("url_secret", piece))
     return out
 
 
 def _authorization(text: str) -> Found:
     """The credential of an `Authorization:` header; a scheme name standing alone is the header's challenge form, not a secret."""
-    return [("authorization", m.group(1)) for m in AUTHORIZATION.finditer(text) if m.group(1).lower() not in AUTH_SCHEMES and _worth(m.group(1))]
+    out: Found = []
+    for m in AUTHORIZATION.finditer(text):
+        for piece in _pieces(m.group(1)):
+            if piece.lower() not in AUTH_SCHEMES and _worth(piece):
+                out.append(("authorization", piece))
+    return out
 
 
 def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
-    return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]
+    # A shape whose character class can run into handle text (a JWT or Slack token swallows a trailing `L-<hex>`) is split
+    # at the boundary so the real token before it is isolated and redacted, not rejected whole as handle-bearing (row 12
+    # M1). A leading fragment whose last character is a word character (an `L-<hex>`) is not split out: the shape's `\b`
+    # anchor fails against those trailing word characters, so the shape does not match and the token stays bare, exactly as
+    # a plain prefix of word characters would leave it. A leading `loot:` or `{loot:...}` fragment ends in a non-word
+    # character, so the boundary does form and the token is detected and redacted (a word-boundary property of
+    # the shapes, not a handle-text weakness; see LIMITATIONS). A private key is not
+    # split either: a planted `{loot:...}` inside a key breaks the block, and splitting would redact the block's framing.
+    if kind == "private_key":
+        return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]
+    return lambda text: [(kind, piece) for m in pattern.finditer(text) for piece in _pieces(m.group(0)) if _worth(piece)]
 
 
 # Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is.
@@ -159,6 +287,80 @@ def detect(text: str) -> Found:
     found: dict[str, str] = {}
     for detector in DETECTORS:
         for kind, value in detector(text):
+            found.setdefault(value, kind)
+    return [(kind, value) for value, kind in found.items()]
+
+
+# Where a pair's value ends in a payload: at a space, a quote, a bracket or a separator, so the injected text after a
+# value (`' AND 1=1-- -`) is never part of it.
+PAIR_VALUE = re.compile(r"""[^\s"'`()<>;&,\\]+""")
+# A Cookie-place value ends at a space, a quote, a backtick, the `;` the place splits on, a `)`, or a `,(` (a comma
+# opening a subquery), so a quoted or comma-holding session value is read whole while injection text appended after it is
+# left out, giving one session the same handle whatever payload carried it (a bare comma inside a value is kept). It does
+# not end at `&`: cookies are joined with `;`, never `&`, so an `&` is part of one cookie's value (`a=b&c=d`), and cutting
+# there left the tail bare where the base read the whole value.
+COOKIE_PAIR_VALUE = re.compile(r"""(?:[^\s"'`;),]|,(?!\())+""")
+
+
+def _payload_pairs(text: str, row: Mapping[str, Any]) -> Found:
+    """The session values of a sqlmap payload, read as the pairs of the place sqlmap sent it in.
+
+    sqlmap's payload is the whole query, body or cookie string it sent with the test in it, so a session value can be
+    the first pair, with no `?` or `&` before it, or a cookie after a `; `, which the URL and cookie line detectors never
+    read. The payload is split on `&` and `;`, each piece stripped of spaces, and each value read up to its first space,
+    quote, bracket or separator. In the Cookie place every named pair is a cookie, as the cookie line detector reads one;
+    in any other place only a pair whose name says session, token, key, secret or password is kept. The URI place's
+    payload is a URL, which the URL detector reads already.
+    """
+    place = row.get("place")
+    if not isinstance(place, str) or place == "URI":
+        return []
+    cookie = place == "Cookie"
+    out: Found = []
+    # In the Cookie place the payload is split on `;` and a value, a leading quote stripped, ends at a space, a quote or
+    # the next `;`, so a quoted, bracketed or comma-holding session value is read whole (COOKIE_PAIR_VALUE) while an
+    # injection appended after it is left out; in any other place the payload is split on `&` and `;` and a value ends at
+    # the first space, quote, bracket or separator, so injected text after it (`' AND 1=1`) is never part of it.
+    for piece in re.split(r";" if cookie else r"[&;]", text):
+        name, equals, value = piece.strip().partition("=")
+        name = name.strip()
+        if not equals or not name:
+            continue
+        if cookie:
+            v = value.strip()
+            # Strip a matching quote/apostrophe/backtick wrapper, and a lone leading one too: sqlmap appends its injection
+            # after the value (`sid="VALUE" AND 1=1`), so the closing quote is not at the end and the pair is unbalanced;
+            # the base stripped a leading `"` here, and not stripping it left COOKIE_PAIR_VALUE unable to match at the
+            # quote and the session value bare.
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'`":
+                v = v[1:-1]
+            elif v and v[0] in "\"'`":
+                v = v[1:]
+            token = COOKIE_PAIR_VALUE.match(v)
+            if token is not None:
+                for part in _pieces(token.group(0)):
+                    if _worth(part):
+                        out.append(("cookie", part))
+        else:
+            token = PAIR_VALUE.match(value.strip())
+            if token is not None and SECRET_NAME.fullmatch(name):
+                for part in _pieces(token.group(0)):
+                    if _worth(part):
+                        out.append(("url_secret", part))
+    return out
+
+
+# The detectors a field gets on top of DETECTORS, each reading the field's text with the rest of its row.
+ROW_DETECTORS: dict[str, Callable[[str, Mapping[str, Any]], Found]] = {"payload": _payload_pairs}
+
+
+def _detect_in(field: str, text: str, row: Mapping[str, Any]) -> Found:
+    """detect(text), then the field's own row detector, each value once under the first kind that named it, so a shape
+    found in a pair keeps the name of what it is."""
+    found = {value: kind for kind, value in detect(text)}
+    extra = ROW_DETECTORS.get(field)
+    if extra is not None:
+        for kind, value in extra(text, row):
             found.setdefault(value, kind)
     return [(kind, value) for value, kind in found.items()]
 
@@ -237,61 +439,375 @@ def _cap(limit: int, text: str) -> str:
     return text[:limit]
 
 
+SCAN_STEPS = 0
+"""How many automaton transitions the scans so far have taken; a test reads the delta to pin that the replacement is
+one pass over the text whatever the secret count, so a target cannot drive the parent's cost up by planting more."""
+
+
+class _Scanner:
+    """An Aho-Corasick automaton over the reversed secret strings.
+
+    `scan` makes one right to left pass over the text. Because the automaton holds the reversed secrets, a reversed
+    secret ending at a scanned position is a secret starting at that position, so `out[state]` gives the longest secret
+    that begins there. `replace` then walks those starts left to right (`_emit_union`): where occurrences do not overlap
+    it takes the longest secret at each start, which is exactly what the old longest-first regex alternation `.sub` did;
+    where they overlap it redacts the union of their spans, so a shorter secret that shares a longer one's end, or a
+    repeated or self-overlapping one, is covered rather than left bare (the old regex and a forward automaton left such a
+    tail in the clear). A seeded differential test checks the non-overlapping case against the old regex.
+    Each character is scanned a bounded number of times however many secrets there are, so the superlinear cost of a
+    regex alternation over shared prefix values (which a target can plant below the count cap) is gone. That bound is on
+    the scan only: `_emit_union` re-slices and re-hashes every absorbed occurrence, so a self-overlapping value (the same
+    run starting at nearly every index) costs about n times the longest detected value, not a linear pass. It stays
+    bounded by the field caps (n is at most the field's cap), so it is a cost ceiling, not an unbounded blow-up.
+    """
+
+    __slots__ = ("_fail", "_goto", "_out")
+
+    def __init__(self, words: Iterable[str]) -> None:
+        goto: list[dict[str, int]] = [{}]
+        length: list[int] = [0]
+        for word in words:
+            # No scanned value holds a whole `{loot:...}`: `_worth` rejects any value matching `HANDLE_TEXT` and a
+            # detector splits its capture at `_BOUNDARY`. `_emit_union`'s clamp relies on this (a value that spanned a
+            # whole placeholder could leave secret bytes past it bare), so it is refused here where the words are read.
+            # A `LootError` fails the scrub cleanly through its own handlers; an `assert` would escape as an uncaught
+            # non-`LootError` after the tool ran, and vanish under `python -O`.
+            if WRITTEN.search(word):
+                raise LootError("a scanned value holds a whole placeholder")
+            state = 0
+            for ch in reversed(word):
+                nxt = goto[state].get(ch)
+                if nxt is None:
+                    nxt = len(goto)
+                    goto.append({})
+                    length.append(0)
+                    goto[state][ch] = nxt
+                state = nxt
+            if state:
+                length[state] = len(word)
+        fail = [0] * len(goto)
+        out = [0] * len(goto)
+        queue = list(goto[0].values())
+        head = 0
+        while head < len(queue):
+            state = queue[head]
+            head += 1
+            out[state] = length[state] if length[state] else out[fail[state]]
+            for ch, nxt in goto[state].items():
+                queue.append(nxt)
+                f = fail[state]
+                while f and ch not in goto[f]:
+                    f = fail[f]
+                fail[nxt] = goto[f].get(ch, 0)
+        self._goto = goto
+        self._fail = fail
+        self._out = out
+
+    def scan(self, text: str) -> dict[int, int]:
+        """`{start: length}` for the longest secret starting at each position (a right-to-left pass over the reversed
+        automaton: out[state] at position i is the longest secret starting at i, so each position is written once)."""
+        global SCAN_STEPS
+        goto, fail, out = self._goto, self._fail, self._out
+        best: dict[int, int] = {}
+        state = 0
+        steps = 0
+        for i in range(len(text) - 1, -1, -1):
+            ch = text[i]
+            while state and ch not in goto[state]:
+                state = fail[state]
+                steps += 1
+            state = goto[state].get(ch, 0)
+            steps += 1
+            length = out[state]
+            if length:
+                best[i] = length
+        SCAN_STEPS += steps
+        return best
+
+    def replace(self, text: str, repl: Callable[[str], str]) -> str:
+        """`text` with every secret replaced by `repl(secret)`, in one right-to-left pass. Where detected values overlap,
+        the union of their spans is replaced so no character of any survives; non-overlapping values give the old
+        longest-first result, one handle per value."""
+        return _emit_union(text, self.scan(text), repl)
+
+
+def _emit_union(text: str, best: Mapping[int, int], repl: Callable[[str], str], keep: frozenset[int] = frozenset()) -> str:
+    """`text` with each occurrence in `best` (start -> length of the longest secret starting there) replaced by `repl`.
+    Overlapping occurrences are redacted as a union: the walk takes the secret at each start, then absorbs every secret
+    that begins inside the span so far and reaches past its end, so no character of any occurrence survives; one that
+    ends within the span is covered by the enclosing handle and not emitted again. Non-overlapping occurrences give one
+    handle each, the old longest-first regex result. An index in `keep` whose occurrence is taken has its first character
+    emitted literally before the handle (the handle still stands for the whole value): the caller uses it to hold a url
+    separator a value another field showed would otherwise take with it."""
+    if not best:
+        return text
+    # From round two on, `text` already holds `{loot:...}` placeholders. A handle whose value happens to equal a kind
+    # name (`url_secret`) would otherwise match the kind inside a placeholder and nest it (`{loot:{loot:...}}`), so an
+    # occurrence wholly inside a written span is dropped (its real value was replaced in an earlier round). One that
+    # begins inside a span but runs past it (a target chose a value whose head matches a placeholder tail) is not dropped:
+    # it is moved past the span, keeping the placeholder and redacting the exposed tail, keyed on the full value so `repl`
+    # still names the secret.
+    spans = [(w.start(), w.end()) for w in WRITTEN.finditer(text)]
+    override: dict[int, str] = {}
+    if spans:
+        # A move past a placeholder must clear the whole run of back-to-back placeholders it lands in, or it would write
+        # into one of them. The spans are sorted and disjoint (one finditer pass), so `chain_end[i]`, the end
+        # of the maximal run of adjacent placeholders beginning at span i, is precomputed once and a bisect finds the span
+        # a position is in; the resolution stays linear in the number of placeholders a target can plant.
+        span_starts = [a for a, _ in spans]
+        chain_end = [b for _, b in spans]
+        for i in range(len(spans) - 2, -1, -1):
+            if spans[i][1] == spans[i + 1][0]:
+                chain_end[i] = chain_end[i + 1]
+
+        def span_of(pos: int) -> int | None:
+            i = bisect.bisect_right(span_starts, pos) - 1
+            return i if i >= 0 and pos < spans[i][1] else None
+
+        chosen: dict[int, tuple[int, str | None]] = {}
+
+        def consider(pos: int, length: int, value: str | None) -> None:
+            if length > 0 and length > chosen.get(pos, (0, None))[0]:
+                chosen[pos] = (length, value)
+
+        # The clamp below moves an occurrence that runs into a later placeholder to that placeholder's start, never into
+        # it, and so never redacts the placeholder's own text. It is leak-free only because no detected occurrence can
+        # contain a whole `{loot:...}`: `_worth` rejects any value matching `HANDLE_TEXT` (every placeholder holds
+        # `loot:`), and a detector splits its capture at `_BOUNDARY`, so an occurrence reaches a later placeholder by at
+        # most its `{loot` prefix (placeholder text, not secret) and any real secret past the placeholder is a separate
+        # occurrence with its own handle. `_Scanner.__init__` refuses a violating word with `LootError` where the
+        # automaton is built (row 16 L3, raised not asserted since row 17).
+        for s, length in best.items():
+            i = span_of(s)
+            if i is None:
+                # The occurrence starts outside any placeholder. If it runs on into a later placeholder, clamp its end to
+                # that placeholder's start so it never writes into it, keyed on the full value so `repl` still names the
+                # secret; otherwise it is emitted whole as before (the plain-text start of the same residue).
+                nxt = bisect.bisect_right(span_starts, s)
+                if nxt < len(spans) and s + length > span_starts[nxt]:
+                    consider(s, span_starts[nxt] - s, text[s : s + length])
+                else:
+                    consider(s, length, None)
+            elif s + length > chain_end[i]:
+                # The occurrence runs past the run of placeholders it starts in: redact the exposed tail from the run's
+                # end, keyed on the full value so `repl` still names the secret. A tail wholly inside the run is dropped.
+                # The tail's end is clamped to the start of the next placeholder, so a tail that crosses a gap into a
+                # non-adjacent placeholder redacts only the gap and never writes into that placeholder.
+                nxt = bisect.bisect_right(span_starts, chain_end[i])
+                end = min(s + length, span_starts[nxt]) if nxt < len(spans) else s + length
+                consider(chain_end[i], end - chain_end[i], text[s : s + length])
+        best = {pos: length for pos, (length, _value) in chosen.items()}
+        override = {pos: value for pos, (_length, value) in chosen.items() if value is not None}
+        if not best:
+            return text
+    n = len(text)
+    starts = sorted(best)
+    parts: list[str] = []
+    i = 0
+    k = 0
+    m = len(starts)
+    while i < n:
+        if k < m and starts[k] == i:
+            if i in keep:
+                parts.append(text[i])
+            end = i + best[i]
+            parts.append(repl(override.get(i) or text[i : i + best[i]]))
+            k += 1
+            while k < m and starts[k] < end:
+                j = starts[k]
+                if j + best[j] > end:
+                    parts.append(repl(override.get(j) or text[j : j + best[j]]))
+                    end = j + best[j]
+                k += 1
+            i = end
+        else:
+            parts.append(text[i])
+            i += 1
+    return "".join(parts)
+
+
 def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:
     """The parsed records with every secret in `fields` (field name to its parser's cap, as FIELDS lists them) moved to the loot store, and how many distinct secrets moved.
 
-    Two passes: the detectors find the values in every record of the batch, then
-    every occurrence of each value is replaced in every record's text fields, so
-    an evidence field that holds a bare value found in a URL goes too. The input
-    list is not changed. Nothing is written when nothing is found.
+    The detectors find the values across the whole batch, every occurrence of each is replaced in every text field, then
+    the scrubbed rows are read again: a replacement can expose a value a detector only reads at a word boundary (a
+    handle's closing brace before an `ey...` token), so the scrub runs to a fixed point, re-detecting on its own output
+    and replacing until nothing new is found, counting every round against MAX_SECRETS so the write is the call a flood
+    refuses, never a later read. A written handle's own span is masked to a neutral byte before each re-detection, so its
+    text (`cookie:`) is never read as a header, and the rounds are capped (SCRUB_ROUND_CAP); a chain a target shapes to
+    expose one value a round is refused as a flood. The loot objects are sealed only once the fixed point is reached, so
+    a refused call writes nothing. One pass per round replaces every secret at once (loot._Scanner), longest value first
+    at each start, so the parent never pays the superlinear cost of a regex alternation over shared prefix values a
+    target can plant below the count cap. The input list is not changed, and nothing is written when nothing is found. What a
+    replacement leaves: a value another field showed that begins in a URL's host or port is left whole, no byte of it
+    redacted (one running on into the path, query or fragment included), so the origin still reads, unless a later
+    resolution pass, after a scheme or userinfo value was redacted, reads the rewritten url as having no origin or a
+    malformed one and redacts the host and port too (secrecy wins); a value another field showed that begins at a page
+    path's first character, left whole (it costs only itself); and the one boundary byte kept literal before a redacted
+    occurrence that begins exactly at it, which is the authority-end `/`, `?` or `#` before a foreign value that
+    begins there, or the leading `/` before an own value at a page path's first character. A foreign value that begins in
+    the scheme, userinfo, path, query or fragment is redacted, one running on from the scheme or userinfo into the host
+    included, and an own value anywhere is redacted (see `_emit_union` and the fallbacks below).
     """
-    found: dict[str, str] = {}
-    for row in rows:
-        if isinstance(row, dict):
-            for field in fields:
-                for _, _, value in _texts(row, field):
-                    for kind, secret in detect(value):
-                        found.setdefault(secret, kind)
-    if not found:
-        return list(rows), 0
-    key = _key(engagement)
-    handles = {secret: (kind, _keep(engagement, run_id, tool, key, kind, secret)) for secret, kind in found.items()}
-    # One pass over the text, longest value first, so a value that contains another is replaced whole and no replacement
-    # is ever rescanned: a planted value equal to a piece of the handle text cannot rewrite a handle already written.
-    secrets_found = re.compile("|".join(re.escape(s) for s in sorted(handles, key=len, reverse=True)))
+    handles: dict[str, tuple[str, str]] = {}
+    secrets_found = _Scanner(handles)
+    key: bytes | None = None
 
-    def full(m: re.Match[str]) -> str:
-        kind, h = handles[m.group(0)]
+    def full(secret: str) -> str:
+        kind, h = handles[secret]
         return f"{{loot:{kind}:{h}}}"
 
     def kind_only(field: str, text: str) -> str:
-        # The kind comes from the detectors run on this field's own text, never from another field or row of the batch,
-        # so the placeholder, and the finding id that hashes it, holds whatever else the scan saw. A value the field holds
-        # only because another field showed it gets the fixed kind `secret`.
-        own = {value: kind for kind, value in detect(text)}
-        out = secrets_found.sub(lambda m: f"{{loot:{own.get(m.group(0), OTHER_KIND)}}}", text)
+        # The kind comes from the detectors run on this field's own text, with written spans masked so a handle's text is
+        # never read as a value; a value the field holds only because another field showed it gets the fixed kind
+        # `secret`. The scrub re-applies to its own output each round, so a value a replacement exposes at a word boundary
+        # (a round-two JWT) is named here on the masked output, its real kind, the same kind a legacy re-scrub at read
+        # gives it, so one weakness keeps one finding id across the upgrade.
+        own = {value: kind for kind, value in detect(WRITTEN.sub(_MASK, text))}
+
+        def here(s: str) -> str:
+            return f"{{loot:{own.get(s, OTHER_KIND)}}}"
+
+        out = secrets_found.replace(text, here)
         valid = VALID.get(field)
         if valid is None or valid(out):
             return out
-        # A value another field showed can be the target's choice, a cookie equal to a page path for one; replaced at the
-        # start of this path it would break the path. The values the field's own detectors find sit after a `=` or a
-        # `:`, so replacing those alone keeps it valid.
-        if not own:
-            return text
-        mine = re.compile("|".join(re.escape(s) for s in sorted(own, key=len, reverse=True)))
-        return mine.sub(lambda m: f"{{loot:{own[m.group(0)]}}}", text)
+        # The batch result broke the path: a value sits at its first character, where a `{` placeholder is not a valid
+        # start. Redact every own value wherever it sits, index 0 included, keeping the leading `/` literal so the path
+        # stays absolute; redact a value another field showed only where it begins after the first character. So a
+        # foreign value planted at the start (a cookie equal to a page path, say) stays and costs only itself,
+        # while an own value that begins there is still redacted: a secret-named query value may open with `/`, so
+        # a real secret can begin at index 0. (A link never reaches here: a placeholder at its start still reads as a
+        # local link.)
+        own_best = _Scanner(set(own)).scan(text) if own else {}
+        best = dict(own_best)
+        for start, length in secrets_found.scan(text).items():
+            if start >= 1 and length > best.get(start, 0):
+                best[start] = length
+        keep = frozenset({0}) if 0 in own_best else frozenset()
+        kept = _emit_union(text, best, here, keep)
+        if valid(kept):
+            return kept
+        # Secrecy wins: if the field cannot be both scrubbed and valid, return the fully scrubbed batch
+        # result even though it is invalid, never a version that keeps a detected value bare. The invariant is secrecy,
+        # not the record staying valid: no detected value is ever left bare to keep a path parsable. No producer reaches
+        # here: every path that gets this far is parse.PATH-valid (`_zap_location` quotes and collapses a leading `//`,
+        # and the crawl parser checks parse.PATH), and for a parse.PATH-valid input `kept` is always parse.PATH-valid, so
+        # `valid(kept)` holds and this line is dead for real data. Only a hand-built record (bypassing the parser) reaches
+        # it, and it is returned fully scrubbed and malformed, never secret-bearing. (A downstream refusal is not relied
+        # on: the finding schema's path pattern is looser than parse.PATH and would accept a `//`-led path.)
+        return out
 
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            out.append(row)
-            continue
-        new = copy.deepcopy(row)
-        for field in fields:
-            for container, key, text in _texts(new, field):
-                grown = kind_only(field, text) if field in KIND_ONLY else secrets_found.sub(full, text)
-                container[key] = _cap(fields[field], grown)
-                if container[key] != grown and CUT_FLAG.get(field) in new:
-                    new[CUT_FLAG[field]] = True
-        out.append(new)
-    return out, len(found)
+    def every_handle(field: str, text: str) -> str:
+        # The fallback keeps a foreign value bare inside the host and port. A redaction of the scheme or userinfo before
+        # it can leave a `{loot:...}` handle right against a kept value, where its closing `}` is a word boundary that
+        # exposes a shape (a JWT after a `host` prefix, say) a word character hid before. That value is already in
+        # `handles`, so the outer round loop, which re-detects only values new to the batch, does not run again, and it
+        # would stay bare until a second scrub. So the whole resolution is re-run on its own result until it
+        # stops changing, bounded by the round cap: each pass redacts at least that newly exposed value, so it settles in
+        # a few passes and the write, never a later read, is the call that redacts it; a chain that never settles is
+        # refused past the cap.
+        keeps = KEEPS.get(field)
+        for _ in range(SCRUB_ROUND_CAP):
+            out = secrets_found.replace(text, full)
+            if keeps is None or keeps(text, out):
+                return out
+            # A value another field showed rewrote the url's origin (scheme, host or port), which its reader takes the
+            # call's place from. Keep the host and port alone against foreign values, located by hand from an anchored
+            # scheme match (urlsplit only validates), so an odd scheme cannot reopen the hole: _authority_span gives the
+            # host-and-port span `[lo, hi)`, dropping any userinfo before it. Redact every own value wherever it sits (a
+            # session in the path or, for a shape detector, in the host included), and a value another field showed only
+            # where it begins outside that span (the scheme, the userinfo, the path, the query or the fragment). A
+            # foreign value that begins in the host or port is left bare whole, one running on into the path, query or
+            # fragment included, so the origin still reads; a foreign value that begins in the scheme or userinfo is
+            # redacted even where it runs on into the host (secrecy wins, so the host then reads as a handle), and one
+            # whole in the path, query or fragment is redacted. A malformed authority gives span (0, 0), so every foreign
+            # value is redacted and nothing is kept bare. Overlaps are merged by _emit_union; the only byte of a redacted
+            # occurrence left bare is the one authority-end byte the keep holds, for a foreign value that begins exactly
+            # at `hi`, never under span (0, 0). (A re-run after a scheme or userinfo value was redacted reads the
+            # rewritten url as having no origin or a malformed one and redacts the whole host and port too; secrecy wins.)
+            # A later pass runs `detect` on its own output, where a neighbouring redaction can grow a shape past the
+            # value the batch named (a JWT with a trailing byte, two adjacent JWTs cross-matched into one): that longer
+            # value is not in `handles`, so `full` has no handle for it, and redacting the named value under it would
+            # only fragment it. When a pass detects any value the batch has not named, return this pass's input and let
+            # the outer round detect, name and re-apply the whole value, as it would without this loop (pass 1's detect
+            # is always a subset of `handles`, since the outer round named it before `every_handle` ran).
+            detected = {value for _, value in detect(WRITTEN.sub(_MASK, text))}
+            if not detected <= handles.keys():
+                return text
+            own_vals = detected
+            lo, hi = _authority_span(text)
+            best = _Scanner(own_vals).scan(text) if own_vals else {}
+            own_covers_hi = any(start <= hi < start + length for start, length in best.items())
+            for start, length in secrets_found.scan(text).items():
+                if (start < lo or start >= hi) and length > best.get(start, 0):
+                    best[start] = length
+            # A value another field showed that begins at the authority's end (the `/`, `?` or `#` that ends it)
+            # would take that byte with it and move the origin; keep it literal unless an own value already covers it.
+            # `0 < hi` so the (0, 0) fail-closed span never keeps a foreign value's first byte bare.
+            keep = frozenset({hi}) if (0 < hi < len(text) and hi in best and not own_covers_hi) else frozenset()
+            result = _emit_union(text, best, full, keep)
+            if result == text:
+                return result
+            text = result
+        # The resolution did not settle in SCRUB_ROUND_CAP passes: a target shaped a chain where each redaction exposes a
+        # new value a field showed. Refuse the write, as the outer round loop does past the cap, rather than store the
+        # last pass's output with a detected value still bare.
+        raise TooManySecrets(f"a url field still exposed a value another field showed after {SCRUB_ROUND_CAP} passes")
+
+    def _apply(src: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in src:
+            if not isinstance(row, dict):
+                out.append(row)
+                continue
+            new = copy.deepcopy(row)
+            for field in fields:
+                for container, slot, text in _texts(new, field):
+                    grown = kind_only(field, text) if field in KIND_ONLY else every_handle(field, text)
+                    container[slot] = _cap(fields[field], grown)
+                    if container[slot] != grown and CUT_FLAG.get(field) in new:
+                        new[CUT_FLAG[field]] = True
+            out.append(new)
+        return out
+
+    # A fixed point: detect on the scrubbed output, and if a replacement exposed a value that was bare before (a handle's
+    # closing brace in front of an `ey...` token gives the `\bey` a JWT needs), replace that too, counting every round
+    # against the cap, so a target that shapes such a flood is refused at the write, not on a later read of the record.
+    # Every `{loot:...}` placeholder is masked to a neutral byte before re-detection (not only this call's own: a stored
+    # record re-scrubbed at read has no handles yet, so masking only its own would re-read a stored `cookie:` handle as a
+    # header and the read would not be idempotent), so handle text (`cookie:`) is never read as a header and
+    # only a real exposed value chains; a detector splits its capture at any handle boundary so a real secret beside a
+    # masked or planted handle is still isolated (`_pieces`); the rounds are capped.
+    scrubbed: list[dict[str, Any]] = list(rows)
+    rounds = 0
+    while True:
+        rounds += 1
+        newly: dict[str, str] = {}
+        for row in scrubbed:
+            if isinstance(row, dict):
+                for field in fields:
+                    for _, _, value in _texts(row, field):
+                        for kind, secret in _detect_in(field, WRITTEN.sub(_MASK, value), row):
+                            if secret not in handles:
+                                newly.setdefault(secret, kind)
+        if not newly:
+            # The fixed point is reached: seal every handle now, so a call refused below writes no loot object.
+            if handles:
+                assert key is not None
+                for secret, (kind, _h) in handles.items():
+                    _keep(engagement, run_id, tool, key, kind, secret)
+            return scrubbed, len(handles)
+        if len(handles) + len(newly) > MAX_SECRETS or rounds > SCRUB_ROUND_CAP:
+            raise TooManySecrets(
+                f"the output carries more than {MAX_SECRETS} distinct secrets or exposes new ones past {SCRUB_ROUND_CAP} rounds"
+            )
+        if key is None:
+            key = _key(engagement)
+        for secret, kind in newly.items():
+            handles[secret] = (kind, _handle(key, kind, secret))
+        secrets_found = _Scanner(handles)
+        # Re-apply to the scrubbed output (not the original), so a value a replacement exposed is named on the text as it
+        # will be stored and takes the kind a re-scrub at read would give it; already-written handles hold no raw value,
+        # so replacing again changes only the newly exposed ones.
+        scrubbed = _apply(scrubbed)

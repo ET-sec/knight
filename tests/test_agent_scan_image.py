@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import os
 import re
@@ -742,7 +743,9 @@ def stand_ins() -> dict[str, types.ModuleType]:
         "mcp.types": module("mcp.types", METHOD_NOT_FOUND=METHOD_NOT_FOUND, PaginatedRequestParams=kind("PaginatedRequestParams")),
         "agent_scan": module("agent_scan"),
         "agent_scan.models": models,
-        "agent_scan.traffic_capture": module("agent_scan.traffic_capture", PipeStderrCapture=None, TrafficCapture=None, capturing_client=None),
+        # The client writes `TrafficCapture | None` and `PipeStderrCapture | None`, so each is a class, never None.
+        "agent_scan.traffic_capture": module("agent_scan.traffic_capture", PipeStderrCapture=kind("PipeStderrCapture"),
+                                             TrafficCapture=kind("TrafficCapture"), capturing_client=None),
         "agent_scan.utils": module("agent_scan.utils", resolve_command_and_args=None),
     }
 
@@ -830,6 +833,38 @@ def chain(*pages):
 
 def tool(n: int) -> dict:
     return {"name": f"t{n}"}
+
+
+def test_every_annotation_of_the_patched_client_evaluates_over_the_stand_ins(client):
+    # Python 3.12, on the runners and in the image, evaluates a def's annotations when the def runs; 3.14 waits until
+    # they are read. A stand-in that is None where the client writes `TrafficCapture | None` broke the load on 3.12
+    # only, so every annotation of every function, method and class the client defines, and its own, is read here,
+    # which fails on either.
+    defined = [inspect.unwrap(o) for o in vars(client).values() if getattr(o, "__module__", None) == client.__name__]
+    members = [m.fget if isinstance(m, property) else getattr(m, "__func__", m)
+               for c in defined if inspect.isclass(c) for m in vars(c).values()]
+    functions = [o for o in [*defined, *members] if inspect.isfunction(o)]
+    read = {f.__qualname__: inspect.get_annotations(f) for f in functions}
+    assert {"get_client", "check_server"} <= set(read), sorted(read)
+    inspect.get_annotations(client)
+    for c in defined:
+        if inspect.isclass(c):
+            inspect.get_annotations(c)
+    # A def nested in another is made only when its parent runs, so its annotations are checked from the source: each
+    # name in a parameter or return annotation of any def, and in a module or class level annotation, that the client
+    # takes from a stand-in is a class or a value, never None. A local variable's annotation is never evaluated.
+    tree = ast.parse((FOLDER / "mcp_client.py").read_text(encoding="utf-8"))
+    annotations = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            a = node.args
+            annotations += [p.annotation for p in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if p and p.annotation]
+            annotations += [node.returns] if node.returns else []
+        elif isinstance(node, (ast.Module, ast.ClassDef)):
+            annotations += [s.annotation for s in node.body if isinstance(s, ast.AnnAssign)]
+    names = {n.id for a in annotations for n in ast.walk(a) if isinstance(n, ast.Name)}
+    assert "TrafficCapture" in names, sorted(names)
+    assert not [n for n in sorted(names) if n in vars(client) and vars(client)[n] is None]
 
 
 def test_the_patched_client_reads_a_two_page_tools_list_whole(client, monkeypatch):

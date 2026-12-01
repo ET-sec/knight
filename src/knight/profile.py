@@ -72,6 +72,11 @@ FINDING_ID = re.compile(r"F-[0-9a-f]{24}")  # matched in full, so a trailing new
 # tool starts and hands it to the tool on stdin.
 INPUT_TYPES |= {"sha256"}
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a trailing newline never passes
+# An mcp_server_ref input names another MCP server of the signed scope's mcp_servers by its id, and nothing else: the
+# harness takes the id from that entry (run.foreign_servers) and refuses one no entry, or more than one, has. The scope
+# schema sets no pattern for an id, so this is Knight's own, and mcpfuzz/fuzz.py holds the same one (SERVER_ID).
+INPUT_TYPES |= {"mcp_server_ref"}
+MCP_SERVER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # matched in full, so a trailing newline never passes
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -128,6 +133,27 @@ BROKER_SUBJECT_SLOT = "{subject}"
 # control stream. A profile whose tool is handed a key either way adds no capability: `SETUID` or `SETGID` would let the
 # tool become the broker's user, whose sockets alone its guard lets out.
 CREDENTIAL_DELIVERIES = ("stdin",)
+# A profile of one of PROXY_LANES may opt in to the egress proxy (egress.py) with a `proxy` map, its one
+# mode and the four caps its call's proxy runs under, each a whole number in egress/serve.py's own bounds. Its
+# templates may then use the two PROXY_SLOTS, which the harness alone fills (run._execute): the proxy's loopback
+# address and the path, inside the tool's container, of the call's trust file, which holds the call's authority alone
+# (container.trust_file). egress.py is never imported here, so its port and bounds are written again from it, and
+# tests/test_profile.py holds the two to one table. The proxy is the one user its call's guard lets out, so a proxied
+# profile adds no capability, names no broker beside it and names its one port under egress_port.
+PROXY_LANES = frozenset({"web", "identity", "ai", "mcp"})
+PROXY_MODES = ("terminate",)
+PROXY_CAPS = {
+    "max_exchanges": (1, 64),  # egress.MAX_EXCHANGES
+    "max_log_bytes": (1, 64 * 1024 * 1024),  # egress.MAX_LOG_BYTES
+    "max_body": (0, 1024 * 1024),  # egress.MAX_BODY
+    "max_reply": (1, 16 * 1024 * 1024),  # egress.MAX_REPLY (MEMORY_BYTES // 8), the reply cap tied to the proxy's 128 MiB, one conservative eighth of it
+}
+PROXY_KEYS = ("mode", *PROXY_CAPS)
+PROXY_URL_SLOT = "proxy.url"
+PROXY_TRUST_SLOT = "proxy.trust"
+PROXY_SLOTS = frozenset({PROXY_URL_SLOT, PROXY_TRUST_SLOT})
+PROXY_URL = "http://127.0.0.1:9488"  # egress.PORT
+PROXY_TRUST = "/knight/egress/trust.pem"  # container.TRUST_TARGET
 # A MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) technique id, T and four digits, or a
 # sub-technique id with a dot and three more (T1046, T1595.002), and the most a profile's `attack` list may name.
 # Profile.attack hands the list to every `call` entry, run record and Joust verdict, so validate bounds it here.
@@ -197,6 +223,12 @@ class Profile:
         return found if isinstance(found, dict) else None
 
     @property
+    def proxy(self) -> dict[str, Any] | None:
+        """The proxy map a call to this profile runs the egress proxy from (validate checks it), or None for a profile with none."""
+        found = self.data.get("proxy")
+        return found if isinstance(found, dict) else None
+
+    @property
     def credential_delivery(self) -> str | None:
         """"stdin" for a profile whose tool takes its key once on its standard input (container.key_feed), else None."""
         found = self.data.get("credential_delivery")
@@ -247,6 +279,9 @@ class Profile:
                 raise ProfileError(f"{name} {value!r} is not a finding id: F- and 24 lower-case hex digits")
             if kind == "sha256" and not (isinstance(value, str) and SHA256_HEX.fullmatch(value)):
                 raise ProfileError(f"{name} {value!r} is not a SHA-256: 64 lower-case hex digits")
+            # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
+            if kind == "mcp_server_ref" and not (isinstance(value, str) and MCP_SERVER_ID.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not an MCP server id: a letter or digit, then up to 127 letters, digits, dots, dashes or underscores")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -471,18 +506,30 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"sha256 input {name} takes no default; the call names the hash")
             if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
                 raise ProfileError(f"sha256 input {name} must be passed in every argument template, so args_sha256 binds it")
+        if spec["type"] == "mcp_server_ref":
+            # The call names the other server, so args_sha256 binds that server and no other, as a whole argument.
+            if "default" in spec:
+                raise ProfileError(f"mcp_server_ref input {name} takes no default; the call names the server")
+            if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+                raise ProfileError(f"mcp_server_ref input {name} must be passed in every argument template, so args_sha256 binds it")
     # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
     forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
     if "" in forbidden:
         raise ProfileError("a forbidden flag must name a flag, not only dashes")
     templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
+    if "proxy" in data:
+        _validate_proxy(data, lane)
     if "broker" in data:
         _validate_broker(data["broker"], lane)
     if "credential_delivery" in data or "reads_key_once" in data:
         _validate_delivery(data)
     if ("broker" in data or "credential_delivery" in data) and data.get("capabilities"):
         raise ProfileError("a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
-    slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
+    if "proxy" in data and data.get("capabilities"):
+        # `SETUID` or `SETGID` would let the tool become the proxy's user, whose sockets alone its guard lets out.
+        raise ProfileError("a profile whose tool reaches its target through the egress proxy adds no capability")
+    slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
+                | (PROXY_SLOTS if "proxy" in data else set()))
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -495,6 +542,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             m = SLOT.match(arg)
             if m and m.group(1) == BROKER_SLOT and BROKER_SLOT not in slots_ok:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
+            if m and m.group(1) in PROXY_SLOTS and m.group(1) not in slots_ok:
+                raise ProfileError(f"slot {arg} is filled only for a profile with a proxy map, and this profile names none")
             if m and m.group(1) in AI_SLOTS and lane != "ai":
                 raise ProfileError(f"slot {arg} is filled only for a profile in the ai lane")
             if m and m.group(1) in MCP_SLOTS and lane != "mcp":
@@ -677,6 +726,31 @@ def _validate_broker(broker: Any, lane: str) -> None:
         raise ProfileError(f"broker budget per_days {days!r} must be a whole number from 1 to {BROKER_MAX_BUDGET_DAYS}")
     if broker["subject"] not in BROKER_SUBJECTS:
         raise ProfileError(f"broker subject {broker['subject']!r} must be {' or '.join(BROKER_SUBJECTS)}")
+
+
+def _validate_proxy(data: dict[str, Any], lane: str) -> None:
+    """The proxy map (PROXY_LANES): in a lane the proxy serves, exactly PROXY_KEYS, its one mode and each cap a whole
+    number in egress/serve.py's bounds, with no broker beside it and the profile's one port named under egress_port."""
+    if lane not in PROXY_LANES:
+        raise ProfileError(f"proxy is a map for the web, identity, ai and mcp lanes only, and this profile is in the {lane} lane")
+    proxy = data["proxy"]
+    if not isinstance(proxy, dict) or sorted(proxy) != sorted(PROXY_KEYS):
+        raise ProfileError("proxy must be a map of mode, max_exchanges, max_log_bytes, max_body and max_reply")
+    if proxy["mode"] not in PROXY_MODES:
+        raise ProfileError(f"proxy mode {proxy['mode']!r} must be {' or '.join(PROXY_MODES)}")
+    for key, (low, high) in PROXY_CAPS.items():
+        value = proxy[key]
+        if type(value) is not int or not low <= value <= high:
+            raise ProfileError(f"proxy {key} {value!r} must be a whole number from {low} to {high}")
+    if "broker" in data:
+        raise ProfileError("a profile runs a credential broker or the egress proxy beside its tool, not both")
+    if "credential_delivery" in data:
+        # A tool that presented its stdin token to the server would leave it in the proxy's sealed exchange log,
+        # which the token watch never searches; so a token call never runs behind the proxy (run._execute guards it too).
+        raise ProfileError("a profile takes a token on its standard input or runs behind the egress proxy, not both")
+    if "egress_port" not in data:
+        # The guard opens the one address to the proxy on one port, and the proxy dials that port alone.
+        raise ProfileError("a profile that opts in to the egress proxy names its one port under egress_port")
 
 
 def _validate_delivery(data: dict[str, Any]) -> None:

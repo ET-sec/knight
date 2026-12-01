@@ -1306,7 +1306,9 @@ def broker_keys() -> Check:
     brokers refused requests or lost a report, and a key old enough to replace: from osint.key_warn_days of its max age,
     which the key's last brokered start or key_too_old refusal names (osint.KEY_MAX_AGE_DAYS when none does), counted
     from the chain's tool_key entry that added it, as a lookup's refusal counts it. A source the chain never asked is not
-    named, since doctor reads no scope. A chain that does not verify is left to the evidence row. A closed engagement
+    named, since doctor reads no scope. A key's age is named only for a keyed osint source (_is_keyed), the one kind
+    knight osint key add takes: a token slot is none, whatever toolkey's table holds, and its age cap is toolkey's,
+    which knight mcp key list shows. A chain that does not verify is left to the evidence row. A closed engagement
     (audit.closed_entry) is skipped: close removed its keys and it takes no new one, so nothing named there could be
     acted on."""
     at = datetime.now(UTC)
@@ -1376,7 +1378,7 @@ def _broker_problems(name: str, entries: list[dict[str, Any]], at: datetime, key
     for source, calls in sorted(lost.items()):
         plural = "lookup" if len(calls) == 1 else "lookups"
         problems.append(f"the broker report of {len(calls)} {plural} of source {source} in engagement {name} was lost, so its counts are unknown")
-    for source, key_id in sorted(live.items()):
+    for source, key_id in sorted((s, k) for s, k in live.items() if _is_keyed(s, keyed)):
         limit = max_days.get(key_id, osint.KEY_MAX_AGE_DAYS)
         added = osint.key_added_at(entries, source, key_id)
         if added is None:

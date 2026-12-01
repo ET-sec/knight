@@ -1005,7 +1005,7 @@ class Prover:
         killed = audit.stop_containers(engagement)
         # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
         audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), **({"outside": result["outside"]} if result.get("outside") else {}),
-                                                           "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None,
+                                                           "containers_killed": list(killed), "containers_swept": list(getattr(killed, "swept", [])), "containers_left": list(getattr(killed, "left", [])), "kill_error": "; ".join(getattr(killed, "errors", [])) or None, "stopped_error": "; ".join(getattr(killed, "stopped_errors", [])) or None,
                                                            **({"cause": PROOF_STALE} if stale else {}),
                                                            **({"failure_class": failure.INFRA_FATAL} if result.get("failure_class") == failure.INFRA_FATAL else {})})
 

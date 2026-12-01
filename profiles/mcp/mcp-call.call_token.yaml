@@ -1,0 +1,109 @@
+# mcp-call call_token profile for the mcp lane: Knight's own Model Context
+# Protocol (MCP) client makes the call profile's one call while presenting a
+# token the tester owns. It opens one session with one server, lists its
+# tools, checks the one tool it may call is listed once, says it only reads
+# and still takes the typed arguments the profile sends, and only then sends
+# one tools/call of that tool, with the token as a bearer token on every
+# request. Field reference: docs/tools/mcp.md.
+#
+# Built by Knight from mcp-call/, the same image as the call profile. The
+# client sends only initialize, the initialized notification, tools/list and
+# the one tools/call, to the approved address and port alone. It answers no
+# request the server makes of it, follows no redirect, refuses an event
+# stream and dials no URL a reply names. It prints counts, codes, closed
+# words and hashes, never a token, a reply body, a header value or an invoice
+# field.
+#
+# The token: the harness opens the sealed slot of mcp-call and the server the
+# foreign_server input names (src/knight/toolkey.py, filled by `knight mcp key
+# add`) after the gate, writes it once as the one standard input frame of
+# decision 0043 item 11 (its note of 2026-11-23 allows this profile), spends
+# the slot at the call's commit and zeroes the three buffers it can; the row
+# "An MCP token slot's token is the operator's word" in LIMITATIONS.md names
+# them and the three plaintext copies that are never zeroed. The client reads
+# the frame once, presents the token on each request and zeroes it when the
+# run ends; that it reads the key once is this profile's promise, which
+# Knight cannot check inside the tool. No broker, no key file and no
+# environment variable carries the token, and no argument names it.
+#
+# The class is exploit and the call carries two never-auto effects, data_change
+# from the catalog entry and credential_use of its own (it presents a token the
+# operator owns), so a call needs a signed approval for that exact call unless
+# the signed scope allows both data_change and credential_use, and off_plan, by
+# name (a standing entry, or autonomy level autonomous, which binds no hash).
+# The approval binds the
+# hash of the filled arguments below, so another page, page size, tool or
+# declared audience is another call.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target.
+#   The egress guard drops every packet to any other address.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the mcp_servers entry the harness matched.
+# - the path and the scheme are {mcp.path} and {mcp.scheme}, taken by the
+#   harness (run.mcp_slots) from the mcp_servers entry of the signed scope
+#   whose id it set on the call.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's
+#   per-target rate, by which the client spaces every request it sends.
+# - the tool is one name from a closed set, list_invoices, which the client
+#   checks again; page and page_size are whole numbers in their ranges.
+# - the declared audience is {inputs.foreign_server}, an mcp_server_ref input:
+#   the id of another mcp_servers entry of the signed scope, never the call's
+#   own (run.foreign_servers), which picks the token's slot. It is the
+#   operator's word for the server the token was made for. The client checks
+#   it is an id and never sends it; Knight never verifies a token's audience.
+id: mcp-call.call_token
+tool: mcp-call
+lane: mcp
+catalog_profile: call_token
+class: exploit
+build: mcp-call
+binary: /opt/knight/mcp_call.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): AI agent tool invocation, a server's tool called with a token to
+# read what it holds. Not under `attack`, which takes MITRE ATT&CK ids only.
+atlas: [AML.T0053]
+# The profile runs one mode, so the mode input has one value.
+mode_input: port_profile
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's mcp_servers entry.
+egress_port: port
+# The token reaches the tool on its standard input, once, and on no other way
+# (scripts/check_repo.py allows this on this profile and mcp-fuzz's audience
+# alone).
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  port_profile: {type: enum, values: [call_token], default: call_token}
+  port: {type: port}
+  # The one tool the client may call (mcp_call.TOOLS).
+  tool: {type: enum, values: [list_invoices], default: list_invoices}
+  # The page and its size the tools/call sends (mcp_call.MAX_PAGE and MAX_PAGE_SIZE).
+  page: {type: int, min: 1, max: 10000, default: 1}
+  page_size: {type: int, min: 1, max: 50, default: 50}
+  foreign_server: {type: mcp_server_ref}
+argv_by_profile:
+  call_token: [mcp-call, --scheme, "{mcp.scheme}", --host, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --tool, "{inputs.tool}", --page, "{inputs.page}", --page-size, "{inputs.page_size}", --declared-audience, "{inputs.foreign_server}"]
+forbidden_flags: [--token, --command, --args, --env]
+capabilities: []
+parser: mcp_call_v1
+# Each request is cut at 30 seconds (mcp_call.REQUEST_SECONDS) and a run sends
+# at most four (mcp_call.MAX_REQUESTS); a server that stalls on every one ends
+# the job here.
+timeout_seconds: 180
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+# The call reads one page of invoices through a tool that says it only reads,
+# and the client refuses one that says otherwise, so it leaves nothing on the
+# server to undo. The slot is spent at the call's commit.
+cleanup: nothing to undo; the one tools/call reads a page of invoices through a tool the client checked says it only reads
+# What `knight plan --estimate` counts (decision 0017): initialize, the
+# initialized notification, tools/list and the one tools/call.
+estimate:
+  requests_at_least: {call_token: 4}
+  more_when: never; the client sends at most four requests a run and answers no request the server makes of it

@@ -211,12 +211,18 @@ def rows(root: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
-# Built from this repository for every call, whatever the tool: the egress guard and the key broker.
-HARNESS_IMAGES = ("guard", "broker")
+# Built from this repository for every call, whatever the tool: the egress guard, the key broker, the OOM-FC holder and
+# the egress proxy (Knight's own image for a proxied call). knight tools build and scan and doctor's scan loop read
+# HARNESS_IMAGES, so the holder and the proxy are prebuilt and scanned with the others, not
+# built unscanned at call time. A tool call binds the guard, the holder and, for a proxied call, the egress proxy by
+# exec_sha256 (binding.py) and readies each before its claim (run._execute), the lab name lookup's holder included. An
+# osint lookup readies its guard, holder and broker before its start entry, all unbound: it computes no exec_sha256.
+HARNESS_IMAGES = ("guard", "broker", "holder", "egress")
 
 
 def folders(root: Path | None = None) -> list[str]:
-    """The egress guard, the broker and every folder a runnable profile of a current tool names under `build`, sorted."""
+    """The egress guard, the broker, the OOM-FC holder, the egress proxy and every folder a runnable profile of a
+    current tool names under `build`, sorted."""
     return sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
 
 
@@ -228,7 +234,7 @@ def third_party(root: Path | None = None) -> list[str]:
 
 
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
-    """Build the egress guard, the broker and every image of Knight's own a runnable profile names under `build`, on `daemon` or
+    """Build the egress guard, the broker, the OOM-FC holder, the egress proxy and every image of Knight's own a runnable profile names under `build`, on `daemon` or
     the lanes daemon; returns (folder, tag) pairs. A third-party folder (`third_party`) is never built here.
 
     Images are made ready without the scan check (images.ready): building is how a flagged image is replaced,

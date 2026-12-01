@@ -131,7 +131,7 @@ def test_a_failure_on_another_target_does_not_count(monkeypatch):
     assert fuzz_keys(doc) == [f"{FUZZ}/{TARGET}"] and [s["entry"] for s in doc["skipped"]] == [OTHER]
 
 
-@pytest.mark.parametrize("causes", [("docker",), ("output_cap",), ("knight_timeout",), ("harness",), ("output_manifest",), ("sandbox_violation",), ("docker", "tool_exit"), ()])
+@pytest.mark.parametrize("causes", [("docker",), ("output_cap",), ("knight_timeout",), ("harness",), ("output_manifest",), ("sandbox_violation",), ("egress_proxy",), ("docker", "tool_exit"), ()])
 def test_only_counted_causes_reach_the_cap(monkeypatch, causes):
     register_stand_in(monkeypatch)
     doc = plan.compute(recorded([failure(failures=5, causes=causes)]), STAND_IN)
@@ -139,7 +139,7 @@ def test_only_counted_causes_reach_the_cap(monkeypatch, causes):
 
 
 def test_the_cap_counts_the_causes_the_graph_counts():
-    assert caps.COUNTED == graph.COUNTED_FAILURES == ("tool_exit", "parser")
+    assert caps.COUNTED == graph.COUNTED_FAILURES == ("tool_exit", "parser", "secrets_capped")
 
 
 def test_web_1_crawl_cap_text_is_unchanged(monkeypatch):
@@ -156,6 +156,20 @@ def test_web_1_crawl_cap_text_is_unchanged(monkeypatch):
     # The stand-in caps its fuzz job and leaves web-1's crawl note as web-1 writes it.
     register_stand_in(monkeypatch)
     assert {"entry": TARGET, "why": why} in plan.compute(recorded([crawl]), STAND_IN)["skipped"]
+
+
+def test_web_1_stops_a_crawl_the_target_floods_with_secrets():
+    # A pin of web-1's skip-note wording for a secrets_capped flood, not of the counting. recorded([crawl]) hands the
+    # graph's failed list straight to plan.compute with failures already 2, so this test does not exercise graph.build,
+    # where an uncounted cause would be dropped; it would pass whether or not secrets_capped is counted. That
+    # secrets_capped is a counted cause is pinned by test_a_crawl_the_target_floods_with_secrets_is_counted (graph) and
+    # test_the_cap_counts_the_causes_the_graph_counts. web-1 is frozen, so its skip note names the cause by its bare word
+    # (the fallback a frozen rule set uses); a prose phrase for it belongs in the next web rule set version.
+    crawl = failure(lane="web", tool="scrapling", failures=2, causes=("secrets_capped",), inputs={"max_pages": 50, "port": 3000, "scheme": "http"})
+    doc = plan.compute(recorded([crawl]), "web-1")
+    why = "the crawl of http port 3000 failed 2 times (secrets_capped), so no rule plans it again; run it by hand to retry"
+    assert doc["skipped"] == [{"entry": TARGET, "why": why}]
+    assert [c["key"] for c in doc["candidates"]] == ["scout/naabu/top1000/juice-shop.lab.test"]
 
 
 @pytest.mark.parametrize(("cap", "key"), [(2, None), (None, by_lane_tool_target), (0, by_lane_tool_target), (True, by_lane_tool_target), ("2", by_lane_tool_target)])

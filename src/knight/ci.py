@@ -661,6 +661,14 @@ def key_refusal(engagement: str) -> str | None:
         return (f"engagement {engagement} already has an evidence key in this Knight home, or is closed; knight ci makes "
                 "the engagement's key for the job and shreds it at job end, so it runs in a Knight home where the "
                 "engagement has no key: a new folder for KNIGHT_HOME in each job")
+    # A chain missing or zero bytes shows no KEY entry above, but either key file is still the engagement's own:
+    # keystore.create would refuse over it and the job's shred would then destroy it, so refuse here, before the
+    # try.
+    keys = records.keys_dir(engagement)
+    if os.path.lexists(keys / keystore.WRAPPED) or os.path.lexists(keys / keystore.CARD):
+        return (f"engagement {engagement} already has key files in {keys}; knight ci makes the engagement's key for the "
+                "job and shreds it at job end, so it runs in a Knight home where the engagement has no key files: a new "
+                "folder for KNIGHT_HOME in each job")
     return None
 
 
@@ -670,15 +678,19 @@ def _remove(path: Path) -> None:
         paths.fsync_dir(path.parent)
 
 
-def shred(engagement: str) -> None:
+def shred(engagement: str, custody: keystore.FileCustody) -> None:
     """Delete the job's evidence key (module docstring, step 7), every step tried; CiError naming what is left.
 
-    The key encryption key goes first, since no wrapped root opens without it; then the wrapped root, through
-    Custody.destroy as knight engagement close deletes it; then the writer card. Every key the process holds is dropped
-    whatever happened on the disk."""
-    steps: tuple[tuple[str, Callable[[], None]], ...] = (("the key encryption key", lambda: _remove(keystore.FileCustody.path())),
-             ("the wrapped root", lambda: keystore.FileCustody().destroy(engagement)),
-             ("the writer card", lambda: _remove(records.keys_dir(engagement) / keystore.CARD)))
+    The key encryption key goes first, since no wrapped root opens without it, but only when this job's own create made
+    it (`custody.made`): a home shared with another process can hold a kek that process made, and removing it would
+    orphan everything it seals. The wrapped root and the writer card are this engagement's alone, so they go
+    whatever happened on the disk; destroying the wrapped root makes the evidence unopenable even when a shared kek is
+    left. Every key the process holds is dropped whatever happened."""
+    steps: list[tuple[str, Callable[[], None]]] = []
+    if custody.made:
+        steps.append(("the key encryption key", lambda: _remove(keystore.FileCustody.path())))
+    steps += [("the wrapped root", lambda: keystore.FileCustody().destroy(engagement)),
+              ("the writer card", lambda: _remove(records.keys_dir(engagement) / keystore.CARD))]
     left = []
     try:
         for name, step in steps:
@@ -735,7 +747,13 @@ def highest(doc: dict[str, Any], engagement: str, seq: int) -> str | None:
     finding has a ZAP risk, so a verified finding of any other lane is refused (sarif.WEB_LANE), though the document
     counts it in a fail result at error of the rule sarif.OTHER_LANE_RULE, which is passed over by name. knight ci asks
     before it writes the file, so a refusal leaves none."""
-    verified = [f for f in findings.collect(engagement, seq) if f["status"] == "verified"]
+    capped: list[str] = []
+    collected = findings.collect(engagement, seq, capped=capped)
+    if capped:
+        # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
+        # missing, so the scan is incomplete and knight ci refuses to attest it rather than pass a job silently.
+        raise CiError(f"knight ci refuses an incomplete scan: {len(capped)} record(s) not judged (secrets capped); run knight findings to see which record")
+    verified = [f for f in collected if f["status"] == "verified"]
     other = sorted({findings.lane_text(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
@@ -891,14 +909,43 @@ def run(scope_path: Path, public_key: Path, calls_path: Path, sarif_path: Path, 
     why = key_refusal(engagement)
     if why:
         raise CiError(why)
+    custody = keystore.FileCustody()
     try:
+        keystore.create(engagement, custody, scope=verified)
+    except keystore.KeystoreError as exc:
+        # create named no evidence key in the chain, so there is nothing of the engagement's to shred. Remove only a
+        # kek.file this job's own create wrote before it refused (custody.made; key_refusal already refused if any key
+        # file was present), never one another process sharing the home made first, and keep running
+        # records.forget even when that unlink fails.
         try:
-            keystore.create(engagement, keystore.FileCustody(), scope=verified)
-        except keystore.KeystoreError as exc:
-            raise CiError(f"knight ci cannot make the job's evidence key ({type(exc).__name__})") from exc
+            if custody.made:
+                _remove(keystore.FileCustody.path())
+        except OSError:
+            pass  # a leftover kek refuses the next job (key_refusal), so this fails closed; forget still runs
+        records.forget()
+        # A fixed, cause-neutral word in the job log, not the exception type: a KeystoreError here covers both an
+        # operator's mishome (a key already in it) and an infrastructure refusal (a full disk, a chain lock that ran
+        # out), so the word claims no cause. cli prints only this CiError text; the specific reason is not surfaced
+        # further.
+        raise CiError("knight ci cannot make the job's evidence key (key refused)") from exc
+    except BaseException as exit_cause:
+        # create exited by an interrupt, a signal or an error (not a KeystoreError) after it had begun writing this
+        # job's own key files; key_refusal ruled out any pre-existing ones, so shred what create made rather than leave
+        # a usable key on disk (module docstring step 7). No statement stands between create returning and this.
+        try:
+            shred(engagement, custody)
+        except CiError as leftover:
+            # shred could not delete every key file and raised its leftover message. For an ordinary error let that
+            # message surface as the _job finally already does; for an interrupt or a signal re-raise the original so the
+            # exit is not masked, keeping the leftover CiError as its context so what is left on disk is not lost.
+            if isinstance(exit_cause, Exception):
+                raise
+            exit_cause.__context__ = leftover
+        raise
+    try:
         out = _job(scope_path, public_key, sarif_path, verified, engagement, note, focus.jobs, run_id, fail_on)
     finally:
-        shred(engagement)
+        shred(engagement, custody)
     out.focus, out.shredded = focus, True
     return out
 

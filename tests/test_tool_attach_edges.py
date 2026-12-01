@@ -143,9 +143,10 @@ def test_build_makes_the_guard_and_each_current_tool_folder_once(monkeypatch):
     ]
     monkeypatch.setattr(tools, "rows", lambda root=None: rows)
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or "t")
-    assert tools.build() == [("broker", "t"), ("guard", "t"), ("osint", "t")] and built == ["broker", "guard", "osint"]
+    assert tools.build() == [("broker", "t"), ("egress", "t"), ("guard", "t"), ("holder", "t"), ("osint", "t")]
+    assert built == ["broker", "egress", "guard", "holder", "osint"]
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
-    assert tools.build() == [("broker", "t"), ("guard", "t")]
+    assert tools.build() == [("broker", "t"), ("egress", "t"), ("guard", "t"), ("holder", "t")]
 
 
 def test_runnable_looks_in_every_lane(monkeypatch):
@@ -443,7 +444,7 @@ def test_the_lookup_runs_the_resolver_profile_the_hash_covers(verified, home, do
     # The scout lane's nmap profile is read once, before the hash: an edit to its resolve step after the gate is not
     # what the lookup runs.
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "nmap", "wrapper", "crawler"):
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "wrapper", "crawler"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     hashed = binding.exec_sha256("web", "scrapling", "fetch", CRAWL["inputs"])

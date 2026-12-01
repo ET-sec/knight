@@ -3,6 +3,7 @@ catalog profile, a profile file's class and build folder agreeing with the catal
 tool in lane re must clear, and the capabilities a profile may add."""
 
 import argparse
+import datetime
 import importlib.util
 import re
 import shutil
@@ -36,6 +37,8 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "nmap").mkdir()
     (tmp_path / "garak").mkdir()
     (tmp_path / "agent-scan").mkdir()
+    (tmp_path / "mcpfuzz").mkdir()
+    (tmp_path / "mcp-call").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -435,11 +438,22 @@ def test_single_port_in_the_catalog_and_egress_port_in_the_file_must_agree(check
     assert any("single_port must list profiles" in e for e in check(lambda t: t["zap"].update(single_port=["turbo"])))
 
 
+# A proposed tool the test adds to the temporary catalog, shaped as mcp-fuzz was before it was current, so the
+# lookalike case reads one entry the checker holds to nothing but its origin and upstream, whatever the real
+# catalog's tools become.
+LOOKALIKE = "lookalike-fixture"
+PROPOSED = {"lanes": ["mcp"], "class": "scan", "status": "proposed", "origin": "in_house", "license": "Apache-2.0",
+            "upstream": "https://github.com/ET-sec/knight", "last_reviewed": datetime.date(2026, 10, 13)}
+
+
 def test_in_house_means_exactly_knights_own_repository(check):
     # A lookalike upstream is third_party, so calling it in_house is an error and calling it third_party is not.
     lookalike = "https://github.com/ET-sec/knightsec"
     assert any("does not agree" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream=lookalike)))
-    assert not any("mcp-fuzz" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream=lookalike, origin="third_party")))
+    # The fixture tool as written is no error, and in house with the lookalike upstream it is one.
+    assert check(lambda t: t.update({LOOKALIKE: dict(PROPOSED)})) == []
+    assert any(LOOKALIKE in e and "does not agree" in e for e in check(lambda t: t.update({LOOKALIKE: dict(PROPOSED, upstream=lookalike)})))
+    assert not any(LOOKALIKE in e for e in check(lambda t: t.update({LOOKALIKE: dict(PROPOSED, upstream=lookalike, origin="third_party")})))
     assert any("does not agree" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream="https://github.com/ET-sec/knight/tree/main")))
     assert not any("mcp-fuzz" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream="https://github.com/ET-sec/knight/")))
 
@@ -987,3 +1001,360 @@ def test_a_cloud_range_tool_set_to_current_fails_the_checker_for_want_of_a_profi
     errors = check(lambda t: t[name].update(status="current"))
     assert errors == [check.mod._no_profile(name, "emulate")]
     assert errors[0].startswith(f"catalog: {name} has no profile file in lane emulate")
+
+
+# Wave 1 of the eight tool parsers: sqlmap and ffuf enter the catalog as proposed, in lane web. Each row is the id, the
+# license as each upstream LICENSE file states it, read on 2026-11-17, and the upstream repository.
+WEB_WAVE1 = (
+    ("sqlmap", "GPL-2.0-or-later", "/sqlmapproject/sqlmap"),
+    ("ffuf", "MIT", "/ffuf/ffuf"),
+)
+WEB_WAVE1_IDS = tuple(row[0] for row in WEB_WAVE1)
+# sqlmap's detection runs, one per test depth (sqlmap's --risk 1 to 3). Every one sends injection payloads, and risk 3
+# adds payloads built on `OR` that can change rows, so each is exploit with data_change, as ZAP's active profile is.
+SQLMAP_DETECT = ("detect-risk1", "detect-risk2", "detect-risk3")
+# sqlmap's enumeration and takeover modes, each classed now with its never-auto effects so that no mode is left out, and
+# each planned: no profile file runs it yet. Every one sends injection payloads, so every one carries data_change.
+SQLMAP_PLANNED = {
+    "enum-fingerprint": ["data_change"],
+    "enum-users": ["data_change"],
+    "enum-passwords": ["data_change"],
+    "enum-schema": ["data_change"],
+    "dump": ["data_change"],
+    # --sql-query, --sql-shell and --sql-file run any statement sqlmap is given, with stacked queries too, so one can grant
+    # a role or create a user (privilege_escalation) or add a trigger, a procedure or a job that stays (persistence).
+    "sql-query": ["privilege_escalation", "persistence", "data_change"],
+    "file-read": ["data_change"],
+    "file-write": ["persistence", "data_change"],
+    "os-cmd": ["persistence", "data_change"],
+    "os-pwn": ["privilege_escalation", "credential_use", "persistence", "data_change"],
+    "priv-esc": ["privilege_escalation", "data_change"],
+    "registry": ["persistence", "data_change"],
+    # sqlmap's tests for injection other than SQL, and its JSON Web Token audit, which replays forged copies of the token
+    # a request carries and so uses a credential.
+    "detect-nonsql": ["data_change"],
+    "jwt-audit": ["credential_use", "data_change"],
+    # The modes that pick what sqlmap tests. -d connects to the database itself with the user and password its connection
+    # string holds, so credential_use. A crawl, a form search, a hunt for unlinked parameters, a bulk, log, request or
+    # OpenAPI file, and a second-order URL each name targets of their own, which a profile holds to the call's origin.
+    "direct": ["credential_use", "data_change"],
+    "crawl": ["data_change"],
+    "target-file": ["data_change"],
+    "second-order": ["data_change"],
+}
+# Every sqlmap flag that picks what a run does, by the catalog profile that classes it: the Fingerprint, Enumeration, Brute
+# force, User-defined function injection, File system access, Operating system access, Windows registry access and
+# Non-SQL injection groups of sqlmap's lib/parse/cmdline.py, read in the 1.10.11 source, with --proof from the Injection
+# group and --cleanup from the General group; the Target group's ways to name targets and the Techniques group's second
+# order URL; and the General group's crawl, form search and parameter hunt, which name targets too. -u, the call's own
+# URL, is every profile's. The flags that only narrow a mode (-D, -T, -C, -U, --where, --openapi-base and the like) pick
+# nothing and are left out.
+SQLMAP_MODE_FLAGS = {
+    "enum-fingerprint": ("--fingerprint", "--banner", "--current-user", "--current-db", "--hostname", "--is-dba",
+                         "--audit", "--links", "--proof"),
+    "enum-users": ("--users", "--privileges", "--roles"),
+    "enum-passwords": ("--passwords",),
+    "enum-schema": ("--dbs", "--tables", "--columns", "--schema", "--count", "--comments", "--statements", "--procs",
+                    "--common-tables", "--common-columns"),
+    "dump": ("--all", "--dump", "--dump-all", "--search"),
+    "sql-query": ("--sql-query", "--sql-shell", "--sql-file"),
+    "file-read": ("--file-read", "--common-files"),
+    "file-write": ("--file-write", "--file-dest"),
+    "os-cmd": ("--os-cmd", "--os-shell", "--udf-inject", "--shared-lib", "--cleanup"),
+    "os-pwn": ("--os-pwn", "--os-smbrelay", "--os-bof"),
+    "priv-esc": ("--priv-esc",),
+    "registry": ("--reg-read", "--reg-add", "--reg-del"),
+    "detect-nonsql": ("--graphql", "--ldap", "--nosql", "--xpath", "--ssti", "--xslt", "--xxe", "--hql", "--sparql",
+                      "--odata", "--oob-server"),
+    "jwt-audit": ("--jwt",),
+    "direct": ("-d",),
+    "crawl": ("--crawl", "--forms", "--mine-params"),
+    "target-file": ("-l", "-m", "-r", "--openapi"),
+    "second-order": ("--second-url", "--second-req"),
+}
+# The flags no profile may set (slice B's forbidden_flags): -g searches Google for targets, which no scope approved; -c
+# loads options from a file, so any flag here could ride in it; --dns-domain sends data out through a domain name server
+# (DNS) the run does not own; --eval, --preprocess, --postprocess and --auth-refresh run code or a script of the caller's.
+SQLMAP_REFUSED_FLAGS = ("-g", "-c", "--dns-domain", "--eval", "--preprocess", "--postprocess", "--auth-refresh")
+# The flags that send requests to a URL of their own, which a profile may set only to a URL on the call's origin.
+SQLMAP_ORIGIN_FLAGS = ("--safe-url", "--safe-req", "--csrf-url")
+
+
+def _names(flag, text):
+    """Whether `text` names `flag` as a whole flag, so -d is not read inside --dbs or --dump."""
+    return re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", text) is not None
+# No wrapper, image, version or runtime key until slice B builds each tool's wrapper folder and profile.
+WEB_WAVE1_KEYS = {"lanes", "class", "status", "origin", "license", "upstream", "profiles", "last_reviewed", "notes"}
+
+
+def _row(name):
+    return yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"][name]
+
+
+@pytest.mark.parametrize(("name", "license_id", "path"), WEB_WAVE1, ids=WEB_WAVE1_IDS)
+def test_sqlmap_and_ffuf_are_catalogued_as_proposed_third_party_tools_in_lane_web(check, name, license_id, path):
+    assert check() == []
+    t = _row(name)
+    assert set(t) - {"license_terms", "profile_never_auto", "planned_profiles"} == WEB_WAVE1_KEYS
+    assert t["lanes"] == ["web"]
+    assert t["class"] == "exploit"
+    assert t["status"] == "proposed"
+    assert t["origin"] == "third_party"
+    assert t["license"] == license_id
+    upstream = urlsplit(t["upstream"])
+    assert (upstream.scheme, upstream.netloc, upstream.path) == ("https", "github.com", path)
+    assert "the gate refuses it because its status is proposed" in t["notes"]
+    # No version, tag or digest in the notes, which would read as a pin.
+    assert isinstance(t["notes"], str) and not re.search(r"\d\.\d|\bv\d|sha256", t["notes"])
+    # No profile file exists for either tool yet, in any lane.
+    assert not list((REPO / "profiles").glob(f"*/{name}.*yaml"))
+
+
+def test_every_sqlmap_profile_sends_payloads_so_each_is_exploit_with_data_change():
+    t = _row("sqlmap")
+    assert set(t["profiles"]) == set(SQLMAP_DETECT) | set(SQLMAP_PLANNED)
+    assert set(t["profiles"].values()) == {"exploit"}
+    assert t["profile_never_auto"] == {**{name: ["data_change"] for name in SQLMAP_DETECT}, **SQLMAP_PLANNED}
+    # Enumeration and takeover are classed and planned; the detection depths are the ones slice B gives a file.
+    assert sorted(t["planned_profiles"]) == sorted(SQLMAP_PLANNED)
+    # sqlmap's own license reads a program that runs sqlmap and parses its results as a derived work.
+    assert t["license_terms"] == "https://github.com/sqlmapproject/sqlmap/blob/master/LICENSE"
+    assert "derived work" in t["notes"] and "counsel to confirm" in t["notes"]
+
+
+def test_every_sqlmap_mode_flag_is_classed_under_one_planned_profile_in_the_catalog_and_on_the_web_page():
+    assert set(SQLMAP_MODE_FLAGS) == set(SQLMAP_PLANNED)
+    flags = [flag for group in SQLMAP_MODE_FLAGS.values() for flag in group]
+    assert len(flags) == len(set(flags))
+    notes = _row("sqlmap")["notes"]
+    assert [flag for flag in flags if not _names(flag, notes)] == []
+    page = (REPO / "docs" / "tools" / "web.md").read_text()
+    for profile, group in SQLMAP_MODE_FLAGS.items():
+        bullet = [line for line in page.splitlines() if line.startswith(f"- `{profile}` (")]
+        assert len(bullet) == 1, profile
+        assert re.findall(r"`(--?[\w-]+)`", bullet[0]) == list(group), profile
+
+
+def test_the_sqlmap_flags_no_profile_may_set_and_those_held_to_the_origin_are_named_in_the_catalog_and_on_the_web_page():
+    flags = {flag for group in SQLMAP_MODE_FLAGS.values() for flag in group}
+    assert flags.isdisjoint(SQLMAP_REFUSED_FLAGS) and flags.isdisjoint(SQLMAP_ORIGIN_FLAGS)
+    notes = _row("sqlmap")["notes"]
+    page = (REPO / "docs" / "tools" / "web.md").read_text()
+    for lead, group in (("no profile may set", SQLMAP_REFUSED_FLAGS), ("only to a URL on the call's origin", SQLMAP_ORIGIN_FLAGS)):
+        sentence = [s for s in re.split(r"(?<=[.;]) ", notes) if lead in s]
+        assert len(sentence) == 1, lead
+        assert [flag for flag in group if not _names(flag, sentence[0])] == [], lead
+        line = [s for s in re.split(r"(?<=\.)\s+", page) if lead in s]
+        assert len(line) == 1, lead
+        assert re.findall(r"`(--?[\w-]+)`", line[0]) == list(group), lead
+
+
+def test_ffuf_has_one_profile_dir_classed_exploit():
+    t = _row("ffuf")
+    assert t["profiles"] == {"dir": "exploit"}
+    assert "profile_never_auto" not in t and "planned_profiles" not in t
+
+
+@pytest.mark.parametrize("name", WEB_WAVE1_IDS)
+def test_sqlmap_or_ffuf_set_to_current_fails_the_checker_for_want_of_a_profile_file(check, name):
+    errors = check(lambda t: t[name].update(status="current"))
+    assert errors == [check.mod._no_profile(name, "web")]
+
+
+# mcp-fuzz is current and in house, built from its code folder, and each of its profile files agrees
+# with the catalog on its class, its build folder and its one port. Failed before: the entry was proposed, with no
+# code folder, no profiles map and no profile file. Since M5-key-route K3 the audience profile has its file too, held
+# by the test after this one.
+def test_mcp_fuzz_is_in_house_with_a_code_folder_and_each_profile_file_matches_its_catalog_profile_and_single_port(check):
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["mcp-fuzz"]
+    assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "mcpfuzz/"
+    assert (REPO / "mcpfuzz" / "Dockerfile").is_file()
+    assert not {"wrapper", "endpoint_bound", "grandfathered", "never_auto"} & set(t)
+    assert t["profiles"] == {"definitions": "scan", "authorization": "scan", "protocol": "scan", "audience": "scan"}
+    assert sorted(t["single_port"]) == ["audience", "authorization", "definitions", "protocol"]
+    assert "planned_profiles" not in t and t["profile_never_auto"] == {"audience": ["credential_use"]}
+    assert t["notes"].strip()
+    assert check() == []
+    folder = check.root / "profiles" / "mcp"
+    assert sorted(p.name for p in folder.glob("mcp-fuzz.*.yaml")) == [
+        "mcp-fuzz.audience.yaml", "mcp-fuzz.authorization.yaml", "mcp-fuzz.definitions.yaml", "mcp-fuzz.protocol.yaml"]
+    # A file whose class is not its catalog profile's.
+    f = folder / "mcp-fuzz.protocol.yaml"
+    text = f.read_text()
+    f.write_text(text.replace("\nclass: scan\n", "\nclass: exploit\n"))
+    assert "catalog: profiles/mcp/mcp-fuzz.protocol.yaml has class exploit, the catalog says scan" in check()
+    f.write_text(text)
+    assert check() == []
+    # A profile left off single_port, while its file names an egress port.
+    def off(tools):
+        tools["mcp-fuzz"]["single_port"] = ["definitions", "protocol", "audience"]
+
+    assert any("mcp-fuzz.authorization.yaml egress_port and mcp-fuzz's single_port list disagree" in e for e in check(off))
+    # Another code folder, or one that does not exist, or a third-party origin.
+    (check.root / "other").mkdir()
+    assert sum("builds mcpfuzz/, which is not mcp-fuzz's code folder" in e for e in check(lambda t: t["mcp-fuzz"].update(code="other/"))) == 4
+    assert "catalog: mcp-fuzz code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["mcp-fuzz"].update(code="nope/"))
+    assert any("mcp-fuzz code mcpfuzz/ must be an existing folder" in e for e in check(lambda t: t["mcp-fuzz"].update(origin="third_party")))
+
+
+# The audience profile leaves planned_profiles with its file. It
+# stays scan class in the catalog and in its file, with credential_use as its one never-auto effect, so the gate needs
+# a signature for it at every autonomy level unless the signed scope names credential_use under
+# autonomy.allow_never_auto, which then also lifts it for jwt_tool's live and nuclei's default-logins profiles, and one
+# port. Put back under planned_profiles, or with its file gone, the
+# checker refuses it. The call_token half is K4's, held by the test after this one. Failed before K3: audience was
+# planned and had no file.
+def test_the_audience_profile_carries_credential_use_as_a_never_auto_effect_and_is_scan_class(check):
+    from knight import toolkey
+
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    fuzz = t["mcp-fuzz"]
+    assert fuzz["profiles"]["audience"] == "scan" and "audience" in fuzz["single_port"]
+    assert fuzz["profile_never_auto"] == {"audience": ["credential_use"]}
+    assert "audience" not in fuzz.get("planned_profiles", [])
+    folder = check.root / "profiles" / "mcp"
+    data = yaml.safe_load((folder / "mcp-fuzz.audience.yaml").read_text())
+    assert (data["class"], data["catalog_profile"], data["egress_port"], data["build"]) == ("scan", "audience", "port", "mcpfuzz")
+    assert check() == []
+    # Back under planned_profiles, the file is refused; with the file gone and audience off the list, the profile is.
+    assert ("catalog: mcp-fuzz profile audience is planned but profiles/mcp/mcp-fuzz.audience.yaml exists; take it off "
+            "planned_profiles") in check(lambda t: t["mcp-fuzz"].update(planned_profiles=["audience"]))
+    # A file whose class is not the catalog's.
+    f = folder / "mcp-fuzz.audience.yaml"
+    text = f.read_text()
+    f.write_text(text.replace("\nclass: scan\n", "\nclass: exploit\n"))
+    assert "catalog: profiles/mcp/mcp-fuzz.audience.yaml has class exploit, the catalog says scan" in check()
+    f.write_text(text)
+    assert check() == []
+    f.unlink()
+    gitrepo.stage(check.root, "profiles/mcp/mcp-fuzz.audience.yaml")
+    assert ("catalog: mcp-fuzz profile audience has no file profiles/mcp/mcp-fuzz.audience.yaml; add it, or remove the "
+            "profile from the catalog") in check()
+    assert toolkey.row("mcp", "mcp-fuzz", "audience") == toolkey.Row("mcp", "mcp-fuzz", "audience")
+
+
+# The call_token profile leaves planned_profiles with its file,
+# so no mcp profile is planned. It stays exploit class in the catalog and in its file, under the entry's never-auto
+# effect data_change and credential_use of its own under profile_never_auto (it presents a token), so the
+# gate needs a signed approval for the exact call unless the signed scope allows both data_change and credential_use,
+# and off_plan, by name, and one port. Put back under planned_profiles, or
+# with its file gone, the checker refuses it. Failed before K4: call_token was planned and had no file.
+def test_call_token_is_exploit_class_with_data_change_never_auto_and_both_profiles_are_off_planned_profiles(check):
+    from knight import toolkey
+
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    call = t["mcp-call"]
+    assert call["status"] == "current" and call["class"] == "exploit" and "planned_profiles" not in call
+    assert call["profiles"] == {"call": "exploit", "call_token": "exploit"}
+    # call_token presents a token the operator owns, so it carries credential_use
+    # of its own under profile_never_auto, on top of the entry-wide data_change.
+    assert call["profile_never_auto"] == {"call_token": ["credential_use"]}
+    assert call["never_auto"] == ["data_change"] and sorted(call["single_port"]) == ["call", "call_token"]
+    assert "planned_profiles" not in t["mcp-fuzz"]
+    folder = check.root / "profiles" / "mcp"
+    data = yaml.safe_load((folder / "mcp-call.call_token.yaml").read_text())
+    assert (data["class"], data["catalog_profile"], data["egress_port"], data["build"]) == (
+        "exploit", "call_token", "port", "mcp-call")
+    assert toolkey.row("mcp", "mcp-call", "call_token") == toolkey.Row("mcp", "mcp-call", "call_token")
+    assert check() == []
+    # Back under planned_profiles, the file is refused.
+    assert ("catalog: mcp-call profile call_token is planned but profiles/mcp/mcp-call.call_token.yaml exists; take it "
+            "off planned_profiles") in check(lambda t: t["mcp-call"].update(planned_profiles=["call_token"]))
+    # A file whose class is not the catalog's.
+    f = folder / "mcp-call.call_token.yaml"
+    text = f.read_text()
+    f.write_text(text.replace("\nclass: exploit\n", "\nclass: scan\n"))
+    assert "catalog: profiles/mcp/mcp-call.call_token.yaml has class scan, the catalog says exploit" in check()
+    f.write_text(text)
+    assert check() == []
+    # Left off single_port, while its file names an egress port.
+    assert any("mcp-call.call_token.yaml egress_port and mcp-call's single_port list disagree" in e
+               for e in check(lambda t: t["mcp-call"].update(single_port=["call"])))
+    # With the file gone and call_token off the list, the profile is refused.
+    f.unlink()
+    gitrepo.stage(check.root, "profiles/mcp/mcp-call.call_token.yaml")
+    assert ("catalog: mcp-call profile call_token has no file profiles/mcp/mcp-call.call_token.yaml; add it, or remove "
+            "the profile from the catalog") in check()
+
+
+# mcp-call is current and in house, built from its code folder, and its call profile file agrees with the
+# catalog on its class, its build folder and its one port. The call_token profile has its own file since M5-key-route
+# K4, held by the test above. Failed before: the entry was proposed, with no code folder, no profiles map
+# and no profile file.
+def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file_for_each(check):
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["mcp-call"]
+    assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "mcp-call/" and t["class"] == "exploit"
+    assert (REPO / "mcp-call" / "Dockerfile").is_file() and (REPO / "mcp-call" / "mcp_call.py").is_file()
+    assert not {"wrapper", "endpoint_bound", "grandfathered"} & set(t)
+    # call_token carries credential_use under profile_never_auto (it presents a token).
+    assert t["profile_never_auto"] == {"call_token": ["credential_use"]}
+    assert t["never_auto"] == ["data_change"]
+    assert t["profiles"] == {"call": "exploit", "call_token": "exploit"}
+    assert sorted(t["single_port"]) == ["call", "call_token"] and "planned_profiles" not in t
+    assert t["notes"].strip()
+    assert check() == []
+    folder = check.root / "profiles" / "mcp"
+    assert sorted(p.name for p in folder.glob("mcp-call.*.yaml")) == ["mcp-call.call.yaml", "mcp-call.call_token.yaml"]
+    # A file whose class is not its catalog profile's.
+    f = folder / "mcp-call.call.yaml"
+    text = f.read_text()
+    f.write_text(text.replace("\nclass: exploit\n", "\nclass: scan\n"))
+    assert "catalog: profiles/mcp/mcp-call.call.yaml has class scan, the catalog says exploit" in check()
+    f.write_text(text)
+    assert check() == []
+    # The call profile left off single_port, while its file names an egress port.
+    assert any("mcp-call.call.yaml egress_port and mcp-call's single_port list disagree" in e
+               for e in check(lambda t: t["mcp-call"].update(single_port=["call_token"])))
+    # Another code folder, or one that does not exist, or a third-party origin.
+    (check.root / "other").mkdir()
+    assert any("builds mcp-call/, which is not mcp-call's code folder" in e for e in check(lambda t: t["mcp-call"].update(code="other/")))
+    assert "catalog: mcp-call code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["mcp-call"].update(code="nope/"))
+    assert any("mcp-call code mcp-call/ must be an existing folder" in e for e in check(lambda t: t["mcp-call"].update(origin="third_party")))
+    # The call profile with its file gone is refused as call_token would be.
+    f.unlink()
+    gitrepo.stage(check.root, "profiles/mcp/mcp-call.call.yaml")
+    assert ("catalog: mcp-call profile call has no file profiles/mcp/mcp-call.call.yaml; add it, or remove the profile "
+            "from the catalog") in check()
+
+# credential_delivery: stdin, decision 0043 item 11's fallback for a tool that does
+# not speak HTTP, is allowed on exactly two profiles of tools that do, mcp-fuzz's audience profile and mcp-call's token
+# profile, and refused on every other profile of an HTTP lane. Failed before 5.4: check_key_delivery
+# read no credential_delivery, so every edited profile below passed.
+STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml")
+
+
+def _stdin_key(data):
+    data["credential_delivery"] = "stdin"
+    data["reads_key_once"] = True
+
+
+def test_credential_delivery_stdin_is_allowed_on_exactly_the_two_named_profiles_and_refused_on_every_other_http_profile(check):
+    mod = check.mod
+    assert mod.STDIN_KEY_PROFILES == STDIN_KEY_PROFILES
+    assert mod.HTTP_LANES == ("ai", "mcp", "osint", "web")
+    shipped = sorted(p.relative_to(check.root).as_posix() for p in (check.root / "profiles").glob("*/*.yaml"))
+    http = [rel for rel in shipped if rel.split("/")[1] in mod.HTTP_LANES]
+    # Both named profiles ship, naming stdin delivery: the audience profile since M5-key-route K3, call_token since K4.
+    assert len(http) >= 10 and set(http) & set(STDIN_KEY_PROFILES) == set(STDIN_KEY_PROFILES)
+    assert _key_errors(check) == []
+    words = "names credential_delivery, which among the profiles of a tool that speaks HTTP only {} may name (decision 0043, note of 2026-11-23)".format(
+        " and ".join(STDIN_KEY_PROFILES))
+    for rel in [rel for rel in http if rel not in STDIN_KEY_PROFILES]:
+        _edit_profile(check, rel, _stdin_key)
+        assert _key_errors(check) == [f"catalog: {rel} {words}"], rel
+        _edit_profile(check, rel, lambda data: [data.pop(k) for k in ("credential_delivery", "reads_key_once")])
+    assert _key_errors(check) == []
+    # A tool that does not speak HTTP keeps item 11 as it stands.
+    for rel in [rel for rel in shipped if rel.startswith("profiles/scout/")]:
+        _edit_profile(check, rel, _stdin_key)
+    assert _key_errors(check) == []
+    # The two named profiles may, and a file that names another lane's lane inside a scout folder may not.
+    for rel, lane in ((STDIN_KEY_PROFILES[0], "mcp"), (STDIN_KEY_PROFILES[1], "mcp"), ("profiles/scout/hidden.yaml", "web")):
+        (check.root / rel).write_text(yaml.safe_dump({"lane": lane, "credential_delivery": "stdin", "reads_key_once": True}))
+        gitrepo.stage(check.root, rel)
+    assert _key_errors(check) == [f"catalog: profiles/scout/hidden.yaml {words}"]
+    # Another spelling of a named profile, or its name in another HTTP lane, is not on the list.
+    for rel in ("profiles/web/mcp-fuzz.audience.yaml", "profiles/mcp/mcp-fuzz.audience.yml.yaml", "profiles/mcp/MCP-fuzz.audience.yaml"):
+        (check.root / rel).write_text(yaml.safe_dump({"credential_delivery": "stdin", "reads_key_once": True}))
+        gitrepo.stage(check.root, rel)
+        assert f"catalog: {rel} {words}" in _key_errors(check), rel

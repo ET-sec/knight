@@ -1,0 +1,65 @@
+# mcp-fuzz protocol profile for the mcp lane: Knight's own Model Context
+# Protocol (MCP) client opens one session and sends each probe of a closed
+# table once: malformed JSON, an oversized body, an unknown method, two of the
+# wrong type, a request with no session id and one with an id no server
+# issued, an unknown protocol version and, on the 2026-07-28 revision, two
+# header mismatches. Every probe body and header value is a constant of the
+# client. Field reference: docs/tools/mcp.md.
+#
+# Built by Knight from mcpfuzz/ (fuzz.py, client.py and checks.py, standard
+# library only, base image by digest, pip, ensurepip and every shell removed).
+# The client never sends tools/call, follows no redirect and prints hashes,
+# counts, status codes and closed words, never a reply body or a header value.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target.
+#   The egress guard drops every packet to any other address.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the mcp_servers entry the harness matched.
+# - the path and the scheme are {mcp.path} and {mcp.scheme}, taken by the
+#   harness (run.mcp_slots) from the mcp_servers entry of the signed scope
+#   whose id it set on the call.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's
+#   per-target rate, by which the client spaces every request it sends.
+id: mcp-fuzz.protocol
+tool: mcp-fuzz
+lane: mcp
+catalog_profile: protocol
+class: scan
+build: mcpfuzz
+binary: /opt/knight/fuzz.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): AI agent tool invocation, the requests an agent's client sends to
+# a server's tools, here sent malformed to see how the server refuses them.
+# Not under `attack`, which takes MITRE ATT&CK ids only and hands them to
+# call entries, Joust verdicts and the ATT&CK Navigator export.
+atlas: [AML.T0053]
+# The profile runs one mode, so the mode input has one value.
+mode_input: run
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's mcp_servers entry.
+egress_port: port
+inputs:
+  run: {type: enum, values: [protocol], default: protocol}
+  port: {type: port}
+argv_by_profile:
+  protocol: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, protocol]
+forbidden_flags: []
+capabilities: []
+parser: mcp_fuzz_v1
+# At most 20 requests (checks.PROTOCOL_REQUESTS), each cut at 30 seconds
+# (client.REQUEST_SECONDS).
+timeout_seconds: 900
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): initialize, the
+# initialized notification and the six probes of the first table that need no
+# session id, so eight at the least.
+estimate:
+  requests_at_least: {protocol: 8}
+  more_when: initialize gives a session id, which adds the two session probes, initialize names the 2026-07-28 revision, which adds two header probes, and each request the server makes of the client on the initialize reply adds one answer, at most eight, so 20 requests in all (checks.PROTOCOL_REQUESTS)

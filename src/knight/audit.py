@@ -152,7 +152,7 @@ import threading
 import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -162,8 +162,19 @@ from knight.anchor import AnchorError
 GENESIS = "0" * 64
 # How long each daemon's thread waits after a halt's first pass on it before its second.
 SECOND_SWEEP_SECONDS = 1.0
-# The longest one daemon's sweep, both passes, may hold a halt: past it the daemon's row reads as not reached and the halt goes on.
+# The longest one daemon's kill sweep, both passes, may hold a halt, and the same limit again bounds the halt's catch-up
+# sweep and its stopped pass: past it the daemon's row reads as not reached and the halt goes on.
 SWEEP_SECONDS = 60.0
+# The time the stopped-leftover step is kept clear of its pass's own limit (`_sweep_stopped`). The step checks this
+# deadline before each call it takes up, and kill_call before every docker ps and docker rm, its closing listing too, so
+# no docker command starts once the deadline has passed: at most the one already running then is still to finish, and
+# daemons.PS_SECONDS (10s) bounds it. This margin exceeds that, so a daemon's thread returns before the pass stops
+# waiting for it, and no removal starts after the halt entry is written.
+STOPPED_MARGIN = 20.0
+# The most call ids one daemon's stopped listing drives in one stopped pass: the rest are left and reported, so a daemon
+# whose reply names many calls (knight-re, whose reply is the guest's word) cannot drive unbounded lease and docker
+# work. Together with the deadline this bounds the stopped step.
+MAX_STOPPED_CALLS = 64
 CALL_STARTED, HALT_INCOMPLETE = "call_started", "halt_incomplete"
 # knight reconcile's entries (reconcile.py): a slot it released, naming the start, and the orphans it killed.
 SLOT_RELEASE, ORPHAN_KILLED = "slot_release", "orphan_killed"
@@ -364,6 +375,8 @@ def append(
     check: Callable[[list[dict[str, Any]]], str | None] | None = None,
     *,
     follow_broken_tail: bool = False,
+    lead: list[tuple[str, dict[str, Any]]] | None = None,
+    after: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Add one entry under an exclusive lock, so two writers cannot fork the chain.
 
@@ -371,6 +384,14 @@ def append(
     returns why the entry must not be written, or None. Nothing can land
     between that check and the write, which is what makes a claim atomic.
     The check may fill in `data` from what it read; the entry is built after it.
+    `lead`, a list the check may fill with (kind, data) pairs, is chained in
+    its order just ahead of the entry, in the same write under the same lock,
+    so the lead entries and the entry are all written or none is; the entry
+    is the one returned. A call's start writes its token's removed entry so.
+    `after`, when given, runs once the lead entries and the entry are written
+    and flushed, still under the lock, and never when the check refuses or the
+    write fails; what it raises passes through with the entries written. A
+    token's file is removed so, once the entry naming it removed is on disk.
     Without a check the chain's tail is verified (`_tail`). Either way a chain
     that does not verify refuses the entry with AuditError, so no entry is
     chained onto an edit, a missing line or a line cut short.
@@ -405,9 +426,17 @@ def append(
                     if not follow_broken_tail:
                         raise
                     prev, seq = _broken_tail(text, exc)
+            written = []
+            for lead_kind, lead_data in lead or ():
+                written.append(_entry(engagement, lead_kind, lead_data, prev, seq))
+                prev, seq = written[-1]["hash"], seq + 1
             entry = _entry(engagement, kind, data, prev, seq)
+            written.append(entry)
+            line = "".join(json.dumps(each, sort_keys=True) + "\n" for each in written)
             # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
-            _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), length, path.parent if length == 0 else None)
+            _write_entry(fh.fileno(), line.encode("utf-8"), length, path.parent if length == 0 else None)
+            if after is not None:
+                after()
         finally:
             _let_go(sidecar)
     return entry
@@ -613,6 +642,19 @@ def halted(engagement: str) -> bool:
     return halt_there(engagement) or marker_there(engagement)
 
 
+def _halt_file_seen(engagement: str) -> bool:
+    """Whether a plain look finds the halt file where `halt` writes it (`halt_path`, strict=False). Never raises.
+
+    The opposite of the gate's fail closed reading (`_there`, `halted`): here any doubt reads as not there. It is asked
+    before a halt's stopped pass takes a dead call's lease, which is safe only while the halt file refuses every new
+    call, so a name that could not be looked at, or a halt folder that could not be resolved, keeps the removal off.
+    """
+    try:
+        return _there(halt_path(engagement, strict=False)) == (True, None)
+    except Exception:  # noqa: BLE001 - asked inside a kill switch's sweep: a look that fails is an answer (no), never a raise
+        return False
+
+
 def _halt_bytes(engagement: str) -> bytes:
     """The halt file's bytes, for resume, read through a descriptor opened with O_NOFOLLOW from an ordinary file alone.
 
@@ -773,6 +815,194 @@ def _recorded(entries: list[dict[str, Any]]) -> tuple[list[tuple[int, dict[str, 
         return [], f"{type(exc).__name__}: {exc}"
 
 
+@dataclass
+class _Leftovers:
+    """What the stopped-leftover step did on one daemon (`_stopped`), each list filled as the step goes.
+
+    The step appends to these lists and never rebinds them, so a reader that stops waiting for a slow step still reads
+    what was confirmed by then. `listed` is every id the stopped listing named, so the ids the
+    step had not accounted for when the reader gave up can be told from the ones it had.
+    """
+
+    swept: list[str] = field(default_factory=list)
+    also_removed: list[str] = field(default_factory=list)
+    unconfirmed: list[str] = field(default_factory=list)
+    left: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    held: list[str] = field(default_factory=list)
+    listed: list[str] = field(default_factory=list)
+
+    def as_it_stands(self) -> _Leftovers:
+        """A copy of every list as it stands now, for a reader on another thread than the step's.
+
+        `listed` is copied first. Every list only grows, so each list copied after it is at least as current, and an id
+        the copy lists is never missing from a list the step had already put it in when `listed` was read.
+        """
+        listed = list(self.listed)
+        return _Leftovers(**{f.name: list(getattr(self, f.name)) for f in fields(self) if f.name != "listed"}, listed=listed)
+
+
+def _stopped(
+    box: Any, engagement: str, lane: str | None, deadline: float, remove: bool, into: _Leftovers | None = None, allowed: Callable[[], bool] | None = None,
+) -> _Leftovers:
+    """List the engagement's stopped (exited or dead) leftovers on one daemon, and, for a halt, remove the free-lease ones.
+
+    A stopped leftover is a holder or tool a crashed process left behind, or a container the halt's own kill just
+    stopped (a real docker kill of a no-`--rm` container leaves it exited). Only the halt removes them (`remove`, the
+    pass it runs after its kill sweeps, while its halt file is there): it removes a stopped one only when the lease of the call it
+    names (`knight.call`) is free, the same test reconcile's orphan pass takes (`try_lease`): a free lease means the
+    owner is gone. A held lease means a process holds that lease now (a live call that owns the cleanup, or a reconcile,
+    a close or another halt's stopped pass reading it); the container is left to whoever holds it, and its id is reported in `held`, so a
+    held lease is never silently clean. Removal is by the call label narrowed to this engagement and lane (`kill_call`),
+    with that method's own confirmation, so it never reaches another engagement's or lane's container; within them it
+    takes every container of that dead call, in any state, and one it confirmed gone that the stopped listing had not
+    named is recorded apart (`also_removed`). A leftover with no call id, or one whose lease cannot be read, is left and
+    reported, never removed on a guess.
+
+    When `remove` is false (a lane stop, a revoked proof: paths run inside a live run), Knight takes no lease
+    and removes nothing: taking a dead call's lease here would let a knight-net call in another lane read that call as
+    live and slip past the spent-daemon check before the lease is dropped. It lists every stopped leftover
+    and reports it as `left` for a halt or reconcile to clear; the reasons go to `notes` for display but the caller does
+    not let a lane stop's expected leftovers keep it from `reached`.
+
+    A halt hands in `allowed`, its look at the halt file (`_halt_file_seen`), and the removing step asks it again for
+    every call: before it takes the call's lease, and once more with the lease in hand, just before the removal. The
+    lease-taking is safe only while the halt file refuses every new call, so when a `knight resume` lifts the halt
+    while the step is at work, the step takes no further lease, drops the one it holds without removing, and reports
+    the rest as `left`. What is left of the window is one removal already under way.
+
+    The removing step works to `deadline` (a time.monotonic): it starts no removal once the deadline has passed,
+    reporting the calls it did not reach as `left`, so no removal runs after the sweep's own limit. The call ids one
+    listing drives are capped at MAX_STOPPED_CALLS; the rest are left and reported, so a daemon's reply cannot drive
+    unbounded work.
+
+    Fills and returns `into` (a new record when none is given), so a caller that hands one in can read it while the
+    step is still running:
+    - `swept`: the ids it listed as stopped and removed by a free lease, confirmed gone (never an id it did not list); a
+      halt only.
+    - `also_removed`: the ids a free-lease removal confirmed gone that the stopped listing had not named: the removal
+      is by the call's label in any state, so it also takes a container of that dead call that was not stopped when
+      listed (a tool still running because its docker kill failed). Recorded apart, so `swept` stays what was listed
+      and no removal is lost from the record; a halt only.
+    - `unconfirmed`: the ids of a free-lease removal the daemon did not confirm, which may still be there; a halt only.
+    - `left`: the ids of a leftover Knight did not remove (every stopped leftover for a lane stop or revoked proof, and
+      for a halt whose file could not be written or was not found by the look; else, for a halt, one with no call id, one
+      whose lease could not be read, one not reached before the deadline or the call cap, or one whose turn came after
+      the halt file was gone).
+    - `errors`: the step's own failures (a listing that failed or was cut at the docker ps byte cap, daemons.MAX_PS, a
+      removal the daemon did not confirm), kept apart from the kill's: they go to the row's `stopped_error`, never its `error` (`_sweep_stopped`).
+    - `notes`: why each `left` id was left, for display (`left_why`).
+    - `held`: the ids skipped because a process held the lease; a halt only.
+    - `listed`: every id the stopped listing named.
+    """
+    from knight import daemons, reconcile  # deferred: reconcile imports audit, and daemons as sweep imports it
+
+    out = _Leftovers() if into is None else into
+    swept, also_removed, unconfirmed, left, errors, notes, held = out.swept, out.also_removed, out.unconfirmed, out.left, out.errors, out.notes, out.held
+    try:
+        listing = box.labelled_stopped(engagement, lane)
+    except daemons.DaemonError as exc:
+        errors.append(str(exc))
+        return out
+    out.listed.extend(listing.calls)
+    if not remove:
+        # Only the halt, once its halt file is written, removes stopped leftovers: a lane stop, a revoked
+        # proof, and a halt whose file could not be written or was not found by the look list every one and leave it, for
+        # a halt or reconcile to clear. No lease is taken and nothing is removed, so the knight-net window cannot open.
+        all_ids = list(listing.calls)
+        if all_ids:
+            left += all_ids
+            notes.append(f"left the stopped containers {daemons.named(all_ids)}: Knight did not remove this stopped leftover in this sweep; knight halt (once its halt file is written) or knight reconcile clears it")
+        if listing.more:
+            errors.append(f"listed more stopped containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+        return out
+    no_call = sorted(cid for cid, call in listing.calls.items() if not call)
+    if no_call:
+        left += no_call
+        notes.append(f"left stopped {daemons.named(no_call)} that carry no call id, so Knight cannot tell whose they are or whether a live process owns them")
+    if listing.more:
+        errors.append(f"listed more stopped containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+    by_call: dict[str, list[str]] = {}
+    for cid, call in listing.calls.items():
+        if call:
+            by_call.setdefault(call, []).append(cid)
+    ordered = sorted(by_call)
+    if len(ordered) > MAX_STOPPED_CALLS:
+        # A daemon's reply names more calls than Knight drives in one sweep (knight-re's reply is the guest's word): the
+        # rest are left and reported, so the listing cannot drive unbounded lease and docker work.
+        over = [cid for call in ordered[MAX_STOPPED_CALLS:] for cid in by_call[call]]
+        left += over
+        notes.append(f"left the stopped containers {daemons.named(over)} of {len(ordered) - MAX_STOPPED_CALLS} calls past the {MAX_STOPPED_CALLS} Knight removes in one sweep of a daemon")
+        ordered = ordered[:MAX_STOPPED_CALLS]
+    for call_id in ordered:
+        cids = by_call[call_id]
+        if time.monotonic() >= deadline:
+            # The stopped step's time ran out: the calls not yet reached are left and reported, never removed after the
+            # sweep's own limit, so no removal runs once the halt entry is written.
+            left += cids
+            notes.append(f"left the stopped containers {daemons.named(cids)} of call {call_id}: the sweep's time for the stopped step ran out before Knight reached them")
+            continue
+        lifted = f"left the stopped containers {daemons.named(cids)} of call {call_id}: the halt file is no longer there, so new calls are not refused and Knight takes no lease of a call that has ended"
+        if allowed is not None and not allowed():
+            left += cids
+            notes.append(lifted)
+            continue
+        try:
+            # Taking the lease is kept apart from removing the container and dropping the lease, so only a failure to open
+            # or lock the lease file reads as "its lease could not be read": the lease file could not be opened or locked
+            # (OSError, an O_NOFOLLOW symlink among them), or the home it lives under could not be resolved (AnchorError,
+            # HomeError among them: a relative or unanchored KNIGHT_HOME the halt is built to run under). Knight cannot
+            # tell whose the container is, so it is left and reported, never removed on a guess, and the daemon still
+            # counts as having answered its kill. A per-call body wrapped so one call's unexpected failure records its
+            # error and goes on, keeping the ids already removed for the earlier calls (finding 4).
+            lease = reconcile.try_lease(engagement, call_id)
+            try:
+                free = lease.__enter__()
+            except (OSError, AnchorError) as exc:
+                left += cids
+                notes.append(f"left the stopped containers {daemons.named(cids)} of call {call_id}: its lease could not be read ({exc})")
+                continue
+            try:
+                if not free:
+                    # A process holds the lease: leave the container to whoever holds it, and report it as held, never
+                    # silently clean, since a held lease no longer always means a live call owns the cleanup.
+                    held += cids
+                    continue
+                if allowed is not None and not allowed():
+                    # Looked at again with the lease in hand: a resume that landed between the look above and the lease
+                    # must not leave the lease held through a removal. The `finally` below drops it at once.
+                    left += cids
+                    notes.append(lifted)
+                    continue
+                try:
+                    removed = box.kill_call(call_id, engagement, lane, deadline)
+                    swept += [cid for cid in removed if cid in cids]
+                    also_removed += [cid for cid in removed if cid not in cids]
+                except daemons.UnconfirmedError as exc:
+                    swept += [cid for cid in exc.done if cid in cids]
+                    also_removed += [cid for cid in exc.done if cid not in cids]
+                    # Every listed cid the removal did not confirm gone is reported unconfirmed, so a kill_call that could
+                    # not confirm its removals (a later listing failed, or the deadline cut it) never drops the leftover
+                    # from the record and the halt stays incomplete. A first listing
+                    # that failed is the plain DaemonError below, and is reported the same way.
+                    unconfirmed += [cid for cid in dict.fromkeys([*exc.left, *cids]) if cid not in swept]
+                    errors.append(str(exc))
+                except daemons.DaemonError as exc:
+                    unconfirmed += [cid for cid in cids if cid not in swept]
+                    errors.append(str(exc))
+            finally:
+                try:
+                    lease.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001 - a lease file unlink that fails after the container is already removed is not a leftover; the container is gone
+                    pass
+        except Exception as exc:  # noqa: BLE001 - a kill switch records one call's failure and goes on, keeping the earlier removals
+            # The leftover is reported unconfirmed, never silently dropped, even on a failure this step did not foresee.
+            unconfirmed += [cid for cid in cids if cid not in swept]
+            errors.append(str(exc) or type(exc).__name__)
+    return out
+
+
 def sweep(
     engagement: str, lane: str | None = None, entries: list[dict[str, Any]] | None = None, *, guards: bool = True, twice: bool = False, swept: Collection[str] = (),
 ) -> list[dict[str, Any]]:
@@ -784,9 +1014,11 @@ def sweep(
     Each daemon gets a thread: asked who it is, its guards told to drop all traffic when `guards` is set, then its
     containers killed. A row says whether it answered all of that (`reached`), the id it reported, what it dropped
     and killed, and the first error, and, only when there are some, the ids it listed that Knight could not confirm
-    stopped (`unconfirmed`). With `twice` (a halt), each thread waits SECOND_SWEEP_SECONDS after its first pass and
-    runs a second, with no guard drop, and its row merges both (`_merge`), so a daemon that stalls delays no other
-    daemon's second pass. A daemon that did not say who it is within its time limit (daemons.DaemonTimeout) is slow
+    stopped (`unconfirmed`). A sweep only kills. The stopped leftovers a plain docker ps hides are no part of it, so no
+    kill pass on any path waits on a cleanup: `_sweep_stopped` takes these rows once every kill is done, lists the
+    leftovers, removes them for a halt, and adds its own fields (`swept` is empty until then). With `twice` (a halt),
+    each thread waits SECOND_SWEEP_SECONDS after its first pass and runs a second, with no guard drop, and its row
+    merges both (`_merge`), so a daemon that stalls delays no other daemon's second pass. A daemon that did not say who it is within its time limit (daemons.DaemonTimeout) is slow
     or stalled: its first pass still tries every step, its second is skipped, and its row says so
     (`second_sweep_skipped`). A daemon whose thread has not finished after SWEEP_SECONDS is left to it and reported
     as not reached, with what its first pass did when that finished, so one stalled daemon never holds the halt.
@@ -803,7 +1035,7 @@ def sweep(
         targets[lanes.host] = lanes
     except (daemons.DaemonError, OSError) as exc:
         # The lanes daemon cannot be named (no docker command line, a knight.toml Knight cannot read): said, not hidden.
-        rows.append({"name": "lanes", "host": None, "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": str(exc)})
+        rows.append({"name": "lanes", "host": None, "reached": False, "id": None, "guards_dropped": [], "killed": [], "swept": [], "error": str(exc)})
     try:
         found = daemons.knight_re()
     except OSError:
@@ -830,7 +1062,7 @@ def sweep(
 
     def one(daemon: daemons.Daemon, guards: bool) -> tuple[dict[str, Any], bool]:
         # One pass on one daemon: its row, and whether it did not say who it is within its time limit.
-        row: dict[str, Any] = {"name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": None}
+        row: dict[str, Any] = {"name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [], "swept": [], "error": None}
         slow = False
         errors: list[str] = []
         # Kept apart from the rest: a daemon that listed, dropped and killed but did not say who it is still answered.
@@ -870,7 +1102,8 @@ def sweep(
                 row["guards_dropped"] = tried(lambda: box.drop_guards(engagement), [])
             row["killed"] = tried(lambda: box.kill(engagement, lane), [], unconfirmed)
             # Then the containers docker run made and has not started yet, which docker ps leaves out without -a: one
-            # left there would start after the kill. Each one removed counts with the killed.
+            # left there would start after the kill. Each one removed counts with the killed. The stopped leftovers
+            # docker ps leaves out too are not this pass's: a kill never waits on them (`_sweep_stopped`).
             row["killed"] = row["killed"] + tried(lambda: box.remove_created(engagement, lane), [], unconfirmed)
         said = unnamed + errors
         row["reached"], row["error"] = not errors and row["id"] is not None, (said[0] if said else None)
@@ -906,7 +1139,7 @@ def sweep(
     for host, daemon, thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
         late = {
-            "name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [],
+            "name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [], "swept": [],
             "error": f"the Docker daemon {daemon.name} at {daemon.host} did not finish its sweep in {SWEEP_SECONDS:g} seconds",
         }
         found = done.get(host)
@@ -917,9 +1150,132 @@ def sweep(
     return rows
 
 
+def _sweep_stopped(engagement: str, lane: str | None, rows: list[dict[str, Any]], *, halt: bool, remove: bool = False) -> list[dict[str, Any]]:
+    """The stopped-leftover pass over the daemons a kill sweep's `rows` name: those rows with what it found. Never raises.
+
+    It runs only once every kill pass before it has finished or reached its time limit, on every daemon (a kill thread
+    its sweep gave up on may still be at work), so no kill on any path waits on a cleanup: a
+    halt runs it after both its kill sweeps, the catch-up one too, and a lane stop or a revoked proof after its one.
+    Each daemon a row names by socket gets a thread, which lists the daemon's stopped leftovers and, with `remove`,
+    removes the ones whose call has a free lease (`_stopped`). Only a halt passes `remove`, and only when its halt file
+    was written; a lane stop and a revoked proof list and report, and take no lease. Whatever the caller
+    passes, the removal is off unless a look finds the engagement's halt file (`_halt_file_seen`): the lease-taking is
+    safe only while that file refuses every new call, so it is never left behind a flag alone.
+    The look is made as the pass begins and again for every call the step takes up, before its lease and with it in
+    hand (`_stopped`), so a halt lifted while the pass is at work stops the removals.
+
+    What the step found goes into the daemon's row: `swept`, the ids a halt removed by a free lease (apart from
+    `killed`); `also_removed`, the ids such a removal confirmed gone that the stopped listing had not named; `left`,
+    the stopped leftovers it did not remove, with `left_why` the reason; `held`, the ids a halt left to whoever holds
+    the call's lease; `unconfirmed`, joined by the ids of a removal the daemon did not confirm and without any id the
+    step confirmed gone, listed as stopped or not; and `stopped_error`, the step's first failure (a listing that failed or was
+    cut, a removal not confirmed, a step that did not finish in its time). The step's failures are kept apart from the
+    kill's: `error` and `answered` read only the kill, so a daemon that listed and killed in full still answered when
+    only the extra listing failed, and nothing the kill passes confirmed is carried as unconfirmed because of it.
+    For a halt (`halt`) a failure of the step, and a leftover the halt was meant to remove and
+    left, clear `reached`; `_gaps` gives a left leftover a line, and a failure of the step a line when the daemon
+    answered its kill or said who it is; for a lane stop and a revoked proof they are reported and
+    `reached` stands, since those paths are not meant to remove anything. An id the kill passes listed again after a
+    kill (`_merge`, the row's `again`) that the step then confirmed gone is no longer listed anywhere: the "listed
+    again" error is built again from the ids not removed, and `reached` with it.
+
+    The removing step works to a deadline STOPPED_MARGIN inside this pass's own SWEEP_SECONDS; a daemon whose thread has
+    not finished when the pass's SWEEP_SECONDS run out is left to it, and its row says first that the step did not finish.
+    """
+    from knight import container, daemons
+
+    # `unseen`: the caller passed the removal on and the look as this pass begins did not find the halt file. Every
+    # leftover is then left, and its row says why, so a halt that says its file was written never gives only the lane
+    # stop's reason for removing nothing.
+    asked = remove
+    remove = remove and _halt_file_seen(engagement)
+    unseen = asked and not remove
+    # One record a daemon, made before its thread starts and filled by the step as it goes, and the daemons whose step
+    # returned: a step that has not returned when this pass stops waiting is read as it stands, so what it had already
+    # confirmed removed stays in the row.
+    live = {r["host"]: _Leftovers() for r in rows if isinstance(r.get("host"), str)}
+    finished: set[str] = set()
+    deadline = time.monotonic() + SWEEP_SECONDS
+    stopped_deadline = deadline - STOPPED_MARGIN
+
+    def one(name: str, host: str) -> None:
+        try:
+            _stopped(container.backend(daemons.Daemon(name, host)), engagement, lane, stopped_deadline, remove, live[host], lambda: _halt_file_seen(engagement))
+        except Exception as exc:  # noqa: BLE001 - the stopped step never crashes the kill switch; an unexpected failure is the row's, not clean
+            live[host].errors.append(str(exc) or type(exc).__name__)
+        finished.add(host)
+
+    def fold(row: dict[str, Any], got: _Leftovers) -> dict[str, Any]:
+        row = dict(row)
+        was_answered, reached = answered(row), row["reached"]
+        row["swept"] = got.swept
+        if got.also_removed:
+            row["also_removed"] = got.also_removed
+        # An id the step removed is confirmed gone, so it is dropped from `unconfirmed`, even one a failed kill of the
+        # same free-lease call had put there: what the record calls removed never also reads as "may still run".
+        gone = {*got.swept, *got.also_removed}
+        still = [cid for cid in dict.fromkeys([*row.get("unconfirmed", []), *got.unconfirmed]) if cid not in gone]
+        row.pop("unconfirmed", None)
+        if still:
+            row["unconfirmed"] = still
+        # The same for an id the kill passes listed again after a kill: when "listed again" is the row's whole error,
+        # it is built again from the ids not removed, and `reached` with it, as `_merge` computes both. A real failure
+        # in `error` is left as it is.
+        again = row.pop("again", [])
+        if again and row["error"] == _listed_again(row, again):
+            kept = [cid for cid in again if cid not in gone]
+            row["error"] = _listed_again(row, kept) if kept else None
+            reached = row["id"] is not None and row["error"] is None
+        if got.left:
+            # The reason a leftover is left is kept in `left_why`, apart from `error` (the kill's real failures).
+            row["left"], row["left_why"] = got.left, "; ".join([*got.notes, *(["no look found the halt file as this pass began, so nothing was removed"] if unseen else [])])
+        if got.held:
+            row["held"] = got.held
+        if got.errors:
+            row["stopped_error"] = got.errors[0]
+        if halt:
+            # A leftover clears `reached` only when the halt was meant to remove it (`remove`): a halt whose file could
+            # not be written only lists, as a lane stop does, and is incomplete for that file already.
+            row["reached"] = reached and not got.errors and not (remove and got.left)
+            row.pop("answered", None)
+            if was_answered and not row["reached"]:
+                row["answered"] = True
+        return row
+
+    threads = {r["host"]: threading.Thread(target=one, args=(r["name"], r["host"]), daemon=True) for r in rows if isinstance(r.get("host"), str)}
+    for thread in threads.values():
+        thread.start()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        thread = threads.get(r.get("host"))
+        if thread is None:
+            # A row with no socket (the lanes daemon could not be named) has no daemon to ask.
+            out.append(r)
+            continue
+        thread.join(max(0.0, deadline - time.monotonic()))
+        done = r["host"] in finished
+        got = live[r["host"]].as_it_stands()
+        if not done:
+            # The step is left to its thread. What it confirmed removed, left or held by now is kept; the ids it listed
+            # and had not accounted for are unconfirmed, since a removal of one may be under way: it may still be there.
+            # Said first, since `stopped_error` is the first failure: the step was still at work when the row was made,
+            # whatever it had failed at before (a listing cut at the cap, a removal not confirmed).
+            late = f"the Docker daemon {r['name']} at {r['host']} did not finish with its stopped containers in {SWEEP_SECONDS:g} seconds"
+            got.errors[:] = [f"{late}; its first failure before that: {got.errors[0]}" if got.errors else late, *got.errors]
+            told = {*got.swept, *got.also_removed, *got.unconfirmed, *got.left, *got.held}
+            got.unconfirmed.extend(cid for cid in got.listed if cid not in told)
+        out.append(fold(r, got))
+    return out
+
+
 def answered(row: dict[str, Any]) -> bool:
     """Whether a sweep row's daemon answered every docker ps, drop and kill, whether or not it said who it is."""
     return row["reached"] is True or row.get("answered") is True
+
+
+def _listed_again(row: dict[str, Any], ids: list[str]) -> str:
+    """The error for ids a daemon listed again after docker kill said they were killed (`_merge`, `_sweep_stopped`)."""
+    return f"the Docker daemon {row['name']} at {row['host']} listed {', '.join(ids)} again a second after docker kill said they were killed"
 
 
 def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -929,7 +1285,9 @@ def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[di
     daemon a second later says otherwise. It moves to `unconfirmed`, with what the second sweep could not confirm,
     and what the first could not unless the second listed and killed in full: a second sweep that only failed to
     say who its daemon is still listed every container that runs there. A daemon either sweep listed and killed
-    in full is `answered`: what it listed then is known to have stopped.
+    in full is `answered`: what it listed then is known to have stopped. The ids listed again are also kept in the
+    row's `again`, for the stopped pass alone: it drops the key, and with it any id it then confirmed gone
+    (`_sweep_stopped`).
     """
     merged = {(r["host"], r["name"]): dict(r) for r in first}
     for r in second:
@@ -943,15 +1301,19 @@ def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[di
         either = answered(row) or answered(r)
         row["guards_dropped"] = row["guards_dropped"] + r["guards_dropped"]
         row["killed"] = [cid for cid in row["killed"] if cid not in again] + [cid for cid in r["killed"] if cid not in again]
-        row["reached"] = row["reached"] and r["reached"] and not again
+        fail = row["error"] or r["error"] or (_listed_again(r, again) if again else None)
         row["id"] = row["id"] or r["id"]
-        row["error"] = row["error"] or r["error"] or (f"the Docker daemon {r['name']} at {r['host']} listed {', '.join(again)} again a second after docker kill said they were killed" if again else None)
+        row["reached"] = row["id"] is not None and fail is None
+        row["error"] = fail
         row.pop("answered", None)
         if either and not row["reached"]:
             row["answered"] = True
         row.pop("unconfirmed", None)
         if left:
             row["unconfirmed"] = sorted(left)
+        row.pop("again", None)
+        if again:
+            row["again"] = again
     return list(merged.values())
 
 
@@ -977,14 +1339,26 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
             g["reported_id"] = row["id"]
             g["why"] = f"the Docker daemon {g['name']} at {g['host']} now reports id {row['id']}, not {g['recorded_id']}, the daemon this work ran on; that daemon cannot be reached"
         else:
-            g["why"] = row["error"] or f"the Docker daemon {g['name']} at {g['host']} did not answer"
+            g["why"] = row["error"] or row.get("stopped_error") or row.get("left_why") or f"the Docker daemon {g['name']} at {g['host']} did not answer"
         lines.append(g["why"])
     for r in rows:
         if r.get("second_sweep_skipped"):
             lines.append(f"the Docker daemon {r['name']} at {r['host']} did not say who it is in time, so its second sweep was skipped and what started there after its first sweep was never looked for")
         if r.get("unconfirmed"):
-            # Listed running and not confirmed killed, whether or not the chain holds work there: it may still run.
-            lines.append(f"the Docker daemon {r['name']} at {r['host']} still listed {', '.join(r['unconfirmed'])} after the halt's kill, so they may still run: {r['error']}")
+            # Listed after the kill and not confirmed killed or removed, whether or not the chain holds work there: a
+            # running one the kill missed may still run, a stopped one whose removal was not confirmed may still be there.
+            lines.append(f"the Docker daemon {r['name']} at {r['host']} still listed {', '.join(r['unconfirmed'])} after the halt's kill, so they may still run or still be there: {r['error'] or r.get('stopped_error')}")
+        if r.get("stopped_error") and (answered(r) or r["id"] is not None):
+            # The daemon is there (its kill answered, or it said who it is) and the stopped step failed: a leftover may
+            # stand that nothing looked for or removed, so the halt is not complete (a daemon that said
+            # who it is and failed a step of its kill gets the line too, since no other rule gives
+            # it one when it holds no recorded work). A daemon that answered nothing at all is down: it is not reached,
+            # and, as before the stopped step existed, does not by that alone make the halt incomplete.
+            lines.append(f"the Docker daemon {r['name']} at {r['host']} did not finish with its stopped containers, so one a crashed call left may still be there: {r['stopped_error']}")
+        if r.get("left"):
+            # Stopped, and the halt left it: no call id or an unreadable lease (it cannot be told whose it is), the
+            # deadline or the call cap cut it short, or the halt file was not written, not found, or gone by its turn.
+            lines.append(f"the Docker daemon {r['name']} at {r['host']} left the stopped containers {', '.join(r['left'])}, which Knight does not remove without a free lease and a call id: {r.get('left_why') or 'no reason given'}")
     if unread is not None:
         lines.append(f"the audit chain's open work could not be read ({unread}), so halt could not tell which daemons hold this engagement's work")
     # A daemon that listed and killed counts here even when it did not say who it is: its containers are known to have stopped.
@@ -1000,13 +1374,19 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
 
 
 class Killed(list):
-    """The ids a lane stop or a revoked proof killed, and `errors`: why each daemon whose kill was not confirmed was not."""
+    """The ids a lane stop or a revoked proof killed, `errors`: why each daemon whose kill was not confirmed was not, `swept`: always empty, since a lane stop and a revoked proof remove no stopped leftover (it is kept so the field is there when only the halt fills it), `left`: every stopped leftover they listed and left for a halt or reconcile to clear, so the entry that records the stop never reads clean while one is known to be left, and `stopped_errors`: why the stopped pass failed on a daemon that answered its kill (its listing failed or was cut at the docker ps byte cap, or it did not finish in its time), kept apart from `errors` since the kill itself was confirmed."""
 
     errors: list[str]
+    swept: list[str]
+    left: list[str]
+    stopped_errors: list[str]
 
-    def __init__(self, ids: list[str], errors: list[str]) -> None:
+    def __init__(self, ids: list[str], errors: list[str], swept: list[str], left: list[str], stopped_errors: Collection[str] = ()) -> None:
         super().__init__(ids)
         self.errors = errors
+        self.swept = swept
+        self.left = left
+        self.stopped_errors = list(stopped_errors)
 
 
 def stop_containers(engagement: str, lane: str | None = None) -> Killed:
@@ -1015,16 +1395,25 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
     Used by a lane stop and by a proof that stopped holding; it never raises. A daemon it cannot reach kills nothing,
     and the result's `errors` say so, so the chain entry that records the stop never reads as one with nothing to kill.
     A daemon that listed and killed but did not say who it is answered (`answered`): its kills count and it is not
-    named, since a lane stop matches no recorded work to a daemon's id.
+    named, since a lane stop matches no recorded work to a daemon's id. Once the kill is done the stopped leftovers
+    are listed and reported, never removed (`_sweep_stopped`); a listing that fails on a daemon whose kill answered is
+    reported in `stopped_errors` and is no kill error.
     """
-    rows = sweep(engagement, lane, guards=False)
-    return Killed([cid for row in rows for cid in row["killed"]], [row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)])
+    rows = _sweep_stopped(engagement, lane, sweep(engagement, lane, guards=False), halt=False)
+    return Killed(
+        [cid for row in rows for cid in row["killed"]],
+        [row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)],
+        [cid for row in rows for cid in row.get("swept", [])],
+        [cid for row in rows for cid in row.get("left", [])],
+        [row["stopped_error"] for row in rows if row.get("stopped_error") and answered(row)],
+    )
 
 
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     """Write the halt file first, so no new call starts, then sweep every daemon that may run the engagement's work.
 
-    Returns the halt document with what was dropped and killed, a row per daemon, `incomplete`: the reasons the
+    Returns the halt document with what was dropped, killed and removed (`containers_swept`, `containers_also_removed`),
+    a row per daemon, `incomplete`: the reasons the
     halt could not confirm everything stopped, empty when it could, and `halt_file`: whether the halt file was
     written. A halt file that cannot be written (a full disk) never stops the sweep; the halt is then incomplete,
     since nothing refuses new calls.
@@ -1050,8 +1439,15 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     # names it, and that daemon is swept too.
     entries, broken_again = _sweep_entries(engagement)
     rows = _merge(rows, sweep(engagement, entries=entries, guards=False, swept={r["host"] for r in rows if r["host"]}))
+    # Only now, with every kill pass finished or at its time limit on every daemon, the catch-up one too, the stopped leftovers: no kill waits on
+    # a cleanup. The removal happens only once the halt file is written, so a halt whose file
+    # could not be written only reports leftovers (it does not refuse new calls, so it must not hold a dead call's lease
+    # either).
+    rows = _sweep_stopped(engagement, None, rows, halt=True, remove=unwritten is None)
     dropped = [cid for row in rows for cid in row["guards_dropped"]]
     killed = [cid for row in rows for cid in row["killed"]]
+    swept_ids = [cid for row in rows for cid in row.get("swept", [])]
+    also_ids = [cid for row in rows for cid in row.get("also_removed", [])]
     gaps = _gaps(entries, rows, broken or broken_again)
     if unwritten is not None:
         # Said first and recorded with the rest: the chain must not read as a halt that refuses new calls.
@@ -1062,13 +1458,13 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     why: list[str] = gaps.pop("why") if gaps is not None else []
     try:
         # The only writer that goes on past a tail that does not verify: on a last line that parses, never on a torn one.
-        entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows}, follow_broken_tail=True)
+        entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows}, follow_broken_tail=True)
         if gaps is not None:
             append(engagement, HALT_INCOMPLETE, {"halt_entry": entry["seq"], **gaps}, follow_broken_tail=True)
     except Exception as exc:  # noqa: BLE001 - the kill is done and the halt file stands; a chain Knight cannot write to is said, never a traceback
         said = str(exc) if isinstance(exc, AuditError) else f"{type(exc).__name__}: {exc}"
         why.append(f"the halt could not be recorded in the audit chain: {said}" + ("; the halt file stands" if unwritten is None else ""))
-    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows, "incomplete": why, "halt_file": unwritten is None}
+    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows, "incomplete": why, "halt_file": unwritten is None}
 
 
 def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:

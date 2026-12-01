@@ -13,7 +13,7 @@ curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor --yes -o /etc/apt/keyr
 echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
 echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/gvisor.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
 apt-get update -q
-apt-get install -y -q docker-ce docker-ce-cli containerd.io runsc
+apt-get install -y -q docker-ce=5:29.9.3-1~ubuntu.24.04~noble docker-ce-cli=5:29.9.3-1~ubuntu.24.04~noble containerd.io=2.4.2-4~ubuntu.24.04~noble docker-ce-rootless-extras=5:29.9.3-1~ubuntu.24.04~noble docker-buildx-plugin=0.39.0-1~ubuntu.24.04~noble docker-compose-plugin=5.7.1-1~ubuntu.24.04~noble runsc
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json <<'JSON'
 {

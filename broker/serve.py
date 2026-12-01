@@ -57,6 +57,7 @@ import resource
 import selectors
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -78,6 +79,10 @@ REPLY_SECONDS = 60.0  # for the whole reply
 POLL_SECONDS = 5.0  # longest wait before the deadline is read again
 LINGER_SECONDS = 1.0  # for the tool to close its side once answered
 LINGER_MAX = 64 * 1024  # bytes read and dropped while lingering
+UPSTREAM_CLOSE_SECONDS = 1.0  # for the upstream target to end its side once the broker has ended its own
+TCP_CLOSE = 7  # the TCP_INFO state of a connection that has ended (include/net/tcp_states.h)
+ACK_POLL_SECONDS = 0.005  # between two reads of that state while the close waits for its last acknowledgement
+CHUNK = 64 * 1024  # bytes of one read while closing upstream
 MAX_PATHS = 16
 MAX_REQUESTS = 32
 MAX_REPLY = 16 * 1024 * 1024
@@ -313,6 +318,70 @@ def listen() -> socket.socket:
 
 def dial(address: str, timeout: float) -> socket.socket:
     return socket.create_connection((address, UPSTREAM_PORT), timeout)
+
+
+def close_upstream(raw: socket.socket, tls: ssl.SSLSocket | None, cap: int,
+                   seconds: float = UPSTREAM_CLOSE_SECONDS) -> bool:
+    """End an upstream socket in order, so every packet of a normal close leaves while the socket is still open and
+    so still the broker's own: the guard lets out only those. Every end of a dialled socket comes here:
+    the normal end, a cap, a refusal, an error, a timeout and the stop.
+
+    `tls` is the TLS layer over a duplicate of `raw`, or None. Its closing alert is sent and the target's awaited, and
+    its duplicate closed, which leaves the socket open on `raw`. Then the write side is shut, so the broker's end of
+    stream leaves now, and `raw` is read to the end of the stream, so the acknowledgement of the target's end of
+    stream leaves while the socket is open, and then held until its own end of stream is acknowledged (the
+    connection's state is TCP_CLOSE), so a resend of it would leave while the socket is open too. All of that has one
+    bound, `seconds` (UPSTREAM_CLOSE_SECONDS unless the caller has less left), and the read at most `cap` bytes; the
+    bytes read are zeroed and dropped, never handed on. Only then is `raw` closed. When the bound or the cap runs out first,
+    or the shutdown or a read fails, the close is the reset form (SO_LINGER on, zero seconds), whose reset leaves at
+    once, while the socket is still open; a failed closing alert alone does not change the form. Returns whether the
+    close was the orderly one. broker/serve.py and egress/serve.py hold the same function."""
+    deadline = time.monotonic() + seconds
+    whole = False
+    buf = bytearray(CHUNK)
+    try:
+        if tls is not None:
+            try:
+                tls.settimeout(max(0.001, deadline - time.monotonic()))
+                tls.unwrap()
+            except (OSError, ValueError):
+                pass
+            finally:
+                tls.close()
+        raw.shutdown(socket.SHUT_WR)
+        view = memoryview(buf)
+        try:
+            read = 0
+            while read <= cap and (left := deadline - time.monotonic()) > 0:
+                raw.settimeout(left)
+                got = raw.recv_into(view, min(CHUNK, cap + 1 - read))
+                if not got:
+                    whole = _acknowledged(raw, deadline)
+                    break
+                read += got
+        finally:
+            view.release()
+    except (OSError, ValueError):
+        pass
+    finally:
+        zero(buf)
+        if not whole:
+            try:
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            except OSError:
+                pass
+        raw.close()
+    return whole
+
+
+def _acknowledged(sock: socket.socket, deadline: float) -> bool:
+    """Whether the connection reaches TCP_CLOSE by `deadline`: the broker's own end of stream acknowledged, after the
+    target's was read. Read from the kernel's TCP_INFO, whose first byte is the state."""
+    while sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0] != TCP_CLOSE:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(ACK_POLL_SECONDS)
+    return True
 
 
 def tls_context() -> ssl.SSLContext:
@@ -667,28 +736,28 @@ class Broker:
             raw = self.connect(self.a.address, UPSTREAM_SECONDS)
         except OSError:
             raise Refused("upstream") from None
+        up: ssl.SSLSocket | None = None
         try:
+            # TLS runs over a duplicate of the socket, so a failed handshake, which closes its own socket, closes only
+            # the duplicate: the socket stays open on `raw` until close_upstream ends it.
             try:
-                up = self.context.wrap_socket(raw, server_hostname=self.a.host)
+                up = self.context.wrap_socket(raw.dup(), server_hostname=self.a.host)
             except (OSError, ValueError):
                 raise Refused("upstream") from None
+            if self.ended():
+                raise Refused("call_ended")
+            req = self.upstream_request(target)
+            self.forwarded += 1
+            self.out.line(request=self.forwarded)
             try:
-                if self.ended():
-                    raise Refused("call_ended")
-                req = self.upstream_request(target)
-                self.forwarded += 1
-                self.out.line(request=self.forwarded)
-                try:
-                    _send(up, req)
-                    status, content_type, body = self.read_reply(up)
-                except (OSError, ValueError, http.client.HTTPException):
-                    raise Refused("upstream") from None
-                finally:
-                    zero(req)
+                _send(up, req)
+                status, content_type, body = self.read_reply(up)
+            except (OSError, ValueError, http.client.HTTPException):
+                raise Refused("upstream") from None
             finally:
-                up.close()
+                zero(req)
         finally:
-            raw.close()
+            close_upstream(raw, up, min(LINGER_MAX, self.a.max_reply))
         body = scrub(body, self.key)
         try:
             self.answer(conn, status, content_type, body)

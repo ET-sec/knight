@@ -1,0 +1,86 @@
+# mcp-fuzz audience profile for the mcp lane: Knight's own Model Context
+# Protocol (MCP) client presents a token made for another in-scope MCP server
+# to the call's one server, and records whether the server takes it. It runs
+# the authorization run with --foreign-server: three initialize requests with
+# no token, with a garbage token the client makes and with the token read from
+# one frame on standard input, then the requests of the authorization run, on
+# the approved address and port only. Field reference: docs/tools/mcp.md.
+#
+# Built by Knight from mcpfuzz/, the same image as the other mcp-fuzz
+# profiles. The client never connects to the server the token was made for,
+# never sends tools/call, follows no redirect and prints hashes, counts,
+# status codes and closed words, never a token, a reply body or a header
+# value.
+#
+# The token: the harness opens the sealed slot of mcp-fuzz and the server the
+# foreign_server input names (src/knight/toolkey.py, filled by `knight mcp key
+# add`) after the gate, writes it once as the one standard input frame of
+# decision 0043 item 11 (its note of 2026-11-23 allows this profile), spends
+# the slot at the call's commit and zeroes the three buffers it can; the row
+# "An MCP token slot's token is the operator's word" in LIMITATIONS.md names
+# them and the three plaintext copies that are never zeroed. The client reads
+# the frame once and zeroes it once the third request is sent; that it reads
+# the key once is this profile's promise, which Knight cannot check inside the
+# tool. No broker, no key file and no environment variable carries the token,
+# and no argument names it. The audience the token was made for is what the
+# operator declares by naming the server: Knight never verifies it.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target.
+#   The egress guard drops every packet to any other address.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the mcp_servers entry the harness matched.
+# - the path and the scheme are {mcp.path} and {mcp.scheme}, taken by the
+#   harness (run.mcp_slots) from the mcp_servers entry of the signed scope
+#   whose id it set on the call.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's
+#   per-target rate, by which the client spaces every request it sends.
+# - the foreign server is {inputs.foreign_server}, an mcp_server_ref input:
+#   the id of another mcp_servers entry of the signed scope, never the call's
+#   own (run.foreign_servers). The approval's argument hash covers it.
+id: mcp-fuzz.audience
+tool: mcp-fuzz
+lane: mcp
+catalog_profile: audience
+class: scan
+build: mcpfuzz
+binary: /opt/knight/fuzz.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): AI agent tool invocation, which a server that takes a token made
+# for another server lets that token's holder reach. Not under `attack`,
+# which takes MITRE ATT&CK ids only.
+atlas: [AML.T0053]
+# The profile runs one mode, so the mode input has one value.
+mode_input: run
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's mcp_servers entry.
+egress_port: port
+# The token reaches the tool on its standard input, once, and on no other way
+# (scripts/check_repo.py allows this on this profile and mcp-call's
+# call_token alone).
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  run: {type: enum, values: [authorization], default: authorization}
+  port: {type: port}
+  foreign_server: {type: mcp_server_ref}
+argv_by_profile:
+  authorization: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, authorization, --foreign-server, "{inputs.foreign_server}"]
+forbidden_flags: []
+capabilities: []
+parser: mcp_fuzz_v1
+# At most six requests, each cut at 30 seconds (client.REQUEST_SECONDS).
+timeout_seconds: 300
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): the three initialize
+# requests of the audience check, then the initialize with no token and one
+# metadata read of the authorization run, so five at the least.
+estimate:
+  requests_at_least: {authorization: 5}
+  more_when: the first well-known path gives no document, and the client reads the second, six requests in all

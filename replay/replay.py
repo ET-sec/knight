@@ -28,14 +28,24 @@ the run is refused. The path must be in origin form: exactly one leading
 slash, every character printable ASCII (0x21 to 0x7e), and no backslash or #,
 so it can never name another host. Anything out of form is refused with exit 2
 before any connection. It follows no redirect: a 3xx is printed like any
-other reply. For https it sets
-Server Name Indication to the host name and does not check the certificate,
-as Knight's crawler does, since a lab or test target rarely has one a public
-authority signed.
+other reply.
+
+For https it sets Server Name Indication to the host name (none for an
+address) and checks the certificate and the name against the bundle --trust
+names: https without --trust is refused with exit 2, and no path here turns
+the check off. The replay profile runs it through Knight's
+egress proxy: --proxy names the proxy, http://127.0.0.1:<port> and nothing
+else, and the tool then dials only it. https opens a tunnel with `CONNECT` for
+the Host header's host and --port, and the TLS inside is checked against
+--trust, which holds the call's own authority, so the proxy's leaf is the one
+certificate that verifies. Plain http goes to the proxy in absolute form,
+http://<Host header><path>, which the proxy sends on in origin form.
 
 Output is JSON Lines on stdout, one line per send: `send` (from 1),
-`request_sha256` of the exact bytes written (null when the request was not
-written whole), `status`, `headers` as [name, value] pairs in arrival order,
+`request_sha256` of the request as the target receives it, in origin form,
+which is the exact bytes written except for an http request line in absolute
+form (null when the request was not written whole), `status`, `headers` as
+[name, value] pairs in arrival order,
 `body_b64` (at most MAX_BODY bytes) with `body_truncated`, `started`, and
 `error` when the send failed. A watchdog ends each send at its deadline
 however slowly the target drips bytes, and what arrived is kept. The harness
@@ -68,19 +78,29 @@ SOCKET_SECONDS = 10  # one socket operation
 MAX_SENDS = 3  # also the highest --ordinal, since one request is at most this many one-send runs
 MAX_GAP = 10
 MAX_PATH = 1024  # the longest path and query the ZAP parser keeps
+EGRESS_HEADER = "x-knight-egress"  # the header the egress proxy puts on a refusal it answers itself (egress/serve.py)
 # Origin form: one leading slash and no second, printable ASCII only, no backslash (some servers read it as a slash)
 # and no # (a fragment never goes on the wire).
 PATH = re.compile(r"/(?!/)[\x21\x22\x24-\x5b\x5d-\x7e]*")
 NAME = re.compile(r"(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 HOST_HEADER = re.compile(r"(\[[0-9a-f:.]+\]|[^:\[\]]+)(?::([1-9][0-9]{0,4}))?")
+# Knight's egress proxy, which listens on loopback in the guard's network namespace the tool shares.
+PROXY = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
+PROXY_HEAD_MAX = 8192  # the most of the proxy's answer to `CONNECT` read before the tunnel is given up
+TUNNEL_OPEN = re.compile(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?\r\n")
 
 
 class Pinned(http.client.HTTPConnection):
-    """A connection to one fixed address and port that keeps every byte it writes, so the request can be hashed."""
+    """A connection to one fixed address and port that keeps every byte it writes, so the request can be hashed.
 
-    def __init__(self, address: str, port: int, sni: str | None, context: ssl.SSLContext | None, deadline: float) -> None:
+    With `tunnel`, the authority of a `CONNECT`, it asks the proxy at that address for the tunnel before TLS.
+    """
+
+    def __init__(self, address: str, port: int, name: str, context: ssl.SSLContext | None, deadline: float,
+                 tunnel: str | None = None) -> None:
         super().__init__(address, port, timeout=SOCKET_SECONDS)
-        self._address, self._port, self._sni, self._tls, self._deadline = address, port, sni, context, deadline
+        self._address, self._port, self._name, self._tls, self._deadline = address, port, name, context, deadline
+        self._tunnel_to = tunnel
         # The raw TCP socket, kept from the moment it exists, so the watchdog can end a slow handshake too.
         self.raw: socket.socket | None = None
         self.written = bytearray()
@@ -91,19 +111,42 @@ class Pinned(http.client.HTTPConnection):
         # The connect wait above is only for the connect; each later read or write gets the full socket timeout,
         # and the watchdog ends the send at its deadline.
         self.raw.settimeout(SOCKET_SECONDS)
-        self.sock = self.raw if self._tls is None else self._tls.wrap_socket(self.raw, server_hostname=self._sni)
+        if self._tunnel_to is not None:
+            open_tunnel(self.raw, self._tunnel_to)
+        # The name is checked against the certificate; an address goes out with no Server Name Indication (SNI) and is checked as an address.
+        self.sock = self.raw if self._tls is None else self._tls.wrap_socket(self.raw, server_hostname=self._name)
 
     def send(self, data: bytes) -> None:
         super().send(data)
         self.written += data
 
 
-def tls_context() -> ssl.SSLContext:
-    """TLS with no certificate check: the target's name goes out as SNI, and the egress guard holds the address."""
+def open_tunnel(sock: socket.socket, authority: str) -> None:
+    """Ask the proxy on `sock` for a tunnel to `authority` and read its answer up to the blank line, one byte at a
+    time so nothing of the TLS after it is taken; anything but a 200 raises OSError with the proxy's status line."""
+    sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+    head = bytearray()
+    while not head.endswith(b"\r\n\r\n"):
+        if len(head) >= PROXY_HEAD_MAX:
+            raise OSError(f"the proxy's answer to CONNECT ran past {PROXY_HEAD_MAX} bytes")
+        byte = sock.recv(1)
+        if not byte:
+            raise OSError("the proxy closed the connection before it answered CONNECT")
+        head += byte
+    if TUNNEL_OPEN.match(head) is None:
+        line = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
+        code = [x.split(b":", 1)[1].strip().decode("ascii", "replace") for x in head.split(b"\r\n")
+                if x.lower().startswith(b"x-knight-egress:")]
+        raise OSError(f"the proxy refused the tunnel: {line[:100]}" + (f" ({code[0][:40]})" if code else ""))
+
+
+def tls_context(trust: str) -> ssl.SSLContext:
+    """TLS 1.2 or later with the certificate and the name checked against the bundle at `trust` alone."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile=trust)
+    if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+        raise ssl.SSLError("the client context does not check the certificate")
     return context
 
 
@@ -112,7 +155,13 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
     out: dict = {"send": n, "request_sha256": None, "status": None, "headers": [], "body_b64": "", "body_truncated": False,
                  "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
     deadline = time.monotonic() + DEADLINE_SECONDS
-    conn = Pinned(a.address, a.port, a.sni, context, deadline)
+    if a.proxy_port is None:
+        conn = Pinned(a.address, a.port, a.tls_name, context, deadline)
+    else:
+        tunnel = f"{a.host}:{a.port}" if a.scheme == "https" else None
+        conn = Pinned("127.0.0.1", a.proxy_port, a.tls_name, context, deadline, tunnel)
+    # Plain http through the proxy names the target in the request line; the proxy sends it on in origin form.
+    target = f"http://{a.host_header}{a.path}" if a.proxy_port is not None and a.scheme == "http" else a.path
     cut = threading.Event()
 
     def watchdog() -> None:
@@ -134,21 +183,31 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
         conn.connect()
         if cut.is_set():
             raise TimeoutError("cut off before the request was sent")
-        conn.putrequest(a.method, a.path, skip_host=True, skip_accept_encoding=True)
+        conn.putrequest(a.method, target, skip_host=True, skip_accept_encoding=True)
         conn.putheader("Host", a.host_header)
         conn.putheader("User-Agent", USER_AGENT)
         conn.putheader("Accept", "*/*")
         conn.putheader("Connection", "close")
         conn.endheaders()
-        out["request_sha256"] = hashlib.sha256(bytes(conn.written)).hexdigest()
+        out["request_sha256"] = hashlib.sha256(origin_form(bytes(conn.written), a)).hexdigest()
         resp = conn.getresponse()
         out["status"] = resp.status
         out["headers"] = [[k, v] for k, v in resp.getheaders()]
-        while chunk := resp.read1(65536):
-            data += chunk
-            if len(data) > MAX_BODY:
-                out["body_truncated"] = True
-                break
+        refusal = next((v for k, v in out["headers"] if k.lower() == EGRESS_HEADER), None) if a.proxy_port is not None else None
+        length = next((v for k, v in out["headers"] if k.lower() == "content-length"), None)
+        if refusal is not None and resp.status in (421, 502) and length == "0":
+            # The egress proxy answers a refusal it makes itself with a 421 or 502 carrying this header and an empty
+            # body (egress/serve.py tell). A target reply that merely carries the header, with any other status or a
+            # body of its own, is the target's and is kept as the reply, not mislabelled the proxy's refusal.
+            # The parent does not trust this header either: it reads the proxy's framed replies.
+            out["status"] = None
+            out["error"] = f"the egress proxy refused this send: {refusal[:60]}"
+        else:
+            while chunk := resp.read1(65536):
+                data += chunk
+                if len(data) > MAX_BODY:
+                    out["body_truncated"] = True
+                    break
     except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
         if not cut.is_set() and time.monotonic() < deadline:
             out["error"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -159,6 +218,16 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
         out["error"] = f"the reply took longer than the {DEADLINE_SECONDS} second deadline for one send and was cut off"
     out["body_b64"] = base64.b64encode(bytes(data[:MAX_BODY])).decode("ascii")
     return out
+
+
+def origin_form(written: bytes, a: argparse.Namespace) -> bytes:
+    """The request as the target receives it: `written` with an absolute-form request line put back in origin form,
+    as the proxy sends it on."""
+    line, sep, rest = written.partition(b"\r\n")
+    absolute = f"{a.method} http://{a.host_header}{a.path} HTTP/1.1".encode("ascii")
+    if line != absolute:
+        return written
+    return f"{a.method} {a.path} HTTP/1.1".encode("ascii") + sep + rest
 
 
 def gate_spelling(target: str) -> str:
@@ -185,7 +254,17 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--sends", required=True, type=int)
     ap.add_argument("--gap", required=True, type=float)
     ap.add_argument("--ordinal", type=int, default=1)
+    ap.add_argument("--proxy", help="Knight's egress proxy, http://127.0.0.1:<port>; the tool then dials it alone")
+    ap.add_argument("--trust", help="the certificate bundle https checks the certificate and the name against")
     a = ap.parse_args(argv)
+    a.proxy_port = None
+    if a.proxy is not None:
+        found = PROXY.fullmatch(a.proxy)
+        if found is None or not 1 <= int(found.group(1)) <= 65535:
+            ap.error("--proxy must be http://127.0.0.1:<port>, a port from 1 to 65535")
+        a.proxy_port = int(found.group(1))
+    if a.scheme == "https" and not a.trust:
+        ap.error("https needs --trust, the bundle the certificate is checked against")
     try:
         ip = ipaddress.ip_address(a.address)
     except ValueError:
@@ -230,12 +309,18 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     bare = host[1:-1] if host.startswith("[") else host
     if bare not in (gate_spelling(a.target), a.address):
         ap.error("--host-header must name the approved target, --target as the gate spells it, or --address")
+    # The tunnel's host as the Host header writes it, and the name the certificate must hold: the SNI, or the address.
+    a.host, a.tls_name = host, a.sni or bare
     return a
 
 
 def main(argv: list[str]) -> int:
     a = arguments(argv)
-    context = tls_context() if a.scheme == "https" else None
+    try:
+        context = tls_context(a.trust) if a.scheme == "https" else None
+    except (OSError, ssl.SSLError) as exc:
+        print(f"replay.py: cannot load the --trust bundle: {type(exc).__name__}", file=sys.stderr)
+        return 2
     for n in range(1, a.sends + 1):
         # A later run of a request split into one-send runs waits the gap before its first send too.
         if n > 1 or a.ordinal > 1:

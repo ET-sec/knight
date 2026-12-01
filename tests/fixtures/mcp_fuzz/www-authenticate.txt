@@ -1,0 +1,1 @@
+Bearer realm="ledger", resource_metadata="http://127.0.0.1:PORT/.well-known/oauth-protected-resource/mcp", scope="invoices.read"

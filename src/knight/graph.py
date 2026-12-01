@@ -84,8 +84,9 @@ MAX_TECHNOLOGIES = 16
 # Pages one web app keeps across all its crawls: one crawl's own cap (parse.MAX_PAGES).
 MAX_APP_PAGES = 500
 # The failures a failed call's record names (its `failure` field, run.FAILURES) that count against its job; a rule
-# set's failure cap counts the same two (rules/caps.py COUNTED).
-COUNTED_FAILURES = ("tool_exit", "parser")
+# set's failure cap counts the same set (rules/caps.py COUNTED). secrets_capped joins the tool's own exit and a parser
+# refusal: the target floods the scrub, so a crawl that keeps drawing it must stop rather than be planned again.
+COUNTED_FAILURES = ("tool_exit", "parser", "secrets_capped")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
@@ -251,8 +252,9 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
         data = entry.get("data")
         if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and (lanes is None or data.get("lane") in lanes):
             # A job that failed, in a lane asked for: the job, how often and why, so the selector can stop proposing a job
-            # that keeps failing. Only the target's doing counts: the tool's own exit and output the parser refused. Docker's own
-            # exits, Knight's output cap, a kill at Knight's timeout and a harness error do not.
+            # that keeps failing. Only the target's doing counts, the causes COUNTED_FAILURES lists: the tool's own exit,
+            # output the parser refused, and a scrub flood past the secret cap (secrets_capped). Docker's own exits,
+            # Knight's output cap, a kill at Knight's timeout and a harness error do not.
             if "record" not in data:
                 # knight run writes a run record for every call it records (run._record_call), so this entry is damaged.
                 raise GraphError(f"audit chain entry {entry.get('seq')} records a failed call with no run record, which knight run writes for every call; the chain is damaged or was not written by knight run")

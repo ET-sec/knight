@@ -1,0 +1,10 @@
+{
+  "resource": "http://127.0.0.1:PORT/mcp",
+  "authorization_servers": [
+    "https://auth.ledger.example.com/issuer",
+    "http://169.254.169.254/issuer"
+  ],
+  "scopes_supported": ["invoices.read", "invoices.export"],
+  "bearer_methods_supported": ["header"],
+  "resource_name": "Ledger MCP server"
+}

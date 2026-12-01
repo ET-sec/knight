@@ -9,7 +9,7 @@ import pytest
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, cli, graph, lab, parse, records, run
+from knight import audit, cli, failure, graph, lab, parse, records, run
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
@@ -110,6 +110,23 @@ def test_lab_scan_becomes_host_service_and_edges(home):
         (f"host:{TARGET}", "exposes", LAB),
         ("vantage", "reaches", LAB),
     ]
+
+
+def test_a_call_that_ended_unknown_is_never_a_done_job(home):
+    # OOM-FC Q2(b), the graph (what the selector reads as done or as a job that keeps failing): a call whose memory
+    # verdict was unknown failed with class infra_transient (failure "docker"), so the graph never lists it among the
+    # jobs already done and keeps no fact from it. An infrastructure failure is not the target's doing, so it is not a
+    # counted job failure either (graph.COUNTED_FAILURES): never a success, in any column.
+    sealed.key("lab-001")
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "profile": "service-scan", "target": TARGET, "resolved_address": "172.18.0.2"}
+    result = run.Result(status="failed", call=call, reasons=[run.MEM_NO_DOCKER], failure_class=failure.INFRA_TRANSIENT)
+    run.write_record(result, {"failure": "docker"})
+    g = graph.build("lab-001", lanes=None)
+    assert g["done"] == [] and g["failed"] == [] and g["nodes"] == []
+    # A control: a done scan on the same target is a done job, so graph.build does read the chain; the unknown call
+    # above added nothing to done beside it.
+    record(FIXTURE.read_bytes())
+    assert graph.build("lab-001", lanes=None)["done"]
 
 
 def test_every_fact_cites_the_evidence_behind_it(home):

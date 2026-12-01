@@ -137,16 +137,27 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
     return out
 
 
+# Current tools the advisor never proposes, whatever profile files they have. mcp-call sends a tools/call that reads a
+# server's records under a signed approval for that exact call, so only the operator ever asks for one. Each name is a
+# catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry).
+NOT_ON_MENU = frozenset({"mcp-call"})
+
+
 def menu(root: Path | None = None) -> list[dict[str, Any]]:
     """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run.
 
-    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice.
+    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. A
+    tool in NOT_ON_MENU is left out too. So is a profile that takes its key on standard input (mcp-fuzz's audience):
+    each call spends a token the operator adds for it, so menu() skips every profile that names credential_delivery
+    and no planner surface offers one.
     """
     items = []
     for name, entry in sorted(tools.catalog(root).items()):
-        if entry.get("status") != "current" or "osint" in (entry.get("lanes") or []):
+        if entry.get("status") != "current" or "osint" in (entry.get("lanes") or []) or name in NOT_ON_MENU:
             continue
         for p in tools.runnable(name, entry, root):
+            if "credential_delivery" in p.data:
+                continue
             prof = p.data.get("catalog_profile")
             items.append(
                 {

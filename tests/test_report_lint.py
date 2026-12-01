@@ -1316,3 +1316,25 @@ def test_a_report_3_whose_free_text_spells_a_verdict_source_address_renders_and_
     listed = r.build(ENGAGEMENT, scoped[0], None, notes)
     clean = r.render(r.sanitize(listed, ENGAGEMENT), "sanitized")
     assert listed.renderer == r.RENDERER and SOURCE.encode() not in clean and b":44321" in clean
+
+
+def test_lint_refuses_a_section_9_line_that_quotes_what_the_proxy_framed(verified, home, tmp_path, monkeypatch):
+    #  A proxied call's counts line passes lint as rendered; the same line edited to quote a header the
+    # tool sent, recorded so the chain vouches for the edited bytes, fails rule 3. It failed before 1b.8: section 9 held
+    # no line for a proxied call to edit.
+    import test_run_egress as e
+
+    from knight import run as runs
+
+    e.proxied(tmp_path, monkeypatch, e.exchanged((e.REQUEST, e.RESPONSE)))
+    assert runs.execute(dict(e.ZAP_SCAN), verified[0], verified[2]).status == "done"
+    r = report()
+    full = r.build(ENGAGEMENT, verified[0], None, r.load_notes(NOTES))
+    raw = r.render(full, "full")
+    pair = (verified[3], verified[2])
+    assert lint(recorded(full, "full", raw), pair) == []
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if line.startswith("- Proxied call at audit chain entry "))
+    lines[n] = lines[n].replace("its proxy ended whole", "its proxy ended whole after Authorization: Bearer KNIGHTPLANTBEARER", 1)
+    problems = lint(recorded(full, "full", "\n".join(lines).encode("utf-8")), pair)
+    assert f"line {n + 1} differs from the report rendered again at audit chain entry {full.head['seq']}" in problems

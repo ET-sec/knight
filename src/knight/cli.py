@@ -66,7 +66,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1364,7 +1364,8 @@ def _halt(args: argparse.Namespace) -> int:
     # ~/.knight, and says that an engagement kept in another home is not halted yet.
     fallback = paths.home_fallback()
     doc = audit.halt(args.engagement, args.reason, getpass.getuser())
-    print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers")
+    also = f" and {len(doc['containers_also_removed'])} other containers of the same calls" if doc.get("containers_also_removed") else ""
+    print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers" + (f"; removed {len(doc['containers_swept'])} stopped leftovers{also}" if doc.get("containers_swept") or also else ""))
     incomplete = list(doc["incomplete"])
     if fallback is not None:
         incomplete.append(f"KNIGHT_HOME is not an absolute path, so this halt used {fallback}; an engagement kept in another "
@@ -2759,8 +2760,8 @@ def _exec_hashes(runnable: list[str]) -> dict[str, tuple[str | None, str]]:
     """Each runnable lane/tool[/profile] outside the osint lane, with its exec_sha256 for a call that names no inputs
     and a note to print after it; the caller passes only tools off the grandfather list. A standing approval names
     this hash. An OSINT lookup needs no approval, so it binds none; a profile that cannot hash without inputs gets None
-    and the reason. Whether the gate would ask for a signature plays no part: no exploit or capture class profile has
-    a file yet."""
+    and the reason. Whether the gate would ask for a signature plays no part: a profile of every class gets its hash,
+    the exploit class mcp/mcp-call/call among them."""
     out: dict[str, tuple[str | None, str]] = {}
     for name in runnable:
         lane, tool, *rest = name.split("/")
@@ -2943,15 +2944,18 @@ UNJUDGED = {"unread": "inventory unread", "server_error": "server error", "no_to
 
 
 def _findings(args: argparse.Namespace) -> int:
-    rows = findings.collect(args.engagement, args.at)
+    capped: list[str] = []
+    rows = findings.collect(args.engagement, args.at, capped=capped)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
     held = [findings.lane_row(f.get("lane"), f"finding {f['id']}") for f in rows]
-    # One fixed line per inspect record that lists no finding because Knight judged no tool of it: the record's name,
-    # which Knight wrote, and a closed key, never a word of the output. Beside --json they go to stderr, so stdout stays
-    # the finding records alone.
+    # One fixed line per record that lists no finding Knight could judge: an inspect record Knight judged no tool of
+    # (findings.unjudged), or a web record whose secrets pass the cap when scrubbed at read (findings.collect's capped, a
+    # record written before the scrub became a fixed point). The name is Knight's own; never a word of the output. Beside
+    # --json they go to stderr, so stdout stays the finding records alone.
     unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {t(key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
+    unjudged += [f"not judged: record {t(name)}: secrets capped" for name in capped]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
         for line in unjudged:
@@ -3549,9 +3553,20 @@ def _osint_key_add(args: argparse.Namespace) -> int:
     return 0
 
 
+SLOTS_ELSEWHERE = "the engagement also keeps token slots of the mcp lane, which are no osint sources; knight mcp key list lists them"
+
+
 def _osint_key_list(args: argparse.Namespace) -> int:
+    # A token slot shares the sealed store and the chain's tool_key entries (toolkey.py) and is no osint source, so it
+    # is left out here, and one line on stderr says where it is listed.
+    slots = False
     for source, key_id in sorted(osint.stored_keys(args.engagement).items()):
+        if toolkey.is_slot(source):
+            slots = True
+            continue
         print(f"{t(source)}  {t(key_id)}")
+    if slots:
+        print(SLOTS_ELSEWHERE, file=sys.stderr)
     return 0
 
 
@@ -3563,10 +3578,54 @@ def _osint_key_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mcp_key_add(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    # A tool outside the token table, a bad server id and a server the scope does not list are refused before the
+    # token is asked for.
+    name = toolkey.slot(args.tool, args.server, verified)
+    key = _tool_key_input(name, args.key_fd)
+    try:
+        key_id = toolkey.add(engagement, args.tool, args.server, key, verified)
+    finally:
+        key[:] = bytes(len(key))
+    print(f"stored token {key_id} in slot {t(name)} of {t(engagement)}")
+    return 0
+
+
+def _mcp_key_list(args: argparse.Namespace) -> int:
+    from datetime import UTC, datetime
+
+    for name, key_id, age, filed in toolkey.listing(args.engagement, datetime.now(UTC)):
+        # A file that is gone or holds another key opens for no call whatever its age, so it is named first.
+        if filed is None:
+            when = "no key file Knight can read holds it, so it opens for no call"
+        elif filed != key_id:
+            when = f"its key file holds key {t(filed)}, so it opens for no call"
+        elif age is None:
+            when = "added at a time the audit chain does not give, so it opens for no call"
+        elif age >= toolkey.MAX_AGE_SECONDS:
+            when = f"added {age} seconds ago, past the {toolkey.MAX_AGE_SECONDS} second cap, so it opens for no call"
+        else:
+            when = f"added {age} seconds ago"
+        print(f"{t(name)}  {t(key_id)}  {when}")
+    return 0
+
+
+def _mcp_key_remove(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    key_id = toolkey.remove(engagement, args.tool, args.server, verified)
+    name = f"{args.tool}{toolkey.SEPARATOR}{args.server}"
+    print(f"removed token {key_id} from slot {t(name)} of {t(engagement)}")
+    return 0
+
+
 def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
-        asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp)) if on]
+        asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
+                                       ("tls", args.tls)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         ipv4_only = lab.up_net(lab.net_daemon())
@@ -3574,7 +3633,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         if ipv4_only is not None:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
-    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp)
+    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -3586,6 +3645,9 @@ def _lab_up(args: argparse.Namespace) -> int:
         print("ai services up: assistant.lab.test:8000, a scripted assistant that obeys an instruction in a seeded document, and canary.lab.test:8080, the in-scope canary listener it reports to")
     if args.mcp:
         print("mcp services up: ledgerline.lab.test:8000, a bookkeeping MCP server with a poisoned tool description and a rug pull planted on purpose")
+    if args.tls:
+        print(f"tls service up: {lab.TLS_HOST}:{lab.TLS_PORT}, the egress proxy's lab responder, under a lab certificate made "
+              "at this start that no lane trusts")
     return 0
 
 
@@ -4095,6 +4157,32 @@ def build_parser() -> argparse.ArgumentParser:
     kremove.add_argument("--source", required=True)
     kremove.set_defaults(func=_osint_key_remove)
 
+    mcp_cmd = sub.add_parser("mcp", help="keep one sealed single-use token per token profile tool and MCP server the signed scope lists")
+    # The token is a key too, so every parser under knight mcp refuses without repeating a word, as under knight osint.
+    mcp_cmd.__class__ = _OsintParser
+    mcp_sub = mcp_cmd.add_subparsers(dest="mcp_cmd", required=True, parser_class=_OsintParser)
+    mkey = mcp_sub.add_parser("key", help="add, list and remove the token slots of an engagement, one per tool of the token table and server")
+    mkey_sub = mkey.add_subparsers(dest="key_cmd", required=True, parser_class=_OsintParser)
+    # No option takes the token itself, and allow_abbrev is off so a mistyped --key is never taken as --key-fd.
+    madd = mkey_sub.add_parser("add", allow_abbrev=False, help="store a token sealed in the slot of one tool and one server of the engagement the "
+                               "scope names, replacing an earlier one; read on a terminal with echo off, or from --key-fd")
+    madd.add_argument("--scope", required=True)
+    madd.add_argument("--pub", required=True, help="the operator's public key")
+    madd.add_argument("--tool", required=True, help="a tool of the token table: " + " or ".join(dict.fromkeys(each.tool for each in toolkey.PROFILES)))
+    madd.add_argument("--server", required=True, help="the mcp_servers id the token was made for, as the call's foreign_server input will name it")
+    madd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
+                      help="with no terminal, read the token from this open file descriptor, which is then closed; one trailing line feed is taken off")
+    madd.set_defaults(func=_mcp_key_add)
+    mlist = mkey_sub.add_parser("list", help="list each token slot's key id and age, as the audit chain names them; no token is opened")
+    mlist.add_argument("engagement")
+    mlist.set_defaults(func=_mcp_key_list)
+    mremove = mkey_sub.add_parser("remove", help="remove the token of one slot from the engagement the scope names")
+    mremove.add_argument("--scope", required=True)
+    mremove.add_argument("--pub", required=True, help="the operator's public key")
+    mremove.add_argument("--tool", required=True)
+    mremove.add_argument("--server", required=True)
+    mremove.set_defaults(func=_mcp_key_remove)
+
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.add_argument("--role", choices=doctor.ROLES, default="all",
@@ -4114,6 +4202,7 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
     lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
     lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
+    lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)
     lab_down = lab_sub.add_parser("down", help="stop the lab and remove its containers")
@@ -4349,7 +4438,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
         return ci.ERROR if args.command == "ci" else 2

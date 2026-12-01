@@ -81,8 +81,10 @@ def test_a_halt_while_the_lure_is_scanned_kills_its_tool_and_guard(box, monkeypa
     scanned = box.tools[0]
     halt = chain("halt")[0]
     assert halt["guards_dropped"] == [scanned.guard_box.id] and scanned.guard_box.dropped
-    assert sorted(halt["containers_killed"]) == sorted([scanned.guard_box.id, scanned.tool_box.id])
-    assert scanned.tool_box.state == "killed" and result.exit_code == 137
+    # OOM-FC: the holder carries the call's engagement and lane labels, so the halt's kill reaches it too.
+    assert sorted(halt["containers_killed"]) == sorted([scanned.guard_box.id, scanned.tool_box.id, scanned.holder_box.id])
+    # The call's own cleanup removes the tool's container after reading its state.
+    assert scanned.tool_box.state == "removed" and result.exit_code == 137
 
 
 @needs_opa
@@ -95,7 +97,9 @@ def test_no_pipeline_container_runs_without_a_guard(box):
     assert box.runs and all(r.guard_box is not None for r in box.runs)
     (lookup,) = box.resolves
     assert (lookup.isolation.mode, lookup.isolation.allowed, lookup.isolation.lane) == ("resolve", guard.EMBEDDED_RESOLVER, "scout")
-    assert lookup.asked == [False, True]
+    # OOM-FC: the holder runs on the lookup too (it has a call id), and its start is re-checked for a stop, so the
+    # lookup asks the stops a third time (the fix-A re-check after the holder start).
+    assert lookup.asked == [False, True, True]
 
 
 def _record(asset_address: str, resolved: str = LAB.lure, asset_target: str = "lure.lab.test", **asset) -> None:

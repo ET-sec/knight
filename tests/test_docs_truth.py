@@ -903,3 +903,63 @@ def test_the_data_policy_page_says_what_close_leaves_and_sets_no_default_retenti
     assert "65,536 characters" in page and "hash and length" in page
     index = (ROOT / "docs" / "README.md").read_text()
     assert "| [data-handling.md](data-handling.md) |" in index
+
+
+def _catalog_tools() -> dict:
+    import yaml
+
+    return yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+
+
+def test_the_tools_index_names_every_proposed_tool_and_every_classed_profile():
+    """Wave 1 of the eight tool parsers: docs/tools/README.md names each tool the catalog lists as proposed, and its
+    profiles table holds each profile a catalog profiles map classes, with that class, and no other row."""
+    page = (ROOT / "docs" / "tools" / "README.md").read_text()
+    tools = _catalog_tools()
+    coverage = page.split("## Catalog coverage", 1)[1].split("\n## ", 1)[0]
+    listed = coverage.split("a profile, a parser and tests: ", 1)[1].split(". ", 1)[0]
+    names = {name.strip() for name in re.split(r",\s*|\s+and\s+", listed) if name.strip()}
+    assert names == {name for name, t in tools.items() if t["status"] == "proposed"}
+    table = page.split("### Profiles", 1)[1].split("\n## ", 1)[0]
+    rows = set()
+    for line in table.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and cells[1].startswith("`"):
+            rows.add((cells[0], cells[1].strip("`"), cells[2]))
+    assert rows == {(name, profile, klass) for name, t in tools.items() for profile, klass in (t.get("profiles") or {}).items()}
+
+
+def test_the_web_page_says_sqlmap_and_ffuf_are_proposed_and_what_their_parsers_keep():
+    """Wave 1 of the eight tool parsers: docs/tools/web.md gives sqlmap and ffuf a section each that says the gate
+    refuses the tool while it is proposed, names every catalog profile with its class and never-auto effects, and names
+    the parser, its run record field and its injection corpus family as the registry holds them."""
+    from knight import parse, parsers
+
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    tools = _catalog_tools()
+    for tool, parser in (("sqlmap", "sqlmap_json_v1"), ("ffuf", "ffuf_json_v1")):
+        section = " ".join(web.split(f"\n### {tool}\n", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0].split())
+        assert "`proposed`" in section and "so the gate refuses it" in section, tool
+        for profile, klass in tools[tool]["profiles"].items():
+            assert f"`{profile}`" in section, (tool, profile)
+            assert klass == "exploit", (tool, profile)
+        for profile, effects in (tools[tool].get("profile_never_auto") or {}).items():
+            words = ", ".join(f"`{effect}`" for effect in effects)
+            assert f"`{profile}` ({words})" in section, (tool, profile)
+        for profile in tools[tool].get("planned_profiles", []):
+            assert f"`{profile}`" in section.split("planned_profiles", 1)[1], (tool, profile)
+        assert f"`{parser}`" in section and f"`{parse.RECORD_FIELD[parser]}`" in section, tool
+        assert f"`{parsers.REGISTRY[parser].family}`" in section, tool
+        assert tools[tool]["license"] in section and tools[tool]["upstream"] in web, tool
+
+
+def test_the_web_page_defines_the_replays_request_hash_as_the_replay_does():
+    """replay.py hashes the request as the target receives it, in origin form, so an http send through
+    the proxy is not hashed over the bytes it wrote. docs/tools/web.md's 'What it records' says the same."""
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    [records] = [line for line in web.splitlines() if line.startswith("**What it records.** The parser `replay_v1`")]
+    assert "the SHA-256 of the bytes written" not in records
+    assert ("`request_sha256` (the SHA-256 of the request as the target receives it, in origin form, which is the bytes "
+            "written except for an http request line in absolute form;") in records
+    replay = " ".join((ROOT / "replay" / "replay.py").read_text().split())
+    assert "`request_sha256` of the request as the target receives it, in origin form, which is the exact bytes written except for an http request line in absolute form" in replay

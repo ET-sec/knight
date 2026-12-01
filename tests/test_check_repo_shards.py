@@ -519,8 +519,9 @@ def test_a_key_given_twice_in_ci_yml_is_reported(shards):
     # PyYAML keeps the last value of a key given twice, so this check could read another job than the one that runs.
     path = shards.root / CI
     text = path.read_text()
-    path.write_text(text.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    timeout-minutes: 1\n", 1))
-    line = text[:text.index("    timeout-minutes: 30\n")].count("\n") + 2
+    limit = f"    timeout-minutes: {_module(REPO).SHARD_JOB['timeout-minutes']}\n"
+    path.write_text(text.replace(limit, limit + "    timeout-minutes: 1\n", 1))
+    line = text[:text.index(limit)].count("\n") + 2
     assert shards() == [f"{CI}: line {line}: the key timeout-minutes is given twice in one mapping; GitHub and these"
                         " checks could read different values, so each key appears once"]
 

@@ -176,7 +176,7 @@ def test_one_built_file_copied_out_of_a_python_builder_asks_no_guard(tmp_path, m
 
 
 def test_a_copy_from_the_build_context_after_the_guard_keeps_it(tmp_path, monkeypatch, check_repo):
-    # The ten images copy their one script after the guard, as here.
+    # The eleven images copy their one script after the guard, as here.
     assert written(tmp_path, monkeypatch, check_repo, f"FROM {D312}\nRUN GUARD\nCOPY --chmod=0555 serve.py /opt/x\n") == []
 
 
@@ -207,8 +207,8 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-scan", "broker", "crawler", "garak", "lab/assistant", "lab/counter", "lab/ledgerline", "lab/lure",
-                 "osint", "replay")
+PYTHON_IMAGES = ("agent-scan", "broker", "crawler", "egress", "garak", "lab/assistant", "lab/counter", "lab/ledgerapi",
+                 "lab/ledgerline", "lab/lure", "mcp-call", "mcpfuzz", "osint", "replay")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -228,7 +228,7 @@ BEFORE = {
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
 }
-COMPILED = {"agent-scan", "broker", "crawler", "garak", "osint", "replay"}
+COMPILED = {"agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

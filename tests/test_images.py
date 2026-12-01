@@ -2370,8 +2370,9 @@ def _net_profile_images():
 def test_the_net_image_list_is_every_web_profiles_image_the_guard_and_the_resolver():
     listed = images.net_images()
     assert len(listed) == len(set(listed))
-    assert set(listed) == {*_net_profile_images(), ("build", "guard")}
-    # The debut web tools, the replay that confirms a finding, nmap that resolves a lab name, and the egress guard.
+    assert set(listed) == {*_net_profile_images(), ("build", "guard"), ("build", "holder")}
+    # The debut web tools, the replay that confirms a finding, nmap that resolves a lab name, the egress guard, and the
+    # out-of-memory (OOM) holder (OOM-FC) every call that carries an id runs its tool under.
     assert {name for kind, name in listed if kind == "build"} >= {"zap", "crawler", "replay", "nmap", "guard"}
     # No scout or osint image reaches knight-net: only web calls run there.
     assert not {name for _, name in listed} & {"naabu", "osint"}

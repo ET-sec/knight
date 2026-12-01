@@ -13,6 +13,8 @@ import json
 import os
 import re
 import resource
+import shutil
+import sqlite3
 import threading
 from pathlib import Path
 from datetime import datetime
@@ -308,6 +310,313 @@ def test_a_key_whose_chain_names_no_evidence_key_is_refused_and_kept() -> None:
     assert "root.wrapped" in str(refused.value) and "kept" in str(refused.value)
     assert key_files() == before
     assert kinds(ENGAGEMENT) == ["unit_note"]
+
+
+# A sealed store whose key files and chain-named key are both gone must not get a new evidence key; a
+# new key would orphan what the old one sealed. _leftovers_refusal returned None when no key file was left, so create
+# made the key. Each maker a cardless engagement reaches gets its own case; create, ensure and migrate are below (each
+# failed first on main 2182fd35), ci.run is in tests/test_ci.py. A rendered report needs no key, so it is not such state.
+
+
+def _store_only(engagement: str) -> None:
+    """Seal evidence, then take the key files and the chain away, leaving a store under a key the chain no longer names."""
+    keystore.create(engagement, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(engagement, CANARY)
+    shutil.rmtree(records.keys_dir(engagement))
+    audit.chain_path(engagement).unlink()
+    keystore.forget()
+
+
+def _no_key_made(engagement: str) -> None:
+    """The refusal made no key: it did not recreate the chain with an evidence_key entry, nor write the key files."""
+    assert not audit.chain_path(engagement).exists()  # no evidence_key entry was appended (the chain is still gone)
+    assert not records.keys_dir(engagement).exists()  # no key files were written
+
+
+def test_create_refuses_a_new_key_over_a_sealed_store_with_no_key_files() -> None:
+    _store_only(ENGAGEMENT)
+    with pytest.raises(keystore.KeystoreError, match="would orphan what is sealed") as refused:
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    msg = str(refused.value)
+    assert "no longer names" in msg and keystore.WRAPPED not in msg and keystore.CARD not in msg  # names the store, not keys
+    _no_key_made(ENGAGEMENT)
+
+
+def test_ensure_refuses_a_new_key_over_a_sealed_store_with_no_key_files() -> None:
+    # keystore.ensure is the run path's maker (card_refusal). With no evidence_key in the chain it calls create.
+    _store_only(ENGAGEMENT)
+    with pytest.raises(keystore.KeystoreError, match="no longer names") as refused:
+        keystore.ensure(ENGAGEMENT, scope=SCOPE)
+    assert "would orphan what is sealed" in str(refused.value)
+    _no_key_made(ENGAGEMENT)
+
+
+def test_migrate_refuses_a_new_key_over_a_sealed_store_with_no_key_files() -> None:
+    # migrate._card makes a key when the chain names none; with a sealed store and no key files its create must refuse,
+    # and migrate lets the KeystoreError out (it catches only RecordError).
+    from knight import migrate
+    _store_only(ENGAGEMENT)
+    with pytest.raises(keystore.KeystoreError, match="no longer names") as refused:
+        migrate.migrate(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert "would orphan what is sealed" in str(refused.value)
+    _no_key_made(ENGAGEMENT)
+
+
+def _store_only_with(engagement: str, seal) -> None:
+    """Make the key, seal something with `seal`, then take the key files and the chain away, leaving that sealed thing
+    under a key the chain no longer names and no key file to show for it."""
+    keystore.create(engagement, keystore.FileCustody(), scope=SELF_OWNED)
+    seal()
+    records.forget()
+    shutil.rmtree(records.keys_dir(engagement))
+    audit.chain_path(engagement).unlink()
+    keystore.forget()
+
+
+@pytest.mark.parametrize("place", ["evidence", "tool keys", "queue"])
+def test_create_refuses_a_new_key_over_a_sealed_record_tool_key_or_queue_row_with_no_key_files(monkeypatch, place) -> None:
+    monkeypatch.setattr(queuestore, "TMUTIL", None)  # the queue param writes a row; keep the real tmutil off a dev host
+    # A sealed record (evidence.MAGIC), a sealed tool key (toolkeys/<source>.key,
+    # records.TOOL_KEY_PREFIX) and a sealed queue row (queue.db, queuestore.SEALED_PREFIX) are sealed under a key derived
+    # from the same card root as the evidence key, so a new key over them orphans them too. The old _sealed_present read
+    # only evidence.MAGIC and the engagement folder, so with no key files it missed the latter two and let create
+    # overwrite the lost key. create must refuse for all three.
+    _store_only_with(ENGAGEMENT, SEALED_IN[place])
+    with pytest.raises(keystore.KeystoreError, match="would orphan what is sealed") as refused:
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    msg = str(refused.value)
+    assert "no longer names" in msg
+    assert {"evidence": "sealed record", "tool keys": "sealed tool key", "queue": "sealed queued call row"}[place] in msg  # names the kind
+    move_out = "if that file is not this engagement's sealed data, move it out of the folder"
+    # The move-it-out clause fits a sealed record and a sealed tool key, each its own file under the engagement folder;
+    # it does not fit a sealed queue row, whose file is the shared queue.db. The record case pins that
+    # the clause is not gated on the tool key alone: a mutant giving it only when "tool key" is in the
+    # description would drop it for a sealed record, which this kills.
+    assert (move_out in msg) == (place != "queue")
+    _no_key_made(ENGAGEMENT)
+
+
+def test_a_plaintext_queue_row_with_no_key_files_still_makes_a_key(monkeypatch) -> None:
+    monkeypatch.setattr(queuestore, "TMUTIL", None)  # queued_row writes a row; keep the real tmutil off a dev host
+    # _sealed_queue_row counts only a row whose call document is sealed under the payload key (queuestore.SEALED_PREFIX);
+    # a plaintext document, as a queuestore upgrade leaves, does not block a new key when no key file is left. Kills the
+    # and -> or mutant that would count every bytes payload.
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    queued_row()
+    records.forget()
+    conn = sqlite3.connect(queuestore.queue_path())
+    try:
+        conn.execute("UPDATE calls SET payload = ?", (b'{"idx": 0}',))
+        conn.commit()
+    finally:
+        conn.close()
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert card is not None and sum(e.get("kind") == keystore.KEY for e in audit.entries(ENGAGEMENT)) == 1
+
+
+def test_an_unsealed_file_in_the_toolkeys_folder_with_no_key_files_still_makes_a_key() -> None:
+    # _sealed_present counts a tool key only for a file in the toolkeys folder whose bytes after the id line are a sealed
+    # tool key (records.TOOL_KEY_PREFIX); an unsealed file there does not block a new key. Kills the and -> or mutant
+    # that would refuse on any file in the toolkeys folder.
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    tk = records.toolkeys_dir(ENGAGEMENT)
+    paths.private_dir(tk)
+    (tk / "censys.key").write_bytes(b"0123456789abcdef\nnot a sealed key\n")
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert card is not None and sum(e.get("kind") == keystore.KEY for e in audit.entries(ENGAGEMENT)) == 1
+
+
+def test_the_queue_the_store_only_check_reads_is_closed_again(monkeypatch) -> None:
+    # _sealed_queue_row opens the queue once to look for a sealed row and closes it again, whatever it finds.
+    monkeypatch.setattr(queuestore, "TMUTIL", None)  # queued_row writes a row; keep the real tmutil off a dev host
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    queued_row()
+    records.forget()
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    opened, closed = [], []
+    init, close = queuestore.SqliteQueue.__init__, queuestore.SqliteQueue.close
+    monkeypatch.setattr(queuestore.SqliteQueue, "__init__", lambda self, *a, **k: opened.append(self) or init(self, *a, **k))
+    monkeypatch.setattr(queuestore.SqliteQueue, "close", lambda self: closed.append(self) or close(self))
+    with pytest.raises(keystore.KeystoreError, match="would orphan what is sealed"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert opened and closed == opened
+
+
+@pytest.mark.parametrize("state", ["fresh", "cut short", "keyless with a report", "a stray unsealed file"])
+def test_an_engagement_with_nothing_sealed_under_its_key_still_makes_one(state) -> None:
+    # The guard reads the seal, not a file on disk, so nothing sealed under the evidence key -> create still makes the
+    # key. A zero-byte chain a creation cut short left, a rendered report (not under the engagement folder, no key), and
+    # a stray unsealed file in the engagement folder are all such states. Unsealed queue rows likewise do not count:
+    # the test_queuestore upgrade tests, whose plaintext rows no longer block the engagement's key.
+    if state == "cut short":
+        paths.private_dir(audit.chain_path(ENGAGEMENT).parent)
+        audit.chain_path(ENGAGEMENT).write_bytes(b"")
+    elif state == "keyless with a report":
+        audit.append(ENGAGEMENT, "unit_note", {"by": "unit"})
+        records.write_report(ENGAGEMENT, "at0-full-0123456789ab.md", b"# report\n")
+    elif state == "a stray unsealed file":
+        paths.private_dir(records.engagement_dir(ENGAGEMENT))
+        (records.engagement_dir(ENGAGEMENT) / "stray.bin").write_bytes(b"not a seal\n")
+    keystore.forget()
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert card is not None and sum(e.get("kind") == keystore.KEY for e in audit.entries(ENGAGEMENT)) == 1
+
+
+@pytest.mark.parametrize("target_kind", ["a folder", "an outside sealed file"])
+def test_create_fails_closed_on_a_symlink_in_the_engagement_folder(tmp_path, target_kind) -> None:
+    # The seal scan opens each entry O_NOFOLLOW and reads only a regular file, so a symlink is refused unread and the
+    # scan never follows it out of the engagement folder. A link to a folder fails closed either way; a link to an
+    # outside file sealed with evidence.MAGIC must refuse as unreadable, not as "a sealed record" - today's open()
+    # follows the link and reads the target, so that case fails first against today's code.
+    paths.private_dir(records.engagement_dir(ENGAGEMENT))
+    if target_kind == "a folder":
+        target = records.engagement_dir(ENGAGEMENT) / "real"
+        paths.private_dir(target)
+    else:
+        target = tmp_path / "outside-sealed.bin"
+        target.write_bytes(evidence.MAGIC + b"\x00the seal scan must not read this")
+    os.symlink(target, records.engagement_dir(ENGAGEMENT) / "link")
+    keystore.forget()
+    with pytest.raises(keystore.KeystoreError, match="cannot be read") as refused:
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert "sealed record" not in str(refused.value)  # the scan was refused at the link, never followed to the target
+
+
+def test_create_fails_closed_on_a_fifo_in_the_engagement_folder() -> None:
+    # A named pipe under the engagement folder once hung the seal scan forever on a blocking open(). The scan now
+    # opens O_NONBLOCK and reads only a regular file, so a named pipe is refused unread and create returns rather than hangs.
+    paths.private_dir(records.engagement_dir(ENGAGEMENT))
+    os.mkfifo(records.engagement_dir(ENGAGEMENT) / "pipe")
+    keystore.forget()
+    with pytest.raises(keystore.KeystoreError, match="cannot be read"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+
+
+def test_the_seal_scan_closes_every_file_it_opens(monkeypatch) -> None:
+    # _sealed_present opens each entry with os.open(O_NONBLOCK) and must close that fd, whatever it reads, so the walk
+    # leaks no descriptor. The kernel reuses descriptor numbers, so this keeps a live set (add on the scan's open,
+    # discard on any close) and asserts it is empty at the end rather than comparing final sets of numbers: a leaked fd
+    # keeps its number allocated, so no later open reuses it, and the live set still holds it. Kills `os.close -> pass`.
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    d = records.engagement_dir(ENGAGEMENT)
+    paths.private_dir(d)
+    for i in range(6):
+        (d / f"stray{i}.bin").write_bytes(b"not a seal\n")
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    opened, live = [], set()
+    real_open, real_close = keystore.os.open, keystore.os.close
+    def rec_open(path, flags, *a, **k):
+        fd = real_open(path, flags, *a, **k)
+        if flags & os.O_NONBLOCK:  # only the seal scan opens O_NONBLOCK; _read_private's open does not
+            opened.append(fd)
+            live.add(fd)
+        return fd
+    def rec_close(fd):
+        live.discard(fd)
+        return real_close(fd)
+    monkeypatch.setattr(keystore.os, "open", rec_open)
+    monkeypatch.setattr(keystore.os, "close", rec_close)
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert len(opened) >= 6 and not live  # every descriptor the scan opened was closed again
+
+
+def test_an_unreadable_queue_refuses_the_first_key_of_a_keyless_engagement_with_a_remedy() -> None:
+    # _sealed_queue_row runs on every create that finds no key file, so a corrupt or
+    # non-regular queue.db now blocks the first key of a keyless engagement. It stays fail closed, and the refusal
+    # names a next step (the old message gave none).
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    paths.private_dir(queuestore.queue_path().parent)
+    queuestore.queue_path().write_bytes(b"not a queue file")
+    with pytest.raises(keystore.KeystoreError, match="cannot be read for rows") as refused:
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert "stop knightd, then repair the queue or move it aside" in str(refused.value)
+
+
+def test_a_file_that_vanishes_between_the_listing_and_the_open_is_skipped(monkeypatch) -> None:
+    # A file gone between the scandir and the open raises FileNotFoundError, an OSError, which
+    # once refused the create; the scan now skips it, as it skips a vanished folder. Nothing else is sealed, so the key
+    # is made. Fails first: the create was refused "cannot be read ... No such file or directory".
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    d = records.engagement_dir(ENGAGEMENT)
+    paths.private_dir(d)
+    vanishing = d / "vanishing.bin"
+    vanishing.write_bytes(b"gone by the open\n")
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    real_open = keystore.os.open
+    def racing_open(path, flags, *a, **k):
+        if str(path) == str(vanishing):
+            vanishing.unlink()  # the file is gone the instant before the open
+        return real_open(path, flags, *a, **k)
+    monkeypatch.setattr(keystore.os, "open", racing_open)
+    card = keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert card is not None and sum(e.get("kind") == keystore.KEY for e in audit.entries(ENGAGEMENT)) == 1
+
+
+def test_the_store_only_check_runs_again_under_the_chain_lock(monkeypatch) -> None:
+    # A sealed record that appears after the pre-lock check but before the key is anchored is
+    # caught by the second _sealed_present inside install, under the chain lock. It is planted from exclude_from_backups,
+    # which create calls between the two checks. Deleting that second check lets create make a key over it: this fails then.
+    paths.private_dir(records.engagement_dir(ENGAGEMENT))
+    real = keystore.exclude_from_backups
+    def plant(targets):
+        (records.engagement_dir(ENGAGEMENT) / "late.bin").write_bytes(evidence.MAGIC + b"\x00planted after the first check")
+        return real(targets)
+    monkeypatch.setattr(keystore, "exclude_from_backups", plant)
+    keystore.forget()
+    with pytest.raises(keystore.KeystoreError, match="a sealed record"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    # The pre-lock check passed and the append opened the chain under its lock, so a chain file may exist; what matters
+    # is that install refused before writing a key: no KEY entry and no key files.
+    assert sum(e.get("kind") == keystore.KEY for e in audit.entries(ENGAGEMENT)) == 0
+    assert not (records.keys_dir(ENGAGEMENT) / keystore.WRAPPED).exists()
+
+
+def test_a_keys_folder_of_only_set_aside_files_beside_a_sealed_store_refuses() -> None:
+    # _sealed_present's docstring says it runs when the keys folder holds only set-aside files.
+    # A creation cut short set the key files aside under dated names; a sealed store is beside them and the chain is
+    # gone, so _left() is empty, _sealed_present runs, and create refuses rather than make a key over the sealed store.
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    records.forget()
+    folder = records.keys_dir(ENGAGEMENT)
+    for name in (keystore.WRAPPED, keystore.CARD):
+        (folder / name).rename(folder / f"{name}.set-aside-{STAMP}")
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    assert keystore._left(ENGAGEMENT) == []  # only set-aside files remain
+    with pytest.raises(keystore.KeystoreError, match="would orphan what is sealed"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    # No new key was written and the set-aside files are kept as they were.
+    assert {p.name for p in folder.iterdir()} == {f"{keystore.WRAPPED}.set-aside-{STAMP}", f"{keystore.CARD}.set-aside-{STAMP}"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder of mode 000")
+def test_create_fails_closed_when_a_folder_in_the_engagement_store_cannot_be_read() -> None:
+    # A folder under the engagement that cannot be scanned for a seal fails the guard closed; no new key is made.
+    shut = records.engagement_dir(ENGAGEMENT) / "evidence"
+    paths.private_dir(shut)
+    shut.chmod(0)
+    keystore.forget()
+    try:
+        with pytest.raises(keystore.KeystoreError, match="cannot be read"):
+            keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    finally:
+        shut.chmod(0o700)
 
 
 @pytest.mark.parametrize("damage", ["directory", "not utf-8", "not an entry"])
@@ -742,6 +1051,58 @@ def test_two_calls_making_the_key_encryption_key_at_once_read_the_same_whole_key
     second_done.set()
     first.join(10)
     assert got["first"] == got["second"] and isinstance(got["second"], bytes) and len(got["second"]) == 32
+
+
+def test_create_whole_reports_false_to_a_writer_that_lost_the_link_race(tmp_path) -> None:
+    # The writer that lost the race keeps the winner's key. When the name already holds a file, os.link raises
+    # FileExistsError and _create_whole must report False, and set no `linked` flag, so a caller (FileCustody.made)
+    # never claims a kek another writer made. The concurrent test above checks both readers get the same key, never the
+    # bool a loser gets; a mutant that returns True regardless (made initialised True, or `return True`) survived every
+    # named file before.
+    target = tmp_path / "kek.file"
+    target.write_bytes(b"made by another writer")
+    linked = [False]
+    assert keystore._create_whole(target, b"k" * 32, linked) is False
+    assert linked == [False]  # the mutable flag is left unset when the link loses
+    assert target.read_bytes() == b"made by another writer"  # the first writer's file is untouched
+    # And the winner: a fresh name links in, returns True, and sets the flag.
+    fresh = tmp_path / "fresh.file"
+    won = [False]
+    assert keystore._create_whole(fresh, b"k" * 32, won) is True and won == [True] and len(fresh.read_bytes()) == 32
+
+
+def test_the_kek_flag_is_set_when_the_link_wins_even_if_a_later_fsync_fails(monkeypatch) -> None:
+    # Made is set the instant os.link wins, before fsync_dir and the temp cleanup, so a failure in
+    # one of those after the link cannot leave made False with this job's own kek already on disk. Before the fix made
+    # came only from _create_whole's return, so an fsync error after the link unwound without setting it.
+    def boom(_path: object) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(paths, "fsync_dir", boom)
+    custody = keystore.FileCustody()
+    with pytest.raises(OSError):
+        custody._kek(create=True)
+    assert custody.made is True  # the link won, so this job owns the kek even though the fsync after it failed
+    assert keystore.FileCustody.path().exists()  # and the kek is on disk
+
+
+def test_made_is_false_when_the_kek_link_loses_the_race_inside_create(monkeypatch) -> None:
+    # _kek enters the create branch (no kek at the exists check), but another process links the
+    # kek in before _kek's own os.link, so _create_whole loses and leaves the `linked` flag at its seeded value. That
+    # seed must be False, so made is False and shred never removes the adopted kek. Pins `linked = [False]`: a mutant
+    # seeding it True would make made True and shred orphan a kek this job did not make (two jobs that share one
+    # home).
+    real_link = os.link
+
+    def racing_link(src: object, dst: object) -> None:
+        if not os.path.lexists(dst):
+            real_link(src, dst)  # a kek appears at the name just before our link, as another process's would
+        raise FileExistsError(errno.EEXIST, "File exists")
+
+    monkeypatch.setattr(os, "link", racing_link)
+    custody = keystore.FileCustody()
+    got = custody._kek(create=True)
+    assert custody.made is False and len(got) == 32  # the link lost, so this job does not own the kek it read
 
 
 def test_ensure_refuses_an_engagement_its_scope_does_not_name() -> None:

@@ -1039,6 +1039,90 @@ def test_found_names_never_become_targets_or_graph_nodes(signed, box):
 
 
 @needs_opa
+def test_a_refused_lookup_in_the_store_only_state_writes_no_fresh_chain(signed, box) -> None:
+    # In the store-only state (chain and key files gone, a sealed store present) a lookup's
+    # keystore.ensure refuses. Appending that refusal would create a fresh chain file at the old path, which "restore
+    # the chain from a backup" must then overwrite, so the refusal is not written when the engagement has no chain
+    # file; the lookup is still refused. Fails first: a fresh chain appeared.
+    scope_doc = verified(signed)
+    keystore.create("lab-001", keystore.FileCustody(), scope=scope_doc)
+    records.store_evidence("lab-001", b"KNIGHTCANARY21OSINT000")
+    shutil.rmtree(records.keys_dir("lab-001"))
+    audit.chain_path("lab-001").unlink()
+    keystore.forget()
+    result = go(box, call(), scope_doc)
+    # The refusal carries the keystore reason and the infra_fatal class, not the bare "refused" default the Result holds
+    # before the branch sets them, so the caller and the terminal see why the lookup was refused.
+    assert result.status == "refused" and result.failure_class == "infra_fatal" and result.reasons
+    assert not audit.chain_path("lab-001").exists()  # the refusal wrote no fresh chain at the old path
+
+
+def test_a_refused_lookup_whose_store_cannot_be_read_still_records_its_query(signed, box, monkeypatch) -> None:
+    # sealed_store_present treats a store it cannot read as not sealed, since ensure refuses it
+    # and makes no key either way. So a lookup refused while the store is unreadable still records its one osint_query
+    # entry, as every refused lookup does, rather than being mistaken for the store-only state and skipping the write.
+    def unreadable(_engagement: str) -> None:
+        raise keystore.KeystoreError("the store of lab-001 cannot be read, so no key is made")
+
+    scope_doc = verified(signed)
+    keystore.create("lab-001", keystore.FileCustody(), scope=scope_doc)
+    records.store_evidence("lab-001", b"KNIGHTCANARY21OSINT000")
+    shutil.rmtree(records.keys_dir("lab-001"))
+    audit.chain_path("lab-001").unlink()
+    keystore.forget()
+    monkeypatch.setattr(keystore, "_sealed_present", unreadable)
+    result = go(box, call(), scope_doc)
+    assert result.status == "refused" and result.failure_class == "infra_fatal"
+    assert audit.chain_path("lab-001").exists()  # the refused lookup recorded its query entry, a fresh chain and all
+    assert [e["kind"] for e in audit.read("lab-001")] == [osint.QUERY]
+
+
+def _store_only_lab_001(signed):
+    # chain and key files gone, a sealed store still present: the store-only state.
+    scope_doc = verified(signed)
+    keystore.create("lab-001", keystore.FileCustody(), scope=scope_doc)
+    records.store_evidence("lab-001", b"KNIGHTCANARY21OSINT000")
+    shutil.rmtree(records.keys_dir("lab-001"))
+    audit.chain_path("lab-001").unlink()
+    keystore.forget()
+    return scope_doc
+
+
+def test_an_unlisted_subject_in_the_store_only_state_writes_no_fresh_chain(signed, box) -> None:
+    # Finding 6 covers every refusal of the lookup, not only keystore.ensure. An unlisted subject is
+    # refused before the gate, through `refuse`; in the store-only state it too must leave no fresh chain. Before the
+    # fix this early refusal wrote an osint_query entry, created the chain, and the ensure skip then never fired again.
+    scope_doc = _store_only_lab_001(signed)
+    result = go(box, call(kind="organization", subject="Jane Doe"), scope_doc)
+    assert result.status == "refused" and result.queries == 0
+    assert not audit.chain_path("lab-001").exists()  # the early refusal wrote no fresh chain either
+
+
+def test_a_dispatcher_refused_lookup_in_the_store_only_state_writes_no_fresh_chain(signed) -> None:
+    # osint.record_refusal, the path the batch dispatcher refuses a lookup by, checks the store-only state in the
+    # same place and records nothing then; before the fix it appended through _query and created the chain.
+    scope_doc = _store_only_lab_001(signed)
+    result = osint.record_refusal(call(), scope_doc, ["the run paused, so no later call ran"],
+                                  failure_class=failure.INFRA_TRANSIENT, run_stopped=True)
+    assert result.status == "refused" and result.queries == 0
+    assert not audit.chain_path("lab-001").exists()
+
+
+def test_a_dispatcher_refused_lookup_with_the_chain_gone_but_nothing_sealed_records(signed) -> None:
+    # record_refusal's store-only check has two halves, chain absent and a store still sealed. With the
+    # chain absent but nothing sealed (a fresh engagement's first refusal), it is not the store-only state, so the
+    # refusal must still record its one osint_query entry and create the chain, as every refused lookup does. This pins
+    # the sealed_store_present half within record_refusal: a mutant keeping only the chain-absent half would, on this
+    # fresh engagement, mistake it for store-only and skip the write, which this kills.
+    scope_doc = verified(signed)
+    assert not audit.chain_path("lab-001").exists()  # fresh: no chain, nothing sealed
+    result = osint.record_refusal(call(), scope_doc, ["the run paused, so no later call ran"],
+                                  failure_class=failure.INFRA_TRANSIENT, run_stopped=True)
+    assert result.status == "refused" and result.queries == 1  # not mistaken for store-only, so it records
+    assert [e["kind"] for e in audit.read("lab-001")] == [osint.QUERY]
+
+
+@needs_opa
 def test_unlisted_subject_is_refused_and_recorded_without_the_subject(signed, box):
     result = go(box, call(kind="organization", subject="Jane Doe"), verified(signed))
     assert result.status == "refused" and box.cmds == [] and box.guards == []
@@ -4602,20 +4686,30 @@ def test_an_osint_lane_stopped_while_the_fetch_runs_reads_as_halted(signed, box)
 # Knight reads the fetcher container's State before it removes it (container.memory_record). Before F3.4 the lookup
 # never asked the record, so a fetcher whose child the memory limit killed kept its facts.
 
-UNREAD = "cannot read whether the memory limit killed a process"
-
-
-def fetcher_state(monkeypatch, box, exit_code: int, out: bytes, inspect_exit: int = 0) -> None:
+def fetcher_state(monkeypatch, box, exit_code: int, out: bytes, inspect_exit: int = 0, counted: bool = False, count_unreadable: bool = False) -> None:
     """The fetcher exits `exit_code` with box.outputs' next reply, and the State read of its container prints `out`
-    and exits `inspect_exit`; its removal is answered as dockerinfo.popen answers it."""
+    and exits `inspect_exit`; its removal is answered as dockerinfo.popen answers it. With `counted`, the fetcher's
+    holder reads a risen oom_kill once the fetch has run (out-of-memory (OOM) kill, OOM-FC: MemoryRecord.counted True,
+    the lost case); with `count_unreadable`, its after read answers with bytes the holder parser refuses, so the count
+    cannot be read (MemoryRecord.counted None, the verdict unknown)."""
+    box.fetched = False
 
     def fetch(cmd, name, timeout, **_):
         box.cmds.append(cmd)
+        box.fetched = True
         return subprocess.CompletedProcess(cmd, exit_code, box.outputs.pop(0), b"")
 
     def popen(cmd, **kwargs):
-        if Path(str(cmd[0])).name == "docker" and dockerargv.args(list(cmd))[:3] == ["inspect", "--format", "{{json .State}}"]:
+        args = dockerargv.args(list(cmd)) if Path(str(cmd[0])).name == "docker" else []
+        if args[:3] == ["inspect", "--format", osint.container.STATE_FORMAT]:
             return dockerinfo.Process(list(cmd), out, b"", inspect_exit, False)
+        if box.fetched and args[:1] == ["exec"] and any(str(w).endswith("-holder") for w in cmd):
+            if counted:
+                # The after read of the fetcher's holder: the parent's oom_kill rose, a kill Docker's record did not name.
+                return dockerinfo.Process(list(cmd), b"oom_kill 1\noom 1\nprocs 1\nlocalevents 0\n", b"", 0, False)
+            if count_unreadable:
+                # The after read answers with bytes the holder parser refuses, so the count cannot be read.
+                return dockerinfo.Process(list(cmd), b"not a grammar\n", b"", 0, False)
         return dockerinfo.popen(cmd, **kwargs)
 
     monkeypatch.setattr(osint.container, "_container", fetch)
@@ -4640,20 +4734,60 @@ def assert_failed_with_no_facts(result, reason: str, cls: str, said: str) -> Non
 @pytest.mark.parametrize("exit_code", [0, 3, 137], ids=["case-b", "case-c", "case-a"])
 def test_a_fetcher_docker_recorded_a_memory_kill_in_fails_and_keeps_no_facts_whatever_it_exited(signed, box, monkeypatch, exit_code):
     # Failed before F3.4: with exit 0 the well-formed reply was parsed and its three facts kept, and the lookup read
-    # done. The reason and the class are run.execute's for a tool Docker recorded a memory kill in (run._exit_reason).
+    # done. The fetcher's parent read a clean count here, so a recorded kill is a disagreement; the call fails as the
+    # tool's exit (the class of a 137), whatever it exited, and the disagreement is named in the sealed reason.
     fetcher_state(monkeypatch, box, exit_code, dockerinfo.state(exit_code, oom=True))
     box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
     result = go(box, call(), verified(signed))
-    reason, failed = run._exit_reason(exit_code, None, {}, None, {}, oom=True)
-    assert failed == "tool_exit" and ("Docker recorded it" in reason if exit_code == 137 else f"exited {exit_code};" in reason)
-    assert_failed_with_no_facts(result, reason, failure.TOOL, reason)
+    assert_failed_with_no_facts(result, run.MEM_DISAGREE, failure.TOOL, run.MEM_DISAGREE)
+
+
+@needs_opa
+def test_a_fetcher_whose_parent_counted_a_kill_docker_missed_fails_and_keeps_no_facts(signed, box, monkeypatch):
+    # OOM-FC on the osint path (the lost case): the fetcher exits 0 with a well-formed reply and Docker records no kill,
+    # but the fetcher's own parent cgroup counted an out-of-memory kill, so a child was killed for memory while it
+    # fetched. Before OOM-FC this kept its facts; now the verdict is killed, the lookup fails and keeps nothing.
+    fetcher_state(monkeypatch, box, 0, dockerinfo.state(0), counted=True)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert_failed_with_no_facts(result, run.MEM_LOST, failure.TOOL, run.MEM_LOST)
+
+
+@needs_opa
+def test_a_fetcher_whose_parent_count_cannot_be_read_fails_closed_and_keeps_no_facts(signed, box, monkeypatch):
+    # OOM-FC on the osint path (the unknown case): the fetcher exits 0 with a well-formed reply and Docker records no
+    # kill, but the fetcher's own parent cgroup count cannot be read, so the verdict is unknown, the lookup fails closed
+    # (class infra_transient) and keeps nothing; the one more query that says why names the count's own why.
+    fetcher_state(monkeypatch, box, 0, dockerinfo.state(0), count_unreadable=True)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert_failed_with_no_facts(result, run.MEM_NO_COUNT, failure.INFRA_TRANSIENT, f"{run.MEM_NO_COUNT} (the call's cgroup could not be read after the tool ran)")
+
+
+@needs_opa
+def test_a_fetcher_whose_holder_image_moved_is_not_ready_and_keeps_no_facts(signed, box, monkeypatch):
+    # The osint fetcher readies the holder image too, before its claim, as it does its
+    # guard (unbound on the osint path, like the guard image); a holder/ folder changed after its hash raises
+    # SourceMoved, so the lookup is not ready and keeps no facts. Replacing the osint holder readying with nothing would
+    # let a changed holder run here uncaught.
+    moved = "build folder holder changed after its hash was taken; nothing was built or run"
+
+    def ensure(name, root=None, **_):
+        if name == osint.container.HOLDER_FOLDER:
+            raise images.SourceMoved(moved)
+        return f"knight-{name}:test"
+
+    monkeypatch.setattr("knight.images.ensure", ensure)
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.failure_class == failure.INFRA_FATAL
+    assert moved in str(result.reasons)
 
 
 @needs_opa
 @pytest.mark.parametrize(("out", "inspect_exit", "why"), [
     (b"", 1, "docker inspect exited with 1"),
     (b"not json", 0, "docker inspect did not print JSON"),
-    (json.dumps({"Status": "exited", "ExitCode": 0}).encode(), 0, "the State names no OOMKilled true or false"),
+    (json.dumps({"state": {"Status": "exited", "ExitCode": 0}, "runtime": "runc"}).encode(), 0, "the State names no OOMKilled true or false"),
     (dockerinfo.state(5), 0, "the State's exit code is not the 0 docker run gave"),
 ], ids=["inspect-fails", "not-json", "field-missing", "exit-mismatch"])
 def test_a_fetcher_whose_memory_record_cannot_be_read_fails_closed_and_keeps_no_facts(signed, box, monkeypatch, out, inspect_exit, why):
@@ -4662,7 +4796,7 @@ def test_a_fetcher_whose_memory_record_cannot_be_read_fails_closed_and_keeps_no_
     fetcher_state(monkeypatch, box, 0, out, inspect_exit)
     box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
     result = go(box, call(), verified(signed))
-    assert_failed_with_no_facts(result, UNREAD, failure.INFRA_TRANSIENT, f"{UNREAD}: {why}")
+    assert_failed_with_no_facts(result, run.MEM_NO_DOCKER, failure.INFRA_TRANSIENT, f"{run.MEM_NO_DOCKER} ({why})")
 
 
 @needs_opa
@@ -4672,7 +4806,7 @@ def test_a_fetcher_docker_ran_with_no_record_to_read_keeps_no_facts_from_its_rep
     fetcher_state(monkeypatch, box, 125, b"", inspect_exit=1)
     box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
     result = go(box, call(), verified(signed))
-    assert_failed_with_no_facts(result, UNREAD, failure.INFRA_TRANSIENT, f"{UNREAD}: docker inspect exited with 1")
+    assert_failed_with_no_facts(result, run.MEM_NO_DOCKER, failure.INFRA_TRANSIENT, f"{run.MEM_NO_DOCKER} (docker inspect exited with 1)")
 
 
 @needs_opa
@@ -4723,13 +4857,23 @@ def test_an_rdap_fetch_docker_recorded_a_memory_kill_in_follows_no_redirect(sign
 
 @needs_opa
 @pytest.mark.parametrize("runtime", ["runc", "runsc"])
-def test_a_clean_fetch_keeps_its_facts_and_its_query_entry_unchanged(signed, box, monkeypatch, runtime):
-    # A pin, passing before and after F3.4: a record of no memory kill, in either runtime's shape, leaves the lookup as
-    # it was: the same facts, and one query entry of the same fields and values.
+def test_a_clean_fetch_is_kept_only_when_it_ran_under_runc(signed, box, monkeypatch, runtime):
+    # A record of no memory kill reads the same in either runtime's shape, but the fetcher's parent count is
+    # trusted only under runc. The default runtime reads runc before the fetch, so it is not refused, but the
+    # container's own inspect names the runtime it ran under. Under runc the clean fetch keeps its facts and one query
+    # entry of the same fields and values. Under runsc the count is unknown and the lookup fails closed, keeping no
+    # fact, as a record Knight cannot read does (F3.4 kept it before OOM-FC).
     fetcher_state(monkeypatch, box, 0, dockerinfo.state(0, runtime=runtime))
     body = fixture("crtsh_example.json")
     box.outputs = [crtsh_reply(body)]
     result = go(box, call(), verified(signed))
+    if runtime == "runsc":
+        # The osint query reason is public, so the daemon's own runtime string must not reach it
+        # (sanitized tier); the reason is Knight's own fixed words and names no runtime.
+        assert_failed_with_no_facts(result, run.MEM_NO_COUNT, failure.INFRA_TRANSIENT,
+                                    f"{run.MEM_NO_COUNT} (the tool ran under a runtime that is not runc, so the call's cgroup count cannot be trusted)")
+        assert all("runsc" not in r for r in result.reasons)
+        return
     assert result.status == "done" and result.reasons == [] and result.failure_class is None, result.reasons
     assert (result.queries, result.facts, result.candidates, result.people) == (1, 3, 3, 2)
     assert [c["value"] for c in osint.summary("lab-001")["candidates"]] == ["example.com", "mail.example.com", "www.example.com"]
@@ -4767,9 +4911,9 @@ def test_a_fetch_docker_run_ended_in_its_own_exit_never_keeps_a_fact_whatever_it
     box.outputs = [crtsh_reply(fixture("crtsh_example.json")) if reply else b""]
     result = go(box, call(), verified(signed))
     if record == "kill":
-        reason, cls = f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container", failure.TOOL
+        reason, cls = run.MEM_DISAGREE, failure.TOOL
     elif reply:
-        reason, cls = UNREAD, failure.INFRA_TRANSIENT
+        reason, cls = run.MEM_NO_DOCKER, failure.INFRA_TRANSIENT
     else:
         # The one place an unread record does not change the reason: it is the clean record's.
         reason, cls = f"the fetcher exited with {code} and asked nothing", failure.TOOL
@@ -4795,8 +4939,8 @@ class DiedBeforeTheRecordsQuery(Exception):
 def judged(record: str) -> tuple[str, str]:
     """The reason and the class each reply query of a fetch with `record` carries: run.execute's for a tool."""
     if record == "kill":
-        return run._exit_reason(0, None, {}, None, {}, oom=True)[0], failure.TOOL
-    return UNREAD, failure.INFRA_TRANSIENT
+        return run.MEM_DISAGREE, failure.TOOL
+    return run.MEM_NO_DOCKER, failure.INFRA_TRANSIENT
 
 
 def records_query(data: dict[str, object]) -> bool:
@@ -6195,9 +6339,11 @@ def test_a_brokered_fetch_cut_off_at_its_timeout_records_the_report_the_harness_
 
 
 @needs_opa
-def test_a_brokered_fetch_whose_run_error_carries_no_report_records_the_report_lost(signed, box, brokers, monkeypatch):
-    # A RunError box.run raises before its broker starts carries no report (container.RunError.broker stays None), so
-    # the harness has no count it can vouch for and the query reads the report as lost with null counts.
+def test_a_brokered_fetch_whose_run_error_is_raised_before_the_broker_charges_no_key_budget(signed, box, brokers, monkeypatch):
+    # A RunError box.run raises before its broker ever starts (broker_started False) ran no broker, so no request went
+    # out: the query records broker_requests 0 and no lost report, and the key's budget is not charged.
+    # Before the fix this read as lost with null counts, which charges the key its full budget for a broker that never
+    # ran, burning one of a provider's 100 per 30 days on every such fault.
     doc = verified(signed, sources=CENSYS_SOURCES)
     key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
 
@@ -6208,8 +6354,67 @@ def test_a_brokered_fetch_whose_run_error_carries_no_report_records_the_report_l
     result = censys_lookup(box, doc)
     assert (result.status, result.failure_class) == ("failed", failure.INFRA_TRANSIENT), result.reasons
     (q,) = entries(osint.QUERY)
-    assert q["key_id"] == key_id and (q["broker_report"], q["broker_requests"], q["broker_refused"]) == ("lost", None, None)
+    assert q["key_id"] == key_id and q["broker_requests"] == 0 and q["broker_refused"] == {}
+    assert "broker_report" not in q  # no report was lost: no broker ran to lose one
     assert KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+def test_a_brokered_lookup_whose_holder_faults_charges_no_key_budget(signed, box, brokers, monkeypatch):
+    # The faithful path: the holder's own docker run fails (exit 125) before the broker starts, so the
+    # real container run raises before handing the broker the key (broker_started False). The lookup fails, but the key
+    # budget is not charged: broker_requests 0, no lost report, the broker never handed. Each fault would otherwise burn
+    # one of the provider's 100 per 30 days, worse on a daemon where the holder always faults.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    key_id = osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    real_popen = dockerinfo.popen
+
+    def popen(cmd, **kwargs):
+        if any(isinstance(w, str) and w.endswith("-holder") for w in cmd) and dockerargv.sub(list(cmd)) == "run":
+            return dockerinfo.Process(list(cmd), b"", b"the holder image is not here\n", 125, False)
+        return real_popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    result = censys_lookup(box, doc)
+    assert (result.status, result.failure_class) == ("failed", failure.INFRA_TRANSIENT), result.reasons
+    (q,) = entries(osint.QUERY)
+    assert q["key_id"] == key_id and q["broker_requests"] == 0 and q["broker_refused"] == {}
+    assert "broker_report" not in q and len(brokers.handed) == 0  # no broker was handed the key
+    assert KEY_CANARY.decode() not in chain_text()
+
+
+@needs_opa
+def test_the_readied_holder_image_reaches_the_fetchers_holder_with_no_run_time_ensure(signed, box, brokers, monkeypatch):
+    # osint._execute readies the holder image and hands it to the fetcher's Isolation; the holder uses
+    # it as given and ensures none again at run time. Dropping the hand-off makes the holder fall back to a run-time
+    # ensure, a second call here, so a holder/ folder that changed after the readying would run unbound.
+    doc = verified(signed, sources=CENSYS_SOURCES)
+    osint.add_key("lab-001", "censys", KEY_CANARY, doc)
+    holder_tag = "knight-holder:readied-b3"  # a distinct tag the ready hands off, so a wrong hand-off is told apart
+    calls = []
+
+    def counting(self, engagement=None, *, bound=None):
+        calls.append(bound)
+        return holder_tag
+
+    monkeypatch.setattr(osint.container.Docker, "holder_image", counting)
+    # The ready count alone does not say which image the holder ran, so a hand-off that
+    # passes a wrong tag (not a dropped one) would survive. Spy on the holder's own `docker run` and pin the image in it.
+    holder_runs = []
+    prev_popen = subprocess.Popen
+
+    def spy(cmd, **kwargs):
+        c = [str(w) for w in cmd] if not isinstance(cmd, (str, bytes)) else [str(cmd)]
+        if "run" in c and any(w.endswith("-holder") for w in c):
+            holder_runs.append(c)
+        return prev_popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    result = censys_lookup(box, doc)
+    assert result.status == "done", result.reasons
+    assert len(calls) == 1  # one ready; the holder used it, so no second, run-time ensure
+    assert holder_runs, "the fetcher started a holder"
+    assert all(holder_tag in argv for argv in holder_runs)  # the holder ran the readied image, not a wrong or ensured tag
 
 
 @needs_opa

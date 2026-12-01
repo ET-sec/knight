@@ -63,8 +63,8 @@ ROWS: tuple[Row, ...] = (
         id='sealed-evidence',
         cls='A',
         where='H/engagements/<engagement>.noindex/evidence/<keyed name>, with .stream.*.part files beside it while a stream is written',
-        holds="tool output and standard error, framed members, ingested sensor alert files, OSINT detail and callback personal fields, sealed to the engagement's key",
-        cap='container.MAX_OUTPUT per call; no total',
+        holds="tool output and standard error, framed members, the egress proxy's decrypted exchange log, ingested sensor alert files, OSINT detail and callback personal fields, sealed to the engagement's key",
+        cap="container.MAX_OUTPUT per call for tool output, and the profile's proxy max_log_bytes (egress.MAX_LOG_BYTES at most) for a proxied call's exchange log, which bounds the framed Q and A bytes but not the 5 bytes of framing the Handle keeps per chunk, so the sealed object can run a few KiB over it; no total",
         lifetime='destroyed at close with the sealed store',
         gap='method 5',
         sites=(
@@ -78,7 +78,7 @@ ROWS: tuple[Row, ...] = (
         id='sealed-run-records',
         cls='A',
         where='H/engagements/<engagement>.noindex/runs/<run id>/<stamp>-<tool>-<status>.json',
-        holds='the call, reasons, argument vector, parsed assets, pages, alerts, replay replies and detail that quotes tool output, sealed',
+        holds='the call, reasons, argument vector, parsed assets, pages, alerts, replay replies (a proxied replay from the bytes the proxy framed, parsed in the harness by egress_reply_v1, which the record names in reply_parser with reply_parser_sandbox none), injection points (sqlmap payloads included) and discovered paths, and detail that quotes tool output, sealed',
         cap='none',
         lifetime='destroyed at close with the sealed store',
         gap='method 5',
@@ -709,6 +709,18 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='egress-trust-temp',
+        cls='D',
+        where='temp: a knight-egress-trust- folder',
+        holds="a proxied call's trust file: its signing authority's public certificate alone, mounted read-only into the tool's container",
+        cap='one certificate, checked before it is written',
+        lifetime='removed when the call ends',
+        sites=(
+            ('src/knight/container.py', 'Docker._run'),
+            ('src/knight/container.py', 'trust_file'),
+        ),
+    ),
+    Row(
         id='falco-alerts-temp',
         cls='D',
         where='temp: a knight-falco- folder, then the path lab.alerts is given, written owner only',
@@ -803,6 +815,17 @@ ROWS: tuple[Row, ...] = (
         sites=(
             ('src/knight/cli.py', '_quiet_stdout'),
             ('src/knight/sandbox.py', 'parse'),
+        ),
+    ),
+    Row(
+        id='lab-tls-pair',
+        cls='E',
+        where="key.pem and cert.pem, 0400, in the Docker volume knight-lab-tls (lab.TLS_VOLUME_NAME), a folder on the lanes daemon host's disk that the tls-pair filler writes from the pipe _start_tls gives it; and H/lab-tls/cert.pem, in an owner-only folder",
+        holds="the lab TLS responder's private key and self-signed certificate, made at knight lab up --tls; the Knight home holds the certificate alone, never the key",
+        cap='lab.TLS_CERT_MAX for the host copy; lab/lure/server.py PAIR_MAX for the pair',
+        lifetime='removed by knight lab down, and by a knight lab up --tls whose filler or responder fails (lab._drop_tls); replaced at each knight lab up --tls',
+        sites=(
+            ('src/knight/lab.py', '_start_tls'),
         ),
     ),
     Row(

@@ -21,6 +21,8 @@ import pytest
 
 import dockerargv
 
+from knight import container
+
 REAL_POPEN = subprocess.Popen
 HOST = "unix:///knight-test/docker.sock"
 ARGV = ["/usr/bin/docker", "--host", HOST, "info", "--format", "{{json .}}"]
@@ -31,33 +33,55 @@ ROOTLESS = [*ROOTFUL, "name=rootless"]
 
 
 def state(code: int | None, oom: bool = False, runtime: str = "runc") -> bytes:
-    """What `docker inspect --format {{json .State}}` prints for an exited container: its exit code and whether
-    Docker recorded an out-of-memory kill in it. A runsc container's State is in the same shape, with timestamps of
-    its own, so a reader of it cannot tell the runtime and must not need to."""
+    """What the one inspect `container.STATE_FORMAT` asks prints for an exited container: `{"state": <State>,
+    "runtime": <.HostConfig.Runtime>}`. The State carries its exit code and whether Docker recorded an out-of-memory
+    kill; the runtime is the one it ran under. A runsc container's State is in the same shape, with timestamps
+    of its own, so the reader tells the runtime only from the runtime field, never the State."""
     gvisor = runtime == "runsc"
-    return json.dumps({
+    inner = {
         "Status": "exited", "Running": False, "Paused": False, "Restarting": False, "OOMKilled": oom, "Dead": False,
         "Pid": 0, "ExitCode": code, "Error": "",
         "StartedAt": "2026-11-14T15:00:01.25" + ("9" if gvisor else "1") + "Z", "FinishedAt": "2026-11-14T15:00:03.5Z",
-    }, separators=(",", ":")).encode()
+    }
+    return json.dumps({"state": inner, "runtime": runtime}, separators=(",", ":")).encode()
 
 
 def after_run(cmd: list[str], code: int = 0) -> Process | None:
     """The reply to a docker inspect of a tool container's State or a docker rm -f of it, the two commands Docker.run
     sends once its tool returns: a clean record of exit `code`, and a removal. None for any other command."""
     args = dockerargv.args(cmd)
-    if args[:4] == ["inspect", "--format", "{{json .State}}", "--"] and len(args) == 5:
+    if args[:4] == ["inspect", "--format", container.STATE_FORMAT, "--"] and len(args) == 5:
         return Process(list(cmd), state(code), b"", 0, False)
     if args[:3] == ["rm", "-f", "--"] and len(args) == 4:
         return Process(list(cmd), args[3].encode() + b"\n", b"", 0, False)
     return None
 
 
+def holder_reply(cmd: list[str]) -> Process | None:
+    """The reply to the holder's docker commands (OOM-FC): the driver read (docker info), the holder's own docker run,
+    and its docker exec read. The holder's rm is answered by after_run. The default read is a clean, fresh parent (one
+    scope, no kill), so a clean tool reads counted False. None for any other command."""
+    sub = dockerargv.sub(cmd)
+    holder = any(isinstance(word, str) and word.endswith("-holder") for word in cmd)
+    if sub == "info":
+        # The cgroup driver (_driver) and the default runtime (_default_runtime): two reads. This
+        # daemon's default runtime is runc, so a holder-path call is not refused on it.
+        return Process(list(cmd), (b"runc\n" if "{{.DefaultRuntime}}" in cmd else b"systemd\n"), b"", 0, False)
+    if holder and sub == "exec":
+        return Process(list(cmd), b"oom_kill 0\noom 0\nprocs 1\nlocalevents 0\n", b"", 0, False)
+    if holder and sub == "run":
+        return Process(list(cmd), b"", b"", 0, False)
+    return None
+
+
 def popen(cmd: Any, **kwargs: Any) -> Any:
-    """subprocess.Popen that answers the State read and the removal after a tool container (after_run), for a test that
-    fakes the container itself, and runs any other command for real."""
-    answered = after_run(list(cmd)) if Path(str(cmd[0])).name == "docker" else None
-    return answered if answered is not None else REAL_POPEN(cmd, **kwargs)
+    """subprocess.Popen that answers the State read and the removal after a tool container (after_run), the holder's
+    own commands (holder_reply), for a test that fakes the container itself, and runs any other command for real."""
+    if Path(str(cmd[0])).name == "docker":
+        answered = after_run(list(cmd)) or holder_reply(list(cmd))
+        if answered is not None:
+            return answered
+    return REAL_POPEN(cmd, **kwargs)
 
 
 def reply(engine_id: Any = ENGINE_ID, options: list[str] | None = None, **more: Any) -> bytes:
@@ -130,9 +154,19 @@ class Info:
         if answered is not None:
             self.after.append(list(cmd))
             return answered
+        if dockerargv.sub(cmd) in ("run", "exec"):
+            # OOM-FC: the holder's own docker run and its exec read; the holder's rm is answered by after_run above and
+            # its docker info by this fake's own info reply below (which _driver falls back to systemd on).
+            held = holder_reply(list(cmd))
+            if held is not None:
+                return held
         if dockerargv.sub(cmd) != "info":
             pytest.fail(f"the docker info fake answers docker info, not {list(cmd)!r}")
         self.calls.append((list(cmd), kwargs.get("env")))
+        if "{{.DefaultRuntime}}" in cmd:
+            # The default-runtime read (_default_runtime); this fake's daemon is runc, so a
+            # holder-path call is not refused on it. The identity and driver reads take the full reply below.
+            return Process(list(cmd), b"runc\n", b"", 0, False)
         proc = Process(list(cmd), self.out, self.err, self.code, self.hang)
         self.processes.append(proc)
         return proc

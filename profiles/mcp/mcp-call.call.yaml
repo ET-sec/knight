@@ -1,0 +1,83 @@
+# mcp-call call profile for the mcp lane: Knight's own Model Context Protocol
+# (MCP) client opens one session with one server, lists its tools, checks the
+# one tool it may call is listed once, says it only reads and still takes the
+# typed arguments the profile sends, and only then sends one tools/call of
+# that tool. It presents no token. Field reference: docs/tools/mcp.md.
+#
+# Built by Knight from mcp-call/ (mcp_call.py, standard library only, base
+# image by digest, pip, ensurepip and every shell removed). The client sends
+# only initialize, the initialized notification, tools/list and the one
+# tools/call. It answers no request the server makes of it, follows no
+# redirect, refuses an event stream and dials no URL a reply names. It prints
+# counts, codes, closed words and hashes, never a reply body, a header value
+# or an invoice field.
+#
+# The class is exploit and the catalog entry carries the never-auto effect
+# data_change, so a call needs a signed approval for that exact call unless
+# the signed scope allows data_change and off_plan by name (a standing entry,
+# or autonomy level autonomous, which binds no hash). The approval binds the
+# hash of the filled arguments below, so another page, page size or tool is
+# another call.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target.
+#   The egress guard drops every packet to any other address.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the mcp_servers entry the harness matched.
+# - the path and the scheme are {mcp.path} and {mcp.scheme}, taken by the
+#   harness (run.mcp_slots) from the mcp_servers entry of the signed scope
+#   whose id it set on the call.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's
+#   per-target rate, by which the client spaces every request it sends.
+# - the tool is one name from a closed set, list_invoices, which the client
+#   checks again; page and page_size are whole numbers in their ranges.
+id: mcp-call.call
+tool: mcp-call
+lane: mcp
+catalog_profile: call
+class: exploit
+build: mcp-call
+binary: /opt/knight/mcp_call.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): AI agent tool invocation, a server's tool called to read what it
+# holds. Not under `attack`, which takes MITRE ATT&CK ids only and hands them
+# to call entries, Joust verdicts and the ATT&CK Navigator export.
+atlas: [AML.T0053]
+# The profile runs one mode, so the mode input has one value.
+mode_input: port_profile
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's mcp_servers entry.
+egress_port: port
+inputs:
+  port_profile: {type: enum, values: [call], default: call}
+  port: {type: port}
+  # The one tool the client may call (mcp_call.TOOLS).
+  tool: {type: enum, values: [list_invoices], default: list_invoices}
+  # The page and its size the tools/call sends (mcp_call.MAX_PAGE and MAX_PAGE_SIZE).
+  page: {type: int, min: 1, max: 10000, default: 1}
+  page_size: {type: int, min: 1, max: 50, default: 50}
+argv_by_profile:
+  call: [mcp-call, --scheme, "{mcp.scheme}", --host, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --tool, "{inputs.tool}", --page, "{inputs.page}", --page-size, "{inputs.page_size}"]
+forbidden_flags: [--token, --command, --args, --env]
+capabilities: []
+parser: mcp_call_v1
+# Each request is cut at 30 seconds (mcp_call.REQUEST_SECONDS) and a run sends
+# at most four (mcp_call.MAX_REQUESTS); a server that stalls on every one ends
+# the job here.
+timeout_seconds: 180
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+# The call reads one page of invoices through a tool that says it only reads,
+# and the client refuses one that says otherwise, so it leaves nothing on the
+# server to undo.
+cleanup: nothing to undo; the one tools/call reads a page of invoices through a tool the client checked says it only reads
+# What `knight plan --estimate` counts (decision 0017): initialize, the
+# initialized notification, tools/list and the one tools/call.
+estimate:
+  requests_at_least: {call: 4}
+  more_when: never; the client sends at most four requests a run and answers no request the server makes of it

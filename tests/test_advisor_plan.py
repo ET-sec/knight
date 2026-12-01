@@ -800,14 +800,14 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
 def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_later(tmp_path, keys):
     sweep()
     fake = Fake()
-    # The prompt, with the menu of every runnable profile, could use about 6060 tokens with 256 to answer and about 9900 with 4096.
-    first = make(tmp_path, keys, fake, limits={"tokens_max": 6500}, config={**GEMMA, "max_tokens": 4096})
+    # The prompt, with the menu of every runnable profile, could use about 7340 tokens with 256 to answer and about 11180 with 4096.
+    first = make(tmp_path, keys, fake, limits={"tokens_max": 7414}, config={**GEMMA, "max_tokens": 4096})
     rec = first["recorded"]["advisor"]
     assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"] is None
     text = "\n".join(advisor.lines(rec))
     assert "checked again before each plan's call" in text and "rest of" not in text and "every later plan" not in text
     fake = gemma_says(job())
-    second = make(tmp_path, keys, fake, limits={"tokens_max": 6500}, config={**GEMMA, "max_tokens": 256})
+    second = make(tmp_path, keys, fake, limits={"tokens_max": 7414}, config={**GEMMA, "max_tokens": 256})
     assert len(fake.calls) == 1 and second["recorded"]["advisor"]["status"] == "answered"
 
 

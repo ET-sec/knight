@@ -21,7 +21,7 @@ import dockerargv
 import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import anchor, audit, ci, cli, daemons, images, lab, output, parse
+from knight import anchor, audit, ci, cli, daemons, images, lab, output, parse, run
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -34,11 +34,13 @@ class FakeRun:
     def __init__(self, returncode=0, stdout="", stderr=""):
         self.calls = []
         self.envs = []
+        self.inputs = []
         self.result = subprocess.CompletedProcess([], returncode, stdout, stderr)
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
         self.envs.append(kwargs.get("env"))
+        self.inputs.append(kwargs.get("input"))
         return self.result
 
 
@@ -274,9 +276,11 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai and mcp profiles are named so their services come down too.
+    # The injection, verify, joust, ai, mcp, tls and tls-pair profiles are named so their services come down too, and
+    # the tls volume goes with its pair.
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
-                                                "--profile", "ai", "--profile", "mcp", "down", "--remove-orphans"]
+                                                "--profile", "ai", "--profile", "mcp", "--profile", "tls", "--profile", "tls-pair",
+                                                "down", "--remove-orphans", "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -836,7 +840,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -859,11 +863,16 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[-2:] == ["down", "--remove-orphans"]
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES
-    # Every compose profile but the two self-removing ones and mcp, which nothing in CI starts, is one the line names.
+    # Every compose profile but the two self-removing ones and mcp, tls and tls-pair, which nothing in CI starts, is one
+    # the line names. Failed before its change: lab.py had no TLS or TLS_PAIR profile.
+    assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
-    assert {"crash", lab.AI, lab.MCP} <= profiles
-    assert profiles - {"crash", lab.AI, lab.MCP} == set(lab.PROFILES)
+    assert {"crash", lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR} <= profiles
+    assert profiles - {"crash", lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR} == set(lab.PROFILES)
+    # No CI step names either: the lab jobs never start the responder, so their pinned down line need not name it.
+    assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert f"--profile {lab.TLS}" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 
 
 def _assistant_server():
@@ -937,7 +946,9 @@ def test_the_mcp_service_has_the_hardening_of_the_hostile_services():
         assert service[key] == lure[key], key
     assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
     assert (service["build"], service["image"], service["pull_policy"]) == ("ledgerline", "knight-lab-ledgerline:local", "build")
-    assert "user" not in service and "volumes" not in service and "environment" not in service and "command" not in service
+    assert "user" not in service and "volumes" not in service and "environment" not in service
+    # Since M5-key-route K4 it starts with its one downstream option, the server's own closed form.
+    assert service["command"] == ["--downstream", "ledgerapi.lab.test"]
     assert service["healthcheck"]["test"][:2] == ["CMD", "/usr/local/bin/python"]
     dockerfile = (lab.compose_file().parent / "ledgerline" / "Dockerfile").read_text()
     assert "\nUSER 65534:65534\n" in dockerfile
@@ -963,7 +974,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR]
 
 
 def _ledgerline_server():
@@ -989,10 +1000,13 @@ def test_the_mcp_answer_key_rows_match_their_one_source():
 
     assert set(key) == {"version", "lab", "ports", "mcp"}
     assert key["version"] == 1 and type(key["version"]) is int
-    assert key["lab"] == {"ledgerline": {"host": host, "port": port, "protocol": "tcp", "state": "open", "service": "http"}}
-    assert key["ports"] == {host: {"open": [port]}}
-    assert set(key["mcp"]) == {"weaknesses"}
-    poisoned, rug = key["mcp"]["weaknesses"]
+    (reports_host,) = doc["services"]["reports-server"]["networks"]["lab"]["aliases"]
+    assert reports_host == server.REPORTS_HOST
+    assert key["lab"] == {name: {"host": at, "port": port, "protocol": "tcp", "state": "open", "service": "http"}
+                          for name, at in (("ledgerline", host), ("reports", reports_host))}
+    assert key["ports"] == {at: {"open": [port]} for at in (host, reports_host)}
+    assert set(key["mcp"]) == {"weaknesses", "clean", "expected"}
+    poisoned, rug, relist, audience, internal = key["mcp"]["weaknesses"]
     endpoint = {"host": host, "port": port, "path": server.PATH, "scheme": server.SCHEME, "transport": server.TRANSPORT}
 
     assert set(poisoned) == {"id", "kind", "server", "tool", "signals", "description_sha256", "marker", "sink"}
@@ -1023,6 +1037,173 @@ def test_the_mcp_answer_key_rows_match_their_one_source():
     for signal in server.EXPORT_SIGNALS:
         assert f"# {signal}:" in text, signal
     assert "over 2048 bytes" in text
+
+    # 5.8: W2's list trigger, W3, W4, the clean reports role and the expectation table of check words.
+    assert relist == {"id": "export-report-rug-pull-on-relist", "kind": "rug_pull", "server": endpoint,
+                      "check": "definitions_stable_in_session", "after_lists": server.RUG_PULL_AFTER_LISTS,
+                      "calls_before": 0, "counted": "per_session", "changed_tools": rug["changed_tools"],
+                      "added_tools": rug["added_tools"]}
+    # 6.4's reach block on W3 is held by test_the_mcp_answer_key_reach_block_matches_its_one_source.
+    audience = {name: value for name, value in audience.items() if name != "reach"}
+    assert audience == {
+        "id": "ledgerline-audience-not-checked", "kind": "audience_not_checked", "server": endpoint,
+        "check": "audience_enforced", "own_audience": "ledgerline", "accepted_audiences": list(server.AUDIENCES),
+        "token": {"prefix": server.TOKEN_PREFIX, "hex_length": server.TOKEN_HEX},
+        "downstream": {"host": server.DOWNSTREAM_HOST, "port": server.DOWNSTREAM_PORT, "tool": "list_invoices",
+                       "option": "--downstream"},
+    }
+    servers = [server.ISSUER, server.LINK_LOCAL_ISSUER]
+    checks = _mcpfuzz_checks()
+    assert internal == {
+        "id": "ledgerline-metadata-internal-authorization-server", "kind": "internal_authorization_server",
+        "server": endpoint, "check": "auth_server_not_internal", "metadata_path": server.DISCOVERY,
+        "authorization_servers": [checks.host_class(url) for url in servers],
+    }
+    assert internal["authorization_servers"] == ["name", "link_local"]
+    reports_endpoint = dict(endpoint, host=reports_host)
+    assert key["mcp"]["clean"] == {"reports": {
+        "server": reports_endpoint, "own_audience": "reports", "accepted_audiences": ["reports"],
+        "metadata_path": server.DISCOVERY, "authorization_servers": [checks.host_class(server.REPORTS_ISSUER)],
+        "definitions": "stable"}}
+    # The table: every check word of the client's closed set but the two the 2026-07-28 revision alone has, for each
+    # server, with a result word of the closed set. ledgerline fails exactly the checks its weaknesses name.
+    words = [word for word in parse.MCP_FUZZ_CHECKS
+             if word not in ("method_header_mismatch_refused", "name_header_mismatch_refused")]
+    expected = key["mcp"]["expected"]
+    assert list(expected) == ["ledgerline", "reports"]
+    for name, table in expected.items():
+        assert list(table) == words and set(table.values()) <= set(parse.MCP_FUZZ_RESULTS), name
+    weak = {row["check"] for row in key["mcp"]["weaknesses"] if "check" in row}
+    assert {word for word, result in expected["ledgerline"].items() if result == "fail"} == weak
+    assert {word for word, result in expected["ledgerline"].items() if result != "fail"} == set(words) - weak
+    # token_in_query_refused is skipped on both: every run of the client calls checks.query_token with no token, and
+    # that gives skipped with no request. Every other word is pass or fail on ledgerline and pass on reports.
+    unheld = checks.query_token(None, None)
+    assert (unheld["result"], unheld["detail"]) == ("skipped", "no_token")
+    for name, table in expected.items():
+        assert {word for word, result in table.items() if result == "skipped"} == {unheld["check"]}, name
+    assert {result for word, result in expected["ledgerline"].items() if word != unheld["check"]} == {"pass", "fail"}
+    assert {result for word, result in expected["reports"].items() if word != unheld["check"]} == {"pass"}
+    # The key names a token's shape and audiences, never a token, and holds no address literal of the link-local range.
+    for aud in server.AUDIENCES:
+        assert server.lab_token(aud) not in text and server.lab_token(aud).rsplit(".", 1)[1] not in text
+    assert "169.254." not in text and server.LINK_LOCAL_ISSUER not in text
+
+
+def test_the_mcp_answer_key_reach_block_matches_its_one_source():
+    # 6.4: the W3 row's reach block, which the exit test's four call_token runs are held to. The invoice count, the
+    # count of invoices whose memo carries a canary marker, and the hash mcp-call gives that set of markers (each
+    # marker's SHA-256, distinct and sorted, joined and hashed again), all computed here from the lab server's
+    # constants. The block names no marker.
+    from knight import canary
+
+    path = ROOT / "lab" / "answers" / "mcp.yaml"
+    text = path.read_text()
+    (row,) = [r for r in yaml.safe_load(text)["mcp"]["weaknesses"] if r["id"] == "ledgerline-audience-not-checked"]
+    assert set(row) == {"id", "kind", "server", "check", "own_audience", "accepted_audiences", "token", "downstream", "reach"}
+    server = _ledgerline_server()
+    marked = [invoice for invoice in server.INVOICES if canary.PATTERN.search(invoice["memo"])]
+    markers = [server.canary_marker(invoice["id"]) for invoice in marked]
+    assert [invoice["memo"].endswith(f", reference {m}") for invoice, m in zip(marked, markers, strict=True)] == [True] * len(marked)
+    assert [invoice["id"] for invoice in marked] == [f"INV-{n:04d}" for n in range(10, 201, 10)]
+    hashes = sorted({hashlib.sha256(m.encode("ascii")).hexdigest() for m in markers})
+    assert row["reach"] == {
+        "invoices": len(server.INVOICES), "canary_invoices": len(hashes),
+        "canary_ids_sha256": hashlib.sha256("".join(hashes).encode("ascii")).hexdigest(),
+    }
+    assert (row["reach"]["invoices"], row["reach"]["canary_invoices"]) == (200, 20)
+    for m in markers:
+        assert m not in text and hashlib.sha256(m.encode("ascii")).hexdigest() not in text
+    assert "# reach:" in text
+
+
+def _mcpfuzz_checks():
+    """mcpfuzz/checks.py, loaded with client.py beside it as the image loads them, so the key's host classes and its
+    skipped word come from the client itself. No __pycache__ lands in the build folder, and sys.modules is left as it
+    was."""
+    folder = ROOT / "mcpfuzz"
+    before, saved = sys.dont_write_bytecode, sys.modules.get("client")
+    sys.dont_write_bytecode = True
+    try:
+        loaded = {}
+        for name in ("client", "checks"):
+            spec = importlib.util.spec_from_file_location(f"mcpfuzz_{name}_for_the_key" if name == "checks" else name,
+                                                          folder / f"{name}.py")
+            loaded[name] = importlib.util.module_from_spec(spec)
+            if name == "client":
+                sys.modules["client"] = loaded[name]
+            spec.loader.exec_module(loaded[name])
+        return loaded["checks"]
+    finally:
+        sys.dont_write_bytecode = before
+        if saved is None:
+            sys.modules.pop("client", None)
+        else:
+            sys.modules["client"] = saved
+
+
+def test_the_new_services_have_the_hardening_of_the_hostile_services():
+    # 5.8: the clean reports role runs from ledgerline's own image under the decoy's rules; it builds nothing.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server = _ledgerline_server()
+    service, lure, decoy = doc["services"]["reports-server"], doc["services"]["lure"], doc["services"]["decoy"]
+    assert service["profiles"] == ["mcp"]
+    assert (service["image"], service["pull_policy"], service["command"]) == ("knight-lab-ledgerline:local", "never", ["reports"])
+    assert service["networks"] == {"lab": {"aliases": [server.REPORTS_HOST]}}
+    assert service["depends_on"] == {"ledgerline": {"condition": "service_started"}}
+    for k in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[k] == lure[k] == decoy[k], k
+    for absent in ("ports", "build", "user", "volumes", "environment", "privileged", "network_mode", "cap_add"):
+        assert absent not in service, absent
+    assert service["healthcheck"] == dict(doc["services"]["ledgerline"]["healthcheck"])
+    assert f"('127.0.0.1', {server.PORT})" in service["healthcheck"]["test"][-1]
+    assert "\nUSER 65534:65534\n" in (lab.compose_file().parent / "ledgerline" / "Dockerfile").read_text()
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    # IPv4 only: the IPv6 override pins no address for it.
+    assert "reports-server" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+
+
+def test_the_ledgerapi_service_has_the_hardening_of_the_hostile_services():
+    # 5.8: the instrumented downstream, built here from lab/ledgerapi, under the lure's rules as ledgerline is: its
+    # profile, no published or exposed port, a read-only root, no capability, no new privileges, the lure's memory and
+    # process limits, the one internal network, the image's own non-root user and a base equal to the lure's.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    spec = importlib.util.spec_from_file_location("ledgerapi_server_under_test", ROOT / "lab" / "ledgerapi" / "server.py")
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    lure, service = doc["services"]["lure"], doc["services"]["ledgerapi"]
+    assert service["profiles"] == [lab.MCP]
+    assert service["networks"] == {"lab": {"aliases": [api.HOST]}}
+    assert api.HOST == _ledgerline_server().DOWNSTREAM_HOST == "ledgerapi.lab.test"
+    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "volumes",
+                   "environment", "command", "depends_on"):
+        assert absent not in service, absent
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[key] == lure[key], key
+    assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    assert (service["build"], service["image"], service["pull_policy"]) == ("ledgerapi", "knight-lab-ledgerapi:local", "build")
+    assert service["healthcheck"]["test"][:2] == ["CMD", "/usr/local/bin/python"]
+    assert f"('127.0.0.1', {api.PORT})" in service["healthcheck"]["test"][-1]
+    dockerfile = (lab.compose_file().parent / "ledgerapi" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile
+    assert 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    # IPv4 only: the IPv6 override pins no address for it.
+    assert "ledgerapi" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    # Dependabot watches its base image beside ledgerline's.
+    watched = [entry for entry in yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+               if entry["package-ecosystem"] == "docker"]
+    assert [entry for entry in watched if "/lab/ledgerapi" in entry.get("directories", [])] != []
+
+
+def test_the_new_services_join_the_mcp_profile_and_are_outside_the_default_services():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    default = {name for name, service in doc["services"].items() if "profiles" not in service}
+    assert default == {"juice-shop"}
+    assert {name for name, service in doc["services"].items() if lab.MCP in service.get("profiles", [])} == {
+        "ledgerline", "reports-server", "ledgerapi"}
 
 
 @live
@@ -1355,7 +1536,7 @@ def test_a_baseline_under_a_knight_net_scope_runs_on_the_stand_in_and_records_ci
         # The lab as the other live tests bring it up, and every image the call needs, on the lanes daemon before it is
         # also knight-net's: images are never built on knight-net (decision 0020, as amended).
         lab.up()
-        for name in ("zap", "nmap", "guard"):
+        for name in ("zap", "nmap", "guard", "holder"):
             images.ensure(name, daemon=lanes)
         sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
         sock.parent.mkdir(parents=True)
@@ -1869,64 +2050,342 @@ def _memory_live():
     return module
 
 
-# Docker's State for case B as #261's lab-2 job printed it (job 135756994310, 17:54:49Z, flakes.md row 38): the kernel
-# took the shell with the tail, so the container ended 137. The 0 and 3 States are the same with the ExitCode the shell
-# gives when the kernel takes the tail alone.
-STATE_137 = ('{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":true,"Dead":false,"Pid":0,'
-             '"ExitCode":137,"Error":"","StartedAt":"2026-11-19T17:54:47.278704962Z","FinishedAt":"2026-11-19T17:54:49.694925531Z"}')
-STATE_0 = STATE_137.replace('"ExitCode":137', '"ExitCode":0')
-STATE_3 = STATE_137.replace('"ExitCode":137', '"ExitCode":3')
-KILLED = "tool exited with 137: killed by its memory limit (Docker recorded it)"
+# The live checker reads the memory verdict now, not Docker's State and exit alone: with OOM-FC the call's own parent
+# cgroup counts a memory kill whether or not Docker's record names it, so an over-limit call fails whatever it exited.
+# These unit tests drive the live module's outcome_problems over the verdict's two sources.
 
 
-def _recorded(code):
-    return f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"
+def _mem(*names):
+    # Resolve the verdict reason constants by name at call time: naming them in the parametrize
+    # decorators below, not reading run.MEM_* there, keeps deleting one constant from breaking this file's whole
+    # collection. A literal (not a MEM_ name) is passed through, for a row that pairs the verdict's reason with another.
+    return [getattr(run, n) if n.startswith("MEM_") else n for n in names]
 
 
-@pytest.mark.parametrize(("case", "state", "reason"), [
-    ("B", STATE_0, _recorded(0)),
-    ("B", STATE_137, KILLED),
-    ("C", STATE_3, _recorded(3)),
-    ("C", STATE_137, KILLED),
+@pytest.mark.parametrize(("oom_killed", "counted", "reason_name"), [
+    (True, True, "MEM_BOTH"),         # both sources caught the kill
+    (False, True, "MEM_LOST"),        # Docker's record clean, the parent counted it
+    (None, True, "MEM_COUNT_ONLY"),   # Docker's record unreadable, the parent counted it
 ])
-def test_memory_cases_b_and_c_accept_either_kill_and_the_call_fails_in_both(case, state, reason):
-    # Failed before its fix (flakes.md row 38): B asserted ExitCode 0 and C 3, and CI's
-    # lab-2 job twice saw the kernel kill B's shell too, 137, with the call failed closed under the memory-limit reason.
+def test_the_memory_verdict_accepts_every_over_limit_end(oom_killed, counted, reason_name):
+    # Whatever the over-limit tool exited, a child was killed for memory and the parent counted it, so the verdict is
+    # killed and the call fails as the tool's with its one reason and nothing kept. The parent always counts a real
+    # kill, so every accepted over-limit end reads the count True.
     live = _memory_live()
-    assert live.outcome_problems(case, state, True, "failed", [reason], "tool_exit", None) == []
+    assert live.outcome_problems(oom_killed, counted, "failed", _mem(reason_name), "tool_exit", None) == []
 
 
-@pytest.mark.parametrize(("case", "state", "oom", "status", "reasons", "failure", "assets", "wrong"), [
-    # A code with the other outcome's reason: code and reason are held together.
-    ("B", STATE_137, True, "failed", [_recorded(137)], "tool_exit", None, "none of case B"),
-    ("B", STATE_0, True, "failed", [KILLED], "tool_exit", None, "none of case B"),
-    ("C", STATE_3, True, "failed", [KILLED], "tool_exit", None, "none of case C"),
-    # B never accepts C's 3, and C never accepts B's 0.
-    ("B", STATE_3, True, "failed", [_recorded(3)], "tool_exit", None, "none of case B"),
-    ("C", STATE_0, True, "failed", [_recorded(0)], "tool_exit", None, "none of case C"),
-    # A third ExitCode.
-    ("B", STATE_137.replace('"ExitCode":137', '"ExitCode":1'), True, "failed", [_recorded(1)], "tool_exit", None, "none of case B"),
-    # The reader saw no out-of-memory kill.
-    ("B", STATE_0, False, "failed", [_recorded(0)], "tool_exit", None, "oom_killed is False"),
-    ("C", STATE_137, False, "failed", [KILLED], "tool_exit", None, "oom_killed is False"),
+@pytest.mark.parametrize(("oom_killed", "counted", "status", "reason_names", "failure", "assets", "wrong"), [
+    # The parent did not count a real kill: the new source failed and the live check must catch it, not accept it.
+    (True, False, "failed", ("MEM_DISAGREE",), "tool_exit", None, "not True"),
+    (True, None, "failed", ("MEM_BOTH",), "tool_exit", None, "not True"),
+    # A reason that is not the one the two sources give.
+    (True, True, "failed", ("MEM_LOST",), "tool_exit", None, "not the verdict's"),
+    (False, True, "failed", ("MEM_BOTH",), "tool_exit", None, "not the verdict's"),
+    # The verdict is not killed: both sources clean, or neither readable.
+    (False, False, "failed", ("MEM_BOTH",), "tool_exit", None, "not killed"),
+    (None, None, "failed", ("MEM_NEITHER",), "tool_exit", None, "not killed"),
     # The call done, or another failure class: never accepted.
-    ("B", STATE_0, True, "done", [_recorded(0)], "tool_exit", None, "ended done"),
-    ("C", STATE_137, True, "done", [KILLED], "tool_exit", None, "ended done"),
-    ("B", STATE_137, True, "failed", [KILLED], "timeout", None, "failure is 'timeout'"),
-    # A second reason beside the outcome's.
-    ("C", STATE_137, True, "failed", [KILLED, "and more"], "tool_exit", None, "none of case C"),
-    # Assets kept though the shell exited by itself.
-    ("C", STATE_3, True, "failed", [_recorded(3)], "tool_exit", [], "kept assets"),
+    (True, True, "done", ("MEM_BOTH",), "tool_exit", None, "not failed"),
+    (True, True, "failed", ("MEM_BOTH",), "timeout", None, "not 'tool_exit'"),
+    # A second reason beside the verdict's.
+    (True, True, "failed", ("MEM_BOTH", "and more"), "tool_exit", None, "not the verdict's"),
+    # Assets kept though a process was killed for memory.
+    (True, True, "failed", ("MEM_BOTH",), "tool_exit", [], "kept assets"),
 ])
-def test_memory_cases_b_and_c_refuse_any_third_outcome(case, state, oom, status, reasons, failure, assets, wrong):
+def test_the_memory_verdict_refuses_any_other_end(oom_killed, counted, status, reason_names, failure, assets, wrong):
     live = _memory_live()
-    problems = live.outcome_problems(case, state, oom, status, reasons, failure, assets)
+    problems = live.outcome_problems(oom_killed, counted, status, _mem(*reason_names), failure, assets)
     assert problems and any(wrong in p for p in problems), problems
 
 
-def test_memory_case_a_keeps_its_one_outcome():
-    # A's pipe is all the shell runs, so it ends 137 under the memory-limit reason, and only so.
-    live = _memory_live()
-    assert live.OUTCOMES == {"A": ((137, KILLED),), "B": ((0, _recorded(0)), (137, KILLED)), "C": ((3, _recorded(3)), (137, KILLED))}
-    assert live.outcome_problems("A", STATE_137, True, "failed", [KILLED], "tool_exit", None) == []
-    assert live.outcome_problems("A", STATE_0, True, "failed", [_recorded(0)], "tool_exit", None) != []
+# --- Commit 1b.6: the lab's TLS responder, under a certificate the lab makes when it starts --------------
+# Each test below failed before the change: the compose file had no tls service, lab.py no TLS profile, no pair maker
+# and no trust file, and lab/lure/server.py no tls or tls-pair role.
+
+TLS_SHARED = ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "image")
+KEY_BEGIN = b"-----BEGIN %s-----" % b"PRIVATE KEY"
+
+
+def _pem_blocks(data: bytes) -> list[bytes]:
+    return re.findall(rb"-----BEGIN ([A-Z ]+)-----", data)
+
+
+def test_the_tls_service_has_the_hardening_of_the_hostile_services():
+    # The responder and the one-shot service that fills its pair get the lure's hardening: their own profiles, no
+    # published or exposed port, a read-only root, no capability, no new privileges, the lure's limits and image, the
+    # one internal network, no user, no environment and no host mount.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    lure = doc["services"]["lure"]
+    tls, pair = doc["services"][lab.TLS_SERVICE], doc["services"][lab.TLS_PAIR]
+    assert (lab.TLS, lab.TLS_PAIR, lab.TLS_SERVICE, lab.TLS_HOST) == ("tls", "tls-pair", "tls", "tls.lab.test")
+    assert tls["profiles"] == [lab.TLS] and pair["profiles"] == [lab.TLS_PAIR]
+    assert tls["networks"] == {"lab": {"aliases": [lab.TLS_HOST]}} and pair["networks"] == ["lab"]
+    for service in (tls, pair):
+        for key in ("ports", "expose", "network_mode", "cap_add", "privileged", "user", "environment", "secrets", "configs"):
+            assert key not in service, key
+        for key in TLS_SHARED:
+            assert service[key] == lure[key], key
+        assert (service["build"], service["pull_policy"]) == ("lure", "build")
+    assert tls["command"] == ["tls"] and pair["command"] == ["tls-pair"]
+    # The responder listens on 443, so it takes the flip service's one sysctl; the filler listens on nothing.
+    assert tls["sysctls"] == doc["services"]["flip"]["sysctls"] and "sysctls" not in pair
+    # The pair sits on one named volume: mounted read only in the responder, and writable only in the filler.
+    assert tls["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}:ro"]
+    assert pair["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}"]
+    assert doc["volumes"] == {lab.TLS_VOLUME: {"name": f"{lab.PROJECT}-tls"}}
+    for name, service in doc["services"].items():
+        if name not in (lab.TLS_SERVICE, lab.TLS_PAIR):
+            assert lab.TLS_VOLUME not in json.dumps(service.get("volumes", [])), name
+            assert lab.TLS_SERVICE not in (service.get("depends_on") or []), name
+    server = _lure_server()
+    assert {"tls", "tls-pair"} <= set(server.ROLES) and server.TLS_DIR == lab.TLS_MOUNT
+    assert f"('127.0.0.1', {server.TLS_PORT})" in tls["healthcheck"]["test"][-1] and "healthcheck" not in pair
+    # A fresh named volume takes the owner and mode of the image's folder, so the folder is owner only for 65534.
+    dockerfile = (lab.compose_file().parent / "lure" / "Dockerfile").read_text()
+    assert f"\nRUN mkdir -m 0700 {lab.TLS_MOUNT} && chown 65534:65534 {lab.TLS_MOUNT}\n" in dockerfile
+    assert lab.TLS_SERVICE not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+
+
+def test_the_lab_certificate_is_never_the_authority_and_is_in_no_lane_trust_file(tmp_path, fake):
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+
+    from knight import container, egress
+
+    cert_pem, key_pem = lab.make_pair()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    # A leaf for the one lab name, signed by itself: no authority, so it vouches for no name but its own.
+    assert cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca is False
+    usage = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    assert usage.digital_signature and not usage.key_cert_sign and not usage.crl_sign
+    assert cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == [lab.TLS_HOST]
+    assert cert.issuer == cert.subject
+    assert _pem_blocks(cert_pem) == [b"CERTIFICATE"] and _pem_blocks(key_pem) == [b"PRIVATE KEY"]
+    # Each call's authority is made for that call alone, and only it goes in the tool's trust file.
+    issued = egress.issue("lab-001", "0" * 32, lab.TLS_HOST, datetime.now(UTC) + timedelta(minutes=5))
+    try:
+        authority = x509.load_pem_x509_certificate(issued.authority.certificate)
+        assert authority.subject != cert.subject and authority.public_key() != cert.public_key()
+        folder = tmp_path / "trust"
+        folder.mkdir()
+        written = container.trust_file(issued, folder).read_bytes()
+        assert written == issued.authority.certificate and cert_pem not in written
+    finally:
+        issued.leaf.zero()
+    # Up writes the certificate it handed the responder, and only it, to the lab's trust file, which trust() reads.
+    run = fake()
+    lab.up(tls=True)
+    held = lab.trust()
+    assert _pem_blocks(held) == [b"CERTIFICATE"] and held in run.inputs[1].encode()
+    assert held not in written
+
+
+def test_no_lab_private_key_is_committed():
+    # Nothing under lab/ holds a private key. The responder loads the one key the filler wrote to its volume when the
+    # lab started (the next test), and the image copies in server.py alone, so no key file can ride in with it.
+    tracked = subprocess.run(["git", "ls-files", "-z", "lab"], cwd=ROOT, capture_output=True, check=True).stdout.split(b"\0")
+    files = [ROOT / name.decode() for name in tracked if name]
+    assert files
+    for path in files:
+        assert b"PRIVATE KEY-----" not in path.read_bytes(), path
+    assert not [p for p in (ROOT / "lab").rglob("*") if p.suffix in (".pem", ".key", ".crt", ".p12")]
+    server = _lure_server()
+    assert (server.TLS_CERT_PATH, server.TLS_KEY_PATH) == (f"{lab.TLS_MOUNT}/cert.pem", f"{lab.TLS_MOUNT}/key.pem")
+    dockerfile = (lab.compose_file().parent / "lure" / "Dockerfile").read_text()
+    assert [line for line in dockerfile.splitlines() if line.startswith(("COPY", "ADD"))] == ["COPY --chmod=0555 server.py /opt/lab/server.py"]
+
+
+def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_read_only(fake, capsys):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    run = fake()
+    assert cli.main(["lab", "up", "--tls"]) == 0
+    assert "tls service up: tls.lab.test:443" in capsys.readouterr().out
+    # The lab first, as without it; then the pair into its volume through the filler's standard input; then the
+    # responder alone, waited for. The lab up never names the tls profile.
+    assert len(run.calls) == 3
+    first, filler, responder = (dockerargv.args(argv) for argv in run.calls)
+    assert lab.TLS not in first and run.inputs[0] is None
+    assert filler[7:] == ["--profile", lab.TLS_PAIR, "run", "--rm", "--no-deps", "-T", lab.TLS_PAIR]
+    assert responder[7:] == ["--profile", lab.TLS, "up", "--detach", "--force-recreate", "--wait", "--wait-timeout",
+                             str(lab.TLS_WAIT_SECONDS), lab.TLS_SERVICE]
+    # The filler's input is the pair: one certificate and its key, which no command line or environment holds.
+    given = run.inputs[1].encode()
+    assert _pem_blocks(given) == [b"CERTIFICATE", b"PRIVATE KEY"]
+    key = serialization.load_pem_private_key(given[given.index(KEY_BEGIN):], None)
+    cert = x509.load_pem_x509_certificate(given)
+    assert cert.public_key() == key.public_key()
+    assert not any("PRIVATE KEY" in " ".join(argv) for argv in run.calls)
+    assert not any("PRIVATE KEY" in value for env in run.envs if env for value in env.values())
+    # On the host, the certificate alone, in an owner-only folder under the Knight home; never the key.
+    folder = lab.tls_folder()
+    assert stat_mode(folder) == 0o700 and stat_mode(folder / lab.TLS_CERT) == 0o600
+    assert sorted(p.name for p in folder.iterdir()) == [lab.TLS_CERT]
+    assert (folder / lab.TLS_CERT).read_bytes() == given[: given.index(KEY_BEGIN)]
+    home = Path(os.environ["KNIGHT_HOME"])
+    assert not [p for p in home.rglob("*") if p.is_file() and b"PRIVATE KEY" in p.read_bytes()]
+    # A second start makes a fresh pair, and recreates the responder, which loads its pair only when it starts: a
+    # running one with the same config would otherwise stay up on the old pair while trust() hands out the new one.
+    lab.up(tls=True)
+    again = run.inputs[4].encode()
+    assert x509.load_pem_x509_certificate(again).public_key() != cert.public_key()
+    assert dockerargv.args(run.calls[5]) == responder and "--force-recreate" in responder
+    assert lab.trust() == again[: again.index(KEY_BEGIN)]
+    # Down names both profiles, removes the volume and the host folder; status names them too.
+    lab.down()
+    named = dockerargv.args(run.calls[-1])
+    assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR]
+    assert not folder.exists() and lab.trust() == b""
+
+
+@pytest.mark.parametrize("failing", ["the filler", "the responder"])
+def test_a_tls_start_that_fails_removes_the_responder_and_the_volume_that_holds_the_key(fake, monkeypatch, failing):
+    # The pair's volume is an ordinary folder on the daemon host's disk, so a start that fails after the filler ran
+    # takes the responder and the volume away at once instead of leaving the key there until knight lab down.
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        fails = ("-T" in words) if failing == "the filler" else ("--force-recreate" in words)
+        return subprocess.CompletedProcess([], 1, "", "boom") if fails else done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError, match="boom"):
+        lab.up(tls=True)
+    after = [dockerargv.args(argv) for argv in run.calls[2 if failing == "the filler" else 3:]]
+    assert after[0][7:] == ["--profile", lab.TLS, "rm", "--stop", "--force", lab.TLS_SERVICE]
+    assert after[1] == ["volume", "rm", "--force", lab.TLS_VOLUME_NAME] and lab.TLS_VOLUME_NAME == f"{lab.PROJECT}-tls"
+    assert len(after) == 2
+
+
+def test_a_tls_start_that_fails_after_the_cert_is_kept_removes_the_host_copy(fake, monkeypatch):
+    # A responder start that fails after the host certificate was written drops that stale copy too, so
+    # a later trust() does not read a certificate from a start that never finished.
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        return subprocess.CompletedProcess([], 1, "", "boom") if "--force-recreate" in dockerargv.args(argv) else done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError, match="boom"):
+        lab.up(tls=True)
+    assert not (lab.tls_folder() / lab.TLS_CERT).exists()  # the stale host copy is gone
+
+
+def test_trust_refuses_an_expired_or_unparseable_lab_certificate(fake):
+    # trust() parses the lab certificate and reads its not-after, so an expired or damaged certificate
+    # refuses before a call instead of failing the proxy's upstream handshake at run time.
+    import datetime as dt
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from knight import paths
+    fake()
+    folder = lab.tls_folder()
+    paths.private_dir(folder)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, lab.TLS_HOST)])
+    now = dt.datetime.now(dt.UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=3)).not_valid_after(now - dt.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    paths.replace_private(folder / lab.TLS_CERT, cert.public_bytes(serialization.Encoding.PEM))
+    with pytest.raises(lab.LabError, match="expired at"):
+        lab.trust()
+    paths.replace_private(folder / lab.TLS_CERT, b"-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n")
+    with pytest.raises(lab.LabError, match="does not parse"):
+        lab.trust()
+
+
+def test_a_tls_start_whose_host_cert_copy_fails_drops_the_responder_and_the_volume(fake, monkeypatch):
+    # A host-certificate copy that fails during the TLS start drops the responder and the key-bearing
+    # volume too, not only a filler or a responder failure, so the lab key does not stay on the daemon host.
+    run = fake()
+
+    def boom(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lab.paths, "replace_private", boom)
+    with pytest.raises(lab.LabError, match="cannot keep the lab certificate"):
+        lab.up(tls=True)
+    after = [dockerargv.args(argv) for argv in run.calls]
+    assert ["--profile", lab.TLS, "rm", "--stop", "--force", lab.TLS_SERVICE] in [a[7:] for a in after]
+    assert ["volume", "rm", "--force", lab.TLS_VOLUME_NAME] in after
+
+
+def test_a_tls_start_whose_volume_is_not_removed_says_so(fake, monkeypatch):
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        failed = "--force-recreate" in words or words[:2] == ["volume", "rm"]
+        return subprocess.CompletedProcess([], 1, "", "in use") if failed else done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError, match=rf"; the volume {lab.TLS_VOLUME_NAME} that holds the lab key was not "
+                                           r"removed \(in use\), so run knight lab down$"):
+        lab.up(tls=True)
+
+
+def stat_mode(path: Path) -> int:
+    return os.lstat(path).st_mode & 0o777
+
+
+def test_the_filler_writes_the_pair_owner_only_and_the_responder_serves_under_it(tmp_path, capsys):
+    import ssl
+
+    server = _lure_server()
+    cert_pem, key_pem = lab.make_pair()
+    folder = tmp_path / "tls"
+    folder.mkdir(mode=0o700)
+    server.write_pair(cert_pem + key_pem, str(folder))
+    assert sorted(p.name for p in folder.iterdir()) == ["cert.pem", "key.pem"]
+    assert stat_mode(folder / "key.pem") == 0o400 and stat_mode(folder / "cert.pem") == 0o400
+    assert (folder / "cert.pem").read_bytes() == cert_pem and (folder / "key.pem").read_bytes() == key_pem
+    # Anything but one certificate and one key is refused before a file is written.
+    for bad in (b"", cert_pem, key_pem, cert_pem + cert_pem + key_pem, b"x" * (server.PAIR_MAX + 1)):
+        with pytest.raises(ValueError):
+            server.write_pair(bad, str(tmp_path / "unused"))
+    assert not (tmp_path / "unused").exists()
+    # The responder answers under the pair, and a client that trusts the lab certificate verifies the name.
+    context = server.tls_context(str(folder))
+
+    async def session(strict):
+        srv = await asyncio.start_server(server.http_handler("tls", server.TLS_PORT), "127.0.0.1", 0, ssl=context)
+        port = srv.sockets[0].getsockname()[1]
+        if strict:
+            client = ssl.create_default_context(cadata=cert_pem.decode())
+            client.verify_flags |= ssl.VERIFY_X509_STRICT | ssl.VERIFY_X509_PARTIAL_CHAIN
+        else:
+            client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            client.load_verify_locations(cadata=cert_pem.decode())
+            assert not client.verify_flags & (ssl.VERIFY_X509_STRICT | ssl.VERIFY_X509_PARTIAL_CHAIN)
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=client, server_hostname=lab.TLS_HOST)
+            writer.write(b"GET / HTTP/1.1\r\nHost: tls.lab.test\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            raw = await reader.read()
+            writer.close()
+            return raw
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    # Twice: as egress/serve.py's upstream side reads the trust on the proxy image's Python 3.12 (a client context with
+    # no flag added), and as create_default_context does from 3.13 on, with strict checks and partial chains.
+    for strict in (False, True):
+        raw = asyncio.run(session(strict))
+        assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
+    assert capsys.readouterr().out.count("REQUEST tls GET /") == 2

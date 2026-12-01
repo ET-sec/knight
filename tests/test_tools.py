@@ -19,7 +19,7 @@ import dockerargv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import binding, cli, daemons, images, parse, profile, run, tools
+from knight import binding, cli, container, daemons, images, parse, profile, run, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
@@ -230,10 +230,11 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert rows["zap"]["exec_sha256"] == {"web/zap/baseline": zap}
     assert rows["replay"]["exec_sha256"] == {"web/replay/request": None}
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
-    # docs/scope.md, docs/architecture.md and decision 0021 mark their standing-entry hashes as placeholders because
-    # no profile tools list hashes is exploit or capture class; the first one that is should replace them.
+    # docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and mcp/mcp-call/call_token as the
+    # two exploit class profiles tools list hashes since K4, and say no capture class profile has a file; their
+    # standing-entry examples name profiles that have none.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
-    assert classes and not {"exploit", "capture"} & set(classes.values())
+    assert classes and {name for name, c in classes.items() if c in {"exploit", "capture"}} == {"mcp/mcp-call/call", "mcp/mcp-call/call_token"}
 
 
 def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeypatch):
@@ -256,12 +257,22 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
+def test_the_holder_image_is_in_the_harness_image_scan_coverage():
+    # The holder image (container.Docker.holder_image, folder HOLDER_FOLDER) is a
+    # harness image, so it joins HARNESS_IMAGES and tools.folders, which knight tools build and scan and doctor's scan
+    # loop read: it is prebuilt and scanned with the guard and the broker, not built unscanned at call time.
+    assert container.HOLDER_FOLDER == "holder"
+    assert "holder" in tools.HARNESS_IMAGES
+    assert "holder" in tools.folders()
+
+
 def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    # The three osint sources share one folder, built once; the third-party folders are left to knight tools install.
-    assert built == ["broker", "guard", "osint", "replay"]
+    # The three osint sources share one folder, built once; the holder, the mcpfuzz folder and the egress proxy are
+    # harness images too; the third-party folders are left to knight tools install.
+    assert built == ["broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
     assert "osint: knight-osint:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
@@ -274,7 +285,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["broker", "guard", "osint", "replay"]
+    assert built == ["broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):
@@ -432,7 +443,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the ten Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the eleven Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -449,10 +460,10 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The ten Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The eleven Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # The images whose cleanup compiles the standard library first (the lab's four do not).
-COMPILED = {"agent-scan", "broker", "crawler", "garak", "osint", "replay"}
+COMPILED = {"agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
 
 
 def probed(tag: str) -> dict:
@@ -463,16 +474,17 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the ten Python images, built as it is built for real: the crawler, garak and Snyk Agent Scan
-    as the debut install's images (images.ensure), Knight's own three by images.ready, and the lab's four by the lab's
+    """The tag of one of the eleven Python images, built as it is built for real: the crawler, garak and Snyk Agent Scan
+    as the debut install's images (images.ensure), Knight's own four by images.ready, and the lab's four by the lab's
     compose file, as the lab job builds them (Q-B), under compose's own tags."""
     if name in ("agent-scan", "crawler", "garak"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("broker", "osint", "replay"):
+    if name in ("broker", "egress", "mcp-call", "mcpfuzz", "osint", "replay"):
         return images.ready(name, daemon=daemons.lanes())
     from knight import lab
     service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),
                     "lab/assistant": ("canary", "knight-lab-assistant:local"),
+                    "lab/ledgerapi": ("ledgerapi", "knight-lab-ledgerapi:local"),
                     "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local")}[name]
     built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp"))
     assert built.returncode == 0, built.stderr[-1500:]

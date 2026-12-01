@@ -66,6 +66,16 @@ def named(rec: dict) -> set[str]:
 # --- the view ----------------------------------------------------------------------
 
 
+def test_a_call_that_ended_unknown_is_never_a_done_job_the_model_sees():
+    # OOM-FC Q2(b), the advisor: its view shows the model the jobs already done, read from the graph's done list. A done
+    # call is shown there; a call that ended with the memory verdict unknown is in neither the graph's done nor its
+    # failed jobs (an infrastructure failure is re-proposable, never done, as test_graph proves), so the advisor's done
+    # view never names it. The model is never told the unknown call succeeded.
+    done_job = {"lane": "scout", "tool": "naabu", "profile": None, "target": "a.lab.test", "inputs": {"port_profile": "top100"}}
+    assert advisor.view(recorded(["a.lab.test"], done=[done_job]))["shown"]["done"]  # a done call is shown to the model
+    assert advisor.view(recorded(["a.lab.test"], done=[]))["shown"]["done"] == []     # with none, the unknown case, nothing
+
+
 @pytest.mark.parametrize("name", sorted(p.stem for p in CASES.glob("*.json")))
 def test_the_view_and_the_prompt_hold_no_target_name_or_address(name):
     rec = case(name)["recorded"]
@@ -215,8 +225,8 @@ def test_a_done_job_shows_only_plain_names_and_the_inputs_its_profile_declares()
 
 def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-scan", "inspect"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
-    nmap = menu[3]["inputs"]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    nmap = menu[6]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
 
@@ -593,3 +603,65 @@ def test_only_a_crawl_meets_the_crawl_cap():
     rec["advisor_proposals"] = [taken(lane="web", tool="scrapling", profile="fetch", inputs={}, **{COST: "web/scrapling/http"})]
     with pytest.raises(plan.PlanError, match=r"^advisor proposal 1 crawls http port 80, an origin whose crawl failed 2 times: "):
         plan.compute(rec)
+
+
+# --- M5 PR6 6.1: mcp-call is current, and the advisor never proposes it ------------------------------------------
+# The first test failed before 6.1: advisor.py had no NOT_ON_MENU, and once mcp-call is current with a profile file the
+# menu would offer it like any other current tool.
+CALL_JOB = {"lane": "mcp", "tool": "mcp-call", "profile": "call", "target": "target#1", "inputs": {"port": 8080, "tool": "list_invoices", "page": 1, "page_size": 50}, "why": "count the invoices"}
+
+
+def test_mcp_call_is_not_on_the_advisor_menu_and_a_proposal_for_it_is_refused(monkeypatch):
+    from knight import tools
+
+    assert tools.catalog()["mcp-call"]["status"] == "current"
+    assert "mcp-call" in advisor.NOT_ON_MENU
+    assert not [m for m in advisor.menu() if m["tool"] == "mcp-call"]
+    v = advisor.view(recorded(["a.lab.test"]))
+    assert not [m for m in v["shown"]["menu"] if m["tool"] == "mcp-call"]
+    assert "mcp-call" not in json.dumps(advisor.messages(v))
+    # A proposal naming it is a menu problem, whatever its inputs.
+    assert kinds(advisor.check(answer(CALL_JOB), v)) == ["menu"]
+    assert kinds(advisor.check(answer(dict(CALL_JOB, profile="call_token")), v)) == ["menu"]
+    # The set is what keeps it off: without it, the menu would offer the call profile.
+    monkeypatch.setattr(advisor, "NOT_ON_MENU", frozenset())
+    assert [(m["lane"], m["tool"], m["profile"]) for m in advisor.menu() if m["tool"] == "mcp-call"] == [("mcp", "mcp-call", "call")]
+
+
+def test_the_advisor_view_of_a_chain_holding_an_mcp_call_record_shows_none_of_its_fields():
+    import inspect
+
+    from knight import graph
+
+    # The graph builder reads assets and pages from a call's record; the tool_calls field is never one it reads.
+    assert "tool_calls" not in inspect.getsource(graph)
+    record = json.loads((ROOT / "tests" / "fixtures" / "mcp_call" / "call-ok.json").read_text(encoding="utf-8"))
+    # A done mcp-call job, as graph.build lists it, with the record's fields riding in its inputs and a node of them.
+    done = [{"lane": "mcp", "tool": "mcp-call", "target": "a.lab.test", "inputs": {**CALL_JOB["inputs"], **record}}]
+    node = {"id": "tool_call:a.lab.test", "kind": "tool_call", "target": "a.lab.test", **record}
+    rec = recorded(["a.lab.test"], nodes=[host("a.lab.test"), node], done=done)
+    v = advisor.view(rec)
+    shown = json.dumps(v["shown"])
+    prompt = json.dumps(advisor.messages(v))
+    assert v["shown"]["done"] == [] and v["shown"]["services"] == [] and v["shown"]["web_apps"] == []
+    for text in (shown, prompt):
+        assert "mcp-call" not in text and "list_invoices" not in text and "tool_call" not in text
+        for key, value in record.items():
+            if key in ("v", "mode", "tool", "items", "total", "rpc_code", "http_status"):
+                continue
+            assert f'"{key}"' not in text, key
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, str) and len(item) == 64:
+                    assert item not in text, key
+    # The checks still read the job as recorded, so a repeat of it would be a done duplicate if it were ever proposed.
+    assert v["hidden"]["done"] == done
+
+
+def test_every_name_off_the_menu_is_a_catalog_entry():
+    from knight import tools
+
+    assert isinstance(advisor.NOT_ON_MENU, frozenset) and advisor.NOT_ON_MENU
+    catalog = tools.catalog()
+    for name in sorted(advisor.NOT_ON_MENU):
+        assert name in catalog, name
+        assert not [m for m in advisor.menu() if m["tool"] == name], name

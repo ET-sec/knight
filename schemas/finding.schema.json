@@ -130,11 +130,11 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp, or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
-      "description": "A web finding's shape is $defs/severity_web, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/severity_web, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp, or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave; the lane branches below apply them.",
       "type": "object"
     },
     "evidence_excerpt": {
@@ -152,7 +152,7 @@
       "maxLength": 256
     },
     "basis": {
-      "description": "derived for the web and ai lanes, whose findings are a tool's reading; observed for the mcp lane, whose finding is the definition the server served, held as hashes and signal words.",
+      "description": "derived for the web and ai lanes, whose findings are a tool's reading; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
       "enum": [
         "derived",
         "observed"
@@ -573,6 +573,45 @@
       "then": {
         "properties": {
           "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "mcp.tool_description_injection",
+                  "mcp.rug_pull",
+                  "mcp.token_audience_not_validated",
+                  "mcp.auth_metadata_internal_server"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "mcp"
+          },
+          "standards": {
+            "properties": {
+              "type": {
+                "const": "mcp.tool_description_injection"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
             "$ref": "#/$defs/standards_mcp"
           },
           "severity": {
@@ -589,6 +628,56 @@
           },
           "reproduce": {
             "$ref": "#/$defs/reproduce_mcp"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "mcp"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "mcp.rug_pull",
+                  "mcp.token_audience_not_validated",
+                  "mcp.auth_metadata_internal_server"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_mcp_fuzz"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_mcp_fuzz"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "observed"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_mcp_fuzz"
           }
         }
       }
@@ -975,6 +1064,125 @@
           "pattern": "^[0-9a-f]{64}$"
         }
       }
+    },
+    "standards_mcp_fuzz": {
+      "description": "The standards of an mcp finding Knight's own MCP client's records gave (findings.candidates_mcp_fuzz): the type, and the SHA-256 hashes and closed words it rests on, each list in the order seen, each item once. A rug pull holds the hash of every whole tools list, the first at first contact; each type holds the request and reply hashes of its failed checks; an internal authorization server holds the hash of each such server's URL and its host class. There is no field for a URL, a token or any text a server wrote. Each hash item is held to the pattern here and to being a string by findings.problems().",
+      "type": "object",
+      "required": [
+        "type",
+        "definitions_sha256s",
+        "request_sha256s",
+        "response_sha256s",
+        "auth_server_sha256s",
+        "host_classes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "mcp.rug_pull",
+            "mcp.token_audience_not_validated",
+            "mcp.auth_metadata_internal_server"
+          ]
+        },
+        "definitions_sha256s": {
+          "description": "The SHA-256 of each whole tools list the client was served, in the order served.",
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "request_sha256s": {
+          "description": "The SHA-256 of the request of each failed check the finding rests on.",
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "response_sha256s": {
+          "description": "The SHA-256 of the reply to each failed check the finding rests on.",
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "auth_server_sha256s": {
+          "description": "The SHA-256 of the URL of each internal authorization server the metadata lists.",
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "host_classes": {
+          "description": "The host classes of those authorization servers, of the internal ones mcpfuzz/checks.py names.",
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "link_local",
+              "loopback",
+              "private",
+              "unspecified"
+            ]
+          }
+        }
+      }
+    },
+    "severity_mcp_fuzz": {
+      "description": "A fuzz finding has no scanner risk. Its measure is the words of the failed checks it rests on, of the closed set parse.mcp_fuzz_v1 reads (parse.MCP_FUZZ_CHECKS); a rug pull of two tools lists that differ may rest on none.",
+      "type": "object",
+      "required": [
+        "scale",
+        "checks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "checks"
+        },
+        "checks": {
+          "type": "array",
+          "maxItems": 19,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "definitions_stable_in_session",
+              "definitions_stable_across_sessions",
+              "challenge_present",
+              "metadata_published",
+              "metadata_resource_matches",
+              "auth_server_not_internal",
+              "token_in_query_refused",
+              "no_token_refused",
+              "garbage_token_refused",
+              "audience_enforced",
+              "malformed_json_refused",
+              "oversized_body_refused",
+              "unknown_method_refused",
+              "wrong_type_refused",
+              "missing_session_refused",
+              "unknown_session_refused",
+              "version_header_mismatch_refused",
+              "method_header_mismatch_refused",
+              "name_header_mismatch_refused"
+            ]
+          }
+        }
+      }
+    },
+    "reproduce_mcp_fuzz": {
+      "description": "No replay judges a fuzz finding (findings._mcp_replayable), so its reproduce block is empty.",
+      "type": "object",
+      "additionalProperties": false
     },
     "reproduce": {
       "description": "Empty while the finding is a candidate. The verifier fills it: the second tool it ran, the exact request it replayed, what it checked, and the chain entry and stored response of the replay.",

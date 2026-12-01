@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import errno
 import html
 import importlib.util
 import json
@@ -27,7 +28,10 @@ import ssl
 import struct
 import sys
 import threading
+import types
+import time
 import urllib.parse
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -151,6 +155,9 @@ class Upstream:
         self.reply = OK_REPLY
         self.requests: list[bytes] = []
         self.handshakes = 0
+        # When set, called with the connection once the reply is sent, before the close: how the target ends the
+        # connection in the orderly close tests.
+        self.after: Callable[[ssl.SSLSocket], None] | None = None
         self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self._ctx.load_cert_chain(cert, key)
         self._sock = socket.create_server(("127.0.0.1", 0))
@@ -185,6 +192,8 @@ class Upstream:
                 self.requests.append(bytes(data))
                 if b"\r\n\r\n" in data:
                     tls.sendall(self.reply)
+                    if self.after is not None:
+                        self.after(tls)
             except (ssl.SSLError, OSError):
                 self.requests.append(bytes(data))
             finally:
@@ -1602,9 +1611,11 @@ def test_knight_tools_build_builds_the_broker(monkeypatch):
     monkeypatch.setattr(
         tools.images, "ready", lambda f, root=None, **_: built.append(f) or "t"
     )
-    assert tools.build() == [("broker", "t"), ("guard", "t")] and built == [
+    assert tools.build() == [("broker", "t"), ("egress", "t"), ("guard", "t"), ("holder", "t")] and built == [
         "broker",
+        "egress",
         "guard",
+        "holder",
     ]
     assert "broker" in tools.HARNESS_IMAGES and "broker" in tools.folders()
 
@@ -2517,3 +2528,354 @@ def test_spec_for_takes_the_query_form_and_the_broker_takes_its_arguments(kb, se
         with pytest.raises(kb.BrokerError):
             a_spec(kb, **fields)
     assert a_spec(kb, query="key", header="", scheme="").query == "key"
+
+
+# --- the orderly upstream close ---------------------------------------------------------------------
+# The guard lets out only packets of the broker's own sockets, and a socket its process has closed has no owner, so the
+# broker ends every upstream socket in order: its TLS first, then its write side, then it reads to the end of the
+# stream for a bounded moment, so the acknowledgement of the target's close leaves while the socket is still open, and
+# only then closes. A target that does not close within the moment gets the reset form at once (SO_LINGER on, zero
+# seconds), sent while the socket is still open. The bytes read while closing are never handed on.
+
+TCP_CLOSE = 7  # tcpi_state of a connection that has ended (include/net/tcp_states.h)
+LATE = b"bytes the target sent after its reply"
+
+
+def _ended(sock: socket.socket, seconds: float) -> tuple[int, int]:
+    """Wait up to `seconds` for the target's side to reach TCP_CLOSE; its state then, and its pending socket error (an
+    error means a reset ended it)."""
+    end = time.monotonic() + seconds
+    while (state := sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0]) != TCP_CLOSE and time.monotonic() < end:
+        time.sleep(0.01)
+    return state, sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+
+
+def _target_closes_first(seen: dict) -> Callable[[ssl.SSLSocket], None]:
+    """The target ends its side right after the reply, with no closing alert, as many servers do, then reads to the
+    broker's end of stream."""
+    def after(sock: ssl.SSLSocket) -> None:
+        sock.shutdown(socket.SHUT_WR)  # drops the TLS layer, so the reads below take the raw bytes
+        while sock.recv(65536):
+            pass
+        seen["end"] = _ended(sock, 15)
+    return after
+
+
+def _target_waits(seen: dict) -> Callable[[ssl.SSLSocket], None]:
+    """The broker closes first: the target takes its closing alert and answers with its own, reads to the broker's end
+    of stream, then sends LATE and ends its side."""
+    def after(sock: ssl.SSLSocket) -> None:
+        seen["notify"] = sock.recv(1)
+        raw = sock.unwrap()
+        seen["eof"] = raw.recv(1)
+        raw.sendall(LATE)
+        raw.shutdown(socket.SHUT_WR)
+        seen["end"] = _ended(raw, 15)
+    return after
+
+
+def _target_holds(seen: dict) -> Callable[[ssl.SSLSocket], None]:
+    """The target never closes and reads nothing more: only a reset from the broker ends its side."""
+    def after(sock: ssl.SSLSocket) -> None:
+        seen["end"] = _ended(sock, 5.0)
+    return after
+
+
+def _target_answers_then_holds(seen: dict) -> Callable[[ssl.SSLSocket], None]:
+    """The target takes the closing alert and answers with its own (the TLS form only), then reads nothing more and
+    never closes: the read after the alert must keep to the time left, not the socket's earlier timeout."""
+    def after(sock: ssl.SSLSocket) -> None:
+        seen["notify"] = sock.recv(1)
+        sock = sock.unwrap()
+        seen["end"] = _ended(sock, 5.0)
+    return after
+
+
+def _target_trickles(seen: dict) -> Callable[[ssl.SSLSocket], None]:
+    """The target answers any closing alert, then sends one byte every 0.2 s and never closes: only the one bound ends
+    the read, with a reset."""
+    def after(sock: ssl.SSLSocket) -> None:
+        if isinstance(sock, ssl.SSLSocket):
+            seen["notify"] = sock.recv(1)
+            sock = sock.unwrap()
+        end = time.monotonic() + 5.0
+        try:
+            while time.monotonic() < end:
+                sock.sendall(b"x")
+                time.sleep(0.2)
+        except OSError as exc:
+            # The send takes the reset as its own error, which leaves none pending for _ended to read.
+            seen["end"] = (_ended(sock, 1.0)[0], exc.errno)
+            return
+        seen["end"] = _ended(sock, 1.0)
+    return after
+
+
+# How much longer than UPSTREAM_CLOSE_SECONDS an exchange whose target does not close may take to be answered: below a
+# second, so a close that took a fresh bound after its closing alert (two in all) fails.
+CLOSE_MARGIN = 0.8
+
+
+@pytest.mark.parametrize("case", ["target_first", "broker_first", "never", "answers_then_holds", "trickles"])
+def test_the_broker_closes_its_upstream_socket_in_order(start, upstream, serve, monkeypatch, case):
+    seen: dict = {}
+    closes: list[bool] = []
+    real = serve.close_upstream
+    monkeypatch.setattr(serve, "close_upstream", lambda *a: closes.append(real(*a)) or closes[-1])
+    upstream.after = {"target_first": _target_closes_first, "broker_first": _target_waits, "never": _target_holds,
+                      "answers_then_holds": _target_answers_then_holds, "trickles": _target_trickles}[case](seen)
+    r = start()
+    began = time.monotonic()
+    status, headers, body = ask(r.port, request())
+    took = time.monotonic() - began
+    upstream.seen()  # the target's thread has run its close to the end
+    assert (status, body) == (200, OK_BODY)
+    assert LATE.decode() not in r.out.text
+    # The close, alert and read together, keeps to one bound, and is the orderly form exactly when the target closed.
+    assert took < serve.UPSTREAM_CLOSE_SECONDS + CLOSE_MARGIN, took
+    assert closes == [case in ("target_first", "broker_first")], closes
+    if case in ("never", "answers_then_holds", "trickles"):
+        # The broker's reset ended the target's side: a reset leaves a socket error behind (EPIPE once the broker's end
+        # of stream had come, ECONNRESET before it). A bare close leaves the target waiting in CLOSE_WAIT.
+        assert seen["end"][0] == TCP_CLOSE and seen["end"][1] in (errno.EPIPE, errno.ECONNRESET), seen
+        return
+    if case == "broker_first":
+        # The broker's closing alert and end of stream came while its socket was open, and it read LATE and the target's
+        # end of stream before it closed: the target's close was acknowledged, with no reset. A bare close sent no
+        # alert, so the target's unwrap failed, and LATE drew a reset.
+        assert (seen.get("notify"), seen.get("eof")) == (b"", b""), seen
+    assert seen.get("end") == (TCP_CLOSE, 0), seen
+
+
+class _Closing:
+    """A stand-in for the dialled socket or its TLS layer that logs each call close_upstream makes on it. `reads` are
+    what recv_into returns in turn; past them, the bound runs out (TimeoutError)."""
+
+    def __init__(self, log: list, name: str, reads=(), unwrap: Exception | None = None,
+                 shutdown: Exception | None = None, state: int = TCP_CLOSE) -> None:
+        self.log, self.name, self.reads = log, name, list(reads)
+        self._unwrap, self._shutdown, self.state = unwrap, shutdown, state
+        self.timeouts: list[float] = []
+        self.taken = 0
+
+    def settimeout(self, seconds: float) -> None:
+        self.timeouts.append(seconds)
+
+    def unwrap(self):
+        self.log.append((self.name, "unwrap"))
+        if self._unwrap is not None:
+            raise self._unwrap
+        return self
+
+    def shutdown(self, how: int) -> None:
+        self.log.append((self.name, "shutdown", how))
+        if self._shutdown is not None:
+            raise self._shutdown
+
+    def recv_into(self, buf, nbytes: int = 0) -> int:
+        self.log.append((self.name, "recv"))
+        if not self.reads:
+            raise TimeoutError
+        data = self.reads.pop(0)[: nbytes or len(buf)]
+        buf[: len(data)] = data
+        self.taken += len(data)
+        return len(data)
+
+    def setsockopt(self, level: int, name: int, value: bytes) -> None:
+        self.log.append((self.name, "setsockopt", level, name, value))
+
+    def getsockopt(self, level: int, name: int, size: int) -> bytes:
+        assert (level, name) == (socket.IPPROTO_TCP, socket.TCP_INFO)
+        return bytes([self.state]) + bytes(size - 1)
+
+    def close(self) -> None:
+        self.log.append((self.name, "close"))
+
+
+RESET = ("raw", "setsockopt", socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
+def test_close_upstream_ends_tls_then_the_write_side_then_reads_to_the_end_and_closes(serve):
+    log: list = []
+    raw, tls = _Closing(log, "raw", [b"x" * 10, b""]), _Closing(log, "tls")
+    assert serve.close_upstream(raw, tls, 1024) is True
+    assert log == [("tls", "unwrap"), ("tls", "close"), ("raw", "shutdown", socket.SHUT_WR), ("raw", "recv"),
+                   ("raw", "recv"), ("raw", "close")]
+    assert all(0 < t <= serve.UPSTREAM_CLOSE_SECONDS for t in raw.timeouts + tls.timeouts), (raw.timeouts, tls.timeouts)
+
+
+def test_close_upstream_resets_a_target_that_never_closes_within_the_bound(serve, monkeypatch):
+    monkeypatch.setattr(serve, "UPSTREAM_CLOSE_SECONDS", 0.2)
+    log: list = []
+    raw = _Closing(log, "raw")
+    assert serve.close_upstream(raw, None, 1024) is False
+    assert log == [("raw", "shutdown", socket.SHUT_WR), ("raw", "recv"), RESET, ("raw", "close")]
+
+
+def test_close_upstream_reads_no_more_than_its_cap_and_then_resets(serve):
+    log: list = []
+    raw = _Closing(log, "raw", [b"x" * 65536] * 64)
+    cap = 3 * 65536 + 5
+    assert serve.close_upstream(raw, None, cap) is False
+    assert raw.taken == cap + 1  # one byte past the cap shows the stream goes on; no more is read
+    assert log[-2:] == [RESET, ("raw", "close")]
+
+
+def test_close_upstream_resets_when_its_own_end_of_stream_is_not_acknowledged_within_the_bound(serve, monkeypatch):
+    # When the target closed first, its end of stream is read at once, and a
+    # close then would leave the socket's own end of stream unacknowledged, so a resend of it would leave with no owner.
+    # The close waits for the connection to reach TCP_CLOSE; one still in LAST_ACK (9) at the bound is reset instead.
+    monkeypatch.setattr(serve, "UPSTREAM_CLOSE_SECONDS", 0.2)
+    log: list = []
+    raw = _Closing(log, "raw", [b""], state=9)
+    assert serve.close_upstream(raw, None, 1024) is False
+    assert log == [("raw", "shutdown", socket.SHUT_WR), ("raw", "recv"), RESET, ("raw", "close")]
+
+
+def test_close_upstream_waits_for_its_own_end_of_stream_to_be_acknowledged(serve, monkeypatch):
+    # Mutation of bdcce1a6: the connection still in LAST_ACK (9) when the target's end of stream is read reaches
+    # TCP_CLOSE a moment later, so the close waits for it and is the orderly one, with no reset.
+    monkeypatch.setattr(serve, "ACK_POLL_SECONDS", 0.01)
+    log: list = []
+    states = [9, 9, TCP_CLOSE]
+
+    class Settling(_Closing):
+        def getsockopt(self, level: int, name: int, size: int) -> bytes:
+            self.state = states.pop(0) if states else TCP_CLOSE
+            return super().getsockopt(level, name, size)
+
+    raw = Settling(log, "raw", [b""])
+    assert serve.close_upstream(raw, None, 1024) is True
+    assert log == [("raw", "shutdown", socket.SHUT_WR), ("raw", "recv"), ("raw", "close")]
+    assert not states
+
+
+def test_close_upstream_keeps_to_the_bound_its_caller_gives(serve):
+    # A caller with no time left gets the reset at once, with no read.
+    log: list = []
+    raw = _Closing(log, "raw", [b""])
+    assert serve.close_upstream(raw, None, 1024, 0.0) is False
+    assert log == [("raw", "shutdown", socket.SHUT_WR), RESET, ("raw", "close")]
+
+
+@pytest.mark.parametrize("fails", ["unwrap", "shutdown"])
+def test_close_upstream_still_closes_when_a_step_fails(serve, fails):
+    log: list = []
+    tls = _Closing(log, "tls", unwrap=ssl.SSLError("closed") if fails == "unwrap" else None)
+    raw = _Closing(log, "raw", [b""], shutdown=OSError(errno.ENOTCONN, "gone") if fails == "shutdown" else None)
+    serve.close_upstream(raw, tls, 1024)
+    assert log[:3] == [("tls", "unwrap"), ("tls", "close"), ("raw", "shutdown", socket.SHUT_WR)]
+    assert log[-1] == ("raw", "close")
+    assert (RESET in log) is (fails == "shutdown"), log
+
+
+class _Ticking(_Closing):
+    """A _Closing on a fake clock: each unwrap and each read moves it on by its own step, and each read takes one byte."""
+
+    def __init__(self, log: list, name: str, clock: list, step: float, **kw) -> None:
+        super().__init__(log, name, **kw)
+        self.clock, self.step = clock, step
+
+    def unwrap(self):
+        self.clock[0] += self.step
+        return super().unwrap()
+
+    def recv_into(self, buf, nbytes: int = 0) -> int:
+        self.log.append((self.name, "recv"))
+        self.clock[0] += self.step
+        buf[:1] = b"\xff"
+        self.into = buf.obj
+        return 1
+
+
+def test_close_upstream_gives_the_alert_and_the_read_one_bound_between_them(serve, monkeypatch):
+    # The time the closing alert takes is gone from the read's, every read
+    # gets only what is left, and the read ends at the bound however the target trickles.
+    clock = [100.0]
+    monkeypatch.setattr(serve, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
+    log: list = []
+    tls = _Ticking(log, "tls", clock, 0.4)
+    raw = _Ticking(log, "raw", clock, 0.25)
+    assert serve.close_upstream(raw, tls, 1024) is False
+    assert tls.timeouts == [pytest.approx(serve.UPSTREAM_CLOSE_SECONDS)]
+    assert raw.timeouts == [pytest.approx(0.6), pytest.approx(0.35), pytest.approx(0.1)], raw.timeouts
+    assert log[-2:] == [RESET, ("raw", "close")]
+
+
+def test_close_upstream_zeroes_what_it_read(serve, monkeypatch):
+    # The buffer the close reads into is zeroed before it returns.
+    zeroed: list = []
+    real = serve.zero
+    monkeypatch.setattr(serve, "zero", lambda buf: (zeroed.append(buf), real(buf)))
+    clock = [100.0]
+    monkeypatch.setattr(serve, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
+    raw = _Ticking([], "raw", clock, 0.3)
+    serve.close_upstream(raw, None, 1024)
+    assert any(buf is raw.into for buf in zeroed) and not any(raw.into), zeroed
+
+
+SITES = ["normal", "refused", "reply_cap", "certificate", "timeout", "error", "halt"]
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_every_end_of_an_upstream_socket_goes_through_the_one_closing_function(start, upstream, serve, monkeypatch,
+                                                                                tmp_path, site):
+    calls: list[dict] = []
+    real = serve.close_upstream
+
+    def record(raw, tls, cap, *bound):
+        calls.append({"open": raw.fileno() != -1, "tls": tls is not None, "cap": cap})
+        try:
+            return real(raw, tls, cap, *bound)
+        finally:
+            calls[-1]["closed"] = raw.fileno() == -1
+
+    monkeypatch.setattr(serve, "close_upstream", record)
+    kw: dict = {}
+    args = argv()
+    if site == "refused":
+        upstream.reply = b"not a reply\r\n\r\n"
+    elif site == "reply_cap":
+        args = argv(max_reply=8)
+    elif site == "certificate":
+        other, _ = _certificate(tmp_path, ("other.example.test",))
+        kw["context"] = ssl.create_default_context(cafile=str(other))
+    elif site == "timeout":
+        # The reply stops short and the target holds the connection, so the read times out after UPSTREAM_SECONDS.
+        monkeypatch.setattr(serve, "UPSTREAM_SECONDS", 0.5)
+        upstream.reply = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab"
+        held = threading.Event()
+        upstream.after = lambda sock: held.wait(5)
+    elif site == "error":
+        upstream.reply = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab"
+
+        def reset(sock: ssl.SSLSocket) -> None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+        upstream.after = reset
+    elif site == "halt":
+        # The clock passes --until once the upstream socket is open, so the check before the request is sent ends the
+        # exchange call_ended.
+        passed = threading.Event()
+        monkeypatch.setattr(serve, "now", lambda: UNTIL + 5.0 if passed.is_set() else UNTIL - 3600.0)
+
+        def dial(address: str, timeout: float) -> socket.socket:
+            sock = socket.create_connection(("127.0.0.1", upstream.port), timeout)
+            passed.set()
+            return sock
+
+        kw["connect"] = dial
+    r = start(args, **kw)
+    status, headers, body = ask(r.port, request())
+    if site == "timeout":
+        held.set()
+    code = {"normal": None, "refused": "upstream", "reply_cap": "upstream", "certificate": "upstream",
+            "timeout": "upstream", "error": "upstream", "halt": "call_ended"}[site]
+    if code is None:
+        assert (status, body) == (200, OK_BODY)
+    else:
+        assert (status, headers.get("x-knight-broker")) == (502 if code == "upstream" else 421, code)
+    # The TLS layer is handed over with the socket wherever it was made; a failed handshake leaves none.
+    # The close reads at most LINGER_MAX bytes and never more than the reply cap.
+    cap = min(serve.LINGER_MAX, 8 if site == "reply_cap" else 1 << 20)
+    assert calls == [{"open": True, "tls": site != "certificate", "cap": cap, "closed": True}], calls

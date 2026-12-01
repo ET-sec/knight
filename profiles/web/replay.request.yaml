@@ -4,13 +4,19 @@
 # Field reference: docs/tools/web.md.
 #
 # Built by Knight from replay/ (replay.py, standard library only, base image
-# by digest, pip, ensurepip and every shell removed). The tool connects only to
-# {resolved_ip}, the address the gate approved, and the egress guard opens
-# that address on the one port the call names. It sends a fixed header list
+# by digest, pip, ensurepip and every shell removed). The
+# call runs through Knight's egress proxy (the proxy map below): the tool
+# dials only the proxy, {proxy.url}, which forwards to {resolved_ip}, the
+# address the gate approved, on the one port the call names. For https the
+# tool opens a tunnel and checks the certificate and the name against
+# {proxy.trust}, which holds the call's own authority and nothing else; it
+# never turns the check off. It sends a fixed header list
 # (Host, User-Agent: knight-replay (authorized security test), Accept,
 # Connection: close), no cookie and no body, follows no redirect, and refuses
 # a path that is not in origin form before any connection. Each send is cut at
-# 20 seconds and keeps at most 1 MiB of the reply.
+# 20 seconds and keeps at most 1 MiB of the reply. The proxy takes at most
+# three exchanges, no request body, a reply of at most 4 MiB and 16 MiB of
+# logged bytes, and the run checks each request it framed is the one built.
 #
 # The call names a finding; the harness looks it up among the candidates the
 # audit chain vouches for (findings.request) and fills the method, the path
@@ -45,8 +51,8 @@ inputs:
   sends: {type: int, min: 1, max: 3, default: 3}
   ordinal: {type: int, min: 1, max: 3, default: 1}
 argv_by_profile:
-  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1"]
-  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1"]
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1", --proxy, "{proxy.url}", --trust, "{proxy.trust}"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1", --proxy, "{proxy.url}", --trust, "{proxy.trust}"]
 forbidden_flags: []
 capabilities: []
 # Three sends of at most 20 seconds each and two one-second gaps fit well inside this.
@@ -59,3 +65,5 @@ evidence: [stdout_jsonl]
 # more. The floor below is used only when a call carries no sends value.
 estimate:
   requests_at_least: {http: 3, https: 3}
+# The egress proxy: one exchange per send, no body on a GET or a HEAD.
+proxy: {mode: terminate, max_exchanges: 3, max_log_bytes: 16777216, max_body: 0, max_reply: 4194304}

@@ -19,7 +19,7 @@ import pytest
 import sealed
 import yaml
 
-from knight import audit, findings, parse, report, run, scope
+from knight import audit, findings, loot, parse, report, run, scope
 from knight.verify import web
 from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, request_of, scan, verdict
 from test_report import (EXAMPLE, HOSTILE, NOTES, at_ledgerline, keys, mcp_scan_through_the_run_loop, refused_call,  # noqa: F401 - fixtures
@@ -695,6 +695,54 @@ def test_knight_ci_refuses_to_read_a_risk_from_a_verified_finding_of_another_lan
     with pytest.raises(ci.CiError) as err:
         ci.highest(doc, ENGAGEMENT, model.head["seq"])
     assert str(err.value) == "knight ci reads a ZAP risk only from findings of lane 'web', and a verified finding is of lane 'no-such-lane'"
+
+
+def test_knight_ci_refuses_an_incomplete_scan_when_a_record_caps_at_read(home, signed, monkeypatch):
+    # knight ci scores the scan, so it refuses one a capped record left incomplete (ci.highest collects with
+    # a capped list and raises CiError naming knight findings) rather than attest a job with a record not judged. Kills a
+    # removal of ci's own capped check.
+    ci = importlib.import_module("knight.ci")
+    verified_csp()
+    model = model_of(signed)
+    doc = sarif().document(model, scope.verify(*signed))
+    assert ci.highest(doc, ENGAGEMENT, model.head["seq"]) == "medium"
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "z1":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    with pytest.raises(ci.CiError) as err:
+        ci.highest(doc, ENGAGEMENT, model.head["seq"])
+    assert "incomplete scan" in str(err.value) and "knight findings" in str(err.value)
+
+
+def test_sarif_verifier_and_metrics_refuse_an_incomplete_scan(home, signed, monkeypatch):
+    # Row 11 M3: SARIF, the verifier and the metrics are scored or attesting readers, so each refuses a scan a capped
+    # record left incomplete (through collect_complete). Pins sarif.py:374, verifier.py:184 and metrics.py:322 against a
+    # collect_complete -> collect revert, which would drop a capped record's findings from a signed or scored artifact.
+    sarif_mod = sarif()
+    verifier = importlib.import_module("knight.verifier")
+    metrics = importlib.import_module("knight.metrics")
+    verified_csp()
+    model = model_of(signed)
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "z1":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    with pytest.raises(sarif_mod.SarifError, match="the scan is incomplete"):
+        sarif_mod.document(model, scope.verify(*signed))
+    with pytest.raises(findings.FindingError, match="the scan is incomplete"):
+        verifier.plan(ENGAGEMENT)
+    # collect_complete raises before the answer key is read, so a placeholder key reaches the refusal.
+    with pytest.raises(metrics.MetricsError, match="the scan is incomplete"):
+        metrics.compute(ENGAGEMENT, None, model.head["seq"])
 
 
 # --- SARIF carries the web findings and one counted result per other lane --------

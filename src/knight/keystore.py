@@ -142,14 +142,19 @@ def _read_private(path: Path) -> bytes:
         os.close(fd)
 
 
-def _create_whole(path: Path, data: bytes) -> None:
-    """Make `path` an owner-only file holding `data`, unless another writer made it first.
+def _create_whole(path: Path, data: bytes, linked: list[bool] | None = None) -> bool:
+    """Make `path` an owner-only file holding `data`, unless another writer made it first. Return True when this call's
+    own link created the file, False when another writer had already made it.
 
     The bytes go to a new file beside it, which is then linked in under the name. A link never replaces a file, so the
     first writer wins, and a reader that finds the name finds every byte: two calls starting at once never read a
-    key encryption key half written."""
+    key encryption key half written. The return value lets a caller clean up only a file its own link made, never one
+    another process sharing the folder made first. The optional `linked` list is set to True the instant os.link wins,
+    before the fsync and the temp cleanup, so a caller learns its own link created the file even when one of those
+    later steps raises."""
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(name)
+    made = False
     try:
         try:
             view = memoryview(data)
@@ -160,11 +165,15 @@ def _create_whole(path: Path, data: bytes) -> None:
             os.close(fd)
         try:
             os.link(tmp, path)
+            made = True
+            if linked is not None:
+                linked[0] = True
         except FileExistsError:
             pass
     finally:
         tmp.unlink(missing_ok=True)
     paths.fsync_dir(path.parent)
+    return made
 
 
 def _hex(doc: dict[str, Any], field: str, length: int, what: str) -> bytes:
@@ -300,6 +309,10 @@ class FileCustody(Custody):
 
     kind = "file"
     can_destroy = True
+    # True only when this instance's own os.link created kek.file (`_kek` with create=True). It means exactly "this
+    # job's link made the file", nothing more: a caller (knight ci) removes the key encryption key only when its own
+    # job made it, never one another process sharing the home made first.
+    made = False
 
     @staticmethod
     def path() -> Path:
@@ -309,7 +322,13 @@ class FileCustody(Custody):
         path = self.path()
         if create and not path.exists():
             paths.private_dir(path.parent)
-            _create_whole(path, secrets.token_bytes(32))
+            linked = [False]
+            try:
+                _create_whole(path, secrets.token_bytes(32), linked)
+            finally:
+                # made is set the moment os.link wins, so a fsync_dir or temp-unlink failure after the link cannot
+                # leave it False with this job's own kek already on disk.
+                self.made = linked[0]
         try:
             kek = _read_private(path)
         except FileNotFoundError as exc:
@@ -545,11 +564,13 @@ def _left(engagement: str) -> list[str]:
 
 
 def _stored(engagement: str) -> Path | str | None:
-    """The first thing the engagement holds that was written under its key, or None when it holds nothing.
+    """The first thing the engagement holds in its store, keys folder aside, or None when it holds nothing. It counts
+    state by its presence, for the branch that keeps leftover key files; _sealed_present reads a seal instead.
 
     Every place: the store outside its keys folder (evidence, runs, osint records and raw replies, loot, plans, tool
-    keys), its reports folder (records.report_dir), and its rows in the queue (queuestore.queue_path), whose call
-    documents are sealed under its payload key. A place that cannot be read refuses, so the key files are kept."""
+    keys), its reports folder (records.report_dir, whose rendered reports need no key), and its rows in the queue
+    (queuestore.queue_path), whose call documents are sealed under its payload key. A place that cannot be read refuses,
+    so the key files are kept."""
     keys = records.keys_dir(engagement)
     pending = [records.engagement_dir(engagement), records.report_dir(engagement)]
     queue = queuestore.queue_path()
@@ -584,20 +605,143 @@ def _stored(engagement: str) -> Path | str | None:
     return None
 
 
+# Bytes read from the head of each file in the store, enough to hold evidence.MAGIC or a tool key's id line (a 16-hex
+# id and its line feed) and records.TOOL_KEY_PREFIX after it.
+_SEAL_PROBE = 64
+
+
+def _is_sealed_tool_key(head: bytes) -> bool:
+    """True when `head` begins a sealed tool key file: a key id line, then records.TOOL_KEY_PREFIX. write_tool_key
+    writes the clear key id, a line feed, then the sealed blob, so the bytes after the first line feed carry the
+    prefix; a plaintext key never does."""
+    _, feed, rest = head.partition(b"\n")
+    return bool(feed) and rest.startswith(records.TOOL_KEY_PREFIX)
+
+
+def _sealed_queue_row(engagement: str) -> str | None:
+    """A description of a queued call row of the engagement whose call document is sealed, or None. A sealed document
+    carries queuestore.SEALED_PREFIX and is sealed under the engagement's payload key, which records.seal_payload
+    derives from the same card root as the evidence key, so a lost card orphans it too. A plaintext row (the upgrade
+    tests' rows) and a row with no document do not count. A queue that cannot be read refuses, so no key is made."""
+    queue = queuestore.queue_path()
+    if not os.path.lexists(queue):
+        return None
+    try:
+        store = queuestore.SqliteQueue(queue)
+        try:
+            rows = store.rows(engagement)
+        finally:
+            store.close()
+    except (queuestore.QueueError, sqlite3.Error, OSError) as exc:
+        raise KeystoreError(f"the queue at {queue} cannot be read for rows of {engagement} ({exc}), so no key is made; "
+                            "stop knightd, then repair the queue or move it aside so a fresh one is made") from exc
+    sealed = sum(1 for row in rows if isinstance(row.payload, bytes) and row.payload.startswith(queuestore.SEALED_PREFIX))
+    if sealed:
+        return f"{sealed} sealed queued call row(s) in {queue}"
+    return None
+
+
+def _sealed_present(engagement: str) -> str | None:
+    """A description of the first thing on disk sealed under a key the engagement's audit chain no longer names, or
+    None. It reads each candidate's seal, never trusting a file merely being on disk. Three kinds are sealed under a
+    key records derives from the engagement's card root, which only its wrapped root opens, and losing that root
+    orphans each: a record (evidence.MAGIC in its header: evidence, run records, osint records, loot, plans, anything
+    sealed the same way), a sealed tool key (records.TOOL_KEY_PREFIX after the key id line in toolkeys/<source>.key)
+    and a sealed queue row (queuestore.SEALED_PREFIX, the call document in queue.db). A stray file in the engagement
+    folder, a rendered report (it is not under the engagement folder and needs no key) and a plaintext queue row are
+    not sealed under that root, so a fresh engagement that holds only those still makes its key."""
+    row = _sealed_queue_row(engagement)
+    if row is not None:
+        return row
+    return _sealed_in_folder(engagement)
+
+
+def _sealed_in_folder(engagement: str) -> str | None:
+    """The first file under the engagement folder sealed under a key its audit chain no longer names (a record or a
+    sealed tool key), or None. _sealed_present checks the queue row first and then calls this; a caller that has
+    already read the queue row (`_leftovers_refusal`) calls this alone, so the queue is read once."""
+    # The folder scan runs only when no key file is left, so the keys folder is absent, or holds only set-aside files,
+    # and needs no skip. Each entry is opened O_NOFOLLOW and read only when it is a regular file, so a symlink in place
+    # of a file it lists is refused unread and a named pipe or device never blocks the open. O_NOFOLLOW guards only that last
+    # component: a parent folder swapped for a link between its listing and the open, or an engagement folder that is
+    # itself a link, is not caught here, and only the home's owner, who already holds the store, could place one.
+    pending = [records.engagement_dir(engagement)]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as found:
+                for item in found:
+                    path = Path(item.path)
+                    if item.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                        continue
+                    try:
+                        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+                        try:
+                            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                                raise KeystoreError(f"the store of {engagement} cannot be read at {path} (not a regular file), so no key is made")
+                            head = os.read(fd, _SEAL_PROBE)
+                        finally:
+                            os.close(fd)
+                    except FileNotFoundError:
+                        continue  # a file that vanished between the listing and the open is skipped, as a vanished folder is
+                    except OSError as exc:
+                        raise KeystoreError(f"the store of {engagement} cannot be read at {path} ({exc}), so no key is made") from exc
+                    if head[:len(evidence.MAGIC)] == evidence.MAGIC:
+                        return f"a sealed record at {path}"
+                    if path.parent.name == records.TOOLKEYS and _is_sealed_tool_key(head):
+                        return f"a sealed tool key at {path}"
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise KeystoreError(f"the store of {engagement} cannot be read at {folder} ({exc}), so no key is made") from exc
+    return None
+
+
+def sealed_store_present(engagement: str) -> bool:
+    """True when something sealed under the engagement's old evidence key is on disk (a record, a sealed tool key, or a
+    sealed queue row), read by its seal and never by a file merely being there. A caller refused at `ensure` while the
+    chain is gone (osint.py) skips writing its refusal only then, so a fresh chain is not created at the path a chain
+    backup must be restored to. A store that cannot be read is not treated as sealed state here:
+    the caller refuses it and makes no key regardless, and a later create still refuses, so nothing fails open."""
+    try:
+        return _sealed_present(engagement) is not None
+    except KeystoreError:
+        return False
+
+
 def _leftovers_refusal(engagement: str, entries: list[dict[str, Any]], chain: tuple[int, int, int] | None) -> str | None:
-    """Why key files on disk with no `evidence_key` entry are kept and no key is made; None when there are none, or
-    when they are what a creation cut short leaves.
+    """Why no new evidence key is made while state the engagement's old key sealed is on disk; None when there is none,
+    or when leftover key files are what a creation cut short leaves.
 
     A creation writes its files under the chain's lock, and the lock comes with the chain file, so a creation cut short
     leaves an empty chain file: zero bytes, whatever a read of it gives. Only then, and only while the store holds
-    nothing sealed, are the files set aside."""
-    left = _left(engagement)
-    if not left:
-        return None
-    folder = records.keys_dir(engagement)
-    found = " and ".join(str(folder / name) for name in left)
+    nothing sealed, are leftover key files set aside and a key made. Key files left beside any sealed state, or a sealed
+    store with no key files at all (both lost, or the files set aside under dated names), are kept and refused: a new
+    key would orphan what the old one sealed. `_refusal` already refuses while the chain still names a key."""
     abandon = (f"or, to abandon the engagement on purpose, run knight halt {engagement} --reason <why>, then knight "
                f"engagement close {engagement}, and go on under a new engagement id")
+    left = _left(engagement)
+    if not left:
+        # No key file is left. A new key over a store sealed under the old evidence key would orphan it, so refuse when
+        # something sealed under that key is on disk, checked by its seal, never by a file merely being there. A fresh
+        # engagement, a creation cut short, or one holding only unsealed leftovers still makes its key.
+        row = _sealed_queue_row(engagement)
+        sealed = row if row is not None else _sealed_in_folder(engagement)
+        if sealed is None:
+            return None
+        # The move-it-out clause fits a sealed record or tool key, each its own file under the engagement folder; it does
+        # not fit a sealed queue row, whose file is queue.db, the queue shared by every engagement, which must not be
+        # moved out. The queue row is read once above and reused for both the description and the clause,
+        # so the two can never disagree in a narrow window where a sealed row finishes between two reads.
+        move_out = ("" if row is not None else
+                    ", or, if that file is not this engagement's sealed data, move it out of the folder")
+        return (f"the store of {engagement} holds {sealed}, sealed under a key its audit chain no longer "
+                "names (it was removed, lost, or cut short), and only that key opens it. Knight made no key, because a "
+                "new one would orphan what is sealed. Restore from a backup the chain that names the key and the key "
+                f"files in {records.keys_dir(engagement)} it is kept under{move_out}, {abandon}")
+    folder = records.keys_dir(engagement)
+    found = " and ".join(str(folder / name) for name in left)
     if chain is None:
         return (f"engagement {engagement} has no audit chain at {audit.chain_path(engagement)}, yet {found} are there: "
                 "its chain was removed or lost, or a power loss took a new chain's name, and whatever was sealed under "

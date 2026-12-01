@@ -319,7 +319,7 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER)
         raise MetricsError("the metrics are read at one audit chain entry, named by its whole sequence number")
     try:
         head, entries = records.counted(engagement, at)
-        found = findings.collect(engagement, at, reopen=renderer not in report.DROPS_FINAL)
+        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc

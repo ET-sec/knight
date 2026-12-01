@@ -252,6 +252,7 @@ class Lab:
     prof: profile.Profile
     image: str
     guard_image: str
+    holder_image: str
     broker_image: str
     address: str
 
@@ -434,6 +435,9 @@ def brokered(
         allowed=destination,
         port=PORT,
         guard_image=where.guard_image,
+        # A brokered call carries a call_id and attempt, so it is a holder-path call: _holder_start refuses a spec that
+        # names no holder image, so the hand-built spec must bind the real one as run._execute does, or no tool runs.
+        holder_image=where.holder_image,
         call_id=secrets.token_hex(16),
         attempt=1,
         deadline=deadline,
@@ -493,6 +497,7 @@ def where() -> Lab:
         prof=prof,
         image=box.image(prof, eng),
         guard_image=box.guard_image(eng),
+        holder_image=box.holder_image(eng),
         broker_image=images.ensure(
             binding.BROKER_FOLDER, daemon=box.daemon, engagement=eng
         ),

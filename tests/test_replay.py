@@ -11,6 +11,7 @@ import base64
 import copy
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import socketserver
 import ssl
@@ -27,6 +28,8 @@ import yaml
 from opabin import needs_opa
 
 import sealed
+import test_egress_proxy as egress_proxy
+from test_egress_proxy import serve, start  # noqa: F401 - fixtures
 from knight import findings, profile, records
 from knight.verify import web
 from knight import run as loop  # run() below starts the tool as a process
@@ -274,8 +277,11 @@ class TlsTarget:
         key = ec.generate_private_key(ec.SECP256R1())
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "juice-shop.lab.test")])
         now = dt.datetime.now(dt.UTC)
+        names = x509.SubjectAlternativeName([x509.DNSName("juice-shop.lab.test"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
         cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1)).sign(key, hashes.SHA256()))
+                .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1))
+                .add_extension(names, critical=False).sign(key, hashes.SHA256()))
+        self.cafile = folder / "cert.pem"
         cert_path, key_path = folder / "cert.pem", folder / "key.pem"
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -311,23 +317,107 @@ class TlsTarget:
 
 
 @pytest.mark.parametrize("named", [True, False])
-def test_https_sends_the_host_name_as_sni_and_reads_a_self_signed_reply(tmp_path, capsys, named):
+def test_https_sends_the_host_name_as_sni_and_verifies_the_certificate_against_the_trust(tmp_path, capsys, named):
+    # https takes --trust and checks the certificate and the name against it. Before, the
+    # tool read a reply under any certificate at all.
     r = replay_module()
     t = TlsTarget(tmp_path, b"HTTP/1.1 200 OK\r\nServer: lab\r\nContent-Length: 2\r\n\r\nok")
+    other = tmp_path / "other"
+    other.mkdir()
+    o = TlsTarget(other, b"")
+    o.close()
     try:
         host = f"juice-shop.lab.test:{t.port}" if named else f"127.0.0.1:{t.port}"
         argv = args(t.port, "/ftp", host=host, sends=1)
         argv[argv.index("--scheme") + 1] = "https"
-        assert r.main(argv) == 0
+        assert r.main([*argv, "--trust", str(t.cafile)]) == 0
+        # Another certificate in the bundle: the handshake fails and nothing is written.
+        assert r.main([*argv, "--trust", str(o.cafile)]) == 0
     finally:
         t.close()
-    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
-    # The certificate is one no authority signed, and the tool reads the reply anyway.
+    line, refused = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
     assert "error" not in line and line["status"] == 200 and base64.b64decode(line["body_b64"]) == b"ok"
     want, sha256 = findings.request_bytes("GET", "/ftp", host)
     assert t.requests == [want] and line["request_sha256"] == sha256
+    assert refused["status"] is None and refused["request_sha256"] is None and "CERTIFICATE_VERIFY_FAILED" in refused["error"]
     # SNI is the Host header's name without its port, and an address in the Host header sends none.
-    assert t.sni == (["juice-shop.lab.test"] if named else [None])
+    assert t.sni == (["juice-shop.lab.test"] if named else [None]) * 2
+
+
+def test_https_with_no_trust_is_refused_before_any_connection():
+    argv = args(443, "/", sends=1, host="juice-shop.lab.test")
+    argv[argv.index("--scheme") + 1] = "https"
+    proc = run(argv)
+    assert proc.returncode == 2 and b"--trust" in proc.stderr and proc.stdout == b""
+
+
+PROXIED = "juice-shop.lab.test"
+
+
+def proxied_args(scheme: str, proxy_port: int, trust: Path) -> list[str]:
+    """One send of GET /ftp to the call's target through the proxy on `proxy_port`, as the profile asks for it."""
+    port = 443 if scheme == "https" else 80
+    return ["--address", egress_proxy.ADDRESS, "--host-header", PROXIED, "--target", PROXIED, "--scheme", scheme,
+            "--port", str(port), "--method", "GET", "--path", "/ftp", "--sends", "1", "--gap", "0",
+            "--proxy", f"http://127.0.0.1:{proxy_port}", "--trust", str(trust)]
+
+
+@pytest.mark.usefixtures("threads_end_with_their_test")
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_replay_through_the_proxy_verifies_the_bundle_and_refuses_cert_none(start, tmp_path, scheme):
+    # The tool dials Knight's egress proxy (egress/serve.py, run here as its own tests run it)
+    # and nothing else, opens https with `CONNECT` and verifies the proxy's leaf against the call's trust file, and sends
+    # plain http in absolute form. The hash it prints is of the request the proxy forwards, which is the one the
+    # harness built. Failed before: replay.py took no --proxy or --trust and turned the certificate check off.
+    from datetime import UTC, datetime, timedelta
+
+    from knight import egress
+
+    port = 443 if scheme == "https" else 80
+    proxy = start(egress_proxy.argv(host=PROXIED, port=port), tls=scheme == "https", name=PROXIED)
+    trust = tmp_path / "trust.pem"
+    trust.write_bytes(proxy.authority)
+    proc = run(proxied_args(scheme, proxy.port, trust))
+    assert proc.returncode == 0, proc.stderr
+    (line,) = [json.loads(x) for x in proc.stdout.splitlines()]
+    assert "error" not in line and line["status"] == 200, line
+    want, sha256 = findings.request_bytes("GET", "/ftp", PROXIED)
+    assert line["request_sha256"] == sha256
+    assert proxy.upstream.requests == [want] and proxy.out.of(b"Q") == want
+    assert proxy.dialled == [(egress_proxy.ADDRESS, port)]
+    if scheme == "https":
+        # Another call's authority in the bundle: the handshake with the proxy fails and no request is written.
+        stranger = egress.issue(egress_proxy.ENGAGEMENT, "f" * 32, PROXIED, datetime.now(UTC) + timedelta(minutes=5))
+        stranger.leaf.zero()
+        other = tmp_path / "other.pem"
+        other.write_bytes(stranger.authority.certificate)
+        proc = run(proxied_args(scheme, proxy.port, other))
+        (refused,) = [json.loads(x) for x in proc.stdout.splitlines()]
+        assert refused["status"] is None and refused["request_sha256"] is None, refused
+        assert "CERTIFICATE_VERIFY_FAILED" in refused["error"]
+        assert proxy.upstream.requests == [want]
+    # No path of the tool turns the check off.
+    text = SCRIPT.read_text()
+    assert "CERT_NONE" not in text and "check_hostname = False" not in text and "_create_unverified_context" not in text
+
+
+def test_the_replay_profile_opts_in_to_the_proxy_and_hands_the_tool_its_url_and_trust():
+    # 1b.6: three sends, no body, a reply up to 4 MiB and a log up to 16 MiB, each inside egress/serve.py's bounds.
+    prof = profile.load("web", "replay", catalog_profile="request")
+    assert prof.proxy == {"mode": "terminate", "max_exchanges": 3, "max_log_bytes": 16 << 20, "max_body": 0, "max_reply": 4 << 20}
+    assert prof.proxy["max_exchanges"] == prof.data["inputs"]["sends"]["max"]
+    for scheme in ("http", "https"):
+        argv = prof.argv({"finding": FINDING, "scheme": scheme, "port": 443}, {"target": "juice-shop.lab.test"})
+        assert argv[argv.index("--proxy") + 1] == "{proxy.url}" and argv[argv.index("--trust") + 1] == "{proxy.trust}"
+
+
+@pytest.mark.parametrize("bad", ["http://10.0.0.1:9488", "https://127.0.0.1:9488", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                                 "http://127.0.0.1", "http://localhost:9488", "http://127.0.0.1:9488/"])
+def test_the_proxy_flag_names_a_loopback_port_and_nothing_else(bad, tmp_path):
+    argv = proxied_args("http", 9488, tmp_path / "trust.pem")
+    argv[argv.index("--proxy") + 1] = bad
+    proc = run(argv)
+    assert proc.returncode == 2 and b"--proxy" in proc.stderr and proc.stdout == b""
 
 
 def test_a_send_that_cannot_connect_reports_its_error_and_the_next_send_still_runs(capsys):
@@ -395,9 +485,20 @@ def test_the_default_argv_still_sends_the_three_the_judge_needs():
     assert argv[argv.index("--sends") + 1] == str(web.SENDS)
 
 
+def unproxied(data: dict) -> dict:
+    """The replay profile's data with no proxy map and no proxy flags, as it was before 1b.6."""
+    data.pop("proxy")
+    for name, argv in data["argv_by_profile"].items():
+        at = argv.index("--proxy")
+        assert argv[at:at + 4] == ["--proxy", "{proxy.url}", "--trust", "{proxy.trust}"]
+        data["argv_by_profile"][name] = argv[:at] + argv[at + 4:]
+    return data
+
+
 @pytest.mark.parametrize(("change", "message"), [
     (lambda d: d["inputs"].update(other={"type": "finding"}), "at most one finding input"),
-    (lambda d: d.pop("egress_port"), "at most one finding input"),
+    # A proxied profile names its one port under egress_port for the proxy's sake first, so the proxy map goes too.
+    (lambda d: unproxied(d).pop("egress_port"), "at most one finding input"),
     (lambda d: d["inputs"]["finding"].update(default="F-12"), "default that is not a finding id"),
     (lambda d: d["inputs"].pop("finding"), "replay slots are filled only from a finding input"),
 ])
@@ -473,3 +574,37 @@ def test_a_send_whose_request_hash_differs_from_the_built_one_is_named():
     assert loop.replayed_otherwise(sends, "aa") == [3]
     # A send that wrote no whole request is not compared, and nothing is while the harness built no request.
     assert loop.replayed_otherwise(sends, None) == []
+
+
+def test_a_reply_that_carries_the_egress_proxys_refusal_header_is_a_send_error(target):
+    # The egress proxy answers a refusal it makes itself (a reply over the cap, or the target closing) with a 421 or 502
+    # that carries X-Knight-Egress. On the http path that reply comes back as a normal reply; under the proxy option the
+    # tool records it as a send error with no status, never as the target's, so a header_absent rule cannot reproduce on
+    # Knight's own answer (the replay side).
+    refused = b"HTTP/1.1 421 Misdirected Request\r\nX-Knight-Egress: reply_cap\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    t = target({"http://juice-shop.lab.test:3000/ftp": refused})
+    argv = ["--address", "127.0.0.1", "--host-header", "juice-shop.lab.test:3000", "--target", "juice-shop.lab.test",
+            "--scheme", "http", "--port", "3000", "--method", "GET", "--path", "/ftp", "--sends", "1", "--gap", "0",
+            "--proxy", f"http://127.0.0.1:{t.port}"]
+    proc = run(argv)
+    assert proc.returncode == 0, proc.stderr
+    (line,) = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert line["status"] is None and line.get("error"), line
+    assert "egress proxy refused" in line["error"] and "reply_cap" in line["error"], line
+    assert line["body_b64"] == "" and line["body_truncated"] is False
+
+
+def test_a_target_reply_that_merely_carries_the_egress_header_is_kept_as_the_reply(target):
+    # A target can send a 200 that carries X-Knight-Egress, which the proxy relays. It is the target's
+    # own reply, not the proxy's refusal (a 421 or 502 with no body), so the tool keeps it as the reply with its status
+    # and body, never mislabelled a send error. The parent reads the proxy's framed replies for the verdict regardless.
+    reply = b"HTTP/1.1 200 OK\r\nX-Knight-Egress: upstream\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    t = target({"http://juice-shop.lab.test:3000/ftp": reply})
+    argv = ["--address", "127.0.0.1", "--host-header", "juice-shop.lab.test:3000", "--target", "juice-shop.lab.test",
+            "--scheme", "http", "--port", "3000", "--method", "GET", "--path", "/ftp", "--sends", "1", "--gap", "0",
+            "--proxy", f"http://127.0.0.1:{t.port}"]
+    proc = run(argv)
+    assert proc.returncode == 0, proc.stderr
+    (line,) = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert line["status"] == 200 and line.get("error") is None, line
+    assert base64.b64decode(line["body_b64"]) == b"ok", line

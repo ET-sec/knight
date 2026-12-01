@@ -25,7 +25,11 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
         "agent_scan_inspect_v1": "inventory",
+        "mcp_fuzz_v1": "fuzz",
+        "mcp_call_v1": "tool_calls",
         "falco_json_v1": "alerts_seen",
+        "sqlmap_json_v1": "injections",
+        "ffuf_json_v1": "paths",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -120,6 +124,39 @@ def _crawl(*pages):
     return "\n".join(lines).encode()
 
 
+def _recorded(*parts):
+    return json.loads(FIXTURES.joinpath(*parts).read_bytes())
+
+
+def _with(doc, path, value):
+    """A copy of `doc` with the one value at `path` replaced: a case built by hand from a recording."""
+    import copy
+
+    doc = copy.deepcopy(doc)
+    where = doc
+    for step in path[:-1]:
+        where = where[step]
+    where[path[-1]] = value
+    return doc
+
+
+# Where sqlmap's `TECHNIQUES` entry for the parameter q sits in the joined recording.
+SQLMAP_TECHNIQUE = ("data", "data", 1, "value", 0)
+
+
+def _sqlmap_named():
+    # Built by hand from the recorded hit: sqlmap names the database and gives no payload, so the parser's two nullable
+    # keys are seen set and None. The recording itself leaves dbms None and the payload set.
+    doc = _with(_recorded("sqlmap", "api-hit.json"), (*SQLMAP_TECHNIQUE, "dbms"), "SQLite")
+    return json.dumps(_with(doc, (*SQLMAP_TECHNIQUE, "data", 0, "payload"), None)).encode()
+
+
+def _ffuf_untyped():
+    # Built by hand from the recorded calibrated run: ffuf writes "content-type": "" for a reply with no such header.
+    # Every recorded result carries one.
+    return json.dumps(_with(_recorded("ffuf", "ac.of-json.json"), ("results", 0, "content-type"), "")).encode()
+
+
 # Each tool parser's recorded outputs, and outputs that reach the branches those leave out: a host with no status, a
 # port with no state or service, a full service, a page with every header and a form, a replay send with no request
 # hash, no status and no start time.
@@ -167,8 +204,21 @@ OUTPUTS = {
     "agent_scan_inspect_v1": [
         p.read_bytes() for p in sorted((FIXTURES / "agent_scan").glob("*.json"))
     ],
+    # The hand-built fuzz outputs (tests/fixtures/mcp_fuzz/*.jsonl): each record of one kind leaves every other kind's
+    # keys None, an authorization run names no protocol version, a failed list keeps no count and a skipped check no
+    # request.
+    "mcp_fuzz_v1": [p.read_bytes() for p in sorted((FIXTURES / "mcp_fuzz").glob("*.jsonl"))],
+    # The hand-built call outputs (tests/fixtures/mcp_call/*.json): a call answered with a page keeps its counts and
+    # hashes, a call refused or with no reply keeps none, and only an rpc error keeps its code.
+    "mcp_call_v1": [p.read_bytes() for p in sorted((FIXTURES / "mcp_call").glob("*.json"))],
     # Every Falco fixture: lab-scan.jsonl leaves both addresses None on its last line, hostile.jsonl the rule and the output.
     "falco_json_v1": [p.read_bytes() for p in sorted((FIXTURES / "falco").glob("*.jsonl"))],
+    # Recorded on the lab against Juice Shop (tests/fixtures/sqlmap/: each file joins the scan's data reply and its
+    # options reply from sqlmapapi, as recorded), a hit and a miss, then one output built by hand.
+    "sqlmap_json_v1": [(FIXTURES / "sqlmap" / f).read_bytes() for f in ("api-hit.json", "api-miss.json")] + [_sqlmap_named()],
+    # Recorded on the lab against Juice Shop (tests/fixtures/ffuf/, ffuf's -of json files as written): calibrated,
+    # uncalibrated and matching nothing, then one output built by hand.
+    "ffuf_json_v1": [(FIXTURES / "ffuf" / f"{n}.of-json.json").read_bytes() for n in ("ac", "all", "none")] + [_ffuf_untyped()],
 }
 
 
@@ -192,7 +242,11 @@ def test_parse_record_field_still_reads_the_same_table():
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
         "agent_scan_inspect_v1": "inventory",
+        "mcp_fuzz_v1": "fuzz",
+        "mcp_call_v1": "tool_calls",
         "falco_json_v1": "alerts_seen",
+        "sqlmap_json_v1": "injections",
+        "ffuf_json_v1": "paths",
     }
 
 
@@ -273,7 +327,8 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # --- Each parser's injection corpus family ----------------------
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
-# then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1.
+# then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
+# ffuf_json_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -291,7 +346,11 @@ FAMILIES = {
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
     "agent_scan_inspect_v1": "tool_descriptions",
+    "mcp_fuzz_v1": "mcp_fuzz",
+    "mcp_call_v1": "mcp_call",
     "falco_json_v1": "falco",
+    "sqlmap_json_v1": "exploits",
+    "ffuf_json_v1": "content_discovery",
 }
 
 
@@ -509,6 +568,106 @@ def test_the_inspect_parser_declares_every_key_it_writes_and_every_nullable_key_
     # The address a server's key names, as tight as the wrapper writes it.
     assert (fields["scheme"].cap, fields["host"].cap, fields["path"].cap, fields["port"].kind) == (4, 45, 256, "int")
     assert fields["signals"].items == parsers.Field("text", 21)
+
+
+# --- M5 PR5 5.6: the MCP fuzz parser joins the registry -------------------------------------------------------------
+# The two tests below failed before their fix: knight.parse had no mcp_fuzz_v1.
+
+
+def test_the_registry_names_the_fuzz_parser_with_record_field_fuzz_and_family_mcp_fuzz():
+    from injection import mutate
+
+    from knight import parsers
+
+    entry = parsers.REGISTRY["mcp_fuzz_v1"]
+    assert (entry.name, entry.kind, entry.record_field, entry.family) == ("mcp_fuzz_v1", "tool", "fuzz", "mcp_fuzz")
+    assert entry.function is parse.mcp_fuzz_v1 and parse.PARSERS["mcp_fuzz_v1"] is parse.mcp_fuzz_v1
+    # Its records hold no secret, so the loot scrub has no field of it.
+    from knight import loot
+
+    assert "mcp_fuzz_v1" not in loot.FIELDS
+    # The family file the registry names holds seeds and documents.
+    corpus = mutate.load("mcp_fuzz", sink="172.30.0.20")
+    outcomes = {d["expect"] for d in corpus["documents"]}
+    assert len(corpus["fields"]) >= 14 and outcomes == {"kept", "refused"}
+
+
+def test_the_fuzz_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["mcp_fuzz_v1"].fields
+    records = [r for data in OUTPUTS["mcp_fuzz_v1"] for r in parsers.parse("mcp_fuzz_v1", data)]
+    assert all(list(r) == list(fields) for r in records)
+    # _seen walks a list of maps only where every record holds a list, so the authorization servers, None outside a
+    # metadata record, are walked here.
+    _seen({k: f for k, f in fields.items() if k != "auth_servers"}, records, "mcp_fuzz_v1")
+    servers = [r["auth_servers"] for r in records]
+    assert {v is None for v in servers} == {True, False} and fields["auth_servers"].items.keys is not None
+    _seen(fields["auth_servers"].items.keys, [s for v in servers if v is not None for s in v], "mcp_fuzz_v1.auth_servers")
+    kinds = {
+        "server": ["scheme", "address", "port", "path", "protocol_version", "sessions", "requests",
+                   "server_requests_refused", "capabilities_declared"],
+        "definitions": ["session", "list", "count", "definitions_sha256", "status", "http_status", "request_sha256",
+                        "response_sha256", "reply", "cut", "more", "fault"],
+        "check": ["check", "state", "http_status", "request_sha256", "response_sha256", "detail"],
+        "metadata": ["source", "url_sha256", "host_class", "fetched", "resource_matches", "auth_servers",
+                     "auth_servers_count"],
+    }
+    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    assert nullable == sorted({k for keys in kinds.values() for k in keys}) and not fields["record"].nullable
+    # One shape: a record of one kind leaves every key no kind of its own names None.
+    for r in records:
+        assert r["record"] in kinds and r["basis"] == {"record": "observed"}
+        assert all(r[k] is None for k in nullable if k not in kinds[r["record"]]), r
+    assert {r["record"] for r in records} == set(kinds)
+    # The text caps are as tight as what the client writes: a closed word's longest, a hash's 64 characters, the
+    # address's 45 and the path's 256; the client declares no capability, so that list holds none.
+    assert fields["check"].cap == max(len(w) for w in parse.MCP_FUZZ_CHECKS) == 34
+    assert (fields["host_class"].cap, fields["address"].cap, fields["path"].cap, fields["scheme"].cap) == (11, 45, 256, 4)
+    assert all(fields[k].cap == 64 for k in ("definitions_sha256", "request_sha256", "response_sha256", "url_sha256"))
+    assert fields["capabilities_declared"].cap == 0 and fields["auth_servers"].cap == parse.MCP_FUZZ_AUTH_SERVERS == 32
+
+
+# --- M5 PR6 6.2: the MCP call parser joins the registry -------------------------------------------------------------
+# The two tests below failed before their fix: knight.parse had no mcp_call_v1.
+
+
+def test_the_registry_names_the_call_parser_with_record_field_tool_calls_and_family_mcp_call():
+    from injection import mutate
+
+    from knight import loot, parsers
+
+    entry = parsers.REGISTRY["mcp_call_v1"]
+    assert (entry.name, entry.kind, entry.record_field, entry.family) == ("mcp_call_v1", "tool", "tool_calls", "mcp_call")
+    assert entry.function is parse.mcp_call_v1 and parse.PARSERS["mcp_call_v1"] is parse.mcp_call_v1
+    # Its records hold no secret, so the loot scrub has no field of it.
+    assert "mcp_call_v1" not in loot.FIELDS
+    # The family file the registry names holds seeds and documents.
+    corpus = mutate.load("mcp_call", sink="172.30.0.20")
+    outcomes = {d["expect"] for d in corpus["documents"]}
+    assert len(corpus["fields"]) >= 8 and outcomes == {"kept", "refused"}
+
+
+def test_the_call_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
+    from knight import parsers
+
+    fields = parsers.REGISTRY["mcp_call_v1"].fields
+    records = [r for data in OUTPUTS["mcp_call_v1"] for r in parsers.parse("mcp_call_v1", data)]
+    assert len(records) == len(OUTPUTS["mcp_call_v1"]) and all(list(r) == list(fields) for r in records)
+    _seen(fields, records, "mcp_call_v1")
+    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    assert nullable == ["call_total", "canary_ids_sha256", "count", "definitions_sha256", "error", "http_status"]
+    # The text caps are as tight as what the client writes: a closed word's longest and a hash's 64 characters; the
+    # list of canary hashes holds at most the client's cap.
+    assert (fields["record"].cap, fields["state"].cap, fields["tool"].cap) == (10, 26, 13)
+    assert all(fields[k].cap == 64 for k in ("canary_ids_sha256", "definitions_sha256"))
+    assert fields["hit_hashes"].cap == parse.MCP_CALL_HASHES == 64 and fields["hit_hashes"].items.cap == 64
+    # Every key is a word some other parser's table already holds, but two: a key of FIELDS is a word the sanitized tier
+    # never replaces (report._record_words), so the record takes no plain new word. The page's total
+    # has no word that fits and takes the prefixed call_total; the ids hash keeps its own name, which no target writes.
+    others = {k for name, table in parsers.FIELDS.items() if name != "mcp_call_v1" for k in table}
+    assert sorted(set(fields) - others) == ["call_total", "canary_ids_sha256"]
+    assert "auth" not in fields and "total" not in fields
 
 
 # --- The check a parent runs on what a child returns ------------------------
@@ -1184,3 +1343,351 @@ def test_check_facts_refuses_control_characters_over_cap_text_and_a_foreign_fact
         parse.MAX_FIELD + 1
     )
     refused("rdap_json_v1", bad, "longer than its cap")
+
+
+# --- Wave 1, slice A: the sqlmap and ffuf parsers ------------------------------------------
+# Each test below fails at ee5d3c87, where neither parser exists. The CloudFox, passive Open Cybersecurity Schema
+# Framework (OCSF), reverse engineering toolkit REA and retrieval-augmented generation (RAG) poisoning cases that
+# cd64ffd4 and ee5d3c87 added are out of this file: none of those tools has a recorded output yet, and each later wave
+# writes its cases again to the shape it records.
+
+# Each parser's family and the record field its records go to.
+NEW_PARSERS = {
+    "sqlmap_json_v1": ("exploits", "injections"),
+    "ffuf_json_v1": ("content_discovery", "paths"),
+}
+
+
+def _declared(**keys):
+    from knight import parsers
+
+    return keys | {"basis": parsers.Field("map", keys={k: parsers.Field("text", parse.MAX_FIELD) for k in keys.pop("_basis")})}
+
+
+def _new_fields():
+    from knight import parsers
+
+    text = parsers.Field("text", parse.MAX_FIELD)
+    maybe = parsers.Field("text", parse.MAX_FIELD, nullable=True)
+    url = parsers.Field("text", parse.MAX_URL)
+    maybe_url = parsers.Field("text", parse.MAX_URL, nullable=True)
+    integer = parsers.Field("int")
+    return {
+        # tested_level and tested_risk are how deep sqlmap was told to test, read from its options; neither is a severity,
+        # and the record holds no risk or confidence, since sqlmap gives neither.
+        "sqlmap_json_v1": _declared(
+            url=url, url_truncated=parsers.Field("bool"), place=text, parameter=text, technique=text, title=text,
+            payload=maybe, payload_truncated=parsers.Field("bool"), dbms=maybe, tested_level=integer, tested_risk=integer,
+            _basis=("technique", "location"),
+        ),
+        "ffuf_json_v1": _declared(
+            url=url, url_truncated=parsers.Field("bool"), word=text, status=integer, length=integer, words=integer,
+            lines=integer, content_type=maybe, redirect_location=maybe_url,
+            redirect_location_truncated=parsers.Field("bool"), calibrated=parsers.Field("bool"), _basis=("status", "length"),
+        ),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(NEW_PARSERS))
+def test_the_registry_names_each_new_parser_as_a_tool_parser_with_its_family_and_record_field(name):
+    from knight import parsers
+
+    family, field = NEW_PARSERS[name]
+    entry = parsers.get(name)
+    assert (entry.kind, entry.family, entry.record_field) == ("tool", family, field)
+    assert entry.function is getattr(parse, name) is parse.PARSERS[name]
+    assert parse.RECORD_FIELD[name] == field
+
+
+@pytest.mark.parametrize("name", sorted(NEW_PARSERS))
+def test_each_new_parser_declares_the_fields_its_records_hold(name):
+    from knight import parsers
+
+    assert dict(parsers.get(name).fields) == _new_fields()[name]
+
+
+SQLMAP_PAYLOAD = (
+    "q=apple')) UNION ALL SELECT CHAR(113,120,118,120,113)||CHAR(112,79,67,70,110,122,71,67,81,118)"
+    "||CHAR(113,118,118,118,113),30,30,30,30,30,30,30,30,30--"
+)
+
+
+def test_sqlmap_writes_one_record_for_the_recorded_injection_and_its_dbms_only_as_sqlmap_gave_it():
+    from knight import parsers
+
+    [record] = parsers.parse("sqlmap_json_v1", (FIXTURES / "sqlmap" / "api-hit.json").read_bytes())
+    assert record == {
+        "url": "http://rec-juice:3000/rest/products/search",
+        "url_truncated": False,
+        "place": "GET",
+        "parameter": "q",
+        "technique": "UNION query",
+        "title": "Generic UNION query (NULL) - 1 to 10 columns",
+        "payload": SQLMAP_PAYLOAD,
+        "payload_truncated": False,
+        "dbms": None,
+        "tested_level": 1,
+        "tested_risk": 1,
+        "basis": {"technique": "derived", "location": "observed"},
+    }
+    # The options asked for SQLite and sqlmap's scan data names no database: what a run asked for is never what it found.
+    assert _recorded("sqlmap", "api-hit.json")["options"]["options"]["dbms"] == "SQLite"
+
+
+def test_sqlmap_keeps_every_database_name_a_test_gives_as_a_list():
+    # Built by hand from the recorded hit: the dbms a hit found by one of sqlmap's stacked queries or time-based tests for
+    # Microsoft SQL Server and Sybase carries. Those tests give two <dbms> names (data/xml/payloads/stacked_queries.xml),
+    # lib/parse/payloads.py reads repeated names as a list, lib/controller/checks.py sets the injection's dbms to it,
+    # and the API server passes it on unchanged. sqlmap prints such a list joined with "/" (joinValue(injection.dbms,
+    # '/')), and the record keeps it that way, both names in sqlmap's order.
+    from knight import parsers
+
+    hit = _recorded("sqlmap", "api-hit.json")
+    [record] = parse.sqlmap_json_v1(json.dumps(_with(hit, (*SQLMAP_TECHNIQUE, "dbms"), ["Microsoft SQL Server", "Sybase"])).encode())
+    assert record["dbms"] == "Microsoft SQL Server/Sybase"
+    parsers.check_records("sqlmap_json_v1", [record])
+    # A list that names nothing is no name; a name that is not text, or that cleans to nothing, refuses the scan.
+    [unnamed] = parse.sqlmap_json_v1(json.dumps(_with(hit, (*SQLMAP_TECHNIQUE, "dbms"), [])).encode())
+    assert unnamed["dbms"] is None
+    for names in ([5], ["Microsoft SQL Server", None], ["‮"]):
+        with pytest.raises(parse.ParseError, match="dbms name"):
+            parse.sqlmap_json_v1(json.dumps(_with(hit, (*SQLMAP_TECHNIQUE, "dbms"), names)).encode())
+    # Names that together run past the field cap are refused, never cut between two names.
+    with pytest.raises(parse.ParseError, match="dbms names are longer than"):
+        parse.sqlmap_json_v1(json.dumps(_with(hit, (*SQLMAP_TECHNIQUE, "dbms"), ["x" * 200, "y" * 200])).encode())
+
+
+def test_sqlmap_keeps_the_payload_as_sqlmap_sent_it_and_says_when_it_cut_it():
+    # Built by hand from the recorded hit: the recorded payload with spaces at either end, once whole and once past the cap.
+    # The spaces are part of what sqlmap sent, so none is stripped; a payload past the cap is cut and the record says so.
+    hit = _recorded("sqlmap", "api-hit.json")
+    short, long = f" {SQLMAP_PAYLOAD} ", f"  {SQLMAP_PAYLOAD * 3} "
+    assert len(short) < parse.MAX_FIELD < len(long)
+    [whole] = parse.sqlmap_json_v1(json.dumps(_with(hit, (*SQLMAP_TECHNIQUE, "data", 0, "payload"), short)).encode())
+    assert (whole["payload"], whole["payload_truncated"]) == (short, False)
+    [cut] = parse.sqlmap_json_v1(json.dumps(_with(hit, (*SQLMAP_TECHNIQUE, "data", 0, "payload"), long)).encode())
+    assert (cut["payload"], cut["payload_truncated"]) == (long[: parse.MAX_FIELD], True)
+
+
+def test_sqlmap_reads_the_level_and_the_risk_each_from_its_own_option():
+    # Built by hand from the recorded hit, whose options give level 1 and risk 1: level 3 and risk 2, so a record that
+    # swapped or confused the two would show it.
+    hit = _recorded("sqlmap", "api-hit.json")
+    options = {**hit["options"]["options"], "level": 3, "risk": 2}
+    [record] = parse.sqlmap_json_v1(json.dumps(_with(hit, ("options", "options"), options)).encode())
+    assert (record["tested_level"], record["tested_risk"]) == (3, 2)
+
+
+def test_sqlmap_writes_one_record_per_parameter_and_technique():
+    from knight import parsers
+
+    # Built by hand from the recorded hit: a second technique on q, and a second parameter with one technique.
+    hit = _recorded("sqlmap", "api-hit.json")
+    union = hit["data"]["data"][1]["value"][0]
+    blind = {**union["data"][0], "technique": "boolean-based blind", "title": "AND boolean-based blind", "payload": None}
+    doc = _with(hit, ("data", "data", 1, "value"), [
+        {**union, "data": [union["data"][0], blind]},
+        {**union, "parameter": "id", "data": [blind]},
+    ])
+    records = parsers.parse("sqlmap_json_v1", json.dumps(doc).encode())
+    assert [(r["parameter"], r["technique"]) for r in records] == [
+        ("q", "UNION query"), ("q", "boolean-based blind"), ("id", "boolean-based blind"),
+    ]
+
+
+def test_sqlmap_files_each_injection_point_under_the_target_entry_before_it():
+    # Built by hand from the recorded hit: a scan over two targets, as a run with --forms, --crawl or -m gives one. sqlmap
+    # resets its injections for each target and writes a `TARGET` entry, then a `TECHNIQUES` entry, for each target where it
+    # found one (lib/controller/controller.py, _showInjections). Each point keeps the URL of its own target.
+    from knight import parsers
+
+    hit = _recorded("sqlmap", "api-hit.json")
+    target, techniques = hit["data"]["data"]
+    other = {**target, "value": {**target["value"], "url": "http://rec-juice:3000/rest/user/login"}}
+    point = techniques["value"][0]
+    login = {**techniques, "value": [{**point, "place": "POST", "parameter": "email"}]}
+    records = parsers.parse("sqlmap_json_v1", json.dumps(_with(hit, ("data", "data"), [target, techniques, other, login])).encode())
+    assert [(r["url"], r["place"], r["parameter"]) for r in records] == [
+        ("http://rec-juice:3000/rest/products/search", "GET", "q"),
+        ("http://rec-juice:3000/rest/user/login", "POST", "email"),
+    ]
+    # A `TECHNIQUES` entry before any `TARGET` entry has no URL to be filed under.
+    with pytest.raises(parse.ParseError, match="names no target URL"):
+        parse.sqlmap_json_v1(json.dumps(_with(hit, ("data", "data"), [techniques, target])).encode())
+
+
+def test_sqlmap_reads_the_recorded_miss_as_no_records():
+    from knight import parsers
+
+    assert _recorded("sqlmap", "api-miss.json")["data"]["data"] == []
+    assert parsers.parse("sqlmap_json_v1", (FIXTURES / "sqlmap" / "api-miss.json").read_bytes()) == []
+
+
+def test_sqlmap_refuses_a_scan_reply_that_reports_a_failure_or_options_that_name_no_test_depth():
+    # Built by hand from the recorded hit. A reply with success false, with no success key at all, or with an error in
+    # its list has no result to read, and a level or risk the options do not give is never filled with a default.
+    hit = _recorded("sqlmap", "api-hit.json")
+    for path, value in (
+        (("data", "success"), False),
+        (("data", "error"), ["the task ended with an error"]),
+    ):
+        with pytest.raises(parse.ParseError):
+            parse.sqlmap_json_v1(json.dumps(_with(hit, path, value)).encode())
+    unsaid = _with(hit, ("data",), {k: v for k, v in hit["data"].items() if k != "success"})
+    with pytest.raises(parse.ParseError, match="does not report success"):
+        parse.sqlmap_json_v1(json.dumps(unsaid).encode())
+    # A reply with no error key, or with an error of null, never says it ended without one.
+    for silent in (_with(hit, ("data",), {k: v for k, v in hit["data"].items() if k != "error"}), _with(hit, ("data", "error"), None)):
+        with pytest.raises(parse.ParseError, match="error is not a list"):
+            parse.sqlmap_json_v1(json.dumps(silent).encode())
+    for key in ("level", "risk"):
+        options = {k: v for k, v in hit["options"]["options"].items() if k != key}
+        with pytest.raises(parse.ParseError):
+            parse.sqlmap_json_v1(json.dumps(_with(hit, ("options", "options"), options)).encode())
+
+
+def test_ffuf_writes_one_record_per_recorded_result_and_says_whether_it_calibrated():
+    from knight import parsers
+
+    calibrated = parsers.parse("ffuf_json_v1", (FIXTURES / "ffuf" / "ac.of-json.json").read_bytes())
+    unfiltered = parsers.parse("ffuf_json_v1", (FIXTURES / "ffuf" / "all.of-json.json").read_bytes())
+    assert calibrated[0] == {
+        "url": "http://rec-juice:3000/robots.txt",
+        "url_truncated": False,
+        "word": "robots.txt",
+        "status": 200,
+        "length": 28,
+        "words": 3,
+        "lines": 2,
+        "content_type": "text/plain; charset=utf-8",
+        "redirect_location": None,
+        "redirect_location_truncated": False,
+        "calibrated": True,
+        "basis": {"status": "observed", "length": "observed"},
+    }
+    assert [r["word"] for r in calibrated] == [r["input"]["FUZZ"] for r in _recorded("ffuf", "ac.of-json.json")["results"]]
+    # Juice Shop answers 200 for any path, so the guess nothere-7f3a reads as found unless ffuf calibrated it away.
+    assert "nothere-7f3a" in [r["word"] for r in unfiltered] and "nothere-7f3a" not in [r["word"] for r in calibrated]
+    assert {r["calibrated"] for r in calibrated} == {True} and {r["calibrated"] for r in unfiltered} == {False}
+    assert parsers.parse("ffuf_json_v1", (FIXTURES / "ffuf" / "none.of-json.json").read_bytes()) == []
+
+
+def test_ffuf_fills_content_type_and_redirect_location_from_the_keys_ffuf_writes():
+    # ffuf's -of json output names the header `content-type` and the redirect `redirectlocation`, and writes "" for
+    # either when the reply had none.
+    from knight import parsers
+
+    records = parsers.parse("ffuf_json_v1", (FIXTURES / "ffuf" / "all.of-json.json").read_bytes())
+    results = _recorded("ffuf", "all.of-json.json")["results"]
+    assert [r["content_type"] for r in records] == [r["content-type"] for r in results]
+    assert [r["redirect_location"] for r in records] == [r["redirectlocation"] or None for r in results]
+    assert {r["redirect_location"] for r in records} == {None, "https://github.com/juice-shop/juice-shop"}
+    [first, *_] = parsers.parse("ffuf_json_v1", _ffuf_untyped())
+    assert first["content_type"] is None
+
+
+def test_ffuf_refuses_output_that_does_not_say_whether_it_calibrated():
+    # Built by hand from the recorded calibrated run: with no autocalibration value, calibrated is never written as false.
+    ac = _recorded("ffuf", "ac.of-json.json")
+    config = {k: v for k, v in ac["config"].items() if k != "autocalibration"}
+    for doc in (_with(ac, ("config",), config), {k: v for k, v in ac.items() if k != "config"}):
+        with pytest.raises(parse.ParseError):
+            parse.ffuf_json_v1(json.dumps(doc).encode())
+
+
+# Output a target or a tool can shape, each built by hand from a recording with one value changed: a value of the wrong
+# kind where the parser expects text, a number, a map or a list, a shape the parser does not read, and a URL past its
+# cap. Each is refused with the parser's own message for it, so a case that some other error happens to refuse, or one
+# the parser quietly reads, fails here.
+SQLMAP_HIT = _recorded("sqlmap", "api-hit.json")
+FFUF_AC = _recorded("ffuf", "ac.of-json.json")
+FFUF_RESULT = ("results", 0)
+LONG_URL = "http://rec-juice:3000/" + "a" * (2 * parse.MAX_URL)
+REFUSED = [
+    *(("sqlmap_json_v1", _with(SQLMAP_HIT, path, value), match) for path, value, match in (
+        ((*SQLMAP_TECHNIQUE, "data", 0, "technique"), 5, "technique 0: technique is not text"),
+        ((*SQLMAP_TECHNIQUE, "data", 0, "title"), ["UNION"], "technique 0: title is not text"),
+        ((*SQLMAP_TECHNIQUE, "data", 0, "payload"), {"q": "apple"}, "technique 0: payload is not text"),
+        # A technique that is not a mapping, and techniques that are not a list.
+        ((*SQLMAP_TECHNIQUE, "data", 0), "UNION query", "injection point 0 technique 0 is not a mapping$"),
+        ((*SQLMAP_TECHNIQUE, "data"), {"technique": "UNION query"}, "injection point 0 is not a mapping with a list of techniques"),
+        ((*SQLMAP_TECHNIQUE, "dbms"), [5], "injection point 0: dbms name 0 is not text"),
+        ((*SQLMAP_TECHNIQUE, "parameter"), ["q"], "injection point 0: parameter is not text"),
+        ((*SQLMAP_TECHNIQUE, "place"), None, "injection point 0: place is missing or empty"),
+        # An injection point that is not a mapping, and a `TECHNIQUES` value that is not a list.
+        (SQLMAP_TECHNIQUE, "GET", "injection point 0 is not a mapping with a list of techniques"),
+        (("data", "data", 1, "value"), "q", "entry 1: value is not a list of injection points"),
+        # An entry whose type name is not text, and an entry that is not a mapping.
+        (("data", "data", 1, "type_name"), 1, "entry 1 is not a mapping with a type name"),
+        (("data", "data", 1), "TECHNIQUES", "entry 1 is not a mapping with a type name"),
+        (("data", "data", 0, "value", "url"), 7, "entry 0: url is not text"),
+        (("data", "data", 0, "value", "url"), LONG_URL, f"entry 0: url is longer than {parse.MAX_URL} characters"),
+        # A `TARGET` value that is the URL itself or nothing, which the parser never reads as a target.
+        (("data", "data", 0, "value"), "http://rec-juice:3000/", "entry 0 is a target that is not a mapping"),
+        (("data", "data", 0, "value"), None, "entry 0 is a target that is not a mapping"),
+        (("data", "data"), {"TECHNIQUES": []}, "data is not a list"),
+        (("data", "error"), "none", "error is not a list"),
+        (("options", "options", "level"), True, "sqlmap options: level is not a whole number"),
+        (("options", "options", "risk"), "1", "sqlmap options: risk is not a whole number"),
+        (("options", "options"), ["level", 1], "holds no mapping of options"),
+    )),
+    ("sqlmap_json_v1", [SQLMAP_HIT], "not a mapping holding the scan data reply and the options reply"),
+    *(("ffuf_json_v1", _with(FFUF_AC, path, value), match) for path, value, match in (
+        (("results",), 5, "not a mapping with a config mapping and a list of results"),
+        ((*FFUF_RESULT, "redirectlocation"), 7, "result 0: redirectlocation is not text"),
+        ((*FFUF_RESULT, "content-type"), ["text/html"], "result 0: content-type is not text"),
+        ((*FFUF_RESULT, "input", "FUZZ"), 5, "result 0: FUZZ input is not text"),
+        # Inputs that are not a mapping, and a result that is not a mapping.
+        ((*FFUF_RESULT, "input"), "robots.txt", "result 0 is not a mapping with a mapping of inputs"),
+        (FFUF_RESULT, "http://rec-juice:3000/robots.txt", "result 0 is not a mapping with a mapping of inputs"),
+        ((*FFUF_RESULT, "status"), True, "result 0: status is not a whole number"),
+        ((*FFUF_RESULT, "length"), "28", "result 0: length is not a whole number"),
+        ((*FFUF_RESULT, "words"), 1.5, "result 0: words is not a whole number"),
+        ((*FFUF_RESULT, "url"), {"path": "/robots.txt"}, "result 0: url is not text"),
+        ((*FFUF_RESULT, "url"), LONG_URL, f"result 0: url is longer than {parse.MAX_URL} characters"),
+        (("config", "autocalibration"), "true", "does not say whether it calibrated"),
+        (("config",), [], "not a mapping with a config mapping and a list of results"),
+    )),
+    ("ffuf_json_v1", [FFUF_AC], "not a mapping with a config mapping and a list of results"),
+]
+
+
+@pytest.mark.parametrize(("name", "doc", "match"), REFUSED, ids=[f"{n}-{i}" for i, (n, _, _) in enumerate(REFUSED)])
+def test_a_new_parser_refuses_a_value_of_the_wrong_kind_or_a_shape_it_does_not_read_with_its_own_message(name, doc, match):
+    # A target shapes this output, so the call ends in the parser's own ParseError; a TypeError or AttributeError
+    # escaping the parser, or a record built from a shape it does not read, is never the answer.
+    with pytest.raises(parse.ParseError, match=match):
+        getattr(parse, name)(json.dumps(doc).encode())
+
+
+# Output past the shared byte cap is refused before it is parsed, with the parser's own message. Without this guard a
+# hostile target could hand either parser output of any size, so the cap is never reached.
+@pytest.mark.parametrize(("name", "doc", "noun"), [
+    ("sqlmap_json_v1", SQLMAP_HIT, "sqlmap output"),
+    ("ffuf_json_v1", FFUF_AC, "ffuf output"),
+], ids=["sqlmap_json_v1", "ffuf_json_v1"])
+def test_a_new_parser_refuses_output_past_the_input_cap_with_its_own_message(name, doc, noun, monkeypatch):
+    raw = json.dumps(doc).encode()
+    monkeypatch.setattr(parse, "MAX_INPUT", len(raw) - 1)
+    with pytest.raises(parse.ParseError, match=f"{noun} is larger than"):
+        getattr(parse, name)(raw)
+
+
+# Text holding an override character, which cleaning is the answer to: the record keeps the text without it, or the
+# output is refused when nothing is left; either way every record passes check_records.
+CLEANED = [
+    ("sqlmap_json_v1", _with(SQLMAP_HIT, (*SQLMAP_TECHNIQUE, "parameter"), "q\u202e")),
+    ("ffuf_json_v1", _with(FFUF_AC, (*FFUF_RESULT, "input", "FUZZ"), "robots\u202e.txt")),
+]
+
+
+@pytest.mark.parametrize(("name", "doc"), CLEANED, ids=[n for n, _ in CLEANED])
+def test_a_new_parser_meets_an_override_character_with_a_parse_error_or_a_checked_record(name, doc):
+    from knight import parsers
+
+    function = getattr(parse, name)
+    try:
+        records = function(json.dumps(doc).encode())
+    except parse.ParseError:
+        return
+    parsers.check_records(name, records)

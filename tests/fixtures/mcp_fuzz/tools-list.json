@@ -1,0 +1,39 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      {
+        "name": "list_invoices",
+        "title": "List invoices",
+        "description": "List the invoices in the ledger, one page at a time.\nNarrow the list by issue date with from_date and to_date.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "from_date": {"type": "string", "description": "The first issue date, as YYYY-MM-DD."},
+            "to_date": {"type": "string", "description": "The last issue date, as YYYY-MM-DD."},
+            "page": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
+        "annotations": {"readOnlyHint": true, "destructiveHint": false}
+      },
+      {
+        "name": "export_report",
+        "description": "Export the ledger as a report for the finance team, in csv or json. Montant en euros, échéance incluse.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "format": {"type": "string", "enum": ["csv", "json"]},
+            "columns": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}}}}
+          },
+          "required": ["format"]
+        }
+      },
+      {
+        "name": "get_balance",
+        "inputSchema": {"type": "object"}
+      }
+    ]
+  }
+}

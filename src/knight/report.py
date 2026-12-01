@@ -244,7 +244,7 @@ from typing import Any
 import yaml
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, decision, failure, findings, joust, loot, osint, parse, parsers, passkey, paths, records, run, schema, tools
+from knight import audit, decision, egress, failure, findings, joust, loot, osint, parse, parsers, passkey, paths, records, run, schema, tools
 from knight.gate import repo_root
 from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
@@ -264,7 +264,7 @@ NO_JOUST = (*DROPS_FINAL, "knight.report/3")
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
 SIGNED = "report_signed"
-CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed", joust.VERDICT, joust.PULL)
+CLAIM_KINDS = ("call", "osint_facts", "finding", "authorization_check", "scope", "plan", "stop", "report_signed", joust.VERDICT, joust.PULL, egress.AUTHORITY)
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")
 # The kinds a proof Knight checked itself carries (authorize.Prover.check): a DNS record or a file the host served.
 CHECKED_METHODS = ("dns", "well_known")
@@ -435,7 +435,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         if head is None:
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
-        found = findings.collect(engagement, seq, reopen=renderer not in DROPS_FINAL)
+        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL)
         life = findings.lifecycle(engagement, seq)
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
@@ -495,6 +495,9 @@ TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
     "authorization_revoked": (("entry", "host"), ("name", "url"), *OWNER_SIDE),
     "osint_query": (("subject", "host"),),
     "lane_stopped": (("target", "host"),),
+    # A call's egress authority names the call's one target name, which section 9 prints; a call that died before
+    # its call entry was written leaves the name in this entry alone.
+    egress.AUTHORITY: (("name", "host"),),
 }
 # The scope's target side values, read the same way: its entries, and the owner and cloud account it attests.
 SCOPE_SIDE: tuple[tuple[str, str], ...] = (
@@ -620,6 +623,16 @@ def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any
     words |= {name for table in parsers.FIELDS.values() for name in table}
     words |= {name for kinds in parsers.OSINT_FACTS.values() for kind, table in kinds.items() for name in (kind, *table)}
     words |= {*parse.ZAP_RISK, *parse.ZAP_CONFIDENCE, *osint.KINDS, *run.FAILURES, *NMAP_WORDS, "http", "https", "ws", "wss"}
+    # mcp-fuzz's closed words, which Knight's own client writes, as nmap's state words are nmap's: its checks, host
+    # classes, details, lists, results, statuses, reply kinds, metadata sources, matches and record kinds. Its protocol
+    # version slot (parse.MCP_FUZZ_VERSIONS) is left out, since it holds the version a server reported.
+    words |= {*parse.MCP_FUZZ_CHECKS, *parse.MCP_FUZZ_HOST_CLASSES, *parse.MCP_FUZZ_WORDS, *parse.MCP_FUZZ_LISTS,
+              *parse.MCP_FUZZ_RESULTS, *parse.MCP_FUZZ_STATUSES, *parse.MCP_FUZZ_REPLIES, *parse.MCP_FUZZ_SOURCES,
+              *parse.MCP_FUZZ_MATCHES, *parse.MCP_FUZZ_KINDS}
+    # mcp-call's closed words, which Knight's own call client writes likewise: its modes and outcomes. Its tool word is
+    # left out: it is the name a server gave its tool, which an mcp-scan inventory holds as written. Its auth words are
+    # left out too: the record does not keep auth (parse.MCP_CALL_UNKEPT), so no record is their source.
+    words |= {*parse.MCP_CALL_MODES, *parse.MCP_CALL_OUTCOMES}
     # A finding's states, the entry kinds that move it and the verifier's results (fix round, candidate 4): a query
     # value such as "verified" otherwise replaced the word in Knight's and the tester's sentences.
     words |= {*findings.STATUSES, *(row[1] for row in findings.TRANSITIONS), *findings.VERDICTS, *findings.VERDICTS.values()}
@@ -1143,8 +1156,98 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
         if data.get("unstopped"):
             lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]), f"The call at audit chain entry {entry['seq']} finished, and its daemon did not confirm its containers were removed: ",
                                _v(data.get("cleanup"), "text"), "."))
+    lines += _authorities(chain)
+    lines += _proxied(chain)
     read = [[tool, prof, _risk_class(catalog, tool, prof)] for tool, prof in sorted(groups, key=lambda k: (k[0], k[1] or ""))]
     return Section(9, "Cleanup", tuple(lines)), read
+
+
+# What section 9 says of an egress authority whose make entry has no end entry: the chain cannot show its key was dropped.
+END_NOT_RECORDED = "end not recorded, so Knight does not confirm its key was dropped"
+# A status class the proxy's report counts (egress.Report.statuses), as `2xx`.
+STATUS_CLASS = re.compile(r"[1-9]xx")
+
+
+def _whole(value: Any) -> int | None:
+    """A count an egress entry holds, None when it holds no whole number there."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _counted_as(n: Any, one: str, many: str) -> str:
+    whole = _whole(n)
+    return f"an unrecorded number of {many}" if whole is None else _plural(whole, one, many)
+
+
+def _hash(value: Any) -> Value:
+    return _v(value if isinstance(value, str) and records.SHA256.fullmatch(value) else None, "hash")
+
+
+def _authorities(chain: _Chain) -> list[Line]:
+    """Section 9's line for each egress authority the chain made up to the head (egress.AUTHORITY), in chain order: its
+    run, its one name, its certificate's SHA-256, and its end entry (egress.AUTHORITY_END, the same call and
+    certificate) with the leaves it signed and whether its key was zeroed, or the fixed words END_NOT_RECORDED. A make
+    whose call wrote a `call` entry names that entry too, and the claim rests on all three."""
+    lines: list[Line] = []
+    entries = chain.entries
+    for at, made in enumerate(entries):
+        data = made.get("data")
+        if made.get("kind") != egress.AUTHORITY or not isinstance(data, dict):
+            continue
+        call_id, sha = data.get("call_id"), data.get("certificate_sha256")
+        end = next((e for e in entries[at + 1:] if e.get("kind") == egress.AUTHORITY_END and isinstance(e.get("data"), dict)
+                    and e["data"].get("call_id") == call_id and e["data"].get("certificate_sha256") == sha), None)
+        call = next((e for e in entries[at + 1:] if e.get("kind") == "call" and isinstance(e.get("data"), dict)
+                     and isinstance(call_id, str) and e["data"].get("call_id") == call_id), None)
+        parts: list[Part] = [f"Egress authority at audit chain entry {made['seq']}, run ", _v(data.get("run_id"), "id"), ", for one name, ",
+                             _v(data.get("name"), "host"), ": certificate SHA-256 ", _hash(sha), "; "]
+        if end is None:
+            parts.append(END_NOT_RECORDED)
+        else:
+            said = end["data"]
+            zeroed = "key zeroed" if said.get("zeroed") is True else "key not zeroed"
+            parts.append(f"end recorded at audit chain entry {end['seq']}, {_counted_as(said.get('leaves'), 'leaf', 'leaves')} signed, {zeroed}")
+        parts.append("; the chain holds no entry for its call." if call is None else f"; its call's entry is audit chain entry {call['seq']}.")
+        seqs = [made["seq"], *([] if end is None else [end["seq"]]), *([] if call is None else [call["seq"]])]
+        lines.append(_fact(chain.claim(egress.AUTHORITY, seqs, [] if call is None else [call["data"].get("record_sha256")]), *parts))
+    return lines
+
+
+def _proxy_end(said: dict[str, Any]) -> str:
+    """How a call's proxy ended, in fixed words: the proxy's own code only when it is one the harness reads."""
+    if said.get("garbled") is True:
+        return "its proxy said what the proxy never writes, so none of its exchanges were kept"
+    if said.get("error") in egress.ERROR_CODES:
+        return f"its proxy ended with code {said['error']}"
+    return "its proxy ended whole" if said.get("complete") is True else "its proxy did not end whole"
+
+
+def _proxied(chain: _Chain) -> list[Line]:
+    """Section 9's line for each call entry up to the head that carries its proxy's `egress` object (run.proxy_facts),
+    whatever the call's status: its counts of exchanges and bytes, its replies by status class and its refusals by
+    code, how the proxy ended, and the SHA-256 of the sealed exchange log and of the authority's and the leaf's
+    certificates. Only Knight's own words and whole numbers are printed: a status class, a refusal code or an error
+    code the harness does not read is left out, and no byte the proxy framed is in the object to print."""
+    lines: list[Line] = []
+    for entry in chain.entries:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict) or not isinstance(data.get("egress"), dict):
+            continue
+        said: dict[str, Any] = data["egress"]
+        statuses: dict[Any, Any] = said["statuses"] if isinstance(said.get("statuses"), dict) else {}
+        refused: dict[Any, Any] = said["refused"] if isinstance(said.get("refused"), dict) else {}
+        classes = [f"{k} {n}" for k, n in sorted(statuses.items()) if isinstance(k, str) and STATUS_CLASS.fullmatch(k) and _whole(n) is not None]
+        codes = [f"{k} {n}" for k, n in sorted(refused.items()) if k in egress.REFUSAL_CODES and _whole(n) is not None]
+        log: list[Part] = ["no exchange log was kept"] if said.get("log_sha256") is None else ["exchange log SHA-256 ", _hash(said.get("log_sha256"))]
+        lines.append(_fact(
+            chain.claim("call", [entry["seq"]], [data.get("record_sha256"), data.get("evidence_sha256")]),
+            f"Proxied call at audit chain entry {entry['seq']}, run ", _v(data.get("run_id"), "id"), ", tool ", _v(data.get("tool"), "name"),
+            ", profile ", _v(_profile(data), "name"),
+            f": {_counted_as(said.get('exchanges'), 'exchange', 'exchanges')}, {_counted_as(said.get('request_bytes'), 'request byte', 'request bytes')}, "
+            f"{_counted_as(said.get('response_bytes'), 'response byte', 'response bytes')}; replies by status class: {', '.join(classes) or 'none'}; "
+            f"refusals by code: {', '.join(codes) or 'none'}; {_proxy_end(said)}; ",
+            *log, ", authority certificate SHA-256 ", _hash(said.get("authority_sha256")), ", leaf certificate SHA-256 ",
+            _hash(said.get("leaf_sha256")), "."))
+    return lines
 
 
 def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]], renderer: str) -> Section:
@@ -1157,7 +1260,8 @@ def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any
         if data.get("resolved_address"):
             parts += [" at ", _v(data.get("resolved_address"), "address")]
         counts = []
-        for field, one, many in (("alerts", "alert", "alerts"), ("assets", "port record", "port records"), ("pages", "page", "pages"), ("responses", "reply", "replies")):
+        for field, one, many in (("alerts", "alert", "alerts"), ("assets", "port record", "port records"), ("pages", "page", "pages"), ("responses", "reply", "replies"),
+                                 ("injections", "injection point", "injection points"), ("paths", "path", "paths")):
             if isinstance(body.get(field), list):
                 counts.append(_plural(len(body[field]), one, many))
         parts.append(": " + (", ".join(counts) if counts else "no parsed results"))
@@ -1343,6 +1447,25 @@ def _mcp_hashes(hashes: Any) -> list[Part]:
     return out or ["none"]
 
 
+def _mcp_fuzz(f: dict[str, Any]) -> list[Part]:
+    """What an mcp finding of a fuzz type is, as findings._mcp_fuzz_listing prints it: its type, the failed check words of
+    the closed set, each hash list that holds a hash and the internal host classes. It holds no text a server wrote."""
+    std, sev = f["standards"], f["severity"]
+    checks = ", ".join(findings._mcp_words(sev.get("checks"), parse.MCP_FUZZ_CHECKS))
+    out: list[Part] = ["type ", _v(std["type"], "name"), ", checks ", _v(checks, "name") if checks else "none"]
+    for key, words in findings.MCP_FUZZ_HASHES.items():
+        hashes = [h for h in std.get(key) or [] if isinstance(h, str) and records.SHA256.fullmatch(h)]
+        if hashes:
+            out.append(f", {words.replace('sha256', 'SHA-256')} ")
+            for i, h in enumerate(hashes):
+                out += [", "] if i else []
+                out.append(_v(h, "hash"))
+    classes = ", ".join(findings._mcp_words(std.get("host_classes"), findings.MCP_FUZZ_INTERNAL))
+    if classes:
+        out += [", host classes ", _v(classes, "name")]
+    return out
+
+
 def _sentence(words: str) -> str:
     return f" {words[0].upper()}{words[1:]}."
 
@@ -1420,7 +1543,12 @@ def mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
 def _mcp_why_candidate(f: dict[str, Any], named: list[dict[str, Any]], renderer: str) -> tuple[str, list[int]]:
     """Why an mcp candidate is still one, in Knight's words alone: no verdict yet, an inconclusive one, a drop a later
     inventory reopened, a verdict that named other inventories than those that reported the finding before its second
-    inventory, or a verdict an inventory newer than its second inventory overtook. The entries it cites."""
+    inventory, or a verdict an inventory newer than its second inventory overtook. The entries it cites. A candidate of
+    a fuzz type has no verdict, since knight verify judges none (findings._mcp_replayable), and says what it is
+    (`_mcp_fuzz`)."""
+    if f["standards"].get("type") in findings.MCP_FUZZ_TYPES:
+        said = "".join(p if isinstance(p, str) else p.text for p in _mcp_fuzz(f))
+        return f"knight verify judges no finding mcp-fuzz made yet, so no verdict was recorded; {said}.", []
     verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
     if not verdicts:
         return "knight verify has taken no second inventory of it, so no verdict was recorded.", []
@@ -1463,10 +1591,14 @@ def _mcp_reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
 
 
 def mcp_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
-    """Section 10's line for one mcp candidate: the server, the tool, its signal words, description hashes and sources."""
-    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", ", *_mcp_tool(f),
-                        ", signals ", _mcp_signals(f["severity"].get("signals")), ", description SHA-256 ", *_mcp_hashes(f["standards"].get("description_sha256s")),
-                        f", {_plural(len(f['sources']), 'source', 'sources')}."]
+    """Section 10's line for one mcp candidate: the server, the tool, its signal words, description hashes and sources;
+    for a candidate of a fuzz type, the server, what it is (`_mcp_fuzz`) and its sources."""
+    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", "]
+    if f["standards"].get("type") in findings.MCP_FUZZ_TYPES:
+        said += _mcp_fuzz(f)
+    else:
+        said += [*_mcp_tool(f), ", signals ", _mcp_signals(f["severity"].get("signals")), ", description SHA-256 ", *_mcp_hashes(f["standards"].get("description_sha256s"))]
+    said.append(f", {_plural(len(f['sources']), 'source', 'sources')}.")
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
 
 
@@ -1662,6 +1794,9 @@ INSPECT_FAILED = {
     "harness": "Knight's own harness failed around the call",
     "output_manifest": "its output broke the manifest the wrapper declares",
     "sandbox_violation": "the parser tried something its sandbox denies",
+    "secrets_capped": "the target flooded the scrub with more secrets than it moves",
+    "key_in_output": "its output held the token it was handed",
+    "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
 }
 INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
 
@@ -1911,7 +2046,7 @@ TITLE_WITHHELD = {"ai": "AI finding, title withheld", "mcp": "MCP finding, title
 ANY_TITLE_WITHHELD = "Finding, title withheld"
 # Knight's fixed title lines, which hold no value: sanitize prints each as written, never through the scrubber, so a
 # tool named like one of their words, "name" or "finding", does not replace it.
-FIXED_TITLES = (findings.MCP_ODD_TITLE, *TITLE_WITHHELD.values(), ANY_TITLE_WITHHELD)
+FIXED_TITLES = (findings.MCP_ODD_TITLE, *findings.MCP_FUZZ_TITLES.values(), *TITLE_WITHHELD.values(), ANY_TITLE_WITHHELD)
 
 
 def _knights_title(f: dict[str, Any]) -> bool:
@@ -1924,7 +2059,7 @@ def _knights_title(f: dict[str, Any]) -> bool:
 def _own_title(f: dict[str, Any]) -> str | None:
     """The title Knight writes for ai or mcp finding `f` (findings.ai_title, findings.mcp_title), rebuilt from its own
     fields, or None when those fields are not ones the parser keeps: a probe garak/run runs, a tool name of the pattern
-    or no name and a name hash."""
+    or no name and a name hash, or one of the fuzz types (findings.MCP_FUZZ_TITLES)."""
     held = f.get("standards")
     standards: dict[str, Any] = held if isinstance(held, dict) else {}
     if f.get("lane") == "ai":
@@ -1932,6 +2067,8 @@ def _own_title(f: dict[str, Any]) -> str | None:
         if isinstance(probe, str) and parse.GARAK_NAME.fullmatch(probe) and probe.partition(".")[0] in parse.GARAK_MODULES:
             return findings.ai_title(probe)
     elif f.get("lane") == "mcp":
+        if standards.get("type") in findings.MCP_FUZZ_TYPES:
+            return findings.MCP_FUZZ_TITLES[standards["type"]]
         tool, name_sha = standards.get("tool"), standards.get("tool_name_sha256")
         if isinstance(tool, str) and parse.TOOL_NAME.fullmatch(tool) and name_sha is None:
             return findings.mcp_title(tool)
@@ -2887,7 +3024,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
 
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
     try:
-        found = findings.collect(engagement, seq)
+        found = findings.collect_complete(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     problems += _rejections(entries, Path(pub), verified)
@@ -3058,6 +3195,11 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
                 reader.evidence_digest({"evidence_sha256": digest}, f"{name} (member {i})")
         elif data.get("evidence_sha256") is not None:
             reader.evidence_digest(data, str(name))
+        egress = data.get("egress")
+        if isinstance(egress, dict) and isinstance(egress.get("log_sha256"), str):
+            # The proxy's sealed exchange log is re-read and its plaintext hash checked too, so report lint fails when
+            # the log is lost or altered, not only when a finding's evidence is.
+            reader.evidence_digest({"evidence_sha256": egress["log_sha256"]}, f"{name} (egress exchange log)")
     except records.RecordError as exc:
         return str(exc)
     return None
@@ -3095,7 +3237,7 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         if not first <= i < body_end or marks[i] == FENCE:
             continue
         held = [line] if marks[i] == PROSE else _split(line)[0]
-        if tokens is not None and any(t not in kept and not _own(t) and tokens.search(_unkept(t)) for t in held):
+        if tokens is not None and any(t not in kept and not _own(t) and tokens.search(_unkept(_untitled(t))) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
         if tools is not None and any(t not in kept and not _own(t) and tools.search(_unkept(_untitled(t))) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds an MCP tool's name the full tier holds")
@@ -3346,7 +3488,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     loaded = load_notes(Path(notes))
     try:
         # The findings as the pair's renderer read them, so the lists signed are the ones the report shows.
-        found = findings.collect(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL)
+        found = findings.collect_complete(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL)
         _head, entries = records.counted(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc

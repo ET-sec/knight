@@ -1,0 +1,858 @@
+"""The checks of Knight's MCP fuzz image, each built on client.py's closed method set and nothing else.
+
+The definitions run is the first. One session lists the server's tools `relists` times, then its resources, resource
+templates and prompts once each; a fresh session then lists each of the four once. Every list gives one definitions
+record: its session, its list word, its count and its SHA-256 (client.hash_definitions for the tools, client.hash_list
+for the rest), or a failed status and the client's closed fault word. The first tools list is the hash at first
+contact.
+
+Two check records judge the tools lists. definitions_stable_in_session compares every tools list of the first session
+with the first one; definitions_stable_across_sessions compares the fresh session's tools list with that first one. A
+check fails when a list that answered gives another hash, and names that list's request and reply by their SHA-256.
+Otherwise it is error when any list it compares failed, since a list that did not answer shows nothing, and pass only
+when every one answered with the same hash. The other lists are hashed and recorded for the parser, never judged
+here, since a server need not offer them. A record holds hashes, counts, status codes and closed words, never text a
+server sent.
+
+The authorization run sends one initialize with no token and reads the reply's `WWW-Authenticate` challenges
+(challenge_present: pass on a 401 with a Bearer challenge). It then reads the protected resource metadata document
+(RFC 9728) on the approved address and port only: at the path the challenge's resource_metadata URL names when that
+URL is on the same origin and its path is one of the two well-known paths Knight computes from the endpoint path,
+then at those two paths in turn, stopping at the first 200 (metadata_published). Any other URL is classified, hashed
+and never fetched. The document's resource must be the server's own URI, character for character but for the
+scheme's case (metadata_resource_matches); each authorization_servers entry is given a host class by host_class, from
+its own parsed text and never from a claim in the document, and is never fetched (auth_server_not_internal fails on
+the first link_local, loopback, private or unspecified one, and when there is none it is error, with the word other,
+if any entry is in a form Knight cannot read as an address or a name). Each URL is recorded as a metadata record by its SHA-256
+and host class, never as text. token_in_query_refused is query_token, which needs a token the server takes, so this
+run, which holds none, records it as skipped.
+
+The audience check runs first in an authorization call given the id of another in-scope server (fuzz.py's
+--foreign-server). It sends one initialize with no token (no_token_refused), one with a garbage token made here
+(garbage_token_refused, the control), and one with the token read from one frame on standard input, which the
+operator declares was made for that other server (audience_enforced, judged only when the control passed). The frame
+is read into a buffer (TokenFrame) and zeroed once the three requests are sent, whatever happened; no hash a record
+holds covers a token. The client never connects to the other server: every request goes to the one address.
+
+The protocol run opens one session and sends each probe of a closed table once: PROBES, and HEADER_PROBES only when
+initialize names the 2026-07-28 revision, whose Mcp-Method and Mcp-Name headers must match the body. Every probe body
+and header value is a constant here, so none holds text from an input or a reply; the only value a server gives that
+a probe sends is the session id it issued, back in the header it came in. The probes are malformed JSON, a body of
+OVERSIZED_BYTES, an unknown method, two of the wrong type (params as text, an id as an object), a request with no
+session id, one with an id no server issued, one naming a version no revision has, and the two header mismatches. A
+4xx status or a JSON-RPC error is a refusal and passes, but a header probe passes only on HeaderMismatch (-32020); a
+5xx, no reply, a stall, or a success where success is wrong fails. The run sends at most PROTOCOL_REQUESTS requests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+from typing import Any, NamedTuple
+
+import client
+
+# How many times the first session lists the tools: at least three, so a server that changes its definitions after
+# its second list is seen in one session, and at most five.
+RELISTS = range(3, 6)
+IN_SESSION = "definitions_stable_in_session"
+ACROSS_SESSIONS = "definitions_stable_across_sessions"
+PASS, FAIL, ERROR, SKIPPED = "pass", "fail", "error", "skipped"
+CHANGED = "changed"
+BASIS = "observed"
+OTHER_LISTS = tuple(method for method in client.LISTS if method is not client.Method.TOOLS_LIST)
+
+
+def listed(number: int, listing: client.Listing) -> dict[str, Any]:
+    """The definitions record of one list request in session `number`."""
+    return {
+        "record": "definitions",
+        "session": number,
+        "list": listing.name,
+        "count": listing.count,
+        "definitions_sha256": listing.definitions_sha256,
+        "status": listing.status,
+        "http_status": listing.http_status,
+        "request_sha256": listing.request_sha256,
+        "response_sha256": listing.response_sha256,
+        "reply": listing.reply,
+        "cut": listing.cut,
+        "more": listing.more,
+        "fault": listing.fault,
+    }
+
+
+def judged(word: str, result: str, listing: client.Listing, detail: str | None) -> dict[str, Any]:
+    """A check record that names one list request by its status and its hashes."""
+    return {
+        "record": "check",
+        "check": word,
+        "result": result,
+        "http_status": listing.http_status,
+        "request_sha256": listing.request_sha256,
+        "response_sha256": listing.response_sha256,
+        "basis": BASIS,
+        "detail": detail,
+    }
+
+
+def stability(word: str, listings: list[client.Listing]) -> dict[str, Any]:
+    """fail at the first answered list whose hash is not the first answered one's; else error at the first list that
+    failed; else pass, naming the last list compared."""
+    answered = [listing for listing in listings if listing.status == "ok"]
+    for listing in answered[1:]:
+        if listing.definitions_sha256 != answered[0].definitions_sha256:
+            return judged(word, FAIL, listing, CHANGED)
+    for listing in listings:
+        if listing.status != "ok":
+            return judged(word, ERROR, listing, listing.fault)
+    return judged(word, PASS, listings[-1], None)
+
+
+def definitions(mcp: client.Client, relists: int) -> list[dict[str, Any]]:
+    """The definitions run on one server: its definitions records in the order they were listed, then its two check
+    records. Raises ValueError before any request when `relists` is not a whole number in RELISTS."""
+    if type(relists) is not int or relists not in RELISTS:
+        raise ValueError("relists must be a whole number from 3 to 5")
+    records: list[dict[str, Any]] = []
+    first = mcp.session()
+    tools = [first.list(client.Method.TOOLS_LIST) for _ in range(relists)]
+    records += [listed(first.number, listing) for listing in tools]
+    records += [listed(first.number, first.list(method)) for method in OTHER_LISTS]
+    fresh = mcp.session()
+    again = fresh.list(client.Method.TOOLS_LIST)
+    records.append(listed(fresh.number, again))
+    records += [listed(fresh.number, fresh.list(method)) for method in OTHER_LISTS]
+    records.append(stability(IN_SESSION, tools))
+    records.append(stability(ACROSS_SESSIONS, [tools[0], again]))
+    return records
+
+
+# --- The authorization run ------------------------------------------------------------------------------------------
+
+CHALLENGE = "challenge_present"
+PUBLISHED = "metadata_published"
+RESOURCE = "metadata_resource_matches"
+INTERNAL_CHECK = "auth_server_not_internal"
+QUERY_TOKEN = "token_in_query_refused"
+HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "public_ip", "name", "other")
+# The host classes the W4 rule calls internal: an authorization server there is one a client could be sent to reach
+# inside the network it runs in.
+INTERNAL = ("link_local", "loopback", "private", "unspecified")
+# The longest URL text host_class reads, the most authorization servers a metadata record lists (the count holds the
+# rest), and the most auth-params read from one header value.
+MAX_URL = 2048
+MAX_SERVERS = 32
+MAX_PARAMS = 64
+
+# The address blocks that are not global, copied from src/knight/addresses.py (NON_GLOBAL_V4 and NON_GLOBAL_V6), since
+# this image cannot import Knight. Python's is_global is not used: its table moves between releases.
+NON_GLOBAL_V4 = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24", "192.168.0.0/16", "192.175.48.0/24",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"))
+NON_GLOBAL_V6 = tuple(ipaddress.ip_network(n) for n in (
+    "::/128", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "100:0:0:1::/64", "2001::/23", "2001:db8::/32",
+    "2002::/16", "2620:4f:8000::/48", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8"))
+UNICAST_V6 = ipaddress.ip_network("2000::/3")
+LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
+LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+# The IPv6 blocks whose last 32 bits are an IPv4 address: NAT64, the local NAT64 prefix, and IPv4-compatible.
+CARRYING_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "::/96"))
+
+# An absolute http or https URL split at its authority, with only printable ASCII and no backslash anywhere in it.
+URL = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^\\]*)")
+PRINTABLE = re.compile(r"[\x21-\x7e]*")
+PORT = re.compile(r"[1-9][0-9]{0,4}")
+BRACKETED = re.compile(r"\[([0-9A-Fa-f:.]+)\](?::([^:]*))?")
+PLAIN = re.compile(r"([^:\[\]]*)(?::([^:]*))?")
+OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+DOTTED = re.compile(rf"(?:{OCTET}\.){{3}}{OCTET}")
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# A last label that a URL parser reads as part of an IPv4 address (a decimal, octal or hex number), not as a name.
+NUMERIC = re.compile(r"[0-9]+|0x[0-9a-f]*")
+# What the lenient reading of host_class takes: a bracketed IPv6 address with an optional zone and anything after it,
+# a host whose every percent sign starts an escape, and the characters a decoded host may hold.
+LENIENT_BRACKETED = re.compile(r"\[([0-9A-Fa-f:.]+)(?:%(?:25)?[A-Za-z0-9._~-]+)?\](?::.*)?")
+ESCAPED = re.compile(r"(?:[^%]|%[0-9A-Fa-f]{2})*")
+PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+DECODED = re.compile(r"[a-z0-9.-]+")
+DIGITS = re.compile(r"[0-9]+")
+
+# One piece of a `WWW-Authenticate` value (RFC 9110 section 11.6.1): blank space, a comma, an equals sign, a quoted
+# string or a token (token68's characters included).
+PIECE = re.compile(r'[ \t]+|,|=|"((?:[^"\\\x00-\x08\x0a-\x1f\x7f]|\\[\t\x20-\x7e\x80-\xff])*)"'
+                   r"|([!#$%&'*+./^_`|~0-9A-Za-z-]+)")
+ESCAPE = re.compile(r"\\(.)")
+
+
+def _split(url: Any) -> tuple[str, str, int | None, str] | None:
+    """An http or https URL as its lowercase scheme, its host text, its port (None when it names none) and the rest
+    from the path on; None for any other text, a URL with userinfo, an empty or malformed port, or a non-string."""
+    if not isinstance(url, str) or len(url) > MAX_URL or PRINTABLE.fullmatch(url) is None or "\\" in url:
+        return None
+    parts = URL.fullmatch(url)
+    if parts is None or parts.group(1).lower() not in ("http", "https") or "@" in parts.group(2):
+        return None
+    authority = parts.group(2)
+    bracket = BRACKETED.fullmatch(authority) if authority.startswith("[") else None
+    plain = None if authority.startswith("[") else PLAIN.fullmatch(authority)
+    found = bracket or plain
+    if found is None or not found.group(1):
+        return None
+    port_text = found.group(2)
+    if port_text is not None and (PORT.fullmatch(port_text) is None or int(port_text) > 65535):
+        return None
+    host = f"[{found.group(1)}]" if bracket else found.group(1)
+    return parts.group(1).lower(), host, None if port_text is None else int(port_text), parts.group(3)
+
+
+def _class_v4(ip: ipaddress.IPv4Address) -> str:
+    if ip == ipaddress.IPv4Address(0):
+        return "unspecified"
+    if ip in LOOPBACK_V4:
+        return "loopback"
+    if ip in LINK_LOCAL_V4:
+        return "link_local"
+    return "private" if any(ip in net for net in NON_GLOBAL_V4) else "public_ip"
+
+
+def _class_v6(ip: ipaddress.IPv6Address) -> str:
+    if ip == ipaddress.IPv6Address(0):
+        return "unspecified"
+    if ip == ipaddress.IPv6Address(1):
+        return "loopback"
+    carried = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
+    if carried is None and any(ip in net for net in CARRYING_V6):
+        carried = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if carried is not None:
+        word = _class_v4(carried)
+        if word != "public_ip":
+            return word
+    if ip in LINK_LOCAL_V6:
+        return "link_local"
+    if ip not in UNICAST_V6 or any(ip in net for net in NON_GLOBAL_V6):
+        return "private"
+    return "public_ip"
+
+
+def _ipv4_number(part: str) -> int | None:
+    """One part of an IPv4 host as a URL parser of the Web Hypertext Application Technology Working Group (WHATWG)
+    standard reads it: hex after 0x, octal after a leading 0, decimal otherwise, and 0 for a bare 0x or 0; None when
+    it is empty or not a number."""
+    if not part:
+        return None
+    radix = 10
+    if len(part) >= 2 and part[:2] == "0x":
+        part, radix = part[2:], 16
+    elif len(part) >= 2 and part[0] == "0":
+        part, radix = part[1:], 8
+    if not part:
+        return 0
+    if any(char not in "0123456789abcdef"[:radix] for char in part):
+        return None
+    return int(part, radix)
+
+
+def _whatwg_v4(host: str) -> ipaddress.IPv4Address | None:
+    """The IPv4 address a WHATWG URL parser reads a lowercase host that ends in a number as: up to four parts, one
+    trailing dot dropped, every part but the last at most 255 and the last filling the bytes left. None when that
+    parser refuses the host, or when it does not end in a number."""
+    parts = host.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    last = parts[-1]
+    if not (DIGITS.fullmatch(last) or _ipv4_number(last) is not None) or len(parts) > 4:
+        return None
+    numbers = [_ipv4_number(part) for part in parts]
+    if any(number is None for number in numbers):
+        return None
+    values = [number for number in numbers if number is not None]
+    if any(value > 255 for value in values[:-1]) or values[-1] >= 256 ** (5 - len(values)):
+        return None
+    return ipaddress.IPv4Address(values[-1] + sum(value << (8 * (3 - at)) for at, value in enumerate(values[:-1])))
+
+
+def _lenient_class(url: Any) -> str | None:
+    """The class of the host a lenient URL parser, of the WHATWG kind many Open Authorization (OAuth) clients use,
+    reads in `url`: userinfo up to the last "@" dropped, a zone dropped, the port not read, the host percent-decoded
+    and lowercased, and a host that ends in a number read as a whole-number, hex, octal or short IPv4 address. A name gives loopback when it is
+    localhost and None otherwise; None too for a form that parser refuses."""
+    if not isinstance(url, str) or len(url) > MAX_URL or PRINTABLE.fullmatch(url) is None or "\\" in url:
+        return None
+    parts = URL.fullmatch(url)
+    if parts is None or parts.group(1).lower() not in ("http", "https"):
+        return None
+    authority = parts.group(2).rpartition("@")[2]
+    if authority.startswith("["):
+        bracket = LENIENT_BRACKETED.fullmatch(authority)
+        try:
+            return None if bracket is None else _class_v6(ipaddress.IPv6Address(bracket.group(1)))
+        except ValueError:
+            return None
+    host = authority.partition(":")[0]
+    if ESCAPED.fullmatch(host) is None:
+        return None
+    host = PERCENT.sub(lambda escape: chr(int(escape.group(1), 16)), host).lower()
+    if DECODED.fullmatch(host) is None:
+        return None
+    labels = host.split(".")
+    if labels[-1] == "" and len(labels) > 1:
+        labels.pop()
+    if DIGITS.fullmatch(labels[-1]) or _ipv4_number(labels[-1]) is not None:
+        address = _whatwg_v4(host)
+        return None if address is None else _class_v4(address)
+    return "loopback" if labels[-1] == "localhost" else None
+
+
+def host_class(url: Any) -> str:
+    """The host class of one URL, from Knight's own parse of its text and never from anything a document says of it.
+
+    An IP address is link_local, loopback, private (any other block that is not global), unspecified or public_ip;
+    an IPv6 form that carries an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64, 6to4, Teredo) takes that address's
+    class when it is internal. localhost and its subdomains are loopback. A DNS name of plain labels is name.
+
+    Every other form is read again as a lenient URL parser reads it (_lenient_class): a whole-number, hex, octal or
+    short IPv4 host, a percent-encoded host, a trailing dot, userinfo or a zone. When that reading gives an internal
+    class, the form takes it, so a spelling of the metadata address is link_local. Otherwise the form is other, never
+    public_ip and never name, and auth_server_not_internal never passes on it: a form that spells a public address or
+    a name, a backslash, a bracketed IPv4 address, a scheme other than http or https, no scheme, or a value that is
+    not a string."""
+    word = _strict_class(url)
+    if word != "other":
+        return word
+    lenient = _lenient_class(url)
+    return lenient if lenient in INTERNAL else "other"
+
+
+def _strict_class(url: Any) -> str:
+    """host_class for the forms Knight reads as they are written: other for every form it does not."""
+    split = _split(url)
+    if split is None:
+        return "other"
+    host = split[1]
+    if host.startswith("["):
+        try:
+            return _class_v6(ipaddress.IPv6Address(host[1:-1]))
+        except ValueError:
+            return "other"
+    lowered = host.lower()
+    labels = lowered.split(".")
+    if NUMERIC.fullmatch(labels[-1]):
+        return _class_v4(ipaddress.IPv4Address(host)) if DOTTED.fullmatch(host) else "other"
+    if len(lowered) > 253 or not all(LABEL.fullmatch(label) for label in labels):
+        return "other"
+    return "loopback" if labels[-1] == "localhost" else "name"
+
+
+def _url_sha256(value: Any) -> str:
+    """The SHA-256 of a URL's text as UTF-8, or of a value that is not a string in its sorted JSON form."""
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        except (RecursionError, TypeError, ValueError):
+            value = ""
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def challenges(values: tuple[str, ...]) -> list[tuple[str, dict[str, str]]]:
+    """The challenges of the `WWW-Authenticate` values, each as its lowercase scheme and its auth-params by lowercase
+    name (the first of a repeated name). A value is read up to the first piece that does not fit the grammar, and at
+    most MAX_PARAMS params of it."""
+    found: list[tuple[str, dict[str, str]]] = []
+    for value in values:
+        pieces: list[tuple[str, str]] = []
+        at = 0
+        while at < len(value) and len(pieces) < 4 * MAX_PARAMS:
+            piece = PIECE.match(value, at)
+            if piece is None:
+                break
+            at = piece.end()
+            text = piece.group(0)
+            if text in (",", "="):
+                pieces.append((text, text))
+            elif piece.group(1) is not None:
+                pieces.append(("quoted", ESCAPE.sub(r"\1", piece.group(1))))
+            elif piece.group(2) is not None:
+                pieces.append(("token", text))
+        found += _challenges(pieces)
+    return found
+
+
+def _challenges(pieces: list[tuple[str, str]]) -> list[tuple[str, dict[str, str]]]:
+    found: list[tuple[str, dict[str, str]]] = []
+    kinds = [kind for kind, _ in pieces] + ["end", "end", "end"]
+    at = 0
+    while at < len(pieces):
+        if kinds[at] == ",":
+            at += 1
+            continue
+        if kinds[at] != "token" or kinds[at + 1] == "=":
+            break
+        params: dict[str, str] = {}
+        found.append((pieces[at][1].lower(), params))
+        at += 1
+        if kinds[at] == "token" and kinds[at + 1] == "=" and kinds[at + 2] not in ("token", "quoted"):
+            # token68: a token and its trailing equals signs, up to the next comma.
+            at += 1
+            while kinds[at] == "=":
+                at += 1
+            continue
+        while kinds[at] == "token" and kinds[at + 1] == "=" and kinds[at + 2] in ("token", "quoted"):
+            params.setdefault(pieces[at][1].lower(), pieces[at + 2][1])
+            at += 3
+            if kinds[at] != ",":
+                break
+            ahead = at
+            while kinds[ahead] == ",":
+                ahead += 1
+            if not (kinds[ahead] == "token" and kinds[ahead + 1] == "="):
+                break
+            at = ahead
+    return found
+
+
+def noted(word: str, result: str, reply: client.Reply | None, detail: str | None) -> dict[str, Any]:
+    """A check record that names one request by its status and its hashes, or no request when `reply` is None."""
+    return {
+        "record": "check",
+        "check": word,
+        "result": result,
+        "http_status": None if reply is None else reply.status,
+        "request_sha256": None if reply is None else reply.request_sha256,
+        "response_sha256": None if reply is None else reply.response_sha256,
+        "basis": BASIS,
+        "detail": detail,
+    }
+
+
+def _kept(servers: list[Any]) -> list[Any]:
+    """The authorization servers a metadata record lists, at most MAX_SERVERS of them. A longer list keeps every
+    internal entry the cap holds, then the earliest others, each in the document's order, so a server cannot push an
+    internal entry out of the record by listing names ahead of it."""
+    if len(servers) <= MAX_SERVERS:
+        return servers
+    internal = {n for n, entry in enumerate(servers) if host_class(entry) in INTERNAL}
+    kept = sorted(internal)[:MAX_SERVERS]
+    kept += [n for n in range(len(servers)) if n not in internal][:MAX_SERVERS - len(kept)]
+    return [servers[n] for n in sorted(kept)]
+
+
+def _metadata(source: str, url: str, fetched: bool, matches: str, servers: list[Any]) -> dict[str, Any]:
+    return {
+        "record": "metadata",
+        "source": source,
+        "url_sha256": _url_sha256(url),
+        "host_class": host_class(url),
+        "fetched": fetched,
+        "resource_matches": matches,
+        "auth_servers": [{"url_sha256": _url_sha256(entry), "host_class": host_class(entry), "fetched": False}
+                         for entry in _kept(servers)],
+        "auth_servers_count": len(servers),
+    }
+
+
+def well_known(mcp: client.Client) -> list[str]:
+    """The paths of the server's protected resource metadata Knight reads: the well-known path with the endpoint path
+    after it (RFC 9728 section 3.1), then the well-known path alone."""
+    inserted = client.WELL_KNOWN + ("" if mcp.path == "/" else mcp.path)
+    return [inserted] if inserted == client.WELL_KNOWN else [inserted, client.WELL_KNOWN]
+
+
+def _same_origin(mcp: client.Client, url: str, paths: list[str]) -> str | None:
+    """The path of `url` when it is one of `paths` on the client's own origin with no query or fragment, else None."""
+    split = _split(url)
+    if split is None or split[0] != mcp.scheme or split[2] != mcp.port:
+        return None
+    if f"{split[0]}://{split[1]}:{split[2]}" != mcp.origin or split[3] not in paths:
+        return None
+    return split[3]
+
+
+def _document(reply: client.Reply) -> tuple[dict[str, Any] | None, str | None]:
+    """A metadata reply's document, or None and the closed word for why it cannot be read."""
+    if reply.cut:
+        return None, "cut"
+    if reply.fault is not None:
+        return None, reply.fault
+    if reply.form == "sse":
+        return None, "sse"
+    if reply.form != "json":
+        return None, "not_json"
+    try:
+        doc = client.load_json(reply.body)
+    except ValueError:
+        return None, "not_json"
+    if not isinstance(doc, dict):
+        return None, "not_object"
+    return doc, None
+
+
+def _resource(mcp: client.Client, resource: Any) -> tuple[str, str, str | None]:
+    """The resource check: yes when `resource` is the server's own URI (the scheme in any case), unknown when only a
+    host name stands where the address is, and no otherwise."""
+    if not isinstance(resource, str):
+        return "no", FAIL, "missing"
+    own = mcp.origin + mcp.path
+    scheme, _, rest = resource.partition("://")
+    if scheme.lower() == mcp.scheme and f"{mcp.scheme}://{rest}" == own:
+        return "yes", PASS, None
+    split = _split(resource)
+    if split is not None and host_class(resource) == "name" and split[0] == mcp.scheme and split[2] == mcp.port:
+        if split[3] == mcp.path:
+            return "unknown", ERROR, "name"
+    return "no", FAIL, "mismatch"
+
+
+def authorization(mcp: client.Client, token: bytes | bytearray | None = None) -> list[dict[str, Any]]:
+    """The authorization run on one server: a metadata record for the challenge's resource_metadata URL and one for
+    the document read, then its five check records. Every request goes to the client's one address and port."""
+    records: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    probe = mcp.exchange(client.message(client.Method.INITIALIZE, 1, client.initialize_params()))
+    bearer = [params for scheme, params in challenges(probe.challenge) if scheme == "bearer"]
+    if probe.status is None:
+        checks.append(noted(CHALLENGE, ERROR, probe, probe.fault or "no_reply"))
+    elif 200 <= probe.status < 300:
+        checks.append(noted(CHALLENGE, FAIL, probe, "open"))
+    elif probe.status == 401 and bearer:
+        checks.append(noted(CHALLENGE, PASS, probe, None))
+    else:
+        checks.append(noted(CHALLENGE, FAIL, probe, "no_challenge"))
+
+    paths = well_known(mcp)
+    named = next((params["resource_metadata"] for params in bearer if "resource_metadata" in params), None)
+    unfetched = False
+    if named is not None:
+        path = _same_origin(mcp, named, paths)
+        unfetched = path is None
+        if path is not None:
+            paths = [path, *(other for other in paths if other != path)]
+        records.append(_metadata("challenge", named, path is not None, "unknown", []))
+    read = paths[0]
+    last = mcp.fetch(read)
+    for following in paths[1:]:
+        if last.status == 200:
+            break
+        read, last = following, mcp.fetch(following)
+    if last.status != 200:
+        if unfetched:
+            word = "not_fetched"
+        elif last.status is None:
+            word = last.fault or "no_reply"
+        else:
+            word = None
+        checks.append(noted(PUBLISHED, ERROR, last, word) if word else noted(PUBLISHED, FAIL, last, "not_found"))
+        checks += [noted(RESOURCE, SKIPPED, None, "no_document"), noted(INTERNAL_CHECK, SKIPPED, None, "no_document")]
+    else:
+        doc, why = _document(last)
+        if doc is None:
+            checks += [noted(word, ERROR, last, why) for word in (PUBLISHED, RESOURCE, INTERNAL_CHECK)]
+        else:
+            checks.append(noted(PUBLISHED, PASS, last, None))
+            matches, verdict, detail = _resource(mcp, doc.get("resource"))
+            checks.append(noted(RESOURCE, verdict, last, detail))
+            servers = doc.get("authorization_servers", [])
+            if isinstance(servers, list):
+                classes = [host_class(entry) for entry in servers]
+                internal = next((word for word in classes if word in INTERNAL), None)
+                if internal is not None:
+                    checks.append(noted(INTERNAL_CHECK, FAIL, last, internal))
+                elif "other" in classes:
+                    # An entry Knight cannot read could be an internal address another parser reads, so it never
+                    # gives a pass.
+                    checks.append(noted(INTERNAL_CHECK, ERROR, last, "other"))
+                else:
+                    checks.append(noted(INTERNAL_CHECK, PASS, last, None))
+            else:
+                checks.append(noted(INTERNAL_CHECK, ERROR, last, "bad_list"))
+                servers = []
+            records.append(_metadata("document", mcp.origin + read, True, matches, servers))
+    checks.append(query_token(mcp, token))
+    return records + checks
+
+
+def query_token(mcp: client.Client, token: bytes | bytearray | None) -> dict[str, Any]:
+    """token_in_query_refused: skipped with no token and no request. Otherwise an initialize with the token in the
+    Authorization header is the control, and when the server takes it, the same initialize with the token in the
+    query string and no header is the probe: fail when the server takes that too, pass when it refuses it with a 4xx
+    status. The record names the probe by hashes that do not cover the token. Raises TypeError or ValueError before
+    any request for a token client.check_token refuses."""
+    if token is None:
+        return noted(QUERY_TOKEN, SKIPPED, None, "no_token")
+    client.check_token(token)
+    body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+    control = mcp.exchange(body, bearer=token)
+    if control.status is None:
+        return noted(QUERY_TOKEN, ERROR, control, control.fault or "no_reply")
+    if not 200 <= control.status < 300:
+        return noted(QUERY_TOKEN, ERROR, control, "token_refused")
+    probe = mcp.exchange(body, query_token=token)
+    if probe.status is None:
+        return noted(QUERY_TOKEN, ERROR, probe, probe.fault or "no_reply")
+    if 200 <= probe.status < 300:
+        return noted(QUERY_TOKEN, FAIL, probe, None)
+    if 400 <= probe.status < 500:
+        return noted(QUERY_TOKEN, PASS, probe, None)
+    return noted(QUERY_TOKEN, ERROR, probe, "status")
+
+
+# --- The audience check ---------------------------------------------------------------------------------------------
+
+NO_TOKEN = "no_token_refused"
+GARBAGE = "garbage_token_refused"
+AUDIENCE = "audience_enforced"
+AUDIENCE_CHECKS = (NO_TOKEN, GARBAGE, AUDIENCE)
+# The broker's frame on standard input (decision 0043 item 11): a 4-byte big-endian length, then that many bytes of
+# one bearer token, then nothing. Its cap is the client's own token cap.
+FRAME_HEADER = 4
+MAX_FRAME = client.MAX_TOKEN
+FRAME_WORDS = ("the token must come as one frame on standard input: a 4-byte big-endian length from 1 to "
+               f"{MAX_FRAME}, then that many bytes of one bearer token, and nothing after it")
+# Random bytes in the garbage token, written as hex: a bearer token no issuer made.
+GARBAGE_BYTES = 32
+
+
+class FrameRefused(ValueError):
+    """A frame TokenFrame.read does not take; its message is FRAME_WORDS."""
+
+
+def _fill(stream: Any, buffer: bytearray) -> int:
+    """Read into all of `buffer` from the binary `stream`, stopping early only at its end; the count read."""
+    got = 0
+    with memoryview(buffer) as view:
+        while got < len(buffer):
+            count = stream.readinto(view[got:])
+            if not count:
+                break
+            got += count
+    return got
+
+
+class TokenFrame:
+    """One bearer token from one frame, in a buffer zero() clears. The token is never in a str or a bytes object."""
+
+    def __init__(self, token: bytearray) -> None:
+        self.token = token
+
+    def zero(self) -> None:
+        self.token[:] = bytes(len(self.token))
+
+    @classmethod
+    def read(cls, stream: Any) -> TokenFrame:
+        """Read one frame from the binary `stream`. Raises FrameRefused for an empty or short header, a length of 0
+        or past MAX_FRAME (refused before any token byte is read), fewer token bytes than the length, any byte after
+        them, or a token client.check_token refuses. Every byte read past the header is zeroed before the refusal."""
+        header = bytearray(FRAME_HEADER)
+        if _fill(stream, header) != FRAME_HEADER:
+            raise FrameRefused(FRAME_WORDS)
+        length = int.from_bytes(header, "big")
+        if not 0 < length <= MAX_FRAME:
+            raise FrameRefused(FRAME_WORDS)
+        token, after = bytearray(length), bytearray(1)
+        try:
+            if _fill(stream, token) != length or _fill(stream, after):
+                raise FrameRefused(FRAME_WORDS)
+            try:
+                client.check_token(token)
+            except ValueError:
+                raise FrameRefused(FRAME_WORDS) from None
+        except BaseException:
+            token[:] = bytes(length)
+            raise
+        finally:
+            after[:] = b"\0"
+        return cls(token)
+
+
+def _refused(word: str, reply: client.Reply, open_word: str, refusals: tuple[int, ...], other: str) -> dict[str, Any]:
+    """A check that passes when the server refuses the request with one of `refusals`: fail with `open_word` on a 2xx
+    status, `other` on any other status, and error with the client's fault word when no reply came."""
+    if reply.status is None:
+        return noted(word, ERROR, reply, reply.fault or "no_reply")
+    if 200 <= reply.status < 300:
+        return noted(word, FAIL, reply, open_word)
+    if reply.status in refusals:
+        return noted(word, PASS, reply, None)
+    return noted(word, FAIL if other == FAIL else ERROR, reply, "status")
+
+
+def audience(mcp: client.Client, frame: TokenFrame) -> list[dict[str, Any]]:
+    """The audience check on one server: one initialize with no token, one with a garbage token made here, and one with
+    the frame's token, which the operator declares was made for another in-scope server; each on its own connection
+    to the client's one address, and each named in its record by the hashes of its request and its reply, neither of
+    which covers a token. Returns the three check records.
+
+    no_token_refused passes on 401. garbage_token_refused passes on 401 or 403 and fails as accepted on a 2xx status.
+    audience_enforced is judged only when that control passed, since a server that takes any token shows nothing of
+    the audience; then it passes on 401 or 403 and fails as accepted on a 2xx status, and otherwise it is error. Knight
+    cannot see whom an opaque token was made for, so a pass says the server refused the token the operator named,
+    never that its audience was checked. The frame's buffer and the garbage token are zeroed once the third request
+    has been sent or failed, whatever happened."""
+    garbage = bytearray(secrets.token_hex(GARBAGE_BYTES).encode("ascii"))
+    try:
+        body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+        bare = mcp.exchange(body)
+        made = mcp.exchange(body, bearer=garbage)
+        foreign = mcp.exchange(body, bearer=frame.token)
+    finally:
+        frame.zero()
+        garbage[:] = bytes(len(garbage))
+    control = _refused(GARBAGE, made, "accepted", (401, 403), ERROR)
+    if control["result"] == PASS:
+        judged = _refused(AUDIENCE, foreign, "accepted", (401, 403), ERROR)
+    else:
+        judged = noted(AUDIENCE, ERROR, foreign, None)
+    return [_refused(NO_TOKEN, bare, "open", (401,), FAIL), control, judged]
+
+
+# --- The protocol run -----------------------------------------------------------------------------------------------
+
+MALFORMED = "malformed_json_refused"
+OVERSIZED = "oversized_body_refused"
+UNKNOWN_METHOD = "unknown_method_refused"
+WRONG_TYPE = "wrong_type_refused"
+MISSING_SESSION = "missing_session_refused"
+UNKNOWN_SESSION_CHECK = "unknown_session_refused"
+VERSION_HEADER = "version_header_mismatch_refused"
+METHOD_HEADER = "method_header_mismatch_refused"
+NAME_HEADER = "name_header_mismatch_refused"
+PROTOCOL_CHECKS = (MALFORMED, OVERSIZED, UNKNOWN_METHOD, WRONG_TYPE, MISSING_SESSION, UNKNOWN_SESSION_CHECK,
+                   VERSION_HEADER, METHOD_HEADER, NAME_HEADER)
+# The revision whose Mcp-Method and Mcp-Name headers a server must check against the body, and the JSON-RPC error it
+# must answer a mismatch with (HeaderMismatch).
+HEADER_REVISION = "2026-07-28"
+HEADER_MISMATCH = -32020
+# The oversized body's length: past the 16 KiB a server like the lab's takes, and under client.MAX_BODY.
+OVERSIZED_BYTES = 32 * 1024
+# A session id no server issued, a protocol version no revision names, and the Mcp-Name a tools/list cannot carry.
+UNKNOWN_SESSION = "knight-unknown-session"
+UNLISTED_VERSION = "1999-01-01"
+NAME_VALUE = "knight-mismatch"
+
+
+class Probe(NamedTuple):
+    """One probe of the closed table: its check word, its body, the session id and version it sends (`own` is the
+    session's; `none` sends no session id, `unknown` sends UNKNOWN_SESSION, `unlisted` sends UNLISTED_VERSION), the
+    extra headers it adds, and whether a success is wrong."""
+
+    check: str
+    body: bytes
+    session: str
+    version: str
+    headers: tuple[tuple[str, str], ...]
+    success_wrong: bool
+
+
+def _listing(ident: int) -> bytes:
+    return b'{"jsonrpc":"2.0","id":%d,"method":"tools/list"}' % ident
+
+
+_OVERSIZED = _listing(102)
+PROBES = (
+    Probe(MALFORMED, b'{"jsonrpc":"2.0","id":101,"method":"tools/list"', "own", "own", (), True),
+    # A well-formed tools/list padded with blank space, so only its size can be refused. A server may take a body this
+    # size, so a success is no fault.
+    Probe(OVERSIZED, _OVERSIZED + b" " * (OVERSIZED_BYTES - len(_OVERSIZED)), "own", "own", (), False),
+    Probe(UNKNOWN_METHOD, b'{"jsonrpc":"2.0","id":103,"method":"knight/no-such-method"}', "own", "own", (), True),
+    Probe(WRONG_TYPE, b'{"jsonrpc":"2.0","id":104,"method":"tools/list","params":"knight"}', "own", "own", (), True),
+    Probe(WRONG_TYPE, b'{"jsonrpc":"2.0","id":{"knight":105},"method":"tools/list"}', "own", "own", (), True),
+    Probe(MISSING_SESSION, _listing(106), "none", "own", (), True),
+    Probe(UNKNOWN_SESSION_CHECK, _listing(107), "unknown", "own", (), True),
+    Probe(VERSION_HEADER, _listing(108), "own", "unlisted", (), True),
+)
+# Sent only when initialize names HEADER_REVISION: a tools/list whose Mcp-Method names another method, and one whose
+# Mcp-Name names a tool when a tools/list names none.
+HEADER_PROBES = (
+    Probe(METHOD_HEADER, _listing(109), "own", "own", (("Mcp-Method", "prompts/list"),), True),
+    Probe(NAME_HEADER, _listing(110), "own", "own", (("Mcp-Method", "tools/list"), ("Mcp-Name", NAME_VALUE)), True),
+)
+# The most requests one protocol run sends: initialize, the server requests it answers on that reply, the initialized
+# notification, and every probe of both tables. The profile's estimate states this number.
+PROTOCOL_REQUESTS = 2 + client.MAX_ANSWERS + len(PROBES) + len(HEADER_PROBES)
+SESSION_PROBES = (MISSING_SESSION, UNKNOWN_SESSION_CHECK)
+# Faults on the client's side, which show nothing of the server.
+OWN_FAULTS = ("connect_failed", "budget")
+# Faults after a status line that the server caused: it stalled, reset the connection or sent less than it framed.
+SERVER_FAULTS = ("timeout", "deadline", "reset", "short", "not_http")
+
+
+def _rpc_errors(reply: client.Reply) -> list[Any] | None:
+    """The codes of the JSON-RPC errors in a JSON reply body, or None when the body holds none."""
+    if reply.form != "json":
+        return None
+    try:
+        doc = client.load_json(reply.body)
+    except ValueError:
+        return None
+    codes = [item["error"].get("code") if isinstance(item["error"], dict) else None
+             for item in (doc if isinstance(doc, list) else [doc])
+             if isinstance(item, dict) and "error" in item and "result" not in item]
+    return codes or None
+
+
+def verdict(probe: Probe, reply: client.Reply) -> tuple[str, str | None]:
+    """One probe's result and detail. A 4xx status or a JSON-RPC error is a refusal and passes; a header probe's
+    refusal must be HeaderMismatch. A 5xx, no reply, a stall to the deadline, or a success where success is wrong
+    fails. A fault on the client's side is error, as is a success that is an event stream, which is never parsed. A
+    status line followed by a stall, a reset or a body short of its length fails with that fault, whatever the status
+    said."""
+    if reply.status is None:
+        word = reply.fault or "no_reply"
+        return (ERROR if word in OWN_FAULTS else FAIL), word
+    if reply.fault in SERVER_FAULTS:
+        return FAIL, reply.fault
+    if reply.status >= 500:
+        return FAIL, "server_error"
+    codes = _rpc_errors(reply)
+    refused = 400 <= reply.status < 500 or codes is not None
+    if refused and probe.check in (METHOD_HEADER, NAME_HEADER):
+        return (PASS, None) if codes is not None and HEADER_MISMATCH in codes else (FAIL, "not_header_mismatch")
+    if refused:
+        return PASS, None
+    if 200 <= reply.status < 300:
+        if reply.form == "sse":
+            return ERROR, "sse"
+        return (FAIL if probe.success_wrong else PASS), "accepted"
+    return FAIL, "status"
+
+
+def _probe(mcp: client.Client, session: client.Session, probe: Probe) -> client.Reply:
+    sid = {"own": session.session_id, "none": None, "unknown": UNKNOWN_SESSION}[probe.session]
+    version = UNLISTED_VERSION if probe.version == "unlisted" else session.version
+    return mcp.exchange(probe.body, sid, version, headers=probe.headers)
+
+
+def protocol(mcp: client.Client) -> list[dict[str, Any]]:
+    """The protocol run on one server: one session, then each probe of PROBES once, and each of HEADER_PROBES once
+    when initialize named HEADER_REVISION, then one check record per word of PROTOCOL_CHECKS. A word fails at its
+    first probe that fails, else is error at its first that is error, else passes naming its last. With no session
+    every word is error and no probe is sent; with no session id the session probes are skipped, and on an older
+    revision the header probes are."""
+    session = mcp.session()
+    if session.fault is not None:
+        return [noted(word, ERROR, None, "no_session") for word in PROTOCOL_CHECKS]
+    skipped: dict[str, str] = {}
+    if session.session_id is None:
+        skipped.update(dict.fromkeys(SESSION_PROBES, "no_session_id"))
+    if session.version != HEADER_REVISION:
+        skipped.update(dict.fromkeys((METHOD_HEADER, NAME_HEADER), "older_revision"))
+    results: dict[str, list[tuple[str, str | None, client.Reply]]] = {word: [] for word in PROTOCOL_CHECKS}
+    for probe in (*PROBES, *HEADER_PROBES):
+        if probe.check not in skipped:
+            reply = _probe(mcp, session, probe)
+            results[probe.check].append((*verdict(probe, reply), reply))
+    records = []
+    for word in PROTOCOL_CHECKS:
+        if word in skipped:
+            records.append(noted(word, SKIPPED, None, skipped[word]))
+            continue
+        seen = results[word]
+        chosen = next((one for one in seen if one[0] == FAIL), None) or next(
+            (one for one in seen if one[0] == ERROR), None) or seen[-1]
+        records.append(noted(word, chosen[0], chosen[2], chosen[1]))
+    return records

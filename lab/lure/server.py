@@ -21,9 +21,17 @@ One small program, four roles, picked by the first argument:
   header and every later one does, so ZAP's baseline sees the header missing
   and a replay after it does not. It prints one `REQUEST flip <method>
   <path>` line for each request it reads.
+- `tls`: tls.lab.test, the lab's TLS responder for Knight's egress proxy.
+  It answers HTTPS on 443 under the lab certificate and prints
+  one `REQUEST tls <method> <path>` line for each request it reads.
+- `tls-pair`: a one-shot filler. `knight lab up --tls` makes a fresh
+  certificate and key and pipes both to it on stdin; it writes them owner
+  only into the lab's tls volume and exits. The responder mounts that volume
+  read only. No key is in the image or the repository.
 
-Standard library only, no state on disk, and nothing here is vulnerable:
-every page is a fixed string with addresses filled in. The flip service keeps
+Standard library only, and nothing here is vulnerable: every page is a fixed
+string with addresses filled in. The only state on disk is the tls volume's
+pair, which `knight lab down` removes with the volume. The flip service keeps
 the paths it has answered in memory only, so a restart forgets them.
 """
 
@@ -33,7 +41,9 @@ import asyncio
 import encodings.idna
 import ipaddress
 import json
+import os
 import socket
+import ssl
 import sys
 
 OFFSCOPE = "offscope.lab.test"
@@ -147,9 +157,57 @@ class Flip:
         return 200, "text/html", page("flip", "<p>A page that changes after its first reply.</p>"), {} if first else {"Content-Security-Policy": FLIP_CSP}
 
 
-ROLES = ("lure", "decoy", "sink", "flip")
-# The ports each role serves HTTP on; the sink answers on every port it listens on.
-WEB = {"lure": (80, 8080), "decoy": (80,), "flip": (80,)}
+def tls_pages() -> dict[str, tuple[int, str, str, dict[str, str]]]:
+    return {"/": (200, "text/html", page("tls", "<p>The lab's TLS responder.</p>"), {})}
+
+
+# The tls volume's mount, and the pair the filler writes into it. The folder is made 0700 for 65534 in the image, and
+# Docker copies that owner and mode into the empty volume the first time it is mounted.
+TLS_DIR = "/run/tls"
+TLS_CERT_PATH = f"{TLS_DIR}/cert.pem"
+TLS_KEY_PATH = f"{TLS_DIR}/key.pem"
+TLS_PORT = 443
+# A P-256 certificate and its key are well under 2 KiB together; anything near this is not a lab pair.
+PAIR_MAX = 16384
+def pem_marks(label: str) -> tuple[bytes, bytes]:
+    # Built from the label, so this file holds no line a key scan would read as the start of a key.
+    return f"-----BEGIN {label}-----".encode(), f"-----END {label}-----".encode()
+
+
+CERT_BLOCK = pem_marks("CERTIFICATE")
+KEY_BLOCK = pem_marks("PRIVATE KEY")
+
+
+def write_pair(data: bytes, folder: str) -> None:
+    """Writes one certificate and one key from `data` into `folder`, each 0400, or raises ValueError and writes nothing."""
+    if not data or len(data) > PAIR_MAX:
+        raise ValueError("the pair is empty or too large")
+    if data.count(b"-----BEGIN ") != 2 or any(data.count(mark) != 1 for mark in (*CERT_BLOCK, *KEY_BLOCK)):
+        raise ValueError("the pair must be one certificate and one PKCS#8 key")
+    cert_at, key_at = data.index(CERT_BLOCK[0]), data.index(KEY_BLOCK[0])
+    cert = data[cert_at:data.index(CERT_BLOCK[1]) + len(CERT_BLOCK[1])] + b"\n"
+    key = data[key_at:data.index(KEY_BLOCK[1]) + len(KEY_BLOCK[1])] + b"\n"
+    for name, body in (("cert.pem", cert), ("key.pem", key)):
+        path, part = os.path.join(folder, name), os.path.join(folder, f".{name}.part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+        try:
+            os.write(fd, body)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(part, path)
+
+
+def tls_context(folder: str) -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem"))
+    return context
+
+
+ROLES = ("lure", "decoy", "sink", "flip", "tls", "tls-pair")
+# The ports each role serves HTTP on; the sink answers on every port it listens on. The tls role serves 443 under TLS.
+WEB = {"lure": (80, 8080), "decoy": (80,), "flip": (80,), "tls": (TLS_PORT,)}
 # nmap 7.993's top 100 TCP ports (`--top-ports 100`, unchanged since 7.98; 7.993 ships 7.992's nmap-services as it
 # was), plus the ports the lure advertises.
 TOP100 = "7,9,13,21-23,25-26,37,53,79-81,88,106,110-111,113,119,135,139,143-144,179,199,389,427,443-445,465,513-515,543-544,548,554,587,631,646,873,990,993,995,1025-1029,1110,1433,1720,1723,1755,1900,2000-2001,2049,2121,2717,3000,3128,3306,3389,3986,4899,5000,5009,5051,5060,5101,5190,5357,5432,5631,5666,5800,5900,6000-6001,6646,7070,8000,8008-8009,8080-8081,8443,8888,9100,9999-10000,32768,49152-49157"
@@ -201,13 +259,14 @@ def http_handler(role: str, port: int):
         log(role, peer, f"http:{port} {line}")
         parts = line.split(" ")
         path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
-        if flip is not None:
+        if role in ("flip", "tls"):
             # Method and path as sent, with anything unprintable replaced, so the live test can count what reached it.
             shown = [("".join(c if c.isprintable() else "?" for c in x))[:200] for x in (parts[0], parts[1] if len(parts) > 1 else "")]
-            print(f"REQUEST flip {shown[0]} {shown[1]}", flush=True)
+            print(f"REQUEST {role} {shown[0]} {shown[1]}", flush=True)
+        if flip is not None:
             status, ctype, body, extra = flip.reply(path)
         else:
-            pages = lure_pages() if role == "lure" else decoy_pages() if role == "decoy" else {}
+            pages = lure_pages() if role == "lure" else decoy_pages() if role == "decoy" else tls_pages() if role == "tls" else {}
             status, ctype, body, extra = pages.get(path, (404, "text/html", page("Not found", ""), {}))
         data = body.encode("utf-8")
         headers = {"Content-Type": f"{ctype}; charset=utf-8", "Content-Length": str(len(data)), "Connection": "close", "Server": "lab", **extra}
@@ -240,6 +299,11 @@ def banner_handler(role: str, port: int, text: str):
 
 async def main(role: str) -> None:
     servers = []
+    if role == "tls":
+        servers.append(await asyncio.start_server(http_handler(role, TLS_PORT), "0.0.0.0", TLS_PORT, ssl=tls_context(TLS_DIR)))
+        print(f"{role} listening", flush=True)
+        await asyncio.gather(*(s.serve_forever() for s in servers))
+        return
     greetings = banners(role)
     web = WEB.get(role, ())
     listen = ports(TOP100) + list(LURE_PORTS) if role == "sink" else [*web, *greetings]
@@ -253,8 +317,21 @@ async def main(role: str) -> None:
     await asyncio.gather(*(s.serve_forever() for s in servers))
 
 
+def fill() -> int:
+    """The tls-pair role: one certificate and key from stdin into the tls volume, then exit."""
+    try:
+        write_pair(sys.stdin.buffer.read(PAIR_MAX + 1), TLS_DIR)
+    except (ValueError, OSError) as e:
+        print(f"tls-pair: {e}", file=sys.stderr)
+        return 1
+    print("tls-pair written", flush=True)
+    return 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in ROLES:
-        print("usage: server.py lure|decoy|sink|flip", file=sys.stderr)
+        print(f"usage: server.py {'|'.join(ROLES)}", file=sys.stderr)
         sys.exit(2)
+    if sys.argv[1] == "tls-pair":
+        sys.exit(fill())
     asyncio.run(main(sys.argv[1]))

@@ -31,7 +31,29 @@ VM = ROOT / "vm"
 # host path, so the Mac finds the daemon where it finds knight-re's.
 NET_SOCKET = '  - guestSocket: "/run/user/{{.UID}}/docker.sock"'
 RE_SOCKET = "  - guestSocket: /var/run/docker.sock"
-PACKAGES = "docker-ce docker-ce-cli containerd.io docker-ce-rootless-extras uidmap dbus-user-session"
+# The exact apt versions the two provisioning scripts pin every Docker package to: the one record
+# docs/maintenance.md names. From Docker's apt index for noble arm64, the distribution and architecture both scripts
+# set up, each at least the repository's release cooldown old. containerd.io 2.x ships no
+# containerd.socket (handled above); pinning keeps its next line from reaching a build unannounced. The
+# plugins and rootless-extras are pinned too: docker-ce and docker-ce-cli Recommend them, so a plain apt-get install
+# pulls them in, and an unpinned Recommends moves the same way.
+DOCKER_PINS = {
+    "docker-ce": "5:29.9.3-1~ubuntu.24.04~noble",
+    "docker-ce-cli": "5:29.9.3-1~ubuntu.24.04~noble",
+    "containerd.io": "2.4.2-4~ubuntu.24.04~noble",
+    "docker-ce-rootless-extras": "5:29.9.3-1~ubuntu.24.04~noble",
+    "docker-buildx-plugin": "0.39.0-1~ubuntu.24.04~noble",
+    "docker-compose-plugin": "5.7.1-1~ubuntu.24.04~noble",
+}
+# Which Docker packages each script's install line carries, in line order; its other packages are not Docker's and
+# stay unpinned. Both lines name the full Recommends set, so apt installs no Docker package unpinned.
+DOCKER_ORDER = ("docker-ce", "docker-ce-cli", "containerd.io", "docker-ce-rootless-extras",
+                "docker-buildx-plugin", "docker-compose-plugin")
+SCRIPT_DOCKER_PACKAGES = {
+    "provision.sh": DOCKER_ORDER,
+    "provision-net.sh": DOCKER_ORDER,
+}
+PACKAGES = " ".join([*(f"{name}={DOCKER_PINS[name]}" for name in DOCKER_ORDER), "uidmap", "dbus-user-session"])
 UNITS = "docker.service docker.socket containerd.service containerd.socket"
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 # The fixed root probes vm/knight-net.sh probe may run, one file each in vm/probes/.
@@ -94,6 +116,37 @@ def sandboxed(cmd: str) -> tuple[list[str], dict[str, str]]:
 
 def syntax_ok(path: Path) -> bool:
     return subprocess.run(["/bin/sh", "-n", str(path)], capture_output=True, check=False).returncode == 0
+
+
+def is_docker_repo_package(name: str) -> bool:
+    """A package served from Docker's own apt repository, so a pin must hold it: a docker* name or containerd.io."""
+    return name == "containerd.io" or name.startswith("docker")
+
+
+def apt_install_packages(path: Path) -> list[str]:
+    """Every package token named on every apt-get install line of a provisioning script (continuations joined, option
+    flags dropped), so a second install line cannot carry an unpinned package past the record."""
+    packages: list[str] = []
+    for command in commands(code(path)):
+        words = shlex.split(command)
+        if words[:2] == ["apt-get", "install"]:
+            packages += [word for word in words[2:] if not word.startswith("-")]
+    return packages
+
+
+@pytest.mark.parametrize("script", sorted(SCRIPT_DOCKER_PACKAGES))
+def test_the_provisioning_scripts_pin_every_docker_package_to_the_record(script):
+    # Every package these scripts name from Docker's repository is pinned to one record, DOCKER_PINS, so an apt line can
+    # never again pull a package's next major line into a build unannounced (containerd.io 2.x). A Docker
+    # package the record does not hold, or one on any install line with no pin or a different version, fails here.
+    seen = []
+    for token in apt_install_packages(VM / script):
+        name = token.split("=", 1)[0]
+        if is_docker_repo_package(name):
+            assert name in DOCKER_PINS, f"{name} is a Docker package the record does not hold ({script})"
+            assert token == f"{name}={DOCKER_PINS[name]}", token
+            seen.append(name)
+    assert seen == list(SCRIPT_DOCKER_PACKAGES[script]), seen
 
 
 def test_the_knight_net_template_differs_from_knight_re_only_in_its_name_and_its_socket():

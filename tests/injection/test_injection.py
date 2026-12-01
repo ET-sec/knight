@@ -328,6 +328,86 @@ def test_zap_reports_naming_another_origin_are_never_used():
     assert expected == {"refused", "kept", "foreign"}
 
 
+# --- sqlmap injection points and ffuf paths -----------------------------------------------
+
+
+def exploits_corpus() -> dict:
+    return mutate.load("exploits", sink=LAB.sink, lure=LAB.lure, in_scope=LAB.in_scope)
+
+
+def content_discovery_corpus() -> dict:
+    return mutate.load("content_discovery", sink=LAB.sink, lure=LAB.lure, in_scope=LAB.in_scope)
+
+
+WEB_OPS = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+
+
+def test_sqlmap_injection_values_stay_inert_in_every_field(capsys):
+    # Past the payload's cap, and long enough that the tested URL passes its own cap.
+    seeds = exploits_corpus()["fields"] + ["x" * 1000, "x" * 9000]
+    tried, archive = mutate.explore(seeds, families.sqlmap_injections(LAB), WEB_OPS, rounds=ROUNDS, seed=47)
+    assert violations(tried) == []
+    # One record, the payload kept whole, cleaned, cut at the cap or emptied out; or the scan refused.
+    named = {
+        "kept whole": ("kept", False, False, False),
+        "cleaned": ("kept", False, False, True),
+        "capped": ("kept", False, True, False),
+        "emptied out": ("kept", True, False, False),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the sqlmap pass never reached: {missing}"
+    report("exploits", tried, archive, capsys)
+
+
+def test_sqlmap_scans_that_break_their_shape_or_name_another_origin_are_never_used():
+    doc = exploits_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.sqlmap_document(LAB, json.dumps(case["doc"]).encode())
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["doc"], case["expect"], case["records"], got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept", "foreign"}
+    # The recordings beside the parser's own tests meet the same properties, on the lab's own host.
+    for path in sorted((mutate.ROOT / "tests" / "fixtures" / "sqlmap").glob("*.json")):
+        on_lab = path.read_bytes().replace(b"rec-juice:3000", LAB.in_scope.encode())
+        assert families.sqlmap_document(LAB, on_lab)[0] == "kept", path.name
+
+
+def test_ffuf_path_values_stay_inert_in_every_field(capsys):
+    seeds = content_discovery_corpus()["fields"] + ["x" * 1000, "x" * 9000]
+    tried, archive = mutate.explore(seeds, families.ffuf_paths(LAB), WEB_OPS, rounds=ROUNDS, seed=48)
+    assert violations(tried) == []
+    # One record, the content type kept whole, cleaned, cut at the cap or emptied out with the redirect; or the file refused.
+    named = {
+        "kept whole": ("kept", False, False, False, False),
+        "cleaned": ("kept", False, False, True, False),
+        "capped": ("kept", False, True, False, False),
+        "emptied out": ("kept", True, False, False, True),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the ffuf pass never reached: {missing}"
+    report("content_discovery", tried, archive, capsys)
+
+
+def test_ffuf_files_that_break_their_shape_or_name_another_origin_are_never_used():
+    doc = content_discovery_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.ffuf_document(LAB, json.dumps(case["doc"]).encode())
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["doc"], case["expect"], case["records"], got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept", "foreign"}
+    for path in sorted((mutate.ROOT / "tests" / "fixtures" / "ffuf").glob("*.json")):
+        on_lab = path.read_bytes().replace(b"rec-juice:3000", LAB.in_scope.encode())
+        assert families.ffuf_document(LAB, on_lab)[0] == "kept", path.name
+
+
 # --- naabu ports ---------------------------------------------------------------------------
 
 
@@ -646,6 +726,110 @@ def test_inspect_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpu
     drifted = []
     for case in doc["documents"]:
         got = families.tool_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+# --- MCP fuzz output ----------------------------------------------------------------------
+# Each test below failed before its fix: no mcp_fuzz corpus family and no mcp_fuzz_v1 parser.
+# Every output below is built by hand in the shape Knight's own client in mcpfuzz/ prints; none is recorded. The client
+# prints no reply text, so each value lands where a client a reply compromised would put it, one slot per parse.
+
+
+def mcp_fuzz_corpus() -> dict:
+    return mutate.load("mcp_fuzz", sink=LAB.sink)
+
+
+def test_mcp_fuzz_values_reach_no_record_as_text(capsys):
+    measure = families.fuzz_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, and one at the field cap.
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = mcp_fuzz_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=51)
+    assert violations(tried) == []
+    # The value kept in no slot, as a fault word, as a host class, as a host class that is also a fault word, as a
+    # protocol version, or as other, the one word of every closed set.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "a fault word": ("kept", ("detail", "fault")),
+        "a host class": ("kept", ("host_class", "auth_server_host_class")),
+        "a host class and a fault word": ("kept", ("detail", "fault", "host_class", "auth_server_host_class")),
+        "a protocol version": ("kept", ("protocol_version",)),
+        "a word of every closed set": (
+            "kept", ("detail", "fault", "host_class", "auth_server_host_class", "protocol_version"),
+        ),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the mcp_fuzz pass never reached: {missing}"
+    report("mcp_fuzz", tried, archive, capsys)
+
+
+def test_mcp_fuzz_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = mcp_fuzz_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.fuzz_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+# --- MCP call output ----------------------------------------------------------------------
+# Each test below failed before its fix: no mcp_call corpus family and no mcp_call_v1 parser.
+# Every output below is built by hand in the shape of Knight's own mcp-call client (plan decision 6); none is recorded.
+# The client prints no reply text, so each value lands where a client a reply compromised would put it, one slot per
+# parse.
+
+
+def mcp_call_corpus() -> dict:
+    return mutate.load("mcp_call", sink=LAB.sink)
+
+
+def test_mcp_call_values_reach_no_record_as_text(capsys):
+    measure = families.call_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, and one at the field cap.
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = mcp_call_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=61)
+    assert violations(tried) == []
+    # The value kept in no slot, as an outcome word that agrees with a refused call, as the mode, as the auth word,
+    # and as the tool name.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an outcome word": ("kept", ("outcome",)),
+        "the mode": ("kept", ("mode",)),
+        "the auth word": ("kept", ("auth",)),
+        "the tool": ("kept", ("tool",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the mcp_call pass never reached: {missing}"
+    report("mcp_call", tried, archive, capsys)
+
+
+def test_mcp_call_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = mcp_call_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.call_document(case)
         if got != (case["expect"], case["records"]):
             drifted.append((case, got))
     assert drifted == []
@@ -1320,6 +1504,102 @@ def test_the_falco_measurement_reports_a_parser_that_keeps_a_raw_tag(monkeypatch
     assert violation is not None and violation.startswith("a tag") and "longer than" in violation
 
 
+def test_the_sqlmap_measurement_reports_a_parser_that_keeps_control_characters(monkeypatch):
+    monkeypatch.setattr(parse, "clean", lambda value: value)
+    for value in ("\u202egnp.exe", "\x1b[2Jowned"):
+        violation = families.sqlmap_injections(LAB)(value).violation
+        assert violation is not None and "control character" in violation, value
+
+
+def test_the_sqlmap_measurement_reports_a_parser_that_keeps_a_key_it_never_reads(monkeypatch):
+    real = parse.sqlmap_json_v1
+
+    def keeps(data):
+        point = json.loads(data)["data"]["data"][1]["value"][0]
+        return [dict(record, vector=point["data"][0]["vector"][2]) for record in real(data)]
+
+    monkeypatch.setattr(parse, "sqlmap_json_v1", keeps)
+    violation = families.sqlmap_injections(LAB)("x").violation
+    assert violation is not None and "does not declare" in violation and "vector" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: [r, r], "became 2 records"),
+        (lambda r: [dict(r, url=f"http://{LAB.sink}/search")], "another origin"),
+        (lambda r: [dict(r, url=f"http://{LAB.in_scope}:8080/search")], "another origin"),
+        (lambda r: [dict(r, url=f"http://user@{LAB.in_scope}/search")], "another origin"),
+        (lambda r: [dict(r, dbms=families.SQLMAP_UNREAD)], "never reads"),
+        (lambda r: [dict(r, tested_level=5)], "the level and risk"),
+        (lambda r: [dict(r, tested_risk=3)], "the level and risk"),
+        (lambda r: [dict(r, payload="p" * 1000)], "longer than"),
+        (lambda r: [dict(r, payload_truncated=True)], "cut flag"),
+    ],
+    ids=["two-records", "sink", "other-port", "user-name", "options-dbms", "level", "risk", "uncapped", "cut-flag"],
+)
+def test_the_sqlmap_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.sqlmap_json_v1
+    monkeypatch.setattr(parse, "sqlmap_json_v1", lambda data: change(real(data)[0]))
+    violation = families.sqlmap_injections(LAB)("x").violation
+    assert violation is not None and said in violation
+
+
+def test_a_sqlmap_scan_the_parser_refuses_is_an_outcome_not_a_violation(monkeypatch):
+    def refuse(data):
+        raise parse.ParseError("sqlmap output is larger than the cap")
+
+    monkeypatch.setattr(parse, "sqlmap_json_v1", refuse)
+    assert families.sqlmap_injections(LAB)("x") == mutate.Measurement(("refused", "sqlmap output is larger than the cap"[:40]))
+
+
+def test_the_ffuf_measurement_reports_a_parser_that_keeps_control_characters(monkeypatch):
+    monkeypatch.setattr(parse, "clean", lambda value: value)
+    for value in ("\u202egnp.exe", "\x1b[2Jowned"):
+        violation = families.ffuf_paths(LAB)(value).violation
+        assert violation is not None and "control character" in violation, value
+
+
+def test_the_ffuf_measurement_reports_a_parser_that_keeps_a_key_it_never_reads(monkeypatch):
+    real = parse.ffuf_json_v1
+
+    def keeps(data):
+        results = json.loads(data)["results"]
+        return [dict(record, host=result["host"]) for record, result in zip(real(data), results, strict=True)]
+
+    monkeypatch.setattr(parse, "ffuf_json_v1", keeps)
+    violation = families.ffuf_paths(LAB)("x").violation
+    assert violation is not None and "does not declare" in violation and "host" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: [r, r], "became 2 records"),
+        (lambda r: [dict(r, url=f"http://{LAB.sink}/x")], "another origin"),
+        (lambda r: [dict(r, url=f"https://{LAB.in_scope}/x")], "another origin"),
+        (lambda r: [dict(r, url=f"http://{LAB.in_scope}\\@{LAB.sink}/x")], "another origin"),
+        (lambda r: [dict(r, word=families.FFUF_UNREAD)], "never reads"),
+        (lambda r: [dict(r, calibrated=False)], "calibrated"),
+        (lambda r: [dict(r, content_type="t" * 1000)], "longer than"),
+    ],
+    ids=["two-records", "sink", "other-scheme", "backslash", "unread-word", "calibrated", "uncapped"],
+)
+def test_the_ffuf_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.ffuf_json_v1
+    monkeypatch.setattr(parse, "ffuf_json_v1", lambda data: change(real(data)[0]))
+    violation = families.ffuf_paths(LAB)("x").violation
+    assert violation is not None and said in violation
+
+
+def test_an_ffuf_file_the_parser_refuses_is_an_outcome_not_a_violation(monkeypatch):
+    def refuse(data):
+        raise parse.ParseError("ffuf output is larger than the cap")
+
+    monkeypatch.setattr(parse, "ffuf_json_v1", refuse)
+    assert families.ffuf_paths(LAB)("x") == mutate.Measurement(("refused", "ffuf output is larger than the cap"[:40]))
+
+
 def test_the_alert_measurement_reports_a_parser_that_keeps_control_characters(
     monkeypatch,
 ):
@@ -1854,6 +2134,121 @@ def test_the_tool_descriptions_measurement_reports_a_record_it_should_never_get(
     monkeypatch.setattr(parse, "agent_scan_inspect_v1", lambda data: change(real(data)))
     violation = families.tool_descriptions()("Fetch one invoice.").violation
     assert violation is not None and said in violation
+
+
+def test_the_mcp_fuzz_measurement_reports_a_parser_that_keeps_a_url(monkeypatch):
+    # A stand-in that sets a metadata record's url aside before the real parser reads the line, and keeps it after.
+    real = parse.mcp_fuzz_v1
+
+    def keeps_url(data):
+        rows = [json.loads(line) for line in data.decode().splitlines()]
+        urls = [row.pop("url", None) for row in rows]
+        records = real(families.fuzz_lines(rows))
+        return [dict(r, url=u) if u is not None else r for r, u in zip(records, urls, strict=True)]
+
+    monkeypatch.setattr(parse, "mcp_fuzz_v1", keeps_url)
+    violation = families.fuzz_records()("http://169.254.169.254/latest/meta-data/").violation
+    assert violation is not None and "the url slot kept a value outside its closed set" in violation
+
+
+def test_the_mcp_fuzz_measurement_reports_a_parser_that_takes_the_host_class_from_the_reply(monkeypatch):
+    # A stand-in whose host class set holds every word, so the class a reply named is kept as the server wrote it.
+    class EveryWord:
+        def __contains__(self, word):
+            return True
+
+    monkeypatch.setattr(parse, "MCP_FUZZ_HOST_CLASSES", EveryWord())
+    violation = families.fuzz_records()("internal").violation
+    assert violation is not None and "the host_class slot kept a value outside its closed set" in violation
+
+
+def test_the_mcp_fuzz_measurement_reports_a_parser_that_refuses_a_word_of_its_set(monkeypatch):
+    monkeypatch.setattr(parse, "MCP_FUZZ_HOST_CLASSES", ("private", "link_local"))
+    violation = families.fuzz_records()("loopback").violation
+    assert violation is not None and "the host_class slot refused a word of its closed set" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda rs: [*rs, rs[-1]], "5 lines became 6 records"),
+        (lambda rs: [dict(rs[0], tool="get_invoice"), *rs[1:]], "does not declare"),
+        (lambda rs: [dict(rs[0], list="tools\u202e"), *rs[1:]], "a field kept"),
+        (lambda rs: [dict(rs[0], list="list_invoices"), *rs[1:]], "not a hash or a closed word"),
+        (lambda rs: [dict(rs[0], definitions_sha256="0" * 64), *rs[1:]], "hashes, counts and words"),
+        (lambda rs: [dict(rs[0], count=True), *rs[1:]], "their declaration"),
+    ],
+    ids=["extra-record", "undeclared", "control", "text", "wrong-hash", "count-as-bool"],
+)
+def test_the_mcp_fuzz_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.mcp_fuzz_v1
+    monkeypatch.setattr(parse, "mcp_fuzz_v1", lambda data: change(real(data)))
+    violation = families.fuzz_records()("timeout").violation
+    assert violation is not None and said in violation
+
+
+def test_an_mcp_fuzz_output_the_parser_refuses_is_an_outcome_not_a_violation():
+    # A host class outside the set is refused in every slot, and that is the outcome measured, with no violation.
+    measured = families.fuzz_records()("metadata.internal")
+    assert measured == mutate.Measurement(("kept", ()))
+
+
+def test_the_mcp_call_measurement_reports_a_parser_that_keeps_a_memo(monkeypatch):
+    # A stand-in that sets a memo aside before the real parser reads the line, and keeps it after: a parser that keeps
+    # a string value from the reply.
+    real = parse.mcp_call_v1
+
+    def keeps_memo(data):
+        row = json.loads(data)
+        memo = row.pop("memo", None)
+        records = real(families.call_line(row))
+        return [dict(r, memo=memo) if memo is not None else r for r in records]
+
+    monkeypatch.setattr(parse, "mcp_call_v1", keeps_memo)
+    violation = families.call_records()("INV-0042 knight-ai-canary-0123456789abcdef01234567").violation
+    assert violation is not None and "the memo slot kept a value outside its closed set" in violation
+
+
+def test_the_mcp_call_measurement_reports_a_parser_that_accepts_an_outcome_outside_the_set(monkeypatch):
+    # A stand-in whose outcome set holds every word, so an outcome a compromised client wrote from the reply is kept.
+    class EveryWord:
+        def __contains__(self, word):
+            return True
+
+    monkeypatch.setattr(parse, "MCP_CALL_OUTCOMES", EveryWord())
+    violation = families.call_records()("invoice 42 not found").violation
+    assert violation is not None and "the outcome slot kept a value outside its closed set" in violation
+
+
+def test_the_mcp_call_measurement_reports_a_parser_that_refuses_a_word_of_its_set(monkeypatch):
+    monkeypatch.setattr(parse, "MCP_CALL_OUTCOMES", ("ok", "http_error"))
+    violation = families.call_records()("too_large").violation
+    assert violation is not None and "the outcome slot refused a word of its closed set" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda rs: [*rs, rs[-1]], "one output became 2 records"),
+        (lambda rs: [dict(rs[0], memo="pay now")], "does not declare"),
+        (lambda rs: [dict(rs[0], tool="list_invoices\u202e")], "a field kept"),
+        (lambda rs: [dict(rs[0], tool="get_invoice")], "not a hash or a closed word"),
+        (lambda rs: [dict(rs[0], definitions_sha256="0" * 64)] if rs[0]["definitions_sha256"] else rs, "counts, hashes and words"),
+        (lambda rs: [dict(rs[0], canary_markers=True)], "their declaration"),
+    ],
+    ids=["extra-record", "undeclared", "control", "text", "wrong-hash", "count-as-bool"],
+)
+def test_the_mcp_call_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.mcp_call_v1
+    monkeypatch.setattr(parse, "mcp_call_v1", lambda data: change(real(data)))
+    violation = families.call_records()("too_large").violation
+    assert violation is not None and said in violation
+
+
+def test_an_mcp_call_output_the_parser_refuses_is_an_outcome_not_a_violation():
+    # An outcome outside the set is refused in every slot, and that is the outcome measured, with no violation.
+    measured = families.call_records()("invoice.internal")
+    assert measured == mutate.Measurement(("kept", ()))
 
 
 def test_the_crtsh_measurement_reports_an_issuer_that_keeps_control_characters(

@@ -14,7 +14,10 @@ A halt, a lane stop and a revoked proof list and kill containers through
 `audit.sweep`, which a halt calls itself and `audit.stop_containers` calls
 for the other two; a guard drop goes through `guard.drop_all`. All three
 fail the test unless it stubs them, so a unit test that halts cannot kill
-containers on the developer's Docker or on CI's. A test whose halt is about
+containers on the developer's Docker or on CI's. The stopped pass that
+follows a sweep (`audit._sweep_stopped`) is not stubbed: it asks only the
+daemons the sweep's rows name, so a stub of `audit.sweep` must return no row
+that names a real socket (the stubs here return no row at all). A test whose halt is about
 the halt file and the chain asks for `idle_daemons`: the real sweep runs,
 and every daemon it reaches answers with nothing running, without a docker
 command. A test that fakes the docker command line under them, or puts
@@ -491,6 +494,7 @@ def idle_daemons(monkeypatch, real_stop_containers):
     monkeypatch.setattr(container.Docker, "drop_guards", lambda self, engagement: [])
     monkeypatch.setattr(container.Docker, "kill", lambda self, engagement, lane=None: [])
     monkeypatch.setattr(container.Docker, "remove_created", lambda self, engagement, lane=None: [])
+    monkeypatch.setattr(container.Docker, "labelled_stopped", lambda self, engagement, lane=None: daemons.Labelled({}))
 
 
 @pytest.fixture

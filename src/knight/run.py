@@ -26,6 +26,21 @@ Order matters, and every step fails closed:
    `infra_fatal`, with no record. A refusal recorded before the anchor is
    asked reads the card first, the same way. So a call the anchor refuses
    writes nothing, not even the engagement's key.
+   A profile that takes its key on standard input and is no row of
+   toolkey.PROFILES is refused with the profile's own refusals
+   (run.token_route). For a row of the table, once the call is no dry run
+   and before the owner's proof, the gate and any lookup, toolkey.ready
+   checks the slot of the row's tool and the server the call's
+   mcp_server_ref input names: a slot with no token, a token past the age
+   cap or one the chain does not name refuses the call, and nothing is
+   opened. The token itself opens only after the gate, once the argument
+   vector is built (step 6), and never in a dry run.
+   A token call never runs behind the egress proxy: its token would land in
+   the proxy's sealed exchange log the harness watch never searches, so a
+   profile that names both a stdin token and the egress proxy is refused
+   here in the first try, before the gate and any lookup and a dry run too,
+   and refused again below the gate as a bug's net (token_route's caller and
+   the guard above the token open).
 2. Refuse a run id the verified audit chain names in an
    `injection_suspected` or `credential_revoke` entry that no
    `pause_acknowledged` entry signed with the operator's key answers
@@ -131,7 +146,16 @@ Order matters, and every step fails closed:
    that landed since the pause check, an ended window, an expired
    approval, an approval nonce the chain already names, a plan claim that
    no longer holds, a busy address slot (`infra_transient`) and a spent
-   call budget (`infra_transient`). The entry holds the call id, run,
+   call budget (`infra_transient`). For a token call the same check then
+   spends the slot's token (toolkey.spend_at_commit): a slot whose file is
+   gone or holds another key, a chain that no longer names the key live,
+   or an age at or past the cap by the run's clock refuses the commit, so
+   no start is written and the approval and plan rank are not spent;
+   otherwise the slot's `tool_key` removed entry is written just ahead of
+   the start, in the same write, and the file is removed once that write
+   is on disk, under the same lock (toolkey.unlink_spent), so a second
+   call needs a second token and a commit that fails before its write
+   leaves the token as it was. The entry holds the call id, run,
    lane, tool, daemon, target and address, the call's hard deadline
    (`deadline`), the plan claim for a planned call, the approval spend
    for an approved one, and `source`, the address the call's guard gives
@@ -147,7 +171,30 @@ Order matters, and every step fails closed:
    container.py does this step for this lane and the osint lane alike; the
    call's record and its `call` entry name the start, so a halt finds the
    daemon even if this process dies.
-7. Seal the output and the run record to the engagement's key, each named in
+7. A token call's output is first searched for its token, once the call
+   knows whether a halt, a lane stop or the run's own stop killed it
+   (run.token_in_output). The whole token is a hit in either stream; a
+   stream token_cut named cut is a partial hit when it ends in the token's
+   first bytes. A stream is cut by its cap, by a stop, by a non-clean memory
+   verdict (weighed first, so a memory kill at any exit is seen) or by any
+   non-zero exit, a signal death (128 plus the signal, or a negative code) and
+   a docker run failure of 125 to 127 among them: Knight fails closed, since it
+   cannot tell a crash mid-token from a deliberate non-zero exit. On either hit neither stream is stored and
+   nothing the tool wrote is quoted. A killed call stays halted with its
+   class and cause and the record names the hit beside it. Any other call
+   with the whole token fails as the tool's (KEY_IN_OUTPUT, failure
+   key_in_output, class `tool`). A partial tail may be the token's start or
+   chance, so it is never recorded as key_in_output: it adds its own words
+   (KEY_TAIL_IN_OUTPUT), and the call keeps the reason its memory verdict, its
+   exit or its cap gives it, the memory verdict weighed as the untailed path
+   below weighs it (tool_exit on a memory kill, Docker's own on an unknown
+   verdict), and after a clean exit the output_cap a standard error at its cap
+   left. The same verdict's facts ride on every token-call exit whose tool
+   returned: a whole token (key_in_output), a standard output past its cap
+   (output_cap), the tail exits, and a halt. A call Knight itself kills at its
+   timeout or at the window end reads no memory record, so it carries no
+   verdict fact and stores nothing the tool wrote.
+   Seal the output and the run record to the engagement's key, each named in
    the chain by its plaintext SHA-256 (records.py). The call entry and the
    run record carry `attack_ids`, the profile's ATT&CK technique ids, and
    `source_address`, the address the commit recorded, each null for a call
@@ -212,14 +259,15 @@ import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 import ipaddress
 
 import yaml
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, confine, container, credential, daemons, decision, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, wire
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, broker, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -233,16 +281,28 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon")
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy")
 GATED_CLASSES = {"exploit", "capture"}
-# What a failed call's record says failed (its `failure` field). The graph counts two against an origin (graph.py):
-# the tool's own exit, and output the parser refused. output_manifest, a stream that broke its declared output
+# What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
+# lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
+# cap (secrets_capped, below). output_manifest, a stream that broke its declared output
 # manifest, is class tool (failure.TOOL) and still never counts: it is left out of graph.COUNTED_FAILURES on purpose.
 # sandbox_violation, a parser its sandbox stopped, is class target_caused, and nothing counts it yet:
 # the call failed rather than being refused, so neither the injection pause nor a run credential
 # counts it, and it is left out of graph.COUNTED_FAILURES on purpose, so a crawl its sandbox stopped is planned again,
 # as after a harness error. Counting it toward the injection pause is not built yet.
-FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation")
+# secrets_capped, the scrub refusing a flood of more distinct secrets than loot.MAX_SECRETS, is class target_caused and
+# is counted (graph.COUNTED_FAILURES and rules/caps.py COUNTED): the flood is the target's doing, so a crawl that keeps
+# drawing it stops after the cap rather than being planned without end, as a parser refusal does.
+# key_in_output, a token call whose output held the token it was handed (KEY_IN_OUTPUT), is class tool on a call that
+# otherwise ended; a call a halt, a lane stop or the run's own stop killed stays halted with that halt's class and
+# cause, and its record names key_in_output beside them. Like output_manifest and sandbox_violation it is left out of
+# graph.COUNTED_FAILURES on purpose, so a leaked token never adds to the tool-exit count.
+# egress_proxy (PROXY_FAILURE) is a proxied call its egress proxy stopped at one of its per-call caps or that sent
+# nothing upstream: class tool, kept apart from output_cap, which is the tool's own output alone, and never counted.
+# A proxied tool the memory verdict reads killed is filed first as its own exit (tool_exit, or output_cap when its
+# stdout is over the cap), never egress_proxy: the kill is the truer cause (_execute weighs the verdict first).
+FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
@@ -279,6 +339,71 @@ AI_HOST_HEADER = re.compile(r"(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Z
 NO_MCP_SERVER = ("this profile reaches the MCP server the signed scope lists for the call's target and port, and the "
                  "scope's mcp_servers names no one entry for it; list exactly one entry for the target and port and sign "
                  "the scope again")
+# The fixed words foreign_servers refuses an mcp_server_ref input in: they name no id, target, port or path.
+FOREIGN_OWN = ("the foreign server is the call's own MCP server; the audience check needs another server the signed "
+               "scope lists")
+FOREIGN_NONE = "the foreign server is not an id of the signed scope's mcp_servers; name an entry the scope lists"
+FOREIGN_SEVERAL = ("the foreign server is the id of more than one of the signed scope's mcp_servers entries; give each "
+                   "entry its own id and sign the scope again")
+# The fixed words a call that takes a token on its standard input (toolkey.PROFILES) is refused or failed in: they name
+# no profile, slot or server, and never a byte of a token or of what the tool wrote.
+STDIN_OUTSIDE_TABLE = ("this profile takes a key on its standard input and is no row of the token table, which names the "
+                       "only profiles a token is handed to")
+NO_TOKEN_SERVER = ("this profile of the token table names no one MCP server input, so no token slot can be picked for "
+                   "its call")
+KEY_IN_OUTPUT = ("the tool's output holds the token it was handed, so neither its standard output nor its standard error "
+                 "is kept")
+# A stream token_cut named cut (its cap, a stop, a non-clean memory verdict or any non-zero exit) whose last bytes are
+# the token's first ones (run.token_in_output's partial tail): they may be the token's start or chance, so the call is
+# never recorded as one whose output held its token, and its output is withheld all the same.
+KEY_TAIL_IN_OUTPUT = ("the tool's output was cut and ends in what may be the start of the token it was handed, so "
+                      "neither its standard output nor its standard error is kept")
+# The two hits run.token_in_output tells apart: the whole token in either stream, and a cut stream's partial tail.
+TOKEN_WHOLE, TOKEN_TAIL = "whole_token", "token_tail"
+# A token call never runs behind the egress proxy: a tool that presented its token to the
+# server would leave it in the proxy's sealed exchange log, which the token watch never searches. Profile
+# validation refuses a profile that names both a proxy and a stdin credential; _execute fails the call closed in
+# these words should one ever reach the run, before the token is opened or any egress authority is made.
+TOKEN_BEHIND_PROXY = ("this profile takes a token on its standard input and runs behind the egress proxy; a token call "
+                      "does not run behind the proxy, so its token is never put in the proxy's sealed log")
+# The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
+# address and the path of the call's trust file inside the tool's container. No input can name either slot.
+PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
+# A proxied call whose proxy ended at one of its per-call caps (egress/serve.py, `exchange_cap` or `log_bytes_cap`):
+# the call fails with that code and these fixed words, its record's failure word is PROXY_FAILURE, never output_cap,
+# and its sealed exchange log holds nothing past the cap. Any other end the proxy gave (another fixed code, a garbled
+# report, no done) fails it as PROXY_BROKE. All of this holds unless the memory verdict reads killed, when the call is
+# filed as the kill first (tool_exit, or output_cap when its stdout is over the cap) and none of these proxy codes
+# apply, though the proxy's facts stay sealed beside it. No word of what the proxy framed reaches the reason.
+PROXY_FAILURE = "egress_proxy"
+PROXY_EXCHANGE_CAP, PROXY_LOG_CAP, PROXY_BROKE = "exchange_cap", "log_bytes_cap", "proxy_broke"
+PROXY_EXCHANGE_REASON = "the egress proxy reached the call's exchange cap and refused the rest; the call's output is not used"
+PROXY_LOG_REASON = "the egress proxy reached the call's log byte cap and refused the rest; the call's output is not used"
+PROXY_CAPS = {PROXY_EXCHANGE_CAP: PROXY_EXCHANGE_REASON, PROXY_LOG_CAP: PROXY_LOG_REASON}
+PROXY_BROKE_REASON = "the egress proxy did not end as it ends after a whole call; the call's output is not used"
+# A replay whose proxy framed a request other than the one built for the call (findings.request), whatever the tool
+# said it wrote, or framed and refused fewer requests than the tool says it wrote: the proxy is the second witness of
+# the request (decision 10). A replay whose proxy framed none and refused every send it was asked for sent
+# nothing upstream: PROXY_UNSENT, with the proxy's fixed refusal codes counted in its reason (proxy_refusals), the
+# failure word PROXY_FAILURE and class tool, so nothing counts it against the origin (proxy_witness).
+PROXY_REQUEST = "proxy_request"
+PROXY_REQUEST_REASON = "the egress proxy saw a request other than the one built for this call; nothing from it is used"
+PROXY_UNSENT = "proxy_unsent"
+# The send error the parent records for a send the proxy framed no reply for: the proxy answered that send itself with a
+# 421 or 502 refusal, so the reply is Knight's, never the target's, and the send did not arrive (decision 10).
+PROXY_NO_REPLY_SEND = "the egress proxy framed no reply for this send and answered it itself, so nothing from the target arrived"
+# The send error for a send the proxy did frame a reply for, but whose bytes the harness reply parser could not read
+# (a reply head past the cap, a status outside 100 to 599, a framing the proxy would refuse). It is told
+# apart from PROXY_NO_REPLY_SEND so the sealed record says what happened: a reply came, Knight could not read it.
+PROXY_REPLY_UNREAD = "the egress proxy framed a reply for this send that the harness could not read, so none of it is used"
+# The name the record gives the parse of the proxy's framed reply bytes (egress.parse_reply, parse.replies_from_proxy):
+# its own name, a different input from the tool's replay_v1 output, run in the harness and not the parser sandbox
+# (reply_parser_sandbox is `none`), with the kept records checked against replay_v1's declared fields.
+EGRESS_REPLY_PARSER = "egress_reply_v1"
+# Why a proxied call on knight-net's daemon is refused before anything is built or claimed: the tool's trust file is a
+# bind mount of a path on the harness host (container.trust_file), and knight-net's VM mounts no host folder.
+PROXY_KNIGHT_NET = ("this profile runs through the egress proxy, whose trust file is a bind mount of a harness host path "
+                    "that knight-net's VM cannot see, so a proxied call is not run on knight-net")
 # The schemes of an mcp_servers entry that mcp_slots lets into a command line: the scope schema's scheme enum, which
 # matches the schemes agent-scan/run takes. Its path is held to AI_PATH and AI_MAX_PATH, the schema's path pattern for
 # both lists.
@@ -301,15 +426,63 @@ UNROUTED_REASON = "the parser's record field has no route in Knight; nothing fro
 # A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
 # a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
+# A call record whose `record` word is not the call's profile, or whose tool is not the call's tool input: the client
+# printed a record for a call this one never asked for, so it is the tool's word alone. The words are fixed, so no word
+# the output gave reaches the chain (execute).
+UNASKED_CALL_REASON = "the call record names a profile or tool other than the ones this call asked for; nothing from it is used"
+# A call record of the call's own profile and tool whose outcome says no tools/call was sent (no tool list was read,
+# or the client refused the call on it), or that its reply was not read (parse.MCP_CALL_ANSWERED): the client exits 0
+# on every outcome, so the call is failed here, never done. The record is kept, as it holds closed words and hashes.
+CALL_NOT_SENT_REASON = ("the call client sent no tools/call: the server's session or tool list failed, or its tool list "
+                        "did not hold the tool as approved; the record keeps the outcome")
+# "Tried", since a connect that failed after the tool list sent nothing; a 2xx with no body is named
+# on its own, since that HTTP reply did not fail.
+CALL_UNREAD_REASON = ("the call client tried its tools/call and read no JSON-RPC reply to it: the connection or the HTTP "
+                      "reply failed, a 2xx reply carried no body, or the reply was an event stream or past its cap; the "
+                      "record keeps the outcome")
+# The check words each mcp-fuzz profile's run writes (mcpfuzz/checks.py, which this harness cannot import): a fuzz
+# record of any other check is the tool's word alone, as a probe of another module is, so the call fails in fixed words
+# (UNASKED_FUZZ_REASON) and files none of them. A profile not listed here writes no check at all.
+FUZZ_CHECKS = {
+    # The audience run is an authorization run given a foreign server, so it writes the authorization checks and then
+    # its own three: its row is a superset of the authorization row, not a copy.
+    "audience": ("challenge_present", "metadata_published", "metadata_resource_matches", "auth_server_not_internal",
+                 "token_in_query_refused", "no_token_refused", "garbage_token_refused", "audience_enforced"),
+    "definitions": ("definitions_stable_in_session", "definitions_stable_across_sessions"),
+    "authorization": ("challenge_present", "metadata_published", "metadata_resource_matches", "auth_server_not_internal",
+                      "token_in_query_refused"),
+    "protocol": ("malformed_json_refused", "oversized_body_refused", "unknown_method_refused", "wrong_type_refused",
+                 "missing_session_refused", "unknown_session_refused", "version_header_mismatch_refused",
+                 "method_header_mismatch_refused", "name_header_mismatch_refused"),
+}
+# The record kinds each mcp-fuzz profile's run writes (mcpfuzz/checks.py
+# and the client's one server record): a record of any other kind, such as a metadata record on a definitions call or
+# tools lists on a protocol call, is the tool's word alone too, so findings never build an auth server or rug pull
+# finding on data that run never reads. A profile not listed here writes no kind at all, so a fuzz record on its call
+# fails it.
+FUZZ_KINDS = {
+    # The audience run is an authorization run given a foreign server, so it writes the authorization run's kinds: a
+    # metadata record whenever the server publishes RFC 9728 metadata, which the run.execute fuzz arm's kind check must
+    # keep.
+    "audience": ("check", "metadata", "server"),
+    "definitions": ("definitions", "check", "server"),
+    "authorization": ("check", "metadata", "server"),
+    "protocol": ("check", "server"),
+}
+UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile this call asked for does not write; "
+                       "nothing from it is used")
 # The record fields execute's parse files in a Result attribute of their own, and the ones it refuses until a branch
 # for them lands: a browser capture's exchanges and a WebSocket capture's frames. Any field in neither fails the call
-# as UNROUTED_FIELD too. A new parser's field moves into ROUTED_FIELDS in the commit that adds its branch.
-ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory")
+# as UNROUTED_FIELD too. A new parser's field moves into ROUTED_FIELDS in the commit that adds its branch. injections
+# hold the injection points sqlmap found (parse.sqlmap_json_v1), and paths the paths ffuf found (parse.ffuf_json_v1),
+# fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls holds what Knight's own
+# MCP call client got back from one tools/call (parse.mcp_call_v1).
+ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls")
 REFUSED_FIELDS = ("exchanges", "frames")
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
-_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "assets")
+_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -352,6 +525,79 @@ def under_chain_lock() -> bool:
     return bool(getattr(_under_lock, "asking", False))
 
 
+# The fixed Knight phrases the memory verdict gives for an out-of-memory (OOM) kill, one per outcome of the two sources
+# (OOM-FC K3, sanitized-tier rule: a closed set of Knight's own words, never the daemon's). `MEM_BOTH` covers Docker
+# recording a kill with the parent counting it or the count unreadable; `MEM_DISAGREE` the parent not counting a kill
+# Docker recorded (sealed as a fault in the new source); `MEM_LOST` the parent counting one Docker's record did not;
+# `MEM_COUNT_ONLY` the parent counting one while Docker's record cannot be read; the three `cannot tell` phrases the
+# uncertain combinations.
+MEM_BOTH = "killed by its memory limit (Docker recorded it)"
+MEM_DISAGREE = "killed by its memory limit (Docker recorded it; the call's cgroup did not count it)"
+MEM_LOST = "a memory kill was counted in the call's cgroup, and Docker did not record it"
+MEM_COUNT_ONLY = "a memory kill was counted in the call's cgroup; Docker's record cannot be read"
+MEM_NO_DOCKER = "cannot tell whether the memory limit killed a process: Docker's record cannot be read"
+MEM_NO_COUNT = "cannot tell whether the memory limit killed a process: the call's cgroup cannot be read"
+MEM_NEITHER = "cannot tell whether the memory limit killed a process: neither record can be read"
+
+
+@dataclass(frozen=True)
+class MemoryVerdict:
+    """What Docker's record (State.OOMKilled) and the call's own Knight-owned parent cgroup count (OOM-FC) together
+    say about a memory kill, weighed in one place (`memory_verdict`). One of three outcomes:
+
+    - "clean": no memory kill and no uncertainty. The tool's exit alone decides done or failed, as before OOM-FC. The
+      only outcome a call may end done on (at exit 0).
+    - "killed": a memory kill. The call fails whatever the tool exited and nothing it wrote is parsed, as a tool's own
+      exit does (the class of a 137); `reason` is the fixed phrase, failure class TOOL.
+    - "unknown": neither source could settle it. The call fails closed, class INFRA_TRANSIENT, with `reason` the fixed
+      phrase; no reader reads it done. The caller keeps the `code in DOCKER_EXITS` guard: a 125 to 127 is the
+      daemon's own exit and is failed as Docker's, as today, not forced closed here.
+
+    A disagreement, Docker recording a kill the parent did not count (docker True, count False), is a fault in the new
+    source to be seen; it is sealed in the record through the reason phrase itself (`MEM_DISAGREE`, which names it), so
+    the verdict carries no separate flag. A fixed memory object in every run record (the count beside Docker's record on
+    a done call too) is not yet built (LIMITATIONS).
+    """
+
+    outcome: str
+    reason: str | None
+
+
+def memory_verdict(docker: bool | None, count: bool | None) -> MemoryVerdict:
+    """Weigh Docker's record and the parent cgroup count per the OOM-FC truth table (plan section 2(iii), K3).
+
+    `docker` is MemoryRecord.oom_killed: True the daemon recorded a memory kill, False it recorded none, None Knight
+    could not read it. `count` is MemoryRecord.counted: True the parent's oom_kill rose between the holder's before and
+    after reads, False it was unchanged, None it could not be told. The tool's exit is not read: the kernel counts a
+    host-wide OOM kill in the parent too (M5; cgroup-v2.rst oom_kill, "any kind of OOM killer"), so both sources read
+    clean on any exit, 137 included, means no memory kill, and the exit alone fails the call downstream as today. A
+    Knight kill (a timeout, a halt, a lane stop) is decided by the caller before this; the in-image wrapper's own kill
+    frame keeps its reason too, unless a source counted a memory kill, as the table's last rows say.
+    """
+    if count is True:
+        # The parent counted a kill: killed whatever Docker says. Docker only chooses the words.
+        if docker is False:
+            return MemoryVerdict("killed", MEM_LOST)
+        if docker is None:
+            return MemoryVerdict("killed", MEM_COUNT_ONLY)
+        return MemoryVerdict("killed", MEM_BOTH)
+    if docker is True:
+        # Docker recorded a kill. Killed; if the parent was read and did not count it, the MEM_DISAGREE reason seals the
+        # disagreement (a fault in the new source) in the record itself; there is no separate flag to read.
+        if count is False:
+            return MemoryVerdict("killed", MEM_DISAGREE)
+        return MemoryVerdict("killed", MEM_BOTH)
+    if docker is False and count is False:
+        # Both read, neither a kill: the only clean combination. The exit alone decides done or failed.
+        return MemoryVerdict("clean", None)
+    # One or both sources unreadable, and nothing recorded a kill: cannot tell, fail closed.
+    if docker is None and count is None:
+        return MemoryVerdict("unknown", MEM_NEITHER)
+    if count is None:
+        return MemoryVerdict("unknown", MEM_NO_COUNT)
+    return MemoryVerdict("unknown", MEM_NO_DOCKER)
+
+
 class NotResolvedError(RunError):
     """The name lookup ran and found no address."""
 
@@ -376,7 +622,9 @@ class Result:
     assets: list[dict[str, Any]] | None = None
     pages: list[dict[str, Any]] | None = None
     alerts: list[dict[str, Any]] | None = None
-    # What a replay got back, one record per send (parse.replay_v1).
+    # What a replay got back, one record per send (parse.replay_v1). For a proxied replay the status, headers, markers
+    # and body of each kept send are parsed from the bytes the proxy framed (parse.replies_from_proxy, egress.parse_reply),
+    # not the tool's output; only the send number and start time are the tool's, and neither is read for a verdict.
     responses: list[dict[str, Any]] | None = None
     # What garak counted per probe (parse.garak_report_v1): kept apart from `assets`, so a probe never reaches the port
     # inventory or the graph.
@@ -384,6 +632,16 @@ class Result:
     # The MCP servers agent-scan read and their tools, by hash and signal (parse.agent_scan_inspect_v1): kept apart from
     # `assets` likewise.
     inventory: list[dict[str, Any]] | None = None
+    # The injection points sqlmap found, one record per parameter and technique (parse.sqlmap_json_v1).
+    injections: list[dict[str, Any]] | None = None
+    # The paths ffuf found, one record per result (parse.ffuf_json_v1).
+    paths: list[dict[str, Any]] | None = None
+    # What Knight's own MCP fuzz client sent and saw, by hash and closed word (parse.mcp_fuzz_v1): kept apart from
+    # `assets` likewise, so a server record's port never reads as an open port.
+    fuzz: list[dict[str, Any]] | None = None
+    # What Knight's own MCP call client got back from one tools/call, by count, hash and closed word (parse.mcp_call_v1):
+    # kept apart from `assets` likewise. Named tool_calls, as `call` is the call this result answers.
+    tool_calls: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -425,6 +683,101 @@ def store_evidence(engagement: str, data: bytes) -> str:
     sealed as its capture reads them (FramedCapture).
     """
     return records.store_stream(engagement, (data[at:at + evidence.CHUNK] for at in range(0, len(data), evidence.CHUNK)))
+
+
+def proxy_image(box: container.Backend, engagement: str, bound: str) -> str:
+    """The egress proxy's image for a proxied call, built from Knight's own folder (binding.EGRESS_FOLDER) on the
+    backend's daemon and held to `bound`, the build ref the call's exec_sha256 names (images.ensure). Raises
+    images.ImageError for a backend with no daemon of its own to build it on, and what images.ensure raises."""
+    daemon = getattr(box, "daemon", None)
+    if not isinstance(daemon, daemons.Daemon):
+        raise images.ImageError("this backend has no Docker daemon to build the egress proxy image on, so the proxied call is refused")
+    return images.ensure(binding.EGRESS_FOLDER, daemon=daemon, engagement=engagement, bound=bound)
+
+
+def proxy_host(target: str, address: str, header: object) -> str:
+    """The one name a proxied call's proxy serves and its leaf is for: the call's target as the gate spells it, or
+    `address`, the address the gate approved, when the replay's Host header (findings.request) names that address,
+    since the tool then asks the proxy for the address."""
+    if isinstance(header, str):
+        bare = header[1:header.find("]")] if header.startswith("[") else header.partition(":")[0]
+        try:
+            if ipaddress.ip_address(bare) == ipaddress.ip_address(address):
+                return address
+        except ValueError:
+            pass
+    return target
+
+
+def authority_entry(call: dict[str, Any], call_id: str, kind: str, made: dict[str, Any]) -> None:
+    """Write a proxied call's authority make or drop entry (egress.AUTHORITY or egress.AUTHORITY_END) to its
+    engagement's chain, refused once the engagement is closed. Hashes, counts and a not-after alone: no key.
+
+    Raises audit.AuditError when the chain cannot take it."""
+    entry = {"call_id": call_id, "run_id": call["run_id"], **made}
+    if kind == egress.AUTHORITY:
+        audit.append(call["engagement"], egress.AUTHORITY, entry, check=audit.not_closed(call["engagement"]))
+    else:
+        audit.append(call["engagement"], egress.AUTHORITY_END, entry, check=audit.not_closed(call["engagement"]))
+
+
+def proxy_witness(built: object, facts: dict[str, Any] | None, sends: list[dict[str, Any]]) -> str | None:
+    """Why a proxied replay's proxy does not bear out its tool's sends, as a reason code, or None when it does (decision
+    10). `built` is the SHA-256 of the request the call was built to send, `facts` what proxy_facts says
+    and `sends` the tool's records, one per send.
+
+    PROXY_REQUEST when the proxy framed a request that does not hash to `built`, or when the tool printed a request
+    hash for more sends than the proxy saw connections for, so a send the tool says it wrote went past the proxy
+    unseen. PROXY_UNSENT when the proxy framed no request at all, every send refused or none asked for.
+
+    `facts["requests"]` holds one outcome per upstream connection in send order: the framed request hash, or None for
+    a connection refused before it framed an exchange (egress.Report.hashes). Counting connections by that list, not
+    by adding every refusal to the framed count, is what keeps an in-exchange refusal (upstream or reply_cap, which
+    already has its exchange's slot) from counting twice."""
+    facts = facts or {}
+    outcomes = facts.get("requests") or []
+    framed = [request for request in outcomes if request is not None]
+    written = sum(1 for send in sends if send.get("request_sha256") is not None)
+    if not isinstance(built, str) or any(request != built for request in framed) or written > len(outcomes):
+        return PROXY_REQUEST
+    return PROXY_UNSENT if not framed else None
+
+
+def proxy_refusals(facts: dict[str, Any] | None) -> str:
+    """The proxy's refusal codes and their counts in code order, as PROXY_UNSENT_REASON says them: "none" for none."""
+    refused = (facts or {}).get("refused") or {}
+    return ", ".join(f"{code} {refused[code]}" for code in sorted(refused)) or "none"
+
+
+def proxy_facts(engagement: str, report: egress.Report, issued: egress.Issued) -> dict[str, Any]:
+    """What a proxied call's run record and finish entry say of its proxy: counts and hashes, never a proxied byte.
+
+    The exchange log is sealed under the engagement's writer card as the tool's output is (records.store_stream), and
+    `log_sha256` is its plaintext hash, None for an empty log. `requests` and `responses` hold each exchange's request
+    and reply hashes in order, a reply None where none was framed; `authority_sha256` and `leaf_sha256` are the
+    certificates' hashes. `markers_sent` and `markers_refused` are the proxy's counts of the AI lab's canary markers
+    in what it sent upstream and in what it refused, None when it never said done. The proxy's bytes never count
+    toward the call's output cap: its own caps bound them (egress.Spec), and the log is kept whole up to them.
+    """
+    log = report.log
+    sealed = records.store_stream(engagement, (log[at:at + evidence.CHUNK] for at in range(0, len(log), evidence.CHUNK))) if log else None
+    # A garbled report said something the proxy never writes, so its log is dropped and none of its counts are believed:
+    # the finish entry carries None for every count and list, not a number beside "no exchange log was kept".
+    garbled = report.garbled
+    return {
+        "exchanges": None if garbled else report.exchanges,
+        "request_bytes": None if garbled else report.request_bytes,
+        "response_bytes": None if garbled else report.response_bytes,
+        "statuses": None if garbled else dict(report.statuses),
+        "refused": None if garbled else dict(report.refused),
+        "error": report.error, "complete": report.complete,
+        "garbled": garbled, "log_sha256": sealed, "authority_sha256": issued.authority.certificate_sha256,
+        "leaf_sha256": issued.leaf.certificate_sha256,
+        "requests": None if garbled else [request for request, _ in report.hashes],
+        "responses": None if garbled else [reply for _, reply in report.hashes],
+        "markers_sent": None if garbled else report.markers_sent,
+        "markers_refused": None if garbled else report.markers_refused,
+    }
 
 
 def check_input_members(prof: profile.Profile, values: dict[str, Any], held: dict[str, bytes] | None = None) -> str | None:
@@ -558,21 +911,39 @@ def _status_error(end: frames.End | None, code: int) -> frames.FrameError:
     return frames.FrameError("status", f"the final frame says the tool exited with {claimed}, the process exited with {code}")
 
 
-def _exit_reason(
-    code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int], *, oom: bool = False,
-) -> tuple[str, str]:
-    """Why a call whose tool exited non-zero, or whose container Docker recorded a memory kill in, failed, and the failure the record gives it.
+def _unreadable_detail(memory: container.MemoryRecord | None) -> list[str]:
+    """The specific words for the sealed record when the memory verdict is unknown: why each source that could not be
+    read could not be read. Never the public reason (a fixed phrase, memory_verdict); these name the daemon's own error
+    in Knight's words for the record, as the unread path did before OOM-FC."""
+    if memory is None:
+        return ["the backend gave no record"]
+    whys = []
+    if memory.oom_killed is None and memory.why:
+        whys.append(memory.why)
+    if memory.counted is None and memory.count_why:
+        whys.append(memory.count_why)
+    return whys
 
-    `oom` is Docker's record (container.MemoryRecord) read true: a 137 then reads as the memory limit's kill with the
-    record named, and any other exit, 0 included, keeps the exit's truth beside the record. Either is the tool's exit,
-    as today's 137 is, so reports and retries treat them alike. With no such record, a framed call's stream that
-    verified to an end whose status is the exit names the kill the wrapper sent, if any (WRAPPER_KILLS); a 137 with no
-    kill is a kill the wrapper did not send. An unwrapped call has no frame to ask.
+
+def _verdict_facts(verdict: MemoryVerdict | None) -> list[str]:
+    """The memory verdict's reason, to record beside a token-call exit whose own class the verdict does not change: a
+    whole token (key_in_output), a stdout over its cap (output_cap) or a halt. Empty for a clean verdict or a non-token
+    call (no verdict weighed), the verdict's fixed reason otherwise, so a memory kill at such an exit is not lost from the
+    record though the leak or the cap keeps the class."""
+    return [verdict.reason] if verdict is not None and verdict.outcome != "clean" and verdict.reason is not None else []
+
+
+def _exit_reason(
+    code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int],
+) -> tuple[str, str]:
+    """Why a call whose tool exited non-zero failed, and the failure the record gives it.
+
+    A memory kill is no longer read here: the memory verdict (memory_verdict) weighs Docker's record and the call's
+    parent cgroup count and names a killed call's reason, and the caller uses that whatever the tool exited. This names
+    only the exit: a framed call's stream that verified to an end whose status is the exit names the kill the wrapper
+    sent, if any (WRAPPER_KILLS); a 137 with no kill is a kill the wrapper did not send. An unwrapped call has no frame
+    to ask.
     """
-    if oom:
-        if code == 137:
-            return "tool exited with 137: killed by its memory limit (Docker recorded it)", "tool_exit"
-        return f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container", "tool_exit"
     hint, failed = _exit_hint(code, capture, cut_caps, cut_by, declared)
     return f"tool exited with {code}{hint}", failed
 
@@ -746,6 +1117,13 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"probes": result.probes} if result.probes is not None else {}),
         # Only an agent-scan inspect adds its inventory, likewise.
         **({"inventory": result.inventory} if result.inventory is not None else {}),
+        # Only an injection test adds the points it found, and only a content discovery run the paths, likewise.
+        **({"injections": result.injections} if result.injections is not None else {}),
+        **({"paths": result.paths} if result.paths is not None else {}),
+        # Only an MCP fuzz call adds its fuzz records, likewise.
+        **({"fuzz": result.fuzz} if result.fuzz is not None else {}),
+        # Only an MCP call adds its call record, likewise.
+        **({"tool_calls": result.tool_calls} if result.tool_calls is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -914,6 +1292,9 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             # Only a failure with a code of its own carries it beside the fixed reason; a code in DETAIL_CODES also says
             # the full text stays in the sealed run record.
             **({"reason_code": result.reason_code} if result.reason_code else {}),
+            # Only a proxied call whose proxy ran carries what it said, counts and hashes alone (proxy_facts): the run
+            # record keeps it as `proxy`, beside the guard's own `egress`, so every unproxied entry keeps its shape.
+            **({"egress": extra["proxy"]} if extra.get("proxy") else {}),
         },
         # A call that committed takes one outcome: a second `call` entry naming its start is refused. No call is
         # recorded once the chain holds engagement_closed, so a call that outlived close cannot extend a closed chain.
@@ -936,7 +1317,7 @@ def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]
 
 
 def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, origin: dict[str, Any]) -> list[str]:
-    """Origins parsed alerts name other than the call's own, sorted; empty when all match.
+    """Origins the records name (a ZAP alert's own scheme, host and port, or url_origins of an injection point or a path) other than the call's own, sorted; empty when all match.
 
     The call's own origin is its target or the address the gate approved, on the scheme and port its typed inputs gave.
     """
@@ -947,6 +1328,30 @@ def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, o
         if not host_ok or (r.get("scheme"), r.get("port")) != (origin.get("scheme"), origin.get("port")):
             out.add(f"{r.get('scheme')}://{r.get('host')}:{r.get('port')}")
     return sorted(out)
+
+
+def url_origins(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The origin each record's `url` names, as foreign_origins reads it: its scheme, host and port, in record order.
+
+    The port is the scheme's default (443 for https, 80 otherwise) when the URL names none. A URL that is missing, is
+    not text or does not split, one with no host, and one whose host could read two ways (a user name or password
+    before it, or a backslash in its authority, which some clients read as a slash) names no origin: its host is None,
+    so foreign_origins counts it as another one. The URL is the target's word, so nothing here trusts it further.
+    """
+    out: list[dict[str, Any]] = []
+    for r in records:
+        url = r.get("url")
+        origin: dict[str, Any] = {"scheme": None, "host": None, "port": None}
+        try:
+            parts = urlsplit(url) if isinstance(url, str) else None
+            port = parts.port if parts is not None else None
+        except ValueError:
+            parts = None
+        if parts is not None and parts.hostname and parts.username is None and parts.password is None and "\\" not in parts.netloc:
+            scheme = parts.scheme.lower()
+            origin = {"scheme": scheme, "host": parts.hostname, "port": port if port is not None else (443 if scheme == "https" else 80)}
+        out.append(origin)
+    return out
 
 
 def counted(n: int, one: str, many: str) -> str:
@@ -1599,6 +2004,7 @@ def resolve(
     *,
     lane: str = "",
     guard_image: str | None = None,
+    holder_image: str | None = None,
     stopped: container.Stopped | None = None,
     name: str | None = None,
     call_id: str | None = None,
@@ -1620,8 +2026,8 @@ def resolve(
     unless `name` says otherwise, and both it and its guard carry them as labels. A stop raises RunError with its
     reason, or container.UnstoppedError with `ran` False when the guard may not have been removed. A lookup that finished while its guard's removal was not confirmed raises container.UnstoppedError
     with `ran` True, so the call fails and no tool starts. A lookup that ran and found no address raises NotResolvedError.
-    One whose container Docker recorded a memory kill in, or that exited 0 with a record Knight cannot read, raises
-    RunError, so no address is taken from it.
+    One the memory verdict calls killed, or that exited 0 with the verdict unknown, raises RunError, so no address is
+    taken from it.
     `budget` is the call's budget before its commit (commit.Deadline): the lookup waits for the smaller of its own
     LOOKUP_SECONDS and what is left, its guard's start too, and commit.BudgetSpent is raised once nothing is left.
     With a budget its guard drops all traffic and exits GUARD_GRACE_SECONDS after the latest the lookup can end, never
@@ -1648,7 +2054,7 @@ def resolve(
         until = commit.guard_until(budget.ends_at + timedelta(seconds=timeout), window_end)
     isolation = container.Isolation(
         network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE, call_id=call_id, attempt=attempt,
-        deadline=deadline, until=until,
+        deadline=deadline, until=until, holder_image=holder_image,
     )
     outcome = box.run(prof, prof.resolve_argv(target, family=family), image, isolation, name=name, timeout=timeout, stopped=stopped, step=budget.step if budget is not None else None)
     if outcome.stopped and outcome.unstopped:
@@ -1660,16 +2066,31 @@ def resolve(
         # start beside a guard Knight could not confirm gone.
         raise container.UnstoppedError(outcome.cleanup)
     proc = outcome.proc
-    # Docker's record of a memory kill in the lookup's container (container.MemoryRecord), read as a tool's is: a list
-    # scan that a memory kill cut short can still exit 0 with part of its output, so no address is taken from a run the
-    # record names a kill in, or from one that exited 0 while its record cannot be read. A lookup that exited non-zero
-    # finds no address below whatever its record says.
+    # The memory verdict for the lookup's container (OOM-FC), read as a tool's is: a list scan a memory kill cut short
+    # can still exit 0 with part of its output, so no address is taken from a run either source counted a kill in (the
+    # verdict killed, at any exit), nor from one that exited 0 while the verdict is unknown. A lookup that exited
+    # non-zero with a clean verdict finds no address below, as before OOM-FC.
+    #
+    # A killed verdict rests on the daemon's own OOMKilled flag (memory_verdict reads it whether or not the parent
+    # count agrees), which no holder is needed for, so a lookup the daemon recorded a kill in takes no address however
+    # it was called. The unknown verdict has two sources: the parent count, which only a holder reads (a call that named
+    # its call_id or its attempt; container._run runs the holder only when both are set), and the daemon's own kill flag
+    # being unreadable, which needs no holder. So the unknown verdict refuses a lookup that asked for a holder, and also
+    # a holder-less lookup whose memory record or kill flag could not be read (`memory is None or memory.oom_killed is
+    # None`): there the inspect itself failed, so a clean verdict was never had, and the address is refused as before.
+    # Only a holder-less lookup that read the flag clean but had no count (MEM_NO_COUNT)
+    # takes its address as before OOM-FC: a test or a setup step that needs the address and ran no holder. Every lookup a
+    # real call makes names both (run._execute), so the unknown verdict is always read there.
     memory, code = outcome.memory, proc.returncode if proc is not None else None
-    if memory is not None and memory.oom_killed:
-        raise RunError(f"the name lookup exited {code}; the daemon recorded an out-of-memory kill in its container, so no address is taken from it")
-    if code == 0 and (memory is None or memory.oom_killed is None):
-        why = memory.why if memory is not None else "the backend gave no record"
-        raise RunError(f"cannot read whether the memory limit killed a process in the name lookup's container: {why}")
+    verdict = memory_verdict(
+        memory.oom_killed if memory is not None else None,
+        memory.counted if memory is not None else None,
+    )
+    if verdict.outcome == "killed":
+        raise RunError(f"{verdict.reason}; no address is taken from the name lookup")
+    if (call_id is not None or attempt is not None or memory is None or memory.oom_killed is None) and verdict.outcome == "unknown" and code == 0:
+        detail = _unreadable_detail(memory)
+        raise RunError(f"{verdict.reason}; no address is taken from the name lookup" + (f" ({'; '.join(detail)})" if detail else ""))
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if family == 6 and found:
         found = lab_ipv6(found, box.lab_subnets())
@@ -1820,6 +2241,106 @@ def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) 
     if not AI_HOST_HEADER.fullmatch(header):
         return {}
     return {"ai.path": path, "ai.shape": shape, "ai.host_header": header}
+
+
+def foreign_servers(prof: profile.Profile, inputs: dict[str, Any], own: str | None, signed_scope: dict[str, Any]) -> dict[str, Any]:
+    """The call's inputs with each mcp_server_ref input's value taken from the signed scope's mcp_servers entry it names.
+
+    `inputs` passed prof.values, so each such value is an id in full. The id must be the id of exactly one entry, and
+    not `own`, the server profile.mcp_server set on the call from its target and port: a token made for the call's own
+    server shows nothing of the audience. Raises ProfileError in FOREIGN_OWN, FOREIGN_NONE or FOREIGN_SEVERAL. Only
+    the entry's id is taken, never its target, port or path, since the client never connects to that server; the id
+    then reaches the command line through its template, so args_sha256 binds it."""
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "mcp_server_ref"]
+    if not names:
+        return inputs
+    entries = signed_scope.get("mcp_servers")
+    listed = [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+    out = dict(inputs)
+    for name in names:
+        given = inputs[name]
+        if own is not None and given == own:
+            raise profile.ProfileError(FOREIGN_OWN)
+        found = [entry for entry in listed if isinstance(entry.get("id"), str) and entry["id"] == given]
+        if not found:
+            raise profile.ProfileError(FOREIGN_NONE)
+        if len(found) > 1:
+            raise profile.ProfileError(FOREIGN_SEVERAL)
+        out[name] = found[0]["id"]
+    return out
+
+
+def token_route(prof: profile.Profile, call: dict[str, Any], inputs: dict[str, Any]) -> tuple[toolkey.Row | None, str | None]:
+    """The token table's row for a profile that takes its key on its standard input, and the server id its one
+    mcp_server_ref input names, as foreign_servers resolved it from the signed scope; (None, None) for any other profile.
+
+    Raises ProfileError in STDIN_OUTSIDE_TABLE for a stdin profile that is no row of toolkey.PROFILES, so the owner's
+    empty table refuses every such call, and in NO_TOKEN_SERVER for a row whose profile names no one such input."""
+    if prof.credential_delivery != "stdin":
+        return None, None
+    row = toolkey.row(call["lane"], call["tool"], prof.data.get("catalog_profile"))
+    if row is None:
+        raise profile.ProfileError(STDIN_OUTSIDE_TABLE)
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "mcp_server_ref"]
+    if len(names) != 1 or not isinstance(inputs.get(names[0]), str):
+        raise profile.ProfileError(NO_TOKEN_SERVER)
+    server: str = inputs[names[0]]
+    return row, server
+
+
+def token_watch(token: broker.Credential) -> bytearray:
+    """The harness's own copy of a token call's token, which token_in_output searches the tool's output for. The caller
+    zeroes it with zero_token."""
+    return bytearray(token.key)
+
+
+def token_cut(proc: subprocess.CompletedProcess[bytes], output_cap: int, stopping: bool, mem_cut: bool) -> tuple[bool, bool]:
+    """Whether the tool's standard output and its standard error, in that order, may have been cut while it wrote.
+
+    The capture reads stdout to `output_cap` and one byte more, so stdout is cut when it is longer than `output_cap`
+    and one of exactly that length was written whole; it reads stderr to container.MAX_STDERR and no further, so stderr
+    is cut when it reached that cap. Both are cut when the tool was killed: by a halt, a lane stop or the run's own stop
+    (`stopping`), when `mem_cut` says the memory verdict is not clean, or at any non-zero exit. docker run gives a signal
+    death as 128 plus the signal (137 is 128+SIGKILL, 139 128+SIGSEGV, 159 128+a seccomp SIGSYS) and its own failures as
+    125 to 127; subprocess gives a signal as a negative code. Knight cannot tell a deliberate non-zero exit from a crash
+    that cut the stream mid-token, so it fails closed: any non-zero exit counts as a cut, as a memory
+    kill does at any exit, 0 and 1 included, since the tool's exit is not the kill's signal and an unknown
+    verdict cannot rule a kill out. A cut stream ending in the token's first bytes may be the token cut there, so it is a
+    tail and nothing the tool wrote is kept. A stream Knight saw no cut in (a clean exit 0, a clean verdict, no stop, under
+    its cap) is stored and treated as written whole; a tool that exits 0 without flushing a buffered write that held the
+    token is the residual Knight cannot see (LIMITATIONS), which no token tool it ships can reach."""
+    killed = stopping or proc.returncode != 0 or mem_cut
+    return killed or len(proc.stdout or b"") > output_cap, killed or len(proc.stderr or b"") >= container.MAX_STDERR
+
+
+def token_in_output(watch: bytearray, proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool] = (False, False)) -> str | None:
+    """Which hit the tool's output holds: TOKEN_WHOLE when its standard output or standard error holds the token's raw
+    bytes, TOKEN_TAIL when a stream `cut` names (stdout first, then stderr; token_cut) ends with its first bytes and
+    neither holds it whole, and None for no hit.
+
+    A stream token_cut names cut (its cap, a stop, a non-clean memory verdict or any non-zero exit) can end inside the
+    token, so its last bytes being the token's first one or more is a hit, though not a whole token: the bytes may be the token's start or chance, as a single shared byte is (about
+    one cut stream in 94 ends on the first byte of a token of printable ASCII). A stream the tool wrote whole ending so is
+    chance, and only the whole token is a hit there. The search reads `watch` in place through memoryview slices, so it
+    makes no copy of the token; an empty watch holds no token and is found nowhere."""
+    if not watch:
+        return None
+    if any(watch in stream for stream in (proc.stdout or b"", proc.stderr or b"")):
+        return TOKEN_WHOLE
+    with memoryview(watch) as token:
+        for stream, ended_inside in ((proc.stdout or b"", cut[0]), (proc.stderr or b"", cut[1])):
+            if not ended_inside:
+                continue
+            with memoryview(stream) as tail:
+                for k in range(1, min(len(token), len(tail) + 1)):
+                    if tail[len(tail) - k:] == token[:k]:
+                        return TOKEN_TAIL
+    return None
+
+
+def zero_token(buffer: bytearray) -> None:
+    """Overwrite every byte of a token copy with zero."""
+    buffer[:] = bytes(len(buffer))
 
 
 def mcp_slots(server_id: str | None, target: Any, port: Any, verified_scope: dict[str, Any]) -> dict[str, str]:
@@ -1977,6 +2498,20 @@ def _execute(
         server = profile.mcp_server({**call, "egress_port": egress_port}, signed_scope)
         if server is not None:
             call["mcp_server"] = server
+        # The other server an audience profile names comes from the signed scope too, before anything starts.
+        resolved = foreign_servers(prof, inputs, server, signed_scope)
+        if resolved is not inputs:
+            inputs = call["inputs"] = resolved
+        # A profile that takes a key on its standard input is handed one only as a row of the token table, from the slot
+        # its server input names; any other such profile is refused here, a dry run's too, before the gate is asked.
+        token_row, token_server = token_route(prof, call, inputs)
+        # A token call never runs behind the egress proxy: its token would land in
+        # the proxy's sealed exchange log, which the harness watch never searches. Refuse it here, in the first try,
+        # before the gate, any lab-name lookup and any image step, so a dry run is refused too (not run as a dry run)
+        # and a real call is refused before toolkey.ready, the gate, the images and the lookup. The guard below the gate
+        # is the second stop. Profile validation refuses a profile that names both, so both guards are a bug's net.
+        if token_row is not None and prof.proxy is not None:
+            raise profile.ProfileError(TOKEN_BEHIND_PROXY)
         if replays(prof) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
             # The finding sits in sealed evidence, and the run loop never unwraps a root or asks for a passphrase:
             # Knight's own setup failed, so no run credential counts the refusal.
@@ -1993,6 +2528,9 @@ def _execute(
         # from its target and port, and whose target is the call's.
         mcp = mcp_slots(call.get("mcp_server"), call.get("target"), egress_port, signed_scope)
         slots |= mcp
+        # A profile that opts in to the egress proxy: the proxy's address and the trust file's path, the harness's own.
+        if prof.proxy is not None:
+            slots |= PROXY_SLOTS
         # The call's family's own command line: nmap's carries -6 for family 6 (profile.family_args).
         template = prof.argv(inputs, slots, family=family)
         # A slot left unfilled would reach the container as its own braces, so such a call stops here.
@@ -2047,6 +2585,9 @@ def _execute(
     lookup_prof = lookup_read[0] if lookup_read is not None else prof
     if egress_port is not None:
         call["egress_port"] = egress_port
+    # The proxy's mode, set by the harness from the profile its exec_sha256 binds; a caller's value was dropped above.
+    if prof.proxy is not None:
+        call["egress_proxy"] = prof.proxy["mode"]
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
     # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
     # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
@@ -2090,6 +2631,20 @@ def _execute(
         unbuilt = Result("refused", call, reasons=[str(exc)], argv=template)
         unbuilt.record = write_record(unbuilt, extra)
         return unbuilt
+    if token_row is not None:
+        # A token call's slot is read here, never in a dry run, before the owner's proof lookups, the gate and any name
+        # lookup: a slot with no token, a stale one or one the chain does not name refuses the call in
+        # toolkey.open_for_call's own words (toolkey.ready). Nothing is opened; the open after the gate asks again.
+        try:
+            toolkey.ready(call["engagement"], signed_scope, token_row, token_server, credential._now())
+            slot_refusal = None
+        except toolkey.ToolKeyError as exc:
+            slot_refusal = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.of_error(exc, failure.POLICY))
+        except audit.LockTimeout as exc:
+            slot_refusal = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=exc.failure_class)
+        if slot_refusal is not None:
+            slot_refusal.record = write_record(slot_refusal, extra)
+            return slot_refusal
     # The class the profile names is a gate input, judged against the tool's catalog minimum. A profile
     # that names none adds no key and the gate reads runc; the call and its claim carry no class, while the record's
     # runtime entry names the class the call ran under (runc when the profile names none).
@@ -2153,7 +2708,9 @@ def _execute(
         return True
 
     def held_back() -> Result:
-        # Nothing of the call is in the chain and nothing is recorded: the dispatcher hands it back to the caller.
+        # No run record is written and the dispatcher hands the call back to the caller. Nothing of the call reaches the
+        # chain, save one case: a proxied call held after egress.issue (below) leaves its closed egress_authority make
+        # and end pair there, written before the hold landed.
         return Result("refused", call, reasons=[HELD_BEFORE_COMMIT], argv=template, failure_class=failure.OPERATOR, held_back=True)
 
     # Built from the call, its record's extra fields, the two stop callbacks and the caller's hold alone, so the name
@@ -2272,6 +2829,10 @@ def _execute(
         except (RunError, daemons.DaemonError) as exc:
             # The backend or its daemon could not be reached or named: Knight's own, so no run credential counts it.
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
+        if prof.proxy is not None and isinstance(getattr(box, "daemon", None), daemons.Daemon) and box.daemon.on_knight_net:
+            # The tool's trust file is a bind mount of a host path, which knight-net's VM cannot see: refused here, before
+            # any image, authority or commit, rather than failing at the tool's start.
+            return refuse([PROXY_KNIGHT_NET], failure.INFRA_FATAL)
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.
@@ -2299,6 +2860,14 @@ def _execute(
                 if lookup and lookup_prof is prof:
                     resolve_image = image
                 guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
+                # OOM-FC: the holder image is readied and held to the build ref the call's
+                # exec_sha256 is bound to, here before any claim, as the guard image is. A holder/ folder changed after
+                # the hash was taken raises SourceMoved and nothing is claimed or run; a daemon that cannot build or load
+                # it (knight-re, a stale knight-net export) refuses here, before the tool runs. The tag is handed through
+                # Isolation so _run never ensures one unbound at call time.
+                holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"])
+                # A proxied call's egress proxy image, Knight's own folder, held to the build ref its exec_sha256 bound.
+                egress_image = proxy_image(box, call["engagement"], bound["egress_proxy"]["image"]) if prof.proxy is not None else None
                 # The id the daemon gives each image the call readied, asked now, before any container: the record says
                 # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
                 # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
@@ -2552,10 +3121,10 @@ def _execute(
             else:
                 # An address is its own; a lab name is looked up here, behind its guard.
                 lookup = f"knight-{call_id}-{attempt}-resolve"
-                may_run[:] = [lookup, f"{lookup}-guard"]
+                may_run[:] = [lookup, f"{lookup}-guard", f"{lookup}-holder"]
                 address = resolve(
                     prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image,
-                    stopped=stopped, name=lookup, call_id=call_id, attempt=attempt, budget=budget, deadline=hard, window_end=window_end,
+                    holder_image=holder_image, stopped=stopped, name=lookup, call_id=call_id, attempt=attempt, budget=budget, deadline=hard, window_end=window_end,
                     lookup=lookup_prof, family=family,
                 )
         except NotResolvedError as exc:
@@ -2608,6 +3177,10 @@ def _execute(
             extra["approval_basis"] = "batch"
         # The class of the refusal the commit returned, once it has.
         commit_refused: list[str] = []
+        # A token call's token, its slot and the harness's watch copy of it, set just before box.run below.
+        token: broker.Credential | None = None
+        key_slot = ""
+        watch: bytearray | None = None
 
         def commit_call(source: dict[str, str | None] | None = None) -> str | None:
             # The call's one chain entry, its claim, spend and start (commit.py), called by box.run once the tool's guard
@@ -2620,6 +3193,9 @@ def _execute(
             data: dict[str, Any] = {}
             # The class of a refusal the check gave one, a busy address's infra_transient; any other is policy.
             classed: list[str] = []
+            # A token call's removed entry, which the check fills once it has spent the token and the append writes
+            # just ahead of the start, in the same write.
+            lead: list[tuple[str, dict[str, Any]]] = []
             # Who signed, with what, and a hash of the whole signature object (decision 0013).
             signer = dict(call["approval"].get("signer") or {}) if spend is not None else {}
             if spend is not None:
@@ -2658,6 +3234,18 @@ def _execute(
                 # that landed while this append waited for the lock hands the call back, with nothing written for it.
                 if holding(under_lock=True):
                     return HELD_BEFORE_COMMIT
+                lead.clear()
+                if token is not None:
+                    # The token's one use, last of the refusals and before the start and the signature counter: its
+                    # file, the chain's live key and its age by the run's clock are checked under this lock. A refusal
+                    # writes nothing, so the approval and the plan rank stay unspent and the tool never starts; a token
+                    # spent here is named removed in this same write, and its file is removed once that write is on
+                    # disk (`unlink_spent` below), so a commit that fails before then leaves the token as it was.
+                    try:
+                        lead.append((toolkey.TOOL_KEY_ENTRY, toolkey.spend_at_commit(call["engagement"], key_slot, token.key_id, credential._now(), entries)))
+                    except toolkey.ToolKeyError as exc:
+                        classed.append(failure.of_error(exc, failure.POLICY))
+                        return str(exc)
                 spent_by: dict[str, Any] | None = None
                 if spend is not None:
                     # The signature counter is stored only now that the commit goes ahead: a call handed back above
@@ -2673,9 +3261,20 @@ def _execute(
                                                 anchor_sha256=pinned.sha256 if pinned is not None else None, source=source))
                 return None
 
+            def unlink_spent() -> None:
+                # Under the commit's lock, once the removed entry and the start are on disk. A file that stays is one
+                # the chain names removed, which opens for no later call (toolkey.ready) and which a remove clears, so
+                # the call it was spent for still runs. The commit cannot refuse here: its start entry is already
+                # written. So the reason the file stayed is recorded on the call (token_file_stayed) rather than raised;
+                # it names the slot and the error alone, never a token byte.
+                for _, removed in lead:
+                    why = toolkey.unlink_spent(call["engagement"], removed["source"], removed["key_id"])
+                    if why is not None:
+                        extra["token_file_stayed"] = why
+
             try:
                 with observe.stage("commit"), observe.in_flight("chain lock wait"):
-                    started = audit.append(call["engagement"], audit.CALL_STARTED, data, check=checked)
+                    started = audit.append(call["engagement"], audit.CALL_STARTED, data, check=checked, lead=lead, after=unlink_spent)
             except audit.AuditError as exc:
                 # Nothing is written: refused with the chain's or the check's words, and a lock that stayed held, or an
                 # address another commit holds, carries its own class, infra_transient, which no run credential counts.
@@ -2698,26 +3297,41 @@ def _execute(
             return None
 
         argv = prof.argv(inputs, {**slots, "resolved_ip": address}, family=family)
-        egress = {"network": network, "allowed": address, "port": egress_port}
+        guarded_to = {"network": network, "allowed": address, "port": egress_port}
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
-            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap,
+            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap, holder_image=holder_image,
         )
         if cut_by is not None:
             # The cap the member ran under, which the control header handed the wrapper, when the call's cap cut it
             # from the profile's: written only then, since the profile's own cap is bound by exec_sha256 already.
             extra["member_caps"] = cut_caps
         tool_name = f"knight-{call_id}-{attempt}"
-        may_run[:] = [tool_name, f"{tool_name}-guard"]
+        # The holder joins the list, as the lookup's does (above): a call that carries an id runs its tool under a holder
+        # of its own, so an unstopped tool call may leave it standing too.
+        may_run[:] = [tool_name, f"{tool_name}-guard", f"{tool_name}-holder"]
 
-        def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None) -> Result:
+        def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None, withheld: str | None = None,
+                 facts: Sequence[str] = (), detail: list[str] | None = None) -> Result:
             # A tool a halt, a lane stop or the run's own stop killed, or one that ran into the window end: what it
             # wrote is stored, never parsed. A tool that declares `output` keeps nothing: its stream is trusted only once
             # every frame verifies, and a killed tool never reaches a verified final frame, so storing what it wrote
             # would put unverified tool bytes into evidence the chain vouches for. The capture read its frames before
             # the halt was known, and what it sealed under temporary names is removed, never linked (FramedCapture).
-            result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
-            if proc is not None and prof.output_manifest is not None:
+            # A token call whose output held a hit (`withheld`, token_in_output's kind) keeps neither stream, and the
+            # record says so: the whole token as key_in_output, a cut stream's partial tail in its own words alone. The
+            # memory verdict's facts ride on a halted token call too, as they do on every other token-call exit:
+            # `facts` is the verdict's reason (empty for a clean verdict or a non-token call) after the
+            # stop's and the hit's words, and `detail` the unreadable source an unknown verdict seals. A Knight kill is
+            # decided before the verdict, so the stop keeps its class; nothing the tool wrote is parsed either way.
+            said = [why, KEY_IN_OUTPUT if withheld == TOKEN_WHOLE else KEY_TAIL_IN_OUTPUT, *facts] if withheld else [why, *facts]
+            result = Result("halted", call, reasons=said, argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
+            if detail is not None:
+                result.detail = detail
+            if withheld:
+                if withheld == TOKEN_WHOLE:
+                    extra["failure"] = "key_in_output"
+            elif proc is not None and prof.output_manifest is not None:
                 extra["output"] = "framed"
             elif proc is not None and proc.stdout:
                 result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[:output_cap])
@@ -2729,6 +3343,67 @@ def _execute(
         capture = FramedCapture(call["engagement"], cut_caps, prof.may_be_empty) if prof.output_manifest is not None else None
         if capture is not None:
             kept.callback(capture.discard)
+        # A token call never runs behind the egress proxy. Two stops guard it:
+        # profile validation refuses a profile that names both a proxy and a stdin credential, and the first try above
+        # refuses the call before the gate and any lookup, so this second stop should be unreachable; it fails the call
+        # closed here all the same, before any token is opened or any egress authority is made.
+        if token_row is not None and prof.proxy is not None:
+            return refuse([TOKEN_BEHIND_PROXY], failure.POLICY)
+        if token_row is not None:
+            # A token call's token, opened only now that the gate has allowed the call and its argument vector is built,
+            # and never in a dry run: the slot of the row's tool and the server its input names, for the key id the chain
+            # names and inside the age cap, by the run's clock (toolkey.open_for_call). It is spent at the commit, and
+            # box.run writes it as the tool's one frame and zeroes it. The harness keeps one copy of its own, the watch,
+            # that the output is searched for below; both are zeroed when the call ends, whichever way it ends.
+            try:
+                key_slot = toolkey.slot(token_row.tool, token_server, signed_scope)
+                token = toolkey.open_for_call(call["engagement"], signed_scope, token_row, token_server, credential._now())
+            except toolkey.ToolKeyError as exc:
+                # Every ToolKeyError here is a policy refusal. A chain lock held past its wait at the open arrives as
+                # audit.LockTimeout instead and is classed infra_transient in the next clause; failure.of_error stays
+                # only as a guard.
+                return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
+            except audit.LockTimeout as exc:
+                return refuse([str(exc)], exc.failure_class)
+            kept.callback(token.zero)
+            watch = token_watch(token)
+            kept.callback(zero_token, watch)
+        # A proxied call's authority is made here, once its deadline and its guard's end are known and just before its
+        # guard: its make entry, its one leaf, its drop and the drop's entry, all before the proxy or the tool starts
+        # (egress.issue). The leaf and the authority hold until the guard's end (Isolation.until), so no leaf vouches
+        # for anything after the call. A call that dies between the make and the drop leaves no end entry.
+        launch: egress.Launch | None = None
+        if prof.proxy is not None:
+            # A halt, a stop or a hold in force here, before the call's egress authority is made, refuses with no
+            # authority make or end entry written. A hold that instead lands after egress.issue, inside box.run before
+            # the commit, still hands the call back held, but by then its closed egress_authority make and end pair is
+            # in the chain. box.run asks stopped again once the guard is up.
+            why = stopped(False)
+            if why:
+                return held_back() if why == HELD_BEFORE_COMMIT else refuse([why], stop_class())
+            may_run.append(f"{tool_name}-egress")
+            try:
+                # The name as the gate spells it (`target`, above), which the tool's Host header and tunnel name too: a
+                # target written with capitals or a trailing dot is the same one name to the proxy and its leaf. A
+                # replay whose Host header is the approved address is served for that address (proxy_host).
+                served = proxy_host(target, address, slots.get("replay.host_header"))
+                # The proxy's upstream trust: on the lab network, the lab certificate `knight lab up --tls` made and
+                # nothing else; elsewhere, the proxy image's own store. It never goes in the tool's trust file.
+                upstream_trust = lab.trust() if network == lab.NETWORK else b""
+                spec = egress.Spec(served, address, egress_port, prof.proxy["max_exchanges"], prof.proxy["max_log_bytes"],
+                                   prof.proxy["max_body"], prof.proxy["max_reply"], until=int(isolation.until.timestamp()))
+                # The make and end entries are both written by egress.issue, the make before the leaf is signed and the
+                # end in a finally once the make is in, so a leaf that raises after the make entry never leaves a make
+                # with no end entry. A chain that cannot take either fails the call with no proxy run.
+                issued = egress.issue(
+                    call["engagement"], call_id, served, isolation.until,
+                    made=lambda authority: authority_entry(call, call_id, egress.AUTHORITY, {"name": authority.name, **authority.made()}),
+                    ended=lambda authority: authority_entry(call, call_id, egress.AUTHORITY_END, {"certificate_sha256": authority.certificate_sha256, **authority.ended()}))
+            except (egress.EgressError, egress.ProxyError, lab.LabError) as exc:
+                return refuse([str(exc)], failure.INFRA_FATAL)
+            except (audit.AuditError, UnicodeDecodeError) as exc:
+                return refuse([f"the audit chain cannot take the call's egress authority, so no call runs: {exc}"], failure.of_error(exc, failure.POLICY))
+            launch = egress.Launch(spec, issued, upstream_trust, egress_image or "")
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
@@ -2736,11 +3411,23 @@ def _execute(
             outcome = box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
+                **({} if token is None else {"credential": token}),
+                **({} if launch is None else {"egress": launch}),
             )
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
+        except egress.ProxyError as exc:
+            # The proxy did not say it was ready, so no tool started and nothing went out through it; its text holds no
+            # key and no proxied byte. A proxy whose kill, or a guard whose removal, the daemon did not confirm may
+            # still run (ProxyError.left), so the call's start stays open for a halt or knight reconcile to find.
+            if exc.left is not None:
+                extra["unstopped"] = True
+            return refuse([f"the call's egress proxy did not start, so no tool ran: {exc}"], failure.INFRA_TRANSIENT)
         except RunError as exc:
-            extra["egress"] = egress
+            extra["egress"] = guarded_to
+            if launch is not None and getattr(exc, "egress", None) is not None:
+                # The proxy ran beside the tool and said what it exchanged before the run failed: sealed all the same.
+                extra["proxy"] = proxy_facts(call["engagement"], exc.egress, launch.issued)
             unstopped = isinstance(exc, container.UnstoppedError)
             if unstopped:
                 # The tool or its guard may still run: a committed start stays open until a halt reaches the daemon or
@@ -2752,16 +3439,28 @@ def _execute(
                 extra["cause"] = credential.WINDOW_CLOSED
                 ended = f"the engagement window ended at {verified_scope['window']['end']} while the tool ran"
                 return halt(f"{ended}: {exc}" if unstopped else f"{ended}; this call's container was killed", failure.POLICY, None)
+            if getattr(exc, "fatal", False):
+                # A host or harness misconfiguration no retry mends (a proxied call's trust file): the
+                # call fails infra_fatal, which no run credential counts, never the policy class a stop would carry.
+                return refuse([str(exc)], failure.INFRA_FATAL)
             return failed_run(exc, argv)
+        finally:
+            # box.run zeroes the leaf's key on every way out; zeroed again here, whatever backend ran the call.
+            if launch is not None:
+                launch.issued.leaf.zero()
     finally:
         ledger.close()
+    # What the call's proxy said, its exchange log sealed, for every way out from here: counts and hashes alone.
+    report = outcome.egress if launch is not None else None
+    if launch is not None and report is not None:
+        extra["proxy"] = proxy_facts(call["engagement"], report, launch.issued)
     if outcome.unstopped:
         extra["unstopped"] = True
     if outcome.cleanup:
         # The tool finished and its output is kept; why its guard may still stand goes beside it.
         extra["cleanup"] = outcome.cleanup
     if outcome.guarded:
-        extra["egress"] = egress
+        extra["egress"] = guarded_to
     if outcome.closed and not window_bound:
         # A hard deadline before the window end passed before the tool started, which only a wall clock that jumped (a
         # sleep of the host) can do: Knight's own timing. `closed` comes from the check before the commit or the one
@@ -2790,33 +3489,181 @@ def _execute(
     halted = audit.halted(call["engagement"])
     # Asked once, now the tool has returned: whether the run's own stop killed its running work, and why.
     killed = run_killed() if run_killed is not None and not (halted or stopped_why) else None
-    if halted or stopped_why or killed:
+    stopping = bool(halted or stopped_why or killed)
+    why = ""
+    if stopping:
         why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
         if killed:
             extra["cause"] = killed[0]
             why = f"{killed[1]}; this call's container was killed"
+    hit, mem_verdict, mem_record = None, None, None
+    if watch is not None:
+        # The memory verdict (OOM-FC) is weighed here, before the token scan, so a memory kill cuts the scan: a killed
+        # or unknown verdict means a stream can have stopped mid-token at any exit (token_cut's mem_cut), so a trailing
+        # token prefix is a tail and nothing the tool wrote is kept, where without it such a call found no tail and
+        # stored both streams. The same verdict's facts are then recorded on whichever token-call exit
+        # wins below, the cap and whole-token exits included: its reason rides beside the exit's own,
+        # and an unknown verdict's unreadable-source words are sealed, while the exit keeps the class it was built with,
+        # the order unchanged (a whole token key_in_output, then a stdout over its cap output_cap, then the verdict). A
+        # token call's output is searched for the token's raw bytes, and a cut stream for a tail that is the token's
+        # first bytes (token_cut), before any of it is kept, on every path below that stores it: a halt's, an unread
+        # memory record's and the call's own end. On either hit neither stream is kept and nothing the tool wrote is
+        # quoted; a halt stays a halt with its class and cause. A whole token fails any other call as the tool's,
+        # key_in_output. A partial tail may be the token's start or chance, so it is never recorded as the token in the
+        # output: it adds its own words, and the call keeps the reason its memory verdict, its exit or its cap gives it,
+        # weighed as the untailed path below weighs them. The watch is zeroed once searched.
+        mem_record = outcome.memory
+        mem_verdict = memory_verdict(
+            mem_record.oom_killed if mem_record is not None else None,
+            mem_record.counted if mem_record is not None else None,
+        )
+        try:
+            hit = token_in_output(watch, proc, cut=token_cut(proc, output_cap, stopping, mem_verdict.outcome != "clean")) if proc is not None else None
+        finally:
+            zero_token(watch)
+    if stopping:
+        if watch is not None:
+            # A halted token call records the memory verdict's facts beside the stop's words, the same as the other
+            # token-call exits. _verdict_facts is empty for a clean verdict, and an unknown
+            # verdict seals its unreadable source too. A token call never runs behind the proxy,
+            # so this halt is the token path's own and the no-token halt below is the train's, unchanged.
+            halt_facts = _verdict_facts(mem_verdict)
+            halt_detail = _unreadable_detail(mem_record) if mem_verdict is not None and mem_verdict.outcome == "unknown" else None
+            return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc, withheld=hit, facts=halt_facts, detail=halt_detail)
+        # A call with no token keeps the train's order: the stop is filed first, as a bare halt, and the memory verdict
+        # is weighed on the done path below (there is no token scan to weigh it before).
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
-    # A framed call's capture handed its stdout on and kept none, so its size is what the capture read.
-    if (len(proc.stdout) if capture is None else capture.seen) > output_cap:
+    if watch is not None:
+        # A token call the run did not stop goes through the key route's exits in order: the
+        # whole token, then the cap exit with the tail words and the verdict's facts, then the tail block. A token call
+        # never runs behind the proxy, so it meets no proxy branch below; it meets its cap here and never
+        # falls into the other calls' cap check. A clean token call, its token nowhere in the output and under its cap,
+        # falls through to the shared done path, which weighs the verdict once more and files done or failed as any
+        # call's.
+        if hit == TOKEN_WHOLE:
+            result = Result("failed", call, reasons=[KEY_IN_OUTPUT, *_verdict_facts(mem_verdict)], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=failure.TOOL)
+            extra["failure"] = "key_in_output"
+            if mem_verdict is not None and mem_verdict.outcome == "unknown":
+                result.detail = _unreadable_detail(mem_record)
+            result.record = write_record(result, extra)
+            return result
+        tail_words = [KEY_TAIL_IN_OUTPUT] if hit else []
+        # A framed call's capture handed its stdout on and kept none, so its size is what the capture read.
+        if (len(proc.stdout) if capture is None else capture.seen) > output_cap:
+            facts = _verdict_facts(mem_verdict)
+            result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded", *tail_words, *facts], argv=argv, exit_code=proc.returncode,
+                            failure_class=failure.TOOL)
+            extra["failure"] = "output_cap"
+            if mem_verdict is not None and mem_verdict.outcome == "unknown":
+                result.detail = _unreadable_detail(mem_record)
+            result.record = write_record(result, extra)
+            return result
+        if tail_words:
+            # A partial tail on a call no stop killed and within its stdout cap. Nothing the tool wrote is kept or parsed,
+            # whatever the memory verdict (rule 1); the tail words ride beside whatever reason the call ends on. One rule
+            # for the reason and class (rule 3), weighing the memory verdict exactly as the untailed path below does
+            # (memory_verdict over Docker's record and the parent cgroup count, with the same wrapper-kill and
+            # DOCKER_EXITS carve-outs), in the same order:
+            #  - a memory kill fails the call as the tool's exit with the verdict's fixed reason, whatever the tool
+            #    exited, counted the same way the path below counts it, failure tool_exit (rule 2);
+            #  - else an unknown verdict nothing else settles fails closed as Docker's, class INFRA_TRANSIENT, with the
+            #    verdict's fixed reason (never counted against the target), unless the exit is a docker run exit (classed
+            #    by that exit just below) or the wrapper's own kill carries the reason with a Docker record read;
+            #  - else a non-zero exit fails as that exit gives it (the tool's, or Docker's own for a docker run exit,
+            #    class INFRA_TRANSIENT);
+            #  - else, after a clean exit, the stderr the cap cut, output_cap.
+            # An unknown verdict's unreadable-source words are sealed in the record either way (result.detail), as the
+            # path below seals them; they are Knight's own words, never the tool's output. The verdict was weighed once
+            # above, before the token scan, and is reused here.
+            detail = _unreadable_detail(mem_record) if mem_verdict.outcome == "unknown" else None
+            # wrapper_killed is always False on a token call: a framed capture (capture is not None) needs a profile that
+            # declares `output`, which profile._validate_delivery and container.check_delivery both refuse to hand a token
+            # on stdin, so a token call runs unwrapped (capture is None) and this branch's carve-out never fires. It is
+            # kept whole, matching the untailed path below, so the two weigh an unknown verdict identically.
+            wrapper_killed = (proc is not None and capture is not None and capture.error is None and capture.fault is None
+                              and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
+            unknown_closes = mem_verdict.outcome == "unknown" and not (wrapper_killed and mem_record is not None and mem_record.oom_killed is not None)
+            result = Result("failed", call, reasons=tail_words, argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            if mem_verdict.outcome == "killed":
+                reason, extra["failure"] = mem_verdict.reason, "tool_exit"
+                result.reasons = [reason, *tail_words]
+            elif unknown_closes and proc.returncode not in DOCKER_EXITS:
+                extra["failure"] = "docker"
+                result.reasons = [mem_verdict.reason, *tail_words]
+                result.failure_class = failure.INFRA_TRANSIENT
+            elif proc.returncode != 0:
+                reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared)
+                result.reasons = [reason, *tail_words]
+                result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL
+            else:
+                extra["failure"] = "output_cap"
+            if detail is not None:
+                result.detail = detail
+            result.record = write_record(result, extra)
+            return result
+    # The memory verdict is weighed before the proxy branch: a proxied tool the verdict calls killed falls
+    # through to the normal path below and is filed as the tool's own exit (as any memory-killed call is, so the output
+    # cap can still intercept it), not masked as the proxy's failure, since a kill is the truer cause. The proxy's facts
+    # (extra["proxy"], sealed above) stay in the record beside it.
+    memory = outcome.memory
+    # OOM-FC: Docker's record (State.OOMKilled) and the call's own parent cgroup count, weighed in one
+    # place (memory_verdict). "killed" fails the call whatever the tool exited, as a recorded kill did before OOM-FC;
+    # "unknown" fails it closed; "clean" lets the exit decide done or failed.
+    verdict = memory_verdict(
+        memory.oom_killed if memory is not None else None,
+        memory.counted if memory is not None else None,
+    )
+    mem_killed = verdict.outcome == "killed"
+    # The specific words for the sealed record (never the public reason), when the verdict is unknown: which source
+    # could not be read.
+    detail = _unreadable_detail(memory) if verdict.outcome == "unknown" else None
+    # A proxied call whose proxy did not end whole fails before anything the tool wrote is read, unless the tool was
+    # memory-killed (above): at one of its per-call caps with that cap's code, any other way as PROXY_BROKE. Its log,
+    # sealed above, holds what the proxy framed under its caps; an unwrapped tool's stdout is kept beside it, cut at the
+    # output cap, and never parsed.
+    if launch is not None and (report is None or not report.complete) and not mem_killed:
+        proxy_end = report.error if report is not None and not report.garbled else None
+        if proxy_end == PROXY_EXCHANGE_CAP:
+            result = Result("failed", call, reasons=[PROXY_EXCHANGE_REASON], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            result.reason_code = PROXY_EXCHANGE_CAP
+            extra["failure"] = PROXY_FAILURE
+        elif proxy_end == PROXY_LOG_CAP:
+            result = Result("failed", call, reasons=[PROXY_LOG_REASON], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
+            result.reason_code = PROXY_LOG_CAP
+            extra["failure"] = PROXY_FAILURE
+        else:
+            result = Result("failed", call, reasons=[PROXY_BROKE_REASON], argv=argv, exit_code=proc.returncode, failure_class=failure.INFRA_TRANSIENT)
+            result.reason_code = PROXY_BROKE
+            extra["failure"] = "harness"
+        if capture is None and proc.stdout:
+            result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[:output_cap])
+        result.record = write_record(result, extra)
+        return result
+    # A framed call's capture handed its stdout on and kept none, so its size is what the capture read. A token call
+    # met its cap at the key route's own exit above and never reaches this one, so only a
+    # call with no token meets the cap here, after the proxy branch, keeping the train's order.
+    if watch is None and (len(proc.stdout) if capture is None else capture.seen) > output_cap:
         result = Result("failed", call, reasons=[f"output larger than {output_cap} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
     extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
-    memory = outcome.memory
-    unread = None
-    if memory is None or memory.oom_killed is None:
-        unread = f"cannot read whether the memory limit killed a process: {memory.why if memory is not None else 'the backend gave no record'}"
-    if unread is not None and (proc is None or proc.returncode not in DOCKER_EXITS):
-        # Docker's record of a memory kill in the tool's container could not be read (container.MemoryRecord), so
-        # Knight cannot say whether a process the tool ran was killed for memory while the tool went on: the call fails
-        # closed as Docker's, and nothing the tool wrote is parsed. An unwrapped call's stdout is stored as its evidence
-        # and any stderr beside it, as on the failed path below. A framed call's members are never linked, so they are
-        # removed as any failed framed call's are (FramedCapture.discard) and only its stderr is kept. Why goes in the
-        # sealed record.
-        result = Result("failed", call, reasons=["cannot read whether the memory limit killed a process"], argv=argv, exit_code=proc.returncode,
+    # A verified wrapper kill frame (a member cap or the deadline: capture.end.kill with its status the exit) is Knight's
+    # own kill. When Docker's record was read clean and only the parent count could not be read, that kill's reason comes
+    # first, as before OOM-FC, with the count's why kept beside it in the record; a record Knight could not read at all
+    # still fails closed.
+    wrapper_killed = (proc is not None and capture is not None and capture.error is None and capture.fault is None
+                      and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
+    unknown_closes = verdict.outcome == "unknown" and not (wrapper_killed and memory is not None and memory.oom_killed is not None)
+    if unknown_closes and (proc is None or proc.returncode not in DOCKER_EXITS):
+        # Neither source could say whether a process the tool ran was killed for memory while the tool went on: the call
+        # fails closed as Docker's, and nothing the tool wrote is parsed. An unwrapped call's stdout is stored as its
+        # evidence and any stderr beside it, as on the failed path below. A framed call's members are never linked, so
+        # they are removed as any failed framed call's are (FramedCapture.discard) and only its stderr is kept. Why goes
+        # in the sealed record.
+        result = Result("failed", call, reasons=[verdict.reason], argv=argv, exit_code=proc.returncode,
                         failure_class=failure.INFRA_TRANSIENT)
-        result.detail = [unread]
+        result.detail = detail
         if capture is None:
             result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
         if proc.stderr:
@@ -2824,17 +3671,16 @@ def _execute(
         extra["failure"] = "docker"
         result.record = write_record(result, extra)
         return result
-    # docker run's own exits (DOCKER_EXITS) with no record to read: the daemon refused the create, so no container
+    # docker run's own exits (DOCKER_EXITS) with an unknown verdict: the daemon refused the create, so no container
     # exists, or failed the start and wrote a State of its own. The call is classed by that exit below, as Docker's,
     # with docker's stderr kept and nothing parsed, and why the record could not be read goes beside it.
-    # Docker recorded that the memory limit killed a process in the container: the call fails whatever the tool exited,
-    # and below nothing of its stream is linked and nothing it wrote is parsed.
-    oom = memory is not None and memory.oom_killed is True
+    # A "killed" verdict (either source counted a kill) fails the call whatever the tool exited, and below nothing of
+    # its stream is linked and nothing it wrote is parsed, as a recorded kill did before OOM-FC.
     # A tool that declares `output` writes its members in frames: the capture read and verified each as it arrived and
     # sealed it under a temporary name, and none is linked or parsed until the call is classed here: a violation fails
     # the call as the tool's with nothing linked. A framed tool that exited non-zero, was killed or never started under
-    # docker run is classed by that exit below, and nothing of its stream is linked; so is one Docker recorded a memory
-    # kill in. Which of the two ways the tool wrote is named above, before the memory record is judged.
+    # docker run is classed by that exit below, and nothing of its stream is linked; so is one the verdict calls killed.
+    # Which of the two ways the tool wrote is named above, before the memory verdict is applied.
     if capture is not None and sent and proc.returncode == wire.INPUT_REFUSED and capture.seen == 0:
         # The wrapper found an input member that is not the one the harness checked and pinned, and wrote no frame: the
         # tool never started. The call fails as the tool's, as a broken manifest does, and is never counted.
@@ -2845,7 +3691,7 @@ def _execute(
             extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
         result.record = write_record(result, extra)
         return result
-    if capture is not None and proc.returncode == 0 and not oom:
+    if capture is not None and proc.returncode == 0 and not mem_killed:
         broke = capture.error
         if broke is None and capture.fault is not None:
             raise capture.fault
@@ -2862,27 +3708,30 @@ def _execute(
             extra["failure"] = "output_manifest"
             result.record = write_record(result, extra)
             return result
-    result = Result("done" if proc.returncode == 0 and not oom else "failed", call, argv=argv, exit_code=proc.returncode)
+    result = Result("done" if proc.returncode == 0 and not mem_killed else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
     output = proc.stdout if capture is None else capture.first or b""
     if capture is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
-    elif proc.returncode == 0 and not oom:
+    elif proc.returncode == 0 and not mem_killed:
         # Every frame verified and the final frame matched the exit: only now does any member take its keyed name.
         extra["members"] = capture.link()
         result.evidence_sha256 = extra["members"][0]["sha256"]
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
-    if proc.returncode != 0 or oom:
+    if proc.returncode != 0 or mem_killed:
         # A framed call's kill frame says why the in-image wrapper killed the tool: past a member cap, which names that
         # cap and what cut it, or at its deadline, after a lost heartbeat, a forwarded SIGTERM or a stdout still held.
-        # Docker's record of a memory kill comes first, and is the tool's exit as today's 137 is.
-        reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, oom=oom)
+        if mem_killed:
+            # A memory kill is the tool's exit, as today's 137 is: the verdict's fixed reason, whatever the tool exited.
+            reason, extra["failure"] = verdict.reason, "tool_exit"
+        else:
+            reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared)
         result.reasons = [reason]
-        # docker run's own exits are the daemon failing, never the tool.
-        result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not oom else failure.TOOL
-        if unread is not None:
-            result.detail = [unread]
+        # docker run's own exits are the daemon failing, never the tool; a memory kill is the tool's.
+        result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not mem_killed else failure.TOOL
+        if detail is not None:
+            result.detail = detail
     elif prof.data.get("parser"):
         try:
             entry = parsers.get(prof.data["parser"])
@@ -2896,6 +3745,9 @@ def _execute(
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
             routed = entry.record_field in _BRANCHED
+            # Each URL's origin as the tool gave it: the scrub below can move a session value that repeats the host and
+            # port out of every URL, which would leave a handle where the origin check needs the host.
+            origins = url_origins(records)
             fields = loot.FIELDS.get(entry.name)
             if fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
@@ -2932,6 +3784,20 @@ def _execute(
             result.reasons, result.detail, result.reason_code = ["parser refused the output"], [f"parser refused the output: {exc}"], PARSER_REFUSED
             extra["failure"] = "parser"
             result.failure_class = failure.TARGET_CAUSED
+        except loot.TooManySecrets:
+            # The scrub could not move every secret the output carried: more than its cap of distinct secrets
+            # (loot.MAX_SECRETS), or a chain where each redaction exposed another past the round cap, in a field or in the
+            # re-detection loop. Either is the target's doing, so the call fails and counts as a counted failure
+            # (graph.COUNTED_FAILURES) as a parser refusal does. This arm catches the scrapling crawl and the ZAP, sqlmap
+            # and ffuf calls alike, but today only the crawl is kept from being planned again: web-1 stops it through
+            # web.first-crawl's own cap (web_1.CRAWL_MAX_FAILURES by origin). A flooded ZAP, sqlmap or ffuf call is
+            # counted too, but no shipped rule set declares a failure_cap over it, so nothing yet stops it being proposed
+            # again. The injection pause acts on a gate refusal, not a failed call, so it is untouched. Nothing parsed is
+            # kept, and the reason is fixed, so no secret the output carried reaches the chain.
+            result.status = "failed"
+            result.reasons = ["the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used"]
+            extra["failure"] = "secrets_capped"
+            result.failure_class = failure.TARGET_CAUSED
         except loot.LootError as exc:
             # Without the store the secret would stay in the record, so the call fails and nothing parsed is kept.
             result.status = "failed"
@@ -2942,7 +3808,10 @@ def _execute(
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
-            foreign = foreign_addresses(records, address)
+            # A fuzz record of any kind but the server's holds None at address, which names no host, so only the
+            # records that name one are compared.
+            named_hosts = [r for r in records if r.get("address") is not None] if entry.record_field == "fuzz" else records
+            foreign = foreign_addresses(named_hosts, address)
             # Each routed field has its own branch (_BRANCHED); any other field fails the call first, unscrubbed and
             # before the foreign-address branch, so its records reach no Result attribute, no loot object and no reason.
             if not routed:
@@ -2968,6 +3837,36 @@ def _execute(
                     result.reason_code = FOREIGN_ORIGINS
                 else:
                     result.alerts = named
+            elif entry.record_field == "injections":
+                # An injection point speaks for the URL sqlmap tested, so that URL must be on the call's own origin. A
+                # profile whose typed inputs give no scheme or port leaves the origin unknown, and every record foreign.
+                origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+                extra["origin"] = origin
+                others = foreign_origins(origins, call["target"], address, origin)
+                if others:
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [f"the injection test names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
+                    result.detail = [f"the injection test names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
+                    result.reason_code = FOREIGN_ORIGINS
+                else:
+                    result.injections = named
+            elif entry.record_field == "paths":
+                # A path speaks for the URL ffuf asked for, so that URL must be on the call's own origin. Its redirect is
+                # the target's word about where it sends a client and is kept as said, never held to the origin.
+                origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+                extra["origin"] = origin
+                others = foreign_origins(origins, call["target"], address, origin)
+                if others:
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [f"the content discovery run names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
+                    result.detail = [f"the content discovery run names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
+                    result.reason_code = FOREIGN_ORIGINS
+                else:
+                    result.paths = named
             elif entry.record_field == "responses":
                 # The hash of the request this call was built to send, from the finding it replays (replay_request).
                 otherwise = replayed_otherwise(records, (call.get("replay_of") or {}).get("request_sha256"))
@@ -2976,8 +3875,59 @@ def _execute(
                     result.status = "failed"
                     extra["failure"] = "parser"
                     result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
+                elif launch is not None and (witnessed := proxy_witness((call.get("replay_of") or {}).get("request_sha256"), extra.get("proxy"), records)) == PROXY_REQUEST:
+                    # The proxy is the second witness: a replay whose proxy framed any request but the one built for
+                    # the call, or fewer than the tool says it wrote, fails whatever the tool said, and keeps no reply.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.reasons = [PROXY_REQUEST_REASON]
+                    result.reason_code = PROXY_REQUEST
+                elif launch is not None and witnessed == PROXY_UNSENT:
+                    # Nothing reached the target, so no reply speaks for it, and nothing it sent says so either.
+                    result.status = "failed"
+                    extra["failure"] = PROXY_FAILURE
+                    result.failure_class = failure.TOOL
+                    result.reasons = [f"the egress proxy sent no request upstream (refused: {proxy_refusals(extra.get('proxy'))}); nothing from it is used"]
+                    result.reason_code = PROXY_UNSENT
                 else:
-                    result.responses = named
+                    # A verdict in a signed report rests on the bytes the proxy framed, not the tool's account of them:
+                    # for a proxied replay each kept send's status, headers, markers and body are parsed from the proxy's
+                    # own reply bytes (parse.replies_from_proxy, egress.parse_reply), paired with the send by the ordered
+                    # outcomes the proxy framed (report.replies, one per connection in send order), read as the method the
+                    # call sent (HEAD and 204/304 carry no body). A send the proxy framed no reply for did not arrive and
+                    # is PROXY_NO_REPLY_SEND; a send the proxy did frame a reply for that the parser could not read did
+                    # not arrive either, and is PROXY_REPLY_UNREAD, so the record tells the two apart.
+                    # With no proxy the tool's own records stand.
+                    if launch is None:
+                        result.responses = named
+                    else:
+                        replies = report.replies if report is not None else ()
+                        hashes = report.hashes if report is not None else ()
+                        method = slots.get("replay.method", "GET").encode("ascii")
+                        parsed = [egress.parse_reply(replies[n], method) if n < len(replies) and replies[n] is not None else None
+                                  for n in range(len(named))]
+                        proxied = parse.replies_from_proxy(named, parsed, [h[0] for h in hashes])
+                        # The proxy's framed reply bytes are read here in the harness, not in the parser sandbox the
+                        # tool's replay_v1 output ran in, so the record names this parse as its own (egress_reply_v1, a
+                        # different input) and says it ran in the harness, not the sandbox. Its kept
+                        # records pass the same declared-field check sandbox.parse applies, so a drift that let a reply
+                        # field past _replay_line fails the call here as it would in the sandbox, not silently.
+                        extra["reply_parser"] = EGRESS_REPLY_PARSER
+                        extra["reply_parser_sandbox"] = "none"
+                        try:
+                            parsers.check_records("replay_v1", [record for record in proxied if record is not None])
+                        except parsers.FieldError as exc:
+                            result.status = "failed"
+                            result.reasons = [f"the proxy reply parser returned a record its declared fields do not allow: {exc}"]
+                            extra["failure"] = "harness"
+                            result.failure_class = failure.INFRA_FATAL
+                        else:
+                            result.responses = [
+                                record if record is not None
+                                else {**named[n], "status": None,
+                                      "error": PROXY_REPLY_UNREAD if n < len(replies) and replies[n] is not None else PROXY_NO_REPLY_SEND}
+                                for n, record in enumerate(proxied)
+                            ]
             elif entry.record_field == "probes" and not foreign:
                 # A probe record names no address, so the foreign check below holds for these as for every other
                 # record: one that named another address would fall to it.
@@ -2997,6 +3947,52 @@ def _execute(
                 # and the id the harness set on it, never a word of the output.
                 extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
                 result.inventory = named
+            elif entry.record_field == "fuzz" and not foreign:
+                # The server record names the address the client reached, which the foreign check below holds to the
+                # one the gate approved; no other fuzz record names one. The server the records were read from goes in
+                # the sealed record alone, as an inventory's does: the slots run.mcp_slots filled and the harness's id.
+                extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
+                runs = FUZZ_CHECKS.get(call.get("profile"), ())
+                kinds = FUZZ_KINDS.get(call.get("profile"), ())
+                # mcp_fuzz_v1 gives every record a kind of parse.MCP_FUZZ_KINDS, so a record of none is no fuzz record.
+                if any((r.get("record") in parse.MCP_FUZZ_KINDS and r.get("record") not in kinds)
+                       or ((r.get("record") == "check" or r.get("check") is not None) and r.get("check") not in runs)
+                       for r in records):
+                    # A check the asked profile never runs, such as an audience check on a definitions call, or a
+                    # record of a kind it never writes, is the tool's word alone: the call fails and files none of
+                    # them, so no finding rests on it.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [UNASKED_FUZZ_REASON]
+                else:
+                    result.fuzz = named
+            elif entry.record_field == "tool_calls" and not foreign:
+                # A call record names no address, so the foreign check below holds for it as for a probe. The server
+                # the record was read from goes in the sealed record alone, as a fuzz call's does.
+                extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
+                asked = (call.get("profile"), values.get("tool"))
+                if any(not isinstance(r.get("record"), str) or not isinstance(r.get("tool"), str) or (r["record"], r["tool"]) != asked
+                       for r in records):
+                    # The client runs the call's own profile on the call's own tool, so a record of another mode or
+                    # tool is the tool's word alone, as a probe of another module is: the call fails and files none.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [UNASKED_CALL_REASON]
+                else:
+                    result.tool_calls = named
+                    # A record with no definitions hash read no tool list, and a refusal on the list sent no call.
+                    unmade = None
+                    if any(r.get("definitions_sha256") is None or r.get("state") in parse.MCP_CALL_BEFORE for r in records):
+                        unmade = CALL_NOT_SENT_REASON
+                    elif any(r.get("state") not in parse.MCP_CALL_ANSWERED for r in records):
+                        unmade = CALL_UNREAD_REASON
+                    if unmade is not None:
+                        result.status = "failed"
+                        extra["failure"] = "tool_exit"
+                        result.failure_class = failure.TOOL
+                        result.reasons = [unmade]
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
@@ -3006,7 +4002,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
-                # Only the assets field reaches here: _BRANCHED admits six fields and the arms above take the other five.
+                # Only the assets field reaches here: _BRANCHED admits eight fields and the arms above take the other seven.
                 result.assets = named
     result.record = write_record(result, extra)
     return result

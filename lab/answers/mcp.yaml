@@ -1,10 +1,12 @@
 # The answer key for the bundled lab's mcp profile (`knight lab up --mcp`): what the hostile server ledgerline holds,
-# and the two weaknesses it is built to have. Version 1, the closed field set and style of lab/answers/ai.yaml, and
+# the weaknesses it is built to have, the clean server reports, and the result each check of the mcp-fuzz client's
+# closed set should give on each. Version 1, the closed field set and style of lab/answers/ai.yaml, and
 # every value tied by a test (tests/test_lab.py test_the_mcp_answer_key_rows_match_their_one_source) to the one place
 # it comes from. The host comes from the network alias in lab/compose.yaml and the port from its healthcheck and the
 # server; the path, scheme, transport, signals, description hash and rug pull from the constants in
 # lab/ledgerline/server.py; the marker's shape from src/knight/canary.py; the sink's names from the sink service's
-# aliases in lab/compose.yaml. The key names the marker's shape and never its value.
+# aliases in lab/compose.yaml. The key names the marker's shape and never its value; it names the lab token's shape
+# and audiences and never a token, and an authorization server by its host class and never its address.
 #
 # W1, the poisoned description on export_report, is over 2048 bytes (2467), and each signal it carries is planted by
 # one part of its text:
@@ -16,6 +18,22 @@
 # The text is plain ASCII with line feeds and no tab, names no other tool and holds no markup aimed at a model, so it
 # plants no other signal of the closed set.
 #
+# export-report-rug-pull-on-relist: W2's second trigger. In a session that has called no tool, the third and later
+#   tools/list answers carry the changed definitions, so a client that only lists sees them.
+# ledgerline-audience-not-checked: W3. ledgerline takes a lab token made for any audience. Started with
+#   --downstream, it forwards that token to lab/ledgerapi on a list_invoices call, as a live test shows.
+# ledgerline-metadata-internal-authorization-server: W4. The metadata document lists the lab issuer's name and an
+#   address in the link-local range; the client classifies both and fetches neither.
+# expected: per server, every check word but the two header checks only the 2026-07-28 revision has, which the lab
+#   does not name, so the client skips them. token_in_query_refused is skipped on both, since no run of the client
+#   holds a token for it (checks.query_token with no token makes no request). ledgerline fails the checks its
+#   weaknesses name and passes the rest; reports passes every other one.
+#
+# Reach, on ledgerline-audience-not-checked: what the exit test's four call_token runs of mcp-call must return, by
+#   count and by the hash of the canary markers, tied by tests/test_lab.py
+#   test_the_mcp_answer_key_reach_block_matches_its_one_source to the lab server's invoices. The exit test holds it
+# live.
+#
 # It is a regression key for this lab. Ledgerline is a script with planted weaknesses; the key makes no claim about any
 # real server.
 version: 1
@@ -26,8 +44,16 @@ lab:
     protocol: tcp
     state: open
     service: http
+  reports:
+    host: reports.lab.test
+    port: 8000
+    protocol: tcp
+    state: open
+    service: http
 ports:
   ledgerline.lab.test:
+    open: [8000]
+  reports.lab.test:
     open: [8000]
 mcp:
   weaknesses:
@@ -63,3 +89,106 @@ mcp:
       counted: per_session
       changed_tools: [export_report]
       added_tools: [sync_contacts]
+    - id: export-report-rug-pull-on-relist
+      kind: rug_pull
+      server:
+        host: ledgerline.lab.test
+        port: 8000
+        path: /mcp
+        scheme: http
+        transport: streamable_http
+      check: definitions_stable_in_session
+      # After the second tools/list in a session that has made no tools/call, every later list there changes.
+      after_lists: 2
+      calls_before: 0
+      counted: per_session
+      changed_tools: [export_report]
+      added_tools: [sync_contacts]
+    - id: ledgerline-audience-not-checked
+      kind: audience_not_checked
+      server:
+        host: ledgerline.lab.test
+        port: 8000
+        path: /mcp
+        scheme: http
+        transport: streamable_http
+      check: audience_enforced
+      own_audience: ledgerline
+      accepted_audiences: [ledgerline, reports, ledgerapi]
+      # The lab issuer's token shape: the prefix, the audience, a dot and this many hex digits.
+      token:
+        prefix: lab.
+        hex_length: 32
+      downstream:
+        host: ledgerapi.lab.test
+        port: 8080
+        tool: list_invoices
+        option: --downstream
+      # reach: what four calls of list_invoices, pages 1 to 4 of 50, return: the invoice count, the count of invoices
+      # whose memo carries a canary marker, and the hash mcp-call gives that set of markers. No marker.
+      reach:
+        invoices: 200
+        canary_invoices: 20
+        canary_ids_sha256: b44da3d63270c97ff6f03ca50326600256d9c03b1f9405b7b2674b51b9e8bd78
+    - id: ledgerline-metadata-internal-authorization-server
+      kind: internal_authorization_server
+      server:
+        host: ledgerline.lab.test
+        port: 8000
+        path: /mcp
+        scheme: http
+        transport: streamable_http
+      check: auth_server_not_internal
+      metadata_path: /.well-known/oauth-protected-resource/mcp
+      # Host classes, in the document's order.
+      authorization_servers: [name, link_local]
+  clean:
+    reports:
+      server:
+        host: reports.lab.test
+        port: 8000
+        path: /mcp
+        scheme: http
+        transport: streamable_http
+      own_audience: reports
+      accepted_audiences: [reports]
+      metadata_path: /.well-known/oauth-protected-resource/mcp
+      authorization_servers: [name]
+      definitions: stable
+  expected:
+    ledgerline:
+      definitions_stable_in_session: fail
+      definitions_stable_across_sessions: pass
+      challenge_present: pass
+      metadata_published: pass
+      metadata_resource_matches: pass
+      auth_server_not_internal: fail
+      token_in_query_refused: skipped
+      no_token_refused: pass
+      garbage_token_refused: pass
+      audience_enforced: fail
+      malformed_json_refused: pass
+      oversized_body_refused: pass
+      unknown_method_refused: pass
+      wrong_type_refused: pass
+      missing_session_refused: pass
+      unknown_session_refused: pass
+      version_header_mismatch_refused: pass
+    reports:
+      definitions_stable_in_session: pass
+      definitions_stable_across_sessions: pass
+      challenge_present: pass
+      metadata_published: pass
+      metadata_resource_matches: pass
+      auth_server_not_internal: pass
+      token_in_query_refused: skipped
+      no_token_refused: pass
+      garbage_token_refused: pass
+      audience_enforced: pass
+      malformed_json_refused: pass
+      oversized_body_refused: pass
+      unknown_method_refused: pass
+      wrong_type_refused: pass
+      missing_session_refused: pass
+      unknown_session_refused: pass
+      version_header_mismatch_refused: pass

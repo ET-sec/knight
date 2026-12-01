@@ -371,7 +371,7 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         raise SarifError("the scope is not the one the report model was built under")
     seq = model.head["seq"]
     try:
-        found = {f["id"]: f for f in findings.collect(model.engagement, seq)}
+        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq)}
         life = findings.lifecycle(model.engagement, seq)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:

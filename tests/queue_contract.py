@@ -470,7 +470,13 @@ class QueueContract:
         """Failed before its change, as a store took a document in plaintext."""
         store = self.make()
         sealed = queue_rows.document(ENGAGEMENT, "a" * 32, {"idx": 0})
-        unsealed = (b'{"idx":0}', b"", queuestore.SEALED_PREFIX[:-1] + sealed[len(queuestore.SEALED_PREFIX):],
+        # The third case is the real prefix with its last (version) byte changed, then the sealed body: it matches
+        # the prefix in every byte but the last, so the store refuses it. The fixed byte matters. Splice the body
+        # straight onto SEALED_PREFIX[:-1] instead and the byte in that spot is a random nonce byte that one time in
+        # 256 is the dropped 0x01, which rebuilds the full prefix, so the store would accept it and the test not raise.
+        not_last = bytes([queuestore.SEALED_PREFIX[-1] ^ 0xFF])
+        unsealed = (b'{"idx":0}', b"",
+                    queuestore.SEALED_PREFIX[:-1] + not_last + sealed[len(queuestore.SEALED_PREFIX):],
                     b"knqp\x01" + sealed[len(queuestore.SEALED_PREFIX):], b"\x00" + sealed)
         for bad in unsealed:
             sub = submission()

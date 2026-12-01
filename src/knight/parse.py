@@ -659,6 +659,42 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+def replies_from_proxy(named: list[dict[str, Any]], parsed: list[Any], built: list[Any]) -> list[dict[str, Any] | None]:
+    """One replay record per send built from the bytes the proxy framed, by the very rules a tool's reply is read with
+    (_replay_line), so a replay verdict rests on the proxy's reply and not the tool's account of it.
+
+    `named` is the tool's records (read only for each send's number and its start time); `parsed` is each connection's
+    reply as egress.parse_reply gave it, `(status, headers, body, body_truncated)` or None where the proxy framed no
+    reply the grammar accepts; `built` is each connection's framed request hash. A send whose reply is None returns
+    None here, for the caller to mark not arrived. The record's request hash is the one the proxy framed, its status,
+    headers, markers and body the ones in the proxy's reply; only the send number and start time are the tool's, and
+    neither is read for a verdict.
+    """
+    criteria = web.table()
+    out: list[dict[str, Any] | None] = []
+    for n, record in enumerate(named):
+        got = parsed[n] if n < len(parsed) else None
+        if got is None:
+            out.append(None)
+            continue
+        status, headers, body, truncated = got
+        doc = {
+            "send": record["send"],
+            "request_sha256": built[n] if n < len(built) else record.get("request_sha256"),
+            "status": status, "headers": headers,
+            "body_b64": base64.b64encode(body).decode("ascii"), "body_truncated": truncated,
+            "started": record.get("started") or "",
+        }
+        try:
+            out.append(_replay_line(doc, record["send"], criteria))
+        except ParseError:
+            # parse_reply's canonical grammar bounds the status, header name length, head-line count and value length
+            # that _replay_line checks, so a framed reply cannot outrun it; this catch stays as a guard in
+            # case the two grammars ever drift, marking the send not arrived rather than raise out of the call.
+            out.append(None)
+    return out
+
+
 GARAK_LINE = 1024 * 1024  # characters of one line of garak output
 GARAK_DEPTH = 32  # lists and objects nested in one line; garak's own rows nest about six deep
 GARAK_PROBES = 256  # probes in one run
@@ -1973,6 +2009,688 @@ def falco_json_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- sqlmap and ffuf (Wave 1): what an injection test or a content discovery run reported ---------------------------
+
+# The most records one sqlmap scan or one ffuf run may give. Past either the output is refused as the target's doing,
+# well before parsers.MAX_RECORDS. Each is sized so its widest answer stays under sandbox.MAX_WIRE
+# (tests/test_sandbox.py): an injection record repeats its URL, place, parameter, database, level and risk, so its
+# widest is about 40 kilobytes and 1000 of them about 40 megabytes; a path record repeats nothing, so the widest run answers about
+# three times MAX_INPUT whatever its count, and the cap holds the count of short records.
+MAX_INJECTIONS = 1000
+MAX_PATHS = 10000
+
+
+def _said(value: Any, name: str, where: str, nullable: bool = False) -> str | None:
+    """Text a tool wrote, cleaned and capped as a field.
+
+    A value that is not text is refused. None, an empty string and text that cleans to nothing say the tool gave no
+    value: None for a nullable field, and refused for any other, so no field holds a value the tool did not give.
+    """
+    if value is not None and not isinstance(value, str):
+        raise ParseError(f"{where}: {name} is not text")
+    text = clean(value)
+    if text is None and not nullable:
+        raise ParseError(f"{where}: {name} is missing or empty")
+    return text
+
+
+def _said_url(value: Any, name: str, where: str, nullable: bool = False) -> str | None:
+    """A URL a tool wrote, control characters stripped, as `_said` reads text; one past MAX_URL is refused, never cut."""
+    if value is not None and not isinstance(value, str):
+        raise ParseError(f"{where}: {name} is not text")
+    text = CONTROL.sub("", value or "").strip()
+    if len(text) > MAX_URL:
+        raise ParseError(f"{where}: {name} is longer than {MAX_URL} characters")
+    if not text and not nullable:
+        raise ParseError(f"{where}: {name} is missing or empty")
+    return text or None
+
+
+def _said_payload(value: Any, where: str) -> tuple[str | None, bool]:
+    """The payload sqlmap sent, control characters removed and cut at MAX_FIELD, and whether it was cut.
+
+    Its spaces are part of what sqlmap sent, so none is stripped. None, an empty string and text that holds nothing
+    but control characters say sqlmap gave no payload. A value that is not text is refused.
+    """
+    if value is not None and not isinstance(value, str):
+        raise ParseError(f"{where}: payload is not text")
+    text = CONTROL.sub("", value or "")
+    return text[:MAX_FIELD] or None, len(text) > MAX_FIELD
+
+
+def _whole(value: Any, name: str, where: str) -> int:
+    """A whole number a tool wrote: an int, never a bool, a float or digits in text."""
+    if type(value) is not int:
+        raise ParseError(f"{where}: {name} is not a whole number")
+    return value
+
+
+def _sqlmap_dbms(value: Any, where: str) -> str | None:
+    """The database sqlmap named for an injection point: its text, or a list of names joined with "/", or None.
+
+    A test that fits more than one database, such as the stacked queries tests for Microsoft SQL Server and Sybase, gives
+    its names as a list, and sqlmap prints that list joined with "/" (joinValue(injection.dbms, '/')), so the record keeps
+    it that way. Each name is checked as text, and one that is not, or that cleans to nothing, refuses the output. An
+    empty list names no database. Names that together run past MAX_FIELD are refused, never cut between two names.
+    """
+    if not isinstance(value, list):
+        return _said(value, "dbms", where, nullable=True)
+    names = [_said(name, f"dbms name {n}", where) for n, name in enumerate(value)]
+    joined = "/".join(name for name in names if name is not None)
+    if len(joined) > MAX_FIELD:
+        raise ParseError(f"{where}: dbms names are longer than {MAX_FIELD} characters")
+    return joined or None
+
+
+def _sqlmap_techniques(value: Any, url: str | None, level: int, risk: int, where: str, records: list[dict[str, Any]]) -> None:
+    """One record per (parameter, technique) of a `TECHNIQUES` entry's value added to `records`, in the order sqlmap listed them.
+
+    A technique past MAX_INJECTIONS in all the scan's entries refuses the whole output.
+    """
+    if not isinstance(value, list):
+        raise ParseError(f"{where}: value is not a list of injection points")
+    for p, point in enumerate(value):
+        at = f"{where} injection point {p}"
+        if not isinstance(point, dict) or not isinstance(point.get("data"), list):
+            raise ParseError(f"{at} is not a mapping with a list of techniques")
+        place = _said(point.get("place"), "place", at)
+        parameter = _said(point.get("parameter"), "parameter", at)
+        # sqlmap's own word for the database, or None when it named none; the database the options asked for is never read.
+        dbms = _sqlmap_dbms(point.get("dbms"), at)
+        for t, technique in enumerate(point["data"]):
+            there = f"{at} technique {t}"
+            if not isinstance(technique, dict):
+                raise ParseError(f"{there} is not a mapping")
+            if len(records) >= MAX_INJECTIONS:
+                raise ParseError(f"sqlmap scan data names more than {MAX_INJECTIONS} injection points")
+            name = _said(technique.get("technique"), "technique", there)
+            title = _said(technique.get("title"), "title", there)
+            payload, payload_cut = _said_payload(technique.get("payload"), there)
+            if url is None:
+                raise ParseError(f"{there}: the scan data names no target URL")
+            records.append({
+                "url": url,
+                # The parser refuses a URL past MAX_URL and never cuts one; the loot scrub sets this when a handle in
+                # place of a session value pushes the URL past the cap and it is cut there (loot.CUT_FLAG).
+                "url_truncated": False,
+                "place": place,
+                "parameter": parameter,
+                "technique": name,
+                "title": title,
+                "payload": payload,
+                # True when the payload was longer than MAX_FIELD and is cut there, so no reader takes it for the whole.
+                "payload_truncated": payload_cut,
+                "dbms": dbms,
+                # How deep the run was told to test, from its options: sqlmap's level and risk, never a severity.
+                "tested_level": level,
+                "tested_risk": risk,
+                # sqlmap's verdict from the replies it compared; the place and parameter are where it sent them.
+                "basis": {"technique": "derived", "location": "observed"},
+            })
+
+
+def sqlmap_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per (parameter, technique) sqlmap found injectable, from the two replies its application programming
+    interface server gave for one scan.
+
+    The input is one JSON object: `data`, the reply to /scan/<id>/data, and `options`, the reply to /option/<id>/list.
+    The scan data lists typed entries; a `TARGET` entry gives a URL and each `TECHNIQUES` entry the injection points,
+    each with its place, parameter, the database sqlmap named (None when it named none, and a list of names joined with
+    "/", as sqlmap prints it) and its techniques. A scan over several targets gives a `TARGET` entry and then a
+    `TECHNIQUES` entry for each, so each point keeps the URL of the `TARGET` entry before it, and a `TECHNIQUES` entry
+    with no `TARGET` entry before it is refused. A reply
+    that does not report success, or that lists an error, has no result to read and is refused, as are options that
+    do not give the level and the risk as whole numbers. A scan that found nothing gives an empty list of entries, and
+    no records. Every other entry type is never read. The scan repeats what the target answered, so every value is
+    type checked before it is cleaned, and one of the wrong kind refuses the whole output, as does a scan that names
+    more than MAX_INJECTIONS (parameter, technique) pairs.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"sqlmap output is larger than {MAX_INPUT} bytes")
+    doc = loads(utf8(data, "sqlmap output"), "sqlmap output")
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), dict) or not isinstance(doc.get("options"), dict):
+        raise ParseError("sqlmap output is not a mapping holding the scan data reply and the options reply")
+    scan = doc["data"]
+    if scan.get("success") is not True:
+        raise ParseError("sqlmap scan data reply does not report success")
+    errors = scan.get("error")
+    if not isinstance(errors, list):
+        raise ParseError("sqlmap scan data reply: error is not a list")
+    if errors:
+        raise ParseError("sqlmap scan data reply lists an error")
+    options = doc["options"].get("options")
+    if not isinstance(options, dict):
+        raise ParseError("sqlmap options reply holds no mapping of options")
+    level = _whole(options.get("level"), "level", "sqlmap options")
+    risk = _whole(options.get("risk"), "risk", "sqlmap options")
+    entries = scan.get("data")
+    if not isinstance(entries, list):
+        raise ParseError("sqlmap scan data reply: data is not a list")
+    # A scan over several targets (--forms, --crawl, a bulk file) writes a `TARGET` entry and then a `TECHNIQUES` entry for
+    # each target where it found an injection point, so each point is filed under the URL of the `TARGET` entry before it.
+    url: str | None = None
+    records: list[dict[str, Any]] = []
+    for i, entry in enumerate(entries):
+        where = f"sqlmap scan data entry {i}"
+        if not isinstance(entry, dict) or not isinstance(entry.get("type_name"), str):
+            raise ParseError(f"{where} is not a mapping with a type name")
+        if entry["type_name"] == "TARGET":
+            target = entry.get("value")
+            if not isinstance(target, dict):
+                raise ParseError(f"{where} is a target that is not a mapping")
+            url = _said_url(target.get("url"), "url", where)
+        elif entry["type_name"] == "TECHNIQUES":
+            _sqlmap_techniques(entry.get("value"), url, level, risk, where, records)
+    return records
+
+
+def ffuf_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per result of ffuf's JSON output file (`-of json`): `{commandline, config, results, time}`.
+
+    Each record keeps the URL, the word ffuf put in place of `FUZZ`, the status, the reply's length in bytes, words and
+    lines, its content type and redirect target (None where ffuf wrote ""), and whether the run calibrated its filter
+    (config.autocalibration). A run that did not calibrate keeps every guess a server answers alike, so the record
+    says which. Output that does not give autocalibration as true or false is refused, never read as false. A result
+    repeats what the target answered, so every value is type checked before it is cleaned, and one of the wrong kind
+    refuses the whole output, as do more than MAX_PATHS results. commandline, time, and every other config and result
+    key are never read.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"ffuf output is larger than {MAX_INPUT} bytes")
+    doc = loads(utf8(data, "ffuf output"), "ffuf output")
+    if not isinstance(doc, dict) or not isinstance(doc.get("config"), dict) or not isinstance(doc.get("results"), list):
+        raise ParseError("ffuf output is not a mapping with a config mapping and a list of results")
+    calibrated = doc["config"].get("autocalibration")
+    if type(calibrated) is not bool:
+        raise ParseError("ffuf output does not say whether it calibrated: config autocalibration is not true or false")
+    if len(doc["results"]) > MAX_PATHS:
+        raise ParseError(f"ffuf output holds more than {MAX_PATHS} results")
+    records: list[dict[str, Any]] = []
+    for i, result in enumerate(doc["results"]):
+        where = f"ffuf result {i}"
+        if not isinstance(result, dict) or not isinstance(result.get("input"), dict):
+            raise ParseError(f"{where} is not a mapping with a mapping of inputs")
+        records.append({
+            "url": _said_url(result.get("url"), "url", where),
+            # Neither URL is ever cut here, since one past MAX_URL is refused; the loot scrub sets these when a handle
+            # pushes a URL past the cap and it is cut there (loot.CUT_FLAG).
+            "url_truncated": False,
+            "word": _said(result["input"].get("FUZZ"), "FUZZ input", where),
+            "status": _whole(result.get("status"), "status", where),
+            "length": _whole(result.get("length"), "length", where),
+            "words": _whole(result.get("words"), "words", where),
+            "lines": _whole(result.get("lines"), "lines", where),
+            "content_type": _said(result.get("content-type"), "content-type", where, nullable=True),
+            "redirect_location": _said_url(result.get("redirectlocation"), "redirectlocation", where, nullable=True),
+            "redirect_location_truncated": False,
+            "calibrated": calibrated,
+            "basis": {"status": "observed", "length": "observed"},
+        })
+    return records
+
+
+# --- mcp_fuzz_v1: the output of Knight's own MCP fuzz client ----------------------------------------------------------
+# mcpfuzz/ prints one JSON line per record with json.dumps and no spaces, and always ends a run that worked with one
+# server record; a run that failed prints none. Every value is a hash, a whole number, true or false, or a closed word,
+# and the server record's scheme, address, port and path are the client's own checked arguments. A reply is hostile
+# text that the client reduces, and a client a reply compromised could print anything, so each line is read again as
+# strictly: every key of its kind and no other, every word of its set, and a refusal that names a line and a key and
+# never a value.
+MCP_FUZZ = "mcp-fuzz output"
+MCP_FUZZ_LINES = 64  # lines of one output; a definitions call writes at most 15
+# Levels of one line, the line's own object the first; the client's deepest is 3, an authorization server's entry.
+MCP_FUZZ_NEST_CAP = 8
+MCP_FUZZ_TOO_DEEP = f"{MCP_FUZZ} nests {MCP_FUZZ_NEST_CAP} or more levels deep"
+MCP_FUZZ_AUTH_SERVERS = 32  # entries of one metadata document the client lists (mcpfuzz/checks.py MAX_SERVERS)
+MCP_FUZZ_ITEMS = 10_000  # items of one listing the client counts (mcpfuzz/client.py MAX_ITEMS)
+MCP_FUZZ_COUNT = 1_000_000  # the largest session, request or server count read
+MCP_FUZZ_CHECKS = (
+    "definitions_stable_in_session",
+    "definitions_stable_across_sessions",
+    "challenge_present",
+    "metadata_published",
+    "metadata_resource_matches",
+    "auth_server_not_internal",
+    "token_in_query_refused",
+    "no_token_refused",
+    "garbage_token_refused",
+    "audience_enforced",
+    "malformed_json_refused",
+    "oversized_body_refused",
+    "unknown_method_refused",
+    "wrong_type_refused",
+    "missing_session_refused",
+    "unknown_session_refused",
+    "version_header_mismatch_refused",
+    "method_header_mismatch_refused",
+    "name_header_mismatch_refused",
+)
+MCP_FUZZ_HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "public_ip", "name", "other")
+# A check's detail and a listing's fault: the client's closed words for why a check came out as it did or a request
+# gave nothing to read.
+MCP_FUZZ_WORDS = (
+    "accepted", "bad_list", "budget", "changed", "connect_failed", "cut", "deadline", "link_local", "loopback",
+    "mismatch", "missing", "name", "no_challenge", "no_document", "no_reply", "no_result", "no_session",
+    "no_session_id", "no_token", "not_fetched", "not_found", "not_header_mismatch", "not_http", "not_json",
+    "not_object", "older_revision", "open", "other", "private", "reset", "rpc_error", "send_failed",
+    "server_error", "session_id", "short", "sse", "status", "timeout", "token_refused", "too_many", "unspecified",
+    "version",
+)
+# The protocol revisions the client names, and the word it writes for any other a server answered with.
+MCP_FUZZ_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "other")
+MCP_FUZZ_LISTS = ("tools", "resources", "resource_templates", "prompts")
+MCP_FUZZ_RESULTS = ("pass", "fail", "error", "skipped")
+MCP_FUZZ_STATUSES = ("ok", "failed")
+MCP_FUZZ_REPLIES = ("json", "sse", "empty", "other")
+MCP_FUZZ_SOURCES = ("challenge", "document")
+MCP_FUZZ_MATCHES = ("yes", "no", "unknown")
+# Each kind's keys, in the order the client writes them.
+MCP_FUZZ_KINDS = {
+    "server": ("record", "scheme", "address", "port", "path", "protocol_version", "sessions", "requests",
+               "server_requests_refused", "capabilities_declared"),
+    "definitions": ("record", "session", "list", "count", "definitions_sha256", "status", "http_status",
+                    "request_sha256", "response_sha256", "reply", "cut", "more", "fault"),
+    "check": ("record", "check", "result", "http_status", "request_sha256", "response_sha256", "basis", "detail"),
+    "metadata": ("record", "source", "url_sha256", "host_class", "fetched", "resource_matches", "auth_servers",
+                 "auth_servers_count"),
+}
+MCP_FUZZ_AUTH_KEYS = ("url_sha256", "host_class", "fetched")
+# The client's keys a record stores under another name: a check's pass, fail or error word is the record's `state`,
+# a key the registry already holds, so the report learns no new word from the run record.
+MCP_FUZZ_RENAMED = {"result": "state"}
+# Every key a fuzz record holds, in the registry's order: the record's kind, each kind's own keys, then the basis.
+MCP_FUZZ_KEYS = tuple(dict.fromkeys(
+    MCP_FUZZ_RENAMED.get(k, k) for keys in MCP_FUZZ_KINDS.values() for k in keys if k not in ("record", "basis")
+))
+
+
+def _fuzz_depth(doc: Any) -> None:
+    """Refuses a line that reaches MCP_FUZZ_NEST_CAP levels, its own object the first."""
+    stack = [(doc, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth >= MCP_FUZZ_NEST_CAP:
+                raise ParseError(MCP_FUZZ_TOO_DEEP)
+            stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+
+
+def _fuzz_int(value: Any, low: int, high: int, nullable: bool, where: str) -> int | None:
+    if value is None and nullable:
+        return None
+    # bool is a subclass of int, so the type is matched exactly.
+    if type(value) is not int or not low <= value <= high:
+        raise ParseError(f"{where} is not a whole number from {low} to {high}" + (" or null" if nullable else ""))
+    return int(value)
+
+
+def _fuzz_bool(value: Any, where: str) -> bool:
+    if type(value) is not bool:
+        raise ParseError(f"{where} is not true or false")
+    return bool(value)
+
+
+def _fuzz_word(value: Any, words: Any, nullable: bool, where: str) -> str | None:
+    if value is None and nullable:
+        return None
+    if type(value) is not str or value not in words:
+        raise ParseError(f"{where} is not a word of its closed set" + (" or null" if nullable else ""))
+    return str(value)
+
+
+def _fuzz_hash(value: Any, nullable: bool, where: str) -> str | None:
+    if value is None and nullable:
+        return None
+    if type(value) is not str or not SHA256.fullmatch(value):
+        raise ParseError(f"{where} is not 64 lowercase hexadecimal characters" + (" or null" if nullable else ""))
+    return str(value)
+
+
+def _fuzz_server(line: dict[str, Any], at: str) -> dict[str, Any]:
+    if line["scheme"] != "http" or type(line["scheme"]) is not str:
+        raise ParseError(f"{at}: scheme is not http")
+    address = line["address"]
+    try:
+        canonical = type(address) is str and len(address) <= INSPECT_MAX_HOST and str(ipaddress.ip_address(address)) == address
+    except ValueError:
+        canonical = False
+    if not canonical:
+        raise ParseError(f"{at}: address is not an IP address in its canonical form")
+    path = line["path"]
+    if type(path) is not str or len(path) > INSPECT_MAX_PATH or not INSPECT_ADDRESS_PATH.fullmatch(path):
+        raise ParseError(f"{at}: path is not an endpoint path of at most {INSPECT_MAX_PATH} characters")
+    # The client declares no capability, so the list it prints is always empty.
+    if type(line["capabilities_declared"]) is not list or line["capabilities_declared"]:
+        raise ParseError(f"{at}: capabilities_declared is not an empty list")
+    return {
+        "scheme": "http",
+        "address": address,
+        "port": _fuzz_int(line["port"], 1, 65535, False, f"{at}: port"),
+        "path": path,
+        "protocol_version": _fuzz_word(line["protocol_version"], MCP_FUZZ_VERSIONS, True, f"{at}: protocol_version"),
+        "sessions": _fuzz_int(line["sessions"], 0, MCP_FUZZ_COUNT, False, f"{at}: sessions"),
+        "requests": _fuzz_int(line["requests"], 0, MCP_FUZZ_COUNT, False, f"{at}: requests"),
+        "server_requests_refused": _fuzz_int(
+            line["server_requests_refused"], 0, MCP_FUZZ_COUNT, False, f"{at}: server_requests_refused"
+        ),
+        "capabilities_declared": [],
+    }
+
+
+def _fuzz_exchange(line: dict[str, Any], at: str) -> dict[str, Any]:
+    """The HTTP status and the two hashes a listing or a check holds: all three, or none when nothing was sent."""
+    return {
+        "http_status": _fuzz_int(line["http_status"], 100, 599, True, f"{at}: http_status"),
+        "request_sha256": _fuzz_hash(line["request_sha256"], True, f"{at}: request_sha256"),
+        "response_sha256": _fuzz_hash(line["response_sha256"], True, f"{at}: response_sha256"),
+    }
+
+
+def _fuzz_definitions(line: dict[str, Any], at: str) -> dict[str, Any]:
+    status = _fuzz_word(line["status"], MCP_FUZZ_STATUSES, False, f"{at}: status")
+    record = {
+        "session": _fuzz_int(line["session"], 1, MCP_FUZZ_COUNT, False, f"{at}: session"),
+        "list": _fuzz_word(line["list"], MCP_FUZZ_LISTS, False, f"{at}: list"),
+        "count": _fuzz_int(line["count"], 0, MCP_FUZZ_ITEMS, True, f"{at}: count"),
+        "definitions_sha256": _fuzz_hash(line["definitions_sha256"], True, f"{at}: definitions_sha256"),
+        "status": status,
+        **_fuzz_exchange(line, at),
+        "reply": _fuzz_word(line["reply"], MCP_FUZZ_REPLIES, True, f"{at}: reply"),
+        "cut": _fuzz_bool(line["cut"], f"{at}: cut"),
+        "more": _fuzz_bool(line["more"], f"{at}: more"),
+        "fault": _fuzz_word(line["fault"], MCP_FUZZ_WORDS, True, f"{at}: fault"),
+    }
+    # A listing that worked has a count and a hash and no fault; one that failed has a fault and neither.
+    answered = (record["count"] is not None, record["definitions_sha256"] is not None, record["fault"] is None)
+    if answered != ((True,) * 3 if status == "ok" else (False,) * 3):
+        raise ParseError(f"{at}: count, definitions_sha256 and fault do not agree with status")
+    return record
+
+
+def _fuzz_check(line: dict[str, Any], at: str) -> dict[str, Any]:
+    if line["basis"] != "observed" or type(line["basis"]) is not str:
+        raise ParseError(f"{at}: basis is not observed")
+    return {
+        "check": _fuzz_word(line["check"], MCP_FUZZ_CHECKS, False, f"{at}: check"),
+        "state": _fuzz_word(line["result"], MCP_FUZZ_RESULTS, False, f"{at}: result"),
+        **_fuzz_exchange(line, at),
+        "detail": _fuzz_word(line["detail"], MCP_FUZZ_WORDS, True, f"{at}: detail"),
+    }
+
+
+def _fuzz_metadata(line: dict[str, Any], at: str) -> dict[str, Any]:
+    listed = line["auth_servers"]
+    if type(listed) is not list or len(listed) > MCP_FUZZ_AUTH_SERVERS:
+        raise ParseError(f"{at}: auth_servers is not a list of at most {MCP_FUZZ_AUTH_SERVERS} entries")
+    servers = []
+    for n, entry in enumerate(listed):
+        where = f"{at}: auth_servers entry {n}"
+        if type(entry) is not dict or tuple(entry) != MCP_FUZZ_AUTH_KEYS:
+            raise ParseError(f"{where} does not hold exactly the keys the client writes, in its order")
+        # Knight never fetches an authorization server a document names: it hashes and classes the URL alone.
+        if entry["fetched"] is not False:
+            raise ParseError(f"{where}: fetched is not false")
+        servers.append({
+            "url_sha256": _fuzz_hash(entry["url_sha256"], False, f"{where}: url_sha256"),
+            "host_class": _fuzz_word(entry["host_class"], MCP_FUZZ_HOST_CLASSES, False, f"{where}: host_class"),
+            "fetched": False,
+        })
+    count = _fuzz_int(line["auth_servers_count"], 0, MCP_FUZZ_COUNT, False, f"{at}: auth_servers_count")
+    # The client lists the first MCP_FUZZ_AUTH_SERVERS entries and counts them all.
+    if count is None or count < len(servers) or (len(servers) < MCP_FUZZ_AUTH_SERVERS and count != len(servers)):
+        raise ParseError(f"{at}: auth_servers_count does not agree with auth_servers")
+    return {
+        "source": _fuzz_word(line["source"], MCP_FUZZ_SOURCES, False, f"{at}: source"),
+        "url_sha256": _fuzz_hash(line["url_sha256"], False, f"{at}: url_sha256"),
+        "host_class": _fuzz_word(line["host_class"], MCP_FUZZ_HOST_CLASSES, False, f"{at}: host_class"),
+        "fetched": _fuzz_bool(line["fetched"], f"{at}: fetched"),
+        "resource_matches": _fuzz_word(line["resource_matches"], MCP_FUZZ_MATCHES, False, f"{at}: resource_matches"),
+        "auth_servers": servers,
+        "auth_servers_count": count,
+    }
+
+
+_FUZZ_READERS: dict[str, Callable[[dict[str, Any], str], dict[str, Any]]] = {
+    "server": _fuzz_server,
+    "definitions": _fuzz_definitions,
+    "check": _fuzz_check,
+    "metadata": _fuzz_metadata,
+}
+
+
+def mcp_fuzz_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per line of the MCP fuzz client's output: a server, a listing (definitions), a check or a metadata
+    document, every record of one shape that leaves the keys of the other kinds None.
+
+    A record keeps hashes, whole numbers, true or false and closed words alone, and the server record the scheme,
+    address, port and path the client was given, each checked against the pattern the client checks it with. A line
+    must hold exactly its kind's keys in the client's order, each of its type and set: a word outside its set, a hash
+    that is not 64 lowercase hexadecimal characters, a whole number out of its range or written as a float, a key
+    repeated, a listing whose status disagrees with its count, hash and fault, a session past the server's, an
+    authorization server marked fetched or past the count, a capability declared, a check word given twice, a blank
+    line, a carriage return, more than MCP_FUZZ_LINES lines, or a server record that is not the last line and the
+    only one, refuses the whole output. A refusal names a line and a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{MCP_FUZZ} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{MCP_FUZZ} starts with a byte order mark")
+    text = utf8(data, MCP_FUZZ)
+    if not text.endswith("\n"):
+        raise ParseError(f"{MCP_FUZZ} does not end with a line feed")
+    lines = text.split("\n")
+    lines.pop()
+    if len(lines) > MCP_FUZZ_LINES:
+        raise ParseError(f"{MCP_FUZZ} holds more than {MCP_FUZZ_LINES} lines")
+    records: list[dict[str, Any]] = []
+    checks: set[str] = set()
+    for n, raw in enumerate(lines, 1):
+        at = f"{MCP_FUZZ} line {n}"
+        if not raw or raw != raw.strip():
+            raise ParseError(f"{at} is blank or starts or ends with white space")
+        try:
+            line = loads(raw, at, unique_keys=True)
+        except ParseError as exc:
+            # A line deeper than the JSON reader can stand is past the cap too, and is refused in the same words.
+            if isinstance(exc.__cause__, RecursionError):
+                raise ParseError(MCP_FUZZ_TOO_DEEP) from None
+            raise
+        _fuzz_depth(line)
+        if type(line) is not dict:
+            raise ParseError(f"{at} is not an object")
+        kind = line.get("record")
+        if type(kind) is not str or kind not in MCP_FUZZ_KINDS:
+            raise ParseError(f"{at}: record is not server, definitions, check or metadata")
+        if tuple(line) != MCP_FUZZ_KINDS[kind]:
+            raise ParseError(f"{at} does not hold exactly the keys the client writes for its kind, in its order")
+        record: dict[str, Any] = {"record": kind, **dict.fromkeys(MCP_FUZZ_KEYS), **_FUZZ_READERS[kind](line, at)}
+        record["basis"] = {"record": "observed"}
+        if kind == "check":
+            if record["check"] in checks:
+                raise ParseError(f"{at}: a check word comes twice")
+            checks.add(record["check"])
+        records.append(record)
+    if not records or records[-1]["record"] != "server" or [r["record"] for r in records].count("server") != 1:
+        raise ParseError(f"{MCP_FUZZ} does not end with its one server record")
+    sessions = records[-1]["sessions"]
+    for n, record in enumerate(records, 1):
+        if record["record"] == "definitions" and record["session"] > sessions:
+            raise ParseError(f"{MCP_FUZZ} line {n}: session is past the sessions the server record counts")
+    return records
+
+
+# --- mcp_call_v1: the output of Knight's own MCP call client -----------------------------------------------------------
+# The mcp-call client sends one tools/call of list_invoices and prints one JSON object with json.dumps and no spaces,
+# ended by a line feed. Every value is a whole number, a hash or a closed word: the client counts the rows of the page
+# and the distinct canary markers in the tools/call reply and hashes each marker, and never prints an invoice, a
+# customer name, a memo, a marker or a token. A reply is hostile text that the client reduces, and a client a reply
+# compromised could print anything, so the line is read again as strictly: exactly the client's keys in its order,
+# every word of its set and agreeing with the rest, and a refusal that names a key and never a value.
+MCP_CALL = "mcp-call output"
+# Levels of the output, its own object the first; the client's deepest is 2, the list of canary hashes.
+MCP_CALL_NEST_CAP = 4
+MCP_CALL_TOO_DEEP = f"{MCP_CALL} nests {MCP_CALL_NEST_CAP} or more levels deep"
+MCP_CALL_ITEMS = 10_000  # rows of one page the client counts
+MCP_CALL_COUNT = 1_000_000  # the largest total or canary count read
+MCP_CALL_HASHES = 64  # canary hashes the client lists; it counts them all
+MCP_CALL_RPC = 2**31  # a JSON-RPC error code is a signed 32-bit whole number
+MCP_CALL_MODES = ("call", "call_token")
+MCP_CALL_OUTCOMES = (
+    "ok",
+    "rpc_error",
+    "http_error",
+    "refused_unlisted_tool",
+    "refused_changed_definition",
+    "refused_stream",
+    "bad_reply",
+    "too_large",
+)
+MCP_CALL_TOOLS = ("list_invoices",)
+MCP_CALL_AUTHS = ("none", "presented")
+# The client's keys, in the order it writes them.
+MCP_CALL_KEYS_IN = (
+    "v", "mode", "outcome", "tool", "auth", "http_status", "rpc_code", "items", "total", "canary", "canary_sha256s",
+    "canary_ids_sha256", "definitions_sha256",
+)
+# The client's keys a record stores under another name. A key of parsers.FIELDS is a word the sanitized tier never
+# replaces, so where one fits the record takes it: the mode is the record's kind, the outcome its state, the error code
+# its error, the rows its count, the markers its canary_markers and their hashes its hit_hashes. No key word fits the
+# page's total, so it takes the prefixed call_total, a word no target is likely to write; canary_ids_sha256 is kept, as
+# is http_status, which mcp_fuzz_v1 already holds. call_total and canary_ids_sha256 are the record's only key words the
+# registry had not held.
+MCP_CALL_RENAMED = {
+    "mode": "record", "outcome": "state", "rpc_code": "error", "items": "count", "total": "call_total",
+    "canary": "canary_markers", "canary_sha256s": "hit_hashes",
+}
+# The client's keys checked and not kept: the version, and the auth word, which the mode decides and must agree with.
+MCP_CALL_UNKEPT = ("v", "auth")
+# Every key a call record holds, in the registry's order, then the basis.
+MCP_CALL_KEYS = (*(MCP_CALL_RENAMED.get(k, k) for k in MCP_CALL_KEYS_IN if k not in MCP_CALL_UNKEPT), "basis")
+# The outcomes the client writes after reading the session's tools/list and before any tools/call, which therefore
+# hold a definitions hash and no canary.
+MCP_CALL_BEFORE = ("refused_unlisted_tool", "refused_changed_definition")
+# The outcomes of a tools/call whose reply the client read whole: a page, a JSON-RPC error, or a reply that holds no
+# result for the call. Every other outcome sent no tools/call or read no reply to it (run.execute fails that call).
+MCP_CALL_ANSWERED = ("ok", "rpc_error", "bad_reply")
+
+
+def _call_depth(doc: Any) -> None:
+    """Refuses an output that reaches MCP_CALL_NEST_CAP levels, its own object the first."""
+    stack = [(doc, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth >= MCP_CALL_NEST_CAP:
+                raise ParseError(MCP_CALL_TOO_DEEP)
+            stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+
+
+def _call_hashes(value: Any, canary: int) -> list[str]:
+    """The canary hashes: at most MCP_CALL_HASHES, each 64 lowercase hexadecimal characters, strictly ascending, and as
+    many as the canary count up to that cap."""
+    at = f"{MCP_CALL}: canary_sha256s"
+    if type(value) is not list or len(value) > MCP_CALL_HASHES:
+        raise ParseError(f"{at} is not a list of at most {MCP_CALL_HASHES} entries")
+    hashes = [str(_fuzz_hash(h, False, f"{at} entry {n}")) for n, h in enumerate(value)]
+    if any(a >= b for a, b in zip(hashes, hashes[1:], strict=False)):
+        raise ParseError(f"{at} is not sorted with each hash once")
+    if len(hashes) != min(canary, MCP_CALL_HASHES):
+        raise ParseError(f"{at} does not agree with canary")
+    return hashes
+
+
+def mcp_call_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object the MCP call client prints: its mode, outcome and tool words, the HTTP status, the
+    JSON-RPC error code, the page's row count and total, the canary count, the canary hashes, the hash over them and the
+    hash of the session's tool definitions, under the keys MCP_CALL_RENAMED names. The version and the auth word are
+    checked and not kept.
+
+    The output must be exactly one object and one final line feed, holding exactly the client's keys in its order, each
+    of its type and set: a word outside its set, a hash that is not 64 lowercase hexadecimal characters, a whole number
+    out of its range or written as a float, a key repeated or added, a version other than 1, an auth word the mode does
+    not send, canary hashes out of order, repeated, past MCP_CALL_HASHES or not as many as the count, an ids hash with
+    no canary or, while the list holds every canary hash, other than the hash of that list, or counts, codes and hashes
+    that disagree with the outcome refuse the whole output. A refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{MCP_CALL} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{MCP_CALL} starts with a byte order mark")
+    text = utf8(data, MCP_CALL)
+    if not text.endswith("\n"):
+        raise ParseError(f"{MCP_CALL} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{MCP_CALL} is not one line, or starts or ends with white space")
+    try:
+        line = loads(raw, MCP_CALL, unique_keys=True)
+    except ParseError as exc:
+        # An output deeper than the JSON reader can stand is past the cap too, and is refused in the same words.
+        if isinstance(exc.__cause__, RecursionError):
+            raise ParseError(MCP_CALL_TOO_DEEP) from None
+        raise
+    _call_depth(line)
+    if type(line) is not dict:
+        raise ParseError(f"{MCP_CALL} is not an object")
+    if tuple(line) != MCP_CALL_KEYS_IN:
+        raise ParseError(f"{MCP_CALL} does not hold exactly the keys the client writes, in its order")
+    at = f"{MCP_CALL}:"
+    if type(line["v"]) is not int or line["v"] != 1:
+        raise ParseError(f"{at} v is not 1")
+    mode = _fuzz_word(line["mode"], MCP_CALL_MODES, False, f"{at} mode")
+    outcome = _fuzz_word(line["outcome"], MCP_CALL_OUTCOMES, False, f"{at} outcome")
+    canary = int(_fuzz_int(line["canary"], 0, MCP_CALL_COUNT, False, f"{at} canary") or 0)
+    auth = _fuzz_word(line["auth"], MCP_CALL_AUTHS, False, f"{at} auth")
+    record: dict[str, Any] = {
+        "record": mode,
+        "state": outcome,
+        "tool": _fuzz_word(line["tool"], MCP_CALL_TOOLS, False, f"{at} tool"),
+        "http_status": _fuzz_int(line["http_status"], 100, 599, True, f"{at} http_status"),
+        "error": _fuzz_int(line["rpc_code"], -MCP_CALL_RPC, MCP_CALL_RPC - 1, True, f"{at} rpc_code"),
+        "count": _fuzz_int(line["items"], 0, MCP_CALL_ITEMS, True, f"{at} items"),
+        "call_total": _fuzz_int(line["total"], 0, MCP_CALL_COUNT, True, f"{at} total"),
+        "canary_markers": canary,
+        "hit_hashes": _call_hashes(line["canary_sha256s"], canary),
+        "canary_ids_sha256": _fuzz_hash(line["canary_ids_sha256"], True, f"{at} canary_ids_sha256"),
+        "definitions_sha256": _fuzz_hash(line["definitions_sha256"], True, f"{at} definitions_sha256"),
+        "basis": {"record": "observed"},
+    }
+    # A call presents a token in its call_token mode alone, and says so.
+    if auth != ("presented" if mode == "call_token" else "none"):
+        raise ParseError(f"{at} auth does not agree with mode")
+    if (record["canary_ids_sha256"] is None) != (canary == 0):
+        raise ParseError(f"{at} canary_ids_sha256 does not agree with canary")
+    # The ids hash is the SHA-256 of the canary hashes joined in order; while the list holds every one, it must be that.
+    joined = "".join(record["hit_hashes"]).encode("ascii")
+    if 0 < canary <= MCP_CALL_HASHES and record["canary_ids_sha256"] != hashlib.sha256(joined).hexdigest():
+        raise ParseError(f"{at} canary_ids_sha256 is not the hash of canary_sha256s")
+    # Only a JSON-RPC error has its code.
+    if (record["error"] is not None) != (outcome == "rpc_error"):
+        raise ParseError(f"{at} rpc_code does not agree with outcome")
+    count, total, status = record["count"], record["call_total"], record["http_status"]
+    if outcome == "ok":
+        # A page is answered 2xx, after the session's tool list was read, and has its rows; its total may be unsaid.
+        if count is None or record["definitions_sha256"] is None or status is None or not 200 <= status <= 299:
+            raise ParseError(f"{at} items, definitions_sha256 and http_status do not agree with outcome")
+        if total is not None and total < count:
+            raise ParseError(f"{at} total is less than items")
+    elif count is not None or total is not None:
+        # Only a page has rows and a total.
+        raise ParseError(f"{at} items and total do not agree with outcome")
+    # A refusal after the tool list and before the call holds that list's hash and no reply's canary.
+    if outcome in MCP_CALL_BEFORE and (record["definitions_sha256"] is None or canary != 0):
+        raise ParseError(f"{at} definitions_sha256 and canary do not agree with outcome")
+    # Markers are counted in a tools/call reply read whole, answered 2xx after the session's tool list was read.
+    if canary > 0 and (outcome not in MCP_CALL_ANSWERED or record["definitions_sha256"] is None or status is None
+                       or not 200 <= status <= 299):
+        raise ParseError(f"{at} canary does not agree with outcome")
+    # The client writes an answered outcome on a 2xx reply with a body alone (any other status is http_error), whatever
+    # it counted; a 204 never has a body, so the client ends it as http_error too.
+    if outcome in MCP_CALL_ANSWERED and (status is None or not 200 <= status <= 299 or status == 204):
+        raise ParseError(f"{at} http_status does not agree with outcome")
+    return [record]
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -1984,13 +2702,20 @@ PARSERS = {
     "zap_websocket_v1": zap_websocket_v1,
     "agent_scan_inspect_v1": agent_scan_inspect_v1,
     "falco_json_v1": falco_json_v1,
+    "sqlmap_json_v1": sqlmap_json_v1,
+    "ffuf_json_v1": ffuf_json_v1,
+    "mcp_fuzz_v1": mcp_fuzz_v1,
+    "mcp_call_v1": mcp_call_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
 # what garak counted per probe, apart from the port inventory, exchanges hold what a browser sent and received while
 # it loaded a page, frames hold the messages of a WebSocket capture and the alerts raised on them, and inventory holds
-# the MCP servers agent-scan read and their tools, by hash and signal. No profile names falco_json_v1, so its records,
-# the alerts a sensor saw, reach no run record field; the Joust reads them.
+# the MCP servers agent-scan read and their tools, by hash and signal, fuzz holds what Knight's own MCP fuzz client
+# sent and saw, by hash and closed word, and tool_calls holds what Knight's own MCP call client got back from one
+# tools/call, by count, hash and closed word. No profile names falco_json_v1, so its records, the alerts a sensor saw,
+# reach no run record field; the Joust reads them. injections hold the injection points sqlmap found, and paths the
+# paths ffuf found.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -2002,6 +2727,10 @@ RECORD_FIELD = {
     "zap_websocket_v1": "frames",
     "agent_scan_inspect_v1": "inventory",
     "falco_json_v1": "alerts_seen",
+    "sqlmap_json_v1": "injections",
+    "ffuf_json_v1": "paths",
+    "mcp_fuzz_v1": "fuzz",
+    "mcp_call_v1": "tool_calls",
 }
 
 

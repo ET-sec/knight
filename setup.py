@@ -13,7 +13,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-RESOURCES = ["policy", "catalog", "profiles", "guard", "broker", "crawler", "zap", "garak", "osint", "replay", "lab", "schemas", "examples/scope", "config", "demo"]
+RESOURCES = ["policy", "catalog", "profiles", "guard", "broker", "egress", "crawler", "zap", "garak", "osint", "replay", "lab", "schemas", "examples/scope", "config", "demo"]
 
 
 class BundleResources(build_py):

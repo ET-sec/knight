@@ -23,8 +23,10 @@ them.
 Every container it starts carries the labels Docker's would, the call's
 id, attempt and deadline among them when its spec names a call, so a kill by
 label or a guard drop finds what a real one would find, and `place` puts
-one there already running, or created and not yet started, for a test of
-what a halt finds; a halt's `remove_created` removes the created ones. A
+one there already running, created and not yet started, or stopped (exited
+or dead) for a test of what a halt finds; a halt's `remove_created` removes the
+created ones, and its lease-aware stopped step finds the exited and dead ones by
+`labelled_stopped` and removes those of a free-lease call by `kill_call`. A
 placed container may carry a call's labels, for a test of what reconcile
 finds by `labelled` and removes by `kill_call`. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
@@ -70,6 +72,13 @@ A call handed a `credential`, for a tool that takes its key on its standard
 input, runs the harness's own key feed (container.key_feed) through daemons'
 writer into a pipe once the tool starts, reads it to its end and keeps what
 arrived (`Run.key_stdin`).
+
+A call handed an `egress` proxy (an egress.Launch) starts it where a broker
+starts, in Docker.run's order: it keeps the proxy's spec, the leaf key's bytes
+and its image (`Run.egress_spec`, `egress_key`, `egress_image`), zeroes the
+leaf's key, raises egress.ProxyError with `egress_fails` set, its `left`
+`egress_left`, and at the close says `egress_report`. The owner its guard is started with is not modelled here;
+tests/test_container_egress.py reads it from guard.start's own words.
 """
 
 from __future__ import annotations
@@ -88,7 +97,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -97,10 +106,16 @@ import pytest
 from knight import broker as kbroker
 from knight import commit as kcommit
 from knight import container, daemons, frames, guard, images, lab, paths, profile, supply, wire
+from knight import egress as kegress
 
 REAL_WHICH = shutil.which
 # The address the fake daemon reports for every guard on its network, by family, as guard.source_address reads it.
 SOURCE_ADDRESSES = {4: "172.18.0.250", 6: "fd00:db8::250"}
+# OOM-FC (M1/L2): the default for the holder's count knob. Left at this sentinel, a tool call's `counted` is derived
+# from its memory record, so a kill Docker recorded is one the hierarchical parent counts too (counted True) and a clean
+# record reads counted False; the fake then never reports the impossible oom_killed True with counted False. A test sets
+# holder_count to True (the lost case), False, or None with a why (an unreadable count) to drive the other verdicts.
+DERIVE_COUNT: object = object()
 
 
 @dataclass
@@ -111,7 +126,7 @@ class Box:
     name: str
     role: str  # "guard", "tool" or "resolve"
     labels: dict[str, str]
-    state: str = "running"  # created, running, exited, killed or removed
+    state: str = "running"  # created, running, exited, dead, killed or removed
     dropped: bool = False  # a guard told to drop all traffic, as a halt does before it kills
 
 
@@ -132,6 +147,14 @@ class Run:
     source_limits: list[float] = field(default_factory=list)
     guard_box: Box | None = None
     tool_box: Box | None = None
+    # The out-of-memory (OOM) holder (OOM-FC): the container that keeps the call's parent cgroup alive, started before the tool and removed after
+    # it, as container.Docker._run does; counted/count_why are the parent's reading the fake carries into MemoryRecord.
+    holder_box: Box | None = None
+    # The image the fake's holder actually ran: the readied one its spec carries. A holder-path spec
+    # that names none is refused, as container._holder_start does.
+    holder_image_run: str | None = None
+    counted: bool | None = None
+    count_why: str | None = None
     # A wrapped call's control header, as container.control_header builds it, and what its stdin carried meanwhile.
     header: bytes | None = None
     stdin: bytes | None = None
@@ -149,6 +172,11 @@ class Run:
     # What a tool that takes its key on its standard input read there, to the end the harness's feed closes it at.
     # Test-only, as broker_key is: a real tool's key leaves the harness on that pipe alone.
     key_stdin: bytes | None = None
+    # What the call's egress proxy was handed when it started: its spec, its leaf key's bytes as they were then, and its
+    # image. Test-only, as broker_key is.
+    egress_spec: kegress.Spec | None = None
+    egress_key: bytes | None = None
+    egress_image: str | None = None
 
     @property
     def profile_id(self) -> str:
@@ -442,7 +470,7 @@ class FakeBackend:
     raises for a kill its daemon did not confirm, `kill_fails` being why. `remove_fails`, when set, is why a
     guard's removal was not confirmed: the guard stands, and the run ends as Docker.run ends it (container.ended).
     `rm_fails`, when set, is why `remove_created` could not remove a created container: it stays, and the daemon says so;
-    `kill_call_fails` is the same for `kill_call`, reconcile's removal of one call's containers.
+    `kill_call_fails` is the same for `kill_call`, the per-call removal reconcile and the halt's lease-aware stopped step use.
     `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them, and `gateways`
     maps a lab subnet, written as `subnets` writes it, to the gateway the daemon reports for it; a subnet it does not
     name reports none. `egress_labelled` says whether knight-egress carries guard.FALLBACK_LABEL. `daemon`,
@@ -504,9 +532,40 @@ class FakeBackend:
         )
         # Why the read of a guard's own address fails, as guard.source_address words it, or None for SOURCE_ADDRESSES.
         self.source_unread: str | None = None
+        # OOM-FC: the parent count the holder reads for a tool call (counted/count_why on the MemoryRecord). Left at
+        # DERIVE_COUNT, it agrees with the memory record (clean reads False, a recorded kill reads True); a test sets it
+        # to True (the lost case), False, or None with a why to drive the unknown verdict (an unreadable count while
+        # Docker's own record was read clean).
+        self.holder_count: bool | None | object = DERIVE_COUNT
+        self.holder_count_why: str | None = None
+        # A holder that could not start, or a "before" read that dooms the count, makes the real
+        # backend raise before the tool and fail the call closed with no tool run. Set to the fault's words (without the
+        # "; its tool was not run" suffix) to model that; the started holder is still removed. holder_count then plays no
+        # part, since the tool never runs.
+        self.holder_before_fault: str | None = None
+        # holder_image raises images.SourceMoved with these words when set, to model a holder/ folder
+        # that changed after the call's exec_sha256 was taken, refused before any claim as the guard image is.
+        self.holder_moved: str | None = None
+        # Set True to model the knight-re daemon, where the holder image can never exist, so a
+        # holder-path call there is refused before its tool runs. The fake otherwise stands in for the lanes daemon.
+        self.on_knight_re: bool = False
+        # The daemon's default runtime. A holder-path call is refused when it is not "runc", since
+        # the tool and the holder then run under a runtime the holder is not shown to watch.
+        self.default_runtime: str = "runc"
+        # The `bound` ref the last holder_image call was given, so a test can hold the run site to
+        # passing the holder image's exec_sha256-bound build ref.
+        self.holder_bound: str | None = None
+        # The `bound` ref of every holder_image call, in order: a run that readies one image and hands
+        # it to its holder reads one bound entry; a hand-off dropped so the holder re-ensures one adds an unbound (None).
+        self.holder_image_calls: list[str | None] = []
         # What a call's broker says at its close, and why one fails to start (raised as broker.start raises it), or None.
         self.broker_report = kbroker.Report(requests=0, refused={}, complete=True, unstopped=False)
         self.broker_fails: str | None = None
+        # The same for a call's egress proxy, and a hook called with its launch as it starts, after its start is logged.
+        self.egress_report = kegress.Report(exchanges=0, refused={}, complete=True, unstopped=False)
+        self.egress_fails: str | None = None
+        self.egress_left: str | None = None
+        self.on_egress_start: Callable[[kegress.Launch], Any] | None = None
         self.runs: list[Run] = []
         self.boxes: list[Box] = []
         # What the fake daemon was told to do, in order: containers started and removed, kills and guard drops.
@@ -531,6 +590,16 @@ class FakeBackend:
 
     def guard_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
         return "knight-guard:fake"
+
+    def holder_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
+        # OOM-FC: readied and held to `bound` before the claim, as guard_image is; the fake
+        # names it and builds nothing. It records the `bound` ref the caller passed, so a test can hold
+        # the run site to passing the call's exec_sha256-bound holder ref; holder_moved models a changed holder/ folder.
+        self.holder_bound = bound
+        self.holder_image_calls.append(bound)
+        if self.holder_moved is not None:
+            raise images.SourceMoved(self.holder_moved)
+        return "knight-holder:fake"
 
     def image_id(self, wanted: str) -> str | None:
         # Docker asks its daemon (images.image_id); the fake answers from `image_ids`, else with an id made from the name.
@@ -588,13 +657,17 @@ class FakeBackend:
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
         credential: kbroker.Credential | None = None,
+        egress: kegress.Launch | None = None,
     ) -> container.Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress)
         finally:
-            # As Docker.run: the launch's key and the tool's own are zeroed on every path, a refused or stopped call's included.
+            # As Docker.run: the launch's key, the proxy leaf's and the tool's own are zeroed on every path, a refused or
+            # stopped call's included.
             if isinstance(broker, kbroker.Launch) and isinstance(broker.credential, kbroker.Credential):
                 broker.credential.zero()
+            if isinstance(egress, kegress.Launch) and isinstance(egress.issued, kegress.Issued) and isinstance(egress.issued.leaf, kegress.Leaf):
+                egress.issued.leaf.zero()
             if isinstance(credential, kbroker.Credential):
                 credential.zero()
 
@@ -616,11 +689,12 @@ class FakeBackend:
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
         credential: kbroker.Credential | None = None,
+        proxy: kegress.Launch | None = None,
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec or a key it refuses, or a gvisor spec its daemon cannot run, never
         # reaches the fake daemon either.
-        container.check_isolation(isolation, broker=launch)
-        container.check_delivery(prof, isolation, credential, launch)
+        container.check_isolation(isolation, broker=launch, egress=proxy)
+        container.check_delivery(prof, isolation, credential, launch, proxy)
         container.check_runtime(isolation, self.identity)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout, inputs=list(inputs))
         if run.resolving and isolation.network != lab.NETWORK:
@@ -654,12 +728,54 @@ class FakeBackend:
                 # Starting the real guard takes time; a test moves its clock here to show it.
                 self.on_guard_start(run)
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
-        broker_up, report = False, None
+        broker_up, report, holder_left = False, None, None
+        proxy_up, proxy_report = False, None
         try:
             why = ask(True)
             if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
                 # As Docker.run: the window end is checked once the guard is up, so a call out of time commits nothing.
                 why, closed = "the engagement window ended before the tool started", True
+            if not why and isolation.call_id is not None and isolation.attempt is not None:
+                # OOM-FC: as container.Docker._run, the holder and the runtime refusal come before the commit, so a call
+                # whose verdict could only be unknown spends nothing. A runtime the holder cannot watch
+                # (runsc, a non-runc default) or a daemon where it cannot exist (knight-re), a holder that cannot start,
+                # or a doomed before-read refuses here; the tool is not run. A clean fresh parent reads counted False.
+                blocked = container.second_source_unavailable(self.on_knight_re, run.isolation.isolation, self.default_runtime)
+                if blocked is not None:
+                    raise container.RunError(f"{blocked}; its tool was not run")
+                try:
+                    # As container._holder_start: the holder runs the image the caller readied and bound before the
+                    # claim. A holder-path spec must carry one; a spec that reached here with none is a caller error,
+                    # refused as container._holder_start does, never quietly ensured unbound.
+                    if run.isolation.holder_image is None:
+                        raise container.RunError("no holder image was made ready for this call; the caller readies and binds it before the call is claimed")
+                    run.holder_image_run = run.isolation.holder_image
+                    run.holder_box = self._start(f"{run.name}-holder", "holder", run.isolation)
+                except container.RunError as exc:
+                    # As container.Docker._run, a _holder_start failure is caught and surfaced as the
+                    # generic "the holder did not start" reason box.run reports, the _holder_start wording kept only as
+                    # the cause; a recorded stop that landed while it started wins over it, as it does over the
+                    # before-read fault below.
+                    why = ask(True)
+                    if not why:
+                        raise container.RunError("the holder did not start, so the call's cgroup could not be read; its tool was not run") from exc
+                if not why and self.holder_before_fault is not None:
+                    # As container.Docker._run's before-read fault branch, a recorded stop that landed
+                    # while the holder started or its before-read ran wins over the fault (why is asked before the
+                    # raise); only a fault with no stop fails closed, the tool not run and the started holder removed in
+                    # the finally.
+                    why = ask(True)
+                    if not why:
+                        raise container.RunError(f"{self.holder_before_fault}; its tool was not run")
+                if not why:
+                    # The holder's start and read take time, so the stop and the window are asked again, before the commit.
+                    why = ask(True)
+                    if not why:
+                        cut = container.capped(run.timeout, deadline, (clock or container._wall)())
+                        if cut is None:
+                            why, closed = "the engagement window ended before the tool started", True
+                        else:
+                            window_cut, run.timeout = window_cut or cut < run.timeout, cut
             if not why and commit is not None:
                 # As Docker.run: the call's commit, after the stop check and handed its source address, then the stop
                 # asked once more before the tool.
@@ -667,22 +783,34 @@ class FakeBackend:
                 if not why:
                     why = ask(True)
             if not why:
-                # As Docker.run: the timeout is cut to what is left once the commit is written, just before the tool starts.
+                # As Docker.run: the timeout is cut to what is left once the commit is written, keeping any cut the
+                # holder's start (now before the commit) already made.
                 cut = container.capped(run.timeout, deadline, (clock or container._wall)())
                 if cut is None:
                     why, closed = "the engagement window ended before the tool started", True
                 else:
-                    window_cut, run.timeout = cut < run.timeout, cut
-            if not why and launch is not None:
-                # As Docker.run: the broker starts last before the tool, takes its key and says it is ready, or raises
-                # BrokerError with no tool started; then the stop is asked and the timeout cut again.
-                run.broker_spec, run.broker_key, run.broker_image = launch.spec, bytes(launch.credential.key), launch.image
-                launch.credential.zero()
-                with self._lock:
-                    self.events.append(("start", f"{run.name}-broker"))
-                if self.broker_fails is not None:
-                    raise kbroker.BrokerError(self.broker_fails)
-                broker_up = True
+                    window_cut, run.timeout = window_cut or cut < run.timeout, cut
+            if not why and (launch is not None or proxy is not None):
+                # As Docker.run: the broker, or the egress proxy, starts last before the tool, takes its key and says it
+                # is ready, or raises with no tool started; then the stop is asked and the timeout cut again.
+                if launch is not None:
+                    run.broker_spec, run.broker_key, run.broker_image = launch.spec, bytes(launch.credential.key), launch.image
+                    launch.credential.zero()
+                    with self._lock:
+                        self.events.append(("start", f"{run.name}-broker"))
+                    if self.broker_fails is not None:
+                        raise kbroker.BrokerError(self.broker_fails)
+                    broker_up = True
+                elif proxy is not None:
+                    run.egress_spec, run.egress_key, run.egress_image = proxy.spec, bytes(proxy.issued.leaf.key), proxy.image
+                    with self._lock:
+                        self.events.append(("start", f"{run.name}-egress"))
+                    if self.on_egress_start is not None:
+                        self.on_egress_start(proxy)
+                    proxy.issued.leaf.zero()
+                    if self.egress_fails is not None:
+                        raise kegress.ProxyError(self.egress_fails, left=self.egress_left)
+                    proxy_up = True
                 why = ask(True)
                 if not why:
                     cut = container.capped(run.timeout, deadline, (clock or container._wall)())
@@ -705,28 +833,63 @@ class FakeBackend:
                 with self._lock:
                     self.events.append(("close", f"{run.name}-broker"))
                 report = self.broker_report
+            if proxy_up:
+                # The egress proxy too, in the same place.
+                with self._lock:
+                    self.events.append(("close", f"{run.name}-egress"))
+                proxy_report = self.egress_report
             left = self._remove(run.guard_box) if run.guard_box is not None else None
-        left = container.broker_left(report, run.name, left)
+            # OOM-FC: the holder is removed last, after the tool and the guard, as container.Docker._run removes it; a
+            # holder that may still stand folds into `left`, so the call is marked unstopped, as for a guard. Its
+            # message is _holder_stop's, naming it a holder, not a guard.
+            if run.holder_box is not None:
+                self.events.append(("remove", run.holder_box.name))
+                if self.remove_fails is not None:
+                    holder_left = container.RunError(f"holder {run.holder_box.name} may not have been removed: {self.remove_fails}")
+                else:
+                    run.holder_box.state = "removed"
+        left = container.both_left(holder_left, container.egress_left(proxy_report, run.name, container.broker_left(report, run.name, left)))
         container.broker_unstarted(failed, left)
         try:
             outcome = container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
         except container.RunError as exc:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
+            exc.broker_started = broker_up
+            exc.egress = proxy_report
             raise
-        outcome.closed, outcome.guarded, outcome.broker = closed, guarded, report
+        outcome.closed, outcome.guarded, outcome.broker, outcome.egress = closed, guarded, report, proxy_report
         if proc is not None:
             outcome.memory = self.memory(run, proc.returncode)
+            # OOM-FC (M1/L2): the parent's count joins Docker's own record, as container.Docker._run attaches it. A name
+            # lookup always reads a clean, fresh parent (counted False). For a tool, the count is derived from the record
+            # when the knob is left at DERIVE_COUNT (a kill Docker recorded the hierarchical parent counts too, a clean
+            # record reads False), so the fake never reports oom_killed True with counted False; the knob forces the lost
+            # (True), unchanged (False) or unreadable (None) count the real backend can give.
+            if run.holder_box is not None:
+                if run.isolation.mode == container.RESOLVE:
+                    counted, count_why = False, None
+                elif self.holder_count is DERIVE_COUNT:
+                    counted, count_why = outcome.memory.oom_killed is True, None
+                else:
+                    counted, count_why = self.holder_count, self.holder_count_why
+                outcome.memory = replace(outcome.memory, counted=counted, count_why=count_why)
         return outcome
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
-        """Kill the running containers, guards included, whose labels match, as Docker's ps and kill do."""
+        """Kill the running containers, guards included, whose labels match, as Docker's ps and kill do.
+
+        A real docker kill removes a container built with --rm (a guard, a broker, the egress proxy) and leaves one
+        built without it exited: a tool, a holder and a lookup run without --rm and each carries a call id. So a halt
+        that kills a live call's tool or holder leaves it exited, for the sweep's lease-aware stopped step to find. A
+        placed container with no call id models a guard, broker or egress (--rm) or a legacy one the daemon removed, so it is gone.
+        """
         self._answering()
         with self._lock:
             # The lane matches exactly, so an empty lane never widens a kill to the whole engagement.
             found = [b for b in self.boxes if b.state == "running" and b.labels["knight.engagement"] == engagement and (lane is None or b.labels["knight.lane"] == lane)]
             for b in found:
-                b.state = "killed"
+                b.state = "exited" if b.role not in ("guard", "broker", "egress") and b.labels.get("knight.call") else "killed"
             ids = [b.id for b in found]
             self.events.append(("kill", engagement, lane, ids))
         return ids
@@ -744,22 +907,41 @@ class FakeBackend:
                 b.state = "removed"
         return ids
 
-    def labelled(self, engagement: str) -> daemons.Labelled:
-        """The containers of the engagement still on the daemon, created or running, each with its call, as Docker's ps -a lists them.
+    def labelled_stopped(self, engagement: str, lane: str | None = None) -> daemons.Labelled:
+        """The exited and dead containers whose labels match, each with its call, as Docker's ps -a with status filters lists them.
 
-        Every container Knight starts is gone once it exits: a guard and a broker run with --rm, and Docker.run removes a
-        tool's container itself once it has read its State. So one that exited or was killed is gone, as a removed one is.
+        The halt's stopped pass reads each one's call to ask whether that call's lease is free before it removes the
+        container (by the call label, kill_call); a held lease means a process holds it now, so the container is left to it.
         """
         self._answering()
         with self._lock:
-            return daemons.Labelled({b.id: b.labels.get("knight.call", "") for b in self.boxes if b.state in ("created", "running") and b.labels["knight.engagement"] == engagement})
+            return daemons.Labelled({b.id: b.labels.get("knight.call", "") for b in self.boxes if b.state in ("exited", "dead") and b.labels["knight.engagement"] == engagement and (lane is None or b.labels["knight.lane"] == lane)})
 
-    def kill_call(self, call_id: str) -> list[str]:
-        """Remove every container of the call still on the daemon, guards and lookups included, as Docker's ps -a and rm -f do."""
+    def labelled(self, engagement: str) -> daemons.Labelled:
+        """The containers of the engagement still on the daemon, in any state, each with its call, as Docker's ps -a lists them.
+
+        A guard and a broker run with --rm, and Docker.run removes a tool's container once it has read its State, so one
+        of those that exited is gone, as a removed one is. A holder a crashed process left behind is not removed: it
+        stops itself and is left exited, so docker ps -a lists it until a halt or reconcile removes it.
+        """
         self._answering()
         with self._lock:
-            found = [b for b in self.boxes if b.state in ("created", "running") and b.labels.get("knight.call") == call_id]
+            return daemons.Labelled({b.id: b.labels.get("knight.call", "") for b in self.boxes if b.state in ("created", "running", "exited", "dead") and b.labels["knight.engagement"] == engagement})
+
+    def kill_call(self, call_id: str, engagement: str | None = None, lane: str | None = None, deadline: float | None = None) -> list[str]:
+        """Remove every container of the call still on the daemon, in any state, guards and lookups included, as Docker's ps -a and rm -f do.
+
+        With `engagement` the removal is narrowed to that engagement's label too, and to one lane's with `lane`, as the
+        production kill_call narrows it for the halt's lease-aware stopped step. With `deadline` (a time.monotonic) it
+        removes nothing once the deadline has passed and raises as the production one does, with nothing confirmed gone.
+        """
+        self._answering()
+        with self._lock:
+            found = [b for b in self.boxes if b.state in ("created", "running", "exited", "dead") and b.labels.get("knight.call") == call_id
+                     and (engagement is None or b.labels.get("knight.engagement") == engagement) and (lane is None or b.labels.get("knight.lane") == lane)]
             ids = [b.id for b in found]
+            if deadline is not None and time.monotonic() >= deadline:
+                raise daemons.UnconfirmedError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not finish removing the containers of call {call_id} before the sweep's deadline", [], [])
             self.events.append(("kill_call", call_id, ids))
             if found and self.kill_call_fails is not None:
                 raise daemons.UnconfirmedError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} still listed {', '.join(ids)} of call {call_id}: {self.kill_call_fails}", [], ids)
@@ -796,8 +978,9 @@ class FakeBackend:
 
     def _start(self, name: str, role: str, isolation: container.Isolation) -> Box:
         labels = {"knight.run": isolation.run_id, "knight.engagement": isolation.engagement, "knight.lane": isolation.lane}
-        if role == "guard":
-            labels["knight.role"] = "guard"
+        if role in ("guard", "holder"):
+            # OOM-FC: the holder carries knight.role=holder as the guard carries knight.role=guard (container.HOLDER_ROLE).
+            labels["knight.role"] = role
         # A call's container and its guard also carry knight.call, knight.attempt and knight.deadline, as guard.call_labels gives them to Docker's.
         labels.update(dict(item.split("=", 1) for item in guard.call_labels(isolation.call_id, isolation.attempt, isolation.deadline)[1::2]))
         with self._lock:
@@ -863,7 +1046,9 @@ class FakeBackend:
                 run.handed = verified
             if self.on_tool:
                 self.on_tool(run)
-            if run.tool_box.state == "killed":
+            if run.tool_box.state in ("killed", "exited"):
+                # A halt or a lane stop reached this call while its tool ran: the sweep's kill left the tool container
+                # exited (no --rm), as a real docker kill does, so the tool exits 137 as one Docker killed does.
                 return subprocess.CompletedProcess(run.argv, 137, b"", b"")
             if self.hang(run):
                 timeout = subprocess.TimeoutExpired(run.argv, run.timeout)
@@ -882,9 +1067,13 @@ class FakeBackend:
             if stdin is not None:
                 run.stdin = stdin.close()
             with self._lock:
-                # A tool whose kill was not confirmed runs on, for a halt to find.
-                if run.tool_box.state == "running" and not left_running:
-                    run.tool_box.state = "exited"
+                # Docker.run reads the tool container's State and then removes it (docker rm -f, container.Docker._discard),
+                # whether the tool finished or a halt or lane stop killed it mid-run, so once run.execute returns the daemon
+                # no longer lists it (`labelled`). This is the live call's own cleanup the sweep's held-lease skip leaves to
+                # it. A kill the daemon did not confirm (`left_running`) is the one case the container may run on, for a
+                # halt to find.
+                if not left_running and run.tool_box.state in ("running", "exited", "killed"):
+                    run.tool_box.state = "removed"
 
     def _lookup(self, run: Run) -> subprocess.CompletedProcess[bytes]:
         # nmap's list scan prints the address a name resolves to, and nothing for a name that does not resolve.

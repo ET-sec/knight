@@ -1,0 +1,65 @@
+# mcp-fuzz authorization profile for the mcp lane: Knight's own Model Context
+# Protocol (MCP) client sends one initialize with no token, reads the
+# WWW-Authenticate challenge, and reads the protected resource metadata
+# document (RFC 9728) on the approved address and port only. Each
+# authorization server the document lists is given a host class from its own
+# parsed text and is never fetched, so an internal or link-local URL is
+# recorded by its hash and never dialled. Field reference: docs/tools/mcp.md.
+#
+# Built by Knight from mcpfuzz/ (fuzz.py, client.py and checks.py, standard
+# library only, base image by digest, pip, ensurepip and every shell removed).
+# The client holds no token in this profile, so the query-string token check
+# is recorded as skipped. It never sends tools/call, follows no redirect and
+# prints hashes, counts, status codes and closed words, never a reply body or
+# a header value.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target.
+#   The egress guard drops every packet to any other address.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the mcp_servers entry the harness matched.
+# - the path and the scheme are {mcp.path} and {mcp.scheme}, taken by the
+#   harness (run.mcp_slots) from the mcp_servers entry of the signed scope
+#   whose id it set on the call.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's
+#   per-target rate, by which the client spaces every request it sends.
+id: mcp-fuzz.authorization
+tool: mcp-fuzz
+lane: mcp
+catalog_profile: authorization
+class: scan
+build: mcpfuzz
+binary: /opt/knight/fuzz.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): AI agent tool invocation, which a server that hands out access to
+# its tools without the authorization it advertises lets any caller reach.
+# Not under `attack`, which takes MITRE ATT&CK ids only and hands them to
+# call entries, Joust verdicts and the ATT&CK Navigator export.
+atlas: [AML.T0053]
+# The profile runs one mode, so the mode input has one value.
+mode_input: run
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's mcp_servers entry.
+egress_port: port
+inputs:
+  run: {type: enum, values: [authorization], default: authorization}
+  port: {type: port}
+argv_by_profile:
+  authorization: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, authorization]
+forbidden_flags: []
+capabilities: []
+parser: mcp_fuzz_v1
+# At most three requests, each cut at 30 seconds (client.REQUEST_SECONDS).
+timeout_seconds: 300
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): the initialize with no
+# token and one metadata read, so two at the least.
+estimate:
+  requests_at_least: {authorization: 2}
+  more_when: the first well-known path gives no document, and the client reads the second, three requests in all

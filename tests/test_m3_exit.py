@@ -52,7 +52,7 @@ import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import witness
 import yaml
-from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, run, scope
+from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, run, scope, verifier
 from softauth import SoftAuthenticator
 from test_report import index_rows, render_sign_lint, section, text_of
 
@@ -309,7 +309,34 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
     keys = ["--scope", str(path), "--pub", str(public)]
     found = baseline(keys, tmp_path, eng, "juice-shop.lab.test", 3000)
     assert any(f["standards"]["zap_plugin_id"] == CSP and f["location"]["path"] == "/" for f in found)
-    assert cli.main(["verify", eng, *keys, "--run-id", "m3-report-verify", "--workers", "1"]) == 0
+    # The findings knight verify judges, each of which must get one verdict entry, so none is left unrecorded.
+    groups, _skipped = verifier.plan(eng)
+    to_judge = sorted(f["id"] for g in groups for f in g.findings)
+    # Juice Shop v20.4.0 answers GET /ftp with Content-Length: 11320 and closes after 11308 bytes, as v20.3.0 also did
+    # (11341 and 11329). The egress proxy refuses a reply short of its Content-Length, so no replay of the
+    # Content-Security-Policy finding on /ftp gets a reply, that one finding is inconclusive, and knight verify ends 1.
+    # The day the target sends a whole reply this test fails, and then it goes back to demanding 0.
+    assert cli.main(["verify", eng, *keys, "--run-id", "m3-report-verify", "--workers", "1"]) == 1
+    chain = audit.entries(eng)
+    verdicts = [e for e in chain if e["kind"] in findings.VERDICTS and e["data"].get("run_id") == "m3-report-verify"]
+    assert sorted(e["data"]["finding"] for e in verdicts) == to_judge, (to_judge, verdicts)
+    by_id = {f["id"]: f for f in found}
+    (short,) = [e["data"] for e in verdicts if e["kind"] == "finding_replay_inconclusive"]
+    ftp = by_id[short["finding"]]
+    assert (ftp["location"]["method"], ftp["location"]["path"], ftp["standards"]["zap_plugin_id"]) == ("GET", "/ftp", CSP), ftp
+    # Why, from Knight's own record: each of its three replay calls of the /ftp request ran to done, and the proxy
+    # refused the one reply as upstream, framed none and counted no reply byte.
+    calls = {e["seq"]: e["data"] for e in chain if e["kind"] == "call"}
+    assert len(short["replay_entries"]) == 3, short
+    for n in short["replay_entries"]:
+        c = calls[n]
+        assert c["tool"] == "replay" and c["status"] == "done", c
+        assert c["replay_of"]["request_sha256"] == approved_request(ftp, "juice-shop.lab.test", "http", 3000), c
+        proxy = c["egress"]
+        assert (proxy["exchanges"], proxy["refused"], proxy["response_bytes"], proxy["responses"], proxy["statuses"]) == (1, {"upstream": 1}, 0, [None], {}), proxy
+        assert proxy["error"] is None and proxy["complete"] is True and proxy["garbled"] is False, proxy
+    # Every other judged finding is reproduced or not reproduced, as before; none is inconclusive.
+    assert {e["kind"] for e in verdicts if e["data"]["finding"] != ftp["id"]} <= {"finding_replayed", "finding_dropped"}
     verified = sorted(f["id"] for f in findings.collect(eng) if f["status"] == "verified")
     assert verified, "knight verify reproduced no finding on Juice Shop"
     monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())

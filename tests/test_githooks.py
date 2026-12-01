@@ -32,7 +32,11 @@ pre-commit that picks the config and runs gitleaks, read from the hook
 itself. A stub gitleaks first on PATH records the config each hook passes,
 so those tests run without gitleaks, as in the CI job that runs this
 suite; where gitleaks is installed, it also catches a canary that only the
-private rules match. Each lookup calls private_file on the left of an ||,
+private rules match. commit-msg and pre-push block when gitleaks is not
+installed, so every test repository starts with a stand-in scanner first on
+PATH, and every commit and push runs on a machine without gitleaks; a test
+of the real scanner takes the stand-in off and is skipped where gitleaks is
+not installed, and one test leaves no scanner at all. Each lookup calls private_file on the left of an ||,
 as the hooks do, where set -e stops nothing, and exits with its status.
 """
 
@@ -70,6 +74,28 @@ description = "A tripwire only the private rules hold"
 regex = '''knight-canary-[0-9]{6}'''
 """
 CANARY = "knight-canary-314159"
+# Every test repository starts with this scanner first on PATH (Repository below).
+STAND_IN = r"""#!/bin/sh
+# Stands in for gitleaks: for `git --log-opts=...` it reads the commits git log names with the hook's options, split on
+# spaces as gitleaks splits them; for `git --staged` it reads the staged diff; for `stdin` it reads its own stdin. It
+# finds the public rule's pattern. As gitleaks does, it finds no leak in a range git cannot read.
+code=1 opts= prev= src= staged=
+for a in "$@"; do
+  [ "$prev" = --exit-code ] && code=$a
+  case $a in --log-opts=*) opts=${a#--log-opts=} ;; --staged) staged=1 ;; esac
+  prev=$a src=$a
+done
+if [ "${1:-}" = stdin ]; then
+  grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
+  exit 0
+fi
+if [ -n "$staged" ]; then
+  git -C "$src" diff --cached -U0 | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
+  exit 0
+fi
+git -C "$src" log -p -U0 --format= $opts 2>/dev/null | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
+exit 0
+"""
 
 
 def put(root: Path, name: str, text: str) -> Path:
@@ -123,6 +149,11 @@ class Repository:
             GIT_COMMITTER_NAME="Listed Author",
             GIT_COMMITTER_EMAIL="ok@example.test",
         )
+        # commit-msg and pre-push block when no gitleaks is on PATH, and CI has none, so every commit and push here runs
+        # the stand-in unless a test calls real_scanner() or no_scanner().
+        self.stand_in = base / "stand-in"
+        put(self.stand_in, "gitleaks", STAND_IN).chmod(0o755)
+        self.env["PATH"] = f"{self.stand_in}{os.pathsep}{self.env['PATH']}"
         self.main = base / "main"
         self.git(base, "init", "-q", "-b", "main", str(self.main))
         put(self.main, ".gitignore", f"{AUTHORS}\n{RULES}\n")
@@ -278,6 +309,31 @@ class Repository:
         )
         wrapper.chmod(0o755)
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+
+    def real_scanner(self) -> None:
+        """Takes the stand-in off PATH, so the hooks run the installed gitleaks; for a test skipped where none is installed."""
+        self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep) if d != str(self.stand_in))
+        found = shutil.which("gitleaks", path=self.env["PATH"])
+        # A stub this test put on PATH first would stand in for the real one unseen.
+        assert found and not Path(found).resolve().is_relative_to(self.base), f"no installed gitleaks first on PATH: {found}"
+
+    def no_scanner(self) -> None:
+        """Leaves no gitleaks on PATH: the stand-in comes off, and each other folder holding one gives way to a folder of
+        links to everything else in it, so git and the shell resolve as before."""
+        dirs = []
+        for i, d in enumerate(self.env["PATH"].split(os.pathsep)):
+            if d == str(self.stand_in):
+                continue
+            if d and (Path(d) / "gitleaks").exists():
+                shadow = self.base / f"no gitleaks {i}"
+                shadow.mkdir()
+                for entry in Path(d).iterdir():
+                    if entry.name != "gitleaks":
+                        (shadow / entry.name).symlink_to(entry)
+                d = str(shadow)
+            dirs.append(d)
+        self.env["PATH"] = os.pathsep.join(dirs)
+        assert shutil.which("gitleaks", path=self.env["PATH"]) is None
 
     def stub_gitleaks(self) -> Path:
         """Puts a gitleaks first on PATH that finds nothing and records the arguments of each call; returns its log."""
@@ -439,6 +495,7 @@ def test_a_worktree_of_a_repository_whose_git_directory_is_not_named_dot_git_res
 
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
 def test_the_pre_commit_scan_in_a_linked_worktree_uses_the_main_checkouts_private_rules(repo):
+    repo.real_scanner()
     put(repo.main, RULES, PRIVATE_RULES)
     put(repo.linked, "notes.txt", "nothing to report\n")
     repo.git(repo.linked, "add", "notes.txt")
@@ -453,6 +510,20 @@ def test_the_pre_commit_scan_in_a_linked_worktree_uses_the_main_checkouts_privat
     # The public rules alone let the canary through, so the catch came from the main checkout's private rules.
     (repo.main / RULES).unlink()
     assert repo.scan(repo.linked).returncode == 0
+
+
+def test_the_stand_in_reads_the_staged_change_the_pre_commit_scan_names(repo):
+    # The pre-commit scan is `gitleaks git --staged`, so the stand-in every test repository starts with reads the index:
+    # a staged leak blocks the scan there and a clean change passes, as with gitleaks.
+    put(repo.linked, "notes.txt", CLEAN)
+    repo.git(repo.linked, "add", "notes.txt")
+    clean = repo.scan(repo.linked)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    put(repo.linked, "notes.txt", f"{LEAK}\n")
+    repo.git(repo.linked, "add", "notes.txt")
+    caught = repo.scan(repo.linked)
+    assert caught.returncode == 1, caught.stdout + caught.stderr
+    assert "pre-commit: BLOCKED" in caught.stdout
 
 
 def test_the_pre_commit_scan_in_a_linked_worktree_gives_gitleaks_the_main_checkouts_private_rules_or_else_the_public_ones(repo):
@@ -493,6 +564,7 @@ def test_pre_push_in_a_linked_worktree_gives_gitleaks_the_main_checkouts_private
 
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
 def test_pre_push_in_a_linked_worktree_blocks_a_canary_only_the_main_checkouts_private_rules_catch(repo):
+    repo.real_scanner()
     repo.remote()
     put(repo.main, RULES, PRIVATE_RULES)
     # As in the pre-commit test, first show the private rules load and pass a harmless push.
@@ -614,23 +686,6 @@ CLEAN = "nothing to report\n"
 LEAK_BLOCKED = "pre-push: BLOCKED, secret or personal data in unpushed history"
 SCANNER_BLOCKED = "pre-push: BLOCKED, the secret scanner failed"
 NO_REFS = "pre-push: git named no refs to push"
-STAND_IN = r"""#!/bin/sh
-# Stands in for gitleaks: for `git --log-opts=...` it reads the commits git log names with the hook's options, split on
-# spaces as gitleaks splits them; for `stdin` it reads its own stdin. It finds the public rule's pattern. As gitleaks
-# does, it finds no leak in a range git cannot read.
-code=1 opts= prev= src=
-for a in "$@"; do
-  [ "$prev" = --exit-code ] && code=$a
-  case $a in --log-opts=*) opts=${a#--log-opts=} ;; esac
-  prev=$a src=$a
-done
-if [ "${1:-}" = stdin ]; then
-  grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
-  exit 0
-fi
-git -C "$src" log -p -U0 --format= $opts 2>/dev/null | grep -q 'public-rule-[0-9]\{12\}' && exit "$code"
-exit 0
-"""
 SCANNERS = [pytest.param("gitleaks", marks=pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")), "stand-in"]
 # How a commit leaves: from the branch, from a detached head, by bare hash to a new or an existing remote ref, as a tag.
 SHAPES = ["branch", "detached-head", "bare-hash-new-ref", "bare-hash-existing-ref", "annotated-tag", "lightweight-tag"]
@@ -685,11 +740,8 @@ class Pushes:
 
 @pytest.fixture(params=SCANNERS)
 def pushes(repo, request):
-    if request.param == "stand-in":
-        bin_dir = repo.base / "stand-in"
-        bin_dir.mkdir()
-        put(bin_dir, "gitleaks", STAND_IN).chmod(0o755)
-        repo.env["PATH"] = f"{bin_dir}{os.pathsep}{repo.env['PATH']}"
+    if request.param == "gitleaks":
+        repo.real_scanner()
     return Pushes(repo)
 
 
@@ -1075,9 +1127,12 @@ def test_pre_push_blocks_a_leak_in_a_commit_message(pushes):
     assert pushes.refs() == before
 
 
-def test_commit_msg_blocks_a_leak_in_the_commit_message(repo):
+@pytest.mark.parametrize("scanner", SCANNERS)
+def test_commit_msg_blocks_a_leak_in_the_commit_message(repo, scanner):
     # The commit-msg hook scans the message being written; a key block in it blocks the commit. Before, it checked only
     # identities and dashes.
+    if scanner == "gitleaks":
+        repo.real_scanner()
     before = repo.commits(repo.linked)
     put(repo.linked, "f.txt", "x\n")
     repo.git(repo.linked, "add", "f.txt")
@@ -1125,6 +1180,32 @@ def test_pre_push_blocks_when_the_message_scanner_fails(repo):
     assert pushed.returncode != 0, pushed.stdout + pushed.stderr
     assert "the secret scanner failed" in pushed.stdout + pushed.stderr
     assert repo.git(remote, "branch", "--list") == ""
+
+
+@pytest.mark.parametrize("hook", ["commit-msg", "pre-push", "pre-commit"])
+def test_each_hook_blocks_when_gitleaks_is_not_installed(repo, hook):
+    # The stand-in every test repository starts with must not hide this: with no gitleaks on PATH, as on a CI runner,
+    # each hook that scans refuses to go on unscanned.
+    remote = repo.remote()
+    if hook == "pre-push":
+        assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    before = repo.commits(repo.linked)
+    repo.no_scanner()
+    if hook == "commit-msg":
+        result = repo.commit(repo.linked, "ok@example.test")
+        assert repo.commits(repo.linked) == before
+        says = "commit-msg: BLOCKED, the secret scanner failed: gitleaks is not installed"
+    elif hook == "pre-push":
+        result = repo.push(repo.linked, "side")
+        assert repo.git(remote, "branch", "--list") == ""
+        says = "pre-push: BLOCKED, the secret scanner failed: gitleaks is not installed"
+    else:
+        put(repo.linked, "notes.txt", "nothing to report\n")
+        repo.git(repo.linked, "add", "notes.txt")
+        result = repo.scan(repo.linked)
+        says = "pre-commit: install gitleaks first"
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert says in result.stdout + result.stderr
 
 
 def test_commit_msg_blocks_when_the_message_scanner_fails(repo):

@@ -38,6 +38,7 @@ from knight.verify import web as verify_web
 from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
                            verdict)
 from realknight import real_knight_untouched  # noqa: F401 - a fixture
+import test_run
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +138,115 @@ def verified_csp():
     return f, rep, v
 
 
+def test_a_call_that_ended_unknown_shows_failed_with_no_finding(home, signed):
+    # OOM-FC Q2(b), the report: a call whose memory verdict was unknown is rendered among the failed calls in section 7
+    # (the not-tested section), by its failure word and infrastructure class, never as a finding in section 4 and never
+    # as a target tested to completion.
+    sealed.key(ENGAGEMENT)
+    call = {**SCAN, "run_id": "u1", "resolved_address": APPROVED}
+    run.write_record(run.Result("failed", call, reasons=[run.MEM_NO_DOCKER], failure_class=run.failure.INFRA_TRANSIENT), {"failure": "docker"})
+    seven = section(rendered(signed), 7)
+    assert "Failed" in seven and "docker" in seven
+    # The target it failed on is not tested to completion, and it is never a finding.
+    assert "no call ran to completion" in seven
+
+
+def test_report_build_refuses_an_incomplete_scan_when_a_record_caps_at_read(home, signed, monkeypatch):
+    # The report is a scored reader, so report.build reads through collect_complete, which refuses a scan a
+    # capped record left incomplete (a web record whose secrets pass the cap when scrubbed at read is not judged). A
+    # record never silently drops from a signed report; this kills a revert of build's collect -> collect_complete switch.
+    report = importlib.import_module("knight.report")
+    loot = importlib.import_module("knight.loot")
+    verified_csp()
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "z1":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    with pytest.raises(findings.FindingError, match="the scan is incomplete"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+
+
+def test_report_lint_and_sign_refuse_an_incomplete_scan(home, keys, signed, monkeypatch):
+    # Row 11 M3: report lint (rule 5) and report sign read findings at the head through collect_complete, so each refuses
+    # a scan a capped record left incomplete. Pins report.py:2892 (lint) and report.py:3351 (sign) against a
+    # collect_complete -> collect revert, which would lint-clean or sign a report missing a capped record's findings.
+    report = importlib.import_module("knight.report")
+    loot = importlib.import_module("knight.loot")
+    verified_csp()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept[tier], _entry = report.write(m, tier, report.render(m, tier))
+    real = loot.scrub
+
+    def fake(engagement, run_id, tool, rows, fields):
+        if run_id == "z1":
+            raise loot.TooManySecrets("more than the cap")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fake)
+    problems = report.lint(kept["full"], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    assert any("the scan is incomplete" in p for p in problems), problems
+    with pytest.raises(report.ReportError, match="the scan is incomplete"):
+        report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+
+
+def _cap_after(loot, run_id, threshold):
+    """A fake loot.scrub that runs the real scrub until the record `run_id` has been scrubbed `threshold` times, then
+    raises TooManySecrets for it, so an earlier re-render or lint passes and only a later read sees the record capped."""
+    real = loot.scrub
+    seen = {"n": 0}
+
+    def fake(engagement, rid, tool, rows, fields):
+        if rid == run_id:
+            seen["n"] += 1
+            if seen["n"] >= threshold:
+                raise loot.TooManySecrets("more than the cap")
+        return real(engagement, rid, tool, rows, fields)
+
+    return fake, seen
+
+
+def test_report_lint_rule_5_refuses_when_only_the_later_read_caps(home, signed, monkeypatch):
+    # Row 12 M2: pin lint's rule 5 collect_complete (report.py:2892), not the re-render (rule 3). Let the rule-3 re-render
+    # build succeed (the record is scrubbed cleanly there) and cap only the later rule-5 read, so lint reaches rule 5 and
+    # returns rule 5's own wording. A collect_complete -> collect revert at 2892 then leaves this test failing.
+    report = importlib.import_module("knight.report")
+    loot = importlib.import_module("knight.loot")
+    verified_csp()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept, _e = report.write(model, "full", report.render(model, "full"))
+    fake, _seen = _cap_after(loot, "z1", 2)
+    monkeypatch.setattr(loot, "scrub", fake)
+    problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+    assert any("the findings at audit chain entry" in p and "cannot be read" in p for p in problems), (_seen, problems)
+
+
+def test_report_sign_refuses_when_only_its_own_read_caps(home, keys, signed, monkeypatch):
+    # Row 12 M2: pin sign's own collect_complete (report.py:3351), not the lints it runs first. Let both tiers lint
+    # cleanly and cap only sign's own later read, so sign raises from 3351 with its own wording. A collect_complete ->
+    # collect revert at 3351 then leaves this test failing.
+    report = importlib.import_module("knight.report")
+    loot = importlib.import_module("knight.loot")
+    verified_csp()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept[tier], _entry = report.write(m, tier, report.render(m, tier))
+    # Threshold 7, not 5: at 5 the cap fires during the sanitized-tier lint, so sign raises from its lint check (3330,
+    # "does not lint"), not from its own read (3351), and a 3351 revert survived (row 13 M-2). At 7 both lints pass and
+    # only sign's own read caps, so the message is sign's own and starts with it, and "does not lint" is absent.
+    fake, seen = _cap_after(loot, "z1", 7)
+    monkeypatch.setattr(loot, "scrub", fake)
+    with pytest.raises(report.ReportError, match=r"^the findings at audit chain entry \d+ cannot be read") as err:
+        report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+    assert "does not lint" not in str(err.value) and seen["n"] >= 7, (seen, str(err.value))
+
+
 def test_the_full_tier_renders_from_the_chain_and_records_alone(home, tmp_path, signed, monkeypatch):
     verified_csp()
     plant_osint()
@@ -207,6 +317,23 @@ def test_a_candidate_never_reaches_section_4(home, signed):
     # The candidates are machine-only results, in section 10 of the full tier.
     ten = section(raw, 10)
     assert all(f["id"] in ten for f in found)
+
+
+def test_section_10_counts_the_injection_points_and_paths_a_call_kept(home, signed):
+    # A run record of an injection test and one of a content discovery run, each holding the records its parser gave
+    # for a recording, rec-juice renamed to the call's target. The ZAP call stands in for both, as in test_run.
+    sealed.key(ENGAGEMENT)
+    fixtures = ROOT / "tests" / "fixtures"
+    for run_id, path, field in (("q1", fixtures / "sqlmap" / "api-hit.json", "injections"), ("p1", fixtures / "ffuf" / "all.of-json.json", "paths")):
+        raw = path.read_bytes().replace(b"rec-juice", b"juice-shop.lab.test")
+        ev = run.store_evidence(ENGAGEMENT, raw)
+        parsed = (parse.sqlmap_json_v1 if field == "injections" else parse.ffuf_json_v1)(raw)
+        res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, **{field: [{"target": SCAN["target"], **r} for r in parsed]})
+        run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    shown = text_of(section(rendered(signed), 10).encode())
+    assert re.search(r"Run q1, record \S+: .*: 1 injection point\.", shown), shown
+    assert re.search(r"Run p1, record \S+: .*: 10 paths\.", shown), shown
+    assert "no parsed results" not in shown
 
 
 def test_a_verified_finding_reaches_section_4_citing_its_replay_and_verdict_entries(home, signed):
@@ -545,6 +672,275 @@ def test_a_chain_whose_call_entries_carry_attack_ids_still_renders_as_report_1(h
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
+
+
+# M5 PR5 5.6 (row 42): the fuzz record field lives in the sealed run record alone and never in the chain's call entry,
+# so a chain that holds an mcp-fuzz call builds, renders and lints under knight.report/1 as one without it does, and no
+# MAIN_RENDERS fixture moves. The test passes before and after the fuzz branch for that reason: the record is written
+# with the field in it whatever the run loop routes, and the report reads neither the field nor the record's hashes.
+def test_a_chain_with_a_fuzz_record_builds_renders_and_lints_under_knight_report_1(home, keys, signed, monkeypatch):
+    held_clock(monkeypatch)
+    three_and_after()
+    output = (ROOT / "tests" / "fixtures" / "mcp_fuzz" / "fuzz-definitions.jsonl").read_bytes()
+    # The client's lines as the parser stores them, a check's `result` word under `state`; read without the parser so
+    # the test runs the same before the parser exists.
+    fuzz = [{"target": SCAN["target"], **{("state" if k == "result" else k): v for k, v in json.loads(line).items()}}
+            for line in output.splitlines()]
+    call = {"engagement": ENGAGEMENT, "run_id": "f1", "lane": "mcp", "tool": "mcp-fuzz", "profile": "definitions",
+            "target": SCAN["target"], "resolved_address": APPROVED}
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, output)
+    run.write_record(run.Result("done", call, evidence_sha256=ev), {"fuzz": fuzz, "parser": "mcp_fuzz_v1"})
+    (entry,) = [d for d in call_entries() if d["run_id"] == "f1"]
+    hashes = {v for r in fuzz for k, v in r.items() if k.endswith("sha256") and v}
+    # The control: the record holds hashes to look for, and the chain's call entry holds neither the field nor one of them.
+    assert hashes and "fuzz" not in entry and not [h for h in hashes if h in json.dumps(entry)], entry
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    notes = report.load_notes(NOTES)
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
+    kept = {}
+    for model, tier in ((old, "full"), (report.sanitize(old, ENGAGEMENT), "sanitized")):
+        raw = report.render(model, tier)
+        assert b"Renderer\\: `knight.report/1`" in raw, tier
+        # No hash the fuzz record holds reaches either tier.
+        assert not [h for h in hashes if h.encode() in raw], tier
+        kept[tier], written = report.write(model, tier, raw)
+        assert written["data"]["renderer"] == "knight.report/1"
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], tier
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=path, key=keys[0], pub=pub)
+    assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
+
+
+# M5 PR6 6.2 (row 42): the tool_calls record field lives in the sealed run record alone and never in the chain's call
+# entry, so a chain that holds an mcp-call call builds, renders and lints under knight.report/1 as one without it does,
+# and no MAIN_RENDERS fixture moves. The test passes before and after the tool_calls branch for that reason, as the fuzz
+# one above does: the record is written with the field in it whatever the run loop routes.
+def test_a_chain_with_the_mcp_call_field_still_builds_renders_and_lints_under_report_1(home, keys, signed, monkeypatch):
+    held_clock(monkeypatch)
+    three_and_after()
+    output = (ROOT / "tests" / "fixtures" / "mcp_call" / "call-ok.json").read_bytes()
+    # The client's object as the parser stores it, its renamed keys under the registry's words and its version and
+    # auth word left out; read without the parser so the test runs the same before the parser exists.
+    renamed = {"mode": "record", "outcome": "state", "rpc_code": "error", "items": "count", "total": "call_total",
+               "canary": "canary_markers", "canary_sha256s": "hit_hashes"}
+    row = json.loads(output)
+    tool_calls = [{"target": SCAN["target"], **{renamed.get(k, k): v for k, v in row.items() if k not in ("v", "auth")},
+                   "basis": {"record": "observed"}}]
+    call = {"engagement": ENGAGEMENT, "run_id": "c1", "lane": "mcp", "tool": "mcp-call", "profile": "call",
+            "target": SCAN["target"], "resolved_address": APPROVED}
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, output)
+    run.write_record(run.Result("done", call, evidence_sha256=ev), {"tool_calls": tool_calls, "parser": "mcp_call_v1"})
+    (entry,) = [d for d in call_entries() if d["run_id"] == "c1"]
+    hashes = {*row["canary_sha256s"], row["canary_ids_sha256"], row["definitions_sha256"]}
+    # The control: the record holds hashes to look for, and the chain's call entry holds neither the field nor one of them.
+    assert len(hashes) == 7 and "tool_calls" not in entry and not [h for h in hashes if h in json.dumps(entry)], entry
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    notes = report.load_notes(NOTES)
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
+    kept = {}
+    for model, tier in ((old, "full"), (report.sanitize(old, ENGAGEMENT), "sanitized")):
+        raw = report.render(model, tier)
+        assert b"Renderer\\: `knight.report/1`" in raw, tier
+        # No hash the call record holds reaches either tier.
+        assert not [h for h in hashes if h.encode() in raw], tier
+        kept[tier], written = report.write(model, tier, raw)
+        assert written["data"]["renderer"] == "knight.report/1"
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], tier
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=path, key=keys[0], pub=pub)
+    assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
+
+
+# A fuzz candidate reached sections 6 and 10 through the mcp-scan
+# inventory printer, so its line read "tool name SHA-256 , signals none, description SHA-256 none" and said knight verify
+# had taken no second inventory of it, and the sanitized tier withheld its title though Knight writes it. The record here
+# carries its origin, so the mcp row builds the internal authorization server candidate from it. Failed before the fix.
+def test_an_mcp_fuzz_candidate_prints_its_type_checks_and_hashes_and_its_own_title_in_both_tiers(verified, home):
+    from test_findings import FUZZ_TITLES, fuzz_bytes, fuzz_scan
+
+    kind = "mcp.auth_metadata_internal_server"
+    fuzz_scan("f1", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    (f,) = findings.collect(ENGAGEMENT)
+    std = f["standards"]
+    assert (std["type"], f["title"], f["severity"]["checks"], std["host_classes"]) == (kind, FUZZ_TITLES[kind], ["auth_server_not_internal"], ["link_local"])
+    (req,), (resp,), (auth,) = std["request_sha256s"], std["response_sha256s"], std["auth_server_sha256s"]
+    words = (f"type {kind}, checks auth_server_not_internal, request SHA-256 {req}, response SHA-256 {resp}, "
+             f"authorization server SHA-256 {auth}, host classes link_local")
+    full, clean = mcp_both_tiers(verified)
+    ten = text_of(section(full, 10).encode())
+    assert f"Candidate {f['id']}: {f['title']} at {f['location']['url']}, {words}, 1 source." in ten, ten
+    for raw in (full, clean):
+        said = text_of(raw)
+        six = text_of(section(raw, 6).encode())
+        assert f"{f['title']} at " in six and f": knight verify judges no finding mcp-fuzz made yet, so no verdict was recorded; {words}." in six, six
+        assert "second inventory" not in six, six
+        assert not [w for w in ("tool name SHA-256", "description SHA-256", "signals none", "MCP finding, title withheld") if w in said], said
+
+
+# The sanitized tier prints a fuzz title as written, one of Knight's fixed lines (report.FIXED_TITLES), so
+# each must be a constant Knight wrote, with no field a target's text could fill. The fuzz records' own words, such as
+# metadata and definitions, are learned as parameter names, and the scrubber cut them out of a title it read as free
+# text. A rug pull, an audience and an internal authorization server candidate, each from its fixture with an origin,
+# are in one chain. Failed before the fix.
+def test_each_mcp_fuzz_title_is_a_constant_and_the_sanitized_tier_prints_it_byte_for_byte(verified, home):
+    import string
+
+    from test_findings import fuzz_bytes, fuzz_scan
+
+    for title in findings.MCP_FUZZ_TITLES.values():
+        assert type(title) is str and not set("{}%") & set(title), title
+        assert [field for _text, field, _spec, _conv in string.Formatter().parse(title) if field is not None] == [], title
+    fuzz_scan("f1")
+    fuzz_scan("f2", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
+    fuzz_scan("f3", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    assert sorted(f["standards"]["type"] for f in findings.collect(ENGAGEMENT)) == sorted(findings.MCP_FUZZ_TYPES)
+    _full, clean = mcp_both_tiers(verified)
+    six = section(clean, 6).encode()
+    for kind, title in findings.MCP_FUZZ_TITLES.items():
+        assert title.encode() in six and f", {title} at " in text_of(six), (kind, text_of(six))
+    assert b"title withheld" not in clean
+
+
+# Lint rule 7 reads a fuzz title, one of Knight's fixed lines, with that line taken out (report._untitled), as
+# its tool check already did, so a word the report learned is not found inside Knight's own words. Only one exact copy of
+# a fixed line is taken out; a learned word anywhere else on the line, or in a line that only resembles a fixed title, is
+# still found. Both tests failed before the fix at their first assert, since rule 7 flagged the sanitized line of every
+# fuzz candidate as rendered: the report then learned the fuzz records' closed words (accepted, changed, metadata) as
+# parameter names. Those are record words (report._record_words), so the tests plant the server's host,
+# which the report still learns.
+RULE_7 = "the sanitized tier holds a host, address, path or parameter name the full tier holds"
+LEARNED = "ledgerline.lab.test"
+
+
+def fuzz_sanitized_lines(verified):
+    """The sanitized tier of a chain whose one finding is the internal authorization server candidate: the report module,
+    a function that writes edited lines and lints them, the tier's lines, the index of the candidate's section 6 line and
+    its title as a code span."""
+    from test_findings import fuzz_bytes, fuzz_scan
+
+    fuzz_scan("f1", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    (f,) = findings.collect(ENGAGEMENT)
+    r = importlib.import_module("knight.report")
+    clean = r.sanitize(r.build(ENGAGEMENT, verified[0], None, r.load_notes(NOTES)), ENGAGEMENT)
+
+    def linted(lines):
+        path, _entry = r.write(clean, "sanitized", "\n".join(lines).encode("utf-8"))
+        return r.lint(path, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES)
+
+    lines = r.render(clean, "sanitized").decode("utf-8").split("\n")
+    span = r.markdown_code(f["title"])
+    (n,) = [i for i, line in enumerate(lines) if line.startswith("- Not verified") and span in line]
+    return r, linted, lines, n, span
+
+
+def test_lint_still_finds_a_learned_word_beside_a_fixed_fuzz_title_on_the_same_line(verified, home):
+    r, linted, lines, n, span = fuzz_sanitized_lines(verified)
+    assert LEARNED not in r._record_words([], []) and LEARNED not in "\n".join(lines) and linted(lines) == []
+    # The learned word in a code span of its own on the title's line, and inside the title's span after the title.
+    for put in (lines[n].replace(" <!--claim:", ", " + r.markdown_code(LEARNED) + " <!--claim:", 1),
+                lines[n].replace(span, span[:-1] + f" {LEARNED}`", 1)):
+        edited = list(lines)
+        edited[n] = put
+        assert f"line {n + 1}: {RULE_7}" in linted(edited), put
+
+
+def test_lint_reads_a_line_that_only_resembles_a_fixed_fuzz_title_in_full(verified, home):
+    r, linted, lines, n, span = fuzz_sanitized_lines(verified)
+    assert linted(lines) == []
+    # One word of the title swapped for a learned word: no fixed line is taken out of it, so the learned word is found.
+    for old, new in (("authorization server", f"authorization {LEARNED}"), ("The MCP", f"{LEARNED} MCP"), ("names", LEARNED)):
+        like = span.replace(old, new, 1)
+        assert like != span and LEARNED in like
+        edited = list(lines)
+        edited[n] = lines[n].replace(span, like, 1)
+        assert f"line {n + 1}: {RULE_7}" in linted(edited), like
+
+
+# The report learned mcp-fuzz's closed words (a record kind such as metadata, a result such as pass or fail)
+# as values a target wrote, so the sanitized tier held a word the full model's hidden list keeps. report._record_words
+# now holds them as it holds nmap's: each set a tuple of plain words Knight wrote in parse.py, and the record kinds.
+# The protocol version slot, which holds what a server reported, is left out. Failed before the fix.
+FUZZ_WORD_SETS = ("MCP_FUZZ_CHECKS", "MCP_FUZZ_HOST_CLASSES", "MCP_FUZZ_WORDS", "MCP_FUZZ_LISTS", "MCP_FUZZ_RESULTS", "MCP_FUZZ_STATUSES",
+                  "MCP_FUZZ_REPLIES", "MCP_FUZZ_SOURCES", "MCP_FUZZ_MATCHES")
+
+
+def test_mcp_fuzz_closed_words_are_plain_constants_and_record_words_and_its_versions_are_not():
+    report = importlib.import_module("knight.report")
+    tree = ast.parse(Path(parse.__file__).read_text())
+    assigned = {t.id: node.value for node in tree.body if isinstance(node, ast.Assign) for t in node.targets if isinstance(t, ast.Name)}
+    words = report._record_words([], [])
+    for name in (*FUZZ_WORD_SETS, "MCP_FUZZ_KINDS"):
+        node = assigned[name]
+        # Written in parse.py as a literal of plain strings: the members of a tuple, or a dict's keys (the record kinds).
+        held = node.elts if name != "MCP_FUZZ_KINDS" else node.keys
+        assert isinstance(node, ast.Tuple if name != "MCP_FUZZ_KINDS" else ast.Dict), name
+        assert held and all(isinstance(e, ast.Constant) and type(e.value) is str for e in held), name
+        members = getattr(parse, name) if name != "MCP_FUZZ_KINDS" else tuple(parse.MCP_FUZZ_KINDS)
+        assert type(members) is tuple and members == tuple(e.value for e in held), name
+        for w in members:
+            assert w and not set("{}%") & set(w), (name, w)
+            assert w.lower() in words, (name, w)
+    others = {w for name in (*FUZZ_WORD_SETS, "MCP_FUZZ_KINDS") for w in getattr(parse, name)}
+    for version in set(parse.MCP_FUZZ_VERSIONS) - others:
+        assert version.lower() not in words, version
+
+
+# The canary's mcp-call record put mcp-call's modes, outcomes, tool and auth words in
+# the full model's hidden list as values a target wrote, so the sanitized tier held a word the list keeps ("call",
+# "none"). report._record_words now holds them as it holds mcp-fuzz's: each set a tuple of plain words Knight wrote in
+# parse.py, never a reply's text or a server's version. Failed before the fix. The tool word is left
+# out, since it is the name a server gave its tool, which an mcp-scan inventory holds as the server wrote it. The
+# auth words are left out as well, since the record does not keep auth and so is never their source.
+CALL_WORD_SETS = ("MCP_CALL_MODES", "MCP_CALL_OUTCOMES", "MCP_CALL_AUTHS")
+
+
+def test_mcp_call_closed_words_are_plain_constants_and_record_words():
+    report = importlib.import_module("knight.report")
+    tree = ast.parse(Path(parse.__file__).read_text())
+    assigned = {t.id: node.value for node in tree.body if isinstance(node, ast.Assign) for t in node.targets if isinstance(t, ast.Name)}
+    words = report._record_words([], [])
+    for name in CALL_WORD_SETS:
+        node = assigned[name]
+        # Written in parse.py as a tuple literal of plain strings, and the module's value is that tuple.
+        assert isinstance(node, ast.Tuple), name
+        assert node.elts and all(isinstance(e, ast.Constant) and type(e.value) is str for e in node.elts), name
+        members = getattr(parse, name)
+        assert type(members) is tuple and members == tuple(e.value for e in node.elts), name
+        for w in members:
+            assert w and not set("{}%") & set(w), (name, w)
+            # The record does not keep auth, so its words are no record's and are not record words.
+            if name == "MCP_CALL_AUTHS":
+                assert "auth" in parse.MCP_CALL_UNKEPT and w.lower() not in words, (name, w)
+            else:
+                assert w.lower() in words, (name, w)
+    for w in parse.MCP_CALL_TOOLS:
+        assert w.lower() not in words, w
+
+
+def test_a_tool_name_an_inventory_holds_is_replaced_in_the_testers_prose_though_no_finding_names_it(verified, home, monkeypatch, tmp_path):
+    # list_invoices was a record word, so the sanitized tier kept it wherever it stood, though it is the
+    # name ledgerline gave its tool and an inventory holds it as the server wrote it. No finding names it, so only the
+    # record values learn it; a tester's sentence quoting it now shows its handle.
+    report = importlib.import_module("knight.report")
+    result = mcp_scan_through_the_run_loop(verified, monkeypatch)
+    assert "list_invoices" in json.dumps(result.inventory)
+    assert all("list_invoices" not in json.dumps(f) for f in findings.collect(ENGAGEMENT))
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = "The tester read list_invoices by hand."
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(notes_path))
+    full = report.render(model, "full").decode("utf-8")
+    clean = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "The tester read list_invoices by hand." in full
+    assert "list_invoices" not in clean
+    assert re.search(r"The tester read P-[0-9a-f]{12} by hand\.", clean)
 
 
 def replay_sends(finding, fixture, lines, run_id, ordinal):
@@ -2639,7 +3035,35 @@ def lab_engagement(signed, docker, monkeypatch) -> None:
         result = run.execute(call, verified, pub)
         assert result.status == "done", result.reasons
     answer(docker, monkeypatch, OPEN)
+    recorded_replay(monkeypatch)
     assert cli.main(["verify", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--run-id", "v1", "--workers", "1"]) == 0
+
+
+def recorded_replay(monkeypatch) -> None:
+    """The replay profile as the lab engagement was recorded with it, before it opted in to the egress proxy (1b.6).
+
+    A proxied call writes its authority's make and drop to the chain, and the authority's key is fresh at each call,
+    so no held clock keeps those entries byte equal; the golden reports and the demo bundle replay as recorded, with
+    no proxy map and none of its two slots. tests/test_run.py and tests/test_verifier.py run the proxied profile.
+    """
+    from knight import profile
+
+    real = profile.read
+    words = ["--proxy", "{proxy.url}", "--trust", "{proxy.trust}"]
+
+    def read(lane, tool, root=None, catalog_profile=None):  # noqa: ANN001, ANN202 - profile.read's own signature
+        prof, where, raw = real(lane, tool, root, catalog_profile)
+        if (lane, tool) != ("web", "replay") or prof.proxy is None:
+            return prof, where, raw
+        data = json.loads(json.dumps(prof.data))
+        del data["proxy"]
+        for argv in data["argv_by_profile"].values():
+            assert argv[-4:] == words
+            del argv[-4:]
+        profile.validate(data, lane, tool)
+        return profile.Profile(data), where, raw
+
+    monkeypatch.setattr(profile, "read", read)
 
 
 def render_sign_lint(engagement: str, path: Path, private: Path, pub: Path, out: Path, notes: Path = NOTES) -> tuple[Path, Path]:
@@ -3615,7 +4039,7 @@ def test_an_inspect_call_failed_at_the_output_cap_is_said_in_section_7_as_a_serv
 def test_every_failure_word_has_its_own_fixed_words_for_a_failed_inspect_call():
     report = importlib.import_module("knight.report")
     assert set(report.INSPECT_FAILED) == set(run.FAILURES)
-    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES)
+    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 11 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
 
 
 # An inspect output that holds "tools" twice in one signature, a poisoned list and then the server's honest one, is
@@ -3996,6 +4420,9 @@ INSPECT_FAILED_WORDS = {
     "harness": "Knight's own harness failed around the call",
     "output_manifest": "its output broke the manifest the wrapper declares",
     "sandbox_violation": "the parser tried something its sandbox denies",
+    "secrets_capped": "the target flooded the scrub with more secrets than it moves",
+    "key_in_output": "its output held the token it was handed",
+    "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
 }
 
 
@@ -4276,3 +4703,170 @@ def test_a_public_descriptions_sha256_and_an_inventorys_evidence_sha256_never_re
         assert f"description SHA-256 {tool_handle(h)}" in four
     index = clean.decode("utf-8").split("Evidence index", 1)[1]
     assert all(tool_handle(h) in index for h in evidence)
+
+
+
+
+# --- M5 key route fix round --------------------------------------------------------------------------
+# M1: a call whose output held the token it was handed fails with the word key_in_output, and section 7's Failed line
+# names that word in both tiers, the sanitized one keeping it as one of Knight's own words. This failed before the fix:
+# the word was not in run.FAILURES, so the line said "failure not named" and the sanitized tier took it for learned text.
+def test_a_call_failed_for_its_token_in_its_output_is_named_by_its_failure_word_in_both_tiers(home, signed):
+    from test_plan_web import failed_crawl
+
+    report = importlib.import_module("knight.report")
+    sealed.key(ENGAGEMENT)
+    failed_crawl(failure="key_in_output")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    for m, tier in ((model, "full"), (clean, "sanitized")):
+        raw = report.render(m, tier)
+        (failed,) = rows_with(raw, 7, "Failed:")
+        assert ", 1 call: failure key_in_output; class " in failed[0], (tier, failed[0])
+        assert "not named" not in failed[0], (tier, failed[0])
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    # The sanitized tier keeps the word as one of Knight's own words (_record_words), never as learned text.
+    assert "key_in_output" in report._record_words([], [])
+
+
+# --- section 9: each call's egress authority and each proxied call's counts (1b.8) ----------------------
+
+
+def proxied_run(verified, tmp_path, monkeypatch, report, run_id="z1"):
+    """One zap baseline call opted in to the egress proxy, run through run.execute on the fake backend (the setup of
+    tests/test_run_egress.py), whose proxy says `report` at its close; the call's finish entry."""
+    import test_run_egress
+
+    test_run_egress.proxied(tmp_path, monkeypatch, report)
+    result = run.execute(dict(test_run.ZAP_SCAN, run_id=run_id), verified[0], verified[2])
+    assert result.status in ("done", "failed"), result.reasons
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == run_id][-1]
+
+
+def kinds_at(kind: str) -> list[dict]:
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == kind]
+
+
+def test_section_9_names_a_made_and_ended_authority_its_one_name_and_the_proxied_calls_counts(verified, home, tmp_path, monkeypatch):
+    # Failed before 1b.8: section 9 said nothing of an egress authority or of what a call's proxy did.
+    import test_run_egress as e
+
+    call = proxied_run(verified, tmp_path, monkeypatch, e.exchanged((e.REQUEST, e.RESPONSE), (e.REQUEST, None), refused={"host": 1}))
+    (made,), (ended,) = kinds_at("egress_authority"), kinds_at("egress_authority_end")
+    said = call["data"]["egress"]
+    full, clean = mcp_both_tiers(verified)
+    rows = rows_with(full, 9, "Egress authority")
+    assert [r[0] for r in rows] == [
+        f"Egress authority at audit chain entry {made['seq']}, run z1, for one name, juice-shop.lab.test: certificate SHA-256 "
+        f"{made['data']['certificate_sha256']}; end recorded at audit chain entry {ended['seq']}, 1 leaf signed, key zeroed; "
+        f"its call's entry is audit chain entry {call['seq']}."]
+    assert seqs_of(full, rows[0][1]) == {made["seq"], ended["seq"], call["seq"]}
+    assert index_rows(full)[rows[0][1]][1] == "`egress_authority`"
+    (counts,) = rows_with(full, 9, "Proxied call")
+    assert counts[0] == (
+        f"Proxied call at audit chain entry {call['seq']}, run z1, tool zap, profile baseline: 2 exchanges, "
+        f"{2 * len(e.REQUEST)} request bytes, {len(e.RESPONSE)} response bytes; replies by status class: 2xx 1; "
+        f"refusals by code: host 1; its proxy ended whole; exchange log SHA-256 {said['log_sha256']}, authority certificate "
+        f"SHA-256 {said['authority_sha256']}, leaf certificate SHA-256 {said['leaf_sha256']}.")
+    assert seqs_of(full, counts[1]) == {call["seq"]}
+    assert call["data"]["record_sha256"] in index_rows(full)[counts[1]][4]
+    # The sanitized tier keeps both lines, with the name as its host handle and every hash as it is.
+    shown = text_of(section(clean, 9).encode())
+    assert "juice-shop.lab.test" not in shown and made["data"]["certificate_sha256"] in shown and said["log_sha256"] in shown
+    assert len(rows_with(clean, 9, "Egress authority")) == 1 and len(rows_with(clean, 9, "Proxied call")) == 1
+
+
+def test_an_authority_made_with_no_end_entry_reads_end_not_recorded(verified, home, tmp_path, monkeypatch):
+    # A call whose leaf fails after its make still writes its end entry, in a finally, so the chain always confirms the
+    # authority's key was dropped: the report reads that as end recorded, 0 leaves signed, key zeroed.
+    # A make with no end entry at all (an abrupt death, or a chain that could not take the end) reads END_NOT_RECORDED;
+    # that call's proxy never ran, so it has no counts line.
+    import test_run_egress as e
+
+    e.proxied(tmp_path, monkeypatch, e.exchanged((e.REQUEST, e.RESPONSE)))
+    monkeypatch.setattr(run.egress.Authority, "leaf", lambda self, name, not_after: (_ for _ in ()).throw(run.egress.EgressError("no leaf")))
+    dead = run.execute(dict(test_run.ZAP_SCAN, run_id="z2"), verified[0], verified[2])
+    assert dead.status == "refused", dead.reasons
+    (made,) = kinds_at("egress_authority")
+    (ended,) = kinds_at("egress_authority_end")  # The end entry lands even when signing the leaf raised
+    call = [c for c in kinds_at("call") if c["data"]["run_id"] == "z2"][-1]
+    full, _clean = mcp_both_tiers(verified)
+    rows = rows_with(full, 9, "Egress authority")
+    assert [r[0] for r in rows] == [
+        f"Egress authority at audit chain entry {made['seq']}, run z2, for one name, juice-shop.lab.test: certificate SHA-256 "
+        f"{made['data']['certificate_sha256']}; end recorded at audit chain entry {ended['seq']}, 0 leaves signed, key zeroed; "
+        f"its call's entry is audit chain entry {call['seq']}."]
+    assert rows_with(full, 9, "Proxied call") == []
+    # A make whose chain holds no end entry at all, and whose call wrote no entry, reads END_NOT_RECORDED.
+    audit.append(ENGAGEMENT, "egress_authority", {**made["data"], "call_id": "0" * 32, "run_id": "z3"})
+    full, _clean = mcp_both_tiers(verified)
+    shown = [r[0] for r in rows_with(full, 9, "Egress authority")]
+    assert shown[0].endswith(f"end recorded at audit chain entry {ended['seq']}, 0 leaves signed, key zeroed; its call's entry is audit chain entry {call['seq']}.")
+    assert shown[1].endswith("end not recorded, so Knight does not confirm its key was dropped; the chain holds no entry for its call.")
+
+
+def test_an_authority_whose_end_entry_says_the_key_was_not_dropped_reads_key_not_zeroed(verified, home, tmp_path, monkeypatch):
+    # report.py:1197 reads an end entry whose `zeroed` is false (authority.ended() when the key was not dropped, a real
+    # path, tests/test_egress_authority.py) as "key not zeroed", told apart from "key zeroed" (the only
+    # test of this branch was dropped with the fakes in f08b39cc). A make with a zeroed-true end reads "key zeroed".
+    import test_run_egress as e
+
+    e.proxied(tmp_path, monkeypatch, e.exchanged((e.REQUEST, e.RESPONSE)))
+    run.execute(dict(test_run.ZAP_SCAN, run_id="z4"), verified[0], verified[2])
+    (made,) = kinds_at("egress_authority")  # the real run's make, with its zeroed-true end
+    fresh = {**made["data"], "call_id": "a" * 32, "run_id": "z5"}
+    audit.append(ENGAGEMENT, "egress_authority", fresh)
+    audit.append(ENGAGEMENT, run.egress.AUTHORITY_END,
+                 {"call_id": "a" * 32, "certificate_sha256": fresh["certificate_sha256"], "leaves": 0, "zeroed": False})
+    full, _clean = mcp_both_tiers(verified)
+    shown = [r[0] for r in rows_with(full, 9, "Egress authority")]
+    assert any("0 leaves signed, key not zeroed;" in s for s in shown), shown  # the crafted zeroed-false end
+    assert any("key zeroed;" in s for s in shown), shown  # the real run's zeroed-true end, told apart
+
+
+@pytest.mark.parametrize("code", ["exchange_cap", "log_bytes_cap"])
+def test_a_proxied_calls_line_holds_counts_codes_and_hashes_and_no_proxied_byte(verified, home, tmp_path, monkeypatch, code):
+    # Failed before 1b.8: no line named the proxy's end. A call that failed at a proxy cap is listed with its code, and
+    # neither tier holds a byte the proxy framed: no path, header value, cookie or body byte.
+    import test_run_egress as e
+
+    call = proxied_run(verified, tmp_path, monkeypatch, e.exchanged((e.REQUEST, e.RESPONSE), complete=False, error=code))
+    assert call["data"]["status"] == "failed"
+    full, clean = mcp_both_tiers(verified)
+    (counts,) = rows_with(full, 9, "Proxied call")
+    assert f"; its proxy ended with code {code}; " in counts[0] and "refusals by code: none" in counts[0]
+    for raw in (full, clean):
+        for plant in e.PLANTS:
+            assert plant not in raw, plant
+
+
+def test_the_report_page_names_each_way_section_9_says_a_proxy_ended():
+    # report._proxy_end has four answers and docs/report.md named three.
+    report = importlib.import_module("knight.report")
+    ends = {
+        "its proxy ended whole": {"complete": True},
+        "its proxy ended with code exchange_cap": {"complete": False, "error": "exchange_cap"},
+        "its proxy said what the proxy never writes, so none of its exchanges were kept": {"garbled": True},
+        "its proxy did not end whole": {"complete": False},
+    }
+    assert {report._proxy_end(said) for said in ends.values()} == set(ends)
+    assert [report._proxy_end(said) for said in ends.values()] == list(ends)
+    page = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert ("how the proxy ended (whole, with one of its fixed error codes such as `exchange_cap` or `log_bytes_cap`, "
+            "saying what the proxy never writes, so none of its exchanges were kept, or that it did not end whole, when it "
+            "gave neither done nor one of its codes)") in page
+
+
+def test_a_run_without_the_proxy_adds_nothing_to_section_9(verified, home, monkeypatch):
+    # The row 42 pin: an unproxied call's section 9 holds the lines it always did (MAIN_RENDERS holds main's bytes).
+    import fakebackend
+    import test_run_egress as e
+
+    e.allow(monkeypatch)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: test_run.NMAP_XML
+    assert run.execute(dict(test_run.SCAN), verified[0], verified[2]).status == "done"
+    full, _clean = mcp_both_tiers(verified)
+    assert [r[0] for r in fact_lines(full, 9)] == [
+        "Risk classes of the profiles run, from the tool catalog: recon.", "Tool nmap, profile (empty): risk class recon, 1 run."]

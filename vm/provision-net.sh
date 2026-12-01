@@ -13,7 +13,7 @@ curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor --yes -o
 . /etc/os-release
 echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
 apt-get update -q
-apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-ce-rootless-extras uidmap dbus-user-session
+apt-get install -y -q docker-ce=5:29.9.3-1~ubuntu.24.04~noble docker-ce-cli=5:29.9.3-1~ubuntu.24.04~noble containerd.io=2.4.2-4~ubuntu.24.04~noble docker-ce-rootless-extras=5:29.9.3-1~ubuntu.24.04~noble docker-buildx-plugin=0.39.0-1~ubuntu.24.04~noble docker-compose-plugin=5.7.1-1~ubuntu.24.04~noble uidmap dbus-user-session
 # The packages start the rootful daemon; it never runs here (as Lima's own rootless template does).
 # containerd.io 2.x ships no containerd.socket, and disabling a unit with no file fails, so the units
 # systemd has a file for are found first, and disable must succeed for every one of them. All four
@@ -141,7 +141,7 @@ as_user systemctl --user enable --now docker
 # the internet (the run phase has none): the image the live tests run, the same one
 # vm/provision.sh pulls, and Juice Shop at the digest lab/compose.yaml pins.
 as_user docker --host "$sock" pull alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
-as_user docker --host "$sock" pull bkimminich/juice-shop:v20.3.0@sha256:cea5a4af4aacee498c491491af0408934ec81d004035c0a02ef3e54395e3bf27
+as_user docker --host "$sock" pull bkimminich/juice-shop:v20.4.0@sha256:9bbaecc41791f00b002bc65931cc5ff355fbdb941fa72b06558c18dace43197b
 apt-get clean
 as_user docker --host "$sock" info --format '{{json .SecurityOptions}} cgroup {{.CgroupVersion}} {{.CgroupDriver}} logs {{.LoggingDriver}} runtimes {{json .Runtimes}} version {{.ServerVersion}}'
 # The rootful paths stay gone to the end: the units are masked and the rootless daemon listens under /run/user/.

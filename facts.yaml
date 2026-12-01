@@ -27,7 +27,7 @@ merged_slices: [
   "3.7a pull request 1", "3.7a pull request 2", "3.10 pull request 1",
   "3A pull request 1", "3A pull request 2", "3A pull request 3", "3B pull request 1",
   "4.0 pull request 1", "6.1 pull request 1", "6.2 pull request 1", "6.3 pull request 1", "6.4 pull request 1",
-  "M3b pull request 1a",
+  "M3b pull request 1a", "M5 pull request 1b", "M5 pull request 5", "M5 pull request 6",
 ]
 facts:
   # Approvals and run credentials
@@ -53,6 +53,13 @@ facts:
       - 'credentials[^.|]{0,60}renewed every (\d+)'
       - '\| Every (\d+) min(?:ute|utes)?, by the harness'
       - 'credential renews every (\d+) min'
+  token_max_age_seconds:
+    # The age, from the chain entry that added it, at which an MCP token slot's token is refused: at the open, and again
+    # at the spend inside the call's commit, under the chain's write lock and before the start entry (M5-key-route).
+    source: {python: src/knight/toolkey.py, name: MAX_AGE_SECONDS}
+    untagged:
+      - '(\d+) seconds ago or more'
+      - 'age cap of (\d+) seconds'
 
   injection_pause_refusals:
     # Gate refusals in one batch before the run pauses as likely injection (decision 0016).
@@ -217,8 +224,12 @@ facts:
       - '(?:under|within) (\d+) seconds'
   second_sweep_seconds:
     source: {python: src/knight/audit.py, name: SECOND_SWEEP_SECONDS}
+  halt_stopped_calls:
+    # The most call ids one daemon's stopped listing drives in one stopped pass of a halt; the rest are left and reported.
+    source: {python: src/knight/audit.py, name: MAX_STOPPED_CALLS}
   halt_sweep_seconds:
-    # The longest one daemon's sweep, both passes, may hold a halt before its row reads as not reached.
+    # The longest one daemon's kill sweep, both passes, may hold a halt before its row reads as not reached; the same
+    # limit again bounds the halt's catch-up sweep and its stopped pass.
     source: {python: src/knight/audit.py, name: SWEEP_SECONDS}
     untagged:
       - 'not finished after (\d+) seconds'
@@ -447,7 +458,7 @@ facts:
     copies:
       - {file: docs/maintenance.md, regex: 'scrapling\[fetchers\]==([0-9.]+)`'}
     untagged:
-      - 'BSD 3-Clause license, version (\d[\d.]*\d)'
+      - 'BSD[ -]?3-Clause license, version (\d[\d.]*\d)'
 
   # Continuous integration mode and its SARIF export (docs/ci.md)
   sarif_version:
@@ -517,6 +528,14 @@ facts:
     source: {python: src/knight/opa.py, name: VERSION}
     copies:
       - {file: .github/workflows/ci.yml, regex: '^\s+version: (\d+\.\d+\.\d+)$'}
+  uv_version:
+    # The uv release the hash locks are compiled with (scripts/pins.py UV_VERSION). uv's resolver fixes the versions
+    # and hash lines those files hold, so a lock is reproducible only against this uv; it installs nowhere in CI.
+    # Move it only to a release at least dependabot_cooldown_days days old, then run scripts/facts.py --write.
+    format: version
+    source: {python: scripts/pins.py, name: UV_VERSION}
+    untagged:
+      - '\buv (\d+\.\d+\.\d+)'
   gitleaks_version:
     format: version
     source: {file: .github/workflows/ci.yml, regex: '^\s+VERSION: (\S+)$'}

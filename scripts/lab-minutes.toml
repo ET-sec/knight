@@ -66,3 +66,12 @@ install_seconds = 195
 # A local measurement, not a CI one: 157.63 s for the ten guard counts tests in one run of the module alone, each
 # test with its own network, target and guard; replaced after lab-2's first run.
 "tests/live/test_guard_counts_live.py" = 157.63
+# A projection, not a measurement: two proxied calls, each a guard, an egress proxy and a probe with a
+# direct dial that waits out its 5 s timeout, one control call with a guard and the probe alone, plus the egress
+# image's build, which this module pays when it runs first; replaced by the measured number after lab-2's first run.
+"tests/live/test_egress_live.py" = 75.0
+# A projection, not a measurement: the tls profile's start with its pair filler, a seed call behind the
+# fake backend, two proxied replay sends through the real gate with a key search over the home, the engagement and
+# the temp roots, a halt and a close, one controls call whose direct dial waits out its 5 s timeout, and the plain
+# request control; replaced by the measured number after lab-2's first run.
+"tests/live/test_m5_proxy_exit.py" = 120.0

@@ -180,6 +180,19 @@ def test_planning_twice_is_fine_because_a_plan_record_changes_nothing(home, tmp_
     assert "stale" not in capsys.readouterr().out
 
 
+def test_the_egress_authoritys_make_and_end_entries_never_make_a_plan_stale(home):
+    # Failed before the fix: egress.py named neither kind. A proxied call writes both between its plan's
+    # head and its claim, and they say what the call's authority was, nothing a plan is made from.
+    from knight import egress
+
+    assert {egress.AUTHORITY, egress.AUTHORITY_END} <= set(decision.NO_FACT)
+    audit.append("lab-001", "note", {})
+    head = audit.read("lab-001")[0]
+    audit.append("lab-001", egress.AUTHORITY, {"call_id": "0" * 32})
+    audit.append("lab-001", egress.AUTHORITY_END, {"call_id": "0" * 32, "leaves": 1, "zeroed": True})
+    assert decision.moved(audit.read("lab-001"), {"seq": head["seq"], "hash": head["hash"]}) == []
+
+
 def test_a_plan_head_that_is_not_in_the_chain_is_refused(home):
     audit.append("lab-001", "note", {})
     entries = audit.read("lab-001")

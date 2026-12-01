@@ -41,7 +41,7 @@ def made(home, tmp_path, keys, monkeypatch):
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
-           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak")
+           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "sqlmap", "ffuf")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -135,9 +135,16 @@ def test_the_full_tier_never_reads_hidden(made):
 # probe, detector and hash keys; agent_scan_inspect_v1's tool and server keys and the signal words imperative_to_model
 # and odd_name), the mcp verdict's keys and its fixed reason, the mcp finding's type and odd name title, the lane, tool,
 # profile and parser names, and the test's own words: run ids g1, m1, m2 and s0 to s9, the server id ledgerline, its
-# path and url, and the endpoint id assistant.
-EXCUSED_COUNT = 404
-EXCUSED_SHA256 = "d9a41f9ded01f015b91eaf306b1c75f8068fe1ee9c66581dde18c4a25e4b4405"
+# path and url, and the endpoint id assistant. The sqlmap and ffuf canary records add the sqlmap and ffuf tool names,
+# the detect-risk1 and dir profiles, the run ids sq1 and ff1, and the record field names each parser keeps that no
+# earlier parser does (parameter, place, technique, dbms, tested_level, tested_risk, payload, word, calibrated,
+# redirect_location and the four _truncated flags). The mcp-fuzz canary record adds the mcp-fuzz tool name, its
+# definitions, authorization and protocol profiles, the run id m3, and the record field names it keeps. The mcp-call
+# canary record adds the mcp-call tool name, its call profile, the run id m4, its run record field tool_calls and the
+# record field names and closed words it keeps (call_total, error, hit_hashes, list_invoices, ok). The count and the
+# SHA-256 are measured from the merged canary output.
+EXCUSED_COUNT = 481
+EXCUSED_SHA256 = "08a0e84b79ea512928c8a9201865fc2cd7cef77a2abb6a59f434ec36ecd99730"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -154,7 +161,11 @@ OWN_MARKED = {"number": 23, "time": 2}
 # X-sanitized fix round, candidate 1: the canary plants the failure shapes too (two failed proofs and a revocation),
 # whose report own words and check times add 48 and 40 leaves read. The garak and mcp-scan records add 1078 and 192: the
 # hashes their records, chain entries and the mcp verdict hold, and the times their thirteen call entries and the verdict hold.
-OWN_READ = {"report own": 4818, "number": 24, "time": 947, "signature": 90}
+# The sqlmap and ffuf records add report own words, times and signatures: the hashes, times and signatures their
+# records and chain entries hold, the ffuf record the recorded 302 with its content type and redirect target marked and
+# the sqlmap record with its place and dbms marked too. The mcp-fuzz and mcp-call records add
+# their own hashes, times and signatures. The four counts are measured from the merged canary output.
+OWN_READ = {"report own": 5187, "number": 24, "time": 1013, "signature": 99}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -224,7 +235,8 @@ def _lane_sources(row):
 
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
 CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1",
-                  "garak_report_v1": "g1", "agent_scan_inspect_v1": "m1"}
+                  "garak_report_v1": "g1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
+                  "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",
@@ -307,7 +319,12 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # The canary does not plant Joust entries yet; a follow-up row, required before the first client Joust
              # report (the same gate as the item for a sensor that stops mid run).
              "joust_pull": "planted by tests/test_report_joust.py through joust.write (needs the Docker and OPA fixtures)",
-             "joust_verdict": "planted by tests/test_report_joust.py through joust.write; its sanitized tier holds no verdict value"}
+             "joust_verdict": "planted by tests/test_report_joust.py through joust.write; its sanitized tier holds no verdict value",
+             # The egress authority's two kinds came with 1b.5; section 9 reads them from 1b.8. They are written by
+             # run.execute for a proxied call, which the canary does not make; tests/test_report.py makes one on the
+             # fake backend and holds the sanitized tier to the name's host handle.
+             "egress_authority": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend",
+             "egress_authority_end": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend"}
 
 
 def appended_kinds():

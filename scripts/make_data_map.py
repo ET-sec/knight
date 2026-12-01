@@ -46,7 +46,8 @@ the test traffic to the targets themselves is never a row.
 The check reads the Python modules under `src/knight` and nothing else:
 
 - Tests, scripts and the advisor evaluations in `evals/` are not checked.
-- The broker in `broker/`, the in-image wrappers in `wrapper/` and the bundled lab in `lab/` are not checked.
+- The broker in `broker/`, the egress proxy in `egress/`, the in-image wrappers in `wrapper/` and the bundled lab in
+  `lab/` are not checked.
 - The guard, the crawler and the osint images write only inside their containers, which run with `--rm` and
   `--read-only`.
 - The knight-re virtual machine's disk is the guest's own; close prints a manual step for it.

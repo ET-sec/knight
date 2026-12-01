@@ -10,7 +10,7 @@ process's own when none was given, as the real command line would.
 
 Each socket is an Engine that is up or down. An engine answers `info` with
 its id, `ps -q` with the ids of its running containers that match every
-label filter (with `-a` its created and exited ones too, and a `status=`
+label filter (with `-a` its created, exited and dead ones too, and a `status=`
 filter keeps those of that state alone; with daemons.labelled's `--format`,
 each id with its call id),
 `kill`, `exec` and `rm -f` by id, and `context inspect` from
@@ -67,6 +67,8 @@ class Engine:
         # Containers whose first process ended and that nothing removed: docker ps lists them only with -a, a docker
         # kill names them as not running, and docker rm -f removes them.
         self.exited: dict[str, dict[str, str]] = {}
+        # Containers the daemon could not fully remove: docker ps lists them only with -a, and docker rm -f removes them.
+        self.dead: dict[str, dict[str, str]] = {}
         self.killed: list[str] = []
         self.removed: list[str] = []
         # Containers docker rm -f leaves in place, each with the error it ends with (exit 1), or None when it exits 0
@@ -92,9 +94,15 @@ class Engine:
         self.exited[cid] = {f"knight.{k}": v for k, v in labels.items()}
         return cid
 
+    def die(self, **labels: str) -> str:
+        """A container in the dead state, labelled as `start` labels one, as one the daemon could not fully remove."""
+        cid = f"{next(_ids):012x}"
+        self.dead[cid] = {f"knight.{k}": v for k, v in labels.items()}
+        return cid
+
     def state(self, cid: str) -> str:
-        """The state docker ps filters a container by: created, exited or running."""
-        return "created" if cid in self.created else "exited" if cid in self.exited else "running"
+        """The state docker ps filters a container by: created, exited, dead or running."""
+        return "created" if cid in self.created else "exited" if cid in self.exited else "dead" if cid in self.dead else "running"
 
 
 class Process:
@@ -192,7 +200,7 @@ class DockerCLI:
             filters = [rest[i + 1] for i, a in enumerate(rest) if a == "--filter"]
             wanted = [f.removeprefix("label=") for f in filters if not f.startswith("status=")]
             states = [f.removeprefix("status=") for f in filters if f.startswith("status=")]
-            pool = {**engine.running, **engine.created, **engine.exited} if "-a" in rest else dict(engine.running)
+            pool = {**engine.running, **engine.created, **engine.exited, **engine.dead} if "-a" in rest else dict(engine.running)
             if states:
                 pool = {cid: labels for cid, labels in pool.items() if engine.state(cid) in states}
             # A container matches when it carries every label the filters name, as docker ps reads repeated filters.
@@ -209,8 +217,16 @@ class DockerCLI:
             missing = [cid for cid in named if cid not in engine.running]
             if engine.kill_fails is None or engine.kill_still_kills:
                 for cid in named:
-                    if engine.running.pop(cid, None) is not None:
+                    labels = engine.running.pop(cid, None)
+                    if labels is not None:
                         engine.killed.append(cid)
+                        # A real docker kill removes a container built with --rm (a guard, a broker, the egress proxy) and
+                        # leaves one built without it exited. A tool, a holder and a lookup run without --rm and each
+                        # carries a knight.call; a container with no call id models a guard, broker or egress (--rm) or a
+                        # legacy one the daemon removed, so it is gone. So a halt that kills a live call's tool or holder
+                        # leaves it exited, which the halt's stopped pass then finds (dockercli models the daemon, not --rm per id).
+                        if labels.get("knight.role") not in ("guard", "broker", "egress") and labels.get("knight.call"):
+                            engine.exited[cid] = labels
             if engine.kill_fails is not None:
                 return 1, "", f"{engine.kill_fails}\n"
             if missing:
@@ -218,11 +234,11 @@ class DockerCLI:
             return 0, "", ""
         if sub == "rm" and rest[:1] == ["-f"]:
             named = [a for a in rest[1:] if a != "--"]
-            missing = [cid for cid in named if cid not in engine.created and cid not in engine.running and cid not in engine.exited]
+            missing = [cid for cid in named if cid not in engine.created and cid not in engine.running and cid not in engine.exited and cid not in engine.dead]
             for cid in named:
                 if cid in engine.rm_stuck:
                     continue
-                if any(pool.pop(cid, None) is not None for pool in (engine.created, engine.running, engine.exited)):
+                if any(pool.pop(cid, None) is not None for pool in (engine.created, engine.running, engine.exited, engine.dead)):
                     engine.removed.append(cid)
             stuck = [err for cid in named if (err := engine.rm_stuck.get(cid)) is not None]
             if missing or stuck:

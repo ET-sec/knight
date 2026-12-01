@@ -44,7 +44,7 @@ There is no chat notification. The repository has no notification secret today, 
 
 ## Scanning images on this machine
 
-The workflow's report lives in GitHub, where a run on your machine cannot read it. `knight tools scan` scans the images Knight builds here and keeps what it finds where every call reads it:
+The workflow's report lives in GitHub, where a run on your machine cannot read it. `knight tools scan` scans Knight's own harness images (the egress guard, the key broker, the OOM-FC holder and the egress proxy, which holds a leaf private key and terminates TLS) and each tool image `knight tools install` recorded, and keeps what it finds where every call reads it. The holder is a tiny Knight-owned image built from `holder/` and run under every call that carries an id; it is prebuilt and scanned with the other harness images (`tools.HARNESS_IMAGES`), and a tool call binds it by `exec_sha256` and readies it before the claim, as it does the egress guard; an osint lookup readies it unbound.
 
 ```
 knight tools scan        # Knight's own images and each tool image knight tools install recorded

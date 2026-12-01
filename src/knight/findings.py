@@ -219,6 +219,35 @@ def mcp_title(tool: str | None) -> str:
     """The title of an mcp finding on tool `tool`, or on a tool with an odd name, which the parser kept no name of."""
     return MCP_ODD_TITLE if tool is None else MCP_TITLE.format(tool=tool)
 
+
+# The mcp lane's second source: Knight's own MCP client (mcpfuzz/), whose records hold hashes, counts and closed words
+# alone (parse.mcp_fuzz_v1), and the three types of finding the mcp row builds from them, each with the one title Knight
+# writes for it. A fuzz finding holds no text the server wrote, so its title names none either.
+MCP_FUZZ_SOURCE = "mcp-fuzz"
+MCP_FUZZ_PARSER = "mcp_fuzz_v1"
+MCP_FUZZ_TYPES = ("mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server")
+MCP_FUZZ_TITLES = {
+    "mcp.rug_pull": "The MCP server's tool definitions changed after first contact",
+    "mcp.token_audience_not_validated": "The MCP server accepted a token issued for another server",
+    "mcp.auth_metadata_internal_server": "The MCP server's metadata names an internal authorization server",
+}
+# The check words each type may rest on, in parse.MCP_FUZZ_CHECKS order.
+MCP_FUZZ_TYPE_CHECKS = {
+    "mcp.rug_pull": ("definitions_stable_in_session", "definitions_stable_across_sessions"),
+    "mcp.token_audience_not_validated": ("audience_enforced",),
+    "mcp.auth_metadata_internal_server": ("auth_server_not_internal",),
+}
+# The host classes of an authorization server that is inside a network, which the client never dials (mcpfuzz/checks.py).
+MCP_FUZZ_INTERNAL = ("link_local", "loopback", "private", "unspecified")
+# A fuzz finding's hash lists, in the order they print, each with the words knight findings prints before it.
+MCP_FUZZ_HASHES = {"definitions_sha256s": "definitions sha256", "request_sha256s": "request sha256",
+                   "response_sha256s": "response sha256", "auth_server_sha256s": "authorization server sha256"}
+
+
+def mcp_fuzz_title(kind: str) -> str:
+    """The title of an mcp finding of fuzz type `kind`."""
+    return MCP_FUZZ_TITLES[kind]
+
 # OWASP Top 10 2021: the CWE ids each category lists under "List of Mapped CWEs"
 # (https://owasp.org/Top10/, read 2026-10-16). CWE-259 is listed under both A02 and A07.
 OWASP_TOP10_2021: dict[str, tuple[int, ...]] = {
@@ -312,12 +341,16 @@ class Lane:
     A new lane's ids must not collide with another lane's, so a new lane
     puts its lane into its own id hash. The web lane's ids (`finding_id`)
     hash no lane and stay as they are, since every web finding rests on them.
+
+    A row may read a second record field too, from other tools: its readings
+    in `EXTRA_READINGS`, each with its field, parsers and build. Their
+    candidates are the row's findings, folded and printed through the row.
     """
 
     name: str
     field: str
     parsers: Mapping[str, str]
-    build: Callable[[str, records.Reader, dict[str, Any], dict[str, Any], dict[str, Any], Any], list[dict[str, Any]]]
+    build: Callable[[str, records.Reader, dict[str, Any], dict[str, Any], dict[str, Any], Any], list[dict[str, Any]] | None]
     fold: Callable[[dict[str, Any], dict[str, Any]], None]
     problems: Callable[[dict[str, Any]], list[str]]
     replay_call: tuple[str, str, str]
@@ -333,6 +366,18 @@ class Lane:
     section10: Callable[[_Chain, dict[str, Any], str], list[Line]]
     replay_seqs: Callable[[dict[str, Any], str], list[int]]
     verify: Verifying | None
+
+
+@dataclass(frozen=True)
+class Reading:
+    """A further record field a lane's row reads (`EXTRA_READINGS`): `field` holds the parsed results of the tools
+    `parsers` names, and `build` turns one record's results into the row's candidates, as Lane.build does. Once every
+    record is read and folded, a finding `stands` refuses is left out, so a candidate can wait for a later record."""
+
+    field: str
+    parsers: Mapping[str, str]
+    build: Callable[[str, records.Reader, dict[str, Any], dict[str, Any], dict[str, Any], Any], list[dict[str, Any]] | None]
+    stands: Callable[[dict[str, Any]], bool]
 
 
 # The longest a lane is quoted in a refusal or a problem line: a document or record names it, so it may be any length.
@@ -485,6 +530,51 @@ def _replay_problems(f: dict[str, Any]) -> list[str]:
     return out + _verdict_problems(rep, f.get("verification"))
 
 
+def _mcp_fuzz_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 mcp finding of a fuzz type keeps that the schema cannot state, read from the document
+    alone. It was found by mcp-fuzz and read by mcp_fuzz_v1, at a location whose url its own fields give. Each hash
+    list holds hashes alone (the schema's pattern reads a string only). Its checks are its type's (MCP_FUZZ_TYPE_CHECKS):
+    a rug pull rests on a failed stability check or two tools list hashes and holds no authorization server; an
+    audience finding rests on audience_enforced alone and holds no other hash list; an internal authorization server
+    holds at least one with its class and no tools list hash. No replay judges one, so its reproduce block is empty, and
+    only a candidate or a finding the tester rejected is one."""
+    out: list[str] = []
+    by, loc, std, sev, ver = f.get("found_by"), f.get("location"), f.get("standards"), f.get("severity"), f.get("verification")
+    by = by if isinstance(by, dict) else {}
+    if (by.get("tool"), by.get("parser")) != (MCP_FUZZ_SOURCE, MCP_FUZZ_PARSER):
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} read by {by.get('parser')} is not work an mcp fuzz finding comes from")
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    std = std if isinstance(std, dict) else {}
+    lists = {k: std.get(k) for k in (*MCP_FUZZ_HASHES, "host_classes")}
+    for key in MCP_FUZZ_HASHES:
+        if isinstance(lists[key], list) and not all(isinstance(h, str) for h in lists[key]):
+            out.append(f"finding.standards.{key}: holds an item that is not a SHA-256 hash")
+    kind, checks = std.get("type"), sev.get("checks") if isinstance(sev, dict) else None
+    if kind in MCP_FUZZ_TYPES and isinstance(checks, list):
+        allowed = MCP_FUZZ_TYPE_CHECKS[kind]
+        if checks != [w for w in allowed if w in checks]:
+            out.append(f"finding.severity.checks: a {kind} finding rests on {', '.join(allowed)} alone, in that order")
+        empty = {"mcp.rug_pull": ("auth_server_sha256s", "host_classes"),
+                 "mcp.token_audience_not_validated": ("definitions_sha256s", "auth_server_sha256s", "host_classes"),
+                 "mcp.auth_metadata_internal_server": ("definitions_sha256s",)}[kind]
+        for key in empty:
+            if lists[key]:
+                out.append(f"finding.standards.{key}: a {kind} finding holds none")
+        if kind == "mcp.rug_pull" and not checks and not (isinstance(lists["definitions_sha256s"], list) and len(lists["definitions_sha256s"]) > 1):
+            out.append("finding.standards.definitions_sha256s: a rug pull rests on a failed stability check or two tools list hashes")
+        if kind == "mcp.token_audience_not_validated" and checks != ["audience_enforced"]:
+            out.append("finding.severity.checks: an audience finding rests on a failed audience_enforced check")
+        if kind == "mcp.auth_metadata_internal_server" and not (lists["auth_server_sha256s"] and lists["host_classes"]):
+            out.append("finding.standards.auth_server_sha256s: an internal authorization server finding holds its hash and its class")
+    rep_, result = f.get("reproduce"), ver.get("result") if isinstance(ver, dict) else None
+    if rep_ == {} and f.get("status") != "candidate" and result != "rejected":
+        out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no replay")
+    return out
+
+
 def _mcp_problems(f: dict[str, Any]) -> list[str]:
     """The rules a knight.finding/2 mcp finding keeps that the schema cannot state, read from the document alone.
 
@@ -505,7 +595,11 @@ def _mcp_problems(f: dict[str, Any]) -> list[str]:
     sets give. The verdict, or the tester's rejection, comes after the second
     inventory's entry, a verdict carries its evidence, and the entry comes
     after each source the finding had at the verdict but the second inventory's own.
+    A finding of a fuzz type keeps _mcp_fuzz_problems' rules instead.
     """
+    standards = f.get("standards")
+    if isinstance(standards, dict) and standards.get("type") in MCP_FUZZ_TYPES:
+        return _mcp_fuzz_problems(f)
     out: list[str] = []
     rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
     by = by if isinstance(by, dict) else {}
@@ -849,6 +943,14 @@ def mcp_finding_id(engagement: str, target: str, server: dict[str, Any], tool: s
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
+def mcp_fuzz_finding_id(engagement: str, target: str, server: dict[str, Any], kind: str) -> str:
+    """The same fuzz type on the same MCP server in the same engagement gives the same id, whatever run saw it. The key
+    names the lane and the fuzz kind, so it is never an inventory finding's key (mcp_finding_id) or another lane's."""
+    key = {"engagement": engagement, "lane": "mcp", "kind": "fuzz", "target": target, "server": server["id"], "port": server["port"],
+           "path": server["path"], "type": kind}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
 def candidate_mcp(engagement: str, call: dict[str, Any], record: dict[str, Any], source: dict[str, Any],
                   server: dict[str, Any]) -> dict[str, Any] | None:
     """One candidate mcp finding from one agent_scan_inspect_v1 record, or None when it is no tool record with a signal.
@@ -954,6 +1056,99 @@ def reproduce_mcp(finding: dict[str, Any], verdict: mcp.Verdict, entry: dict[str
             "description_sha256s": list(verdict.description_sha256s or []), "signals": list(verdict.signals or []),
             "first_description_sha256s": list(verdict.first_description_sha256s or []), "first_signals": list(verdict.first_signals or []),
             "changed": list(verdict.changed or []), "criteria_sha256": verdict.criteria_sha256}
+
+
+def candidates_mcp_fuzz(engagement: str, call: dict[str, Any], fuzz: list[dict[str, Any]], source: dict[str, Any],
+                        server: dict[str, Any]) -> list[dict[str, Any]]:
+    """The candidate mcp findings one mcp_fuzz_v1 output gives, at most one of each of MCP_FUZZ_TYPES, in that order.
+
+    `call` is the mcp-fuzz call whose run record's fuzz field holds `fuzz`,
+    `source` the chain entry that vouches for it and `server` the signed
+    scope's mcp_servers entry the harness set on the call, as candidate_mcp
+    takes them. A rug pull rests on a failed stability check of the tool
+    definitions, or on two tools lists of the output whose hashes differ: it
+    holds the hash of every whole tools list in the order served, so the first
+    is the hash at first contact. An audience the server does not check rests
+    on a failed audience_enforced check beside a garbage_token_refused check
+    that passed; a server that took the garbage token took any token, so that
+    says nothing of the audience, and gives none. An internal authorization
+    server rests on a metadata entry of a host class in MCP_FUZZ_INTERNAL, held
+    by its URL's hash and its class. A finding holds the failed checks' words
+    and their request and reply hashes, and nothing but hashes and closed
+    words: a value of any other kind or shape is passed over. `collect` builds
+    them through the mcp row's fuzz reading (`_mcp_fuzz_candidates`), where two
+    records of one server whose tools lists differ fold into one rug pull.
+    """
+    return _fuzz_candidates(engagement, call, fuzz, source, server, False)
+
+
+def _fuzz_hashes(values: Any) -> list[str]:
+    """The SHA-256 hashes among `values`, each once, in the order given, up to MCP_HASHES_MAX; nothing else of them."""
+    out: list[str] = []
+    for v in values:
+        if isinstance(v, str) and records.SHA256.fullmatch(v) and v not in out and len(out) < MCP_HASHES_MAX:
+            out.append(v)
+    return out
+
+
+def _fuzz_candidates(engagement: str, call: dict[str, Any], fuzz: Any, source: dict[str, Any], server: dict[str, Any],
+                     first_contact: bool) -> list[dict[str, Any]]:
+    """The candidates candidates_mcp_fuzz gives; with `first_contact`, a rug pull too on one whole tools list alone, for
+    collect to fold a later record's into (_mcp_fold), and to leave out when no later one differs (_mcp_fuzz_stands)."""
+    if (call.get("lane"), call.get("tool")) != ("mcp", MCP_FUZZ_SOURCE):
+        raise FindingError(f"an mcp-fuzz finding comes from mcp-fuzz in the mcp lane, not {call.get('lane')}/{call.get('tool')}")
+    target = records.canonical_target(call["target"])
+    if records.canonical_target(server["target"]) != target or server["id"] != call.get("mcp_server"):
+        raise FindingError(f"the mcp_servers entry {server['id']!r} is not the one the harness set on this call")
+    held = [r for r in fuzz if isinstance(r, dict)] if isinstance(fuzz, list) else []
+    checks = {r["check"]: r for r in held if r.get("record") == "check" and r.get("check") in parse.MCP_FUZZ_CHECKS}
+
+    def state(word: str) -> Any:
+        return (checks.get(word) or {}).get("state")
+
+    place = {"scheme": server["scheme"], "host": target, "port": server["port"], "path": server["path"]}
+
+    def made(kind: str, definitions: tuple[str, ...] = (), servers: tuple[str, ...] = (), classes: tuple[str, ...] = ()) -> dict[str, Any]:
+        words = [w for w in MCP_FUZZ_TYPE_CHECKS[kind] if state(w) == "fail"]
+        return {
+            "schema": SCHEMA_ID,
+            "lane": "mcp",
+            "id": mcp_fuzz_finding_id(engagement, target, server, kind),
+            "engagement": engagement,
+            "status": "candidate",
+            "title": mcp_fuzz_title(kind),
+            "target": target,
+            "location": {"url": _url(place), **place, "path_truncated": False, "method": "POST", "param": None},
+            "standards": {"type": kind, "definitions_sha256s": list(definitions),
+                          "request_sha256s": _fuzz_hashes(checks[w].get("request_sha256") for w in words),
+                          "response_sha256s": _fuzz_hashes(checks[w].get("response_sha256") for w in words),
+                          "auth_server_sha256s": list(servers), "host_classes": list(classes)},
+            "severity": {"scale": "checks", "checks": words},
+            "evidence_excerpt": None,
+            "attack": None,
+            "basis": "observed",
+            "found_by": {"lane": "mcp", "tool": MCP_FUZZ_SOURCE, "profile": call.get("profile"), "parser": MCP_FUZZ_PARSER},
+            "sources": [source],
+            "reproduce": {},
+            "verification": None,
+        }
+
+    out: list[dict[str, Any]] = []
+    # Only a whole tools list counts: one the client cut, or one that names a next page, hashes part of the definitions.
+    lists = _fuzz_hashes(r.get("definitions_sha256") for r in held if r.get("record") == "definitions" and r.get("list") == "tools"
+                         and r.get("status") == "ok" and r.get("cut") is False and r.get("more") is False)
+    if any(state(w) == "fail" for w in MCP_FUZZ_TYPE_CHECKS["mcp.rug_pull"]) or len(lists) > 1 or (first_contact and lists):
+        out.append(made("mcp.rug_pull", definitions=tuple(lists)))
+    if state("audience_enforced") == "fail" and state("garbage_token_refused") == "pass":
+        out.append(made("mcp.token_audience_not_validated"))
+    # The metadata documents' own host class is the server's, so only the authorization servers they list count.
+    entries = [e for r in held if r.get("record") == "metadata" and isinstance(r.get("auth_servers"), list) for e in r["auth_servers"]
+               if isinstance(e, dict) and e.get("host_class") in MCP_FUZZ_INTERNAL and isinstance(e.get("url_sha256"), str)
+               and records.SHA256.fullmatch(e["url_sha256"])]
+    if entries:
+        classes = tuple(c for c in MCP_FUZZ_INTERNAL if any(e["host_class"] == c for e in entries))
+        out.append(made("mcp.auth_metadata_internal_server", servers=tuple(_fuzz_hashes(e["url_sha256"] for e in entries)), classes=classes))
+    return out
 
 
 def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
@@ -1064,6 +1259,67 @@ def _mcp_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
     return candidates_mcp(engagement, call, inventory, source, server)
 
 
+def mcp_fuzz_unread(body: dict[str, Any]) -> str | None:
+    """The MCP_UNREAD key for why the mcp row builds nothing from this vouched mcp-fuzz record, or None when it reads it:
+    "origin" when its record does not say which server it read (_mcp_origin), or when the output's one server record
+    names another scheme, port or path than that origin, or another address than the call's resolved address, and
+    "server_count" when the output does not hold exactly one server record."""
+    try:
+        origin = _mcp_origin(body, "")
+    except FindingError:
+        return "origin"
+    fuzz = body.get("fuzz")
+    servers = [r for r in fuzz if isinstance(r, dict) and r.get("record") == "server"] if isinstance(fuzz, list) else []
+    if len(servers) != 1:
+        return "server_count"
+    server, resolved = servers[0], (body.get("call") or {}).get("resolved_address")
+    if not isinstance(server.get("address"), str) or not isinstance(resolved, str) or type(server.get("port")) is not int:
+        return "origin"
+    try:
+        same_host = ipaddress.ip_address(server["address"]) == ipaddress.ip_address(resolved)
+    except ValueError:
+        return "origin"
+    place = (server.get("scheme"), server.get("port"), server.get("path"))
+    return None if same_host and place == (origin["scheme"], origin["port"], origin["path"]) else "origin"
+
+
+def _mcp_fuzz_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                         fuzz: Any) -> list[dict[str, Any]]:
+    """The mcp row's candidates from one vouched mcp-fuzz record's output (the row's fuzz reading), each naming the
+    record's chain entry as its one source, on the server its origin names, as _mcp_candidates builds an inventory's.
+    A record mcp_fuzz_unread names gives none and stops no listing. A tools list hash alone gives a rug pull too, the
+    first contact a later record's differing hash folds into; _mcp_fuzz_stands leaves it out until one does."""
+    if mcp_fuzz_unread(body) is not None:
+        return []
+    name = data["record"]
+    call = body["call"]
+    origin = _mcp_origin(body, name)
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": call.get("resolved_address"),
+    }
+    server = {"id": origin["server"], "target": call["target"], "scheme": origin["scheme"], "port": origin["port"], "path": origin["path"]}
+    return _fuzz_candidates(engagement, call, fuzz, source, server, True)
+
+
+def _mcp_fuzz_stands(f: dict[str, Any]) -> bool:
+    """Whether a finding the mcp row holds once every record is folded stands: any but a rug pull resting on one tools
+    list hash and no failed check, which is first contact alone and waits for a later record."""
+    std, sev = f.get("standards") or {}, f.get("severity") or {}
+    return std.get("type") != "mcp.rug_pull" or bool(sev.get("checks")) or len(std.get("definitions_sha256s") or []) > 1
+
+
+# The record fields a row reads beside its own (Lane.field), by row name: the mcp row reads Knight's own MCP client's
+# output too, whose findings are the mcp lane's, folded and printed through the mcp row.
+EXTRA_READINGS: dict[str, tuple[Reading, ...]] = {
+    "mcp": (Reading(field="fuzz", parsers={MCP_FUZZ_SOURCE: MCP_FUZZ_PARSER}, build=_mcp_fuzz_candidates, stands=_mcp_fuzz_stands),),
+}
+
+
 # The most description hashes an mcp finding holds: the finding schema's maxItems for standards.description_sha256s.
 MCP_HASHES_MAX = 256
 # What knight findings and the report say of a finding at that cap, in Knight's words: the fold keeps no further hash.
@@ -1091,7 +1347,11 @@ def _mcp_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
     """The mcp row's fold: a later inventory's finding on the same server and tool adds its source, its signals (the
     union, in parse.SIGNALS order, duplicate_name among them when the later inventory served the name twice) and each
     description hash not yet held, appended in the order seen, up to MCP_HASHES_MAX. So a later inventory's duplicate or
-    new description reaches the finding the first one made, and no later inventory takes a signal or hash away."""
+    new description reaches the finding the first one made, and no later inventory takes a signal or hash away.
+    A finding of a fuzz type folds by _mcp_fuzz_fold."""
+    if held["standards"].get("type") in MCP_FUZZ_TYPES:
+        _mcp_fuzz_fold(held, later)
+        return
     _add_source(held, later)
     union = {*held["severity"]["signals"], *later["severity"]["signals"]}
     held["severity"]["signals"] = [s for s in parse.SIGNALS if s in union]
@@ -1101,8 +1361,23 @@ def _mcp_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
             hashes.append(h)
 
 
+def _mcp_fuzz_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """A later mcp-fuzz record's finding of the same type on the same server adds its source, its checks (the union, in
+    the order of its type's checks) and each hash not yet held, appended in the order seen, up to MCP_HASHES_MAX. So
+    the first record's tools list hash leads a rug pull's, as first contact, and a later differing one follows it."""
+    _add_source(held, later)
+    union = {*held["severity"]["checks"], *later["severity"]["checks"]}
+    held["severity"]["checks"] = [w for w in MCP_FUZZ_TYPE_CHECKS[held["standards"]["type"]] if w in union]
+    for key in (*MCP_FUZZ_HASHES, "host_classes"):
+        values = held["standards"][key]
+        for v in later["standards"][key]:
+            if v not in values and len(values) < MCP_HASHES_MAX:
+                values.append(v)
+    held["standards"]["host_classes"] = [c for c in MCP_FUZZ_INTERNAL if c in held["standards"]["host_classes"]]
+
+
 def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
-                    alerts: Any) -> list[dict[str, Any]]:
+                    alerts: Any) -> list[dict[str, Any]] | None:
     """The web lane's candidates from one vouched record's alerts, one per alert, in the record's order; each names the
     record's chain entry as its one source, the same mapping for every candidate of the record."""
     name = data["record"]
@@ -1113,7 +1388,12 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
     if not alerts:
         return []
     # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01).
-    alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
+    # The scrub is a fixed point and refuses a secret flood at the write, so a record written before it became so can
+    # trip the cap only here; report that one record not judged (None) rather than failing the whole engagement's read.
+    try:
+        alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
+    except loot.TooManySecrets:
+        return None
     evidence = reader.evidence_digest(body, name)
     scheme, port = _origin(body, name)
     target = records.canonical_target(call["target"])
@@ -1142,17 +1422,43 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
     return out
 
 
-def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> list[dict[str, Any]]:
+def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
+            capped: list[str] | None = None) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
     count, for records and verdicts alike, so a finding reads as it stood at
     that entry. `reader` reads the records, the engagement's own reader by default.
     With `reopen` False a verifier's drop stays final when a later scan reports
-    the finding again; the entries each finding names do not change.
+    the finding again; the entries each finding names do not change. When a list
+    is given for `capped`, it is extended, in chain order and once each, with the
+    records this read left not judged: any reading whose build returns None at
+    read, as a web record does when its secrets pass the cap on the scrub
+    (`loot.TooManySecrets`). The write scrub is a fixed
+    point and refuses such a flood, so only a record written before it became so
+    reaches here, and it is listed rather than failing the whole read.
     """
-    found, _life = _read(engagement, upto, reader, reopen)
+    found, _life, cap = _read(engagement, upto, reader, reopen)
+    if capped is not None:
+        capped.extend(cap)
     return [found[k] for k in sorted(found)]
+
+
+def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> list[dict[str, Any]]:
+    """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
+    returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
+    readers (report, the results file, ci, metrics, verify) use this, so a
+    capped record never silently drops from an attested artifact; `knight findings` uses `collect` with a `capped` list
+    and lists the record instead, so the one interactive listing still shows the findings it can and names what it cannot.
+    """
+    capped: list[str] = []
+    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped)
+    if capped:
+        raise FindingError(
+            f"the scan is incomplete: {len(capped)} record(s) not judged at read; "
+            f"run knight findings to see which record"
+        )
+    return found
 
 
 # The word unjudged gives a server error whose category is none of parse.SCAN_ERRORS, which the parser never keeps.
@@ -1197,13 +1503,16 @@ def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[s
     on. A finding nothing named has an empty list. `upto` stops the read at
     that entry, as `collect` does.
     """
-    _found, life = _read(engagement, upto)
+    _found, life, _capped = _read(engagement, upto)
     return {k: life[k] for k in sorted(life)}
 
 
-def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """The findings by id, each moved by the verdicts that hold, and the entries that named each, from one read of the chain."""
+def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+    """The findings by id, each moved by the verdicts that hold, the entries that named each, and the records left not
+    judged (any reading whose build returns None at read, as a web record does when its secrets pass the cap on the
+    scrub), from one read of the chain."""
     found: dict[str, dict[str, Any]] = {}
+    capped: list[str] = []
     # The finished replay calls the chain vouches for, by the row whose replay call each is and then by sequence number,
     # each with its entry data and record, so a row judges a verdict again only on its own lane's replays.
     replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]] = {name: {} for name in LANES}
@@ -1217,19 +1526,35 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
             for row in LANES.values():
                 if called == row.replay_call:
                     replays[row.name][entry["seq"]] = (data, body)
-            # Each lane's results field gives that lane's candidates, built by its row.
-            for row in LANES.values():
-                results = body.get(row.field)
+            # Each lane's results field gives that lane's candidates, built by its row, and so does each further field
+            # the row reads (EXTRA_READINGS), each with its own parsers and build.
+            for row, field, parsers, build in _readings():
+                results = body.get(field)
                 if results is None:
                     continue
                 # A record's results are built by the row of its call's lane, and only that row.
                 lane = (body.get("call") or {}).get("lane")
                 if lane_row(lane, f"record {data.get('record')}") is not row:
-                    raise FindingError(f"record {data.get('record')} is of lane {lane_text(lane)} and holds {row.field}, which only lane {row.name!r} reports")
-                # Only a tool the row names a parser for reports the lane's results.
-                if (body.get("call") or {}).get("tool") not in row.parsers:
-                    raise FindingError(f"record {data.get('record')} holds {row.field} from a tool that reports none")
-                for f in row.build(engagement, reader, entry, data, body, results):
+                    raise FindingError(f"record {data.get('record')} is of lane {lane_text(lane)} and holds {field}, which only lane {row.name!r} reports")
+                # Only a tool the reading names a parser for reports its results.
+                if (body.get("call") or {}).get("tool") not in parsers:
+                    raise FindingError(f"record {data.get('record')} holds {field} from a tool that reports none")
+                built = build(engagement, reader, entry, data, body, results)
+                # The scrub a build runs at read can pass the secret cap (loot.TooManySecrets) on a record written before
+                # the scrub became a fixed point; build returns None for it, and it is listed not judged, not raised, so
+                # the one record never fails the whole engagement's read.
+                if built is None:
+                    # This reading's build returned None, so the record is listed not judged; today only the web
+                    # build does that, when its secrets pass the cap on the scrub at read. Its findings cannot be
+                    # recomputed once the scrub refused, and the id a verdict names
+                    # is the scrubbed alert's (`_web_candidates` scrubs, then `candidate` hashes path and param), not the
+                    # raw alert's, so matching a stored id against the raw one would miss a secret-bearing path or param.
+                    # Match on absence instead: with any record capped, a verdict or rejection that names a
+                    # finding no judged record reports is not judged below, never a chain error. Safe, because the signed
+                    # and scored readers refuse an incomplete scan through collect_complete.
+                    capped.append(str(data.get("record")))
+                    continue
+                for f in built:
                     held = found.get(f["id"])
                     if held is not None:
                         # An id names one finding of one lane, so another lane's finding is refused, never merged in.
@@ -1240,8 +1565,13 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                         row.fold(held, f)
                         continue
                     found[f["id"]] = f
+        # A further reading's candidate that does not stand once every record is folded in is no finding yet.
+        for name, readings in EXTRA_READINGS.items():
+            for reading in readings:
+                for fid in [fid for fid, f in found.items() if f.get("lane") == name and not reading.stands(f)]:
+                    del found[fid]
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
-        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen)
+        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen, bool(capped))
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -1249,7 +1579,13 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         wrong = problems(f)
         if wrong:
             raise FindingError(f"finding {f['id']} breaks the schema: {wrong[0]}")
-    return found, life
+    return found, life, capped
+
+
+def _readings() -> list[tuple[Lane, str, Mapping[str, str], Callable[..., list[dict[str, Any]] | None]]]:
+    """Every record field the lane table reads, in table order, each row's own field before its EXTRA_READINGS."""
+    return [(row, reading.field, reading.parsers, reading.build) for row in LANES.values()
+            for reading in (row, *EXTRA_READINGS.get(row.name, ()))]
 
 
 def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -1263,7 +1599,7 @@ def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any
 
 
 def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]],
-              entries: list[dict[str, Any]], reopen: bool) -> dict[str, list[dict[str, Any]]]:
+              entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
     A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
     False no scan reopens a drop."""
@@ -1296,6 +1632,12 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if kind == REJECTED:
             f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
             if f is None:
+                # With a record capped at read, a rejection naming a finding no judged record reports is not judged, not
+                # a chain error: the capped record's findings could not be computed, and its scrubbed id cannot be
+                # matched, so an unknown finding is left not judged while the scan is incomplete. collect_complete refuses
+                # the incomplete scan for every signed or scored reader, so this hides nothing from them.
+                if incomplete:
+                    continue
                 raise FindingError(f"audit entry {entry['seq']} is a {kind} entry for {data.get('finding')!r}, which no record the audit chain vouches for reported")
             life[f["id"]].append(entry)
             ver = _rejection(f, entry)
@@ -1310,6 +1652,11 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         fid = data.get("finding")
         f = found.get(fid) if isinstance(fid, str) else None
         if f is None:
+            # With a record capped at read, a verdict naming a finding no judged record reports is not judged, not a
+            # chain error: the capped record's scrubbed id cannot be matched, so an unknown finding is left not
+            # judged while the scan is incomplete (collect_complete refuses it for every signed or scored reader).
+            if incomplete:
+                continue
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
@@ -2023,6 +2370,9 @@ def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str
     source the finding had before the second inventory."""
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if (f.get("found_by") or {}).get("tool") == MCP_FUZZ_SOURCE:
+        # knight verify replays no fuzz candidate (_mcp_replayable), so a verdict on one was never its own.
+        raise FindingError(f"{where} names a finding mcp-fuzz made, and no second inventory judges one")
     if data.get("by") != VERIFIER:
         raise FindingError(f"{where} was not written by knight verify")
     if data.get("result") != VERDICTS[kind]:
@@ -2074,7 +2424,10 @@ def _mcp_words(words: Any, closed: tuple[str, ...]) -> list[str]:
 def _mcp_listing(f: dict[str, Any]) -> list[str]:
     """The lines `knight findings` prints for one mcp finding: its id, status and title, the server's url, the tool's name
     or its name's hash, the signal words of the closed set, the description hashes, and the verdict or rejection that
-    moved it with the closed change words. No word of a description is in a finding, and none is printed."""
+    moved it with the closed change words. No word of a description is in a finding, and none is printed. A finding of a
+    fuzz type prints by _mcp_fuzz_listing."""
+    if f["standards"].get("type") in MCP_FUZZ_TYPES:
+        return _mcp_fuzz_listing(f)
     t = terminal
     loc, std, sev = f["location"], f["standards"], f["severity"]
     tool = f"tool {t(str(std['tool']))}" if std.get("tool") is not None else f"tool name sha256 {t(str(std.get('tool_name_sha256')))}"
@@ -2092,6 +2445,29 @@ def _mcp_listing(f: dict[str, Any]) -> list[str]:
         if "chain_seq" in rep:
             said += f", second inventory entry {rep['chain_seq']}" + "".join(f"; {w}" for w in [*_mcp_words(rep.get("changed"), MCP_CHANGES), *mcp_dropped_words(rep)])
         lines.append(said)
+    return lines
+
+
+def _mcp_fuzz_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one mcp finding of a fuzz type: its id, status and title, the server's url,
+    the type and the failed check words of the closed set, each hash list that holds a hash, the internal host classes,
+    and the tester's rejection when one moved it. A fuzz finding holds no text a server wrote, and none is printed."""
+    t = terminal
+    loc, std, sev = f["location"], f["standards"], f["severity"]
+    checks = ", ".join(_mcp_words(sev.get("checks"), parse.MCP_FUZZ_CHECKS)) or "none"
+    seen = len(f["sources"])
+    lines = [f"{f['id']}  {f['status']:<9} {'mcp':<28} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  type {t(str(std['type']))}  checks {checks}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    for key, words in MCP_FUZZ_HASHES.items():
+        hashes = [h for h in std.get(key) or [] if isinstance(h, str)]
+        if hashes:
+            lines.append(f"{'':<28}{words} {t(', '.join(hashes))}")
+    classes = _mcp_words(std.get("host_classes"), MCP_FUZZ_INTERNAL)
+    if classes:
+        lines.append(f"{'':<28}host classes {', '.join(classes)}")
+    ver = f["verification"]
+    if ver is not None:
+        lines.append(f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}")
     return lines
 
 
@@ -2207,14 +2583,16 @@ LANES: dict[str, Lane] = {
 
 def check_lanes(table: Mapping[str, Lane]) -> None:
     """The lane table's own rules, checked when this module loads: each row's name is its key, and no two rows read one
-    record field, since a record's field names the one row that builds it."""
+    record field, since a record's field names the one row that builds it. A row's further readings (EXTRA_READINGS)
+    count as its own fields."""
     fields: dict[str, str] = {}
     for key, row in table.items():
         if row.name != key:
             raise FindingError(f"the lane table's row {lane_text(key)} is named {lane_text(row.name)}")
-        if row.field in fields:
-            raise FindingError(f"the lane table's rows {lane_text(fields[row.field])} and {lane_text(key)} both read record field {row.field!r}")
-        fields[row.field] = key
+        for field in (row.field, *(reading.field for reading in EXTRA_READINGS.get(key, ()))):
+            if field in fields:
+                raise FindingError(f"the lane table's rows {lane_text(fields[field])} and {lane_text(key)} both read record field {field!r}")
+            fields[field] = key
 
 
 check_lanes(LANES)

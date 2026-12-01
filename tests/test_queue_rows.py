@@ -2,7 +2,8 @@
 through tests/queue_rows.py `document`, so a test never holds a document in a form Knight does not write, and the
 form changes in one place.
 
-The check reads every Python file under tests/ and finds each `Row(...)`, and each `replace(...)` that sets
+The check reads every Python file under tests/ and finds each queue row it builds (a bare `Row` or `queuestore.Row`,
+not another module's row named Row, such as the token table's `toolkey.Row`), and each `replace(...)` that sets
 `payload`. A payload must be None or `queue_rows.document(...)` itself, written in the call. A `Row` whose fields come
 by position or from a mapping is flagged too, since the check cannot see its payload, and so is a `replace` given any
 `**` mapping. Rows handed straight to the scheduler keep their plaintext, since the pump hands the scheduler plaintext
@@ -80,9 +81,18 @@ def _helper(value: ast.expr) -> bool:
             and isinstance(value.func.value, ast.Name) and value.func.value.id == "queue_rows")
 
 
+def _queue_row(func: ast.expr) -> bool:
+    """A call of the queue row: a bare `Row` (imported from queuestore) or `queuestore.Row`. A `Row` of another
+    module, such as the token table's `toolkey.Row`, is not a queue row and is not matched."""
+    if isinstance(func, ast.Name):
+        return func.id == "Row"
+    return (isinstance(func, ast.Attribute) and func.attr == "Row"
+            and isinstance(func.value, ast.Name) and func.value.id == "queuestore")
+
+
 def _by_hand(call: ast.Call) -> bool:
     payload = [k.value for k in call.keywords if k.arg == "payload"]
-    if _name(call.func) == "Row":
+    if _queue_row(call.func):
         return len(payload) != 1 or not _helper(payload[0])
     if _name(call.func) == "replace":
         # A `**` mapping may set the payload where the check cannot see it.
@@ -156,3 +166,17 @@ def test_the_check_flags_a_document_built_by_hand() -> None:
         """)
     assert hand_built(source) == [3, 4, 7, 8, 10, 11, 13]
     assert hand_built(source, frozenset({"test_scheduler"})) == [3, 4, 7, 8, 10, 11]
+
+
+def test_the_check_matches_a_queue_row_in_either_spelling_and_not_another_rows_named_row() -> None:
+    # The check is about the queue row alone. A hand-built queuestore.Row and a hand-built bare Row (imported from
+    # queuestore) are both flagged; a Row of another module, such as the token table's toolkey.Row, is not a queue row
+    # and is passed over.
+    source = textwrap.dedent("""\
+        from knight.queuestore import Row
+        from knight import queuestore, toolkey
+        a = queuestore.Row(call_id="0", payload=b"{}")
+        b = Row(call_id="0", payload=b"{}")
+        c = toolkey.Row("mcp", "mcp-fuzz", "audience")
+        """)
+    assert hand_built(source) == [3, 4]

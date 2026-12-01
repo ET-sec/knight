@@ -57,7 +57,8 @@
 #         when it was made (GRANDFATHER_CEILING) and refuses any other.
 # capabilities_allowed: optional list of Linux capabilities the tool's
 #         profile files may add, empty when absent. Never NET_ADMIN, NET_RAW,
-#         SYS_ADMIN or ALL.
+#         SYS_ADMIN or ALL. A profile handed a key, or one that opts in to
+#         the egress proxy with a `proxy` map, adds none at all.
 # isolation_min: optional weakest isolation class the tool may run under,
 #         one of runc, gvisor or vm (weakest first); runc when absent. A
 #         profile names its class under `isolation` (runc when absent), and
@@ -376,6 +377,72 @@ catalog:
       staging_only:
         reason: a poisoned cache serves the poisoned response to real users
       notes: Hackmanit's Web Cache Vulnerability Scanner, for cache poisoning and cache deception. No profile or image exists yet
+    sqlmap:
+      lanes: [web]
+      class: exploit
+      status: proposed
+      origin: third_party
+      license: GPL-2.0-or-later
+      license_terms: https://github.com/sqlmapproject/sqlmap/blob/master/LICENSE
+      upstream: https://github.com/sqlmapproject/sqlmap
+      profiles:
+        detect-risk1: exploit
+        detect-risk2: exploit
+        detect-risk3: exploit
+        enum-fingerprint: exploit
+        enum-users: exploit
+        enum-passwords: exploit
+        enum-schema: exploit
+        dump: exploit
+        sql-query: exploit
+        file-read: exploit
+        file-write: exploit
+        os-cmd: exploit
+        os-pwn: exploit
+        priv-esc: exploit
+        registry: exploit
+        detect-nonsql: exploit
+        jwt-audit: exploit
+        direct: exploit
+        crawl: exploit
+        target-file: exploit
+        second-order: exploit
+      profile_never_auto:
+        detect-risk1: [data_change]
+        detect-risk2: [data_change]
+        detect-risk3: [data_change]
+        enum-fingerprint: [data_change]
+        enum-users: [data_change]
+        enum-passwords: [data_change]
+        enum-schema: [data_change]
+        dump: [data_change]
+        sql-query: [privilege_escalation, persistence, data_change]
+        file-read: [data_change]
+        file-write: [persistence, data_change]
+        os-cmd: [persistence, data_change]
+        os-pwn: [privilege_escalation, credential_use, persistence, data_change]
+        priv-esc: [privilege_escalation, data_change]
+        registry: [persistence, data_change]
+        detect-nonsql: [data_change]
+        jwt-audit: [credential_use, data_change]
+        direct: [credential_use, data_change]
+        crawl: [data_change]
+        target-file: [data_change]
+        second-order: [data_change]
+      planned_profiles: [enum-fingerprint, enum-users, enum-passwords, enum-schema, dump, sql-query, file-read, file-write, os-cmd, os-pwn, priv-esc, registry, detect-nonsql, jwt-audit, direct, crawl, target-file, second-order]
+      last_reviewed: 2026-11-17
+      notes: finds and exploits Structured Query Language (SQL) injection; the gate refuses it because its status is proposed, and no profile, image or pin exists yet. Every profile sends injection payloads, so each is classed exploit with data_change. The detect profiles are the three test depths of sqlmap's --risk option. The enumeration profiles (--fingerprint, --banner, --current-user, --current-db, --hostname, --is-dba, --audit, --links and --proof; --users, --privileges and --roles; --passwords; --dbs, --tables, --columns, --schema, --count, --comments, --statements, --procs, --common-tables and --common-columns; --all, --dump, --dump-all and --search; --sql-query, --sql-shell and --sql-file, which run any statement they are given, stacked queries included, so they also carry privilege_escalation and persistence, since a statement can grant a role or create a user, or add a trigger, procedure or job that stays), the takeover profiles (--file-read and --common-files; --file-write and --file-dest; --os-cmd, --os-shell, --udf-inject, --shared-lib and --cleanup; --os-pwn, --os-smbrelay and --os-bof; --priv-esc; --reg-read, --reg-add and --reg-del), the tests for injection other than SQL (--graphql, --ldap, --nosql, --xpath, --ssti, --xslt, --xxe, --hql, --sparql, --odata and --oob-server) and the JSON Web Token audit (--jwt, which replays forged copies of the token a request carries, so credential_use) are classed with their effects and planned. The modes that name targets are classed and planned as well, direct (-d, which connects to the database itself with the user and password its connection string holds, so credential_use), crawl (--crawl, --forms and --mine-params), target-file (-l, -m, -r and --openapi) and second-order (--second-url and --second-req), each naming targets of its own that a profile holds to the call's origin, and -u, the call's own URL, is every profile's. The flags no profile may set, for the forbidden_flags of the profile files to come, are -g, which searches Google for targets no scope approved, -c, which loads any option from a file, --dns-domain, which sends data out through a domain name server the run does not own, and --eval, --preprocess, --postprocess and --auth-refresh, which run code or a script. A profile may set --safe-url, --safe-req and --csrf-url, which send requests to a URL of their own, only to a URL on the call's origin. Parser sqlmap_json_v1 reads the scan data and options of sqlmap's application programming interface (API) server. sqlmap's license reads a program that runs sqlmap and parses its results as a derived work; counsel to confirm how that applies to Knight before any profile ships; its authors sell alternative licenses
+    ffuf:
+      lanes: [web]
+      class: exploit
+      status: proposed
+      origin: third_party
+      license: MIT
+      upstream: https://github.com/ffuf/ffuf
+      profiles:
+        dir: exploit
+      last_reviewed: 2026-11-17
+      notes: content discovery by guessing paths on one origin; the gate refuses it because its status is proposed, and no profile, image or pin exists yet. The dir profile is classed exploit, so every call needs a signed approval. Parser ffuf_json_v1 reads the file ffuf writes with -of json
     bloodhound:
       lanes: [identity]
       class: analyze
@@ -387,20 +454,38 @@ catalog:
     mcp-fuzz:
       lanes: [mcp]
       class: scan
-      status: proposed
+      status: current
       origin: in_house
+      code: mcpfuzz/
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
+      profiles:
+        definitions: scan
+        authorization: scan
+        protocol: scan
+        audience: scan
+      profile_never_auto:
+        audience: [credential_use]
+      single_port: [definitions, authorization, protocol, audience]
       last_reviewed: 2026-10-13
+      notes: Knight's own list-only MCP client in mcpfuzz/, which never sends tools/call, declares no client capability and prints hashes, counts and closed words only. The audience profile presents a token the tester owns, made for another in-scope server, so it carries credential_use and needs a signed approval unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it for jwt_tool's live and nuclei's default-logins profiles; its token comes once on standard input from the sealed slot knight mcp key add fills, spent by the call
     mcp-call:
       lanes: [mcp]
       class: exploit
-      status: proposed
+      status: current
       origin: in_house
+      code: mcp-call/
       never_auto: [data_change]
+      profile_never_auto:
+        call_token: [credential_use]
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
+      profiles:
+        call: exploit
+        call_token: exploit
+      single_port: [call, call_token]
       last_reviewed: 2026-10-13
+      notes: Knight's own MCP client in mcp-call/, which lists the tools, checks that list_invoices is listed once, says it only reads and takes the typed page and page size, then sends one tools/call of it and prints counts, codes, closed words and hashes only. Every call needs a signed approval for that exact call (exploit class, never-auto data_change) unless the signed scope allows data_change and off_plan by name, for a standing entry or at autonomy level autonomous, which binds no argument hash; the advisor never proposes it. The call_token profile makes the same call presenting a token the tester owns, as a bearer token on every request; its token comes once on standard input from the sealed slot knight mcp key add fills, spent by the call, and its declared audience is the operator's word, never sent. Presenting that token makes it credential_use (profile_never_auto), as the mcp-fuzz audience profile is, so it needs a signed approval unless the signed scope names credential_use under autonomy.allow_never_auto
     invoke-atomic:
       lanes: [emulate]
       class: exploit

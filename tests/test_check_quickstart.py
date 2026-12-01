@@ -921,6 +921,16 @@ def test_the_lab_job_runs_the_guide_script_before_it_takes_the_lab_down():
     assert "grep -qx done " in run, "the step does not check that the scan printed done"
     assert "^chain intact: [1-9][0-9]* entries$" in run, "the step does not check knight audit verify's line"
     assert "seconds" in run
+    # The step gates on the guide script's own exit status, so a failure after the done and chain greps (a failing
+    # `knight lab down`, say) still fails the job: `code=0`, the script run piped to the log capturing its status with
+    # `|| code=$?`, and `test "$code" -eq 0`. The two greps are pinned whole too, each with its log operand and its
+    # `exit 1` branch, so dropping the gate or a grep's failure branch is caught.
+    lines = run.splitlines()
+    assert "code=0" in lines
+    assert 'bash -euo pipefail "$work/quickstart.sh" 2>&1 | tee "$work/quickstart.log" || code=$?' in lines
+    assert 'test "$code" -eq 0' in lines
+    assert 'grep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }' in lines
+    assert 'grep -Eq \'^chain intact: [1-9][0-9]* entries$\' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }' in lines
 
 
 CHECK_IN_LAB = "PYTHONPATH=src python scripts/check_quickstart.py"

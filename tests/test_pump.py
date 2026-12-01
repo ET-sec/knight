@@ -556,6 +556,23 @@ def test_the_hold_asked_under_the_chain_lock_never_waits_for_the_schedulers_lock
     assert by_id(stored())[call_id].lease_count == 2
 
 
+def test_a_call_that_ended_unknown_settles_failed_and_completes_no_submission(monkeypatch, signed):
+    # OOM-FC Q2(b), the pump: a call whose memory verdict was unknown ends with an infra_transient Result; the pump
+    # settles its row failed (on_result reads the result's status), never done, so no submission is completed by it. It
+    # is not a refusal, so no run credential counts it, and nothing gives it a retry budget of its own (Q2 a).
+    def execute(c: dict[str, Any], *args: Any, **kwargs: Any) -> run.Result:
+        return run.Result("failed", dict(c), reasons=[run.MEM_NO_DOCKER], failure_class=failure.INFRA_TRANSIENT)
+
+    monkeypatch.setattr(run, "execute", execute)
+    with kf.running() as daemon:  # noqa: F841
+        (call_id,) = submitted(signed, [call("a.lab.test")], workers=1)["admitted"]
+        wait_for(lambda: by_id(stored())[call_id].state == "failed", what="the call settled failed")
+    rows = by_id(stored())
+    assert rows[call_id].state == "failed"
+    # No row of the submission is done: the unknown call completed nothing.
+    assert all(row.state != "done" for row in rows.values())
+
+
 def test_the_window_from_a_calls_last_ask_to_its_tool_start_is_measured(monkeypatch, signed, record_property):
     """The window LIMITATIONS.md names in Known gaps: once a call's lane has asked the hold for the last time, under
     the engagement's chain lock once the commit's check has passed (run.execute) or as its start is appended

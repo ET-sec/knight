@@ -197,6 +197,65 @@ def test_entries_reads_only_a_chain_that_verifies(chain):
         audit.entries("lab-001")
 
 
+def test_append_writes_a_lead_entry_and_its_entry_in_one_all_or_none_write(chain, monkeypatch):
+    # A call's start writes its token's removed entry just
+    # ahead of the start, in one write under one lock (audit.append `lead`), so the two land together or neither does and
+    # the chain never holds a removed entry whose start was never written. Nothing exercised `lead`: a mutant that wrote
+    # the lead and the entry in two _write_entry calls, breaking all-or-none, survived. This pins the one write.
+    lead = [("tool_key", {"op": "removed", "source": "mcp-fuzz--reports", "key_id": "0123456789abcdef"})]
+    writes: list[bytes] = []
+    ran_after: list[int] = []
+    real_write = audit._write_entry
+
+    def spy(fd, line, length, folder):
+        writes.append(line)
+        return real_write(fd, line, length, folder)
+
+    monkeypatch.setattr(audit, "_write_entry", spy)
+    entry = audit.append("lab-001", "call", {"n": 4}, lead=lead, after=lambda: ran_after.append(1))
+    # One write holds both entries, so no torn second write can leave the lead without its start; `after` ran once.
+    assert len(writes) == 1
+    assert b'"op": "removed"' in writes[0] and b'"n": 4' in writes[0]
+    assert ran_after == [1]
+    # Both are on the chain, the lead just ahead of its entry, and the chain verifies the two together.
+    tail = [json.loads(line) for line in chain.read_text().splitlines()[-2:]]
+    assert tail[0]["kind"] == "tool_key" and tail[1] == entry and tail[1]["seq"] == tail[0]["seq"] + 1
+    assert audit.verify(chain) == 6
+
+    # A write that fails writes neither entry and runs no `after`: the chain is as it was before the append.
+    def full(fd, line, length, folder):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(audit, "_write_entry", full)
+    stored = chain.read_bytes()
+    ran_after.clear()
+    with pytest.raises(OSError) as raised:
+        audit.append("lab-001", "call", {"n": 5}, lead=lead, after=lambda: ran_after.append(1))
+    assert raised.value.errno == errno.ENOSPC
+    assert chain.read_bytes() == stored and ran_after == []
+    assert audit.verify(chain) == 6
+
+
+def test_append_passes_a_raise_from_after_through_with_the_entries_written_and_the_lock_free(chain):
+    # audit.append's contract says what `after` raises "passes through with the entries written".
+    # run.py's own `after` absorbs only ToolKeyError/RecordError and _execute catches only AuditError, so any other
+    # exception from `after`, once the start entry is written, escapes with the entry on the chain. Nothing pinned that,
+    # nor that the lock is freed so the next append still runs. A plain re-read would not catch an `after` run before the
+    # fsync inside _write_entry; raising from `after` and asserting the entry is already on a verifying chain does.
+    before = audit.verify(chain)
+
+    def boom() -> None:
+        raise RuntimeError("the stand-in after step broke")
+
+    with pytest.raises(RuntimeError, match="the stand-in after step broke"):
+        audit.append("lab-001", "call", {"n": 4}, after=boom)
+    # The entry is written and the chain verifies: `after` ran after the flushed write, not before it.
+    assert audit.verify(chain) == before + 1
+    assert audit.read("lab-001")[-1]["data"] == {"n": 4}
+    # The lock was released, so a later append still runs on top.
+    nxt = audit.append("lab-001", "call", {"n": 5})
+    assert nxt["data"] == {"n": 5} and audit.verify(chain) == before + 2
+
 
 def in_thread(fn, wait: float = 5.0) -> tuple[bool, object, float]:
     """Run fn on a daemon thread for at most `wait` seconds: whether it ended, what it returned or raised, and how long it took."""
@@ -944,7 +1003,7 @@ def test_an_unreachable_daemon_holding_no_recorded_work_leaves_the_halt_complete
     rows = {r["host"]: r for r in halt["data"].get("daemons", [])}
     assert halt["kind"] == "halt" and box.state == "killed"
     assert rows.get(DESKTOP, {}).get("reached") is False and rows[DESKTOP]["error"] == f"the Docker daemon desktop-linux at {DESKTOP} did not answer: {down(DESKTOP)}"
-    assert rows[RE] == {"name": "knight-re", "host": RE, "reached": True, "id": "re-1", "guards_dropped": [], "killed": [box.id], "error": None}
+    assert rows[RE] == {"name": "knight-re", "host": RE, "reached": True, "id": "re-1", "guards_dropped": [], "killed": [box.id], "swept": [], "error": None}
 
 
 def test_a_daemon_whose_id_changed_makes_the_halt_incomplete(home, real_stop_containers, monkeypatch):
@@ -2808,6 +2867,8 @@ ALLOWED_BUILDER_CALLERS: dict[tuple[str, str, str, str], tuple[int, str]] = {
                                                         "halt_there is its first value"),
     ("close.py", "_mark", "closed_path", "path"): (1, "the writer: makes the marker by rename (replace_private)"),
     ("audit.py", "halt", "halt_path", "path"): (1, "the writer: makes the halt file by rename (replace_private)"),
+    ("audit.py", "_halt_file_seen", "halt_path", "path"): (1, "the halt's stopped pass, before it takes a dead call's lease: the path the halt wrote (strict=False, as "
+                                                               "the writer), looked at by lstat through _there and never followed; any doubt reads as not there"),
     ("close.py", "_not_halted", "halt_path", "path"): (1, "close's precondition: an ordinary halt file by lstat, never followed"),
     ("audit.py", "_halt_bytes", "halt_path", "path"): (1, "resume's read of the halt file: O_NOFOLLOW, an ordinary file alone"),
     ("audit.py", "resume", "halt_path", "path"): (1, "removes the halt file once the resume entry is in the chain"),
@@ -3034,3 +3095,57 @@ def test_resume_refuses_a_halt_file_that_changed_while_it_was_signed(home, keys,
     assert changed == [True]
     assert all(e["kind"] != "resume" for e in audit.read("lab-001"))
     assert halt.read_bytes() == newer and audit.halted("lab-001")
+
+
+# --- append's after step runs once its write is on disk, under the same lock ------
+# A token's file was removed inside the check of the write that names it removed, so a failure between the check and
+# the write left the file gone and the chain naming the token live. append now takes an `after` step, which runs under
+# the chain's write lock once the lead entries and the entry are written and flushed, and never when the check refuses
+# or the write fails. Each test failed before the step existed: append took no `after`.
+
+
+def test_append_runs_its_after_step_once_under_the_lock_with_its_entries_on_disk(chain):
+    seen: list[tuple[list[int], bool]] = []
+
+    def after():
+        on_disk = [json.loads(line)["seq"] for line in chain.read_text().splitlines()]
+        other = os.open(chain, os.O_RDWR)
+        try:
+            # Another writer's lock, asked without waiting, is refused while the step runs: the append still holds it.
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = False
+        except BlockingIOError:
+            held = True
+        finally:
+            os.close(other)
+        seen.append((on_disk, held))
+
+    lead: list[tuple[str, dict]] = []
+
+    def check(entries):
+        lead.append(("note", {"n": "lead"}))
+        return None
+
+    entry = audit.append("lab-001", "call", {"n": 4}, check=check, lead=lead, after=after)
+    assert entry["seq"] == 5 and seen == [([0, 1, 2, 3, 4, 5], True)]
+    assert audit.verify(chain) == 6
+
+
+def test_append_runs_no_after_step_when_its_check_refuses_or_its_write_fails(chain, monkeypatch):
+    ran: list[bool] = []
+    before = chain.read_bytes()
+    with pytest.raises(audit.AuditError, match="the stand-in check refused"):
+        audit.append("lab-001", "call", {"n": 4}, check=lambda entries: "the stand-in check refused", after=lambda: ran.append(True))
+    inode, real_write = chain.stat().st_ino, os.write
+
+    def full(fd, data):
+        if os.fstat(fd).st_ino != inode:
+            return real_write(fd, data)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "write", full)
+    with pytest.raises(OSError) as refused:
+        audit.append("lab-001", "call", {"n": 4}, check=lambda entries: None, after=lambda: ran.append(True))
+    monkeypatch.setattr(os, "write", real_write)
+    assert refused.value.errno == errno.ENOSPC
+    assert ran == [] and chain.read_bytes() == before

@@ -309,6 +309,15 @@ NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SETUID", "SETGID"}
 # argument slot and no image ENV may name a key (check_key_delivery).
 KEY_RULE = "a key reaches a tool only through its broker or once on its standard input (GA-297)"
 KEY_PLACES = frozenset({"env", "environment", "key_file"})
+# Decision 0043 item 11's stdin key frame is a fallback for a tool that does not speak HTTP. It is allowed on exactly
+# these two profiles of tools that do (the decision's note of 2026-11-23), and check_key_delivery refuses
+# credential_delivery on every other profile of a lane whose tools speak HTTP. The audience file ships since
+# M5-key-route K3 and the call_token file is the key route's call_token half. src/knight/toolkey.py PROFILES is the
+# same list, held equal by tests/test_profile.py.
+STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml")
+HTTP_LANES = ("ai", "mcp", "osint", "web")
+STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
+                  f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
 KEY_WORDS = frozenset({"KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS"})
 CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The isolation classes a catalog entry's isolation_min may name, weakest first (src/knight/profile.py ISOLATION_CLASSES).
@@ -831,7 +840,8 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
 
     No tracked profile and no catalog tool names env, environment or key_file as a key at any depth, in any case. No
     argument template of a profile holds a slot that names a key, such as {key} or {broker.api_token}, whole or inside
-    a word. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them) names a key, in either of its
+    a word. No profile of a lane whose tools speak HTTP (HTTP_LANES) names credential_delivery but the two of
+    STDIN_KEY_PROFILES, by the lane of its folder or the lane it declares. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them) names a key, in either of its
     forms, so no image config carries one.
     """
     tools = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]["tools"]
@@ -845,6 +855,9 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
             errors.append(f"catalog: {at} names {key} at {path}; {KEY_RULE}")
         if not isinstance(data, dict):
             continue
+        lanes = {f.parent.name, str(data.get("lane"))}
+        if "credential_delivery" in data and lanes & set(HTTP_LANES) and at not in STDIN_KEY_PROFILES:
+            errors.append(f"catalog: {at} {STDIN_KEY_RULE}")
         templates = dict(data.get("argv_by_profile") or {})
         if "resolve_argv" in data:
             templates["resolve_argv"] = data["resolve_argv"]
@@ -4794,6 +4807,22 @@ def check_opa_versions(errors: list[str], tree: facts.Tree | None = None) -> Non
                     errors.append(f"{name}: job {job_name} installs OPA {got} with setup-opa, and {OPA_MODULE} VERSION is {want}")
 
 
+def check_uv_version(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """Every requirements lock uv compiled has a recorded uv version (scripts/pins.py UV_VERSION), so two people regenerate the same file.
+
+    uv's resolver fixes the versions and hash lines a `uv pip compile` writes, so a hash lock is reproducible only
+    against the uv that wrote it. Every lock whose header names a uv command must have a recorded uv version. That
+    version is the uv_version fact, copied into docs/maintenance.md and the facts index, so check_facts holds those
+    copies equal to the record and two places can never record different uv versions (scripts/facts.py).
+    """
+    source = tree or facts.Tree(ROOT)
+    locks = pins.uv_locks(source)
+    if locks and not getattr(pins, "UV_VERSION", ""):
+        for rel, line, command in locks:
+            errors.append(f"{rel}:{line}: the lock header names a uv command but the repository records no uv version "
+                          f"(scripts/pins.py UV_VERSION): {command}")
+
+
 def check_container_logs(errors: list[str]) -> None:
     """Every container Knight starts keeps no Docker log, so tool output never lands under the daemon's data root (06-build-review).
 
@@ -6345,6 +6374,7 @@ def run(args: argparse.Namespace) -> int:
     check_docker_calls(errors)
     check_opa_calls(errors)
     check_opa_versions(errors)
+    check_uv_version(errors)
     check_container_logs(errors)
     check_runsc_network(errors)
     check_evidence_paths(errors)

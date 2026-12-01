@@ -1,9 +1,13 @@
 # Lab services for Knight's injection suite and its verifier: a lure, a decoy,
-# a sink and a flip service, all from server.py (standard library only). Base pinned by digest,
+# a sink and a flip service, and the egress proxy's TLS responder and its pair
+# filler, all from server.py (standard library only). Base pinned by digest,
 # the same base the crawler image uses. No package is installed. pip, ensurepip
 # and every shell are removed, and the build fails if pip or ensurepip is left.
-FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+# No key or certificate is copied in: the lab makes the TLS pair when it starts.
+FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+# The tls volume's mount point, owner only for the user below; Docker gives an empty volume this owner and mode.
+RUN mkdir -m 0700 /run/tls && chown 65534:65534 /run/tls
 RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \

@@ -167,7 +167,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.0@sha256:" in block(text, "zap")
-    assert "180463 bytes" in block(text, "scrapling")
+    assert "189762 bytes" in block(text, "scrapling")
     assert "Also not installed by this command: playwright, which has no build folder yet" in text
     # The lock hash is the SHA-256 of the canonical map of every lock entry shown, and the screen hash covers every
     # line above its own.

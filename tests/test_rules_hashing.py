@@ -349,6 +349,6 @@ def test_a_capped_set_declares_caps_and_an_edit_to_caps_moves_rules_sha256(tmp_p
     assert "knight.rules.caps" in hashing.module_hashes(capped) and "knight.rules.caps" in hashing.closure(capped.modules)
     before = hashing.rules_sha256(capped)
     text = (SRC / "rules" / "caps.py").read_text(encoding="utf-8")
-    assert text.count('COUNTED = ("tool_exit", "parser")') == 1
-    point_at(monkeypatch, "knight.rules.caps", copy_of(tmp_path, "rules/caps.py", text.replace('COUNTED = ("tool_exit", "parser")', 'COUNTED = ("tool_exit",)')))
+    assert text.count('COUNTED = ("tool_exit", "parser", "secrets_capped")') == 1
+    point_at(monkeypatch, "knight.rules.caps", copy_of(tmp_path, "rules/caps.py", text.replace('COUNTED = ("tool_exit", "parser", "secrets_capped")', 'COUNTED = ("tool_exit",)')))
     assert hashing.rules_sha256(capped) != before

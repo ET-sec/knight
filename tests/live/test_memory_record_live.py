@@ -1,4 +1,4 @@
-"""Docker's own record of a memory kill decides the call, on a real daemon.
+"""The memory verdict decides an over-limit call, on a real daemon.
 
 Each live test runs one call through `run.execute` and Knight's own container path: `container.Docker.run` on the
 lanes daemon (daemons.lanes) starts the tool container through `container_argv` with no `--rm`, reads its State
@@ -9,17 +9,18 @@ alpine shell under the probe profile's 64 MiB memory limit, and prints nmap's XM
 
 | Case | The shell runs | docker run exits | The call |
 |---|---|---|---|
-| A | a pipe whose last process the memory limit kills | 137 | failed, "killed by its memory limit (Docker recorded it)" |
-| B | the same pipe, then prints the scan and exits 0 | 0, or 137 when the kernel kills the shell too | failed, the daemon recorded an out-of-memory kill; or, at 137, killed by its memory limit |
-| C | as B, then exits 3 | 3, or 137 when the kernel kills the shell too | failed, the daemon recorded an out-of-memory kill; or, at 137, killed by its memory limit |
+| A | a pipe whose last process the memory limit kills | 137 | failed, the verdict is killed |
+| B | the same pipe, then prints the scan and exits 0 | 0, or 137 when the kernel kills the shell too | failed, the verdict is killed |
+| C | as B, then exits 3 | 3, or 137 when the kernel kills the shell too | failed, the verdict is killed |
 | control | prints the scan | 0 | done, with the scan's one port |
 
-Under runc (no `--runtime`) each test asserts the call's verdict and the record the reader made. The same four then
-run under runsc where the daemon registers it, as in CI's lab jobs. No call on main reaches runsc (the gate takes the
-gvisor class only for a none spec, and no profile names it), so that half tests the reader, not any call: it asserts
-the property, that an over-limit tool never ends as a clean success and the reader never refuses a clean tool, and
-never the record. A runsc State that reads differently from runc's is a finding for the owner, never a reason to
-loosen the reader. Every test prints what State read into the test output.
+Under runc (no `--runtime`) each test asserts the call's verdict and the record the reader made, and prints what State
+read into the test output. The same four cases then run under runsc where the daemon registers it, as in CI's lab
+jobs, but no call on main reaches runsc and a holder-path call under runsc is refused before its tool runs (OOM-FC,
+`container.second_source_unavailable`), since a memory kill of the sandbox can end without the call's own cgroup
+counting it. So that half reads no runsc State of a call: it asserts the refusal (`len(probe.outcomes) == 0`) for
+every case, the clean control included. A runsc State that read differently from runc's would be a finding for the
+owner, but the product refuses the call before any such State is read.
 
 Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-2 job.
 """
@@ -67,43 +68,34 @@ CASES: dict[str, tuple[str, int]] = {
 PROBE_SECONDS = 120
 PROBE: dict[str, Any] = {"id": "oom.probe", "binary": "/bin/sh", "memory": "64m", "pids": 128, "timeout_seconds": PROBE_SECONDS, "capabilities": []}
 
-KILLED = "tool exited with 137: killed by its memory limit (Docker recorded it)"
+# Cases B and C run the pipe over the limit before the shell prints, and which process the kernel's memory killer takes
+# is the runner's choice: the tail alone, so the shell prints and exits 0 (B) or 3 (C), or the shell with it, 137. The
+# call's exit no longer decides the reason: with OOM-FC the call's own parent cgroup counts the kill whether or not
+# Docker's record names it, so the memory verdict fails every over-limit case whatever it exited.
 
 
-def recorded(code: int) -> str:
-    """The call's reason when the tool exited `code` and the daemon recorded an out-of-memory kill in its container."""
-    return f"the tool exited {code}; the daemon recorded an out-of-memory kill in its container"
-
-
-# Each over-limit case's accepted ends under runc: Docker's ExitCode and the call's one reason, held together, the call
-# failed in every one. Cases B and C run the pipe over the limit before the shell prints, and which process the kernel's
-# memory killer takes is the runner's choice: the tail alone, so the shell prints and exits 0 (B) or 3 (C), or the shell
-# with it, 137. CI's lab-2 job saw B end 137 twice (flakes.md row 38: #269's job 135561686533 and #261's job
-# 135756994310, oom_killed true), and C is B's pipe with `; exit 3`, so a killed shell ends it 137 too. So B and C each
-# accept exactly their own exit or the 137 pair, earlier decisions: B never 3, C never 0. A is exact.
-OUTCOMES: dict[str, tuple[tuple[int, str], ...]] = {
-    "A": ((137, KILLED),),
-    "B": ((0, recorded(0)), (137, KILLED)),
-    "C": ((3, recorded(3)), (137, KILLED)),
-}
-
-
-def outcome_problems(case: str, state: str, oom_killed: Any, status: str, reasons: list[str], failure: Any, assets: Any) -> list[str]:
-    """What is wrong with an over-limit case's end under runc, empty when OUTCOMES accepts it: Docker's State as docker
-    inspect printed it, the reader's oom_killed, and the call's status, reasons, the failure its record holds and its
-    assets, which are None whenever the shell lived to exit by itself."""
-    code = json.loads(state)["ExitCode"]
+def outcome_problems(oom_killed: Any, counted: Any, status: str, reasons: list[str], failure: Any, assets: Any) -> list[str]:
+    """What is wrong with an over-limit case's end under runc, empty when the memory verdict accepts it: the reader's two
+    sources (Docker's OOMKilled and the call's parent cgroup count), and the call's status, reasons, the failure its
+    record holds and its assets, which are None whenever the shell lived to exit by itself. A child was killed for
+    memory, so the verdict must be killed whether Docker recorded it or only the parent counted it; the call fails as the
+    tool's exit, keeps nothing, and its one reason is the one the verdict's two sources give. The parent always counts a
+    real kill (M5), so for an over-limit case the count must read True: a disagreement or an unreadable count is the new
+    source failing on a kill Docker's own record names, which this real-kernel check must catch, not accept."""
+    verdict = run.memory_verdict(oom_killed, counted)
     problems = []
-    if oom_killed is not True:
-        problems.append(f"the reader's oom_killed is {oom_killed!r}, not True")
+    if counted is not True:
+        problems.append(f"the parent's count is {counted!r}, not True, though a process was killed for memory")
+    if verdict.outcome != "killed":
+        problems.append(f"the verdict is {verdict.outcome!r}, not killed (oom_killed={oom_killed!r}, counted={counted!r})")
     if status != "failed":
         problems.append(f"the call ended {status}, not failed")
     if failure != "tool_exit":
         problems.append(f"the record's failure is {failure!r}, not 'tool_exit'")
-    if not any(code == want and reasons == [why] for want, why in OUTCOMES[case]):
-        problems.append(f"ExitCode {code} with reasons {reasons} is none of case {case}'s outcomes {list(OUTCOMES[case])}")
-    if reasons != [KILLED] and assets is not None:
-        problems.append(f"the call kept assets {assets!r} though the shell exited by itself")
+    if reasons != [verdict.reason]:
+        problems.append(f"the reasons {reasons} are not the verdict's [{verdict.reason!r}]")
+    if assets is not None:
+        problems.append(f"the call kept assets {assets!r} though a process was killed for memory")
     return problems
 
 
@@ -120,11 +112,15 @@ class Probe(fakebackend.FakeBackend):
         if isolation.mode == container.RESOLVE:
             looked: container.Outcome = super().run(prof, argv, image, isolation, **kwargs)
             return looked
-        # The call's own labels, so a leftover is found by its engagement; no guard, no network, no broker.
+        # The call's own labels, so a leftover is found by its engagement; no guard, no network, no broker. The holder
+        # image is the real one the daemon builds (self.real.holder_image), bound on the spec as run._execute binds it,
+        # since _holder_start refuses a holder-path spec that carries none (a call with a call_id and attempt is a
+        # holder-path call); a hand-built spec that left it out could never start a holder and so could never read.
         spec = container.Isolation(
             container.NONE, isolation.run_id, isolation.engagement, isolation.lane, mode=container.NONE,
             call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
             isolation=self.runtime, max_output=isolation.max_output,
+            holder_image=self.real.holder_image(isolation.engagement),
         )
         timeout: int | None = kwargs.pop("timeout", None)
         outcome = self.real.run(
@@ -190,8 +186,8 @@ def _print(request: pytest.FixtureRequest, runtime: str, case: str, result: run.
     record = probe.outcomes[-1].memory if probe.outcomes else None
     reporter.write_line(
         f"State runtime={runtime} case={case} docker_run_exit={result.exit_code} "
-        f"oom_killed={None if record is None else record.oom_killed} status={result.status} reasons={result.reasons} "
-        f"state={states[-1] if states else 'not read'}"
+        f"oom_killed={None if record is None else record.oom_killed} counted={None if record is None else record.counted} "
+        f"status={result.status} reasons={result.reasons} state={states[-1] if states else 'not read'}"
     )
 
 
@@ -203,20 +199,26 @@ def _left(eng: str) -> list[str]:
 
 @needs_opa
 @pytest.mark.parametrize("case", list(CASES))
-def test_dockers_record_of_a_memory_kill_decides_the_call_under_runc(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str) -> None:
+def test_the_memory_verdict_fails_an_over_limit_call_under_runc(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str) -> None:
     result, probe, states, eng = _call(tmp_path, monkeypatch, case, "runc", container.Docker(daemons.lanes()))
     _print(request, "runc", case, result, probe, states)
     assert len(probe.outcomes) == 1 and len(states) == 1
     record = probe.outcomes[0].memory
-    assert record is not None and record.oom_killed is (case != "control"), (record, states)
-    assert result.record is not None
+    assert record is not None and result.record is not None, (record, states)
     failure = json.loads(sealed.text(result.record)).get("failure")
     if case == "control":
-        assert json.loads(states[0])["ExitCode"] == CASES[case][1]
+        # No kill: both sources read clean, and the call is done with its facts.
+        assert record.oom_killed is False and record.counted is False, (record, states)
+        assert json.loads(states[0])["state"]["ExitCode"] == CASES[case][1]
         assert result.status == "done", result.reasons
         assert [a["port"] for a in run.assets(eng, "r1")] == [3000]
     else:
-        assert outcome_problems(case, states[0], record.oom_killed, result.status, result.reasons, failure, result.assets) == [], states
+        # The probe's own exit: A is always 137, and B and C are their own exit (0 or 3) or 137 when the kernel takes
+        # the shell too, never each other's.
+        assert json.loads(states[0])["state"]["ExitCode"] in {CASES[case][1], 137}, (case, states)
+        # A child was killed for memory: the verdict is killed whether Docker's record names it or only the call's own
+        # parent cgroup counted it. The call fails as the tool's exit and keeps nothing, whatever the tool exited.
+        assert outcome_problems(record.oom_killed, record.counted, result.status, result.reasons, failure, result.assets) == [], (record, states)
     calls = [e["data"] for e in audit.read(eng) if e["kind"] == "call"]
     assert calls[-1]["status"] == result.status
     # Knight removed the tool container once it read the record.
@@ -225,18 +227,24 @@ def test_dockers_record_of_a_memory_kill_decides_the_call_under_runc(tmp_path: A
 
 @needs_opa
 @pytest.mark.parametrize("case", list(CASES))
-def test_under_runsc_an_over_limit_tool_never_ends_clean_and_a_clean_one_is_never_refused(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str) -> None:
-    # A test of the reader where the daemon registers runsc: no call on main reaches runsc. The record is printed and
-    # never asserted.
+def test_under_runsc_a_holder_path_call_is_refused_before_its_tool_runs(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str) -> None:
+    # A test of the gVisor refusal on a daemon that registers runsc; no call on main reaches
+    # runsc. A holder watches the call's own parent cgroup, and a memory kill under gVisor can end the sandbox without
+    # that cgroup counting it, so a clean count there would be vacuous: the call is refused before its tool runs, never
+    # run for a result that can only be unknown (container.second_source_unavailable). So no tool runs under runsc, the
+    # clean (control) case included, and none ends done. The runc test above really runs a holder and reads it; this one
+    # proves the refusal holds on a real runsc daemon, which the unit tests (test_container, test_holder) cannot reach.
+    # This test once ran the tool under runsc and read the record; the product now refuses it first, so the
+    # old assertions (one probe outcome, the record printed) could never pass and the test asserts the refusal instead.
     real = container.Docker(daemons.lanes())
     why = daemons.runtime_refusal(real.identity(), "gvisor")
     if why is not None:
         pytest.skip(f"runsc cannot run on the lanes daemon: {why}")
     result, probe, states, eng = _call(tmp_path, monkeypatch, case, "gvisor", real)
     _print(request, "runsc", case, result, probe, states)
-    assert len(probe.outcomes) == 1
-    if case == "control":
-        assert result.status == "done", result.reasons
-    else:
-        assert result.status != "done", (result.reasons, states)
+    # The refusal comes before the tool: no probe container ran, the call did not end done, and its reason names gVisor
+    # as the second source Knight cannot watch, for every case including the clean control.
+    assert len(probe.outcomes) == 0, (case, result.reasons, states)
+    assert result.status != "done", (case, result.reasons, states)
+    assert any("under gVisor" in r for r in result.reasons), (case, result.reasons)
     assert _left(eng) == []

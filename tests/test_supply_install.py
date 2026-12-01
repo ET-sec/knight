@@ -201,7 +201,7 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
     # the folder. That tool fails at the verify stage and builds nothing; the others install.
     folder = FOLDERS[tool]
     pinned = {"zap": ("Dockerfile", "9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af"),
-              "scrapling": ("requirements.txt", "ae66bde9f63afb793ad6f93bd76b451e29f1631347465a553c4e7765c0ecc1f2")}
+              "scrapling": ("requirements.txt", "c9eb0ef22a05e00e19827a179544fea2bc91b663585f637d428453d3b00ceb17")}
     name, digest = pinned[tool]
     real = supply.consented
 
@@ -221,7 +221,7 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
 
 
 ZAP_BASE = "ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af"
-CRAWLER_BASE = "python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"
+CRAWLER_BASE = "python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928"
 ANYIO = ("anyio==4.15.1 \\\n    --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101 \\\n"
          "    --hash=sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94\n")
 # Each way an exempt tool's folder can loosen what holds its build: (tool, file, text, replaced by, the refusal says).

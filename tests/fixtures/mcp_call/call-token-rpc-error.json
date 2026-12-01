@@ -1,0 +1,1 @@
+{"v":1,"mode":"call_token","outcome":"rpc_error","tool":"list_invoices","auth":"presented","http_status":200,"rpc_code":-32602,"items":null,"total":null,"canary":0,"canary_sha256s":[],"canary_ids_sha256":null,"definitions_sha256":"545429900569ab3f0010da2af48dfab30657e34adf9e41f3ecb0c87dfe9b2946"}

@@ -211,7 +211,7 @@ def test_knight_report_sarif_writes_the_document_owner_only(verified, home, dock
     answer(docker, monkeypatch, OPEN)
     # knight report sarif reads the chain's sealed records after the job, so this test keeps the job's evidence key;
     # test_the_ephemeral_evidence_key_is_shredded_at_job_end checks that knight ci shreds it.
-    monkeypatch.setattr(ci_mode, "shred", lambda engagement: None)
+    monkeypatch.setattr(ci_mode, "shred", lambda engagement, custody: None)
     assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "ci.sarif", "--fail-on", "critical") == 0
     seq = audit.entries(ENGAGEMENT)[-1]["seq"]
     out = tmp_path / "report.sarif"
@@ -236,7 +236,7 @@ def test_knight_report_sarif_never_writes_into_the_knight_home(verified, home, d
     # encryption key, or any file in the home, with a SARIF document. ci.write now refuses it for both commands.
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
-    monkeypatch.setattr(ci_mode, "shred", lambda engagement: None)
+    monkeypatch.setattr(ci_mode, "shred", lambda engagement, custody: None)
     assert ci(verified, write_jobs(tmp_path, ZAP), tmp_path / "ci.sarif", "--fail-on", "critical") == 0
     kek = home / "kek.file"
     before = kek.read_bytes()
@@ -1078,6 +1078,234 @@ def test_ci_refuses_a_home_where_the_engagement_already_has_a_key(verified, home
     assert root.read_bytes() == before
 
 
+@needs_opa
+def test_ci_refuses_a_new_key_over_a_passphrase_sealed_store_with_no_key_files(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # ci.run reaches keystore.create for a cardless engagement. A store sealed under passphrase custody
+    # leaves no key-encryption-key at FileCustody.path(), so ci.key_refusal passes and create is reached; it must refuse
+    # rather than make a new key over the sealed store. Failing first on main 2182fd35, where ci made the key.
+    scanning(docker, monkeypatch)
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: TEST_PASSPHRASE), scope=verified[0])
+    records.store_evidence(ENGAGEMENT, b"KNIGHTCANARY21CI000000")
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    sealed = sorted(p.name for p in records.engagement_dir(ENGAGEMENT).rglob("*") if p.is_file())  # the evidence, key files now gone
+    removed, forgot = [], []
+    real_remove, real_forget = ci_mode._remove, records.forget
+    monkeypatch.setattr(ci_mode, "_remove", lambda p: (removed.append(p), real_remove(p))[1])
+    monkeypatch.setattr(ci_mode.records, "forget", lambda: (forgot.append(True), real_forget())[1])
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "cannot make the job's evidence key")
+    assert not audit.chain_path(ENGAGEMENT).exists()  # no evidence_key entry appended
+    assert sorted(p.name for p in records.engagement_dir(ENGAGEMENT).rglob("*") if p.is_file()) == sealed  # sealed evidence untouched
+    # create refused over the sealed store before it wrote any key encryption key of its own (custody.made stays False),
+    # so the except removes none, but it still drops every key the process holds (here: a key encryption key this job
+    # did not make is kept; and forget still runs).
+    assert removed == [] and forgot
+
+
+@needs_opa
+@pytest.mark.parametrize("damage", ["chain gone", "chain zero bytes"])
+def test_ci_leaves_the_engagements_key_files_when_a_refusal_would_shred_them(verified, home, docker, monkeypatch, tmp_path, capsys, damage):
+    # With the engagement's key files present and the chain missing or zero
+    # bytes, key_refusal once returned None (it read only the kek.file and the chain's KEY/CLOSED entries), create
+    # refused through _leftovers_refusal, and the finally shredded the key files create had just refused to touch, so a
+    # passphrase store could never be opened again. key_refusal now refuses on the key files, before the shredding try,
+    # so they survive. Failing first: the files were deleted.
+    scanning(docker, monkeypatch)
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: TEST_PASSPHRASE), scope=verified[0])
+    records.store_evidence(ENGAGEMENT, b"KNIGHTCANARY21CI000000")
+    keystore.forget()
+    keys = records.keys_dir(ENGAGEMENT)
+    before = {p.name: p.read_bytes() for p in keys.iterdir()}
+    assert {keystore.WRAPPED, keystore.CARD} <= set(before)
+    chain = audit.chain_path(ENGAGEMENT)
+    chain.unlink() if damage == "chain gone" else chain.write_bytes(b"")
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "already has key files")
+    assert {p.name: p.read_bytes() for p in keys.iterdir()} == before  # the key files create refused to touch survive
+
+
+@needs_opa
+@pytest.mark.parametrize("keep", [keystore.WRAPPED, keystore.CARD])
+def test_ci_refuses_a_lone_key_file_with_the_chain_gone(verified, home, docker, monkeypatch, tmp_path, capsys, keep):
+    # key_refusal reads either key file on its own, not only the two together: a lone WRAPPED or CARD still belongs to the
+    # engagement and the job's shred would destroy it, so ci refuses on it before the shredding try.
+    scanning(docker, monkeypatch)
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: TEST_PASSPHRASE), scope=verified[0])
+    records.store_evidence(ENGAGEMENT, b"KNIGHTCANARY21CI000000")
+    keystore.forget()
+    keys = records.keys_dir(ENGAGEMENT)
+    (keys / (keystore.CARD if keep == keystore.WRAPPED else keystore.WRAPPED)).unlink()
+    before = {p.name: p.read_bytes() for p in keys.iterdir()}
+    assert set(before) == {keep}
+    audit.chain_path(ENGAGEMENT).unlink()
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "already has key files")
+    assert {p.name: p.read_bytes() for p in keys.iterdir()} == before  # the lone key file survives
+
+
+@needs_opa
+@pytest.mark.parametrize("boom", [KeyboardInterrupt, OSError])
+def test_ci_shreds_the_job_key_when_create_exits_other_than_a_keystore_error(verified, home, docker, monkeypatch, tmp_path, boom):
+    # Create exiting by anything other than KeystoreError (a signal unwound to KeyboardInterrupt, an OSError on a
+    # full disk) after it wrote the job's own key files must still shred them and drop the keys. Before the fix only
+    # KeystoreError was caught and the shredding try began after create returned, so these left a usable key on disk.
+    scanning(docker, monkeypatch)
+    keys = records.keys_dir(ENGAGEMENT)
+    forgot = []
+    real_forget = records.forget
+    monkeypatch.setattr(ci_mode.records, "forget", lambda: (forgot.append(True), real_forget())[1])
+
+    def fake_create(engagement, custody, *, scope, **extra):
+        paths.private_dir(records.keys_dir(engagement))
+        (records.keys_dir(engagement) / keystore.WRAPPED).write_bytes(b"wrapped root")
+        (records.keys_dir(engagement) / keystore.CARD).write_bytes(b"writer card")
+        paths.private_dir(keystore.FileCustody.path().parent)
+        keystore.FileCustody.path().write_bytes(b"k" * 32)
+        custody.made = True
+        raise boom("interrupted mid create")
+
+    monkeypatch.setattr(ci_mode.keystore, "create", fake_create)
+    verified[1].unlink(missing_ok=True)
+    out = tmp_path / "knight.sarif"
+    with pytest.raises(boom):
+        ci_mode.run(verified[3], verified[2], write_jobs(tmp_path, ZAP), out, run_id="c1", fail_on="critical")
+    assert not (keys / keystore.WRAPPED).exists() and not (keys / keystore.CARD).exists()  # the job's key files shredded
+    assert not keystore.FileCustody.path().exists()  # the key encryption key this job made shredded
+    assert forgot  # every key the process holds dropped
+
+
+@needs_opa
+@pytest.mark.parametrize("made", [True, False])
+def test_ci_removes_a_key_encryption_key_only_when_its_own_create_made_it(verified, home, docker, monkeypatch, tmp_path, capsys, made):
+    # key_refusal saw no kek, then create refuses while a kek is on disk. The one this job's own create made
+    # (custody.made True) ci removes; one another process sharing the home made (custody.made False) ci leaves, so that
+    # process's wrapped roots still open. Before the fix ci unlinked kek.file unconditionally.
+    scanning(docker, monkeypatch)
+
+    def fake_create(engagement, custody, *, scope, **extra):
+        paths.private_dir(keystore.FileCustody.path().parent)
+        keystore.FileCustody.path().write_bytes(b"k" * 32)
+        custody.made = made
+        raise keystore.KeystoreError("refused after a kek appeared")
+
+    monkeypatch.setattr(ci_mode.keystore, "create", fake_create)
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, "cannot make the job's evidence key")
+    assert keystore.FileCustody.path().exists() == (not made)  # removed iff this job's own create made it
+
+
+@needs_opa
+def test_ci_names_a_cause_neutral_word_and_still_drops_keys_when_removing_the_kek_fails(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # A KeystoreError from create can be an operator's mishome or an infrastructure fault (a full disk, a chain lock
+    # that ran out), so the job log word is cause-neutral, not "operator"; and an OSError removing the job's own kek must
+    # not skip records.forget. Before the fix the word was "(operator)" and an unlink OSError propagated past forget.
+    scanning(docker, monkeypatch)
+
+    def fake_create(engagement, custody, *, scope, **extra):
+        paths.private_dir(keystore.FileCustody.path().parent)
+        keystore.FileCustody.path().write_bytes(b"k" * 32)
+        custody.made = True
+        raise keystore.KeystoreError("a chain lock that ran out")
+
+    def boom(_path):
+        raise OSError("read-only file system")
+
+    forgot = []
+    real_forget = records.forget
+    monkeypatch.setattr(ci_mode.keystore, "create", fake_create)
+    monkeypatch.setattr(ci_mode, "_remove", boom)
+    monkeypatch.setattr(ci_mode.records, "forget", lambda: (forgot.append(True), real_forget())[1])
+    out = tmp_path / "knight.sarif"
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", "critical") == 1
+    err = capsys.readouterr().err
+    assert "key refused" in err and "(operator)" not in err  # cause-neutral word, not operator
+    assert forgot  # forget ran even though the kek removal raised
+    assert docker.calls == [] and not out.exists()
+
+
+@pytest.mark.parametrize("made", [True, False])
+def test_shred_removes_the_key_encryption_key_only_when_this_job_made_it(home, made):
+    # The shred half of keeping a key this job did not make. At job end shred removes the kek only when this job's
+    # own link made it (custody.made True); one another process sharing the home made and this job adopted (False) stays,
+    # so that process's wrapped roots still open. The test of ci's own handler exercises only the KeystoreError cleanup
+    # path in ci.run, never shred itself, so a regression of shred's guard (if custody.made -> if True) passed every
+    # named test.
+    keys = records.keys_dir(ENGAGEMENT)
+    paths.private_dir(keys)
+    (keys / keystore.WRAPPED).write_bytes(b"wrapped root")
+    (keys / keystore.CARD).write_bytes(b"writer card")
+    paths.private_dir(keystore.FileCustody.path().parent)
+    keystore.FileCustody.path().write_bytes(b"k" * 32)
+    custody = keystore.FileCustody()
+    custody.made = made
+    ci_mode.shred(ENGAGEMENT, custody)
+    assert keystore.FileCustody.path().exists() == (not made)  # removed iff this job's own link made it
+    assert not (keys / keystore.WRAPPED).exists() and not (keys / keystore.CARD).exists()  # the engagement's own files always go
+
+
+@needs_opa
+def test_an_interrupt_during_create_is_not_masked_by_a_shred_that_leaves_a_key(verified, home, docker, monkeypatch, tmp_path):
+    # Create is interrupted after writing the job's key files; shred then cannot delete one of them
+    # and raises its leftover CiError inside the except BaseException arm. The interrupt must still be what escapes (the
+    # CiError riding as its __context__), not a CiError that masks the signal. Before the fix shred's raise ran before
+    # the arm's raise, so Ctrl+C left the process as a CiError exit instead of dying by the signal.
+    scanning(docker, monkeypatch)
+
+    def fake_create(engagement, custody, *, scope, **extra):
+        paths.private_dir(records.keys_dir(engagement))
+        (records.keys_dir(engagement) / keystore.WRAPPED).write_bytes(b"wrapped root")
+        (records.keys_dir(engagement) / keystore.CARD).write_bytes(b"writer card")
+        paths.private_dir(keystore.FileCustody.path().parent)
+        keystore.FileCustody.path().write_bytes(b"k" * 32)
+        custody.made = True
+        raise KeyboardInterrupt("interrupted mid create")
+
+    def boom(_path):
+        raise OSError("read-only file system")  # the kek and card removals fail, so shred raises its leftover CiError
+
+    monkeypatch.setattr(ci_mode.keystore, "create", fake_create)
+    monkeypatch.setattr(ci_mode, "_remove", boom)
+    verified[1].unlink(missing_ok=True)
+    out = tmp_path / "knight.sarif"
+    with pytest.raises(KeyboardInterrupt) as caught:
+        ci_mode.run(verified[3], verified[2], write_jobs(tmp_path, ZAP), out, run_id="l2b", fail_on="critical")
+    assert isinstance(caught.value.__context__, ci_mode.CiError)  # the leftover-key error rides as context, not as the exit
+
+
+@needs_opa
+def test_an_error_during_create_surfaces_the_shred_leftover_not_the_raw_error(verified, home, docker, monkeypatch, tmp_path):
+    # The ordinary-error half: when create fails with a plain error (not an interrupt) and shred
+    # then cannot delete a key file, the leftover CiError surfaces as it does from the _job finally, so the command
+    # ends with the "delete by hand" text rather than letting the raw error escape. Pins the inner re-raise: deleting it
+    # would let the original OSError out instead, with the CiError only as its context.
+    scanning(docker, monkeypatch)
+
+    def fake_create(engagement, custody, *, scope, **extra):
+        paths.private_dir(records.keys_dir(engagement))
+        (records.keys_dir(engagement) / keystore.WRAPPED).write_bytes(b"wrapped root")
+        (records.keys_dir(engagement) / keystore.CARD).write_bytes(b"writer card")
+        paths.private_dir(keystore.FileCustody.path().parent)
+        keystore.FileCustody.path().write_bytes(b"k" * 32)
+        custody.made = True
+        raise OSError("disk full mid create")
+
+    def boom(_path):
+        raise OSError("read-only file system")  # the kek and card removals fail, so shred raises its leftover CiError
+
+    monkeypatch.setattr(ci_mode.keystore, "create", fake_create)
+    monkeypatch.setattr(ci_mode, "_remove", boom)
+    verified[1].unlink(missing_ok=True)
+    out = tmp_path / "knight.sarif"
+    with pytest.raises(ci_mode.CiError):  # the leftover CiError surfaces, not the raw OSError from create
+        ci_mode.run(verified[3], verified[2], write_jobs(tmp_path, ZAP), out, run_id="l2bo", fail_on="critical")
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
 @needs_opa
 def test_ci_refuses_a_home_that_holds_a_key_encryption_key_it_cannot_read(verified, home, docker, monkeypatch, tmp_path, capsys):
@@ -1145,6 +1373,9 @@ def test_one_run_writes_a_fail_an_inconclusive_and_a_refused_result_that_validat
                 last = json.loads(lines[-1])
                 last["headers"] = CLOSED
                 done = run.subprocess.CompletedProcess(cmd, done.returncode, b"\n".join([*lines[:-1], json.dumps(last).encode()]) + b"\n", b"")
+            # The proxy frames the reply the exchange carried, so the verdict (read from the proxy's bytes) sees the
+            # same third reply the tool did; update the fake proxy's source to this run's final output.
+            docker.last_replay_output = done.stdout
         return done
 
     monkeypatch.setattr(run.subprocess, "run", fake)

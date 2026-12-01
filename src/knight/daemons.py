@@ -632,6 +632,20 @@ def created(daemon: Daemon, *filters: str) -> Listed:
     return _listed(daemon, ["ps", "-a", "-q", "--filter", "status=created", *filters])
 
 
+def stopped(daemon: Daemon, *filters: str) -> Labelled:
+    """The containers on `daemon` that `filters` match and are exited or dead, each with its call id, from one `docker ps -a`.
+
+    When the process that ran a call dies, its `finally` never removes the call's holder: the cgroup goes, the holder
+    stops itself, and it is left exited, which docker ps without -a leaves out. A dead container is one the daemon
+    could not fully remove. A halt that lists only running and created containers misses both. docker ps ors the two
+    status values and ands the label filters, so only a stopped container the filters match is listed. Each line
+    carries its knight.call label too, so the sweep can read which call a leftover is and ask whether that call's
+    lease is still held before it removes it (audit.sweep). Read as `labelled` reads, with the same bounds, and
+    raising DaemonError the same way.
+    """
+    return _labelled(daemon, ["ps", "-a", "--format", '{{.ID}}={{.Label "knight.call"}}', "--filter", "status=exited", "--filter", "status=dead", *filters])
+
+
 def labelled(daemon: Daemon, *filters: str) -> Labelled:
     """The containers on `daemon` in any state that `filters` match, each with its call id, from one `docker ps -a`.
 
@@ -640,7 +654,11 @@ def labelled(daemon: Daemon, *filters: str) -> Labelled:
     DaemonError the same way. A line is a container id and the value of its knight.call label; a label that is not
     shaped like a call id (container.CALL_ID) reads as none, so it can never name a lease file.
     """
-    words, more = _words(daemon, ["ps", "-a", "--format", '{{.ID}}={{.Label "knight.call"}}', *filters])
+    return _labelled(daemon, ["ps", "-a", "--format", '{{.ID}}={{.Label "knight.call"}}', *filters])
+
+
+def _labelled(daemon: Daemon, args: list[str]) -> Labelled:
+    words, more = _words(daemon, args)
     calls: dict[str, str] = {}
     for word in words:
         cid, _, call = word.partition("=")

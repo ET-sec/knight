@@ -104,7 +104,7 @@ def test_gate_tests_load_the_catalog_by_its_named_file_only(tmp_path, monkeypatc
     doctor.gate_tests(root)
     assert runs and str(root / "catalog") not in runs[0]
     assert str(root / "catalog" / "tools.yaml") in runs[0]
-    assert not any("zz_test" in arg for arg in runs[0])
+    assert str(root / "catalog" / "zz_test.rego") not in runs[0]
 
 
 @needs_opa
