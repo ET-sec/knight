@@ -856,7 +856,9 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     spec.loader.exec_module(check_repo)
     (pinned,) = [step for step in check_repo.LAB_STEPS if step.get("name") == "Take the lab down"]
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
-    for job in check_repo.LAB_JOB_NAMES:
+    names = tuple(sorted(name for name in ci["jobs"] if check_repo.LAB_JOB.fullmatch(name)))
+    assert frozenset(names) in check_repo.LAB_JOB_NAME_SETS, names
+    for job in names:
         steps = [step for step in ci["jobs"][job]["steps"] if step.get("name") == "Take the lab down"]
         assert steps == [pinned], job
     words = pinned["run"].split()

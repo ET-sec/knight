@@ -1867,8 +1867,10 @@ LAB_STEPS = [
     },
 ]
 
-# The lab jobs that are required checks; a lab-<n> off this list is refused (one more adds a name here).
-LAB_JOB_NAMES = ('lab', 'lab-2')
+# The lab jobs that are required checks; any other set of lab jobs is refused. Two sets while lab-3 (ZAP's job)
+# lands: the guard judges with main's copy, so this widen lands before the workflow change that adds lab-3, and
+# the pull request that adds it narrows this to its one set.
+LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2'}), frozenset({'lab', 'lab-2', 'lab-3'}))
 LAB_RUNS_ON = 'ubuntu-24.04'
 LAB_TIMEOUT = 45
 
@@ -2084,7 +2086,7 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
     step; every lab-<n> job equals that shape less the lab-only steps it omits. Until the narrow pull request of the
     three pull request path for the joust shape there are two pinned shapes, LAB_STEPS and LAB_STEPS_BEFORE_JOUST
     (LAB_SHAPES), and every lab job holds the same one: lab on one and lab-<n> on the other is refused, naming each
-    job and the shape it holds. The lab jobs are exactly LAB_JOB_NAMES; each job's keys are runs-on, timeout-minutes
+    job and the shape it holds. The lab jobs are exactly one set of LAB_JOB_NAME_SETS; each job's keys are runs-on, timeout-minutes
     and steps, with the runner and timeout pinned by value; the one live step runs the exact pytest form over tracked
     modules; and the switch KNIGHT_LAB_TESTS is found by name only in a lab job's live step env across all of .github/.
     Over that, every tracked module with the marker is on exactly one lab job's list and no list names a non-live
@@ -2107,11 +2109,13 @@ def check_lab_list(errors: list[str], tree: facts.Tree | None = None) -> None:
         return
     jobs = {n: j for n, j in (ci.get("jobs") or {}).items()
             if isinstance(n, str) and LAB_JOB.fullmatch(n) and isinstance(j, dict)}
-    # M5: the lab jobs are exactly the pinned set (the required checks); a lab-<n> off the list, or a missing one, is
-    # refused, so a new lab-3 cannot take a module off lab's list until it is named in the constant.
-    if tuple(sorted(jobs)) != tuple(sorted(LAB_JOB_NAMES)):
-        errors.append(f"{CI}: the lab jobs are {tuple(sorted(jobs))!r}, not the pinned {tuple(sorted(LAB_JOB_NAMES))!r}"
-                      " (LAB_JOB_NAMES in scripts/check_repo.py); a lab-<n> is added by naming it there in the same change")
+    # M5: the lab jobs are exactly one of the pinned sets (the required checks); a lab-<n> no set names, or a missing
+    # one, is refused, so a new lab job cannot take a module off lab's list until it is named in the constant.
+    if frozenset(jobs) not in LAB_JOB_NAME_SETS:
+        sets = " or ".join(repr(tuple(sorted(names))) for names in LAB_JOB_NAME_SETS)
+        errors.append(f"{CI}: the lab jobs are {tuple(sorted(jobs))!r}, not one of the pinned sets {sets}"
+                      " (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull request that"
+                      " merges before the ci.yml change that adds it, since the workflow guard judges with main's copy")
     if not jobs:
         # No lab job runs the live tests; the switch must then appear nowhere under .github/.
         _check_lab_switch_text(errors, source, 0)

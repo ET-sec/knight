@@ -19,8 +19,9 @@ the repository's own .github, called here as they are, so they have one source:
 - check_lab_list: a lab job is one pinned shape (lab equals one of two pinned shapes, LAB_STEPS and
   LAB_STEPS_BEFORE_JOUST, step for step, every lab-<n> equals the same one less the lab-only steps it omits, and all
   the lab jobs hold the same shape, until the narrow pull request of the three pull request path leaves LAB_STEPS
-  alone; the lab jobs are exactly LAB_JOB_NAMES, the runner and timeout are pinned by value, the live step is the
-  exact pytest form, and KNIGHT_LAB_TESTS is found by name only in a lab job's live step env across all of .github/),
+  alone; the lab jobs are exactly one set of LAB_JOB_NAME_SETS, the runner and timeout are pinned by value, the live
+  step is the exact pytest form, and KNIGHT_LAB_TESTS is found by name only in a lab job's live step env across all of
+  .github/),
   and over that every marked module is on exactly one lab job's list, none a non-live module;
 - check_test_hooks: no Python file under tests/ or src/ defines a pytest hook that can rewrite a test's result;
 - check_opa_versions: every setup-opa step installs the OPA version src/knight/opa.py pins;

@@ -448,13 +448,97 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-def test_a_lab_3_off_the_pinned_names_is_refused(lab_list):
-    # M5: a new lab-3 not in LAB_JOB_NAMES is refused, so it cannot take a module off lab's list without being named.
-    def add_lab3(doc):
-        _add_lab_job(doc, "lab-3", ["tests/test_guard.py"])
+# The two sets of lab jobs the rule accepts: lab and lab-2, or those and lab-3 (ZAP's job), widened before
+# the workflow change that adds lab-3, as the guard judges with main's copy (docs/maintenance.md, The workflow guard).
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2"}), frozenset({"lab", "lab-2", "lab-3"}))
 
-    errors = lab_list.edit(add_lab3)
-    assert any("lab-3" in e and "not the pinned" in e for e in errors), errors
+
+def _names_refused(*names):
+    return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2') or"
+            " ('lab', 'lab-2', 'lab-3') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull"
+            " request that merges before the ci.yml change that adds it, since the workflow guard judges with main's copy"]
+
+
+def _move_to(name):
+    """Add lab job `name` and move lab-2's last live module onto it, so each live module stays on one lab job's list."""
+    def edit(doc):
+        modules = _lab_modules(doc, "lab-2")
+        _set_live_modules(doc["jobs"]["lab-2"], modules[:-1])
+        _add_lab_job(doc, name, modules[-1:])
+    return edit
+
+
+def _fold_into(doc, name, into):
+    """Remove lab job `name`, its live modules appended to lab job `into`'s list, so none is left on no list."""
+    _set_live_modules(doc["jobs"][into], _lab_modules(doc, into) + _lab_modules(doc, name))
+    del doc["jobs"][name]
+
+
+def test_the_lab_job_name_sets_are_lab_and_lab_2_with_or_without_lab_3():
+    assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
+
+
+def test_the_real_lab_jobs_are_one_of_the_sets():
+    doc = yaml.safe_load((REPO / CI).read_text())
+    assert frozenset(_lab_jobs(doc)) in LAB_JOB_NAME_SETS
+
+
+def test_a_lab_3_beside_lab_and_lab_2_passes(lab_list):
+    # lab-3 is named in LAB_JOB_NAME_SETS, so a ci.yml that adds it, with a live module moved onto it, passes.
+    assert lab_list.edit(_move_to("lab-3")) == []
+
+
+def test_the_lab_jobs_pass_in_any_order(lab_list):
+    # A set, not a sequence: lab-3 written first and lab last passes as the sorted order does.
+    def reorder(doc):
+        _move_to("lab-3")(doc)
+        lab = {n: doc["jobs"].pop(n) for n in ("lab-3", "lab-2", "lab")}
+        doc["jobs"].update(lab)
+    assert lab_list.edit(reorder) == []
+
+
+def test_lab_and_lab_2_alone_pass(lab_list):
+    # The set main holds before the workflow change; any later lab job folded back into lab-2, whatever main lists today.
+    def only_two(doc):
+        for name in [n for n in _lab_jobs(doc) if n not in ("lab", "lab-2")]:
+            _fold_into(doc, name, "lab-2")
+    assert lab_list.edit(only_two) == []
+
+
+@pytest.mark.parametrize("name", ["lab-4", "lab-30", "lab-03"])
+def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
+    # M5: a lab-<n> no set names is refused, so it cannot take a module off lab's list without being named.
+    errors = lab_list.edit(_move_to(name))
+    assert errors == _names_refused("lab", "lab-2", name), errors
+
+
+def test_a_lab_4_beside_lab_3_is_refused(lab_list):
+    errors = lab_list.edit(lambda doc: (_move_to("lab-3")(doc), _move_to("lab-4")(doc)))
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4"), errors
+
+
+def test_lab_3_without_lab_2_is_refused(lab_list):
+    def swap(doc):
+        doc["jobs"]["lab-3"] = doc["jobs"].pop("lab-2")
+        for s in doc["jobs"]["lab-3"]["steps"]:
+            if "upload-artifact" in str(s.get("uses", "")):
+                s["with"]["name"] = "capture-witness-lab-3"
+    errors = lab_list.edit(swap)
+    assert errors == _names_refused("lab", "lab-3"), errors
+
+
+def test_lab_alone_is_refused(lab_list):
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-2", "lab"))
+    assert errors == _names_refused("lab"), errors
+
+
+def test_no_lab_job_at_all_is_refused(lab_list):
+    # With every lab job gone the switch goes with their live steps, and the check still names the empty set.
+    def drop_all(doc):
+        for name in list(_lab_jobs(doc)):
+            del doc["jobs"][name]
+    errors = lab_list.edit(drop_all)
+    assert errors == _names_refused(), errors
 
 
 def test_a_trailing_backslash_in_a_live_step_run_is_an_error_not_a_traceback(lab_list):
