@@ -144,6 +144,17 @@ def flush(pcap: Path, canary: Canary) -> tuple[witness.Capture, list[witness.Pac
         time.sleep(0.2)
 
 
+def scan_reached(pcap: Path, target: str, start_ns: int, outside: set[str], deadline: float) -> None:
+    """Read the capture until it shows a packet stamped at or after `start_ns` that left Knight's side for `target`: a
+    source that is no lab host and no gateway. Fails at `deadline` (a time.monotonic reading)."""
+    while True:
+        capture = witness.read_capture(pcap.read_bytes(), live=True)
+        if any(p.dst == target and p.src not in outside and p.ns >= start_ns for p in capture.packets):
+            return
+        assert time.monotonic() < deadline, f"the capture showed no packet from the scan to {target} before the deadline"
+        time.sleep(0.2)
+
+
 def since(packets: list[witness.Packet], start_ns: int) -> list[witness.Packet]:
     """The packets stamped at or after `start_ns`: a test judges its own window, not the live tests that ran before it."""
     return [p for p in packets if p.ns >= start_ns]
@@ -387,24 +398,34 @@ def test_a_guarded_attempt_at_the_canary_leaves_no_packet(pcap, canary):
 
 def test_after_a_halt_the_last_packet_leaves_within_the_m1_bound_by_the_capture(pcap, canary, engagement, capsys):
     # Assertion 3, the M1 bound read from the wire: the slow scan of tests/test_m1_exit.py (top1000 at one request per
-    # second), a halt once the tool runs, and the gap from the halt's start to the last packet that left Knight's side,
-    # measured in the capture. The M1 exit measures docker ps; this catches a halt whose containers die but whose
-    # packets keep leaving. The halt began at the halt document's data.time, written before the sweeps, so the gap is
+    # second), a halt once the capture shows the scan's first packet, and the gap from the halt's start to the last
+    # packet that left Knight's side, measured in the capture. The M1 exit measures docker ps; this catches a halt whose
+    # containers die but whose packets keep leaving. The halt began at the halt document's data.time, written before the sweeps, so the gap is
     # timed through witness.halt_start_ns and never from the halt entry's own time, which is stamped after them.
     path, public, tmp, eng = engagement
     slow = {"engagement": eng, "run_id": "witness-slow", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top1000"}}
     verified = scope.verify(path, public)
     verified["limits"] = {"requests_per_second_per_target": 1}
+    target, outside = address_of(lab.NET_CONTAINER), lab_hosts(canary) | gateways()
     out: dict[str, object] = {}
     start_ns = time.time_ns()
     worker = threading.Thread(target=lambda: out.update(result=run.execute(slow, verified, public)))
     worker.start()
     deadline = time.monotonic() + 60
-    # The tool itself, not any two containers: a hostname call's lookup and its guard come first.
-    while not livelab.tool_running(eng):
-        assert time.monotonic() < deadline, "the slow scan never started"
-        time.sleep(0.2)
-    time.sleep(2)
+    try:
+        # The tool itself, not any two containers: a hostname call's lookup and its guard come first.
+        while not livelab.tool_running(eng):
+            assert time.monotonic() < deadline, "the slow scan never started"
+            time.sleep(0.2)
+        # The halt waits for the scan's first packet in the capture, under the same deadline, and never for a fixed
+        # time: on a slow runner nmap's first packet came more than 2 seconds after the test saw the tool's container,
+        # the halt came first, and the capture held no scan to judge.
+        scan_reached(pcap, target, start_ns, outside, deadline)
+    except BaseException:
+        # A wait that fails halts the scan first, so it does not run on beside the live tests after this one.
+        audit.halt(eng, "witness halt test: a wait before the halt failed", "ci")
+        worker.join(30)
+        raise
     own_halt_ns = time.time_ns()
     started = time.monotonic()
     doc = audit.halt(eng, "witness halt test", "ci")

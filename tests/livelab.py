@@ -102,14 +102,23 @@ def ps(*args: str, daemon: daemons.Daemon | None = None) -> list[str]:
     return out.stdout.split()
 
 
-def tool_running(engagement_id: str) -> bool:
-    """Whether a tool container of this engagement runs on the lanes daemon now: neither a guard nor a name lookup's container.
+# The name endings of the containers Knight starts beside a tool, each labelled with the engagement as the tool is: a
+# name lookup, and the guard, the holder, the egress proxy and the broker of a lookup or a tool.
+HELPER_ENDINGS = ("-resolve", "-guard", "-holder", "-egress", "-broker")
 
-    A hostname call starts the lookup's guard and the lookup before the tool's guard and the tool, so two labelled
-    containers can be the lookup alone; a halt test that waits for the tool waits for this.
+
+def tool_running(engagement_id: str) -> bool:
+    """Whether a tool container of this engagement runs on the lanes daemon now: no container named in HELPER_ENDINGS.
+
+    A hostname call starts the lookup's guard, holder and lookup before the tool's guard, holder and tool, so labelled
+    containers can be the lookup and helpers alone; a halt test that waits for the tool waits for this.
     """
-    names = ps("--filter", f"label=knight.engagement={engagement_id}", "--format", "{{.Names}}")
-    return any(not name.endswith(("-resolve", "-guard")) for name in names)
+    return tool_among(ps("--filter", f"label=knight.engagement={engagement_id}", "--format", "{{.Names}}"))
+
+
+def tool_among(names: list[str]) -> bool:
+    """Whether any of these container names is a tool's: a name that ends in none of HELPER_ENDINGS."""
+    return any(not name.endswith(HELPER_ENDINGS) for name in names)
 
 
 def attached() -> list[str]:

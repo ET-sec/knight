@@ -524,7 +524,10 @@ services:
       - /sys/kernel/tracing:/sys/kernel/tracing:ro
     environment:
       HOST_ROOT: /host
-    mem_limit: 512m
+    # Loading the modern eBPF probe charges about 450 MiB of kernel memory to this container for about 2 seconds at
+    # start, then Falco runs near 80 MiB (measured 2026-11-30). At 512m the kernel's out-of-memory killer ended it with
+    # exit 137 within seconds on some GitHub runners, long before the 90 second attach wait.
+    mem_limit: 1g
     pids_limit: 128
     restart: "no"
     logging:

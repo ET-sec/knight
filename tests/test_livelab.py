@@ -83,6 +83,15 @@ def test_live_helpers_build_docker_commands_from_knights_own_daemon(monkeypatch)
     assert all(env is not None and "DOCKER_HOST" not in env for _, env in sent)
 
 
+def test_tool_running_reads_the_tool_and_never_a_lookup_or_a_helper():
+    # Failed before its fix: a holder, which a call starts before its tool, read as the tool, so the halt tests' clock
+    # could begin while only the lookup's holder ran.
+    call = "knight-0123abcd-1"
+    for helper in ("-resolve", "-resolve-guard", "-resolve-holder", "-guard", "-holder", "-egress", "-broker"):
+        assert livelab.tool_among([call + helper]) is False, helper
+    assert livelab.tool_among([f"{call}-resolve-holder", f"{call}-guard", f"{call}-holder", call]) is True
+
+
 def _docker_starts(path: Path) -> list[str]:
     """`function:line` for each process a test file starts whose command mentions docker, by its own text or by an
     assignment to a name it uses, in the same function or at module level. A module or starter imported under
