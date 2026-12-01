@@ -24,11 +24,12 @@ import yaml
 from opabin import needs_opa
 
 import anchorfix
+import test_sarif
 from conftest import TEST_PASSPHRASE
-from knight import anchor, audit, binding, ci as ci_mode, cli, findings, keystore, paths, records, report, run, scope, tools
+from knight import anchor, audit, binding, ci as ci_mode, cli, findings, keystore, parse, paths, records, report, run, scope, tools
 from test_report import NOTES
 from test_run import ZAP_JUICE_SHOP, assert_verify_would_write, assert_wrote_nothing, docker, home, tightened_passkey_settings, verified, watch_for_writes  # noqa: F401 - fixtures
-from test_sarif import metadata_only, validator
+from test_sarif import active_verified, metadata_only, validator
 from test_verifier import CLOSED, OPEN, answer
 
 ENGAGEMENT = "lab-001"
@@ -1631,6 +1632,64 @@ def test_ci_dry_run_names_a_gate_that_could_not_answer_and_exits_1(verified, hom
     assert not out.exists() and audit.entries(ENGAGEMENT) == [] and docker.calls == []
 
 
+# --- An engagement that holds a verified ZAP active finding -----------------------
+# SARIF names rules for ZAP's baseline alone (reanchor Q8), so the document leaves the active finding out with a coverage
+# note, and knight ci's document and its highest risk still read. This test failed against the first round's fix, which
+# gave the active scan rule ids of its own.
+
+
+def test_ci_reads_an_engagement_that_holds_a_verified_active_finding(verified, home):
+    sarif = importlib.import_module("knight.sarif")
+    f, _rep, _v = active_verified()
+    seq = audit.entries(ENGAGEMENT)[-1]["seq"]
+    model = report.build(ENGAGEMENT, verified[0], seq, report.load_notes(NOTES))
+    doc = sarif.document(model, verified[0])
+    assert [r["ruleId"] for r in doc["runs"][0]["results"] if r["ruleId"].startswith("knight/web/")] == []
+    assert [r["properties"] for r in doc["runs"][0]["results"] if r["ruleId"] == "knight/coverage/other_source"] == [{"findings_left_out": 1}]
+    # The SARIF note stays a note, and the exit code reads the active finding at its risk all
+    # the same. Before the fix highest read the document's fail results alone, and gave None here.
+    assert f["severity"]["risk"] == "high" and ci_mode.highest(model) == "high"
+
+
+def _active_report(risk):
+    """The active scan's SQL injection report with its one alert at ZAP's risk `risk`."""
+    doc = copy.deepcopy(test_sarif.ACTIVE_REPORT)
+    (alert,) = doc["site"][0]["alerts"]
+    alert["riskcode"] = str(parse.ZAP_RISK.index(risk))
+    return doc
+
+
+@needs_opa
+@pytest.mark.parametrize("risk", ["high", "medium", "low", "informational"])
+def test_a_verified_active_scan_finding_sets_the_exit_code_at_its_risk(verified, home, docker, monkeypatch, tmp_path, capsys, risk):
+    # A finding ZAP's active scan reported and a replay verified has no SARIF rule, so the file
+    # leaves it out and counts it in one coverage note; the exit code still reads it at the risk ZAP gave it. The
+    # baseline's replies are closed, so the active finding is the run's only verified finding. Before the fix each
+    # tier exited 0 with "highest verified finding: none".
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    monkeypatch.setattr(test_sarif, "ACTIVE_REPORT", _active_report(risk))
+    real_build = ci_mode.report.build
+    added = []
+
+    def build(*args, **kwargs):
+        # The verified active finding lands in the job's own engagement after the replays, before the model is built
+        # at the chain's head.
+        if not added:
+            added.append(active_verified())
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(ci_mode.report, "build", build)
+    out = tmp_path / "knight.sarif"
+    held = at_job_end(monkeypatch, lambda: findings.collect(ENGAGEMENT))
+    assert ci(verified, write_jobs(tmp_path, ZAP), out, "--fail-on", risk) == 2
+    assert f"highest verified finding: {risk}; fail on {risk}; exit 2\n" in capsys.readouterr().out
+    ((f, _rep, _v),) = added
+    assert [(g["id"], g["severity"]["risk"]) for g in held["value"] if g["status"] == "verified"] == [(f["id"], risk)]
+    assert f["found_by"]["profile"] == "active"
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert [r for r in doc["runs"][0]["results"] if r["kind"] == "fail"] == []
+    assert [r["properties"] for r in doc["runs"][0]["results"] if r["ruleId"] == "knight/coverage/other_source"] == [{"findings_left_out": 1}]
 # SARIF now counts a verified finding of another lane in a fail result at error,
 # and knight ci still exits 1 on one, since it reads a ZAP risk from web findings only. It decides that before it writes
 # the file, so a failed run leaves no SARIF file that looks like a result. The test below failed before its fix: the

@@ -1,24 +1,40 @@
 #!/usr/bin/python3
-"""Strip ZAP's image down to a baseline scanner, then prove it, at build time.
+"""Strip ZAP's image down to a baseline or an active scanner, then prove it, at build time.
 
-`harden.py strip` keeps two allow lists and removes everything else:
-the add-on files in ADDONS, each pinned by SHA-256, and the executables in
-ALLOWED_BIN in the command folders (/usr/bin, /usr/sbin, /usr/local/bin,
-/usr/local/sbin, and /bin and /sbin where they are folders of their own). It
-also removes every JDK tool but `java`, the compilers' own folders, the
-pip-installed packages (the AWS command line among them), and the bundled
-browser and desktop, and, anywhere else on the filesystem, any executable
-whose name matches FORBIDDEN. `harden.py check` fails the build if anything
-outside either allow list is left, an add-on file does not match its pin,
-or an add-on declares an active scan rule. The Dockerfile runs both in exec
-form, so neither needs a shell.
+`harden.py strip <mode>` keeps two allow lists and removes everything else:
+the add-on files the mode pins (ADDONS for baseline, ACTIVE_ADDONS for
+active), each pinned by SHA-256, and the executables in ALLOWED_BIN in the
+command folders (/usr/bin, /usr/sbin, /usr/local/bin, /usr/local/sbin, and
+/bin and /sbin where they are folders of their own). It also removes every
+JDK tool but `java`, the compilers' own folders, the pip-installed packages
+(the AWS command line among them), and the bundled browser and desktop,
+and, anywhere else on the filesystem, any executable whose name matches
+FORBIDDEN. `harden.py check <mode>` fails the build if anything outside
+either allow list is left, an add-on file does not match its pin, or an
+add-on declares an active scan rule; in the active mode the add-ons in
+ACTIVE_RULE_ADDONS may declare them, an add-on on KEEP_OUT is named as
+such, and so is a file of an add-on on ACTIVE_DEPENDENCIES that is not its
+pinned file. In both modes it also fails when an add-on the image keeps declares a
+dependency on another add-on that the image does not keep, or keeps at a
+version outside the declared range, since ZAP then refuses to load the
+add-on and the scan runs without it. When it finds no problem, `check`
+prints one positive line (kept): the number of add-on files kept, each id
+and version, and that every declared dependency is met. The mode is
+baseline when none is given. zap/Dockerfile runs both steps in the
+baseline mode and zap-active/Dockerfile in the active mode, each in exec
+form, so neither needs a shell; each check step is a fixed script that runs
+`check` as a child and fails the build unless it exits 0 and prints that
+line with the count the step expects, so a harden.py that does nothing
+cannot pass it.
 
 Why an allow list of add-ons: ZAP's spider hands every page to parsers the
 add-ons register, and the openapi, soap and graphql add-ons import any API
 definition they find and call every operation in it (POST, PUT, DELETE, on
 any server the definition names). Protected mode does not stop them. A
 baseline needs the spider, the passive scanner and what they depend on, and
-nothing else.
+nothing else; the active image adds the released active scan rules and the
+one add-on they declare that the baseline lacks, oast, held inert by the
+active image's wrapper, and nothing else.
 """
 
 from __future__ import annotations
@@ -30,6 +46,7 @@ import re
 import shutil
 import sys
 import zipfile
+from xml.etree import ElementTree
 
 PLUGINS = "/zap/plugin"
 # The spider and the passive scanner, with their dependencies, one file each at the newest version the image
@@ -50,6 +67,37 @@ ADDONS = {
     "spider-release-0.20.0.zap": "82acf7e307fdd4f46ac4d387656370ecad9c2ab940e1c81d9776768bacdedcd5",
 }
 ALLOWED_ADDONS = {f.split("-", 1)[0] for f in ADDONS}
+# The active image (zap-active/): the baseline's add-ons, the released active scan rules, the one file of ascanrules
+# release 84 the pinned base image ships (it needs commonlib 1.40 or later, and ADDONS holds 1.44.0), and the one add-on
+# ACTIVE_DEPENDENCIES lets in, oast 0.26.0. Each is the same bytes in the linux/amd64 and linux/arm64 images. The image
+# ships ascanrules release 78 and oast 0.24.0 too, and `strip active` removes both.
+ACTIVE_ADDONS = {
+    **ADDONS,
+    "ascanrules-release-84.zap": "f3c0f8a9c1bcac5a8b43b63d219a698fc5656f96cf4ad4197f8b088d089d2d84",
+    "oast-beta-0.26.0.zap": "d1471b0bbcd75315d7d142bbd4675d950aefbd31ad39e999b6df8f09a97bda0e",
+}
+# The add-ons whose active scan rules the active image may hold; any other add-on that declares one fails its check.
+ACTIVE_RULE_ADDONS = {"ascanrules"}
+# Add-on ids the active image keeps only because an add-on it keeps declares them, each with the reason, and named in
+# its check when a file of one is there that is not its pinned file. Being on this list gives no leave to declare
+# active scan rules. oast plants callback addresses in requests, can call an outside server and listens for callbacks:
+# zap-active/active.py holds it inert on every run, and the baseline image never keeps it.
+ACTIVE_DEPENDENCIES = {
+    "oast": "ascanrules release 84 declares oast >= 0.7.0, and ZAP loads no rule of ascanrules without it; "
+            "oast declares no active scan rule, and zap-active/active.py holds it inert on every run",
+}
+# Add-on ids the active image never holds, named in its check: rules not yet released (beta, alpha), importers of API
+# definitions, fuzzers and brute force, scripts and automation, browsers and request editors. Any other add-on off
+# ACTIVE_ADDONS is refused too; this list says which ones were weighed and kept out. The out-of-band callback add-on,
+# oast, was on it until it was found that ascanrules needs it; it is on ACTIVE_DEPENDENCIES now.
+KEEP_OUT = frozenset({
+    "ascanrulesBeta", "ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence",
+    "paramdigger", "fuzz", "bruteforce", "mcp", "llm", "scripts", "automation", "requester", "retest", "client",
+    "selenium", "spiderAjax", "accessControl", "encoder", "exim", "grpc",
+})
+MODES = {"baseline": ADDONS, "active": ACTIVE_ADDONS}
+# The add-ons each mode's scan cannot run without.
+NEEDED = {"baseline": ("spider", "pscan", "pscanrules", "callhome"), "active": ("spider", "pscan", "pscanrules", "callhome", "ascanrules")}
 # The only executables left in the command folders: the JRE's launcher (a link into the JDK by way of
 # /etc/alternatives) and python3, which runs the wrapper. The same names on arm64 and amd64.
 BIN_DIRS = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin"]
@@ -75,10 +123,15 @@ REMOVE_TREES = [
 REMOVE_FILES = ["/zap/zap-webswing.sh", "/zap/zap-x.sh", "/zap/zap.sh"]
 SKIP = ("/proc", "/sys", "/dev", "/tmp", "/usr/share")
 # Programs allowed anywhere on the filesystem: python3, the JRE's launcher and the two helpers the JRE runs
-# itself (jspawnhelper starts child processes, jexec runs jar files), the wrapper and this script. Shared
-# libraries and Python's own modules stay; every other file that is a program (machine code or a script with
-# an interpreter line) is removed, wherever it sits: systemd helpers, GnuPG's dirmngr, package scripts.
-ALLOWED_PROGRAMS = re.compile(r"^(/usr/bin/python3\.11|/usr/lib/jvm/[^/]+/(bin/java|lib/jspawnhelper|lib/jexec)|/opt/knight/(baseline|harden)\.py)$")
+# itself (jspawnhelper starts child processes, jexec runs jar files), the mode's own wrapper (baseline.py in the
+# baseline image, active.py in the active one: /opt/knight/<mode>.py, so each image holds the other's as a stray
+# program) and this script. Shared libraries and Python's own modules stay; every other file that is a program
+# (machine code or a script with an interpreter line) is removed, wherever it sits: systemd helpers, GnuPG's
+# dirmngr, package scripts.
+ALLOWED_PROGRAMS = {
+    mode: re.compile(rf"^(/usr/bin/python3\.11|/usr/lib/jvm/[^/]+/(bin/java|lib/jspawnhelper|lib/jexec)|/opt/knight/({mode}|harden)\.py)$")
+    for mode in MODES
+}
 KEEP_TREES = ("/usr/lib/python3", "/usr/lib/python3.11/")
 JAVA_BIN = re.compile(r"^/usr/lib/jvm/[^/]+/bin/")
 
@@ -91,6 +144,79 @@ def addon_id(path: str) -> str:
 def active_rules(path: str) -> int:
     with zipfile.ZipFile(path) as z:
         return len(re.findall(r"<ascanrule>", z.read("ZapAddOn.xml").decode("utf-8")))
+
+
+# An add-on's version, as ZAP's files write it: one to three numbers, so release 84 reads as 84.0.0. A dependency's
+# range is bounds joined by &, each a version with or without >=, >, <=, < or = before it. A bound with no operator
+# is read as jsemver, the library ZAP checks ranges with, reads it: a full version of three numbers is that version
+# alone, and a partial one is every version it begins, so 1 is >= 1.0.0 and < 2.0.0 and 1.40 is >= 1.40.0 and
+# < 1.41.0.
+VERSION = re.compile(r"\d+(\.\d+){0,2}")
+BOUND = re.compile(r"\s*(>=|<=|>|<|=)?\s*(\d+(?:\.\d+){0,2})\s*")
+COMPARE = {">=": tuple.__ge__, ">": tuple.__gt__, "<=": tuple.__le__, "<": tuple.__lt__, "=": tuple.__eq__}
+
+
+def version(text: str | None) -> tuple[int, ...] | None:
+    """`text` as three numbers, or None when it is not one to three numbers joined by dots."""
+    text = (text or "").strip()
+    if not VERSION.fullmatch(text):
+        return None
+    parts = [int(p) for p in text.split(".")]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def in_range(have: tuple[int, ...], spec: str) -> bool | None:
+    """Whether the version `have` meets the range `spec`; an empty range is any version. None when a bound of it is
+    not of the form above, so a range this check cannot read fails the build rather than pass it."""
+    if not spec:
+        return True
+    bounds = [BOUND.fullmatch(term) for term in spec.split("&")]
+    if not all(bounds):
+        return None
+    return all(meets(have, m.group(1), m.group(2)) for m in bounds if m)
+
+
+def meets(have: tuple[int, ...], op: str | None, bound: str) -> bool:
+    """Whether `have` meets one bound of a range: `op` before the version `bound`, or no operator (see VERSION)."""
+    parts = [int(p) for p in bound.split(".")]
+    low = tuple(parts + [0] * (3 - len(parts)))
+    if op is None and len(parts) < 3:
+        high = tuple(parts[:-1] + [parts[-1] + 1] + [0] * (3 - len(parts)))
+        return low <= have < high
+    return COMPARE[op or "="](have, low)
+
+
+def dependency_problems() -> list[str]:
+    """Every add-on dependency that an add-on in PLUGINS declares in its ZapAddOn.xml (<dependencies><addons> under
+    <zapaddon>, each an id and an optional range) and the folder does not meet: the add-on is not there, or a file of
+    it is there at a version outside the range. A dependency declared by one of an add-on's extensions is left alone,
+    since ZAP then skips that extension and still loads the add-on (ascanrules' payloader needs custompayloads)."""
+    files = sorted(f for f in os.listdir(PLUGINS) if f.endswith(".zap"))
+    manifests, problems = {}, []
+    for f in files:
+        try:
+            with zipfile.ZipFile(os.path.join(PLUGINS, f)) as z:
+                manifests[f] = ElementTree.fromstring(z.read("ZapAddOn.xml"))
+        except (zipfile.BadZipFile, KeyError, ElementTree.ParseError):
+            problems.append(f"add-on {addon_id(f)} ({f}) has no ZapAddOn.xml this check can read")
+    for f, manifest in manifests.items():
+        for dep in manifest.findall("dependencies/addons/addon"):
+            need, spec = (dep.findtext("id") or "").strip(), (dep.findtext("version") or "").strip()
+            wanted = f"add-on {addon_id(f)} ({f}) needs add-on {need}" + (f" {spec}" if spec else "")
+            kept = [k for k in manifests if addon_id(k) == need]
+            if not kept:
+                problems.append(f"{wanted}, which the image does not keep")
+            for k in kept:
+                text = (manifests[k].findtext("version") or "").strip()
+                have = version(text)
+                met = None if have is None else in_range(have, spec)
+                if have is None:
+                    problems.append(f"{wanted}, and {k} declares no version this check can read")
+                elif met is None:
+                    problems.append(f"{wanted}, a version range this check cannot read")
+                elif not met:
+                    problems.append(f"{wanted}, and the image keeps {k} at {text}")
+    return problems
 
 
 def walk():
@@ -139,8 +265,10 @@ def is_program(path: str) -> bool:
     return head == b"\x7fELF" or head[:2] == b"#!"
 
 
-def stray_programs(root: str = "/") -> list[str]:
-    """Every program under `root` outside ALLOWED_PROGRAMS and Python's own library, sorted, as paths in the image."""
+def stray_programs(root: str = "/", mode: str = "baseline") -> list[str]:
+    """Every program under `root` outside the allow list of `mode` (ALLOWED_PROGRAMS) and Python's own library, sorted,
+    as paths in the image."""
+    allowed = ALLOWED_PROGRAMS[mode]
     out = []
     for top, dirs, files in os.walk(root, followlinks=False):
         here = "/" + os.path.relpath(top, root).lstrip(".").lstrip("/")
@@ -151,7 +279,7 @@ def stray_programs(root: str = "/") -> list[str]:
             continue
         for f in files:
             p = os.path.join(here.rstrip("/"), f) if here != "/" else "/" + f
-            if not ALLOWED_PROGRAMS.match(p) and is_program(os.path.join(top, f)):
+            if not allowed.match(p) and is_program(os.path.join(top, f)):
                 out.append(p)
     return sorted(out)
 
@@ -161,9 +289,17 @@ def sha256(path: str) -> str:
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-def strip() -> None:
+def pinned(mode: str) -> dict[str, str]:
+    """The add-on files `mode` keeps, each with its SHA-256. Raises ValueError for a mode that is not baseline or active."""
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}: the mode is baseline or active")
+    return MODES[mode]
+
+
+def strip(mode: str = "baseline") -> None:
+    addons = pinned(mode)
     for f in os.listdir(PLUGINS):
-        if f.endswith(".zap") and f not in ADDONS:
+        if f.endswith(".zap") and f not in addons:
             os.remove(os.path.join(PLUGINS, f))
     for p in extra_executables():
         if os.path.isdir(p) and not os.path.islink(p):
@@ -178,47 +314,73 @@ def strip() -> None:
     for p in list(walk()):
         if forbidden(p):
             os.remove(p)
-    for p in stray_programs():
+    for p in stray_programs(mode=mode):
         os.remove(p)
 
 
-def check() -> list[str]:
+def check(mode: str = "baseline") -> list[str]:
+    """Every problem with the image in `mode`. The baseline mode's checks of files, pins and rules say exactly what
+    they said before the active mode existed; the active mode also names an add-on on KEEP_OUT and a file of an add-on
+    on ACTIVE_DEPENDENCIES that is not its pinned file, and lets ACTIVE_RULE_ADDONS declare active rules. Both modes name every declared add-on dependency the image does not meet
+    (dependency_problems)."""
+    addons = pinned(mode)
+    active = mode == "active"
     problems = []
     for f in sorted(os.listdir(PLUGINS)):
         if not f.endswith(".zap"):
             continue
         path = os.path.join(PLUGINS, f)
         ident = addon_id(path)
-        if f not in ADDONS:
+        if active and ident in KEEP_OUT:
+            problems.append(f"add-on {ident} ({f}) is on the keep-out list")
+        if active and ident in ACTIVE_DEPENDENCIES and f not in addons:
+            problems.append(f"add-on {ident} ({f}) is a dependency the active image lets in at its pinned file alone")
+        if f not in addons:
             problems.append(f"add-on {ident} ({f}) is not on the allow list")
-        elif sha256(path) != ADDONS[f]:
+        elif sha256(path) != addons[f]:
             problems.append(f"add-on {f} does not match its pinned SHA-256")
-        if active_rules(path):
+        if active_rules(path) and not (active and ident in ACTIVE_RULE_ADDONS):
             problems.append(f"add-on {ident} ({f}) declares {active_rules(path)} active scan rules")
     present = {addon_id(os.path.join(PLUGINS, f)) for f in os.listdir(PLUGINS) if f.endswith(".zap")}
-    for needed in ("spider", "pscan", "pscanrules", "callhome"):
+    for needed in NEEDED[mode]:
         if needed not in present:
-            problems.append(f"add-on {needed} is missing; the baseline needs it")
-    missing = sorted(set(ADDONS) - set(os.listdir(PLUGINS)))
+            problems.append(f"add-on {needed} is missing; " + ("the active scan needs it" if active else "the baseline needs it"))
+    problems += dependency_problems()
+    missing = sorted(set(addons) - set(os.listdir(PLUGINS)))
     problems += [f"pinned add-on {f} is missing" for f in missing]
     problems += [f"{p} is not on the allow list of executables" for p in extra_executables()]
     problems += [f"{p} is still in the image" for p in walk() if forbidden(p)]
-    problems += [f"{p} is a program outside the allow list" for p in stray_programs()]
+    problems += [f"{p} is a program outside the allow list" for p in stray_programs(mode=mode)]
     problems += [f"{t} is still in the image" for t in REMOVE_TREES + REMOVE_FILES if os.path.lexists(t)]
     if not os.access("/usr/bin/java", os.X_OK) or not os.access("/usr/bin/python3", os.X_OK):
         problems.append("java or python3 is missing")
     return problems
 
 
+def kept(mode: str) -> str:
+    """The one line `harden.py check <mode>` prints when the image passes: how many add-on files it keeps, each one's
+    id and the version its ZapAddOn.xml declares, and that every add-on dependency they declare is met. Each Dockerfile
+    step needs this line, with the count it expects for its mode, beside exit 0."""
+    files = sorted(f for f in os.listdir(PLUGINS) if f.endswith(".zap"))
+    named = []
+    for f in files:
+        with zipfile.ZipFile(os.path.join(PLUGINS, f)) as z:
+            named.append(f"{addon_id(f)} {(ElementTree.fromstring(z.read('ZapAddOn.xml')).findtext('version') or '').strip()}")
+    return f"harden: the {mode} image keeps {len(files)} add-ons: {', '.join(named)}; every add-on dependency they declare is met"
+
+
 def main(argv: list[str]) -> int:
-    if argv[1:] == ["strip"]:
-        strip()
-    elif argv[1:] != ["check"]:
-        print("usage: harden.py strip|check", file=sys.stderr)
+    step, mode = (argv[1:] + ["baseline"])[:2] if len(argv) in (2, 3) else ("", "")
+    if step not in ("strip", "check") or mode not in MODES:
+        print("usage: harden.py strip|check [baseline|active]", file=sys.stderr)
         return 2
-    problems = check()
+    if step == "strip":
+        strip(mode)
+    problems = check(mode)
     for p in problems:
         print(f"harden: {p}", file=sys.stderr)
+    if step == "check" and not problems:
+        print(kept(mode), file=sys.stderr)
     return 1 if problems else 0
 
 

@@ -553,7 +553,8 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-REPLAY_SENDS = 3  # lines in one replay's output, one per send
+REPLAY_SENDS = 3  # payload lines in one replay's output, one per send
+REPLAY_CONTROLS = 1  # control lines after them: the request with the attacked parameter left empty (replay.py --controls)
 REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/replay.py MAX_BODY)
 REPLAY_HEADERS_MAX = 200  # headers in one reply
 REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
@@ -578,6 +579,8 @@ def _replay_line(doc: Any, n: int, criteria: web.Table) -> dict[str, Any]:
         raise ParseError(f"replay line {n} is not a mapping")
     if doc.get("send") != n or type(doc.get("send")) is not int:
         raise ParseError(f"replay line {n} is not send {n}")
+    if "control" in doc and doc["control"] is not True:
+        raise ParseError(f"replay line {n}: control is not true")
     status = doc.get("status")
     if status is not None and (type(status) is not int or not 100 <= status <= 599):
         raise ParseError(f"replay line {n}: status is not an HTTP status")
@@ -614,6 +617,8 @@ def _replay_line(doc: Any, n: int, criteria: web.Table) -> dict[str, Any]:
         raise ParseError(f"replay line {n}: started is not text")
     return {
         "send": n,
+        # Only a control send's record holds the key, so a replay without one records what it did before.
+        **({"control": True} if "control" in doc else {}),
         "request_sha256": request,
         "status": status,
         "headers": kept,
@@ -634,7 +639,9 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
 
     The output repeats what the target sent, so every field is taken by name,
     typed and capped, and anything else is refused, as are more than three
-    lines and output that is not UTF-8. Header names are lowercased. A value is
+    payload lines and output that is not UTF-8. At most one control line may
+    follow them, marked `control: true`, after at least one payload line and
+    last. Header names are lowercased. A value is
     kept, cleaned, only for the header names the criteria table reads
     (verify.web.table, read when the parser runs), and only when it is at most 256 characters; a longer one, and
     every other header, keeps its name and no value. The body itself is never
@@ -645,8 +652,8 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     if len(data) > MAX_INPUT:
         raise ParseError(f"replay output is larger than {MAX_INPUT} bytes")
     lines = [x for x in utf8(data, "replay output").splitlines() if x.strip()]
-    if len(lines) > REPLAY_SENDS:
-        raise ParseError(f"replay output holds more than {REPLAY_SENDS} lines")
+    if len(lines) > REPLAY_SENDS + REPLAY_CONTROLS:
+        raise ParseError(f"replay output holds more than {REPLAY_SENDS + REPLAY_CONTROLS} lines")
     try:
         criteria = web.table()
     except VerifyError as exc:
@@ -656,6 +663,12 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     for n, raw in enumerate(lines, 1):
         doc = loads(raw, f"replay line {n}")
         records.append(_replay_line(doc, n, criteria))
+    # The control line comes last, after at least one payload line, and only once.
+    controls = [r["send"] for r in records if r.get("control")]
+    if controls and (len(controls) > REPLAY_CONTROLS or controls[-1] != len(records) or len(records) == 1):
+        raise ParseError("replay output holds a control line that is not the one last line after the sends")
+    if len(records) - len(controls) > REPLAY_SENDS:
+        raise ParseError(f"replay output holds more than {REPLAY_SENDS} payload lines")
     return records
 
 

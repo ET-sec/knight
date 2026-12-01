@@ -576,6 +576,22 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: nothing kept
 - Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/sandbox.py` `parse`
 
+### seccomp-copy
+
+- Where: `H/seccomp/<SHA-256>.json, in an owner-only seccomp folder of this user`
+- Holds: the bytes of the seccomp profile a profile names (a repository file under seccomp/), copied so Docker reads them for an exploit class call; no client content
+- Cap: one file per distinct seccomp profile; the repository holds a fixed, small set
+- Lifetime: a checked copy made before each exploit class call and read by Docker; reused and overwritten, not destroyed at close
+- Written by: `src/knight/container.py` `_seccomp_copy`
+
+### emit-calls-files
+
+- Where: `the folder knight verify --emit-calls names, one file per replay call (the group lowest finding id and the ordinal)`
+- Holds: the replay calls of exploit-source groups, each the call inputs and its argument hash, for knight approve --call; no client content, no evidence and no secret
+- Cap: three files per exploit-source finding group
+- Lifetime: the operator's, in a folder the operator names outside the Knight home; Knight makes them and never removes them
+- Written by: `src/knight/verifier.py` `emit_calls`
+
 ## E. Keys and secrets
 
 ### lab-tls-pair

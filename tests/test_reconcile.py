@@ -621,6 +621,11 @@ NMAP = profile.load("scout", "nmap")
 UNWRAPPED = profile.Profile({key: value for key, value in NMAP.data.items() if key != "output"})
 
 
+# The format of the one docker inspect that reads a guard's own address (guard.source_address), and an address for it.
+NETWORKS_FORMAT = "{{json .NetworkSettings.Networks}}"
+ADDRESS_OF_GUARD = "172.18.0.250"
+
+
 def _crashes_after_the_wait(monkeypatch, log, prof, argv, spec, commit_step=None):
     """Docker.run on the test daemon in a process that dies once the tool's docker run has returned, at the State read
     before the removal, so nothing Docker.run does after it runs. Each docker command it sends is a line of `log`, and
@@ -640,8 +645,12 @@ def _crashes_after_the_wait(monkeypatch, log, prof, argv, spec, commit_step=None
         if holder and sub == "exec":
             # The holder's "before" read: a clean, fresh parent, so the tool runs; the holder's run and rm fall through.
             return dockerinfo.Process(list(cmd), b"oom_kill 0\noom 0\nprocs 1\nlocalevents 0\n", b"", 0, False)
+        if sub == "inspect" and NETWORKS_FORMAT in dockerargv.args(cmd):
+            # The guard's own address, read once the guard is up and before the tool (guard.source_address): answered
+            # as a daemon answers it, so the process goes on to the tool's run.
+            return dockerinfo.Process(list(cmd), json.dumps({spec.network: {"IPAddress": ADDRESS_OF_GUARD}}).encode(), b"", 0, False)
         if sub == "inspect":
-            # The process is killed here, after the wait: its finally never runs.
+            # The tool container's State, read after the wait: the process is killed here, so its finally never runs.
             os._exit(23)
         return dockerinfo.Process(list(cmd), b"<nmaprun/>", b"", 0, False, stdin=kwargs.get("stdin"))
 
@@ -680,15 +689,16 @@ def test_a_crash_between_the_wait_and_the_remove_leaves_an_exited_container_reco
     if lookup:
         prof, argv, step = NMAP, NMAP.resolve_argv("juice-shop.lab.test"), None
     else:
-        prof, argv, step = UNWRAPPED, ["nmap", "-sT", "--top-ports", "100", ADDRESS], (lambda **_: _start(call_id) and None)
+        prof, argv, step = UNWRAPPED, ["nmap", "-sT", "--top-ports", "100", ADDRESS], (lambda **_source: _start(call_id) and None)
     log = tmp_path / "sent.jsonl"
     _dies(lambda: _crashes_after_the_wait(monkeypatch, log, prof, argv, spec, step), 23)
 
     # The process sent the container's docker run and the State read it died at, and no docker rm -f; the run carried
     # no --rm, so the daemon keeps the container, exited, with the labels of the call.
-    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    # The guard's own address read, if the call made one before its tool, is left out: it is no command of the tool's.
     # OOM-FC: before the tool, the holder reads the default runtime and the cgroup driver (two info), runs itself and
     # reads its "before" count (run, exec); then the tool's own run and the State read it died at.
+    sent = [cmd for cmd in (json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()) if NETWORKS_FORMAT not in dockerargv.args(cmd)]
     assert [dockerargv.sub(cmd) for cmd in sent] == ["info", "info", "run", "exec", "run", "inspect"]
     (tool_run,) = [cmd for cmd in sent if dockerargv.sub(cmd) == "run" and not any(isinstance(w, str) and w.endswith("-holder") for w in cmd)]
     assert "--rm" not in dockerargv.args(tool_run)

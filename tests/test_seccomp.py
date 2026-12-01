@@ -1,0 +1,289 @@
+"""seccomp/: Knight's seccomp profiles, each Docker's default with the names of a removal list taken out of its allow
+rules (scripts/make_seccomp.py), the vendored default held to the SHA-256 seccomp/README.md records, and the
+check_repo rule that holds every exploit class profile to one."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import re
+import shutil
+from pathlib import Path
+
+import gitrepo
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+SECCOMP = REPO / "seccomp"
+# The plan's starting removal list, and the part of it Docker's default allows, which is what zap-active.remove holds.
+STARTING = ("ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "keyctl", "add_key", "request_key", "userfaultfd",
+            "perf_event_open", "io_uring_setup", "io_uring_enter", "io_uring_register")
+REMOVED = ["ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "perf_event_open"]
+ARGS = argparse.Namespace(record_renders=False, strict_freshness=False)
+
+
+def _script(name: str):
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", REPO / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def allowed(doc: dict) -> set[str]:
+    """Every syscall name some SCMP_ACT_ALLOW rule of a profile names, whatever that rule's conditions."""
+    return {n for rule in doc["syscalls"] if rule["action"] == "SCMP_ACT_ALLOW" for n in rule.get("names", [])}
+
+
+def removal(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8").split()
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    """check_repo's seccomp check over a copied catalog, profiles and seccomp folder that git tracks."""
+    for d in ("catalog", "profiles", "seccomp"):
+        shutil.copytree(REPO / d, tmp_path / d)
+    gitrepo.init(tmp_path)
+    mod = _script("check_repo")
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+
+    def run():
+        gitrepo.stage(tmp_path, ".")
+        errors: list[str] = []
+        mod.check_seccomp(errors)
+        return errors
+
+    run.root = tmp_path
+    run.mod = mod
+    return run
+
+
+def test_the_zap_active_profile_is_dockers_default_minus_the_removal_list():
+    default_bytes = (SECCOMP / "docker-default.json").read_bytes()
+    default = json.loads(default_bytes)
+    active = json.loads((SECCOMP / "zap-active.json").read_bytes())
+    assert removal(SECCOMP / "zap-active.remove") == REMOVED
+    # A name no rule allows is refused: the default's action is an error, so removing a name from the allow rules
+    # refuses it.
+    assert default["defaultAction"] == active["defaultAction"] == "SCMP_ACT_ERRNO"
+    assert {k: v for k, v in active.items() if k != "syscalls"} == {k: v for k, v in default.items() if k != "syscalls"}
+    # Each allow rule is the default's rule less the removed names, a rule left with no name is dropped, and every
+    # other rule is the default's own, in the default's order.
+    want = []
+    for rule in default["syscalls"]:
+        if rule["action"] == "SCMP_ACT_ALLOW":
+            names = [n for n in rule["names"] if n not in REMOVED]
+            if not names:
+                continue
+            rule = {**rule, "names": names}
+        want.append(rule)
+    assert active["syscalls"] == want
+    assert allowed(default) - allowed(active) == set(REMOVED) and not allowed(active) & set(REMOVED)
+    # The committed file is byte for byte what the generator writes, and the checker regenerates and compares.
+    make = _script("make_seccomp")
+    assert make.cut(default_bytes, REMOVED) == (SECCOMP / "zap-active.json").read_bytes()
+
+
+def test_the_checker_refuses_a_generated_file_the_generator_would_not_write(tree):
+    assert tree() == []
+    path = tree.root / "seccomp" / "zap-active.json"
+    doc = json.loads(path.read_bytes())
+    doc["syscalls"][0]["names"].append("ptrace")
+    path.write_text(json.dumps(doc, indent="\t") + "\n", encoding="utf-8")
+    assert tree() == ["seccomp/zap-active.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and seccomp/zap-active.remove; run it"]
+    path.unlink()
+    # profiles/web/zap.active.yaml names the profile, so its loss is refused there too.
+    assert tree() == ["seccomp/zap-active.remove: has no seccomp/zap-active.json beside it; run scripts/make_seccomp.py",
+                      "profiles/web/zap.active.yaml: seccomp 'zap-active' names no seccomp/zap-active.json"]
+
+
+def test_every_removed_name_is_one_the_default_allows(tree):
+    default = json.loads((SECCOMP / "docker-default.json").read_bytes())
+    assert set(REMOVED) <= allowed(default)
+    # The starting list was trimmed to the names the default allows: the others it already refuses.
+    assert [n for n in STARTING if n in allowed(default)] == REMOVED
+    assert not {"keyctl", "add_key", "request_key", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register"} & allowed(default)
+    remove = tree.root / "seccomp" / "zap-active.remove"
+    remove.write_text(remove.read_text(encoding="utf-8") + "keyctl\n", encoding="utf-8")
+    assert "seccomp/zap-active.remove: keyctl is not a name seccomp/docker-default.json allows, so removing it changes nothing" in tree()
+    remove.write_text("ptrace\nptrace\n", encoding="utf-8")
+    assert "seccomp/zap-active.remove: names ptrace more than once" in tree()
+    remove.write_text("", encoding="utf-8")
+    assert "seccomp/zap-active.remove: names no syscall" in tree()
+
+
+def test_the_vendored_default_matches_its_recorded_sha256(tree):
+    text = (SECCOMP / "README.md").read_text(encoding="utf-8")
+    url = re.search(r"^- Source: <(https://\S+)>$", text, re.M).group(1)
+    commit = re.search(r"^- Commit: `([0-9a-f]{40})`", text, re.M).group(1)
+    recorded = re.search(r"^- SHA-256: `([0-9a-f]{64})`$", text, re.M).group(1)
+    assert url == f"https://raw.githubusercontent.com/moby/profiles/{commit}/seccomp/default.json"
+    assert hashlib.sha256((SECCOMP / "docker-default.json").read_bytes()).hexdigest() == recorded
+    # One byte changed in the vendored file, or a README that records no SHA-256, fails the checker.
+    vendored = tree.root / "seccomp" / "docker-default.json"
+    vendored.write_bytes(vendored.read_bytes().replace(b"SCMP_ACT_ERRNO", b"SCMP_ACT_ALLOW", 1))
+    got = hashlib.sha256(vendored.read_bytes()).hexdigest()
+    assert f"seccomp/docker-default.json: its SHA-256 is {got}, not the {recorded} seccomp/README.md records" in tree()
+    readme = tree.root / "seccomp" / "README.md"
+    readme.write_text(text.replace(f"- SHA-256: `{recorded}`", "- SHA-256: none"), encoding="utf-8")
+    assert "seccomp/README.md: records no source, commit and SHA-256 for seccomp/docker-default.json" in tree()
+
+
+def _exploit(tree, **keys):
+    """Write a copy of the zap baseline profile, its class set to exploit and `keys` set, and run the checker."""
+    path = tree.root / "profiles" / "web" / "zap.baseline.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data.update({"class": "exploit", **keys})
+    data = {k: v for k, v in data.items() if v is not None}
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return tree()
+
+
+def test_an_exploit_class_profile_with_no_seccomp_fails_check_repo(tree, monkeypatch, capsys):
+    at = "profiles/web/zap.baseline.yaml"
+    assert _exploit(tree) == [f"{at}: an exploit class profile names no seccomp profile; name one of seccomp/ (C3)"]
+    assert _exploit(tree, seccomp="zap-active") == []
+    assert _exploit(tree, seccomp="nosuch") == [f"{at}: seccomp 'nosuch' names no seccomp/nosuch.json"]
+    assert _exploit(tree, seccomp="docker-default") == [f"{at}: seccomp 'docker-default' names Docker's default itself, not a Knight profile cut from it"]
+    assert _exploit(tree, seccomp="zap-active", isolation="gvisor") == [f"{at}: seccomp 'zap-active' is for a runc profile, and this one names isolation 'gvisor'"]
+    # The checker runs the rule: every other check stands down, so the one error printed is this one.
+    _exploit(tree, seccomp=None)
+    for name in [n for n in vars(tree.mod) if n.startswith("check_") and n != "check_seccomp"]:
+        monkeypatch.setattr(tree.mod, name, lambda *args, **kwargs: None)
+    assert tree.mod.run(ARGS) == 1
+    out = capsys.readouterr().out
+    assert f"error: {at}: an exploit class profile names no seccomp profile; name one of seccomp/ (C3)" in out.splitlines()
+    assert "1 errors, 0 warnings" in out
+
+
+def test_an_exploit_class_profile_whose_seccomp_profile_keeps_a_tracing_call_fails_check_repo(tree):
+    """check_repo holds the removal list an exploit class profile runs under to at least
+    ptrace, process_vm_readv and process_vm_writev. Failed before its fix: a list without ptrace passed."""
+    floor = ("ptrace", "process_vm_readv", "process_vm_writev")
+    make = _script("make_seccomp")
+    default = (tree.root / "seccomp" / "docker-default.json").read_bytes()
+    remove = tree.root / "seccomp" / "zap-active.remove"
+    at = "profiles/web/zap.active.yaml"
+    for kept in floor:
+        names = [n for n in REMOVED if n != kept]
+        remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+        # The generated file matches its list, so the one error is the floor's.
+        (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
+        assert tree() == [f"{at}: seccomp 'zap-active' leaves {kept} allowed; an exploit class profile's seccomp profile "
+                          "removes at least ptrace, process_vm_readv and process_vm_writev (C3)"]
+    # kcmp and perf_event_open are belt and braces: a list of the three alone passes.
+    names = list(floor)
+    remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+    (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
+    assert tree() == []
+    # The floor is the exploit class's: a scan class profile may name a profile cut by less.
+    remove.write_text("kcmp\n", encoding="utf-8")
+    (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, ["kcmp"]))
+    path = tree.root / "profiles" / "web" / "zap.active.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    path.write_text(yaml.safe_dump({**data, "class": "scan"}, sort_keys=False), encoding="utf-8")
+    assert tree() == []
+    # The floor is one named constant, the three this test holds.
+    assert tree.mod.SECCOMP_FLOOR == floor
+
+
+def test_a_replay_runs_under_a_knight_seccomp_profile_cut_by_at_least_the_floor():
+    """A replay of exploit work runs the verify class replay profile, which named no seccomp
+    profile, so Docker's default applied to it. The profile names seccomp/replay.json, cut by at least the floor an
+    exploit class profile is held to, its SHA-256 is bound into the call's exec_sha256, and the container runs under a
+    copy of those bytes. Failed before its fix: the replay profile named none."""
+    import os
+
+    import dockerargv
+
+    from knight import binding, container, daemons, profile
+
+    prof = profile.load("web", "replay", catalog_profile="request")
+    assert prof.seccomp == "replay"
+    # A runc profile with no resolve step of its own, the only kind that may name one (profile.validate).
+    assert prof.data["class"] == "verify" and prof.data.get("isolation", "runc") == "runc" and "resolve_argv" not in prof.data
+    names = removal(SECCOMP / "replay.remove")
+    assert {"ptrace", "process_vm_readv", "process_vm_writev"} <= set(names)
+    default = (SECCOMP / "docker-default.json").read_bytes()
+    data = (SECCOMP / "replay.json").read_bytes()
+    assert _script("make_seccomp").cut(default, names) == data
+    bound = binding.members("web", "replay", "request", {"finding": "F-" + "0" * 24, "port": 80})
+    sha = hashlib.sha256(data).hexdigest()
+    assert bound["seccomp_sha256"] == sha
+    words = dockerargv.args(container.container_argv(prof, ["replay"], "container:knight-replay-guard", "knight-replay", "r1", "lab-001", "web",
+                                                     "knight-replay:test", daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, sha)))
+    copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{sha}.json"
+    assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
+
+
+def test_the_mcp_call_profiles_run_under_a_knight_seccomp_profile_cut_by_the_floor():
+    """The mcp-call call and call_token profiles are exploit class under runc, so
+    each names seccomp/mcp-call.json, cut by the same five names as zap-active and replay and by at least the floor, its
+    SHA-256 bound into the call's exec_sha256, and the container runs under a copy of those bytes. Both profiles are
+    covered, call which presents no token and call_token which takes one on standard input. Failed before the change:
+    both profiles named no seccomp, so Docker's default applied and profile.load refused them."""
+    import os
+
+    import dockerargv
+
+    from knight import binding, container, daemons, profile
+
+    default = (SECCOMP / "docker-default.json").read_bytes()
+    names = removal(SECCOMP / "mcp-call.remove")
+    assert {"ptrace", "process_vm_readv", "process_vm_writev"} <= set(names)
+    data = (SECCOMP / "mcp-call.json").read_bytes()
+    assert _script("make_seccomp").cut(default, names) == data
+    sha = hashlib.sha256(data).hexdigest()
+    for prof_name, inputs in (("call", {"port": 80}), ("call_token", {"port": 80, "foreign_server": "reports"})):
+        prof = profile.load("mcp", "mcp-call", catalog_profile=prof_name)
+        assert prof.seccomp == "mcp-call"
+        assert prof.data["class"] == "exploit" and prof.data.get("isolation", "runc") == "runc" and "resolve_argv" not in prof.data
+        assert binding.members("mcp", "mcp-call", prof_name, inputs)["seccomp_sha256"] == sha
+        words = dockerargv.args(container.container_argv(prof, ["mcp_call"], "container:knight-mcp-call-guard", "knight-mcp-call", "r1", "lab-001", "mcp",
+                                                         "knight-mcp-call:test", daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, sha)))
+        copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{sha}.json"
+        assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
+
+
+def test_a_profile_that_takes_a_finding_is_held_to_the_floor_whatever_its_own_class(tree):
+    """The replay profile is class verify in its file, but a replay of exploit work is exploit
+    class by the gate's call_class, so check_repo holds the seccomp profile it names to SECCOMP_FLOOR as it holds an
+    exploit class profile's. Failed before its fix: a replay.remove without ptrace passed with 0 errors."""
+    make = _script("make_seccomp")
+    default = (tree.root / "seccomp" / "docker-default.json").read_bytes()
+    remove = tree.root / "seccomp" / "replay.remove"
+    full = removal(remove)
+    assert tree() == []
+    for kept in tree.mod.SECCOMP_FLOOR:
+        names = [n for n in full if n != kept]
+        remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+        # replay.active and replay.request both take a finding and name seccomp 'replay', so the generated file's floor
+        # violation is reported for each, named by its profile file.
+        (tree.root / "seccomp" / "replay.json").write_bytes(make.cut(default, names))
+        tail = (f"seccomp 'replay' leaves {kept} allowed; the seccomp profile of a profile that takes a finding, "
+                "whose replay of exploit work is exploit class, removes at least ptrace, process_vm_readv and process_vm_writev (C3)")
+        assert tree() == [f"profiles/web/replay.active.yaml: {tail}", f"profiles/web/replay.request.yaml: {tail}"]
+
+
+def test_a_profile_that_takes_a_finding_names_a_seccomp_profile(tree):
+    """A profile with a `finding` input names a seccomp profile, as an exploit class profile
+    does, though its file says class verify. Failed before its fix: replay.request.yaml with no seccomp key passed."""
+    path = tree.root / "profiles" / "web" / "replay.request.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert data["class"] == "verify" and data["inputs"]["finding"] == {"type": "finding"}
+    path.write_text(yaml.safe_dump({k: v for k, v in data.items() if k != "seccomp"}, sort_keys=False), encoding="utf-8")
+    assert tree() == ["profiles/web/replay.request.yaml: a profile that takes a finding, whose replay of exploit work is exploit class, "
+                      "names no seccomp profile; name one of seccomp/ (C3)"]
+    # A verify profile that takes no finding is not held to it.
+    data["inputs"] = {k: v for k, v in data["inputs"].items() if k != "finding"}
+    path.write_text(yaml.safe_dump({k: v for k, v in data.items() if k != "seccomp"}, sort_keys=False), encoding="utf-8")
+    assert tree() == []
+
+
+def test_a_profile_with_its_own_resolve_step_and_a_seccomp_key_fails_check_repo(tree):
+    """check_repo refuses a profile file that names seccomp and has
+    resolve_argv, as profile.validate does at load. Failed before its fix: the pair passed."""
+    at = "profiles/web/zap.baseline.yaml"
+    assert _exploit(tree, seccomp="zap-active", resolve_argv=["nmap", "-sL", "{target}"]) == [
+        f"{at}: seccomp 'zap-active' is refused on a profile with its own resolve_argv; its name lookup runs the same profile under no bound seccomp hash"]

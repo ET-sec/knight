@@ -20,7 +20,7 @@ Some rules are not open to a vote, because removing them would make Knight unsaf
 
 ## Becoming a maintainer
 
-A contributor with a sustained record of reviewed, merged work, including at least one change to the gate or a lane with tests, may be invited to become a maintainer. Maintainers are added to CODEOWNERS. Changes to `policy/`, `catalog/` and `.github/` always need maintainer review. CODEOWNERS names the maintainer; the branch ruleset requires the six<!--fact:required_checks--> checks but does not yet require that review, so it is a manual step until required reviewers are turned on.
+A contributor with a sustained record of reviewed, merged work, including at least one change to the gate or a lane with tests, may be invited to become a maintainer. Maintainers are added to CODEOWNERS. Changes to `policy/`, `catalog/` and `.github/` always need maintainer review. CODEOWNERS names the maintainer; the branch ruleset requires the seven<!--fact:required_checks--> checks but does not yet require that review, so it is a manual step until required reviewers are turned on.
 
 ## Changes to this document
 

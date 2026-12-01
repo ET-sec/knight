@@ -565,6 +565,40 @@ def test_replay_v1_keeps_listed_header_values_only():
             pytest.fail(why)
 
 
+# A replay of a row verified on a body marker ends with one control send, the same request with
+# the attacked parameter left empty, which the tool prints last and marks. This test failed before the fix.
+def test_replay_v1_keeps_one_control_line_and_only_as_the_last():
+    records = parse.parse("replay_v1", replay_lines({}, {}, {}, {"control": True}, body=b"SQLITE_ERROR"))
+    assert [r["send"] for r in records] == [1, 2, 3, 4] and [r.get("control") for r in records] == [None, None, None, True]
+    assert records[3]["markers"] == ["SQLITE_ERROR"]
+    # A record of a payload send holds no control key, so a replay without a control send records what it did before.
+    assert "control" not in records[0]
+    one = parse.parse("replay_v1", replay_lines({}, {"control": True}))
+    assert [r.get("control") for r in one] == [None, True]
+    refused = {
+        "a fourth payload line": replay_lines({}, {}, {}, {}),
+        "a control line before a payload line": replay_lines({}, {"control": True}, {}),
+        "two control lines": replay_lines({}, {}, {}, {"control": True}, {"control": True}),
+        "a control line alone": replay_lines({"control": True}),
+        "a control mark that is not true": replay_lines({}, {"control": False}),
+        "a control mark that is text": replay_lines({}, {"control": "yes"}),
+        "a fifth line": replay_lines({}, {}, {}, {}, {"control": True}),
+    }
+    for why, data in refused.items():
+        with pytest.raises(parse.ParseError):
+            parse.parse("replay_v1", data)
+            pytest.fail(why)
+
+
+def test_replay_v1_counts_its_lines_before_it_reads_any():
+    # One line more than the sends and the control is refused by its count, before a line is decoded, so output that
+    # holds too many lines costs no JSON read however its lines are written.
+    data = b"not json\n" * (parse.REPLAY_SENDS + parse.REPLAY_CONTROLS + 1)
+    with pytest.raises(parse.ParseError) as err:
+        parse.parse("replay_v1", data)
+    assert str(err.value) == f"replay output holds more than {parse.REPLAY_SENDS + parse.REPLAY_CONTROLS} lines"
+
+
 # --- lone surrogates and digits that are not ASCII ----------------------------------------
 # A JSON escape such as "\ud800" names half of a surrogate pair. json.loads turns it into a lone surrogate, a code point
 # UTF-8 cannot encode, so a parser that kept it would hand the run record text no writer can encode, and one that

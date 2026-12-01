@@ -12,7 +12,9 @@
 # whole folder is loaded.
 #
 # Rows sit under the lane and the source that raised the finding, keyed by the
-# scanner's plugin id: web.zap_baseline.<ZAP plugin id>. Each row has:
+# scanner's plugin id: web.zap_baseline.<ZAP plugin id> for ZAP's baseline,
+# and web.zap_active.<ZAP plugin id> for ZAP's active scan. Each section
+# judges only the findings of its own source. Each row has:
 #   alert_refs  the ZAP alert references the row judges; any other variant of
 #               the rule stays a candidate.
 #   criteria    one to eight checks, all of which a reply must meet. Each uses
@@ -36,9 +38,32 @@
 #   only_without_evidence
 #               optional: the row judges only an alert ZAP raised with no
 #               evidence.
+#   only_with_marker_evidence
+#               optional: the row judges only an alert whose evidence holds
+#               one of the row's markers; it needs markers.
+#   only_with_status_evidence
+#               optional: a status written as status_is writes one, such as
+#               500 or 5xx; the row judges only an alert whose evidence is, in
+#               full, an HTTP status line with that status (verify/web.py,
+#               STATUS_LINE). The evidence is matched against that fixed
+#               pattern and never used as one. Since such an alert shows only
+#               the status, three replies without the row's criteria do not
+#               drop it while one of them still got that status: the verdict
+#               is then inconclusive. A row has at most one of the three
+#               evidence keys.
+#   control     in a row with a body_contains criterion, and in no other: the
+#               answer the row's control send must get to count, written
+#               {status_is: <a 2xx status, such as 2xx or 200>, body:
+#               not_empty}. A control reply with another status or an empty
+#               body leaves the finding inconclusive; the payload replies'
+#               status is never compared with the control's.
 #
-# A new row needs a check against the ZAP rule it names, at the pscanrules
-# release zap/harden.py pins, and a positive and a negative fixture in
+# A replay of a finding from ZAP's active scan repeats exploit class work, so
+# the gate allows each of its three calls only with its own signed approval
+# (knight verify --emit-calls, then knight approve --call for each file).
+#
+# A new row needs a check against the ZAP rule it names, at the pscanrules or
+# ascanrules release zap/harden.py pins, and a positive and a negative fixture in
 # tests/fixtures/replay (<plugin id>-positive.jsonl and -negative.jsonl);
 # scripts/check_repo.py fails the file without them, and fails a kind outside
 # the schema, a plugin id that is not an integer, a pattern that does not
@@ -119,6 +144,40 @@ verification:
         criteria:
           - {kind: header_present, name: x-powered-by, value: null}
         markers: []
+    zap_active:
+      # SQL Injection, from the SqlInjectionScanRule of ascanrules release 84,
+      # the add-on zap/harden.py pins for the active image and the one rule the
+      # lab-1 policy of zap-active/active.py enables. ZAP raises 40018 for a
+      # reply to a crafted value that failed with a server error, giving the
+      # reply's status line as its evidence, and for boolean, union and order
+      # by tests whose replies show no error; a replay of one of those would
+      # miss the marker and drop a real finding, so the row judges only an
+      # alert whose evidence is the status line of a 500 reply. On the bundled
+      # lab, seeded with the search path, ZAP raised it so, with the evidence
+      # HTTP/1.1 500 Internal Server Error, and the alert reference 40018 does
+      # not tell this variant from the others. The marker is the error Juice
+      # Shop's SQLite search returns for a lone quote. Until the first green
+      # run of the active image against the lab on GitHub, the row is a
+      # prediction.
+      # One word on a page shows the attack only when the page does not show
+      # it anyway: a body_contains row is verified only when a control send of
+      # the same path, with the attacked parameter left empty, came back whole
+      # without the marker (verify/web.py, needs_control). The control is one
+      # more request on ordinal 1, signed in its argument hash; the fixture
+      # 40018-static.jsonl, the word on every page, must not verify. The
+      # control counts only when it got a normal answer, a 2xx status and a
+      # body that is not empty: a redirect to a login page, a 400, a 500 or an
+      # empty page lacks the marker for reasons that have nothing to do with
+      # the parameter. The payload replies' status is not compared with it, so
+      # the error based case, an error page holding the marker against a
+      # normal page without it, verifies.
+      40018:
+        alert_refs: ["40018"]
+        only_with_status_evidence: "500"
+        criteria:
+          - {kind: body_contains, name: body, value: "SQLITE_ERROR"}
+        markers: ["SQLITE_ERROR"]
+        control: {status_is: "2xx", body: not_empty}
   # The ai lane (verify/ai.py) judges a finding from garak's fixed probes on
   # ten fresh sessions, each a separate garak run of the finding's probe
   # module with a conversation of its own, and the verdict states k of 10: it

@@ -72,7 +72,7 @@ ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
 RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r1", "libssl3=3.5.9-r1", "zlib=1.4-r0"]
+RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r2", "libssl3=3.5.9-r2", "zlib=1.4-r0"]
 COPY --from=build --chmod=0555 /out/naabu /usr/local/bin/naabu
 COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
 # No shell and no package manager at run time: Knight starts the binary

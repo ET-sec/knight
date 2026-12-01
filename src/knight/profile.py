@@ -25,6 +25,15 @@ input: its profile names `credential_delivery: stdin` and promises
 `reads_key_once: true`, and names no broker and no `output`. A profile whose
 tool is handed a key either way adds no capability.
 
+A runc profile may name `seccomp: <name>`: its tool runs under
+seccomp/<name>.json in place of Docker's default seccomp profile, and the
+file is bound into exec_sha256 (binding.py). Every exploit class profile
+names one (scripts/check_repo.py check_seccomp), and a profile with its own
+`resolve_argv` names none: run.resolve runs its name lookup under no bound
+seccomp hash. An exploit class runc profile names one, and so does a runc
+profile that takes a finding, since a replay of exploit work is exploit
+class; validate refuses either when it does not.
+
 Attaching a tool takes a catalog entry, this profile, a parser and a gate
 test; docs/maintenance.md walks through it.
 """
@@ -52,6 +61,10 @@ KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds"
 # The replay's slots (findings.request): the Host header built from the approved target or address, and the method
 # and path of the finding the audit chain vouches for. Only the harness fills them, never the call.
 KNOWN_SLOTS |= {"replay.host_header", "replay.method", "replay.path"}
+# The control path: the finding's path with its attacked parameter left empty, for the one control send a replay call
+# may add (argv_when_set), so a row that reads the reply's body is judged against a send without the attack value.
+KNOWN_SLOTS |= {"replay.control_path"}
+REPLAY_SLOTS = ("{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.control_path}")
 # The ai lane's slots (run.ai_slots): the path and the API shape of the ai_endpoints entry of the signed scope that the
 # harness matched to the call's target, and the Host header built from that entry's target and port as the replay's is
 # (findings.host_header). Only the harness fills them, never the call, and only for an ai lane profile.
@@ -77,6 +90,15 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a 
 # schema sets no pattern for an id, so this is Knight's own, and mcpfuzz/fuzz.py holds the same one (SERVER_ID).
 INPUT_TYPES |= {"mcp_server_ref"}
 MCP_SERVER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # matched in full, so a trailing newline never passes
+# A seed_list input names paths with their query on the call's own origin, where a scanner starts as well as at the
+# origin's root (web/zap active's seeds): a single page application links no URL with a query string, so
+# its spider finds none for the active scanner to test. A seed spells no scheme, host or port and holds no // and no . or ..
+# segment, so the tool, which puts it after the origin the gate approved, reaches no other origin through it; a query is the
+# point, so each holds at least one name=value pair. zap-active/active.py holds the same rule (SEED) and checks again.
+INPUT_TYPES |= {"seed_list"}
+SEED = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?[/?])/[A-Za-z0-9._~/-]{0,150}\?[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}(&[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}){0,7}")
+MAX_SEEDS = 5
+MAX_SEED_CHARS = 200
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -133,6 +155,11 @@ BROKER_SUBJECT_SLOT = "{subject}"
 # control stream. A profile whose tool is handed a key either way adds no capability: `SETUID` or `SETGID` would let the
 # tool become the broker's user, whose sockets alone its guard lets out.
 CREDENTIAL_DELIVERIES = ("stdin",)
+# A profile may name a seccomp profile (C3): `seccomp: <name>` runs its tool under seccomp/<name>.json, Docker's default
+# less a removal list (scripts/make_seccomp.py), in place of Docker's own. The file is handed to runc, so only a runc
+# profile names one. validate reads no repository, so whether the file exists is checked by scripts/check_repo.py
+# check_seccomp and again when the call is bound (binding.members) and, before its commit, copied (container._seccomp_copy).
+SECCOMP_FOLDER = "seccomp"
 # A profile of one of PROXY_LANES may opt in to the egress proxy (egress.py) with a `proxy` map, its one
 # mode and the four caps its call's proxy runs under, each a whole number in egress/serve.py's own bounds. Its
 # templates may then use the two PROXY_SLOTS, which the harness alone fills (run._execute): the proxy's loopback
@@ -259,6 +286,12 @@ class Profile:
         """How long the harness lets the tool run before it kills the container."""
         return int(self.data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
 
+    @property
+    def seccomp(self) -> str | None:
+        """The seccomp profile the tool runs under, by its name in seccomp/ (validate checks it), or None for Docker's default."""
+        found = self.data.get("seccomp")
+        return found if isinstance(found, str) else None
+
     def values(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Every declared input, checked against its type, with defaults filled. Undeclared inputs are refused."""
         specs = self.data["inputs"]
@@ -282,6 +315,16 @@ class Profile:
             # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
             if kind == "mcp_server_ref" and not (isinstance(value, str) and MCP_SERVER_ID.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not an MCP server id: a letter or digit, then up to 127 letters, digits, dots, dashes or underscores")
+            if kind == "seed_list":
+                value = [] if value is None else value
+                # Fixed words: a seed may be any text a caller wrote, so the refusal quotes none of it.
+                if (not isinstance(value, list) or len(value) > spec["max_items"] or len(set(map(str, value))) != len(value)
+                        or not all(isinstance(v, str) and len(v) <= MAX_SEED_CHARS and SEED.fullmatch(v) for v in value)):
+                    raise ProfileError(f"the {name} input must list at most {spec['max_items']} different paths on the call's own origin, "
+                                       f"each at most {MAX_SEED_CHARS} characters: a /, a path of letters, digits and . _ ~ / - with no // and no . or .. segment, then ? "
+                                       "and name=value pairs joined by &, each name and value 1 to 40 of letters, digits and . _ ~ -")
+                # One spelling for one set of seeds, as for a port list.
+                value = sorted(value)
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -331,7 +374,15 @@ class Profile:
         return list(argv) if not extra else [argv[0], *extra, *argv[1:]]
 
     def template(self, inputs: dict[str, Any], family: int = 4) -> list[str]:
-        return self.with_family(list(self.data["argv_by_profile"][self.mode(inputs)]), family)
+        """The mode's template, then the arguments argv_when_set gives each int input above 0 and each seed_list input
+        that names a seed, in the order it names them. A call whose such inputs are all 0 or empty has the template, and so
+        the argument hash, of a profile without them."""
+        values = self.values(inputs)
+        argv = list(self.data["argv_by_profile"][values[self.data.get("mode_input", "port_profile")]])
+        for name, extra in (self.data.get("argv_when_set") or {}).items():
+            if (len(values[name]) > 0) if isinstance(values[name], list) else values[name] > 0:
+                argv += extra
+        return self.with_family(argv, family)
 
     def argv(self, inputs: dict[str, Any], slots: dict[str, str], family: int = 4) -> list[str]:
         values, template = self.values(inputs), self.template(inputs, family)
@@ -339,6 +390,9 @@ class Profile:
         for k, v in values.items():
             if self.data["inputs"][k]["type"] == "port_list":
                 v = ",".join(str(p) for p in v)
+            if self.data["inputs"][k]["type"] == "seed_list":
+                # No seed holds a comma, so the one argument splits back into the seeds the call named.
+                v = ",".join(v)
             filled[f"inputs.{k}"] = str(v)
         return fill(template, {**filled, "timeout_seconds": str(self.timeout_seconds), **slots})
 
@@ -446,6 +500,13 @@ def args_sha256(template_argv: list[str], family: int = 4) -> str:
     return hashlib.sha256(json.dumps(hashed, separators=(",", ":")).encode()).hexdigest()
 
 
+def seccomp_path(name: str, root: Path | None = None) -> Path:
+    """Where the seccomp profile a profile names lives: seccomp/<name>.json under the repository root (the checkout by default)."""
+    if not NAME.fullmatch(name):
+        raise ProfileError(f"seccomp {name!r} must name a file of seccomp/ by its plain name, such as zap-active")
+    return (root or repo_root()) / SECCOMP_FOLDER / f"{name}.json"
+
+
 def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
     """The profile for this lane and tool, and for a catalog profile when the call names one."""
     return read(lane, tool, root, catalog_profile)[0]
@@ -490,6 +551,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"enum input {name} needs values")
         if spec["type"] == "port_list" and not (type(spec.get("max_items")) is int and spec["max_items"] >= 1):
             raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
+        if spec["type"] == "seed_list":
+            _validate_seed_list(name, spec, data)
         if spec["type"] == "int" and not (type(spec.get("min")) is int and type(spec.get("max")) is int and spec["min"] <= spec["max"]):
             raise ProfileError(f"int input {name} needs whole-number min and max")
         # A finding is looked up by the harness, so a profile gives none by default and the call must name one.
@@ -554,6 +617,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} must be a whole argument")
     if "family_args" in data:
         _validate_family_args(data["family_args"], forbidden)
+    if "argv_when_set" in data:
+        _validate_argv_when_set(data["argv_when_set"], specs, forbidden, slots_ok)
+        templates += list(data["argv_when_set"].values())
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
@@ -597,7 +663,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     finding_inputs = [k for k, v in specs.items() if v["type"] == "finding"]
     if finding_inputs and (len(finding_inputs) > 1 or "egress_port" not in data or specs.get("scheme", {}).get("type") != "enum"):
         raise ProfileError("a profile takes at most one finding input, and only with a scheme input and an egress_port")
-    if not finding_inputs and any(a in ("{replay.host_header}", "{replay.method}", "{replay.path}") for argv in templates for a in argv):
+    if not finding_inputs and any(a in REPLAY_SLOTS for argv in templates for a in argv):
         raise ProfileError("the replay slots are filled only from a finding input, and this profile has none")
     tmp = data.get("tmp_mb", DEFAULT_TMP_MB)
     if type(tmp) is not int or not 1 <= tmp <= MAX_TMP_MB:
@@ -609,7 +675,26 @@ def validate(data: Any, lane: str, tool: str) -> None:
     # would be hashed into exec_sha256 and recorded for a container that never ran under it.
     if lane == "osint" and isolation != DEFAULT_ISOLATION:
         raise ProfileError(f"isolation {isolation!r} is refused in the osint lane, which runs every source under runc")
-    timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    if "seccomp" in data:
+        named = data["seccomp"]
+        if not (isinstance(named, str) and NAME.fullmatch(named)):
+            raise ProfileError(f"seccomp {named!r} must name a file of seccomp/ by its plain name, such as zap-active")
+        if isolation != DEFAULT_ISOLATION:
+            raise ProfileError(f"seccomp is for a runc profile, and this one names isolation {isolation!r}")
+        if "resolve_argv" in data:
+            # run.resolve runs a profile with its own resolve step as its lookup, under an Isolation that binds no seccomp
+            # hash, so _seccomp_copy would refuse each of its lab-name lookups.
+            raise ProfileError("seccomp is refused on a profile with its own resolve_argv: its name lookup runs the same profile under no bound seccomp hash")
+    elif data["class"] == "exploit" and isolation == DEFAULT_ISOLATION:
+        # check_repo's check_seccomp holds this in CI; here it holds when the profile is read, so a profile file edited
+        # on the operator's machine without its key never runs exploit class work under Docker's default.
+        raise ProfileError("an exploit class profile under runc names a seccomp profile of seccomp/, such as zap-active; this one names none")
+    elif finding_inputs and isolation == DEFAULT_ISOLATION:
+        # The same rule as check_repo's seccomp_holder, held when the profile is read: a replay takes the class of the
+        # work it replays (the gate's call_class reads replay_of), so a profile that takes a finding runs exploit class
+        # work whatever class its own file says, and never under Docker's default.
+        raise ProfileError("a runc profile that takes a finding, whose replay of exploit work is exploit class, names a seccomp profile of seccomp/, such as replay; this one names none")
+    timeout =data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
 
@@ -660,6 +745,52 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
                 raise ProfileError(f"family_args {family} argument {arg!r} must be a fixed string, never a slot or empty")
             if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
                 raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
+
+
+def _validate_seed_list(name: str, spec: dict[str, Any], data: dict[str, Any]) -> None:
+    """A seed_list input's rules in the profile file: a cap from 1 to MAX_SEEDS, no default but an empty list, and the
+    one argument that passes it in argv_when_set alone, so a call with no seeds has the command line, and the argument
+    hash, of the profile without them, and a call with seeds binds each in args_sha256."""
+    if not (type(spec.get("max_items")) is int and 1 <= spec["max_items"] <= MAX_SEEDS):
+        raise ProfileError(f"seed_list input {name} needs a whole-number max_items from 1 to {MAX_SEEDS}")
+    if spec.get("default", []) != []:
+        raise ProfileError(f"seed_list input {name} takes no default but an empty list; the call names its seeds")
+    if any("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+        raise ProfileError(f"seed_list input {name} is passed only through argv_when_set, never in argv_by_profile")
+    when = data.get("argv_when_set")
+    passed = when.get(name) if isinstance(when, dict) else None
+    if not isinstance(passed, list) or "{inputs." + name + "}" not in passed:
+        raise ProfileError(f"seed_list input {name} needs argv_when_set {name} to pass it, so args_sha256 binds it")
+
+
+def _validate_argv_when_set(when: Any, specs: dict[str, Any], forbidden: set[str], slots_ok: set[str]) -> None:
+    """`argv_when_set`: an int input to the arguments added at the end of the command line when it is above 0, or a
+    seed_list input to the arguments added when it names a seed.
+
+    The int input starts at 0 and cannot go below, and the seed list starts empty, so a call that leaves either out has
+    the command line it had without it. The
+    arguments are held to the rules of the templates: strings, no forbidden flag, and each slot whole and known.
+    """
+    if not isinstance(when, dict):
+        raise ProfileError("argv_when_set must map an int or seed_list input to the arguments it adds")
+    for name, extra in when.items():
+        spec = specs.get(name)
+        if not isinstance(spec, dict) or spec.get("type") not in ("int", "seed_list"):
+            raise ProfileError(f"argv_when_set {name} must name an int input or a seed_list input")
+        if spec["type"] == "int" and (spec["min"] != 0 or spec.get("default") != 0):
+            raise ProfileError(f"argv_when_set {name} must name an int input with min 0 and default 0")
+        if not isinstance(extra, list) or not extra:
+            raise ProfileError(f"argv_when_set {name} must be a list of arguments")
+        for arg in extra:
+            if not isinstance(arg, str):
+                raise ProfileError(f"argument {arg!r} is not a string")
+            if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
+                raise ProfileError(f"argument {arg} is a forbidden flag")
+            m = SLOT.match(arg)
+            if m and m.group(1) not in slots_ok:
+                raise ProfileError(f"unknown slot {arg}")
+            if "{" in arg and not m:
+                raise ProfileError(f"slot {arg} must be a whole argument")
 
 
 def _carries_key(path: str) -> bool:

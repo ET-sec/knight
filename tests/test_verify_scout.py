@@ -30,7 +30,11 @@ SOURCE = {"run_id": "s1", "chain_seq": 3, "record": "s1-agent-probe.json", "reco
           "resolved_address": "172.18.0.2"}
 ORIGIN = {"scheme": "http", "port": 3000}
 # The pinned table hashes of the other lanes, which the scout part must not move (tests/test_verify_mcp.py pins them too).
-WEB_TABLE_SHA256 = "375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737"
+# Recorded again when the table got the row of ZAP's active scan, rule 40018. before the scout rows came in; the scout
+# part moved nothing. Confirmed by computing web.table().sha256 on 79d67fdc in a throwaway worktree.
+# Recorded again when row 40018 changed: it judges the alert whose evidence is the status line of a 500 reply
+# (only_with_status_evidence) in place of the one whose evidence holds its marker; the web table hashes 8cf88b10....
+WEB_TABLE_SHA256 = "8cf88b10283ccdc4d2819806e25a38adc586bbcde88c295b6ff53acccfe71550"
 
 
 def platforms(fixture: str) -> list[dict]:

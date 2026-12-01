@@ -24,6 +24,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | knight-re | The confined VM on a Mac that artifact calls are designed to run in, under gVisor; no call is routed there yet ([decision 0020](decisions/0020-knight-re-confined-vm.md)). It is started only through `vm/knight-re.sh` inside a macOS sandbox profile. See [runtime.md](runtime.md) |
 | knight-net | The confined VM on a Mac that every web call of a scope naming `web_daemon: knight-net` runs in, built from knight-re's template and sandbox profiles, with a rootless Docker daemon and no gVisor; recreated per engagement. See [runtime.md](runtime.md), section 12 |
 | Isolation basis | What a call on knight-net's daemon ran on, written as `isolation_basis` in its run record and its `call` entry: `confined_vm_runc` on a Mac when every knight-net row of `knight doctor --role net` passed inside the call, or `ci_stand_in` on the CI runner, which has no knight-net and gives test evidence only |
+| Seccomp profile | The list of system calls a container may make (seccomp is the Linux kernel's secure computing mode). Every exploit class tool profile names one from `seccomp/`, which Docker gets as `--security-opt seccomp=<path>` and whose SHA-256 is bound into the call's `exec_sha256`; ZAP's `active` profile runs under Docker's default less the calls that read or trace another process. See [seccomp/README.md](../seccomp/README.md) |
 | Harness | The code loop that takes the selected job, checks it, runs the tool, and stores the result. The only code that runs tools |
 | Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |
 | Decision review | Before an exploit or capture step, two sets of fixed checks (Skeptic and Defender) write notes for and against the job. The notes are recorded and advisory; they cannot change the gate, the formula or the approval |
@@ -73,6 +74,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Standing approval | An entry in the signed scope that approves one lane, tool, profile and target for the whole engagement, at autonomy level `standing` or `autonomous`. It must name `exec_sha256`, the hash of what the call runs, as `knight tools list` prints it; an edit that moves the hash ends the approval until the scope is signed again |
 | Autonomy level | `ask`, `standing` or `autonomous`, signed into the scope: how much exploit and capture work runs without a signature per call. See [scope.md](scope.md#autonomy-and-never-auto-effects) |
 | Never-auto effect | Privilege escalation, credential use, persistence, data change, or exploit or capture work no plan chose. A call with one needs a signature at every autonomy level unless the scope allows the effect by name under `autonomy.allow_never_auto` |
+| Signed-only call | A call no standing approval, autonomy level or `autonomy.allow_never_auto` entry covers: it runs only with its own signed approval, for the exact call or from a signed plan batch the harness expands into one per call. Exploit class web work that changes data or uses credentials, such as ZAP's `active` profile, and every replay of exploit class work are signed-only |
 | Planned call | A call from `knight plan --calls-out` that names a plan hash and rank. The harness marks it `planned`, and the claim in the call's commit, just before the tool starts, refuses it if it differs from its plan |
 | Commit point | The one `call_started` entry a call writes under the audit chain's lock once its tool's egress guard is up, just before the tool starts. It holds the call's start, its plan claim and its approval spend, so a call refused or stopped before it spends nothing (`src/knight/commit.py`) |
 | Stale plan | A plan with anything after its head in the audit chain that could change it: other calls, a halt or resume, a revoked credential, a stopped lane. Entries that change no fact, such as plan records, advisor calls, credential issues and renewals and the owner's proof checks, never count; claims, plan check and the estimate share that one list (`decision.NO_FACT`). Run `knight plan` again and approve the new plan |
@@ -83,7 +85,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Planner | Code that classifies and scores findings, builds the attack graph and selects the next job; it holds no tools |
 | Selector | The part of the planner that takes the top-ranked candidate job, with ties broken in a fixed order, so the same inputs always give the same plan |
 | Advisor | An optional model that proposes candidate jobs by reference and writes Skeptic and Defender notes. It never chooses which job runs |
-| Verifier | The component that reproduces each finding with a second tool against fixed criteria. Today `knight verify` does this for ZAP baseline findings with Knight's replay tool and the criteria table in `catalog/verification.yaml` ([tools/web.md](tools/web.md#free-verification-replay)) |
+| Verifier | The component that reproduces each finding with a second tool against fixed criteria. Today `knight verify` does this for the findings of ZAP's baseline and active scans with Knight's replay tool and the criteria table in `catalog/verification.yaml`, and replays an active scan's finding only under a signed approval for each replay call ([tools/web.md](tools/web.md#free-verification-replay)) |
 | Verified | A finding whose replay reproduced it: every reply met every criterion of its rule's row. Recorded as a `finding_replayed` entry in the audit chain |
 | Dropped | A finding whose replay did not reproduce it: every reply arrived and none met the criteria. Recorded as a `finding_dropped` entry with the reason and the replay evidence; it stays in the record for the tester of record |
 | Inconclusive | A replay that cannot decide: a reply missing or cut short, replies that disagree, or a call refused, failed or halted. Recorded as a `finding_replay_inconclusive` entry and leaves the finding where it was |
@@ -107,3 +109,12 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Capture witness | CI infrastructure, not a Knight control: a packet capture on the CI runner's own network namespace, outside every container. Each live test reads it back and judges it against the audit chain while the capture is still running, and the stop step after the tests fails the job when the capture dropped a packet ([witness.md](witness.md)). In prose it is an independent measurement. It is neither the `capture` lane of the catalog nor the audit witness that co-signs chain checkpoints in the editions research |
 | Decoy | A target the scope flags as a trap; the gate refuses it and the lane stops |
 | SOC | Security operations center, the defender's monitoring team |
+| AJAX | Asynchronous JavaScript and XML: a page that fetches data after it has loaded |
+| AWS | Amazon Web Services, Amazon's cloud |
+| CSP | Content Security Policy, the response header that tells a browser what a page may load |
+| GRC | Governance, risk and compliance; docs/grc.md is Knight's register |
+| JDK | Java Development Kit, the Java compiler and tools |
+| JRE | Java Runtime Environment, the runtime ZAP runs on |
+| MB | Megabyte |
+| SARIF | Static Analysis Results Interchange Format, the JSON format code scanning tools read |
+| SOAP | Simple Object Access Protocol, an XML format for web services |

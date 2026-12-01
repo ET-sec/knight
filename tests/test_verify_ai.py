@@ -210,7 +210,7 @@ def test_the_web_lane_still_uses_three_sends():
 
 def test_the_ai_rows_keep_the_web_tables_hash_and_check_the_profiles_probes():
     # The web table's hash covers its own part alone, so the ai rows moved no verdict's table hash.
-    assert web.table().sha256 == "375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737"
+    assert web.table().sha256 == "8cf88b10283ccdc4d2819806e25a38adc586bbcde88c295b6ff53acccfe71550"
     assert set(web.table().doc["verification"]) == {"version", "web"}
     doc = ai.load(ROOT)
     assert ai.table_problems(doc) == []

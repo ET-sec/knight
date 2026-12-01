@@ -13,7 +13,8 @@ import pytest
 import yaml
 
 import childenv
-from knight import advisor, parse, plan, schema
+from knight import advisor, gate, opa, parse, plan, schema
+from opabin import needs_opa
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "evals" / "advisor" / "cases"
@@ -228,8 +229,8 @@ def test_a_done_job_shows_only_plain_names_and_the_inputs_its_profile_declares()
 
 def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
-    # The agent probe joined with its promotion to current.
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
+    # The agent probe joined with its promotion to current; replay/active joined from M3b part 1b.
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("ai", "garak", "fixed-probes"), ("mcp", "mcp-fuzz", "authorization"), ("mcp", "mcp-fuzz", "definitions"), ("mcp", "mcp-fuzz", "protocol"), ("mcp", "mcp-scan", "inspect"), ("scout", "agent-probe", "fingerprint"), ("scout", "naabu", None), ("scout", "nmap", None), ("web", "replay", "active"), ("web", "replay", "request"), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[7]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
@@ -238,20 +239,57 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
 def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):
     shutil.copytree(ROOT / "catalog", tmp_path / "catalog")
     shutil.copytree(ROOT / "profiles", tmp_path / "profiles")
-    # A metasploit profile file the harness could load, as one would be once someone writes it.
+    # A metasploit profile file the harness could load, as one would be once someone writes it. It is classed scan here,
+    # in the file and the catalog, so the menu's own exploit and capture filter is not what keeps it off.
     data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
-    data.update({"tool": "metasploit", "lane": "infra", "class": "exploit", "catalog_profile": "check"})
+    data.update({"tool": "metasploit", "lane": "infra", "class": "scan", "catalog_profile": "check"})
     data["argv_by_profile"] = {k: ["metasploit", *v[1:]] for k, v in data["argv_by_profile"].items()}
     data.pop("resolve_argv", None)
     (tmp_path / "profiles" / "infra").mkdir()
     (tmp_path / "profiles" / "infra" / "metasploit.check.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
-    assert not any(m["tool"] == "metasploit" for m in advisor.menu(tmp_path))
-    # Off the list, the same file puts it on the menu, so the profile is not what keeps it off.
     path = tmp_path / "catalog" / "tools.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["catalog"]["tools"]["metasploit"]["profiles"]["check"] = "scan"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert not any(m["tool"] == "metasploit" for m in advisor.menu(tmp_path))
+    # Off the list, the same file puts it on the menu, so the profile is not what keeps it off.
     doc["catalog"]["tools"]["metasploit"].pop("grandfathered", None)
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")
     assert ("infra", "metasploit", "check") in [(m["lane"], m["tool"], m["profile"]) for m in advisor.menu(tmp_path)]
+
+
+@pytest.mark.parametrize("klass, offered", [("exploit", False), ("capture", False), ("scan", True)])
+def test_the_menu_never_offers_exploit_or_capture_work_that_has_a_profile_file(tmp_path, klass, offered):
+    # Failed before it for exploit and capture: the menu listed every runnable
+    # profile of a current tool whatever its class, so once ZAP's active profile had a file the model was offered it.
+    shutil.copytree(ROOT / "catalog", tmp_path / "catalog")
+    shutil.copytree(ROOT / "profiles", tmp_path / "profiles")
+    data = yaml.safe_load((ROOT / "profiles" / "web" / "zap.baseline.yaml").read_text(encoding="utf-8"))
+    data.update({"id": "zap.active", "catalog_profile": "active", "class": klass})
+    (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    path = tmp_path / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["catalog"]["tools"]["zap"]["profiles"]["active"] = klass
+    doc["catalog"]["tools"]["zap"].pop("planned_profiles", None)
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    listed = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu(tmp_path)]
+    assert (("web", "zap", "active", klass) in listed) is offered
+    assert ("web", "zap", "baseline", "scan") in listed
+    assert not [m for m in listed if m[3] in ("exploit", "capture")]
+
+
+@needs_opa
+def test_the_classes_the_menu_leaves_out_are_the_gates_gated_classes(tmp_path):
+    # advisor.MENU_NEVER was a list of its own, so a class the gate came to gate would still be
+    # offered to the model. The gate's set is read from the rule files gate.ask loads, through the session's OPA.
+    loads = [arg for rel in gate.RULE_FILES for arg in ("-d", str(ROOT / rel))]
+    proc = subprocess.run(
+        opa.argv("eval", "--format", "json", *loads, "data.knight.gate.gated_classes"),
+        capture_output=True, text=True, timeout=30, check=True, env={}, cwd=tmp_path,
+    )
+    gated = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+    assert gated and isinstance(gated, list)
+    assert advisor.MENU_NEVER == frozenset(gated)
 
 
 def test_a_scope_the_planner_refuses_gives_no_view():
@@ -627,8 +665,10 @@ def test_mcp_call_is_not_on_the_advisor_menu_and_a_proposal_for_it_is_refused(mo
     # A proposal naming it is a menu problem, whatever its inputs.
     assert kinds(advisor.check(answer(CALL_JOB), v)) == ["menu"]
     assert kinds(advisor.check(answer(dict(CALL_JOB, profile="call_token")), v)) == ["menu"]
-    # The set is what keeps it off: without it, the menu would offer the call profile.
+    # The set keeps it off, and since K4 its exploit class keeps it off too (MENU_NEVER); clear both and the call
+    # profile shows (call_token stays off, it names credential_delivery).
     monkeypatch.setattr(advisor, "NOT_ON_MENU", frozenset())
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
     assert [(m["lane"], m["tool"], m["profile"]) for m in advisor.menu() if m["tool"] == "mcp-call"] == [("mcp", "mcp-call", "call")]
 
 

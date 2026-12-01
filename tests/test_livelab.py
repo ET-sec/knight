@@ -501,14 +501,95 @@ def test_mcp_profile_removes_the_mcp_services_when_the_body_fails_and_when_the_l
 INSTALLS_ITSELF = "live/test_tools_install_live.py"
 
 
+def _has_lab_tools(tree: ast.Module) -> bool:
+    """Whether a module imports livelab's lab_tools, or defines a lab_tools fixture of its own in its place, as the M3b
+    exit test does for its macOS mode: an autouse fixture whose body calls livelab.seed, itself or through a function
+    of the module whose body does (the exit test's seed_tools)."""
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    return any(
+        (isinstance(n, ast.ImportFrom) and n.module == "livelab" and "lab_tools" in {a.name for a in n.names})
+        or (isinstance(n, ast.FunctionDef) and n.name == "lab_tools" and any(_autouse_fixture(d) for d in n.decorator_list)
+            and (_calls(n, "livelab.seed") or any(_calls(n, name) and _calls(f, "livelab.seed") for name, f in functions.items() if f is not n)))
+        for n in tree.body)
+
+
+def _calls(function: ast.FunctionDef, name: str) -> bool:
+    """Whether a function's body calls `name`, spelled as the call's function."""
+    return any(isinstance(c, ast.Call) and ast.unparse(c.func) == name for c in ast.walk(function))
+
+
+def _autouse_fixture(decorator: ast.expr) -> bool:
+    """Whether a decorator is `pytest.fixture(..., autouse=True)`, so pytest runs the fixture for every test in the module."""
+    return (isinstance(decorator, ast.Call) and ast.unparse(decorator.func) == "pytest.fixture"
+            and any(k.arg == "autouse" and isinstance(k.value, ast.Constant) and k.value.value is True for k in decorator.keywords))
+
+
 def test_every_module_with_live_lab_tests_imports_lab_tools():
     found = {}
     for path, _, tree in _live_functions():
-        found[path.relative_to(TESTS).as_posix()] = any(
-            isinstance(n, ast.ImportFrom) and n.module == "livelab" and "lab_tools" in {a.name for a in n.names}
-            for n in tree.body)
+        found[path.relative_to(TESTS).as_posix()] = _has_lab_tools(tree)
     assert INSTALLS_ITSELF in found and not found.pop(INSTALLS_ITSELF)
     assert len(found) >= 15 and [rel for rel, imports in found.items() if not imports] == []
+
+
+# A lab_tools fixture of a module's own stands in for livelab's only when pytest runs it for every test, as livelab's does,
+# and its body seeds the homes: it calls livelab.seed itself or through a function of the module that does.
+PLANTED = '''
+import os
+
+import livelab
+import pytest
+
+live = pytest.mark.skipif(os.environ.get("KNIGHT_LAB_TESTS") != "1", reason="set KNIGHT_LAB_TESTS=1 with Docker running")
+
+
+{helper}{decorator}
+def lab_tools(request, monkeypatch):
+    {body}
+
+
+@live
+def test_live():
+    pass
+'''
+
+
+@pytest.mark.parametrize(("decorator", "counts"), [
+    ("@pytest.fixture(autouse=True)", True),
+    ("@pytest.fixture", False),
+    ("@pytest.fixture()", False),
+    ("@pytest.fixture(autouse=False)", False),
+    ("@pytest.fixture(scope='module')", False),
+    ("@other.fixture(autouse=True)", False),
+    ("@pytest.fixture(autouse=1)", False),
+    ("@pytest.mark.usefixtures('fixture')", False),
+])
+def test_a_local_lab_tools_counts_only_as_an_autouse_pytest_fixture(decorator, counts):
+    tree = ast.parse(PLANTED.format(decorator=decorator, helper="", body="livelab.seed(monkeypatch, {})"))
+    assert [n.name for n in livemods.live_functions(tree, livemods.LAB)] == ["test_live"]
+    assert _has_lab_tools(tree) is counts
+
+
+# An autouse lab_tools that seeds nothing counted, so a live module
+# could copy the exit test's pattern and run its live tests in homes with no tools manifest. The `pass` case below
+# failed before _has_lab_tools read the fixture's body.
+SEEDS = "def seed_tools(request, monkeypatch):\n    livelab.seed(monkeypatch, {})\n\n\n"
+SEEDS_NOTHING = "def seed_tools(request, monkeypatch):\n    pass\n\n\n"
+
+
+@pytest.mark.parametrize(("helper", "body", "counts"), [
+    ("", "livelab.seed(monkeypatch, {})", True),
+    ("", "pass", False),
+    ("", "seed(monkeypatch, {})", False),
+    ("", "other.seed(monkeypatch, {})", False),
+    ("", "livelab.seed", False),
+    (SEEDS, "seed_tools(request, monkeypatch)", True),
+    (SEEDS_NOTHING, "seed_tools(request, monkeypatch)", False),
+    ("", "seed_tools(request, monkeypatch)", False),
+])
+def test_a_local_lab_tools_counts_only_when_its_body_seeds_the_homes(helper, body, counts):
+    tree = ast.parse(PLANTED.format(decorator="@pytest.fixture(autouse=True)", helper=helper, body=body))
+    assert _has_lab_tools(tree) is counts
 
 
 def test_lab_tools_acts_only_on_a_live_lab_test(monkeypatch):
@@ -569,3 +650,224 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]
     assert calls[0][3] == supply.screen().lock_sha256
+
+
+# --- The M3b exit test's macOS mode -----------------------------
+# On a Mac the lanes daemon is Docker Desktop, and knight-net refuses every call while Docker Desktop's VM runs beside it,
+# so the exit test's macOS mode reaches knight-net alone: no lanes daemon, no lab.up, no knight tools install. The
+# exit module skips without KNIGHT_LAB_TESTS=1, so its macOS mode is run here against fake daemons. Each test below
+# failed before its fix.
+
+
+def test_the_m3b_exit_tests_make_ready_every_image_a_call_on_knight_net_can_run():
+    # lab-3 failed the approved active scan twice with "image builds on knight-net
+    # are refused ... holder was not built there". Every call that carries an id runs its tool under a holder of its
+    # own (src/knight/container.py HOLDER_FOLDER), and the exit test's hand-written lists of images made ready for
+    # knight-net left the holder out. The list now comes from images.net_images(), which the export and
+    # vm/knight-net.sh build read too; an image it names that is not a build folder would be left out of the list, and
+    # this fails. Runs off CI, since the exit module skips without the lab. Failed before its change: the exit module
+    # had no net_images.
+    import test_m3b_exit
+    from knight import container, images
+
+    wanted = images.net_images()
+    assert [("build", name) for name in test_m3b_exit.net_images()] == wanted
+    assert ("build", container.HOLDER_FOLDER) in wanted
+
+
+def test_the_m3b_exit_tests_scan_said_names_counts_and_ids_only(monkeypatch):
+    # lab-3's fourth red run left `found` empty and printed only []. scan_said reads the sealed zap
+    # records of the run and prints, per record, its status, exit code, count of parsed alerts and their alert ids,
+    # and nothing a target wrote. Failed before its change: the module had no scan_said.
+    import test_m3b_exit
+    from knight import records
+
+    class Reader:
+        def vouched_records(self, upto=None, statuses=("done",), run_id=None):
+            assert statuses == ("done", "failed") and run_id == "m3b-active"
+            return None, [
+                ({}, {"tool": "guard", "record": "g.json"}, {"status": "done"}),
+                ({}, {"tool": "zap", "record": "z.json"}, {"status": "done", "exit_code": 0, "alerts": [
+                    {"alert_ref": "40018", "alert": "<script>a target's words</script>"}, {"alert_ref": "40018-1"}, {"alert_ref": "40018"}]}),
+            ]
+
+    monkeypatch.setattr(records, "open", lambda eng: Reader())
+    said = test_m3b_exit.scan_said("e", "m3b-active")
+    assert said == "record z.json: status done, exit 0, 3 alerts, ids ['40018', '40018-1']"
+    assert "script" not in said
+    monkeypatch.setattr(records, "open", lambda eng: type("Empty", (), {"vouched_records": lambda self, **kw: (None, [])})())
+    assert test_m3b_exit.scan_said("e", "m3b-active") == "no finished zap record of m3b-active"
+
+
+def test_the_m3b_exit_witness_asks_no_lanes_daemon_once_the_stand_in_links_its_socket(tmp_path, monkeypatch, real_knight_net, real_lanes):
+    # lab-3 failed the approved active scan at its first witness: flushed asked
+    # daemons.lanes() again after the CI stand-in had linked knight-net's socket to the lanes socket, and lanes()
+    # refused, rightly, a lanes context that reaches knight-net. The stand-in's link is made here in a folder of the
+    # test's own, so the real lanes() refuses as it did on the runner; the helpers the witness calls then reach only the
+    # lanes daemon the knight_net fixture resolved before the link and handed on. Failed before its change: the helpers
+    # took no daemon, and flushed and lab_hosts called daemons.lanes().
+    import ast
+
+    import test_m3b_exit
+    from knight import images
+
+    target = tmp_path / "lanes.sock"
+    target.touch()
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.symlink_to(target)
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    lanes = daemons.Daemon("lanes-test", f"unix://{target}")
+    monkeypatch.setattr(daemons, "_inspect", lambda name, env, failure: lanes)
+    with pytest.raises(daemons.DaemonError, match="reaches knight-net's daemon"):
+        daemons.lanes()
+    asked = []
+
+    def docker(*args, daemon=None, **options):
+        assert daemon is lanes, f"docker {args[:2]} was not handed the fixture's lanes daemon"
+        asked.append(args[0] if args[0] != "network" else "network inspect")
+        out = {"ps": "knight-lab-juice-shop-1\n", "inspect": "172.30.0.5\n", "network": '[{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1"}]', "run": ""}[args[0]]
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    def ensure(name, root=None, *, daemon, **kwargs):
+        assert daemon is lanes, f"images.ensure {name} was not handed the fixture's lanes daemon"
+        asked.append(f"ensure {name}")
+        return f"knight-{name}:test"
+
+    monkeypatch.setattr(livelab, "docker", docker)
+    monkeypatch.setattr(images, "ensure", ensure)
+    monkeypatch.setattr(test_m3b_exit.secrets, "randbelow", lambda n: 1)
+    seen = [test_m3b_exit.witness.Packet(1, "172.30.0.9", "172.30.0.5", 6, 40000, 3000, 0),
+            test_m3b_exit.witness.Packet(2, "172.30.0.9", "172.30.0.5", 6, 40001, 20001, 1)]
+    monkeypatch.setattr(test_m3b_exit.witness, "read_capture", lambda data, live=False: test_m3b_exit.witness.Capture(1, seen, 0, [], False))
+    pcap = tmp_path / "lab.pcap"
+    pcap.write_bytes(b"")
+    assert test_m3b_exit.lab_hosts(lanes) == {"172.30.0.5"}
+    assert test_m3b_exit.gateways(lanes) == {"172.30.0.1"}
+    assert test_m3b_exit.flushed(pcap, "172.30.0.5", lanes) == seen[:1]
+    assert asked == ["ps", "inspect", "network inspect", "ensure nmap", "run"]
+    # And no helper of the module asks for the lanes daemon itself: only the fixture does, before the link.
+    tree = ast.parse(Path(test_m3b_exit.__file__).read_text(encoding="utf-8"))
+    callers = {fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+               for node in ast.walk(fn) if isinstance(node, ast.Call) and ast.unparse(node.func) == "daemons.lanes"}
+    assert callers == {"knight_net"}
+
+
+def test_the_m3b_exit_tests_mac_mode_builds_no_lanes_daemon_command(tmp_path, monkeypatch, real_knight_net):
+    import test_m3b_exit
+    from knight import confine, images, lab
+
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    net = daemons.knight_net()
+    assert net is not None and net.on_knight_net
+    built = []
+
+    def lanes(path=None):
+        built.append(("daemons.lanes", None))
+        return daemons.Daemon("lanes-test", "unix:///knight-test/lanes.sock")
+
+    def ensure(name, root=None, *, daemon, **kwargs):
+        built.append((f"images.ensure {name}", daemon.host))
+        return f"knight/{name}:test"
+
+    def started(cmd, *args, **kwargs):
+        raise AssertionError(f"the macOS mode started a command of its own: {cmd}")
+
+    monkeypatch.setattr(daemons, "lanes", lanes)
+    monkeypatch.setattr(lab, "up", lambda *args, **kwargs: built.append(("lab.up", None)))
+    monkeypatch.setattr(images, "ensure", ensure)
+    monkeypatch.setattr(lab, "up_net", lambda daemon, root=None: built.append(("lab.up_net", daemon.host)))
+    monkeypatch.setattr(lab, "status_net", lambda daemon: {"juice-shop": "healthy"})
+    monkeypatch.setattr(confine, "net_problems", lambda: [])
+    monkeypatch.setattr(subprocess, "run", started)
+    monkeypatch.setattr(subprocess, "Popen", started)
+    assert test_m3b_exit.mac_net() == net
+    assert built == [*((f"images.ensure {name}", net.host) for name in test_m3b_exit.net_images()), ("lab.up_net", net.host)]
+    # A Docker Desktop still running is named in the failure, before any daemon is asked anything.
+    built.clear()
+    monkeypatch.setattr(confine, "net_problems", lambda: ["Docker Desktop's VM runs beside knight-net; quit it"])
+    with pytest.raises(AssertionError, match="Docker Desktop's VM runs beside knight-net; quit it"):
+        test_m3b_exit.mac_net()
+    assert built == []
+
+
+def test_the_m3b_exit_tests_mac_mode_seeds_its_homes_from_the_tools_the_owner_names(tmp_path, monkeypatch):
+    import test_m3b_exit
+    from knight import supply
+
+    files = {supply.MANIFEST: b'{"m": 1}', supply.MACHINE_LOCK: b'{"l": 1}', supply.TOOLS_CHAIN: b"chain\n"}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    monkeypatch.setattr(livelab, "installed_tools", lambda *args: pytest.fail("knight tools install ran in the macOS mode"))
+    monkeypatch.setenv("KNIGHT_NET_TESTS", "1")
+    monkeypatch.setenv(test_m3b_exit.NET_TOOLS, str(tmp_path))
+    assert test_m3b_exit.mac_tools() == files
+    (tmp_path / supply.TOOLS_CHAIN).unlink()
+    with pytest.raises(pytest.fail.Exception, match=f"{test_m3b_exit.NET_TOOLS} names {tmp_path}, which holds no {supply.TOOLS_CHAIN}"):
+        test_m3b_exit.mac_tools()
+    monkeypatch.delenv(test_m3b_exit.NET_TOOLS)
+    with pytest.raises(pytest.fail.Exception, match=f"set {test_m3b_exit.NET_TOOLS}"):
+        test_m3b_exit.mac_tools()
+
+
+# --- The exit test's own lab_tools picks the tools by platform -----
+# The test above reaches mac_tools alone, so a lab_tools that ran knight tools install on macOS would pass it. The test
+# below failed before the fixture's body moved into test_m3b_exit.seed_tools, which it calls.
+
+
+def test_the_m3b_exit_tests_seed_tools_seeds_the_owners_tools_on_macos_and_the_install_elsewhere(tmp_path, monkeypatch):
+    import test_m3b_exit
+    from knight import supply
+
+    files = {supply.MANIFEST: b'{"m": 1}', supply.MACHINE_LOCK: b'{"l": 1}', supply.TOOLS_CHAIN: b"chain\n"}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    monkeypatch.setenv("KNIGHT_NET_TESTS", "1")
+    monkeypatch.setenv(test_m3b_exit.NET_TOOLS, str(tmp_path))
+    factory = object()
+    request = types.SimpleNamespace(node=object(), getfixturevalue={"tmp_path_factory": factory}.__getitem__)
+    seeded, installs = [], []
+    monkeypatch.setattr(livelab, "lab_test", lambda node: node is request.node)
+    monkeypatch.setattr(livelab, "seed", lambda mp, got: seeded.append((mp, got)))
+    monkeypatch.setattr(livelab, "installed_tools", lambda f: installs.append(f) or {"installed": b"1"})
+    monkeypatch.setattr(sys, "platform", "darwin")
+    test_m3b_exit.seed_tools(request, monkeypatch)
+    assert seeded == [(monkeypatch, files)] and installs == []
+    monkeypatch.setattr(sys, "platform", "linux")
+    test_m3b_exit.seed_tools(request, monkeypatch)
+    assert seeded[1:] == [(monkeypatch, {"installed": b"1"})] and installs == [factory]
+    # A test that is not a live lab test is left alone on either platform.
+    monkeypatch.setattr(livelab, "lab_test", lambda node: False)
+    for name in ("darwin", "linux"):
+        monkeypatch.setattr(sys, "platform", name)
+        test_m3b_exit.seed_tools(request, monkeypatch)
+    assert len(seeded) == 2 and installs == [factory]
+
+
+# --- knight approve --call refused the exit test's active call with "call is missing args_sha256" --
+# The exit test's own approve helper handed knight approve the call as active_call wrote it, with no argument hash, which
+# an operator copies from `knight run --dry-run` before signing. The test below failed before the helper did that.
+
+@pytest.mark.parametrize("daemon", [{"web_daemon": "knight-net"}, {}], ids=["knight-net scope", "scope with no web_daemon"])
+def test_the_m3b_exit_tests_approve_signs_the_active_call_with_the_argument_hash_a_dry_run_prints(tmp_path, monkeypatch, capsys, daemon):
+    import json
+
+    import test_m3b_exit
+    from knight import approval, cli
+
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    eng = "m3b-approve-helper"
+    path, public, _verified = livelab.signed(tmp_path, eng, limits=test_m3b_exit.LIMITS, **daemon)
+    call = test_m3b_exit.active_call(tmp_path, eng, "m3b-active")
+    out = test_m3b_exit.approve(path, public, call, tmp_path / "approval.json")
+    # The hash the approval holds is the one `knight run --dry-run` prints for the same call file.
+    capsys.readouterr()
+    code = cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(call), "--dry-run"])
+    shown = capsys.readouterr()
+    assert code == 0, shown
+    signed = approval.load_json(out, "approval")
+    assert signed["args_sha256"] == json.loads(shown.out)["args_sha256"]
+    assert json.loads(call.read_text())["args_sha256"] == signed["args_sha256"]

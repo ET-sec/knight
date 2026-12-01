@@ -6,6 +6,8 @@ config/** text eol=lf
 tests/property/data/** text eol=lf
 # The demo bundle holds a hash-linked audit chain and sealed binary records, so no checkout may rewrite a byte of it.
 demo/** -text
+# The vendored seccomp default is held to its recorded SHA-256, and the profiles cut from it are hashed into exec_sha256.
+seccomp/** -text
 # The frozen copy of that bundle and its report goldens, recorded before call entries carried source_address and
 # attack_ids; it holds no Joust entry.
 tests/fixtures/demo-v1/** -text

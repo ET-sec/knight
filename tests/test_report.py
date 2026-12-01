@@ -429,6 +429,41 @@ def test_a_dropped_finding_in_section_6_cites_all_three_replay_entries(home, sig
     assert {drop["seq"], *(r["seq"] for r in reps)} <= seqs_of(raw, row[1])
 
 
+REPLAY_APART = ("The replay is a separate request a target can tell apart from the scan: it sends Knight's own fixed User-Agent and "
+                "no cookie or session, so a clean answer to it does not show that the weakness is gone.")
+
+
+def plain_lines(raw: bytes, n: int) -> list[str]:
+    """The lines of section `n` as a reader sees them, blank ones left out."""
+    return [t for t in (text_of(line.encode()).strip() for line in section(raw, n).split("\n")) if t]
+
+
+def test_a_drop_by_replays_says_from_report_4_on_that_a_target_can_tell_the_replay_from_the_scan(home, signed):
+    # The replay sends a fixed User-Agent and no cookie, so a target that answers it cleanly
+    # moves a finding to section 6 as not reproduced. From knight.report/5 on, the line of such a drop says in both tiers
+    # that the replay is a request a target can tell apart from the scan. A candidate carries no such line, and the
+    # renderers /1 to /3 print none, so a report they wrote reads and lints as it did.
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    reps = three(f, "10038-negative.jsonl")
+    for tier, raw in render_and_lint(signed, FIVE).items():
+        assert REPLAY_APART not in text_of(raw), tier
+    drop = three_verdict("finding_dropped", f, reps)
+    assert drop["data"]["result"] == "not_reproduced"
+    four = render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        lines = plain_lines(four[tier], 6)
+        assert lines.count(REPLAY_APART) == 1, tier
+        at = lines.index(REPLAY_APART)
+        assert lines[at - 1].startswith("Dropped: finding ") and "result not_reproduced by knight verify" in lines[at - 1], (tier, lines[at - 1])
+        assert text_of(four[tier]).count(REPLAY_APART) == 1, tier
+    for renderer in ("knight.report/1", "knight.report/2", "knight.report/3"):
+        for tier, raw in render_and_lint(signed, renderer).items():
+            assert REPLAY_APART not in text_of(raw), (renderer, tier)
+            assert any(line.startswith("Dropped: finding ") for line in plain_lines(raw, 6)), (renderer, tier)
+
+
 def test_an_inconclusive_verdict_in_section_6_cites_the_entries_that_finished(home, signed):
     # The second call failed and the third was never made: the verdict names the two calls that reached the chain,
     # the failed one as its replay entry, and the line cites both with the verdict.
@@ -554,7 +589,7 @@ def started_entries() -> list[dict]:
     return [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
 
 
-def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, keys, signed, monkeypatch):
+def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, keys, signed, monkeypatch, frozen_table):
     # The renderer rises to knight.report/2 and knight.report/1 stays readable, so a
     # report rendered before the rise renders again as it was, still lints and still lints as signed. The chain holds a
     # verdict on three replay calls, a later verdict on three more and an inconclusive verdict whose third call failed;
@@ -568,7 +603,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     report = importlib.import_module("knight.report")
     path, pub = signed
     notes = report.load_notes(NOTES)
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4") and report.RENDERER == "knight.report/4"
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5") and report.RENDERER == "knight.report/5"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -597,10 +632,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/4, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/5, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/4`" in raw
+    assert b"Renderer\\: `knight.report/5`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -608,11 +643,11 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/4"
+    assert entry["data"]["renderer"] == "knight.report/5"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
-    with pytest.raises(report.ReportError, match="knight.report/5"):
-        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/5")
+    with pytest.raises(report.ReportError, match="knight.report/99"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/99")
 
 
 def steady(raw: bytes) -> str:
@@ -620,7 +655,7 @@ def steady(raw: bytes) -> str:
     return hashlib.sha256(re.sub(rb"`knight\.report/[0-9]+`", b"`knight.report/N`", raw, count=1)).hexdigest()
 
 
-def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeypatch):
+def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeypatch, frozen_table):
     # Compatibility pin: a chain written the old way, one replay call carrying the three sends and a verdict
     # with no replay_entries, renders the bytes main rendered, apart from the renderer its header names. The two
     # fixtures are both tiers knight.report/1 renders for this chain under the held clock, the bytes an older Knight
@@ -639,7 +674,209 @@ def test_a_verdict_with_one_replay_entry_renders_as_it_did(home, signed, monkeyp
     assert f", judged on replay entry {rep['seq']}: " in ver[0] and seqs_of(full, ver[1]) == {v["seq"], rep["seq"]}
     assert b"Replay 1 of" not in full and b"Replay 1 of" not in clean
     at_main = [(GOLDEN / f"report-1-one-entry-{tier}.md").read_bytes() for tier in report.TIERS]
-    assert [steady(full), steady(clean)] == [steady(raw) for raw in at_main]
+    # knight.report/3 renders main's bytes apart from the renderer; /4, the default, prints its own by-design table.
+    three_ = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/3")
+    assert [steady(report.render(three_, "full")), steady(report.render(report.sanitize(three_, ENGAGEMENT), "sanitized"))] == [steady(raw) for raw in at_main]
+    assert [steady(full), steady(clean)] != [steady(raw) for raw in at_main]
+
+
+# --- knight.report/5: the by-design table per renderer, and the isolation basis of a finding's calls ---
+
+FIVE = "knight.report/5"
+# The by-design table knight.report/1 to /3 print and record, as golden-lab-full.md printed it before /4.
+TABLE_3_SHA256 = "276769b57ba4114260c2978d708c0423ea1b11d529178cb278cc09b9409ab9d1"
+STAND_IN = "This finding came from a test stand-in, not a confined VM; it is test evidence only."
+
+
+def render_and_lint(signed, renderer: str) -> dict[str, bytes]:
+    """Both tiers under `renderer`, each written and linted clean; the rendered bytes by tier."""
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES), renderer=renderer)
+    raws = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raws[tier] = report.render(m, tier)
+        kept, entry = report.write(m, tier, raws[tier])
+        assert entry["data"]["renderer"] == renderer
+        assert entry["data"]["by_design_sha256"] == report.by_design(renderer)[1]
+        assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], (renderer, tier)
+    return raws
+
+
+def on_knight_net(monkeypatch, basis: str) -> list[int]:
+    """A scan, three replays of the CSP finding at / and the verdict that verifies it, every call written by the real
+    run.write_record with `basis` in its extra, as run.execute writes a call on knight-net; the four call entries."""
+    real = run.write_record
+    monkeypatch.setattr(run, "write_record", lambda result, extra, may_run=None: real(result, {**extra, "isolation_basis": basis}, may_run))
+    scan()
+    f = csp_at_root()
+    three_verdict("finding_replayed", f, three(f, "10038-positive.jsonl"))
+    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    assert len(calls) == 4 and all(e["data"]["isolation_basis"] == basis for e in calls)
+    return [e["seq"] for e in calls]
+
+
+def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
+    # New reports take knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
+    # still lints. A renderer this version does not hold renders nothing.
+    report = importlib.import_module("knight.report")
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE) and report.RENDERER == FIVE
+    verified_csp()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    assert model.renderer == FIVE
+    four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
+    for tier in report.TIERS:
+        assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
+        # A lanes call carries no isolation basis, so neither renderer names one.
+        assert b"Isolation basis" not in four[tier] and b"Isolation basis" not in three_[tier]
+    with pytest.raises(report.ReportError, match="knight.report/99"):
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/99")
+
+
+def test_the_by_design_table_is_per_renderer_and_a_3_report_lints_with_its_own(home, signed, monkeypatch):
+    # /1 to /3 keep the table and the hash they printed; /4 changes only the exploit class row, which says where that
+    # work runs and names what comes later in M3b. Each report prints and records its own renderer's table, and lint
+    # holds a report to the table of the renderer it names.
+    report = importlib.import_module("knight.report")
+    old = [report.by_design(r) for r in ("knight.report/1", "knight.report/2", "knight.report/3")]
+    assert all(t == old[0] for t in old) and old[0][1] == TABLE_3_SHA256
+    rows, sha = report.by_design(FIVE)
+    assert (rows, sha) == (report.BY_DESIGN, report.BY_DESIGN_SHA256) and sha != TABLE_3_SHA256
+    changed = [(a, b) for a, b in zip(old[0][0], rows, strict=True) if a != b]
+    assert [a[0] for a, _b in changed] == ["Exploit class web work"]
+    (_area, reason), = [b for _a, b in changed]
+    for words in ("confined", "runc", "guard", "gvisor", "out of band callbacks", "the two account replayer", "the browser crawl", "m3b"):
+        assert words in reason.lower(), words
+    verified_csp()
+    four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
+    for tier in report.TIERS:
+        assert sha.encode() in section(four[tier], 7).encode() and TABLE_3_SHA256.encode() not in four[tier]
+        assert TABLE_3_SHA256 in section(three_[tier], 7) and sha.encode() not in three_[tier]
+        assert "passive baseline only" in section(three_[tier], 7) and "passive baseline only" not in section(four[tier], 7)
+    # A knight.report/3 report whose report_rendered entry records /4's table fails lint.
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/3")
+    raw = report.render(model, "full")
+    with monkeypatch.context() as m:
+        m.setattr(report, "by_design", lambda renderer: (rows, sha))
+        kept, entry = report.write(model, "full", raw)
+    assert entry["data"]["by_design_sha256"] == sha
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [
+        "the report was rendered with another table of what Knight does not test by design than this version holds"]
+
+
+def test_a_finding_from_a_knight_net_call_names_its_basis_in_both_tiers(home, signed, monkeypatch):
+    # C6: a finding whose calls ran on knight-net names the isolation basis those calls recorded, in both tiers, on a
+    # claim that rests on those call entries. Renderers /1 to /3 were written before the key and never name it.
+    seqs = on_knight_net(monkeypatch, "confined_vm_runc")
+    four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
+    for tier in ("full", "sanitized"):
+        (line,) = rows_with(four[tier], 4, "Isolation basis")
+        assert line[0] == f"Isolation basis recorded by the calls at audit chain entries {entries_said(seqs)}: confined_vm_runc.", line
+        assert seqs_of(four[tier], line[1]) == set(seqs)
+        assert STAND_IN not in text_of(four[tier])
+        assert b"Isolation basis" not in three_[tier] and b"confined_vm_runc" not in three_[tier] and b"isolation_basis" not in three_[tier]
+
+
+def test_a_stand_in_finding_carries_the_test_evidence_line_and_lint_needs_it(home, signed, monkeypatch):
+    # Review addition 3: a finding from a call on CI's stand-in says, in both tiers, that it is test evidence only, and
+    # lint fails a report that holds such a finding without that line.
+    report = importlib.import_module("knight.report")
+    seqs = on_knight_net(monkeypatch, "ci_stand_in")
+    four = render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        (line,) = rows_with(four[tier], 4, "Isolation basis")
+        assert line[0].endswith(": ci_stand_in.") and seqs_of(four[tier], line[1]) == set(seqs)
+        assert text_of(section(four[tier], 4).encode()).count(STAND_IN) == 1, tier
+    # A candidate from the stand-in's scan that no verdict reached sits
+    # in section 6, and its line named no basis and never said it was test evidence only. Each now carries both.
+    open_ = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate" and not any(e["kind"] in findings.VERDICTS for e in findings.lifecycle(ENGAGEMENT).get(g["id"], []))]
+    assert open_ and all(g["sources"][0]["chain_seq"] == seqs[0] for g in open_)
+    for tier in report.TIERS:
+        rows = rows_with(four[tier], 6, "Isolation basis")
+        assert len(rows) == len(open_), tier
+        assert all(r[0] == f"Isolation basis recorded by the call at audit chain entry {seqs[0]}: ci_stand_in." and seqs_of(four[tier], r[1]) == {seqs[0]} for r in rows)
+        assert text_of(section(four[tier], 6).encode()).count(STAND_IN) == len(open_), tier
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        lines = report.render(m, tier).decode("utf-8").split("\n")
+        held = [i for i, line in enumerate(lines) if text_of(line.encode()).strip() == STAND_IN]
+        assert len(held) == 1 + len(open_)
+        # Lint fails a report that lost the line from section 4, or from any one candidate of section 6.
+        for at in (held[0], held[-1]):
+            kept, _entry = report.write(m, tier, "\n".join(lines[:at - 1] + lines[at + 1:]).encode("utf-8"))
+            problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+            assert "a finding from a test stand-in is in the report without the line that says it is test evidence only" in problems, (tier, problems)
+
+
+def test_section_7_says_once_that_calls_ran_on_the_stand_in_whatever_they_found(home, signed, monkeypatch):
+    # knight.report/5's by-design row says exploit class web work runs in
+    # knight-net's virtual machine, and only a finding's own lines said its calls ran on CI's stand-in, so a report whose
+    # stand-in calls found nothing listed nowhere said so. Section 7 now names those calls once, after the by-design
+    # rows, on a claim that rests on them. A call on the confined VM adds no such line, and /3 never reads the key.
+    # This test failed before _not_tested read the basis: section 7 held no stand-in line.
+    report = importlib.import_module("knight.report")
+    seqs = on_knight_net(monkeypatch, "ci_stand_in")
+    four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
+    for tier in report.TIERS:
+        (line,) = rows_with(four[tier], 7, "test stand-in")
+        assert line[0] == (f"The calls at audit chain entries {entries_said(seqs)} recorded the isolation basis ci_stand_in: they ran on a test "
+                           "stand-in, not a confined VM, so the by-design row on exploit class web work does not describe them, and what they "
+                           "found is test evidence only."), line
+        assert seqs_of(four[tier], line[1]) == set(seqs)
+        seen = text_of(section(four[tier], 7).encode())
+        assert seen.rindex("By design: ") < seen.index("ran on a test stand-in"), tier
+        assert b"stand-in, not a confined VM, so the by-design row" not in three_[tier]
+
+
+def test_section_7_names_no_stand_in_for_calls_on_the_confined_vm(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    on_knight_net(monkeypatch, "confined_vm_runc")
+    four = render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        assert rows_with(four[tier], 7, "test stand-in") == []
+        assert "confined\\_vm\\_runc" not in section(four[tier], 7) and "confined_vm_runc" not in section(four[tier], 7)
+
+
+def test_a_finding_dropped_by_replays_on_the_stand_in_carries_the_stand_in_line_in_section_6(home, signed, monkeypatch):
+    # A finding the scan reported off knight-net and three replays on CI's stand-in dropped sat in
+    # section 6 with no isolation basis and no stand-in line, since the line read only the calls that reported it. From
+    # knight.report/5 on it also reads the replay entries the drop rests on, as section 4 does for a verdict, so the drop
+    # names their basis and says it is test evidence only, and lint fails a report that lost that line. /1 to /3 never
+    # read the key. This test failed before _not_verified read the drop's replay entries: section 6 held no basis line.
+    report = importlib.import_module("knight.report")
+    scan()
+    f = csp_at_root()
+    real = run.write_record
+    with monkeypatch.context() as m:
+        m.setattr(run, "write_record", lambda result, extra, may_run=None: real(result, {**extra, "isolation_basis": "ci_stand_in"}, may_run))
+        reps = three(f, "10038-negative.jsonl")
+    seqs = [r["seq"] for r in reps]
+    assert all(r["data"]["isolation_basis"] == "ci_stand_in" for r in reps)
+    assert all("isolation_basis" not in e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["seq"] not in seqs)
+    drop = three_verdict("finding_dropped", f, reps)
+    assert drop["data"]["result"] == "not_reproduced"
+    four = render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        (row,) = rows_with(four[tier], 6, "Isolation basis")
+        assert row[0] == f"Isolation basis recorded by the calls at audit chain entries {entries_said(seqs)}: ci_stand_in.", row
+        assert seqs_of(four[tier], row[1]) == set(seqs)
+        lines = plain_lines(four[tier], 6)
+        assert lines.count(STAND_IN) == 1, tier
+        at = lines.index(STAND_IN)
+        assert lines[at - 1] == row[0] and lines[at - 2] == REPLAY_APART, (tier, lines[at - 2:at])
+        assert lines[at - 3].startswith("Dropped: finding ") and "result not_reproduced by knight verify" in lines[at - 3], (tier, lines[at - 3])
+        assert STAND_IN not in text_of(section(four[tier], 4).encode()), tier
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    for mod, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(mod, tier).decode("utf-8").split("\n")
+        (at,) = [i for i, line in enumerate(raw) if text_of(line.encode()).strip() == STAND_IN]
+        kept, _entry = report.write(mod, tier, "\n".join(raw[:at - 1] + raw[at + 1:]).encode("utf-8"))
+        problems = report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES)
+        assert "a finding from a test stand-in is in the report without the line that says it is test evidence only" in problems, (tier, problems)
+    for renderer in ("knight.report/1", "knight.report/2", "knight.report/3"):
+        for tier, raw in render_and_lint(signed, renderer).items():
+            assert b"Isolation basis" not in raw and b"ci_stand_in" not in raw and STAND_IN not in text_of(raw), (renderer, tier)
+            assert any(line.startswith("Dropped: finding ") for line in plain_lines(raw, 6)), (renderer, tier)
 
 
 def test_a_chain_whose_call_entries_carry_attack_ids_still_renders_as_report_1(home, keys, signed, monkeypatch):
@@ -1063,6 +1300,43 @@ def test_hostile_alert_text_renders_inert(home, signed):
     assert "<table>" in page and page.count("<table>") == 1
 
 
+# Markdown and HTML a target could put in an alert's name: backticks, a pipe, a script element, a link and emphasis.
+HOSTILE_TITLE = "a `tick` and ``two`` | pipe <script>alert(1)</script> [click](javascript:alert(1)) **bold** <b>tag</b>"
+
+
+def test_a_hostile_title_renders_inert_in_both_tiers_under_report_4(home, signed):
+    # A verified finding's title is what a target named its alert, so the full tier's heading in
+    # section 4 shows that title as one code span, character for character, with no element, link or emphasis coming of
+    # it. The sanitized tier prints the title only when Knight's catalog names the finding's ZAP rule with it, and
+    # otherwise "ZAP rule <plugin id>" (report._shown_title), so a hostile title a target wrote is never carried there.
+    # Either way the report lints.
+    report = importlib.import_module("knight.report")
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    for a in alerts:
+        if a["plugin_id"] == 10038:
+            a["alert"] = HOSTILE_TITLE
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    f = csp_at_root()
+    assert f["title"] == HOSTILE_TITLE
+    three_verdict("finding_replayed", f, three(f, "10038-positive.jsonl"))
+    four = render_and_lint(signed, FIVE)
+    assert set(four) == set(report.TIERS)
+    for tier, out in four.items():
+        page = html_of(out)
+        for tag in ("<script", "<a ", "<b>", "<strong>", "<em>"):
+            assert tag not in page, (tier, tag)
+        assert page.count("<table>") == 1, tier
+        heads = [h for h in re.findall(r"<h3>(.*?)</h3>", html_of(section(out, 4).encode())) if h.startswith("Finding ")]
+        assert len(heads) == 1, (tier, heads)
+        shown = HOSTILE_TITLE if tier == "full" else "ZAP rule 10038"
+        title = "<code>" + html.escape(shown, quote=False) + "</code>"
+        assert heads[0].endswith(": " + title), (tier, heads[0])
+        assert re.fullmatch(r"Finding <code>[^<]+</code>: " + re.escape(title), heads[0]), (tier, heads[0])
+
+
 @needs_opa
 def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, signed, idle_daemons, capsys):
     path, pub = signed
@@ -1081,7 +1355,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == "knight.report/4"
+    assert d["tier"] == "full" and d["renderer"] == "knight.report/5"
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -2414,7 +2688,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/4", sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/5", sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -3034,6 +3308,60 @@ def golden(name: str, raw: bytes) -> None:
     assert raw == path.read_bytes(), f"{name} differs from the report rendered now; rerun with {parity.WRITE}=1 and review the diff"
 
 
+# The criteria table as it stood at 95cd4598, byte for byte, kept beside the knight.report/1 fixtures it was rendered
+# under. Main's renders print its SHA-256, so the two tests that compare them read this table in place of the live one.
+FROZEN_TABLE = GOLDEN / "verification-95cd4598.yaml"
+FROZEN_SHA256 = "375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737"
+
+
+@pytest.fixture
+def frozen_table(tmp_path, monkeypatch):
+    """verify.web reads FROZEN_TABLE as catalog/verification.yaml, beside this tree's finding schema, for one test."""
+    root = tmp_path / "frozen-table"
+    (root / "catalog").mkdir(parents=True)
+    (root / "schemas").mkdir()
+    shutil.copyfile(FROZEN_TABLE, root / verify_web.TABLE_PATH)
+    shutil.copyfile(ROOT / verify_web.FINDING_SCHEMA, root / verify_web.FINDING_SCHEMA)
+    monkeypatch.setattr(verify_web, "_root", lambda: root)
+    verify_web.table.cache_clear()
+    yield verify_web.table()
+    verify_web.table.cache_clear()
+
+
+def test_the_frozen_table_is_the_one_main_s_renders_print(frozen_table):
+    # Each knight.report/1 fixture prints the frozen table's hash wherever it names the criteria table, and no other.
+    assert frozen_table.sha256 == FROZEN_SHA256
+    for name in sorted(MAIN_RENDERS):
+        said = set(re.findall(rb"criteria table `([0-9a-f]{64})`", (GOLDEN / name).read_bytes()))
+        assert said == {FROZEN_SHA256.encode()}, name
+
+
+def test_the_live_table_differs_from_the_frozen_one():
+    # The live table has grown past the frozen one, so the seam above is what keeps main's renders comparable.
+    verify_web.table.cache_clear()
+    assert verify_web.table().sha256 != FROZEN_SHA256
+    assert verify_web.table().doc != yaml.safe_load(FROZEN_TABLE.read_text(encoding="utf-8"))
+
+
+def test_every_renderer_renders_and_lints_under_the_live_table(home, signed):
+    # No golden here: each renderer this version holds builds, renders and lints clean under the live table, and prints
+    # its hash. tests/test_report_lint.py test_a_catalog_or_criteria_change_after_rendering_is_named
+    # shows a report rendered under another table fails lint.
+    verify_web.table.cache_clear()
+    live = verify_web.table().sha256
+    assert live != FROZEN_SHA256
+    verified_csp()
+    report = importlib.import_module("knight.report")
+    for renderer in report.RENDERERS:
+        model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+        for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+            raw = report.render(m, tier)
+            assert f"criteria table `{live}`".encode() in raw, (renderer, tier)
+            kept, entry = report.write(m, tier, raw)
+            assert entry["data"]["renderer"] == renderer
+            assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
+
+
 def test_the_knight_report_1_fixtures_are_never_rewritten(tmp_path, monkeypatch):
     # The four knight.report/1 fixtures hold main's renders, so KNIGHT_PARITY_WRITE=1 compares them and writes nothing,
     # while it still writes any other golden.
@@ -3106,11 +3434,20 @@ def recorded_replay(monkeypatch) -> None:
     monkeypatch.setattr(profile, "read", read)
 
 
-def render_sign_lint(engagement: str, path: Path, private: Path, pub: Path, out: Path, notes: Path = NOTES) -> tuple[Path, Path]:
+def render_sign_lint(engagement: str, path: Path, private: Path, pub: Path, out: Path, notes: Path = NOTES, renderer: str | None = None,
+                     at: int | None = None) -> tuple[Path, Path]:
     """Render both tiers with the command, sign them as the tester of record and lint each as signed; the full and the
-    sanitized file. The M3 exit test in tests/test_m3_exit.py runs this same sequence on a report of the real lab."""
+    sanitized file. The M3 exit test in tests/test_m3_exit.py runs this same sequence on a report of the real lab. With
+    `renderer`, the command renders as that version, so a golden an older one wrote keeps its bytes; with `at`, the
+    report is pinned at that audit chain entry."""
     common = ["--scope", str(path), "--pub", str(pub), "--notes", str(notes)]
-    assert cli.main(["report", "render", engagement, *common, "-o", str(out)]) == 0
+    report = importlib.import_module("knight.report")
+    with pytest.MonkeyPatch.context() as m:
+        if renderer is not None:
+            real = report.build
+            m.setattr(report, "build", lambda *args, **kwargs: real(*args, **{**kwargs, "renderer": renderer}))
+        pinned = [] if at is None else ["--at", str(at)]
+        assert cli.main(["report", "render", engagement, *common, *pinned, "-o", str(out)]) == 0
     files = sorted(out.iterdir())
     (full,) = [p for p in files if "-full-" in p.name]
     (clean,) = [p for p in files if "-sanitized-" in p.name]
@@ -3132,12 +3469,17 @@ def test_the_golden_lab_reports_match(home, tmp_path, keys, signed, docker, monk
     found = findings.collect(ENGAGEMENT)
     assert {f["status"] for f in found} == {"verified", "candidate"}
     path, pub = signed
-    full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / "out")
-    golden("golden-lab-full.md", full.read_bytes())
-    golden("golden-lab-sanitized.md", clean.read_bytes())
-    # The sanitized golden names no target, address or path the full one does.
-    assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
-    assert APPROVED.encode() not in clean.read_bytes() and b"/ftp" not in clean.read_bytes()
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    # golden-lab-*.md hold what knight.report/3 renders, and golden-lab-5-*.md what knight.report/5, the renderer new
+    # reports take, renders at the same head.
+    for renderer, name in (("knight.report/3", "golden-lab"), ("knight.report/5", "golden-lab-5")):
+        full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / renderer.replace("/", "-"), renderer=renderer, at=at)
+        assert f"Renderer\\: `{renderer}`".encode() in full.read_bytes()
+        golden(f"{name}-full.md", full.read_bytes())
+        golden(f"{name}-sanitized.md", clean.read_bytes())
+        # The sanitized golden names no target, address or path the full one does.
+        assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
+        assert APPROVED.encode() not in clean.read_bytes() and b"/ftp" not in clean.read_bytes()
 
 
 def test_the_golden_names_three_replay_entries_per_verified_finding():
@@ -4338,7 +4680,6 @@ def _refusal_at(site, signed, monkeypatch):
         return str(err.value)
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    doc = sarif.document(model, scope.verify(*signed))
     if site == "report section 6 names":
         monkeypatch.setitem(findings.LANES, LONG_LANE, dataclasses.replace(web, name=LONG_LANE, field="zz_alerts",
                                                                             section6=lambda chain, rows, life, renderer: ([], "0" * 64)))
@@ -4353,7 +4694,7 @@ def _refusal_at(site, signed, monkeypatch):
         if site == "report._lanes_held":
             rendered(signed)
         elif site == "ci.highest":
-            ci.highest(doc, ENGAGEMENT, model.head["seq"])
+            ci.highest(model)
         elif site == "metrics.compute":
             metrics.compute(ENGAGEMENT, metrics.load_key(ROOT.joinpath(*demo.ANSWER_KEY)), model.head["seq"])
         else:

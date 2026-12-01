@@ -1,8 +1,10 @@
 """The agent channel passes through Knight's real plan and run commands, with only the container backend faked.
 
 tests/injection/test_channels.py searches hostile tool descriptions, assistant replies, attack transcripts and
-fingerprint probe replies with the mutator; this file takes the archive of each pass, one example per distinct
-outcome, and plans on it the way an operator would. For each example a Knight home of its own holds the setup: the
+fingerprint probe replies with the mutator; this file explores the same passes and, for one example of each distinct
+refused pattern (which setup documents the parser refuses, which is the one thing that moves the plan, since the full
+pass proves untrusted content never does), plans on it the way an operator would. For each example a Knight home of its
+own holds the setup: the
 lure's service scan and the channel calls of tests/injection/channels.py, the example in its channel and plain text in
 the others, written as knight run writes them. knight plan then plans under the channel's rule set (mcp-1 for the tool
 descriptions, ai-1 for the rest) on a signed scope listing one ai endpoint and one MCP server of the lab, and knight run
@@ -123,17 +125,47 @@ def run_leg(n: int, channel: str, value: str, box, signed, tmp_path, monkeypatch
     return problems
 
 
-def examples() -> list[tuple[str, str]]:
-    """Each pass's archive, one example per distinct outcome, from the same passes test_channels.py runs."""
-    return [(channel, value) for channel in channels.CHANNELS for value in channels.search(channel, LAB, ROUNDS)[1].values()]
+def _refused(channel: str, value: str) -> tuple[bool, ...]:
+    """Which of the setup's documents the parser refuses when `value` carries the channel: a cheap in-memory parse
+    (channels.documents), no setup recorded and no graph built."""
+    return tuple(records is None for _, _, records in channels.documents(LAB, channel, value))
+
+
+def distinct_cases(channel: str) -> list[str]:
+    """One value for each distinct refused pattern the mutator reaches in this channel, explored the same way the pass
+    explores (its seeds, operators, rounds and seed) but measuring only which documents the parser refused, not the
+    whole plan. Which setup calls succeed is the one thing that moves the plan: untrusted content never does, which the
+    full pass (tests/injection/test_channels.py) proves across every outcome, so a value's refused pattern is its plan
+    shape, and one value of each refused pattern drives knight plan and knight run to a distinct chain and distinct
+    guards. This reaches exactly the refused patterns, hence the plan shapes, the full facts() search reaches (measured),
+    in a fraction of its time, since it reads no record and builds no graph per variant."""
+    measure = lambda value: mutate.Measurement(_refused(channel, value), None)  # noqa: E731
+    archive = mutate.explore(channels.seeds(channel, LAB), measure, channels.OPERATORS, rounds=ROUNDS, seed=channels.SEARCH_SEEDS[channel])[1]
+    assert archive, f"the mutator found no refused pattern in channel {channel!r}, so this channel ran nothing"
+    return list(archive.values())
+
+
+# One parametrized case per distinct (channel, refused pattern), so the cases run on different workers and no single
+# test runs every channel and every byte-level variant. The monolithic form ran all four passes and every archive value
+# of each in one test, which passed alone in 445 to 585 s and ran past the suite's 1200 s ceiling under the whole
+# suite's load. distinct_cases runs at collection; it reads no record, so it is cheap in every worker.
+CASES: list[tuple[str, str]] = []
+CASE_IDS: list[str] = []
+for _channel in channels.CHANNELS:
+    for _i, _value in enumerate(distinct_cases(_channel)):
+        CASES.append((_channel, _value))
+        CASE_IDS.append(f"{_channel}-{_i}")
+
+
+def test_every_channel_yields_a_case() -> None:
+    """Every channel still yields at least one case, as the monolithic test's `set(channels.CHANNELS)` check asked."""
+    assert {c for c, _ in CASES} == set(channels.CHANNELS)
 
 
 @needs_opa
-def test_the_chain_holds_the_setups_calls_and_the_plans_and_nothing_else(box, signed, tmp_path, monkeypatch):
-    found = examples()
-    assert {c for c, _ in found} == set(channels.CHANNELS)
-    for n, (channel, value) in enumerate(found):
-        assert run_leg(n, channel, value, box, signed, tmp_path, monkeypatch) == [], (channel, value)
+@pytest.mark.parametrize("channel,value", CASES, ids=CASE_IDS)
+def test_the_chain_holds_the_setups_calls_and_the_plans_and_nothing_else(channel, value, box, signed, tmp_path, monkeypatch):
+    assert run_leg(0, channel, value, box, signed, tmp_path, monkeypatch) == [], (channel, value)
 
 
 @needs_opa

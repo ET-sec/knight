@@ -38,7 +38,7 @@ SCRIPTS_FOLDER = os.path.dirname(os.path.realpath(__file__))
 REPO_FOLDER = os.path.dirname(SCRIPTS_FOLDER)
 SRC_FOLDER = os.path.join(REPO_FOLDER, "src")
 START_FOLDER = os.path.realpath(os.curdir)
-GUESTS = ("facts", "livemods", "locked_policy", "make_metrics", "pins", "tracked")
+GUESTS = ("facts", "livemods", "locked_policy", "make_metrics", "make_seccomp", "pins", "tracked")
 
 
 def kept_on_path(entries: tuple[object, ...]) -> list[str]:
@@ -165,6 +165,7 @@ if __name__ != "__main__" and str(SCRIPTS) not in sys.path:
 import facts  # noqa: E402
 import livemods  # noqa: E402
 import make_metrics  # noqa: E402
+import make_seccomp  # noqa: E402
 import pins  # noqa: E402
 import tracked  # noqa: E402
 import locked_policy  # noqa: E402  last: it puts scripts/ first on sys.path, and the line below takes it off
@@ -176,6 +177,8 @@ if __name__ == "__main__":
     sys.path[:] = kept_on_path(tuple(sys.path))
 
 ROOT = Path(__file__).resolve().parent.parent
+# images.py, whose `STAGED` table check_extra_builds reads without importing the module.
+IMAGES_SOURCE = ROOT / "src" / "knight" / "images.py"
 DIAGRAMS = ROOT / "docs/diagrams"
 RENDERED = DIAGRAMS / ".rendered.json"
 SCHEMA = ROOT / "schemas/scope.schema.json"
@@ -298,6 +301,13 @@ MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
 # them until the milestone that builds its lane takes its grandfathered key off. Names leave this set; none joins it.
 GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
 
+# Decision D9 (policy/gate.rego d9_signed_only): exploit class work in lane web runs only on its own signed approval
+# when the catalog lists data_change or credential_use for it, in the tool's never_auto or the profile's
+# profile_never_auto row. A runnable web exploit profile that lists neither would run unsigned at the autonomous
+# level, so check_catalog refuses it unless this list names it, as tool/profile (the tool alone
+# when it has no profiles map), with a line saying why it may. Empty today: zap/active lists data_change.
+WEB_EXPLOIT_UNSIGNED: dict[str, str] = {}
+
 
 # Capabilities no profile may add and no tool may be allowed (decision 0007): the raw scan and sensor runners that
 # would need them come in M6, and validation in the harness and the gate check land in slice 3.3. The guard's own
@@ -394,6 +404,23 @@ def _no_profile(name: str, lane: str) -> str:
     """The one message for a runnable tool with no profile file in a lane, named as profile.load looks for it."""
     return (f"catalog: {name} has no profile file in lane {lane} (profiles/{lane}/{name}.yaml or "
             f"profiles/{lane}/{name}.<profile>.yaml); knight run refuses it until it has one")
+
+
+def _web_exploit_unsigned(name: str, profile: str) -> str:
+    """The one message for a runnable web exploit profile the gate's decision D9 rule would leave unsigned."""
+    return (f"catalog: {name}{'/' + profile if profile else ''} is exploit class in lane web, and neither the tool's "
+            "never_auto nor its profile_never_auto row lists data_change or credential_use, so the gate's decision D9 rule "
+            "leaves it free to run unsigned at the autonomous level; list the effect it has, or name it in "
+            "WEB_EXPLOIT_UNSIGNED in scripts/check_repo.py with a reason")
+
+
+def _web_exploit_profiles(t: dict) -> list[str]:
+    """The profiles of a catalog tool the gate classes exploit, as policy/gate.rego catalog_class reads them: each
+    profile of its profiles map classed exploit, or, with no map, the empty profile when the tool's own class is."""
+    profiles = t.get("profiles")
+    if isinstance(profiles, dict) and profiles:
+        return [str(p) for p, cls in profiles.items() if cls == "exploit"]
+    return [""] if t["class"] == "exploit" else []
 
 
 def _re_bar(errors: list[str], name: str, known: tuple[str, ...]) -> None:
@@ -569,6 +596,12 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         wrapper = t.get("wrapper")
         if wrapper is not None and (t["origin"] != "third_party" or not (ROOT / str(wrapper)).is_dir()):
             errors.append(f"catalog: {name} wrapper {wrapper} must be an existing folder around a third_party tool")
+        # Further images Knight builds around the same tool (zap-active/ beside zap/): plain folders, held to the
+        # wrapper folder's lock by check_extra_builds.
+        extras = t.get("extra_builds")
+        if extras is not None and (t["origin"] != "third_party" or not wrapper or not isinstance(extras, list) or not extras
+                                   or not all(isinstance(e, str) and supply.FOLDER.fullmatch(e) and (ROOT / e).is_dir() for e in extras)):
+            errors.append(f"catalog: {name} extra_builds {extras} must list existing folders, each a second image Knight builds around a third_party tool's wrapper")
         code = t.get("code")
         if code is not None and (t["origin"] != "in_house" or not (ROOT / str(code)).is_dir()):
             errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
@@ -616,9 +649,11 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 # The gate reads single_port from the catalog and the harness reads egress_port from the file; they must agree.
                 if ("egress_port" in data) != (cp is not None and cp in (t.get("single_port") or [])):
                     errors.append(f"catalog: {f.relative_to(ROOT)} egress_port and {name}'s single_port list disagree; a one-port profile needs both, any other profile neither")
-                # A third-party tool's image is built from its wrapper folder, an in-house tool's from its code folder.
+                # A third-party tool's image is built from its wrapper folder or one of its extra_builds, an in-house
+                # tool's from its code folder.
                 key = "code" if t["origin"] == "in_house" else "wrapper"
-                if "build" in data and str(t.get(key, "")).rstrip("/") != data["build"]:
+                built = {str(t.get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
+                if "build" in data and data["build"] not in built:
                     errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s {key} folder")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
         single = t.get("single_port", [])
@@ -695,12 +730,25 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
             for effect in effects:
                 if effect not in NEVER_AUTO_EFFECTS:
                     errors.append(f"catalog: {name} {where} has unknown effect {effect}")
+        # Decision D9 holds a runnable web exploit profile to its own signed approval only through the effects the
+        # catalog lists for it, read as the gate's call_effects reads them: the tool's never_auto and the profile's row.
+        if t["status"] in RUNNABLE and "web" in t["lanes"]:
+            for profile in _web_exploit_profiles(t):
+                listed = [e for effects in (t.get("never_auto", []), per_profile.get(profile, []))
+                          if isinstance(effects, list) for e in effects]
+                key = f"{name}/{profile}" if profile else name
+                if not any(e in ("data_change", "credential_use") for e in listed) and key not in WEB_EXPLOIT_UNSIGNED:
+                    errors.append(_web_exploit_unsigned(name, profile))
         age = (today - t["last_reviewed"]).days
         if age > every:
             msg = f"catalog: {name} last reviewed {age} days ago (limit {every})"
             (errors if strict else warnings).append(msg)
         if tool_docs and name.replace("_", " ") not in tool_docs and name not in tool_docs:
             warnings.append(f"catalog: {name} is not described in docs/tools/")
+    for key, reason in WEB_EXPLOIT_UNSIGNED.items():
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"catalog: WEB_EXPLOIT_UNSIGNED in scripts/check_repo.py names {key} with no reason; give each "
+                          "entry a line of text saying why the profile may run without a signed approval of its own")
     check_lane_index(errors, lanes)
 
 
@@ -861,8 +909,11 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
         templates = dict(data.get("argv_by_profile") or {})
         if "resolve_argv" in data:
             templates["resolve_argv"] = data["resolve_argv"]
+        # The arguments a profile adds when an input is set (profile.argv_when_set) reach the command line too.
+        when = data.get("argv_when_set")
+        templates |= {f"argv_when_set.{k}": v for k, v in when.items()} if isinstance(when, dict) else {}
         for mode, argv in templates.items():
-            where = mode if mode == "resolve_argv" else f"argv_by_profile.{mode}"
+            where = mode if mode == "resolve_argv" or mode.startswith("argv_when_set.") else f"argv_by_profile.{mode}"
             for word in argv if isinstance(argv, list) else []:
                 for slot in re.findall(r"\{([^{}]*)\}", str(word)):
                     if _names_key(slot):
@@ -1007,7 +1058,8 @@ def check_parsers(errors: list[str]) -> None:
 def check_verification(errors: list[str]) -> None:
     """catalog/verification.yaml, the verifier's criteria table: one top-level key, integer ZAP plugin ids, criteria
     only of the kinds schemas/finding.schema.json allows, patterns that compile, and for each row a positive and a
-    negative fixture in tests/fixtures/replay that the judge reproduces and does not reproduce."""
+    negative fixture in tests/fixtures/replay that the judge reproduces and does not reproduce, and for a row that reads
+    the body a static fixture the judge leaves inconclusive."""
     from knight.verify import VerifyError
 
     try:
@@ -1030,8 +1082,10 @@ def check_verification(errors: list[str]) -> None:
         return
     check_ai_verification(errors, doc)
     folder = ROOT / "tests/fixtures/replay"
-    for plugin in doc["verification"]["web"]["zap_baseline"]:
-        for kind in ("positive", "negative"):
+    for plugin, row in ((p, r) for rows in doc["verification"]["web"].values() for p, r in rows.items()):
+        # A row that reads the body is verified only against a control send, and its static fixture, a page that shows
+        # the marker to every request, must not verify (web.fixture_problems).
+        for kind in ("positive", "negative", *(("static",) if web.needs_control(row) else ())):
             if not (folder / f"{plugin}-{kind}.jsonl").is_file():
                 errors.append(f"catalog/verification.yaml: row {plugin} needs the fixture tests/fixtures/replay/{plugin}-{kind}.jsonl")
     # Judging the fixtures reads them through knight.parse and knight.loot, which need Knight's runtime. The repo-checks
@@ -1375,6 +1429,187 @@ def check_tool_locks(errors: list[str]) -> None:
         if name not in names:
             found.append(f"{name}: not tracked by git; commit it with the folder it locks")
     errors.extend(sorted(found))
+
+
+def _staged_table() -> dict[str, tuple[tuple[str, str], ...]]:
+    """images.STAGED, read from the module's source as a literal: importing knight.images needs packages the
+    repo-checks job does not install (scripts/requirements.txt)."""
+    tree = ast.parse(IMAGES_SOURCE.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "STAGED" and node.value is not None:
+            return ast.literal_eval(node.value)
+    raise ValueError("no STAGED table")
+
+
+def check_extra_builds(errors: list[str]) -> None:
+    """Each folder a catalog tool names under extra_builds builds from the base its wrapper folder's tool lock locks.
+
+    The folder holds no tool.lock of its own, so the tool is locked once and both images move to a new base together,
+    and no file of a name images.STAGED stages into it, so the build copies the one file every image of the tool shares.
+    A malformed extra_builds entry is check_catalog's to name.
+    """
+    try:
+        staged = _staged_table()
+    except (OSError, SyntaxError, ValueError) as exc:
+        errors.append(f"src/knight/images.py: cannot read its STAGED table: {exc}")
+        return
+    tools =yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    for name, t in sorted(tools.items()):
+        extras, wrapper = t.get("extra_builds"), str(t.get("wrapper") or "").rstrip("/")
+        if not isinstance(extras, list) or not wrapper:
+            continue
+        for folder in extras:
+            if not isinstance(folder, str) or not supply.FOLDER.fullmatch(folder) or not (ROOT / folder).is_dir():
+                continue
+            for dest, src in staged.get(folder, ()):
+                if (ROOT / folder / dest).is_symlink() or (ROOT / folder / dest).exists():
+                    errors.append(f"{folder}/{dest}: {folder} holds its own {dest}; the build stages {src} there, so delete it")
+            if (ROOT / folder / supply.LOCK).is_symlink() or (ROOT / folder / supply.LOCK).exists():
+                errors.append(f"{folder}/{supply.LOCK}: {folder} holds its own tool lock; {name}'s image is locked once, in {wrapper}/{supply.LOCK}, so delete it")
+            locks = f"the base {wrapper}/{supply.LOCK} locks"
+            try:
+                base = supply.read_lock(wrapper, ROOT)["artifacts"][0]["ref"]
+            except (supply.LockError, LookupError, TypeError) as exc:
+                errors.append(f"{folder}/Dockerfile: cannot read {wrapper}/{supply.LOCK} to compare its base: {exc}")
+                continue
+            try:
+                lines = (ROOT / folder / "Dockerfile").read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"{folder}/Dockerfile: cannot be read: {exc}")
+                continue
+            froms = [line.split(None, 1)[1].strip() if len(line.split(None, 1)) == 2 else "" for line in lines if re.match(r"\s*FROM(\s|$)", line, re.IGNORECASE)]
+            if len(froms) != 1:
+                errors.append(f"{folder}/Dockerfile: needs exactly one FROM line, {locks}")
+            elif froms[0] != base:
+                errors.append(f"{folder}/Dockerfile: its base {froms[0]} is not {base}, {locks}; {name}'s images move to a new base together")
+
+
+# --- seccomp profiles (C3) ---------------------------------------------------
+
+# How seccomp/README.md records the vendored default: its source, the commit it was fetched at and its SHA-256.
+SECCOMP_RECORD = (
+    re.compile(r"^- Source: <(https://\S+)>$", re.M),
+    re.compile(r"^- Commit: `([0-9a-f]{40})`", re.M),
+    re.compile(r"^- SHA-256: `([0-9a-f]{64})`$", re.M),
+)
+SECCOMP_SOURCE = "https://raw.githubusercontent.com/moby/profiles/{}/seccomp/default.json"
+SECCOMP_NAME = re.compile(r"[a-z0-9_-]+")  # profile.NAME, which validate holds a seccomp key to
+# The least an exploit class profile's removal list takes out: the calls that read or write
+# another process's memory. kcmp and perf_event_open need capabilities a container that drops every one lacks, so
+# removing them too is belt and braces (seccomp/README.md).
+SECCOMP_FLOOR = ("ptrace", "process_vm_readv", "process_vm_writev")
+
+
+def seccomp_holder(data: dict) -> tuple[str, str] | None:
+    """How a profile the gate can class exploit is named in check_seccomp's errors, or None for any other profile.
+
+    An exploit class profile is one. So is a profile that takes a `finding` input, whatever class its file says: a
+    replay takes the class of the work it replays (the gate's call_class reads replay_of), so a replay of exploit work
+    is exploit class work. The pair is the subject and the possessive for the two errors."""
+    if data.get("class") == "exploit":
+        return "an exploit class profile", "an exploit class profile's seccomp profile"
+    inputs = data.get("inputs")
+    if isinstance(inputs, dict) and any(isinstance(v, dict) and v.get("type") == "finding" for v in inputs.values()):
+        kind = "a profile that takes a finding, whose replay of exploit work is exploit class,"
+        return kind, f"the seccomp profile of {kind}"
+    return None
+
+
+def check_seccomp(errors: list[str]) -> None:
+    """Knight's seccomp profiles are Docker's default less a removal list, and every exploit class profile names one.
+
+    The vendored seccomp/docker-default.json has the SHA-256 seccomp/README.md records, from moby's profiles repository
+    at the commit it records. Each seccomp/<name>.remove names system calls the default allows, each once, and
+    seccomp/<name>.json beside it is byte for byte what scripts/make_seccomp.py writes from the two; every other JSON
+    file there has a removal list. A profile file naming `seccomp` names one of those files, is a runc profile, has no
+    `resolve_argv` of its own and never names the default itself; an exploit class profile, and a profile that takes a
+    finding (seccomp_holder), names one, whose removal list takes out at least SECCOMP_FLOOR (C3). profile.validate holds the key to a plain name, the runc class and no resolve step of its own at load, and
+    binding.members and container._seccomp_copy, which Docker._run calls before the call's commit, refuse a named file
+    that is gone.
+    """
+    folder = ROOT / make_seccomp.FOLDER
+    default_at = f"{make_seccomp.FOLDER}/{make_seccomp.DEFAULT}"
+    readme_at = f"{make_seccomp.FOLDER}/README.md"
+    try:
+        readme = (folder / "README.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"{readme_at}: cannot be read: {exc}")
+        readme = ""
+    found = [pattern.search(readme) for pattern in SECCOMP_RECORD]
+    recorded = None
+    if not all(found):
+        errors.append(f"{readme_at}: records no source, commit and SHA-256 for {default_at}")
+    else:
+        url, commit, recorded = (m.group(1) for m in found if m)
+        if url != SECCOMP_SOURCE.format(commit):
+            errors.append(f"{readme_at}: its source {url} is not {SECCOMP_SOURCE.format(commit)}, the default at the commit it records")
+    default: bytes | None = None
+    allowed: set[str] = set()
+    try:
+        default = (folder / make_seccomp.DEFAULT).read_bytes()
+        allowed = make_seccomp.allowed(json.loads(default))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        errors.append(f"{default_at}: cannot be read as a seccomp profile: {exc}")
+        default = None
+    if default is not None and recorded is not None:
+        got = hashlib.sha256(default).hexdigest()
+        if got != recorded:
+            errors.append(f"{default_at}: its SHA-256 is {got}, not the {recorded} {readme_at} records")
+    cut = {p.stem for p in under(folder, "*.remove")}
+    removes: dict[str, list[str]] = {}
+    for remove in under(folder, "*.remove"):
+        at = remove.relative_to(ROOT).as_posix()
+        try:
+            names = make_seccomp.names(remove.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{at}: cannot be read: {exc}")
+            continue
+        removes[remove.stem] = names
+        if not names:
+            errors.append(f"{at}: names no syscall")
+        for name in sorted({n for n in names if names.count(n) > 1}):
+            errors.append(f"{at}: names {name} more than once")
+        if default is None:
+            continue
+        for name in names:
+            if name not in allowed:
+                errors.append(f"{at}: {name} is not a name {default_at} allows, so removing it changes nothing")
+        out = remove.with_suffix(".json")
+        out_at = out.relative_to(ROOT).as_posix()
+        if not out.is_file():
+            errors.append(f"{at}: has no {out_at} beside it; run scripts/make_seccomp.py")
+        elif out.read_bytes() != make_seccomp.cut(default, names):
+            errors.append(f"{out_at}: is not what scripts/make_seccomp.py writes from {default_at} and {at}; run it")
+    shipped = {p.stem for p in under(folder, "*.json") if p.name != make_seccomp.DEFAULT}
+    for stem in sorted(shipped - cut):
+        errors.append(f"{make_seccomp.FOLDER}/{stem}.json: has no {make_seccomp.FOLDER}/{stem}.remove; every Knight seccomp profile is cut from {default_at} by one")
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        at = f.relative_to(ROOT).as_posix()
+        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            continue
+        holder = seccomp_holder(data)
+        if "seccomp" not in data:
+            if holder is not None:
+                errors.append(f"{at}: {holder[0]} names no seccomp profile; name one of {make_seccomp.FOLDER}/ (C3)")
+            continue
+        named = data["seccomp"]
+        isolation = data.get("isolation", "runc")
+        if not isinstance(named, str) or not SECCOMP_NAME.fullmatch(named):
+            errors.append(f"{at}: seccomp {named!r} must name a file of {make_seccomp.FOLDER}/ by its plain name")
+        elif f"{named}.json" == make_seccomp.DEFAULT:
+            errors.append(f"{at}: seccomp {named!r} names Docker's default itself, not a Knight profile cut from it")
+        elif named not in shipped:
+            errors.append(f"{at}: seccomp {named!r} names no {make_seccomp.FOLDER}/{named}.json")
+        elif holder is not None and named in removes:
+            for name in SECCOMP_FLOOR:
+                if name not in removes[named]:
+                    errors.append(f"{at}: seccomp {named!r} leaves {name} allowed; {holder[1]} removes at least {', '.join(SECCOMP_FLOOR[:-1])} and {SECCOMP_FLOOR[-1]} (C3)")
+        if isolation != "runc":
+            errors.append(f"{at}: seccomp {named!r} is for a runc profile, and this one names isolation {isolation!r}")
+        if "resolve_argv" in data:
+            # run.resolve runs such a profile as its own lookup, under an Isolation that binds no seccomp hash.
+            errors.append(f"{at}: seccomp {named!r} is refused on a profile with its own resolve_argv; its name lookup runs the same profile under no bound seccomp hash")
 
 
 # --- recommended local models (decision 0017, point 5) ----------------------
@@ -1867,10 +2102,11 @@ LAB_STEPS = [
     },
 ]
 
-# The lab jobs that are required checks; any other set of lab jobs is refused. Two sets while lab-3 (ZAP's job)
-# lands: the guard judges with main's copy, so this widen lands before the workflow change that adds lab-3, and
-# the pull request that adds it narrows this to its one set.
-LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2'}), frozenset({'lab', 'lab-2', 'lab-3'}))
+# The lab jobs that are required checks, as the one set of names the rule accepts; any other set of lab jobs is refused.
+# A new lab job widens this to two sets in a pull request of its own that merges before the ci.yml change that adds it,
+# since the workflow guard judges with main's copy, and the pull request that adds the job narrows it back to one
+# (docs/maintenance.md, The workflow guard).
+LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3'}),)
 LAB_RUNS_ON = 'ubuntu-24.04'
 LAB_TIMEOUT = 45
 
@@ -6574,6 +6810,8 @@ def run(args: argparse.Namespace) -> int:
     check_trust_pins(errors)
     check_trust_roots(errors)
     check_tool_locks(errors)
+    check_extra_builds(errors)
+    check_seccomp(errors)
     check_authority_tls(errors)
     check_models(errors)
     check_metrics(errors)

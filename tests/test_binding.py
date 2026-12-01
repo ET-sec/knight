@@ -47,6 +47,20 @@ def set_entry(root: Path, tool: str, key: str, value) -> None:
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
 
 
+def reclassed(tool: str, cls: str, tmp_path: Path, monkeypatch) -> None:
+    """Every catalog read with no root of its own (tools.catalog_path, so binding.read_catalog, which the run path
+    hands the gate, and tools.catalog) reads a copy of the checkout's catalog with `tool` classed `cls`. A test that
+    reclasses a tool's profile reclasses its catalog entry with it, since binding.members refuses a profile whose
+    class is not the catalog's."""
+    real = tools.catalog_path
+    doc = yaml.safe_load(real().read_text(encoding="utf-8"))
+    doc["catalog"]["tools"][tool]["class"] = cls
+    path = tmp_path / f"catalog-{tool}-{cls}" / "tools.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(tools, "catalog_path", lambda root=None: path if root is None else real(root))
+
+
 def profile_key(root: Path, key: str, value: str) -> None:
     """Set one top-level key of the zap baseline profile file, in place when it is there, appended when it is not."""
     path = root / "profiles" / "web" / "zap.baseline.yaml"
@@ -117,7 +131,8 @@ EDITS = {
     "max_output_mb_key": lambda root, mp: set_entry(root, "zap", "max_output_mb", 32),
     "isolation_class": lambda root, mp: mp.setattr(binding, "ISOLATION", "gvisor"),
     "network_mode_kind": lambda root, mp: mp.setattr(binding, "NETWORK_MODE", "none"),
-    "catalog_class": lambda root, mp: set_entry(root, "zap", "profiles", {"baseline": "exploit", "active": "exploit"}),
+    # A class the catalog alone changes is refused, so the profile file's class moves with it.
+    "catalog_class": lambda root, mp: (set_entry(root, "zap", "profiles", {"baseline": "recon", "active": "exploit"}), profile_key(root, "class", "recon")),
     "catalog_status": lambda root, mp: set_entry(root, "zap", "status", "deprecated"),
     "catalog_never_auto": lambda root, mp: set_entry(root, "zap", "never_auto", ["data_change"]),
     "catalog_capabilities_allowed": lambda root, mp: set_entry(root, "zap", "capabilities_allowed", ["NET_BIND_SERVICE"]),
@@ -348,6 +363,31 @@ def test_the_isolation_member_is_the_profiles_class(root):
     assert before["isolation"] == binding.ISOLATION == profile.DEFAULT_ISOLATION
 
 
+CLASS_DIFFERS = r"^profile 'zap\.{0}' has class '{1}', and the catalog classes it '{2}': the call is refused before it is hashed$"
+
+
+def test_a_profile_whose_class_differs_from_the_catalogs_is_refused_before_it_is_hashed(root):
+    # Failed before its fix: the gate and the hash read a call's class from the catalog, while
+    # the exploit seccomp rule (profile.validate), the anchor and the rootless rule read the profile file's own class.
+    # ZAP active's file edited to class scan with no seccomp key loaded and hashed, so it would have run under Docker's
+    # default seccomp profile though the catalog classes it exploit.
+    for name in ("zap-active", "seccomp"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    assert binding.members("web", "zap", "active", {}, root=root)["catalog"]["class"] == "exploit"
+    active = root / "profiles" / "web" / "zap.active.yaml"
+    edited = active.read_text(encoding="utf-8").replace("\nclass: exploit\n", "\nclass: scan\n").replace("\nseccomp: zap-active\n", "\n")
+    active.write_text(edited, encoding="utf-8")
+    # The file alone still loads: its own class asks for no seccomp profile.
+    loaded = profile.load("web", "zap", root, "active")
+    assert loaded.tool_class == "scan" and loaded.seccomp is None
+    with pytest.raises(binding.BindingError, match=CLASS_DIFFERS.format("active", "scan", "exploit")):
+        binding.members("web", "zap", "active", {}, root=root)
+    # The other way round: the catalog edited under a profile file that keeps its class is refused the same way.
+    set_entry(root, "zap", "profiles", {"baseline": "recon", "active": "exploit"})
+    with pytest.raises(binding.BindingError, match=CLASS_DIFFERS.format("baseline", "scan", "recon")):
+        zap(root)
+
+
 def test_the_one_port_moves_the_hash(root):
     assert zap(root, port=80) == zap(root) != zap(root, port=8080)
 
@@ -369,7 +409,7 @@ def test_another_tools_entry_leaves_the_hash(root):
 
 @pytest.mark.parametrize("lane,tool,prof,message", [
     ("web", "nosuch", None, "no catalog entry"),
-    ("web", "zap", "active", "no usable profile"),
+    ("web", "zap", "turbo", "no usable profile"),
     ("web", "zap", None, "no usable profile"),
     ("web", "zap", "baseline", "is not one of"),
 ])
@@ -442,7 +482,10 @@ def test_every_profile_file_has_a_golden_row():
 def same_as_the_container(members, loaded, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
     tool = loaded.data["tool"]
-    cmd = container.container_argv(loaded, [tool], "net", "n", "r", "e", loaded.data["lane"], image="img", daemon=daemons.lanes())
+    # The seccomp file's hash the members bound, as the run loop hands it on: Docker.run makes the checked copy of a
+    # profile's seccomp file before the commit, and container_argv refuses a profile that names one with no copy.
+    copy = container._seccomp_copy(loaded, members.get("seccomp_sha256")) if loaded.seccomp is not None else None
+    cmd = container.container_argv(loaded, [tool], "net", "n", "r", "e", loaded.data["lane"], image="img", daemon=daemons.lanes(), seccomp=copy)
 
     def flag(name):
         return cmd[cmd.index(name) + 1]
@@ -494,8 +537,8 @@ LOCKED_FOLDERS = ("nmap", "naabu", "zap", "crawler")
 
 @pytest.fixture
 def whole_root(tmp_path):
-    """A copy of the catalog, the profiles, every build folder and the wrapper tree (images.WRAPPED)."""
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    """A copy of the catalog, the profiles, every build folder, the wrapper tree (images.WRAPPED) and seccomp/."""
+    for name in ["catalog", "profiles", "wrapper", "seccomp"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -539,8 +582,8 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/request",
-                 "web/scrapling/fetch", "web/zap/baseline"}
+WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request",
+                 "web/scrapling/fetch", "web/zap/active", "web/zap/baseline"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -670,6 +713,59 @@ def test_profiles_with_no_broker_keep_their_hashes(whole_root):
     assert {key for key in before if before[key] != after[key]} == brokered
 
 
+# --- A profile's seccomp file is bound -------------------------------------
+# The test below failed before binding.members bound a seccomp member: a profile naming one hashed only its bytes.
+
+
+def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root):
+    root = whole_root
+    # ZAP's active profile, the replay profile (review of #219, Low 2) and mcp-call's call and
+    # call_token are the shipped profiles that name one, each its own file, so an edit to ZAP's seccomp
+    # file moves its golden row and no other.
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
+    assert named == {"mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/request", "web/replay/active"}
+    assert every_hash(root) == recorded
+    append(root / "seccomp" / "zap-active.json", "\n")
+    edited = every_hash(root)
+    assert {key for key in recorded if recorded[key] != edited[key]} == {"web/zap/active"}
+    plain = binding.members("web", "zap", "baseline", {}, root=root)
+    assert "seccomp_sha256" not in plain
+    profile_key(root, "seccomp", "zap-active")
+    bound = binding.members("web", "zap", "baseline", {}, root=root)
+    assert bound["seccomp_sha256"] == hashlib.sha256((root / "seccomp" / "zap-active.json").read_bytes()).hexdigest()
+    # Beside the profile's bytes, the seccomp member is all the key added.
+    assert {m for m in bound if bound.get(m) != plain.get(m)} == {"profile", "seccomp_sha256"}
+    # An edit to the seccomp file moves the hash, and moves nothing but the seccomp member.
+    append(root / "seccomp" / "zap-active.json", "\n")
+    moved = binding.members("web", "zap", "baseline", {}, root=root)
+    assert {m for m in moved if moved[m] != bound[m]} == {"seccomp_sha256"} and binding.digest(moved) != binding.digest(bound)
+    # A named file that is missing is refused before the gate, never hashed as nothing.
+    (root / "seccomp" / "zap-active.json").unlink()
+    with pytest.raises(binding.BindingError, match=r"^profile 'zap\.baseline' names seccomp 'zap-active', and seccomp/zap-active\.json is not a file$"):
+        binding.members("web", "zap", "baseline", {}, root=root)
+
+
+# --- binding.py:301 survived ------------------------------------------------------
+# A seccomp file that is there and cannot be read is a BindingError naming it, so the call is refused before the gate;
+# with the raise deleted, members returned None for the hash. The test below failed on that mutant.
+
+
+def test_a_seccomp_file_that_cannot_be_read_refuses_the_binding(whole_root, monkeypatch):
+    root = whole_root
+    profile_key(root, "seccomp", "zap-active")
+    target = root / "seccomp" / "zap-active.json"
+    real = Path.read_bytes
+
+    def unreadable(self):
+        if self == target:
+            raise PermissionError("denied for the test")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    why = "names seccomp 'zap-active', and seccomp/zap-active.json cannot be read: denied for the test"
+    with pytest.raises(binding.BindingError, match=re.escape(why)):
+        binding.members("web", "zap", "baseline", {}, root=root)
 # Spelled `yes` or `on`, garak's endpoint_bound read true to
 # yaml.safe_load, so binding.projection held the key and exec_sha256 was the golden row, while OPA read the text and
 # the gate dropped the endpoint rule. The strict reader (tools.parse_catalog) refuses such a catalog when it loads it,

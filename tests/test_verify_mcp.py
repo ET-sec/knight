@@ -40,7 +40,7 @@ SERVER_ENTRY = {"id": "ledgerline", "target": "ledgerline.lab.test", "scheme": "
 CALL = {"engagement": ENGAGEMENT, "run_id": "m1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect",
         "target": "ledgerline.lab.test", "mcp_server": "ledgerline", "inputs": {"port": 8000}}
 # The web and ai parts' hashes before the mcp part came: the mcp rows move neither.
-WEB_TABLE_SHA256 = "375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737"
+WEB_TABLE_SHA256 = "8cf88b10283ccdc4d2819806e25a38adc586bbcde88c295b6ff53acccfe71550"
 AI_TABLE_SHA256 = "2706733f98aec1cd81138f5e0190bf9a9dec1108ece9712f3a0b733d42454e23"
 
 
@@ -346,7 +346,7 @@ def test_the_ai_and_web_judges_are_unchanged():
     # Each judge keeps its own count: three sends, ten sessions, one second inventory.
     assert (web.SENDS, ai.SESSIONS, mcp.INVENTORIES) == (3, 10, 1)
     # The web lane's sources and the ai lane's constants are as part 1 left them.
-    assert findings.REPLAY_SOURCES == {("zap", "baseline")}
+    assert findings.REPLAY_SOURCES == {("zap", "baseline"), ("zap", "active")}
     assert (findings.AI_SOURCE, findings.AI_PARSER) == (("garak", "fixed-probes"), "garak_report_v1")
     assert (findings.MCP_SOURCE, findings.MCP_PARSER) == (("mcp-scan", "inspect"), "agent_scan_inspect_v1")
 

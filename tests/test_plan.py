@@ -480,6 +480,25 @@ def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path
     assert checked["needs_signature"] == [] and checked["candidates_allowed"] == exploit["rank"]
 
 
+@needs_opa
+def test_an_advised_candidate_that_needs_a_signature_is_refused_whatever_the_menu_offered(home, tmp_path, keys):
+    # The needs_signature branch ran before the advised one, so exploit work an advisor
+    # proposed was planned and queued for knight approve --plan; only the menu kept it out. This hands the preflight
+    # such a candidate directly, past the menu. Failed before the change: the rank was listed under needs_signature
+    # and nothing was refused.
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1])
+    exploit = {"rank": len(doc["candidates"]) + 1, "key": f"infra/metasploit/check/{TARGET}", "lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "inputs": {}, "exec_sha256": "e" * 64}
+    verified = scope.verify(path, keys[1])
+    # The same candidate from the planner's own rules keeps today's path: planned, and listed for a signature.
+    planned = plan.preflight({**doc, "candidates": [*doc["candidates"], exploit]}, verified, refused_advisor=[])
+    assert planned["needs_signature"] == [exploit["rank"]]
+    advised = {**exploit, "origin": "advisor", "proposal": 1}
+    refused: list = []
+    checked = plan.preflight({**doc, "candidates": [*doc["candidates"], advised]}, verified, refused_advisor=refused)
+    assert checked["needs_signature"] == []
+    assert [(r["n"], r["key"]) for r in refused] == [(1, advised["key"])]
+    assert refused[0]["reasons"][0] == plan.ADVISED_NEEDS_SIGNATURE
 GARAK_ENDPOINT = {"id": "assistant", "target": TARGET, "provider": "lab", "provider_risk_accepted": True, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}
 
 
@@ -2327,7 +2346,8 @@ def test_plan_asks_the_gate_with_the_scopes_web_daemon(home, tmp_path, keys, mon
     assert cli.main(["gate", "check", "--scope", str(signed(tmp_path, keys, web_daemon="knight-net")), "--pub", str(keys[1]), "--call", str(call)]) == 0
     assert cli.main(["gate", "check", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--call", str(call)]) == 0
     assert seen == [("web", "knight-net"), ("web", "lanes")]
-    assert capsys.readouterr().out.splitlines()[-2:] == ["allow", "allow"]
+    # The check under the knight-net scope names the daemon it does not check after its allow, as the dry runs do.
+    assert capsys.readouterr().out.splitlines()[-3:] == ["allow", cli.DRY_NET_UNCHECKED, "allow"]
 
 
 def test_a_gate_opa_that_cannot_be_named_stops_the_plan(home, tmp_path, keys, monkeypatch):

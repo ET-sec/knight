@@ -961,6 +961,37 @@ def _docker_own(code: int | None, started: bool | None) -> bool:
     return code in DOCKER_EXITS and started is not True
 
 
+def _framed_started(capture: FramedCapture | None, code: int | None) -> bool | None:
+    """Whether a framed call's own `docker run` exit of 125 to 127 is the tool's, read from the frame stream the capture
+    verified. It stands in for `container.MemoryRecord.started` on a framed call and feeds
+    `_docker_own` the same way the State's started does on an unwrapped one.
+
+    On a framed call the container's process 1 is the in-image wrapper, which also exits 125, 126 or 127 for its own
+    reasons (a tool it could not run gives 126 or 127, a pipe it could not make gives 125, a stdout it could not finish
+    gives 125), so the container exit alone cannot tell the tool's own exit from the wrapper giving up. The frame stream
+    can, and the tool cannot author it: only the wrapper's own post-tool path writes a complete member and final frame,
+    or an empty member frame carrying the tool's measured exit, so either of those proves the tool ran and chose the code.
+    True (the tool's own exit, counted as an unwrapped started call is) only when:
+      - the stream verified whole: no error, no fault, an end frame present, its status equal to the container exit, and
+        no kill in it; or
+      - the stream was refused only because its one member arrived as an empty member frame measuring that same non-zero
+        exit (`empty` with a typed `exit_status`); that exit reaches here as a typed number, never from the message text.
+    Every other shape returns None, so the call is never flipped to a counted tool exit and keeps the class its exit
+    already gives it: no stream, a cut stream, a count refusal (the wrapper declared the member and sent none), any fault,
+    an end whose status differs, or an unknown shape all stay `docker` through `_docker_own`; a kill frame keeps the
+    wrapper kill's own reason and failure (`WRAPPER_KILLS`), decided before the `docker` default. None off a framed docker
+    exit, where this has no say. It never returns False: a container that never started wrote no stream, so None already
+    keeps such a call Docker's, and the question here is only whether the stream proves the tool's own exit."""
+    if capture is None or code not in DOCKER_EXITS or capture.fault is not None:
+        return None
+    end = capture.end
+    if capture.error is None and end is not None and end.status == code and not end.kill:
+        return True
+    if capture.error is not None and capture.error.reason == "empty" and capture.error.exit_status == code:
+        return True
+    return None
+
+
 def _exit_reason(
     code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int],
     started: bool | None = None,
@@ -1406,15 +1437,34 @@ def counted(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def replayed_otherwise(records: list[dict[str, Any]], expected: str | None) -> list[int]:
+def replayed_otherwise(records: list[dict[str, Any]], expected: str | None, control: str | None = None) -> list[int]:
     """The sends whose request hash differs from the hash of the request the harness built, in order; empty when none differs.
 
-    A send that wrote no whole request carries no hash and is not compared, and nothing is compared while the
-    harness has built no request of its own (expected is None).
+    A control send is held to `control`, the hash of the control request the harness built, and is named whenever
+    the call built none. A send that wrote no whole request carries no hash and is not compared, and nothing is
+    compared while the harness has built no request of its own (expected is None). Lines with no hash are held to the
+    call by replay_miscount.
     """
     if expected is None:
         return []
-    return [int(r["send"]) for r in records if r.get("request_sha256") is not None and r["request_sha256"] != expected]
+    return [int(r["send"]) for r in records
+            if r.get("request_sha256") is not None and r["request_sha256"] != (control if r.get("control") is True else expected)]
+
+
+def replay_miscount(records: list[dict[str, Any]], sends: int, controls: int) -> str | None:
+    """Why the replay tool's lines are not the ones the call was built for, or None when they are.
+
+    A call is built for `sends` payload sends and `controls` control sends (replay_request builds a control exactly
+    when controls is 1), so a payload line count other than sends, or a control line count other than controls, a
+    control line on a call that built none included, fails the call whatever hash each line carries.
+    """
+    held = sum(1 for r in records if r.get("control") is True)
+    payload = len(records) - held
+    if (payload, held) == (sends, controls):
+        return None
+    return (f"the replay tool printed {counted(payload, 'reply', 'replies')} and {counted(held, 'control reply', 'control replies')}, "
+            f"and this call was built for {counted(sends, 'send', 'sends')} and {counted(controls, 'control send', 'control sends')}; "
+            "nothing from it is used")
 
 
 def replays(prof: profile.Profile) -> bool:
@@ -1456,11 +1506,35 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     # profile.validate holds a profile with a finding input to a scheme input and one port.
     if port is None or not isinstance(values.get("scheme"), str):
         raise profile.ProfileError("a profile with a finding input must name a scheme and one port")
+    # replay.active is not request-pinned to the egress proxy and so carries no trust
+    # file, so it cannot check an https certificate; the in-image tool would exit before it connected. Knight refuses
+    # an https origin for replay.active here, before the container starts, with a fixed reason, and the finding's
+    # verdict stays inconclusive. An active-scan finding on https is not replay-verified until replay.active has a
+    # trust source (LIMITATIONS; option A, a trust anchor in the image, is the owner's).
+    if call.get("tool") == "replay" and call.get("profile") == "active" and values.get("scheme") == "https":
+        raise findings.FindingError("replay.active has no trust source for an https certificate, so Knight refuses an "
+                                    "https origin for it before the call connects; an active-scan finding on https is "
+                                    "not replay-verified until replay.active has a trust source")
     # The finding must be of the call's own lane, so a replay call never builds a request from another lane's finding.
     req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"])
     _, sha256 = findings.request_bytes(req["method"], req["path"], req["host_header"])
     slots = {"replay.host_header": req["host_header"], "replay.method": req["method"], "replay.path": req["path"]}
-    return slots, {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
+    replay_of = {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
+    # A call sends one control at most, and only ordinal 1 of a request sends it, whatever bound the profile names; the
+    # run loop also holds it to a replay of exploit class work once it has read the catalog (control_refusal).
+    controls = values.get("controls") or 0
+    if controls > parse.REPLAY_CONTROLS:
+        raise findings.FindingError(f"a replay call sends one control at most, and this call asks for {controls}")
+    if controls and values.get("ordinal") != 1:
+        raise findings.FindingError(f"only ordinal 1 of a replayed request sends a control, and this call is ordinal {values.get('ordinal')}")
+    # A call that asks for a control send gets the control path the harness built, and its replay_of binds that request.
+    if controls:
+        if req.get("control_path") is None:
+            raise findings.FindingError(f"finding {values[names[0]]} takes no control send: its row reads no body, or its request has no attacked "
+                                        "parameter with a value to leave empty")
+        slots["replay.control_path"] = req["control_path"]
+        replay_of["control_sha256"] = findings.request_bytes(req["method"], req["control_path"], req["host_header"])[1]
+    return slots, replay_of
 
 
 def network_for(target: str, box: container.Backend) -> str:
@@ -1481,7 +1555,34 @@ def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
 
 
-def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful: bool, basis: str | None = None) -> tuple[str | None, bool]:
+def call_class(call: dict[str, Any], prof: profile.Profile, catalog_raw: bytes) -> str:
+    """The class the gate judges the call by (gate.rego `call_class`): exploit for a replay of exploit class work, which
+    the call names in replay_of, read from the catalog's bytes as the gate reads them (`replay_source_class`); the
+    profile's own class otherwise. A catalog that cannot be read makes a replay exploit class (fail closed)."""
+    if call.get("tool") != "replay":
+        return prof.tool_class
+    named = call.get("replay_of")
+    if not isinstance(named, dict):
+        return prof.tool_class
+    try:
+        profiles = (tools.parse_catalog(catalog_raw).get(named.get("tool")) or {}).get("profiles")
+    except Exception:  # noqa: BLE001 - fail closed: a catalog that cannot be read names no class for the replayed work
+        return "exploit"
+    return "exploit" if isinstance(profiles, dict) and profiles.get(named.get("profile")) == "exploit" else prof.tool_class
+
+
+def control_refusal(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], catalog_raw: bytes) -> str | None:
+    """Why the call may not send the control it asks for, or None: a control goes only with a replay of exploit class
+    work, by the class the gate judges the call by (`call_class`), read from the catalog bytes the call's hash covers.
+    replay_request has already held the count to one and the call to ordinal 1. A catalog that cannot be read never
+    gets here: binding.members refuses it first."""
+    if not values.get("controls") or call_class(call, prof, catalog_raw) == "exploit":
+        return None
+    named = call.get("replay_of") or {}
+    return f"only a replay of exploit class work sends a control, and {named.get('tool')}/{named.get('profile')} is not exploit class in the catalog"
+
+
+def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful: bool, basis: str | None = None, cls: str | None = None) -> tuple[str | None, bool]:
     """Why this profile may not run on the daemon `ident` describes, or None, and whether the operator's override let it run.
 
     Decision 0007: only exploit and capture class work needs a rootless runtime, so recon, scan, analyze and verify
@@ -1492,14 +1593,18 @@ def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful
     rootless runtime (decision 0020, as amended): root in knight-net's VM is root in a VM whose rows passed inside this
     call, so the work runs with no override and none is recorded. A basis on any other daemon, and ci_stand_in
     anywhere, changes nothing.
+
+    `cls` is the call's class as the gate judges it (`call_class`), when it is not the profile's own: a replay of
+    exploit class work is exploit class here too, so it needs a rootless runtime or the operator's override.
     """
+    cls = prof.tool_class if cls is None else cls
     if basis == CONFINED_VM_RUNC and daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
         return None, False
-    if prof.tool_class not in GATED_CLASSES or ident.get("rootless") is True:
+    if cls not in GATED_CLASSES or ident.get("rootless") is True:
         return None, False
     if allow_rootful:
         return None, True
-    return f"{prof.tool_class} class work needs a rootless runtime: the Docker daemon {ident['name']} at {ident['host']} is rootful", False
+    return f"{cls} class work needs a rootless runtime: the Docker daemon {ident['name']} at {ident['host']} is rootful", False
 
 
 # What a call on knight-net ran on (its record's and its call entry's isolation_basis), and how a call there is refused.
@@ -1716,6 +1821,24 @@ def _spent_by(data: dict[str, Any]) -> tuple[str, str, str] | None:
         return ("that its confinement rows failed inside a call",
                 "that knight-net's daemon's confinement rows failed inside a call", SPENT_ROWS)
     return None
+
+
+def net_missing_chain_refusal(daemon_id: str, engagement: str) -> tuple[str, str] | None:
+    """Why a knight-net call of `engagement` may not run because its audit chain holds no entries while sealed state is
+    on disk (keystore.missing_chain_refusal), with the refusal's class; or None. Its caller returns it non-recorded:
+    recording it would append a `call` entry and so create the very chain it reports missing, clearing the refusal for
+    the next call and making its message false. An unreadable chain is net_chain_refusal's own
+    recorded branch, read and classed there, not here. It writes nothing of its own."""
+    try:
+        chain = audit.entries(engagement)
+    except (audit.AuditError, UnicodeDecodeError):
+        return None  # unreadable: the chain exists; net_chain_refusal reads it, records and classes that refusal
+    try:
+        missing = keystore.missing_chain_refusal(engagement, chain)
+    except keystore.KeystoreError as exc:
+        return (f"the store of engagement {engagement} cannot be read, so whether a call may still run on knight-net's "
+                f"daemon {daemon_id} cannot be checked, and no call runs on it: {exc}"), failure.of_error(exc, failure.POLICY)
+    return (missing, failure.POLICY) if missing is not None else None
 
 
 def net_chain_refusal(daemon_id: str, engagement: str) -> tuple[str, str, str | None] | None:
@@ -2619,6 +2742,9 @@ def _execute(
         call["exec_sha256"] = binding.digest(bound)
         # The most stdout this call keeps, from the members the hash covers, so the cap it runs under is the one it records.
         output_cap = binding.output_cap(bound)
+        # The seccomp file's hash the members bound, which the container runs under or not at all: Docker._run hands it to
+        # container._seccomp_copy before the call's commit, which refuses a file whose bytes no longer have it.
+        seccomp_sha256 = bound.get("seccomp_sha256")
     except binding.BindingError as exc:
         # A BindingError caused by one of CATALOG_UNREAD comes only from the hash's catalog read (binding.read_catalog
         # and binding._entry): the catalog changed after the grandfather read above, and its message gets the same care.
@@ -2629,7 +2755,14 @@ def _execute(
         if not dry_run:
             result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
-    lookup_prof = lookup_read[0] if lookup_read is not None else prof
+    # Before the dry run returns, so batch signing and knight approve --call never sign a control on other work.
+    refused_control = control_refusal(call, prof, values, catalog_raw)
+    if refused_control is not None:
+        result = Result("refused", call, reasons=[refused_control], argv=template, failure_class=failure.POLICY)
+        if not dry_run:
+            result.record = write_record(result, {"plan": ref, "call_id": call_id})
+        return result
+    lookup_prof =lookup_read[0] if lookup_read is not None else prof
     if egress_port is not None:
         call["egress_port"] = egress_port
     # The proxy's mode, set by the harness from the profile its exec_sha256 binds; a caller's value was dropped above.
@@ -2730,9 +2863,11 @@ def _execute(
         return refuse(verdict.reasons, cls, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
 
     def failed_run(exc: RunError, argv: list[str]) -> Result:
-        # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
+        # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing. A
+        # seccomp file or folder that refused the call before its commit is Knight's own state, which no retry mends.
         timed_out = isinstance(exc.__cause__, subprocess.TimeoutExpired)
-        result = Result("failed", call, reasons=[str(exc)], argv=argv, failure_class=failure.TOOL if timed_out else failure.INFRA_TRANSIENT)
+        cls = failure.TOOL if timed_out else failure.INFRA_FATAL if isinstance(exc, container.SeccompError) else failure.INFRA_TRANSIENT
+        result = Result("failed", call, reasons=[str(exc)], argv=argv, failure_class=cls)
         extra["failure"] = "knight_timeout" if timed_out else "harness"
         result.record = write_record(result, extra, may_run)
         return result
@@ -3037,6 +3172,13 @@ def _execute(
                 reason, cls, mark = chained
                 unmarked = mark_net_spent(ident["id"], call["engagement"], mark) if mark else None
                 return refuse([reason, *([unmarked] if unmarked else [])], cls, run_wide=True)
+            # net_chain_refusal has read and verified the chain and found no entry to refuse on, so it is absent or holds
+            # no entries. If state it sealed is on disk the call is refused here, non-recorded: recording it would append
+            # a call entry and so create the very chain it reports missing, clearing it for the next call.
+            missing = net_missing_chain_refusal(ident["id"], call["engagement"])
+            if missing:
+                reason, cls = missing
+                return Result("refused", call, reasons=[reason], failure_class=cls, run_wide=True)
             basis, refused_basis = isolation_basis()
             if refused_basis:
                 extra["failure"] = "harness"
@@ -3151,7 +3293,7 @@ def _execute(
                 return refuse([early.reason], failure.POLICY)
             # The plan record this check read stays out of the call's record: only a commit that went through names a
             # plan entry (commit_call), so a call refused later never reads as the work that held that rank.
-        refused, overridden = rootless_refusal(prof, ident, allow_rootful, basis=extra.get("isolation_basis"))
+        refused, overridden = rootless_refusal(prof, ident, allow_rootful, basis=extra.get("isolation_basis"), cls=call_class(call, prof, catalog_raw))
         if refused:
             return refuse([refused], failure.POLICY)
         if overridden:
@@ -3347,7 +3489,7 @@ def _execute(
         guarded_to = {"network": network, "allowed": address, "port": egress_port}
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
-            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap, holder_image=holder_image,
+            deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap, holder_image=holder_image, seccomp_sha256=seccomp_sha256,
         )
         if cut_by is not None:
             # The cap the member ran under, which the control header handed the wrapper, when the call's cap cut it
@@ -3560,11 +3702,12 @@ def _execute(
         # output: it adds its own words, and the call keeps the reason its memory verdict, its exit or its cap gives it,
         # weighed as the untailed path below weighs them. The watch is zeroed once searched.
         mem_record = outcome.memory
-        # Whether the tool itself started and so owns a docker run exit of 125 to 127. A token call
-        # always runs unwrapped (capture is None), so the tool is the container's process 1 here; the `capture is None`
-        # guard keeps that invariant explicit and matches the untailed path, which uses it to leave a framed wrapper's own
-        # 125 classed as Docker's. A readable record that could not say, or none at all, keeps today's class.
-        mem_started = mem_record.started if mem_record is not None and capture is None else None
+        # Whether the tool itself started and so owns a docker run exit of 125 to 127,
+        # computed exactly as the untailed path below computes it. A token call always runs unwrapped (capture is
+        # None), so the tool is the container's process 1 here and the State says it (MemoryRecord.started); the framed
+        # branch is unreachable on a token call (a stdin credential and `output` are refused together), kept only so the
+        # two sites read the same. A readable record that could not say, or none at all, keeps today's class.
+        mem_started = (mem_record.started if mem_record is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None)
         mem_verdict = memory_verdict(
             mem_record.oom_killed if mem_record is not None else None,
             mem_record.counted if mem_record is not None else None,
@@ -3659,13 +3802,13 @@ def _execute(
     # cap can still intercept it), not masked as the proxy's failure, since a kill is the truer cause. The proxy's facts
     # (extra["proxy"], sealed above) stay in the record beside it.
     memory = outcome.memory
-    # Whether the tool itself started and so owns a docker run exit of 125 to 127: only on an
-    # unwrapped call (capture is None) is the tool the container's process 1, so only there does a started State mean the
-    # tool ran. On a framed call the in-image wrapper is process 1 and exits 125 itself for a Knight-side refusal
-    # (wrapper/main.go: not process 1, a control header that never arrived, a stdout it could not finish) with no end
-    # frame, and its container started all the same; classing that as the tool's exit would count a harness fault against
-    # the target, so a framed docker exit keeps today's `docker` class (mem_started None). None keeps today's class too.
-    mem_started = memory.started if memory is not None and capture is None else None
+    # Whether the tool itself started and so owns a docker run exit of 125 to 127:
+    # on an unwrapped call (capture is None) the tool is the container's process 1, so the container's State says it
+    # (MemoryRecord.started). On a framed call the in-image wrapper is process 1 and also exits 125 to 127 for its own
+    # reasons (wrapper/main.go), so the State, which shows started whenever the wrapper ran, cannot tell the tool's exit
+    # from the wrapper giving up; the frame stream can, and `_framed_started` reads it. Either way None keeps today's
+    # `docker` class, so a tool is never guessed to have run and a harness fault never counts against the target.
+    mem_started = (memory.started if memory is not None else None) if capture is None else _framed_started(capture, proc.returncode if proc is not None else None)
     # OOM-FC: Docker's record (State.OOMKilled) and the call's own parent cgroup count, weighed in one
     # place (memory_verdict). "killed" fails the call whatever the tool exited, as a recorded kill did before OOM-FC;
     # "unknown" fails it closed; "clean" lets the exit decide done or failed.
@@ -3949,12 +4092,21 @@ def _execute(
                     result.paths = named
             elif entry.record_field == "responses":
                 # The hash of the request this call was built to send, from the finding it replays (replay_request).
-                otherwise = replayed_otherwise(records, (call.get("replay_of") or {}).get("request_sha256"))
+                bound = call.get("replay_of") or {}
+                otherwise = replayed_otherwise(records, bound.get("request_sha256"), bound.get("control_sha256"))
+                # Held to the call while the harness built its request, as replayed_otherwise is; replay_request builds one for
+                # every replay call, profile.values filled both inputs, and replay_request held controls to 0 or 1.
+                miscount = None if bound.get("request_sha256") is None else replay_miscount(records, values["sends"], values["controls"])
                 if otherwise:
                     # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
                     result.status = "failed"
                     extra["failure"] = "parser"
                     result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
+                elif miscount:
+                    # Lines the call did not ask for, or fewer than it asked for, are not this call's replies, whatever hash each one carries.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.reasons = [miscount]
                 elif launch is not None and (witnessed := proxy_witness((call.get("replay_of") or {}).get("request_sha256"), extra.get("proxy"), records)) == PROXY_REQUEST:
                     # The proxy is the second witness: a replay whose proxy framed any request but the one built for
                     # the call, or fewer than the tool says it wrote, fails whatever the tool said, and keeps no reply.

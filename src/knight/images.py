@@ -25,7 +25,10 @@ The folders in WRAPPED, naabu and nmap, carry the in-image wrapper: their
 hash covers the wrapper tree under wrapper/ beside the folder's own files,
 and `stage_wrapper` copies that tree into the build context, so an edit to
 the wrapper gives both images a new tag. `bake` copies the folder alone and
-stages no wrapper tree.
+stages no wrapper tree. The folders in STAGED take single files from other
+folders the same way: zap-active's hash covers zap/harden.py as its own
+harden.py, and `stage_wrapper` copies the file into its build context, so one
+script strips and checks both ZAP images and an edit to it moves both tags.
 
 `knight tools scan` (imagescan.py) scans a built image with Grype and keeps
 the fixable Critical and High findings in `$KNIGHT_HOME/freshness/`, under
@@ -66,6 +69,12 @@ FOLDER = re.compile(r"[a-z0-9_-]+")
 WRAPPED = ("naabu", "nmap")
 # The wrapper tree's folder in the repository, and its path in a build context.
 WRAPPER_TREE = "wrapper"
+# The build folders whose image takes files held in another folder: each row is (the file's name in the build
+# context, its path in the repository). The file hashes into the folder's hash as that name, as a copy holding it
+# would, and `stage_wrapper` copies it into each build context, so an edit to it moves the folder's tag; a folder
+# holding a file of that name of its own refuses. zap-active builds with zap's harden.py, so one script and one set of
+# pins strip and check both ZAP images.
+STAGED: dict[str, tuple[tuple[str, str], ...]] = {"zap-active": (("harden.py", "zap/harden.py"),)}
 BUILD_SECONDS = 1800
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 # A full folder hash, as `source_sha256` gives it and the `knight.src` label and a scan record's `source_sha256` hold it.
@@ -150,9 +159,34 @@ def source_sha256(name: str, root: Path | None = None, *, lock: bytes | None = N
     """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused.
 
     `lock`, when given, stands in for the folder's own tool.lock, as the build context holds it (supply.effective_lock).
-    A folder in WRAPPED hashes with the wrapper tree under wrapper/, as its build context holds it (`stage_wrapper`).
+    A folder in WRAPPED hashes with the wrapper tree under wrapper/, and a folder in STAGED with each file it takes, as
+    its build context holds them (`stage_wrapper`).
     """
-    return _tree_sha256(name, _folder(name, root), lock=lock, wrapper=_wrapper_tree(name, root))
+    return _tree_sha256(name, _folder(name, root), lock=lock, wrapper=_wrapper_tree(name, root), staged=_staged_files(name, root))
+
+
+def stages(name: str) -> bool:
+    """Whether build folder `name` builds from a context `stage_wrapper` adds to: the wrapper tree (WRAPPED) or files
+    held in other folders (STAGED)."""
+    return name in WRAPPED or name in STAGED
+
+
+def _staged_files(name: str, root: Path | None) -> dict[str, Path]:
+    """The files folder `name` takes from other folders (STAGED), by their name in its build context; empty for any
+    other folder. Raises ImageError when one is a symbolic link or is not a file."""
+    files = {}
+    for dest, src in STAGED.get(name, ()):
+        path = (root or repo_root()) / src
+        if path.is_symlink():
+            raise ImageError(f"{src} is a symbolic link, and build folder {name} takes it as its {dest}; make it a real file so the hash covers what Docker reads")
+        if not path.is_file():
+            raise ImageError(f"{src} is missing, and build folder {name} takes it as its {dest}; restore it from the repository")
+        files[dest] = path
+    return files
+
+
+def _holds_own(name: str, dest: str, src: str) -> str:
+    return f"build folder {name} holds its own {dest}, where {src} is staged; delete it so the one in {src.split('/')[0]}/ is built"
 
 
 def _wrapper_tree(name: str, root: Path | None) -> Path | None:
@@ -170,12 +204,24 @@ def _wrapper_tree(name: str, root: Path | None) -> Path | None:
 
 
 def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
-    """Copy the wrapper tree to `context/wrapper` when folder `name` carries the wrapper (WRAPPED); nothing otherwise.
+    """Copy the wrapper tree to `context/wrapper` when folder `name` carries the wrapper (WRAPPED), and each file it
+    takes from another folder to its name in `context` (STAGED); nothing otherwise.
 
-    The one way a build context gets the wrapper: `_build`'s private copy and supply.stage's context for the daily scan
-    both call it. Links are copied as links, and a link anywhere in the copy refuses, so the copy is removed and
-    nothing is built from it; a context that already holds a wrapper/ is refused and left as it was. Raises ImageError.
-    The wrapper tree goes into no lock: only the folder hash covers it."""
+    The one way a build context gets the wrapper or a staged file: `_build`'s private copy, supply.stage's context for
+    the daily scan and scripts/tool_freshness.py's copy of a folder with no tool.lock all call it. Links are copied as
+    links, and a link anywhere in the copy refuses, so the copy is removed and nothing is built from it; a context that
+    already holds a wrapper/, or a file of a staged file's name, is refused and left as it was. Raises ImageError.
+    Neither goes into a lock: only the folder hash covers them."""
+    files = _staged_files(name, root)
+    for dest, src in STAGED.get(name, ()):
+        target = context / dest
+        if target.is_symlink() or target.exists():
+            raise ImageError(_holds_own(name, dest, src))
+        try:
+            shutil.copyfile(files[dest], target, follow_symlinks=False)
+        except OSError as exc:
+            target.unlink(missing_ok=True)
+            raise ImageError(f"cannot copy {src} into build folder {name}'s context: {exc}") from exc
     tree = _wrapper_tree(name, root)
     if tree is None:
         return
@@ -193,7 +239,7 @@ def stage_wrapper(name: str, root: Path | None, context: Path) -> None:
         raise ImageError(f"build folder {name} holds a symbolic link, {WRAPPER_TREE}/{linked[0].relative_to(staged)}; replace it with a real file so the hash covers what Docker reads")
 
 
-def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: Path | None = None) -> str:
+def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: Path | None = None, staged: dict[str, Path] | None = None) -> str:
     """Each file's path and content go in with their lengths as 8-byte prefixes, after the TREE tag, so no bytes in a
     file can stand for another file's path or content, and two different folders never give the same bytes to hash.
 
@@ -202,7 +248,10 @@ def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: P
 
     With `wrapper` given, that tree's files hash too, as paths under wrapper/ in the same encoding and the same order, so
     the folder hashes as a copy of it holding the tree at wrapper/ does (`stage_wrapper`); a folder that holds its own
-    wrapper/ refuses."""
+    wrapper/ refuses.
+
+    With `staged` given, each file hashes as the top-level file of its name, so the folder hashes as a copy holding it
+    does (`stage_wrapper`); a folder that holds a file of that name of its own refuses."""
     digest = hashlib.sha256(TREE)
     replaced = False
     # Sorted by path parts, which is the order sorted(path.rglob("*")) gave before the wrapper tree joined.
@@ -212,6 +261,11 @@ def _tree_sha256(name: str, path: Path, *, lock: bytes | None = None, wrapper: P
         if own.is_symlink() or own.exists():
             raise ImageError(f"build folder {name} holds its own {WRAPPER_TREE}/, where the wrapper tree is staged; rename it")
         files += [((WRAPPER_TREE, *f.relative_to(wrapper).parts), f) for f in wrapper.rglob("*")]
+    for dest, src in STAGED.get(name, ()) if staged else ():
+        own = path / dest
+        if own.is_symlink() or own.exists():
+            raise ImageError(_holds_own(name, dest, src))
+        files.append(((dest,), staged[dest]))
     for parts, f in sorted(files):
         shown = "/".join(parts)
         if "__pycache__" in f.parts or f.name == ".dockerignore":
@@ -328,8 +382,8 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
            artifacts: Collection[str] = ()) -> None:
     """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name.
 
-    A given `lock` is written over the copy's tool.lock, and the wrapper tree is staged into it for a folder in WRAPPED
-    (`stage_wrapper`), before the copy is hashed, so the copy Docker reads holds both, and anything else that moved
+    A given `lock` is written over the copy's tool.lock, and the wrapper tree for a folder in WRAPPED and the staged files for
+    a folder in STAGED are copied into it (`stage_wrapper`), before the copy is hashed, so the copy Docker reads holds them all, and anything else that moved
     after the hash was taken still refuses with SourceMoved. Each of `artifacts` is
     added after that check, re-hashed against the copy's tool.lock, which the folder hash covers (`_place_artifacts`)."""
     with tempfile.TemporaryDirectory(prefix="knight-build-") as tmp:

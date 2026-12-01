@@ -450,76 +450,76 @@ test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "activ
 
 # --- standing approvals ----------------------------------------------------
 
-# Standing approvals count at the standing level, for planned calls. ZAP's
-# active profile changes data, so the scope must also lift data_change. Each
-# entry names the exec_sha256 of what it covers, as the harness sets it on
-# the call, and an expires at the window's end.
-zap_entry := {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
+# Standing approvals count at the standing level, for planned calls. jwt_tool's
+# live profile uses credentials, so the scope must also lift credential_use.
+# Each entry names the exec_sha256 of what it covers, as the harness sets it
+# on the call, and an expires at the window's end. ZAP's active profile is
+# signed-only (decision D9, gate_daemon_test.rego), so no entry covers it.
+jwt_entry := {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
 
 standing := object.union(scope, {
-	"standing_approvals": [zap_entry],
-	"autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
+	"standing_approvals": [jwt_entry],
+	"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]},
 })
 
-# Exploit class web work runs on knight-net only (gate_daemon_test.rego), so the call names that daemon.
-zap_active := object.union(zap, {"profile": "active", "planned": true, "exec_sha256": "eee", "daemon": "knight-net"})
+jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "planned": true, "exec_sha256": "eee"})
 
-test_standing_approval_allows_listed_profile if allowed_with(zap_active, standing)
+test_standing_approval_allows_listed_profile if allowed_with(jwt_live, standing)
 
 test_standing_approval_is_profile_specific if {
-	s := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"profile": "baseline"})]})
-	not allowed_with(zap_active, s)
+	s := object.union(standing, {"standing_approvals": [object.union(jwt_entry, {"profile": "offline"})]})
+	not allowed_with(jwt_live, s)
 }
 
 test_standing_approval_is_target_specific if {
 	s := object.union(standing, {"targets": ["juice-shop", "dvwa"]})
-	not allowed_with(object.union(zap_active, {"target": "dvwa"}), s)
+	not allowed_with(object.union(jwt_live, {"target": "dvwa"}), s)
 }
 
 # Slice 3.4/6: a standing entry binds exec_sha256, so an edit to the profile,
 # the catalog entry, the image or the limits after the scope was signed
 # leaves the entry covering nothing.
-zap_needs_approval := "\"zap\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+jwt_needs_approval := "\"jwt_tool\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
 
 test_standing_needs_exec_sha256 if {
-	not allowed_with(object.remove(zap_active, ["exec_sha256"]), standing)
-	not allowed_with(object.union(zap_active, {"exec_sha256": ""}), standing)
-	not allowed_with(object.union(zap_active, {"exec_sha256": null}), standing)
-	zap_needs_approval in reasons_with(object.remove(zap_active, ["exec_sha256"]), standing)
+	not allowed_with(object.remove(jwt_live, ["exec_sha256"]), standing)
+	not allowed_with(object.union(jwt_live, {"exec_sha256": ""}), standing)
+	not allowed_with(object.union(jwt_live, {"exec_sha256": null}), standing)
+	jwt_needs_approval in reasons_with(object.remove(jwt_live, ["exec_sha256"]), standing)
 }
 
 # The harness's hash for the call moves with the profile's memory; the entry still names the hash it was signed with.
 test_standing_stops_after_a_memory_edit if {
-	edited := object.union(zap_active, {"exec_sha256": "fff"})
+	edited := object.union(jwt_live, {"exec_sha256": "fff"})
 	not allowed_with(edited, standing)
 	not gate.standing_ok with input as edited with data.scope as standing with time.now_ns as noon
-	zap_needs_approval in reasons_with(edited, standing)
+	jwt_needs_approval in reasons_with(edited, standing)
 }
 
 # One entry per hash: a scope used on two hosts lists one for each.
 test_standing_entries_one_per_hash if {
-	s := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"exec_sha256": "ddd"}), zap_entry]})
-	allowed_with(zap_active, s)
-	allowed_with(object.union(zap_active, {"exec_sha256": "ddd"}), s)
-	not allowed_with(object.union(zap_active, {"exec_sha256": "fff"}), s)
+	s := object.union(standing, {"standing_approvals": [object.union(jwt_entry, {"exec_sha256": "ddd"}), jwt_entry]})
+	allowed_with(jwt_live, s)
+	allowed_with(object.union(jwt_live, {"exec_sha256": "ddd"}), s)
+	not allowed_with(object.union(jwt_live, {"exec_sha256": "fff"}), s)
 }
 
 # An entry with no subject_kind covers a host, the only kind a target lane call names.
 test_standing_entry_binds_the_subject_kind if {
-	host := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"subject_kind": "host"})]})
-	allowed_with(zap_active, host)
-	allowed_with(object.union(zap_active, {"subject_kind": "host"}), standing)
-	not allowed_with(object.union(zap_active, {"subject_kind": "artifact"}), standing)
-	other := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"subject_kind": "artifact"})]})
-	not allowed_with(zap_active, other)
+	host := object.union(standing, {"standing_approvals": [object.union(jwt_entry, {"subject_kind": "host"})]})
+	allowed_with(jwt_live, host)
+	allowed_with(object.union(jwt_live, {"subject_kind": "host"}), standing)
+	not allowed_with(object.union(jwt_live, {"subject_kind": "artifact"}), standing)
+	other := object.union(standing, {"standing_approvals": [object.union(jwt_entry, {"subject_kind": "artifact"})]})
+	not allowed_with(jwt_live, other)
 }
 
 # An entry from before entries bound what a call runs refuses the scope until it is listed with its hash and re-signed.
 legacy_standing := "every standing approval needs the exec_sha256 of what it covers, which knight tools list prints; add it to each entry and re-sign the scope"
 
 test_legacy_standing_entry_is_refused if {
-	legacy := object.union(standing, {"standing_approvals": [object.remove(zap_entry, ["exec_sha256"])]})
-	not allowed_with(zap_active, legacy)
+	legacy := object.union(standing, {"standing_approvals": [object.remove(jwt_entry, ["exec_sha256"])]})
+	not allowed_with(jwt_live, legacy)
 	not allowed_with(recon, legacy)
 	legacy_standing in reasons_with(recon, legacy)
 	count([r | some r in reasons_with(recon, legacy); contains(r, "malformed")]) == 0
@@ -527,11 +527,11 @@ test_legacy_standing_entry_is_refused if {
 }
 
 test_legacy_standing_entry_is_refused_beside_a_bound_one if {
-	s := object.union(standing, {"standing_approvals": [zap_entry, object.union(zap_entry, {"exec_sha256": " "})]})
-	not allowed_with(zap_active, s)
-	legacy_standing in reasons_with(zap_active, s)
-	autonomous := object.union(s, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}})
-	not allowed_with(zap_active, autonomous)
+	s := object.union(standing, {"standing_approvals": [jwt_entry, object.union(jwt_entry, {"exec_sha256": " "})]})
+	not allowed_with(jwt_live, s)
+	legacy_standing in reasons_with(jwt_live, s)
+	autonomous := object.union(s, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}})
+	not allowed_with(jwt_live, autonomous)
 	not allowed_with(recon, object.union(s, {"standing_approvals": ["web/zap/active"]}))
 }
 
@@ -540,7 +540,7 @@ test_legacy_standing_entry_is_refused_beside_a_bound_one if {
 # is fixed and signed again; an entry past its expires only stops covering.
 unexpiring_standing := "every standing approval needs an expires no later than the engagement window's end; add it to each entry and re-sign the scope"
 
-standing_until(e) := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"expires": e})]})
+standing_until(e) := object.union(standing, {"standing_approvals": [object.union(jwt_entry, {"expires": e})]})
 
 reasons_at(i, s, t) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as t
 
@@ -552,41 +552,41 @@ early_end_ns := 1792108800000000000
 test_standing_entry_covers_until_its_expires if {
 	s := standing_until(early_end)
 	time.parse_rfc3339_ns(early_end) == early_end_ns
-	allowed_with(zap_active, s)
-	gate.approval_basis == "standing" with input as zap_active with data.scope as s with time.now_ns as noon
-	gate.allow with input as zap_active with data.scope as s with time.now_ns as early_end_ns
-	not gate.allow with input as zap_active with data.scope as s with time.now_ns as early_end_ns + 1
-	not gate.allow with input as zap_active with data.scope as s with time.now_ns as after_expiry
-	gate.in_window with input as zap_active with data.scope as s with time.now_ns as after_expiry
-	gate.allow with input as zap_active with data.scope as standing with time.now_ns as after_expiry
+	allowed_with(jwt_live, s)
+	gate.approval_basis == "standing" with input as jwt_live with data.scope as s with time.now_ns as noon
+	gate.allow with input as jwt_live with data.scope as s with time.now_ns as early_end_ns
+	not gate.allow with input as jwt_live with data.scope as s with time.now_ns as early_end_ns + 1
+	not gate.allow with input as jwt_live with data.scope as s with time.now_ns as after_expiry
+	gate.in_window with input as jwt_live with data.scope as s with time.now_ns as after_expiry
+	gate.allow with input as jwt_live with data.scope as standing with time.now_ns as after_expiry
 }
 
 test_standing_entry_past_its_expires_needs_a_signature if {
 	s := standing_until(early_end)
-	gate.needs_signature with input as zap_active with data.scope as s with time.now_ns as after_expiry
-	gate.approval_basis == "none" with input as zap_active with data.scope as s with time.now_ns as after_expiry
-	not gate.run_wide with input as zap_active with data.scope as s with time.now_ns as after_expiry
-	gate.autonomy_sound with input as zap_active with data.scope as s with time.now_ns as after_expiry
-	r := reasons_at(zap_active, s, after_expiry)
-	zap_needs_approval in r
+	gate.needs_signature with input as jwt_live with data.scope as s with time.now_ns as after_expiry
+	gate.approval_basis == "none" with input as jwt_live with data.scope as s with time.now_ns as after_expiry
+	not gate.run_wide with input as jwt_live with data.scope as s with time.now_ns as after_expiry
+	gate.autonomy_sound with input as jwt_live with data.scope as s with time.now_ns as after_expiry
+	r := reasons_at(jwt_live, s, after_expiry)
+	jwt_needs_approval in r
 	not unexpiring_standing in r
 	gate.allow with input as recon with data.scope as s with time.now_ns as after_expiry
 }
 
 test_standing_entry_without_expires_refuses_the_scope if {
-	bare := object.union(standing, {"standing_approvals": [object.remove(zap_entry, ["expires"])]})
-	not allowed_with(zap_active, bare)
+	bare := object.union(standing, {"standing_approvals": [object.remove(jwt_entry, ["expires"])]})
+	not allowed_with(jwt_live, bare)
 	not allowed_with(recon, bare)
 	unexpiring_standing in reasons_with(recon, bare)
 	not legacy_standing in reasons_with(recon, bare)
 	count([r | some r in reasons_with(recon, bare); contains(r, "malformed")]) == 0
 	gate.run_wide with input as recon with data.scope as bare with time.now_ns as noon
-	beside := object.union(standing, {"standing_approvals": [zap_entry, object.remove(zap_entry, ["expires"])]})
-	not allowed_with(zap_active, beside)
-	unexpiring_standing in reasons_with(zap_active, beside)
-	autonomous := object.union(bare, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}})
-	not allowed_with(zap_active, autonomous)
-	unexpiring_standing in reasons_with(zap_active, autonomous)
+	beside := object.union(standing, {"standing_approvals": [jwt_entry, object.remove(jwt_entry, ["expires"])]})
+	not allowed_with(jwt_live, beside)
+	unexpiring_standing in reasons_with(jwt_live, beside)
+	autonomous := object.union(bare, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}})
+	not allowed_with(jwt_live, autonomous)
+	unexpiring_standing in reasons_with(jwt_live, autonomous)
 
 	# An entry that is not a mapping is refused as unbound, the one reason it gets.
 	text := object.union(standing, {"standing_approvals": ["web/zap/active"]})
@@ -596,13 +596,13 @@ test_standing_entry_without_expires_refuses_the_scope if {
 
 test_standing_expiry_past_the_window_end_refuses_the_scope if {
 	late := standing_until("2026-10-20T00:00:01Z")
-	not allowed_with(zap_active, late)
+	not allowed_with(jwt_live, late)
 	not allowed_with(recon, late)
 	unexpiring_standing in reasons_with(recon, late)
 	count([r | some r in reasons_with(recon, late); contains(r, "malformed")]) == 0
 	gate.run_wide with input as recon with data.scope as late with time.now_ns as noon
-	not allowed_with(zap_active, standing_until("2027-10-20T00:00:00Z"))
-	not allowed_with(zap_active, standing_until("2026-10-20T00:00:00-00:01"))
+	not allowed_with(jwt_live, standing_until("2027-10-20T00:00:00Z"))
+	not allowed_with(jwt_live, standing_until("2026-10-20T00:00:00-00:01"))
 }
 
 test_standing_unreadable_expires_refuses_the_scope if {
@@ -620,14 +620,14 @@ test_standing_unreadable_expires_refuses_the_scope if {
 }
 
 test_standing_expiry_at_the_window_end_is_sound if {
-	allowed_with(zap_active, standing)
-	gate.autonomy_sound with input as zap_active with data.scope as standing with time.now_ns as noon
+	allowed_with(jwt_live, standing)
+	gate.autonomy_sound with input as jwt_live with data.scope as standing with time.now_ns as noon
 	not unexpiring_standing in reasons_with(recon, standing)
-	not gate.run_wide with input as zap_active with data.scope as standing with time.now_ns as noon
+	not gate.run_wide with input as jwt_live with data.scope as standing with time.now_ns as noon
 
 	# The same instant in another offset is the window's end too, and a moment before it is inside.
-	allowed_with(zap_active, standing_until("2026-10-20T02:00:00+02:00"))
-	allowed_with(zap_active, standing_until("2026-10-19T23:59:59.999999999Z"))
+	allowed_with(jwt_live, standing_until("2026-10-20T02:00:00+02:00"))
+	allowed_with(jwt_live, standing_until("2026-10-19T23:59:59.999999999Z"))
 }
 
 # --- capture ---------------------------------------------------------------

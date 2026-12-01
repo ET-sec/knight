@@ -1,6 +1,6 @@
-"""Build hook: bundle the gate, catalog, profiles, guard, crawler, zap, garak, osint
-fetcher, replay tool, lab, schemas, example scopes, config and the recorded demo bundle
-into the package.
+"""Build hook: bundle the gate, catalog, profiles, guard, crawler, both zap folders, the seccomp
+profiles, garak, osint fetcher, replay tool, lab, schemas, example scopes, config and the recorded
+demo bundle into the package.
 
 These files live at the top of the repository so they are easy to read and
 review. An installed knight needs them too, so the build copies them into
@@ -13,7 +13,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-RESOURCES = ["policy", "catalog", "profiles", "guard", "broker", "egress", "crawler", "zap", "garak", "osint", "replay", "lab", "schemas", "examples/scope", "config", "demo"]
+RESOURCES = ["policy", "catalog", "profiles", "guard", "broker", "egress", "crawler", "zap", "zap-active", "seccomp", "garak", "osint", "replay", "lab", "schemas", "examples/scope", "config", "demo"]
 
 
 class BundleResources(build_py):

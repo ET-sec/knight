@@ -285,7 +285,7 @@ def test_a_folder_that_does_not_opt_in_hashes_as_before(tmp_path):
     _folder_with(tmp_path, {"run.sh": b"#!/bin/sh\necho ok\n"})
     # A wrapper tree beside a folder that does not opt in leaves its hash as it was.
     assert images.source_sha256("box", tmp_path) == "6434151301ae1181d6571cb6314ab4ddc295229b0895ddf8e10e15baaf6e37d2"
-    others = sorted(p.parent.name for p in REPO.glob("*/Dockerfile") if p.parent.name not in images.WRAPPED)
+    others = sorted(p.parent.name for p in REPO.glob("*/Dockerfile") if p.parent.name not in images.WRAPPED and p.parent.name not in images.STAGED)
     assert set(others) >= {"guard", "osint", "replay", "zap", "crawler"}
     for name in others:
         assert images.source_sha256(name) == _hash_before_the_wrapper(REPO / name), name
@@ -414,6 +414,70 @@ def test_a_folder_that_holds_its_own_wrapper_folder_is_refused(tmp_path):
         images.stage_wrapper("nmap", tmp_path, copy)
     # What was there is left as it was.
     assert (copy / "wrapper" / "main.go").read_bytes() == b"package main\n"
+
+
+def _zap_repo(root):
+    """A checkout holding zap/ with its harden.py, and zap-active/, whose Dockerfile copies a harden.py it does not hold."""
+    (root / "zap").mkdir(parents=True)
+    (root / "zap" / "Dockerfile").write_bytes(b"FROM scratch\nCOPY harden.py /opt/knight/\n")
+    (root / "zap" / "harden.py").write_bytes(b"ADDONS = {}\n")
+    (root / "zap-active").mkdir()
+    (root / "zap-active" / "Dockerfile").write_bytes(b"FROM scratch\nCOPY active.py harden.py /opt/knight/\n")
+    (root / "zap-active" / "active.py").write_bytes(b"POLICIES = {}\n")
+    return root / "zap-active"
+
+
+def test_zap_active_hashes_with_zaps_harden_py_staged(tmp_path, monkeypatch):
+    assert images.STAGED == {"zap-active": (("harden.py", "zap/harden.py"),)}
+    _zap_repo(tmp_path)
+    full = images.source_sha256("zap-active", tmp_path)
+    # zap's harden.py hashes as the file harden.py in the folder's own encoding: the bytes of a folder that held it.
+    flat = tmp_path / "flat"
+    shutil.copytree(tmp_path / "zap-active", flat / "box")
+    shutil.copy(tmp_path / "zap" / "harden.py", flat / "box" / "harden.py")
+    assert full == images.source_sha256("box", flat) != _hash_before_the_wrapper(tmp_path / "zap-active")
+    # An edit to harden.py moves both folders' tags, the baseline image's and the active image's.
+    zap, tag = images.source_sha256("zap", tmp_path), images.tag("zap-active", tmp_path)
+    (tmp_path / "zap" / "harden.py").write_bytes(b"ADDONS = {'x': 'y'}\n")
+    assert images.source_sha256("zap-active", tmp_path) != full and images.tag("zap-active", tmp_path) != tag
+    assert images.source_sha256("zap", tmp_path) != zap
+    full = images.source_sha256("zap-active", tmp_path)
+    # The build copy holds it at the path the Dockerfile copies, and hashes to the bound value; the checkout is not written.
+    builds = []
+    _capturing_build(monkeypatch, builds)
+    got = images.ready("zap-active", tmp_path, daemon=daemons.lanes(), bound=images.build_ref("zap-active", full))
+    assert got == f"knight-zap-active:{full[:16]}"
+    [(context, label)] = builds
+    assert context == {"Dockerfile": b"FROM scratch\nCOPY active.py harden.py /opt/knight/\n", "active.py": b"POLICIES = {}\n",
+                       "harden.py": b"ADDONS = {'x': 'y'}\n"}
+    assert label == f"knight.src={full}"
+    assert sorted(p.name for p in (tmp_path / "zap-active").iterdir()) == ["Dockerfile", "active.py"]
+    # The shared helper stages it whichever caller builds, and stages nothing into a folder that does not take it.
+    copy = tmp_path / "copy"
+    shutil.copytree(tmp_path / "zap-active", copy)
+    images.stage_wrapper("zap-active", tmp_path, copy)
+    assert (copy / "harden.py").read_bytes() == b"ADDONS = {'x': 'y'}\n"
+    assert images.stages("zap-active") and images.stages("nmap") and not images.stages("zap") and not images.stages("lab/counter")
+
+
+def test_zap_active_refuses_a_harden_py_of_its_own_or_a_linked_one(tmp_path):
+    _zap_repo(tmp_path)
+    (tmp_path / "zap-active" / "harden.py").write_bytes(b"ADDONS = {'planted': 'x'}\n")
+    with pytest.raises(images.ImageError, match=r"^build folder zap-active holds its own harden\.py, where zap/harden\.py is staged"):
+        images.source_sha256("zap-active", tmp_path)
+    copy = tmp_path / "copy"
+    shutil.copytree(tmp_path / "zap-active", copy)
+    with pytest.raises(images.ImageError, match=r"^build folder zap-active holds its own harden\.py"):
+        images.stage_wrapper("zap-active", tmp_path, copy)
+    assert (copy / "harden.py").read_bytes() == b"ADDONS = {'planted': 'x'}\n"
+    (tmp_path / "zap-active" / "harden.py").unlink()
+    (tmp_path / "zap" / "harden.py").unlink()
+    (tmp_path / "zap" / "harden.py").symlink_to(tmp_path / "zap" / "Dockerfile")
+    with pytest.raises(images.ImageError, match=r"zap/harden\.py is a symbolic link"):
+        images.source_sha256("zap-active", tmp_path)
+    (tmp_path / "zap" / "harden.py").unlink()
+    with pytest.raises(images.ImageError, match=r"zap/harden\.py is missing"):
+        images.source_sha256("zap-active", tmp_path)
 
 
 def test_an_opted_in_folder_with_no_wrapper_tree_is_refused(tmp_path):

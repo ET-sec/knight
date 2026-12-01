@@ -70,6 +70,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -561,6 +562,15 @@ def _supply():
     return supply
 
 
+def _images():
+    """Knight's images module, imported only here as `_supply` imports supply."""
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
+    from knight import images  # noqa: PLC0415
+
+    return images
+
+
 def build_image(folder: str, file: str, docker: str) -> str:
     """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag.
 
@@ -568,10 +578,25 @@ def build_image(folder: str, file: str, docker: str) -> str:
     folder with each artifact its committed lock names, fetched and verified. A tool supply.exempt names (no identity,
     on supply.NO_IDENTITY_EXEMPT) builds from the checkout folder once its lock agrees with the folder's pins. When the lock
     cannot be read, a tool off that list pins no identity, or the fetch refuses, nothing is built and FetchRefused says
-    why."""
+    why.
+
+    A folder with no tool.lock that takes files from elsewhere (images.stages: zap-active takes zap's harden.py) builds
+    from a copy in a temporary folder that images.stage_wrapper fills, as Knight's own build does; any other builds
+    from the checkout folder."""
     tag = build_tag(folder, file)
     if not ((ROOT / folder / "tool.lock").is_symlink() or (ROOT / folder / "tool.lock").exists()):
-        _docker_build(docker, file, tag, folder)
+        images = _images()
+        if not images.stages(folder):
+            _docker_build(docker, file, tag, folder)
+            return tag
+        with tempfile.TemporaryDirectory(prefix="knight-freshness-") as work:
+            context = Path(work) / folder
+            try:
+                shutil.copytree(ROOT / folder, context, symlinks=True)
+                images.stage_wrapper(folder, ROOT, context)
+            except (OSError, images.ImageError) as exc:
+                raise RuntimeError(f"cannot stage {folder} to build it: {exc}") from exc
+            _docker_build(docker, str(context / Path(file).relative_to(folder)), tag, str(context))
         return tag
     supply = _supply()
     try:

@@ -6,9 +6,12 @@ address and port the gate approved, --sends times (the profile's sends input,
 3 by default), --gap seconds apart, and prints what came back. One request may
 also be replayed as several runs of one send each: --ordinal says which of
 them this run is, and a run whose ordinal is above 1 waits --gap seconds
-before its first send, so the sends stay spaced as one run spaces them. The
-verifier judges the replies against a fixed table of criteria per scanner
-rule; nothing here judges anything.
+before its first send, so the sends stay spaced as one run spaces them. With
+--controls 1 the run then waits --gap seconds once more and sends one
+control: the same request to --control-path, the finding's path with the
+attacked parameter left empty, which the harness builds. The verifier
+judges the replies against a fixed table of criteria per scanner rule;
+nothing here judges anything.
 
 What it sends is fixed and fully known, so the harness can hash it before the
 run: the request line, then exactly these headers in this order and nothing
@@ -41,7 +44,8 @@ the Host header's host and --port, and the TLS inside is checked against
 certificate that verifies. Plain http goes to the proxy in absolute form,
 http://<Host header><path>, which the proxy sends on in origin form.
 
-Output is JSON Lines on stdout, one line per send: `send` (from 1),
+Output is JSON Lines on stdout, one line per send, the control last and
+marked `control: true`: `send` (from 1),
 `request_sha256` of the request as the target receives it, in origin form,
 which is the exact bytes written except for an http request line in absolute
 form (null when the request was not written whole), `status`, `headers` as
@@ -76,6 +80,7 @@ MAX_BODY = 1024 * 1024  # bytes kept from one reply; a longer reply is cut there
 DEADLINE_SECONDS = 20  # one send, however slowly the target answers; the profile gives the container 120
 SOCKET_SECONDS = 10  # one socket operation
 MAX_SENDS = 3  # also the highest --ordinal, since one request is at most this many one-send runs
+MAX_CONTROLS = 1  # control sends one run may add after its sends
 MAX_GAP = 10
 MAX_PATH = 1024  # the longest path and query the ZAP parser keeps
 EGRESS_HEADER = "x-knight-egress"  # the header the egress proxy puts on a refusal it answers itself (egress/serve.py)
@@ -150,18 +155,21 @@ def tls_context(trust: str) -> ssl.SSLContext:
     return context
 
 
-def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
-    """One send. Whatever arrived before the deadline is kept: the status line, the headers and the body read so far."""
-    out: dict = {"send": n, "request_sha256": None, "status": None, "headers": [], "body_b64": "", "body_truncated": False,
-                 "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
+def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None, control: bool = False) -> dict:
+    """One send, to --path, or to --control-path for the control. Whatever arrived before the deadline is kept: the
+    status line, the headers and the body read so far."""
+    out: dict = {"send": n, **({"control": True} if control else {}), "request_sha256": None, "status": None, "headers": [], "body_b64": "",
+                 "body_truncated": False, "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
     deadline = time.monotonic() + DEADLINE_SECONDS
     if a.proxy_port is None:
         conn = Pinned(a.address, a.port, a.tls_name, context, deadline)
     else:
         tunnel = f"{a.host}:{a.port}" if a.scheme == "https" else None
         conn = Pinned("127.0.0.1", a.proxy_port, a.tls_name, context, deadline, tunnel)
-    # Plain http through the proxy names the target in the request line; the proxy sends it on in origin form.
-    target = f"http://{a.host_header}{a.path}" if a.proxy_port is not None and a.scheme == "http" else a.path
+    # The control send goes to --control-path, every other send to --path. Plain http through the proxy names the
+    # target in the request line (absolute form); the proxy sends it on in origin form.
+    path = a.control_path if control else a.path
+    target = f"http://{a.host_header}{path}" if a.proxy_port is not None and a.scheme == "http" else path
     cut = threading.Event()
 
     def watchdog() -> None:
@@ -189,7 +197,7 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
         conn.putheader("Accept", "*/*")
         conn.putheader("Connection", "close")
         conn.endheaders()
-        out["request_sha256"] = hashlib.sha256(origin_form(bytes(conn.written), a)).hexdigest()
+        out["request_sha256"] = hashlib.sha256(origin_form(bytes(conn.written), a, control)).hexdigest()
         resp = conn.getresponse()
         out["status"] = resp.status
         out["headers"] = [[k, v] for k, v in resp.getheaders()]
@@ -220,14 +228,15 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None) -> dict:
     return out
 
 
-def origin_form(written: bytes, a: argparse.Namespace) -> bytes:
+def origin_form(written: bytes, a: argparse.Namespace, control: bool = False) -> bytes:
     """The request as the target receives it: `written` with an absolute-form request line put back in origin form,
-    as the proxy sends it on."""
+    as the proxy sends it on. The control send names --control-path, every other send --path."""
     line, sep, rest = written.partition(b"\r\n")
-    absolute = f"{a.method} http://{a.host_header}{a.path} HTTP/1.1".encode("ascii")
+    path = a.control_path if control else a.path
+    absolute = f"{a.method} http://{a.host_header}{path} HTTP/1.1".encode("ascii")
     if line != absolute:
         return written
-    return f"{a.method} {a.path} HTTP/1.1".encode("ascii") + sep + rest
+    return f"{a.method} {path} HTTP/1.1".encode("ascii") + sep + rest
 
 
 def gate_spelling(target: str) -> str:
@@ -254,6 +263,8 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--sends", required=True, type=int)
     ap.add_argument("--gap", required=True, type=float)
     ap.add_argument("--ordinal", type=int, default=1)
+    ap.add_argument("--controls", type=int, default=0)
+    ap.add_argument("--control-path")
     ap.add_argument("--proxy", help="Knight's egress proxy, http://127.0.0.1:<port>; the tool then dials it alone")
     ap.add_argument("--trust", help="the certificate bundle https checks the certificate and the name against")
     a = ap.parse_args(argv)
@@ -281,6 +292,13 @@ def arguments(argv: list[str]) -> argparse.Namespace:
         ap.error(f"--gap must be from 0 to {MAX_GAP} seconds")
     if not 1 <= a.ordinal <= MAX_SENDS:
         ap.error(f"--ordinal must be from 1 to {MAX_SENDS}")
+    if not 0 <= a.controls <= MAX_CONTROLS:
+        ap.error(f"--controls must be from 0 to {MAX_CONTROLS}")
+    # A control path comes only with a control send, and is held to the form --path is.
+    if (a.controls > 0) != (a.control_path is not None):
+        ap.error("--control-path is given with --controls 1, and only then")
+    if a.control_path is not None and (len(a.control_path) > MAX_PATH or not PATH.fullmatch(a.control_path)):
+        ap.error("--control-path must be in origin form: one leading slash, printable ASCII, no backslash and no #")
     m = HOST_HEADER.fullmatch(a.host_header)
     if m is None:
         ap.error("--host-header must be a lower-case name or an IP address, with :port when the port is not the scheme's")
@@ -326,6 +344,10 @@ def main(argv: list[str]) -> int:
         if n > 1 or a.ordinal > 1:
             time.sleep(a.gap)
         print(json.dumps(send(n, a, context)), flush=True)
+    # The control goes last, one gap after the last send, numbered after the sends.
+    for n in range(a.sends + 1, a.sends + a.controls + 1):
+        time.sleep(a.gap)
+        print(json.dumps(send(n, a, context, control=True)), flush=True)
     return 0
 
 

@@ -214,6 +214,10 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
         # replayed request is three requests whether it is one call of three sends or three calls of one.
         if prof.data["inputs"].get("sends", {}).get("type") == "int" and type(values.get("sends")) is int:
             requests = values["sends"]
+            # A control send (the replay profile's `controls`, on the first call of a request whose row reads the body)
+            # is one more request to the target, so that request's three calls count four.
+            if prof.data["inputs"].get("controls", {}).get("type") == "int" and type(values.get("controls")) is int:
+                requests += values["controls"]
     else:
         requests, bound = values[est["requests_at_most"]], "at_most"
     timeout = prof.timeout_seconds
@@ -327,6 +331,9 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     has_profiles = "profiles" in tool and tool["profiles"] is not False
     profiles = tool.get("profiles") if isinstance(tool.get("profiles"), dict) else {}
     cls = profiles.get(name) if has_profiles else (tool.get("class") if not name else None)
+    # As the gate reads it: a replay of exploit class work, which the harness names in replay_of, is exploit class.
+    replay_of_exploit = c["tool"] == "replay" and cls is not None and _replay_source(c, catalog) == "exploit"
+    cls = "exploit" if replay_of_exploit else cls
     effects = sorted({*_names(tool.get("never_auto")), *_names(_mapping(tool.get("profile_never_auto")).get(name or ""))})
     autonomy = sc.get("autonomy") if isinstance(sc.get("autonomy"), dict) else {}
     level = autonomy.get("level", "ask")
@@ -348,12 +355,25 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
         return out | {"basis": "signature", "why": f"never-auto effects the scope does not lift: {', '.join(uncovered)}"}
     if cls in FREE_CLASSES:
         return out | {"basis": "none", "why": f"{cls} class runs without asking"}
+    # The gate's signed_only: no standing entry and no autonomy level approves a replay of exploit class work, or
+    # exploit class web work that changes data or uses credentials (decision D9).
+    if replay_of_exploit or (cls == "exploit" and c["lane"] == "web" and {"data_change", "credential_use"} & set(effects)):
+        return out | {"basis": "signature", "why": "this call is signed-only and needs its own signed approval at every autonomy level"}
     # The gate names a standing approval first, at either level that reads them.
     if level in ("standing", "autonomous") and any(_standing(s, c, _instant(window.get("end"))) for s in sc.get("standing_approvals") or []):
         return out | {"basis": "standing", "why": "a standing approval in the signed scope names this lane, tool, profile and target"}
     if level == "autonomous":
         return out | {"basis": "autonomous", "why": f"{cls} class, planned, and the scope's autonomy level is autonomous"}
     return out | {"basis": "signature", "why": f"{cls} class under autonomy level {level}"}
+
+
+def _replay_source(c: dict[str, Any], catalog: dict[str, Any]) -> Any:
+    """The catalog class of the work a replay candidate names in replay_of, as the gate's replay_source_class reads it; None when it names none."""
+    named = c.get("replay_of")
+    if not isinstance(named, dict) or not isinstance(named.get("tool"), str) or not isinstance(named.get("profile"), str):
+        return None
+    profiles = _mapping(catalog.get(named["tool"])).get("profiles")
+    return profiles.get(named["profile"]) if isinstance(profiles, dict) else None
 
 
 def _matches(target: str, entry: Any) -> bool:

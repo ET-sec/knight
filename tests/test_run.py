@@ -43,7 +43,7 @@ import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
 from fakedns import R1, R2, World
-from test_binding import read_from, set_entry
+from test_binding import read_from, reclassed, set_entry
 from test_images import as_subprocess_gives
 from flushes import Flushes
 from sandbox_fixtures import probes, reports
@@ -608,6 +608,9 @@ def test_a_zap_run_fails_fatal_when_the_scrubs_detector_hits_a_fault(verified, h
 
 ZAP_JUICE_SHOP = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
 REPLAY = {"engagement": "lab-001", "run_id": "v1", "lane": "web", "tool": "replay", "profile": "request", "target": "juice-shop.lab.test"}
+# A replay of a ZAP active-scan (exploit-class) finding uses the non-proxied replay.active profile on
+# knight-net; replay.request stays proxied for baseline replays.
+REPLAY_ACTIVE = {**REPLAY, "profile": "active"}
 
 
 def zap_report(*instances):
@@ -1202,8 +1205,9 @@ LAB_END = "2027-12-31T23:59:59Z"
 def check_profile(monkeypatch):
     """A test-only exploit profile for metasploit's check profile, which the repository does not ship: nmap's, held as
     a mapping the test edits, read back as the bytes a file of it would hold. knight run refuses a tool on the
-    catalog's grandfather list, metasploit among them, so the list is emptied too."""
-    data = dict(profile.load("scout", "nmap").data)
+    catalog's grandfather list, metasploit among them, so the list is emptied too. It takes the exploit class the
+    catalog gives the check profile, since binding.members refuses a profile whose class is not the catalog's."""
+    data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
     real = profile.read
 
     def read(lane, tool, root=None, catalog_profile=None):
@@ -1881,8 +1885,9 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
 
 @pytest.fixture
 def exploit_profile(tmp_path, monkeypatch):
-    """A scout-shaped profile marked exploit class, to drive the approval path."""
+    """A scout-shaped profile marked exploit class, to drive the approval path, with its catalog entry marked so too."""
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
+    reclassed("nmap", "exploit", tmp_path, monkeypatch)
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
     monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
@@ -2885,7 +2890,9 @@ def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docke
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
     call = dict(SCAN, plan_sha256=doc["sha256"], rank=1)
-    result = run.execute(call, verified[0], verified[2], run_stopped=lambda: "run paused as likely injection: the gate refused 3")
+    # The catalog classes the call exploit too, so the gate asks for the approval the stop must leave unspent.
+    signed = _approve(verified, call)
+    result = run.execute(call, verified[0], verified[2], approval_doc=signed, run_stopped=lambda: "run paused as likely injection: the gate refused 3")
     assert result.status == "refused" and result.reasons == ["run paused as likely injection: the gate refused 3"]
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and _spends() == [] and "call_started" not in kinds
@@ -3013,8 +3020,8 @@ def _failure(result):
 
 
 @needs_opa
-# Exit 3 is the agent probe's EXIT_NO_REPLY (every send failed, agent-probe/probe.py), filed as a tool exit like any
-# other non-zero, non-docker exit, so the failure cap governs retries and the origin is not read as fingerprinted.
+# Exit 3 is the agent probe's EXIT_NO_REPLY (no path counted as a reply, agent-probe/probe.py), filed as a tool exit
+# like any other non-zero, non-docker exit, so the failure cap governs retries and the origin is not read as fingerprinted.
 @pytest.mark.parametrize(("code", "kind"), [(1, "tool_exit"), (137, "tool_exit"), (2, "tool_exit"), (3, "tool_exit"), (125, "docker"), (126, "docker"), (127, "docker")])
 def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home, docker, code, kind):
     docker.returncode = code
@@ -3931,6 +3938,13 @@ def _replayed_otherwise_arm(verified, monkeypatch, home, request):
     return replay(verified, docker, ftp["id"])
 
 
+def _replay_miscount_arm(verified, monkeypatch, home, request):
+    # As test_a_replay_with_no_control_whose_lines_are_not_its_sends_fails_and_keeps_no_reply[fewer_payload_lines].
+    docker = request.getfixturevalue("docker")
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    _, sha256 = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    docker.stdout = replies(sha256, sends=2)
+    return replay(verified, docker, ftp["id"])
 def _unasked_probes_arm(verified, monkeypatch, home, request):
     # As test_a_garak_record_of_a_module_the_call_did_not_ask_for_fails_the_call_and_files_no_probes.
     _garak_parsed(request.getfixturevalue("tmp_path"), monkeypatch, request.getfixturevalue("docker"))
@@ -4088,6 +4102,7 @@ REFUSAL_ARMS = {
     "scrub-fault": (None, run.SCRUB_FAULT_REASON, False, _scrub_fault_arm),
     "secrets-capped": (None, "the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used", False, _secrets_capped_arm),
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
+    "replay-miscount": (None, "the replay tool printed ", False, _replay_miscount_arm),
     "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
     "unasked-call": (None, run.UNASKED_CALL_REASON, False, _unasked_call_arm),
     "call-not-sent": (None, run.CALL_NOT_SENT_REASON, False, _call_not_sent_arm),
@@ -4107,7 +4122,7 @@ REFUSAL_ARMS = {
     "proxy-reply-field-error": (None, "the proxy reply parser returned a record its declared fields do not allow: ", False, _proxy_reply_field_error_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
-OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "unasked-probes")
+OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "replay-miscount", "unasked-probes")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -4961,8 +4976,11 @@ def test_a_manifest_violation_writes_no_tool_text_to_the_chain(verified, home, m
     ids=["exit-1-no-member", "exit-1-whole-stream", "killed", "docker-125", "docker-126", "docker-127"],
 )
 def test_a_framed_call_that_exits_non_zero_keeps_its_exit_class(verified, home, monkeypatch, code, written, kind, klass):
-    # The exit is classed before any frame is read, so a tool that failed, was killed or never started under docker run
-    # is recorded as that, never as a broken manifest, and nothing of its stream is stored.
+    # A framed call's non-zero exit is classed from its code and the stream the capture already read, never by
+    # re-reading it as a manifest: a tool that failed, was killed or never started is recorded as that, and nothing of
+    # its stream is stored. These rows are untouched by Row 16's stream read: a non-docker code (1, 137) is the tool's
+    # whatever the stream, and the docker-code rows here send no stream (b""), so with nothing to prove they stay
+    # Docker's. The stream-proven docker exit that flips to the tool's is pinned separately below.
     fake = _framed_nmap(monkeypatch)
     fake.answers["nmap.service_scan"] = lambda r: (code, written, b"")
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -4975,25 +4993,223 @@ def test_a_framed_call_that_exits_non_zero_keeps_its_exit_class(verified, home, 
 
 
 @pytest.mark.parametrize("code", [125, 126, 127])
-def test_a_framed_calls_docker_exit_stays_dockers_even_when_the_container_started(verified, home, monkeypatch, code):
-    # A pin that kills the dropped-capture-guard mutant (Row 14 an earlier decision reworded this; on the
-    # pre-field base it fails only with a TypeError on the new MemoryRecord.started, not a behavioural red). The started
-    # rule classes a docker run exit as the tool's only on an unwrapped call, where the tool is the container's process 1.
-    # On a framed call the in-image wrapper is process 1 and exits 125 itself for a Knight-side refusal (not process 1, a
-    # control header that never arrived, a stdout it could not finish), with no end frame, and its container started all
-    # the same. A started State must not flip that to a counted tool_exit: it stays docker, class infra_transient,
-    # uncounted, as before OOM-FC, or a harness fault would count against the target's failure cap. Dropping the
-    # `capture is None` guard on mem_started (run.py) is the mutant this kills.
+def test_a_framed_calls_docker_exit_with_no_stream_stays_dockers_whatever_the_state_says(verified, home, monkeypatch, code):
+    # Refined by Row 16: a framed call's docker exit is classed by its frame stream,
+    # never by the container's State. Here the wrapper wrote no stream at all (its 125 for not being process 1, a control
+    # header that never arrived, or a stdout it could not finish), so nothing proves the tool ran, and a State that reads
+    # started must not flip it to a counted tool_exit: it stays docker, class infra_transient, uncounted, as before
+    # OOM-FC, or a harness fault would count against the target's failure cap. A mutant that read memory.started (not the
+    # stream) for a framed call would flip this wrongly; the clean name lookup keeps the verdict off the unknown path.
     fake = _framed_nmap(monkeypatch)
     # The tool container's State reads started (a real StartedAt), as a real daemon gives for a wrapper that ran as
-    # process 1 and exited; the name lookup keeps a clean record.
-    fake.memory = lambda r, c: container.MemoryRecord(False, started=True) if not r.resolving else container.MemoryRecord(False)
+    # process 1 and exited, and its record is clean so only the empty stream, not an unknown verdict, can keep it docker.
+    fake.memory = lambda r, c: container.MemoryRecord(False, started=True)
     fake.answers["nmap.service_scan"] = lambda r: (code, b"", b"")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.exit_code == code
     assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
     assert _failure(result) not in graph.COUNTED_FAILURES
     assert result.reasons[0].startswith(f"tool exited with {code}")
+
+
+def _shape_capture(end=None, error=None, fault=None):
+    # A FramedCapture with its read result set directly, as the capture holds it after reading the wrapper's stream.
+    cap = run.FramedCapture("lab-001", {"scan.xml": 1024}, frozenset())
+    cap.end, cap.error, cap.fault = end, error, fault
+    return cap
+
+
+_EMPTY_127 = frames.FrameError("empty", "member 'scan.xml' is empty but the tool exited 127", exit_status=127)
+_EMPTY_125 = frames.FrameError("empty", "member 'scan.xml' is empty but the tool exited 125", exit_status=125)
+FRAMED_STARTED_SHAPES = [
+    # (the shape, the capture it leaves, the container exit, whether the tool's own exit is proven)
+    ("whole-stream-127", _shape_capture(end=frames.End(127, 1)), 127, True),
+    ("whole-stream-126", _shape_capture(end=frames.End(126, 1)), 126, True),
+    ("whole-stream-125", _shape_capture(end=frames.End(125, 1)), 125, True),
+    ("empty-member-exit-127", _shape_capture(error=_EMPTY_127), 127, True),
+    ("empty-member-exit-126", _shape_capture(error=frames.FrameError("empty", "member 'scan.xml' is empty but the tool exited 126", exit_status=126)), 126, True),
+    ("empty-member-exit-125", _shape_capture(error=_EMPTY_125), 125, True),
+    # Everything the stream does not prove stays Docker's (None).
+    ("no-stream", _shape_capture(error=frames.FrameError("header", "wanted 4 bytes, got 0")), 127, None),
+    ("count-refusal", _shape_capture(error=frames.FrameError("count", "the header declared ['scan.xml'], which never arrived")), 127, None),
+    ("cut-stream", _shape_capture(error=frames.FrameError("truncated", "wanted 8 bytes, got 2")), 125, None),
+    ("end-status-differs", _shape_capture(end=frames.End(3, 1)), 127, None),
+    ("kill-frame-with-code", _shape_capture(end=frames.End(127, 0, "deadline")), 127, None),
+    ("fault-no-end", _shape_capture(fault=RuntimeError("staging blew up")), 127, None),
+    ("fault-after-a-member", _shape_capture(end=frames.End(127, 1), fault=RuntimeError("staging blew up")), 127, None),
+    # An empty member whose measured exit is not the container exit (a shape the wrapper never writes) is not proven.
+    ("empty-member-exit-mismatch", _shape_capture(error=_EMPTY_127), 126, None),
+    # A may-not-be-empty member refused before its exit is read carries no typed exit (still Docker's; named in LIMITATIONS).
+    ("empty-may-not-be-empty", _shape_capture(error=frames.FrameError("empty", "member 'scan.xml' may not be empty")), 127, None),
+    # The exit is read as a typed number, never parsed from the message: an `empty` refusal whose message names the exit
+    # but carries no typed exit_status is not proof (this kills a mutant that reads the code out of the message text).
+    ("empty-message-names-exit-no-typed-field", _shape_capture(error=frames.FrameError("empty", "member 'scan.xml' is empty but the tool exited 127")), 127, None),
+    # Only an `empty` refusal counts: a non-empty reason carrying a typed exit_status equal to the code is not proof
+    # (this holds the `reason == "empty"` check, so the contract survives if another refusal ever carries the field).
+    ("non-empty-reason-with-exit-status", _shape_capture(error=frames.FrameError("count", "the header declared ['scan.xml'], which never arrived", exit_status=127)), 127, None),
+    # Off a docker exit the predicate has no say, even on a whole stream.
+    ("non-docker-code", _shape_capture(end=frames.End(1, 1)), 1, None),
+    ("no-code", _shape_capture(end=frames.End(127, 1)), None, None),
+]
+
+
+@pytest.mark.parametrize(("shape", "capture", "code", "proven"), FRAMED_STARTED_SHAPES, ids=[s[0] for s in FRAMED_STARTED_SHAPES])
+def test_framed_started_reads_the_tool_exit_only_when_the_stream_proves_it(shape, capture, code, proven):
+    # Way A: the one predicate the framed classing reads. It stands in for MemoryRecord.started on a
+    # framed call. The tool's own 125 to 127 is proven only by a complete verified stream whose end carries that exit with
+    # no kill (row 7), or by an empty member frame measuring that same exit as a typed number (row 8); every other shape,
+    # and a fault, and any non-docker or missing code, is None, so _docker_own keeps today's Docker class and the call
+    # fails closed. It never returns False.
+    assert run._framed_started(capture, code) is proven
+    assert run._framed_started(None, code) is None
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_framed_tool_exit_with_a_whole_stream_is_the_tools_counted(verified, home, monkeypatch, code):
+    # Way A row 7: a framed call whose wrapper returned a complete verified stream whose end frame
+    # carries the tool's own 125 to 127 (no kill) proves the tool ran and chose the code. With a clean memory verdict it
+    # is the tool's own exit, class tool (TOOL), counted toward the failure cap, exactly as an unwrapped started call is.
+    # It fails on the base, where a framed docker exit is always Docker's and uncounted.
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(False)  # a clean record for the tool call and the name lookup
+    fake.answers["nmap.service_scan"] = lambda r: (code, fakebackend.framed([("scan.xml", MEMBER)], status=code), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert _failure(result) in graph.COUNTED_FAILURES
+    assert result.reasons[0] == f"tool exited with {code}"
+    # Nothing of the stream is linked on a non-zero exit, as any failed framed call.
+    assert result.evidence_sha256 is None
+    body = sealed.body(result.record)
+    assert body["output"] == "framed" and "members" not in body
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_framed_tool_exit_with_an_empty_member_is_the_tools_counted(verified, home, monkeypatch, code):
+    # Extended by Row 17: an empty member frame measuring the tool's own non-zero
+    # 125 to 127 proves the tool ran, wrote nothing to stdout and chose the code, even on a member that may not be empty
+    # (nmap's scan.xml, the default framing here, not marked). The measured exit reaches the classing as a typed number
+    # (frames.FrameError.exit_status on the "may not be empty" refusal), never from the message text. With a clean verdict
+    # it is the tool's own exit, counted. Real `frames.Measured`, not a hand-built error. Fails on the base (uncounted).
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r: (code, fakebackend.framed([("scan.xml", frames.Measured(stdout=0, exit=code, stderr=0))], status=code), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "tool_exit" and result.failure_class == failure.TOOL
+    assert _failure(result) in graph.COUNTED_FAILURES
+    assert result.reasons[0] == f"tool exited with {code}"
+    assert result.evidence_sha256 is None
+
+
+def test_a_framed_empty_member_whose_measured_exit_differs_from_the_exit_stays_dockers(verified, home, monkeypatch):
+    # The proof is the typed measured exit equal to the container's exit. An empty member frame that
+    # measured a different exit (126) from the one the container reported (127) is not proof: it stays Docker's, uncounted.
+    # End to end on the default (not-marked) framing with a real `frames.Measured`, so the typed field, not the message, decides.
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r: (127, fakebackend.framed([("scan.xml", frames.Measured(stdout=0, exit=126, stderr=0))], status=126), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 127
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_framed_empty_member_proof_under_an_unknown_verdict_fails_closed_as_dockers(verified, home, monkeypatch, code):
+    # An empty-member proof (not-marked member, measured exit equal to the container's) does not
+    # override the memory verdict. A record Knight could not read (unknown) still fails the call closed as Docker's,
+    # uncounted, with the verdict's fixed reason, exactly as the whole-stream proof does under an unknown verdict.
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(None, "docker inspect exited with 1") if not r.resolving else container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r: (code, fakebackend.framed([("scan.xml", frames.Measured(stdout=0, exit=code, stderr=0))], status=code), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
+    assert result.reasons[0] == run.memory_verdict(None, False).reason
+
+
+def _framed_stream(code, kind):
+    # The stdout the wrapper writes for each shape of a framed docker exit, as fakebackend builds it.
+    if kind == "no-stream":
+        return b""
+    if kind == "count-refusal":  # the member declared and never sent: the wrapper's own pipe, unrunnable or missing
+        return fakebackend.withheld("scan.xml", 1024, code)
+    if kind == "cut-stream":  # a stdout cut partway, only the header written
+        return GOOD[:HEADER]
+    if kind == "status-differs":  # a complete stream whose final status is not the container exit
+        return fakebackend.framed([("scan.xml", MEMBER)], status=3)
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+@pytest.mark.parametrize("kind", ["no-stream", "count-refusal", "cut-stream", "status-differs"])
+def test_a_framed_docker_exit_the_stream_does_not_prove_stays_dockers(verified, home, monkeypatch, kind, code):
+    # Every framed docker exit the stream does not prove the tool chose stays Docker's, class
+    # infra_transient, uncounted, with a clean verdict so only the stream shape, not an unknown verdict, keeps it there.
+    # Each must fail if the rule is widened to accept its shape (a count refusal is the wrapper's pipe, unrunnable or
+    # missing; a status that differs is not the tool owning the exit).
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r, k=kind, c=code: (c, _framed_stream(c, k), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
+    assert result.reasons[0].startswith(f"tool exited with {code}")
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_framed_kill_frame_whose_status_matches_a_docker_code_stays_a_wrapper_kill(verified, home, monkeypatch, code):
+    # A kill frame (which the real wrapper only pairs with 137, never 125 to 127) is never read as
+    # the tool owning a docker code. `_framed_started` returns None for it, so the call keeps today's wrapper-kill class,
+    # the deadline's `knight_timeout`, uncounted, as the base gives it. The failure label comes from `WRAPPER_KILLS`
+    # whatever `_framed_started` returns, so the discriminator is `failure_class`: None leaves it infra_transient, while a
+    # mutant that accepted the kill frame as a tool exit would make it TOOL. The clean verdict keeps it off the unknown path.
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r, c=code: (c, fakebackend.withheld("scan.xml", 1024, c, "deadline"), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "knight_timeout" and _failure(result) not in graph.COUNTED_FAILURES
+    assert _failure(result) != "tool_exit"
+    assert result.failure_class == failure.INFRA_TRANSIENT
+    assert "at its deadline" in result.reasons[0]
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_framed_tool_exit_with_a_whole_stream_but_an_unknown_verdict_fails_closed_as_dockers(verified, home, monkeypatch, code):
+    # A stream that proves the tool's own exit does not override the memory verdict. A record Knight
+    # could not read (unknown) still fails the call closed as Docker's, class infra_transient, uncounted, exactly as an
+    # unwrapped started call with an unknown verdict does; the verdict's fixed reason leads, which is
+    # how this is told from a proven stream slipping past the verdict into a counted tool_exit.
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(None, "docker inspect exited with 1") if not r.resolving else container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r: (code, fakebackend.framed([("scan.xml", MEMBER)], status=code), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
+    # Docker's record is unreadable (None) while the parent count reads no kill (False): the verdict is "Docker's record
+    # cannot be read", and that fixed reason, not the exit phrase, is what closes the call.
+    assert result.reasons[0] == run.memory_verdict(None, False).reason
+
+
+def test_a_framed_tool_exit_with_a_fault_in_its_stream_stays_dockers(verified, home, monkeypatch):
+    # A fault while reading the stream (Knight's own, not a format violation) is never a proof the
+    # tool chose the code. The capture holds it in `fault`; on a non-zero exit it is not raised (only exit 0 raises it),
+    # and the framed docker exit stays Docker's, uncounted. Here the fault also leaves no end frame, so the `fault`
+    # guard of `_framed_started` is pinned on its own by the unit row `fault-after-a-member` (an end present with a
+    # fault set); this end-to-end case shows the whole path stays Docker's when a fault stops the read.
+    fake = _framed_nmap(monkeypatch)
+    fake.memory = lambda r, c: container.MemoryRecord(False)
+    monkeypatch.setattr(run.records, "stage_stream", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("staging blew up")))
+    fake.answers["nmap.service_scan"] = lambda r: (127, fakebackend.framed([("scan.xml", MEMBER)], status=127), b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 127
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
 
 
 def test_a_wrapped_call_sends_its_control_header_before_any_heartbeat(verified, home, monkeypatch):
@@ -6444,10 +6660,11 @@ def test_a_refusal_at_the_address_gate_spends_no_plan_rank_and_writes_no_start(v
 
 
 @needs_opa
-def test_a_rootless_refusal_spends_no_plan_rank(verified, home, docker, monkeypatch):
+def test_a_rootless_refusal_spends_no_plan_rank(verified, home, docker, tmp_path, monkeypatch):
     # The claim came before the rootless check, so a call refused on a rootful daemon had spent its plan rank, and the
     # same job run again with the operator's override was refused as already claimed.
     data = dict(profile.load("scout", "naabu").data, **{"class": "exploit"})
+    reclassed("naabu", "exploit", tmp_path, monkeypatch)
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`,
     # in place before the plan is made so the plan's exec_sha256 is the one the call runs with.
@@ -10817,11 +11034,13 @@ def test_an_approval_a_batch_item_and_a_standing_entry_made_while_garak_was_endp
     from knight import batch, decision
 
     root = tmp_path / "repo"
-    for name in ["catalog", "profiles", "wrapper"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
+    for name in ["catalog", "profiles", "wrapper", "seccomp"] + sorted(p.parent.name for p in ROOT.glob("*/Dockerfile")):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     catalog_path, profile_path = root / "catalog" / "tools.yaml", root / "profiles" / "ai" / "garak.fixed-probes.yaml"
-    for path, old, new in ((catalog_path, "        fixed-probes: scan\n", "        fixed-probes: exploit\n"), (profile_path, "\nclass: scan\n", "\nclass: exploit\n")):
+    # An exploit class profile under runc names a seccomp profile (profile.validate), so making
+    # garak's exploit class also names one; garak's isolation is runc, as every ai lane tool's is.
+    for path, old, new in ((catalog_path, "        fixed-probes: scan\n", "        fixed-probes: exploit\n"), (profile_path, "\nclass: scan\n", "\nclass: exploit\nseccomp: zap-active\n")):
         text = path.read_text(encoding="utf-8")
         assert text.count(old) == 1
         path.write_text(text.replace(old, new), encoding="utf-8")
@@ -12053,6 +12272,23 @@ def test_a_knight_net_scope_with_no_knight_net_socket_refuses_the_call_before_an
     assert "call_started" not in kinds and kinds.count("call") == 1
 
 
+@needs_opa
+def test_a_knight_net_call_whose_chain_is_missing_is_refused_without_recording_it(net_scope, home, tmp_path, monkeypatch):
+    # Recording the missing-chain refusal would append a `call` entry and so create the very chain it
+    # reports missing, clearing it for the next call. The caller returns it unrecorded. Before the switch there was no
+    # net_missing_chain_refusal and the call ran; here it is refused, writes no record and leaves no call entry.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    say = f"engagement lab-001 has no audit chain at {audit.chain_path('lab-001')}. no call runs on knight-net until restored"
+    monkeypatch.setattr(run, "net_missing_chain_refusal", lambda daemon_id, engagement: (say, failure.POLICY))
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "refused" and result.reasons == [say] and result.failure_class == failure.POLICY
+    assert result.run_wide is True  # a knight-net refusal stops the whole run, like the other net refusals
+    assert result.record is None  # non-recorded: no run record was sealed
+    assert lanes.runs == net.runs == []  # no call ran
+    assert "call" not in [e["kind"] for e in audit.read("lab-001")]  # and no `call` entry was appended, so the chain was not created by the refusal
+
+
 # --- A call on knight-net carries its isolation basis, or is refused before any claim -------------
 # Each test below failed before the change, except the two marked as pins: no call carried a basis, and nothing refused
 # a call on knight-net's daemon for a failed row, a Docker Desktop daemon, a host with no knight-net or a target off the lab.
@@ -12252,6 +12488,492 @@ def test_a_lanes_call_carries_no_isolation_basis_and_its_call_entry_keeps_its_sh
         "daemon", "start_entry", "source_address", "attack_ids",
     }
     assert asked == [] and net.runs == [] and [r.profile_id for r in lanes.tools] == ["zap.baseline"]
+
+
+ZAP_ACTIVE = dict(ZAP_SCAN, profile="active", inputs={"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 2, "policy": "lab-1"})
+
+
+# --- A replay of exploit work is exploit class to the rootless rule --
+# rootless_refusal read the replay profile's own class, verify, so on CI's stand-in, a rootful daemon, a signed replay of
+# ZAP active's exploit work ran with no override and recorded none. The test below failed before its fix.
+
+
+@needs_opa
+@pytest.mark.parametrize("allow_rootful", [False, True])
+def test_a_signed_replay_of_exploit_work_on_the_ci_stand_in_needs_the_rootful_override(net_scope, home, tmp_path, monkeypatch, allow_rootful):
+    from test_verifier import ACTIVE_REPORT
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    raw = json.dumps(ACTIVE_REPORT).encode()
+    alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    scanned = {**ZAP_ACTIVE, "run_id": "za", "resolved_address": "172.18.0.2"}
+    sealed.key("lab-001")
+    run.write_record(run.Result("done", scanned, evidence_sha256=run.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (f,) = [g for g in findings.collect("lab-001") if g["found_by"]["profile"] == "active"]
+    call = {**REPLAY_ACTIVE, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1}}
+    loc = f["location"]
+    _, sha256 = findings.request_bytes(loc["method"], loc["path"], findings.host_header(loc["host"], loc["scheme"], loc["port"]))
+    net.answers["replay.active"] = lambda r: replies(sha256, sends=1)
+    signed = approval.sign(run.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    result = run.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=allow_rootful, reader=run.replay_reader([call], "lab-001"))
+    entry = _calls()[-1]
+    assert entry["isolation_basis"] == "ci_stand_in"
+    if not allow_rootful:
+        assert result.status == "refused" and result.reasons == [f"exploit class work needs a rootless runtime: the Docker daemon knight-net at unix://{sock} is rootful"]
+        assert net.tools == []
+        return
+    assert result.status == "done", result.reasons
+    assert entry["rootful_override"] is True and json.loads(sealed.text(result.record))["rootful_override"] is True
+    # The class the run loop hands rootless_refusal is run.call_class's, so it is asked
+    # directly. The call the run loop built names the active profile's work; the same call naming the baseline's scan
+    # work stays verify class, and the same daemon runs it with no override.
+    replay_prof, catalog_raw = profile.load("web", "replay", catalog_profile="active"), binding.read_catalog()
+    replay_of = result.call["replay_of"]
+    assert replay_of["tool"] == "zap" and replay_of["profile"] == "active"
+    assert run.call_class(result.call, replay_prof, catalog_raw) == "exploit"
+    baseline = {**result.call, "replay_of": {**replay_of, "profile": "baseline"}}
+    assert run.call_class(baseline, replay_prof, catalog_raw) == "verify"
+    assert run.rootless_refusal(replay_prof, {"name": "knight-net", "host": f"unix://{sock}", "rootless": False}, False, basis="ci_stand_in",
+                                cls=run.call_class(baseline, replay_prof, catalog_raw)) == (None, False)
+
+
+@needs_opa
+def test_a_plain_replay_request_on_knight_net_still_goes_through_the_proxy(net_scope, home, tmp_path, monkeypatch):
+    # Only the active-scan replay uses the non-proxied replay.active. A baseline finding still replays with
+    # replay.request, which opts into the per-call egress proxy, so on knight-net it is refused because the
+    # proxy's trust file is a host bind mount the VM cannot see (run.PROXY_KNIGHT_NET); the proxy is not dropped there.
+    _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    raw = zap_report(("GET", "/ftp"))
+    alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    scanned = {**ZAP_SCAN, "run_id": "zb", "resolved_address": "172.18.0.2"}
+    sealed.key("lab-001")
+    run.write_record(run.Result("done", scanned, evidence_sha256=run.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (f,) = [g for g in findings.collect("lab-001") if g["found_by"]["profile"] == "baseline"]
+    # A baseline finding replays with the proxied replay.request, not the non-proxied replay.active.
+    assert findings.web_replay_call(f["found_by"]["tool"], f["found_by"]["profile"]) == ("web", "replay", "request")
+    call = {**REPLAY, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1}}
+    result = run.execute(dict(call), *net_scope, allow_rootful=True, reader=run.replay_reader([call], "lab-001"))
+    assert result.status == "refused" and run.PROXY_KNIGHT_NET in result.reasons, result.reasons
+
+
+@needs_opa
+def test_replay_active_refuses_an_https_origin_before_it_connects(net_scope, home, tmp_path, monkeypatch):
+    # The finding is seen on https, so replay.active would
+    # replay it over https. replay.active is not request-pinned to the egress proxy, so it carries no trust file and
+    # cannot check an https certificate; the in-image tool would exit before it connected. Knight refuses an https origin
+    # for replay.active in replay_request, before the container starts, with a fixed reason; the finding's verdict then
+    # stays inconclusive. The genuine https finding fails first behaviorally: at the pre-fix parent the dry run builds
+    # (status dry_run) and the signed call ran; the guard now refuses the build itself.
+    from test_verifier import ACTIVE_REPORT_HTTPS
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    raw = json.dumps(ACTIVE_REPORT_HTTPS).encode()
+    alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    scanned = {**ZAP_ACTIVE, "run_id": "za", "resolved_address": "172.18.0.2",
+               "inputs": {**ZAP_ACTIVE["inputs"], "scheme": "https", "port": 443}}
+    sealed.key("lab-001")
+    run.write_record(run.Result("done", scanned, evidence_sha256=run.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "https", "port": 443}})
+    (f,) = [g for g in findings.collect("lab-001") if g["found_by"]["profile"] == "active"]
+    assert f["location"]["scheme"] == "https"  # the finding was genuinely seen on https, not a scheme mismatch
+    call = {**REPLAY_ACTIVE, "inputs": {"finding": f["id"], "scheme": "https", "port": 443, "sends": 1, "ordinal": 1}}
+    H1 = ["replay.active has no trust source for an https certificate, so Knight refuses an https origin for it before "
+          "the call connects; an active-scan finding on https is not replay-verified until replay.active has a trust source"]
+    # The guard is before the request is built, so even the dry run that emit_calls signs is refused; pre-fix this built.
+    dry = run.execute(dict(call), *net_scope, dry_run=True)
+    assert dry.status == "refused" and dry.reasons == H1
+    # And the real run is refused before the gate reads any approval, so no container of replay.active ever starts.
+    result = run.execute(dict(call), *net_scope, allow_rootful=True, reader=run.replay_reader([call], "lab-001"))
+    assert result.status == "refused" and result.reasons == H1
+    assert net.tools == []  # refused before any container ran
+
+
+# --- The control send through the run loop ------------------------------------------
+# No test ran a call with controls 1 through run.execute, so dropping the control hash from the check of what the tool
+# wrote, or the refusal of a finding that takes no control send, left every test passing. Each test below passes on the
+# code it pins; each failed on its mutant (run._execute comparing control lines to None, and replay_request with the
+# control_path refusal deleted), applied in a scratch copy of the tree.
+
+
+def _scanned_active(report):
+    """The 40018 candidate a ZAP active scan of `report` leaves, its record written as the run loop writes it, with its
+    replay hash and its control replay hash (None when it takes no control send)."""
+    from knight.verify import web
+
+    raw = json.dumps(report).encode()
+    alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    scanned = {**ZAP_ACTIVE, "run_id": "za", "resolved_address": "172.18.0.2"}
+    sealed.key("lab-001")
+    run.write_record(run.Result("done", scanned, evidence_sha256=run.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (f,) = [g for g in findings.collect("lab-001") if g["found_by"]["profile"] == "active"]
+    loc = f["location"]
+    header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
+    control = web.control_for(f)
+    return f, findings.request_bytes(loc["method"], loc["path"], header)[1], None if control is None else findings.request_bytes(loc["method"], control, header)[1]
+
+
+def _control_line(sha256):
+    """The control line the replay tool prints after its sends (replay.py --controls), answered 200 with no marker."""
+    return json.dumps({"send": 2, "control": True, "request_sha256": sha256, "status": 200, "headers": [["Server", "lab"]], "body_b64": "",
+                       "body_truncated": False, "started": "2026-10-29T10:00:01.000000Z"}).encode() + b"\n"
+
+
+def _signed_controlled_replay(net_scope, tmp_path, call):
+    """The call with its own signed approval, as knight approve --call signs a replay of exploit work."""
+    return approval.sign(run.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+
+
+@needs_opa
+@pytest.mark.parametrize("control_hash", ["control", "payload"])
+def test_a_signed_replay_with_a_control_send_keeps_the_control_reply_only_when_it_wrote_the_control_request(
+        net_scope, home, tmp_path, monkeypatch, control_hash):
+    from test_verifier import ACTIVE_REPORT
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    f, sha256, control = _scanned_active(ACTIVE_REPORT)
+    assert control is not None and control != sha256
+    call = {**REPLAY_ACTIVE, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1, "controls": 1}}
+    net.answers["replay.active"] = lambda r: replies(sha256, sends=1) + _control_line(control if control_hash == "control" else sha256)
+    signed = _signed_controlled_replay(net_scope, tmp_path, call)
+    result = run.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=run.replay_reader([call], "lab-001"))
+    assert result.call["replay_of"]["control_sha256"] == control
+    record = json.loads(sealed.text(result.record))
+    if control_hash == "payload":
+        # The tool says its control send wrote the attacked request again, so nothing it got back speaks for the control.
+        assert result.status == "failed" and result.responses is None and "responses" not in record
+        assert result.reasons == ["the replay tool wrote a request other than the one built for this call (send 2); nothing from it is used"]
+        assert record["failure"] == "parser"
+        return
+    assert result.status == "done", result.reasons
+    assert [(r["send"], r.get("control"), r["request_sha256"]) for r in record["responses"]] == [(1, None, sha256), (2, True, control)]
+    assert result.responses == record["responses"]
+
+
+@needs_opa
+@pytest.mark.parametrize("finding", ["baseline", "no_parameter"])
+def test_controls_1_for_a_finding_that_takes_no_control_send_is_refused_before_any_container_or_claim(
+        request, home, tmp_path, monkeypatch, finding):
+    from knight.verify import web
+    from test_verifier import ACTIVE_REPORT
+
+    if finding == "baseline":
+        # A row that reads only headers takes no control send, so the baseline's /ftp finding has none.
+        verified, box = request.getfixturevalue("verified"), request.getfixturevalue("docker")
+        (f,) = [g for g in zap_findings(verified, box, monkeypatch) if g["location"]["path"] == "/ftp"]
+        scope_doc, public = verified[0], verified[2]
+    else:
+        # A 40018 finding whose request holds no attacked parameter with a value has nothing to leave empty.
+        scope_doc, public = request.getfixturevalue("net_scope")
+        lanes, box, sock = _two_daemons(monkeypatch, tmp_path)
+        _net_rows(monkeypatch, macos=False)
+        report = copy.deepcopy(ACTIVE_REPORT)
+        report["site"][0]["alerts"][0]["instances"][0]["uri"] = "http://juice-shop.lab.test:3000/rest/products/search"
+        f, _sha256, control = _scanned_active(report)
+        assert control is None
+    assert web.control_for(f) is None
+    before = (len(_claims()), len(box.calls if finding == "baseline" else box.tools))
+    call = {**REPLAY, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1, "controls": 1}}
+    result = run.execute(dict(call), scope_doc, public, reader=run.replay_reader([call], "lab-001"))
+    assert result.status == "refused" and result.failure_class == failure.POLICY
+    assert result.reasons == [f"finding {f['id']} takes no control send: its row reads no body, or its request has no attacked parameter "
+                              "with a value to leave empty"]
+    assert (len(_claims()), len(box.calls if finding == "baseline" else box.tools)) == before
+    assert "replay_of" not in _calls()[-1]
+
+
+# --- One control at most, on ordinal 1 of exploit class work --------------------------------------
+# The run loop took a control send on any ordinal and on a replay of any class of work, and held the count to one only
+# through the profile's max. controls is now 0 or 1: refused above 1 always, and at 1 unless the call is ordinal 1 and
+# the replayed work is exploit class in the catalog. Each refusal below failed before the fix: the dry run built the
+# call, so batch signing and knight approve --call would have signed it.
+
+
+def _controlled_replay(net_scope, tmp_path, monkeypatch, **inputs):
+    """A replay call of the 40018 candidate ZAP's active scan leaves, with `inputs` over controls 1 at ordinal 1, the net
+    backend its containers would run on, and the hash of its control request."""
+    from test_verifier import ACTIVE_REPORT
+
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    f, _sha256, control = _scanned_active(ACTIVE_REPORT)
+    assert control is not None
+    return {**REPLAY, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1, "controls": 1} | inputs}, net, control
+
+
+def _refused_before_any_claim(call, net_scope, net, reason):
+    """The call is refused for `reason` as a policy refusal, in a dry run and in a real one, before any claim or container."""
+    before = (len(_claims()), len(net.tools))
+    reader = run.replay_reader([call], "lab-001")
+    for dry_run in (True, False):
+        result = run.execute(dict(call), *net_scope, dry_run=dry_run, reader=reader)
+        assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [reason])
+        assert (result.record is None) == dry_run
+    assert (len(_claims()), len(net.tools)) == before
+    # The real run records its refusal, with the reason, so the refused control is on file and not only on the terminal.
+    body = sealed.body(result.record)
+    assert (body["status"], body["reasons"]) == ("refused", [reason])
+
+
+@needs_opa
+def test_a_replay_asking_for_two_control_sends_is_refused_even_at_ordinal_1(net_scope, home, tmp_path, monkeypatch):
+    # The profile holds controls to 0 or 1; the run loop holds it too, so a profile whose bound moved changes nothing.
+    real = profile.read
+
+    def read(*args, **kwargs):
+        prof, path, raw = real(*args, **kwargs)
+        if prof.data["id"] == "replay.request":
+            prof.data["inputs"]["controls"]["max"] = 2
+        return prof, path, raw
+
+    monkeypatch.setattr(profile, "read", read)
+    call, net, _control = _controlled_replay(net_scope, tmp_path, monkeypatch, controls=2)
+    _refused_before_any_claim(call, net_scope, net, "a replay call sends one control at most, and this call asks for 2")
+
+
+@needs_opa
+@pytest.mark.parametrize("ordinal", [2, 3])
+def test_controls_1_at_an_ordinal_other_than_1_is_refused(net_scope, home, tmp_path, monkeypatch, ordinal):
+    call, net, _control = _controlled_replay(net_scope, tmp_path, monkeypatch, ordinal=ordinal)
+    _refused_before_any_claim(call, net_scope, net, f"only ordinal 1 of a replayed request sends a control, and this call is ordinal {ordinal}")
+
+
+@needs_opa
+@pytest.mark.parametrize("cls", ["scan", "verify"])
+def test_controls_1_on_a_replay_of_scan_or_verify_class_work_is_refused(net_scope, home, tmp_path, monkeypatch, cls):
+    # The class is the catalog's, read from the bytes the call's hash and the gate take: a catalog that classes ZAP's
+    # active profile as scan or verify work makes its 40018 finding one that takes no control.
+    call, net, _control = _controlled_replay(net_scope, tmp_path, monkeypatch)
+    raw = binding.read_catalog()
+    assert raw.count(b"        active: exploit\n") == 1
+    monkeypatch.setattr(binding, "read_catalog", lambda root=None: raw.replace(b"        active: exploit\n", f"        active: {cls}\n".encode()))
+    _refused_before_any_claim(call, net_scope, net, "only a replay of exploit class work sends a control, and zap/active is not exploit class in the catalog")
+
+
+@needs_opa
+def test_controls_1_on_ordinal_1_of_exploit_class_work_is_allowed(net_scope, home, tmp_path, monkeypatch):
+    call, _net, control = _controlled_replay(net_scope, tmp_path, monkeypatch)
+    reader = run.replay_reader([call], "lab-001")
+    result = run.execute(dict(call), *net_scope, dry_run=True, reader=reader)
+    assert result.status == "dry_run", result.reasons
+    assert result.call["replay_of"]["control_sha256"] == control
+    assert result.argv[-4:-1] == ["--controls", "1", "--control-path"]
+    # A call that asks for no control is held to none of the three, at any ordinal.
+    plain = run.execute({**call, "inputs": {**call["inputs"], "ordinal": 2, "controls": 0}}, *net_scope, dry_run=True, reader=reader)
+    assert plain.status == "dry_run", plain.reasons
+    assert "--controls" not in plain.argv and "control_sha256" not in plain.call["replay_of"]
+
+
+# --- A replay's lines are held to the sends and the control its call was built for ---------------
+# The run loop compared each line's request hash and nothing more, so a line with no hash was never held to the call:
+# a control line with no hash on a call that built no control, fewer or more payload lines than the call's sends, and
+# a missing control line were all recorded done, and a verdict citing such a record would make findings._judged_again
+# raise for the whole engagement. The probe hands the run loop a record of each shape; every one marked "proved" below
+# was recorded done before the fix. Two controls failed already, at the parser.
+
+
+def _replay_line(n, sha256, control=False):
+    """One line the replay tool prints for send `n`, answered 200 with no marker; `sha256` None for a request not
+    written whole."""
+    return json.dumps({"send": n, **({"control": True} if control else {}), "request_sha256": sha256, "status": 200,
+                       "headers": [["Server", "lab"]], "body_b64": "", "body_truncated": False,
+                       "started": f"2026-10-29T10:00:0{n}.000000Z"}).encode() + b"\n"
+
+
+@needs_opa
+@pytest.mark.parametrize(("shape", "sends", "lines", "printed"), [
+    # proved: a control line with no hash on a call that built no control
+    ("control_with_no_hash", 3, [(1, "p"), (2, "p"), (3, "p"), (4, None, True)], "3 replies and 1 control reply"),
+    # failed before the fix too: its hash is named, since the call built no control
+    ("control_with_a_hash", 3, [(1, "p"), (2, "p"), (3, "p"), (4, "p", True)], None),
+    # proved: fewer payload lines than sends
+    ("fewer_payload_lines", 3, [(1, "p"), (2, "p")], "2 replies and 0 control replies"),
+    ("no_lines", 3, [], "0 replies and 0 control replies"),
+    # proved: more payload lines than sends
+    ("more_payload_lines", 1, [(1, "p"), (2, "p"), (3, "p")], "3 replies and 0 control replies"),
+    # failed before the fix too: the parser refuses more than one control line
+    ("two_controls", 2, [(1, "p"), (2, "p"), (3, None, True), (4, None, True)], None),
+], ids=["control_with_no_hash", "control_with_a_hash", "fewer_payload_lines", "no_lines", "more_payload_lines", "two_controls"])
+def test_a_replay_with_no_control_whose_lines_are_not_its_sends_fails_and_keeps_no_reply(
+        verified, home, docker, monkeypatch, shape, sends, lines, printed):
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    _, sha256 = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    docker.stdout = b"".join(_replay_line(n, sha256 if h == "p" else h, *rest) for n, h, *rest in lines)
+    result = replay(verified, docker, ftp["id"], inputs={"finding": ftp["id"], "scheme": "http", "port": 3000, "sends": sends})
+    assert result.status == "failed" and result.responses is None, (shape, result.reasons)
+    record = json.loads(sealed.text(result.record))
+    assert "responses" not in record and record["failure"] == "parser"
+    if printed is not None:
+        assert result.reasons == [f"the replay tool printed {printed}, and this call was built for {sends} send{'s' if sends > 1 else ''} and 0 control "
+                                  "sends; nothing from it is used"]
+    # The same call in a run of its own, with the lines it was built for, is recorded done.
+    docker.stdout = replies(sha256, sends=sends)
+    kept = replay(verified, docker, ftp["id"], run_id="v2", inputs={"finding": ftp["id"], "scheme": "http", "port": 3000, "sends": sends})
+    assert kept.status == "done" and len(kept.responses) == sends, kept.reasons
+
+
+@needs_opa
+@pytest.mark.parametrize(("shape", "lines", "printed"), [
+    # proved: the control line is missing
+    ("no_control_line", [(1, "p")], "1 reply and 0 control replies"),
+    # proved: more payload lines than sends, the control after them
+    ("more_payload_lines", [(1, "p"), (2, "p"), (3, "c", True)], "2 replies and 1 control reply"),
+    # failed before the fix too: the parser refuses more than one control line
+    ("two_controls", [(1, "p"), (2, "c", True), (3, None, True)], None),
+    # kept: a control send that wrote no whole request prints no hash, as replay.py does when its connection fails
+    ("control_with_no_hash", [(1, "p"), (2, None, True)], "kept"),
+    ("as_built", [(1, "p"), (2, "c", True)], "kept"),
+], ids=["no_control_line", "more_payload_lines", "two_controls", "control_with_no_hash", "as_built"])
+def test_a_signed_replay_with_a_control_whose_lines_are_not_its_sends_and_control_fails_and_keeps_no_reply(
+        net_scope, home, tmp_path, monkeypatch, shape, lines, printed):
+    from test_verifier import ACTIVE_REPORT
+
+    _lanes, net, _sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    f, sha256, control = _scanned_active(ACTIVE_REPORT)
+    call = {**REPLAY_ACTIVE, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1, "controls": 1}}
+    hashes = {"p": sha256, "c": control, None: None}
+    net.answers["replay.active"] = lambda r: b"".join(_replay_line(n, hashes[h], *rest) for n, h, *rest in lines)
+    signed = _signed_controlled_replay(net_scope, tmp_path, call)
+    result = run.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=run.replay_reader([call], "lab-001"))
+    record = json.loads(sealed.text(result.record))
+    if printed == "kept":
+        assert result.status == "done", result.reasons
+        assert [(r["send"], r.get("control"), r["request_sha256"]) for r in record["responses"]] == [(n, rest[0] if rest else None, hashes[h])
+                                                                                                    for n, h, *rest in lines]
+        return
+    assert result.status == "failed" and result.responses is None, (shape, result.reasons)
+    assert "responses" not in record and record["failure"] == "parser"
+    if printed is not None:
+        assert result.reasons == [f"the replay tool printed {printed}, and this call was built for 1 send and 1 control send; nothing from it is used"]
+
+
+# --- PR1b boundary mutation at 498cc357: run.py:866, :869 and :873 survived ------------------------------------------
+# run.call_class is asked directly: a call to any other tool keeps its profile's class even when it carries a
+# replay_of, a replay that names no replayed work keeps the replay profile's class, and a catalog that cannot be read
+# makes a replay exploit class (fail closed). The test below failed on each of the three mutants.
+
+
+def test_call_class_reads_replay_of_only_on_a_replay_and_fails_closed_on_an_unreadable_catalog():
+    replay_prof, nmap, catalog_raw = profile.load("web", "replay", catalog_profile="request"), profile.load("scout", "nmap"), binding.read_catalog()
+    active = {"tool": "zap", "profile": "active"}
+    assert run.call_class({"tool": "replay", "replay_of": active}, replay_prof, catalog_raw) == "exploit"
+    assert run.call_class({"tool": "nmap", "replay_of": active}, nmap, catalog_raw) == nmap.tool_class == "recon"
+    assert run.call_class({"tool": "replay"}, replay_prof, catalog_raw) == "verify"
+    assert run.call_class({"tool": "replay", "replay_of": "zap/active"}, replay_prof, catalog_raw) == "verify"
+    assert run.call_class({"tool": "replay", "replay_of": active}, replay_prof, b"catalog: [unclosed\n") == "exploit"
+
+
+@needs_opa
+def test_zap_active_is_no_longer_refused_as_a_planned_profile(net_scope, home, tmp_path, monkeypatch):
+    # Failed before it: ZAP's active profile had no file, so the run loop refused
+    # it as "no usable profile" before it was hashed or the gate saw it. Now the call is hashed from
+    # profiles/web/zap.active.yaml and carries its one port, and the gate refuses it only for want of a signed approval.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    dry = run.execute(dict(ZAP_ACTIVE), *net_scope, dry_run=True)
+    assert dry.status == "dry_run" and dry.reasons == [], dry.reasons
+    assert dry.call["exec_sha256"] == binding.exec_sha256("web", "zap", "active", ZAP_ACTIVE["inputs"])
+    assert dry.call["egress_port"] == 3000
+    # A dry run does not ask the gate; the call itself does, and is refused before any container starts.
+    refused = run.execute(dict(ZAP_ACTIVE), *net_scope)
+    assert refused.status == "refused" and refused.gate_refused, refused.reasons
+    assert refused.reasons == ["\"zap\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"]
+    assert lanes.runs == lanes.events == net.runs == net.events == []
+
+
+@needs_opa
+def test_zap_active_from_a_signed_plan_batch_is_allowed_once_the_harness_expands_it(net_scope, home, tmp_path):
+    # The gate's reason sends a signed-only call to knight approve
+    # --plan too, so the approval batch.expand builds from a signed plan batch must let a D9 call through, asked as
+    # run.py asks it: planned, on the daemon the scope plans for the lane. The batch is signed here by hand, since no
+    # plan fixture chooses zap/active.
+    import base64
+
+    from knight import batch, gate
+
+    verified, public = net_scope
+    call = run.execute(dict(ZAP_ACTIVE), verified, public, dry_run=True).call
+    ref = {"sha256": "a" * 64, "rank": 1}
+    doc = {
+        "format": batch.FORMAT, "engagement": call["engagement"], "run_id": call["run_id"], "plan_sha256": ref["sha256"], "plan_entry": 1,
+        "items": [{"rank": 1, **{f: call[f] for f in batch.BOUND}}], "signed_by": verified["operator"],
+        "expires": (approval._now() + timedelta(minutes=10)).strftime(approval.STAMP), "nonce": "batch-1",
+    }
+    doc["signature"] = base64.b64encode(scope._private_key(tmp_path / "net.key").sign(batch.canonical_bytes(doc))).decode()
+    asked = {**call, "planned": True, "daemon": daemons.planned_role(call["lane"], verified)}
+    unsigned = gate.ask(asked, verified)
+    assert not unsigned.allow and unsigned.needs_signature, unsigned.reasons
+    expanded = gate.ask({**asked, "approval": batch.expand(doc, call, ref, verified["operator"], public, verified)}, verified)
+    assert expanded.allow and expanded.reasons == [] and expanded.approval_basis == "signed", expanded.reasons
+
+
+@needs_opa
+def test_a_zap_active_call_hands_its_container_the_seccomp_hash_its_exec_sha256_bound(net_scope, home, tmp_path, monkeypatch):
+    # Failed before it: the spec a call's container ran under carried
+    # no seccomp hash, so container_argv handed Docker whatever file the repository held when the container started.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["zap.active"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    signed = approval.sign(run.execute(dict(ZAP_ACTIVE), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    done = run.execute(dict(ZAP_ACTIVE), *net_scope, approval_doc=signed)
+    assert done.status == "done", done.reasons
+    bound = binding.members("web", "zap", "active", ZAP_ACTIVE["inputs"])["seccomp_sha256"]
+    (ran,) = [r for r in net.runs if r.profile_id == "zap.active"]
+    assert ran.isolation.seccomp_sha256 == bound
+    # A profile that names no seccomp file hands none.
+    assert run.execute(dict(ZAP_SCAN), *net_scope).status == "done"
+    assert [r.isolation.seccomp_sha256 for r in net.runs if r.profile_id == "zap.baseline"] == [None]
+
+
+@needs_opa
+def test_an_approval_signed_for_the_active_call_without_seeds_is_refused_for_the_same_call_with_seeds(net_scope, home, tmp_path, monkeypatch):
+    # Tests: the seeds are in the argument hash the approval signs, so an approval for the call without them
+    # never starts the call that names one, and the other way round; the call it was signed for runs.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["zap.active"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    seeded = dict(ZAP_ACTIVE, inputs={**ZAP_ACTIVE["inputs"], "seeds": ["/rest/products/search?q=apple"]})
+    plain_signed = approval.sign(run.execute(dict(ZAP_ACTIVE), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    seeded_signed = approval.sign(run.execute(dict(seeded), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    assert plain_signed["args_sha256"] != seeded_signed["args_sha256"]
+    for call, signed in ((seeded, plain_signed), (ZAP_ACTIVE, seeded_signed)):
+        refused = run.execute(dict(call), *net_scope, approval_doc=signed)
+        # The harness refuses it at the approval check, before the gate is asked or a container starts.
+        assert refused.status == "refused" and len(refused.reasons) == 1, (refused.status, refused.reasons)
+        assert refused.reasons[0] == (f"approval args_sha256 {signed['args_sha256']!r} does not match the call's "
+                                      f"{run.execute(dict(call), *net_scope, dry_run=True).call['args_sha256']!r}")
+    assert [r for r in net.runs if r.profile_id == "zap.active"] == []
+    done = run.execute(dict(seeded), *net_scope, approval_doc=seeded_signed)
+    assert done.status == "done", done.reasons
+    (ran,) = [r for r in net.runs if r.profile_id == "zap.active"]
+    assert ran.argv[-2:] == ["--seeds", "/rest/products/search?q=apple"]
+
+
+def test_a_zap_active_profile_edited_to_class_scan_is_refused_before_the_gate(verified, home, docker, tmp_path, monkeypatch):
+    # Failed before its fix: ZAP active's file edited to class scan with no seccomp key passed
+    # its own exploit seccomp rule, the anchor and the rootless rule, each of which read the file's class, and its dry
+    # run handed out an exec_sha256 to sign. The catalog classes it exploit, so the run path refuses it at the hash.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "zap-active", "wrapper", "seccomp"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    active = root / "profiles" / "web" / "zap.active.yaml"
+    active.write_text(active.read_text(encoding="utf-8").replace("\nclass: exploit\n", "\nclass: scan\n").replace("\nseccomp: zap-active\n", "\n"), encoding="utf-8")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: pytest.fail("a call whose profile and catalog disagree on its class never reaches the gate"))
+    why = ["profile 'zap.active' has class 'scan', and the catalog classes it 'exploit': the call is refused before it is hashed"]
+    for dry_run in (True, False):
+        refused = run.execute(dict(ZAP_ACTIVE), verified[0], verified[2], dry_run=dry_run)
+        assert refused.status == "refused" and refused.reasons == why and refused.failure_class == failure.POLICY, (refused.status, refused.reasons)
+        assert "exec_sha256" not in refused.call
+    assert _claims() == [] and docker.calls == [] and docker.guard_events == [] and docker.inspected == []
 
 
 # --- One knight-net daemon id serves one engagement, and a spent one serves none ------------------
@@ -12633,6 +13355,52 @@ def test_a_failed_row_whose_recreate_mark_cannot_be_written_names_it(net_scope, 
     result = run.execute(dict(ZAP_SCAN), *net_scope)
     assert result.status == "refused"
     assert f"{ROWS_FAILED}: {ROW_FILEVAULT}" in result.reasons and could_not_mark in result.reasons
+
+
+# --- The seccomp checks run before the commit, so a bad folder spends no approval -------
+# _seccomp_copy ran inside container_argv, which Docker.run calls after the call's commit: a home seccomp folder open to
+# others, or a seccomp file whose bytes are not the ones the call bound, refused the call once its start was in the chain
+# and its approval nonce spent, and recorded it infra_transient, though no retry can help. Both cases below failed before
+# the fix: the call's start was in the chain and the nonce spent.
+
+
+@needs_opa
+@pytest.mark.parametrize("bad", ["folder", "file"])
+def test_a_bad_seccomp_folder_or_file_refuses_a_signed_call_before_its_commit_and_spends_nothing(verified, home, docker, monkeypatch, bad):
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    _, sha256 = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    docker.stdout = replies(sha256)
+    call = {**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}
+    folder = home / "seccomp"
+    if bad == "folder":
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o755)
+        why = (f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
+               f"it has mode drwxr-xr-x and owner uid {os.geteuid()}, so nothing was run")
+    else:
+        # The bytes the call binds are not the file's, as after an edit of seccomp/replay.json between the two reads.
+        monkeypatch.setattr(binding, "_seccomp_sha256", lambda prof, name, root: "0" * 64)
+        got = hashlib.sha256(profile.seccomp_path("replay").read_bytes()).hexdigest()
+        why = (f"profile 'replay.request' names seccomp 'replay', and seccomp/replay.json has SHA-256 {got}, not {'0' * 64}, "
+               "the one the call's exec_sha256 bound; nothing was run")
+    signed = _approve(verified, call)
+    before, guards, starts, claims = len(docker.calls), len(docker.guards), _starts(), _claims()
+    result = run.execute(dict(call), verified[0], verified[2], approval_doc=signed, reader=run.replay_reader([call], "lab-001"))
+    # Nothing of the call was committed: no start, no claim, no spend in the chain or the ledger, and no tool guard.
+    assert (_starts(), _claims(), _spends()) == (starts, claims, []) and _calls()[-1]["start_entry"] is None
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    assert docker.guards[guards:] == [] and not [c for c in docker.calls[before:] if "-sL" not in c]
+    # Knight's own state refused it, which no retry mends.
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [why], failure.INFRA_FATAL)
+    assert json.loads(sealed.text(result.record))["failure"] == "harness"
+    if bad == "folder":
+        # Once the folder is made owner-only, the same approval runs the call, so it was never spent.
+        folder.chmod(0o700)
+        again = run.execute(dict(call), verified[0], verified[2], approval_doc=signed, reader=run.replay_reader([call], "lab-001"))
+        assert again.status == "done", again.reasons
+        assert [s["data"]["nonce"] for s in _spends()] == [signed["nonce"]]
 
 
 # --- An unstopped knight-net call whose spent mark could not be written leaves its daemon taking no call ----
@@ -14834,6 +15602,7 @@ def _token_places(world, result, tmp_path, token=TOKEN_RUN):
                 r.prof, r.argv, f"container:{r.name}-guard" if guarded else container.NONE, r.name, r.isolation.run_id, r.isolation.engagement,
                 r.isolation.lane, r.image, daemon=world.fake.daemon, call_id=r.isolation.call_id, attempt=r.isolation.attempt,
                 deadline=r.isolation.deadline, wrapped=container.wrapped(r.prof, r.isolation), stdin=r.key_stdin is not None,
+                seccomp=container._seccomp_copy(r.prof, r.isolation.seccomp_sha256) if r.prof.seccomp is not None else None,
             )
         if any(token.decode() in arg for arg in docker):
             found.append("docker argv")
@@ -16453,6 +17222,25 @@ def test_a_token_tail_at_a_docker_exit_follows_whether_the_container_started(tok
     _withheld(world, result, tmp_path)
 
 
+def test_the_empty_member_proof_is_a_no_op_on_the_token_tail_which_has_no_capture(token_world, tmp_path, monkeypatch):
+    # The frames.py `exit_status` change only feeds `_framed_started`, which run.py consults solely
+    # on a framed call (capture is not None). A token call runs unwrapped, so capture is None and the tail's mem_started
+    # is the container's State alone (mem_record.started), never a stream. The change is a no-op here: a token-tail docker
+    # exit 127 whose container never started stays docker, uncounted, exactly as before this round. The empty-member proof
+    # cannot flip a token-tail exit to a counted tool_exit, because there is no capture to read.
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    world.fake.memory = lambda r, c: container.MemoryRecord(False, started=False) if not r.resolving else container.MemoryRecord(False)
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:31]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (127, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == (
+        "failed", ["tool exited with 127", run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT), (result.reasons, _failure(result))
+    assert _failure(result) not in graph.COUNTED_FAILURES
+    _withheld(world, result, tmp_path)
+
+
 def test_a_token_tail_at_a_started_docker_exit_with_an_unknown_verdict_fails_closed_as_dockers(token_world, tmp_path, monkeypatch):
     # A coverage pin (not failed-first; run.py is unchanged this round) of the token tail
     # path's unknown-verdict guard, `elif unknown_closes and not _docker_own(...)` in the KEY_TAIL block, which Row 13
@@ -16620,7 +17408,7 @@ def proxied_zap(tmp_path, monkeypatch) -> Path:
     """A copy of the repository's catalog, profiles and build folders in which zap's baseline profile opts in to the
     proxy and hands its tool both proxy slots, read in place of the checkout."""
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "egress", "wrapper"):
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "egress", "wrapper", "seccomp"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "web" / "zap.baseline.yaml"

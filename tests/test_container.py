@@ -12,6 +12,7 @@ own event log uses.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import ipaddress
 import json
@@ -19,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import struct
 import sys
@@ -979,6 +981,88 @@ def test_docker_passes_runtime_runsc_for_gvisor_only(backend, real_identity, mon
 def container_argv_words(daemon, network=f"container:{NAME}-guard", **runtime):
     """container_argv for one nmap call, guarded unless `network` says otherwise, past the daemon's name, with `runtime` given or left out."""
     return dockerargv.args(container.container_argv(PROF, ARGV, network, NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemon, **runtime))
+
+
+def test_a_profile_naming_seccomp_runs_with_its_file_and_no_other_word_moves(monkeypatch, tmp_path):
+    # A profile that names a seccomp profile runs with --security-opt seccomp=<its file>, named
+    # after the runtime words, so every other word stays where it was. A profile that names none runs as before.
+    # The file Docker reads is a private copy of the bytes the call's
+    # exec_sha256 bound (test_a_seccomp_file_is_read_once_and_held_to_the_hash_its_call_bound).
+    named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
+    path = Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json"
+    assert path.is_file() and "seccomp" not in PROF.data
+    bound = hashlib.sha256(path.read_bytes()).hexdigest()
+    copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{bound}.json"
+    plain = container_argv_words(daemons.lanes())
+    assert not any(word.startswith("seccomp=") for word in plain)
+    # Docker.run makes the checked copy before the commit and hands container_argv its path.
+    assert container._seccomp_copy(named, bound) == copy
+    words = dockerargv.args(container.container_argv(named, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(),
+                                                     seccomp=copy))
+    at = plain.index("--cpus") + 2
+    assert words == [*plain[:at], "--security-opt", f"seccomp={copy}", *plain[at:]]
+    bare = container_argv_words(daemons.lanes(), network=container.NONE, runtime="runsc")
+    after = bare.index("--runtime") + 2
+    runsc = dockerargv.args(container.container_argv(named, ARGV, container.NONE, NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), runtime="runsc",
+                                                     seccomp=copy))
+    assert runsc == [*bare[:after], "--security-opt", f"seccomp={copy}", *bare[after:]]
+    # A profile that names a seccomp file is never built without the checked copy, so it never runs under Docker's default.
+    # The reason is the fixed container.SECCOMP_NO_COPY, so the Joust reads this after-commit refusal as a tool that never
+    # started (see tests/test_joust_match.py).
+    why = container.SECCOMP_NO_COPY
+    with pytest.raises(container.SeccompError, match=rf"^{re.escape(why)}$"):
+        container.container_argv(named, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
+    # A file that is missing when the copy is made is refused, never run with Docker's own default in its place.
+    monkeypatch.setattr(profile, "repo_root", lambda: tmp_path)
+    why = f"profile {PROF.data['id']!r} names seccomp 'zap-active', and {tmp_path / 'seccomp' / 'zap-active.json'} is not a file"
+    with pytest.raises(container.SeccompError, match=rf"^{re.escape(why)}$"):
+        container._seccomp_copy(named, bound)
+
+
+# --- The seccomp file Docker reads is the one exec_sha256 bound ------
+# container_argv handed Docker the repository's path, which binding.members had hashed earlier: a file that changed
+# between the two ran unbound. The test below failed before its fix, as container_argv took no bound hash.
+
+
+def test_a_seccomp_file_is_read_once_and_held_to_the_hash_its_call_bound(monkeypatch, tmp_path):
+    named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
+    root = tmp_path / "repo"
+    (root / "seccomp").mkdir(parents=True)
+    source = root / "seccomp" / "zap-active.json"
+    data = (Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()
+    source.write_bytes(data)
+    bound = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(profile, "repo_root", lambda: root)
+    reads: list[Path] = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: reads.append(self) or real(self))
+
+    def build(bound_hash):
+        # As Docker.run builds a call: the checked copy first, before the commit, then the argv that names it.
+        return dockerargv.args(container.container_argv(named, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test",
+                                                        daemon=daemons.lanes(), seccomp=container._seccomp_copy(named, bound_hash)))
+
+    words = build(bound)
+    # The file is read once, and Docker gets an owner-only copy of those bytes in an owner-only folder of the Knight home.
+    assert reads.count(source) == 1
+    (said,) = [w.removeprefix("seccomp=") for w in words if w.startswith("seccomp=")]
+    copy = Path(said)
+    assert copy != source and copy.parent == Path(os.environ["KNIGHT_HOME"]) / "seccomp"
+    assert real(copy) == data and (copy.stat().st_mode & 0o777, copy.parent.stat().st_mode & 0o777) == (0o600, 0o700)
+    # A file that changed after the call was bound is refused, and so is a call that bound no hash.
+    source.write_bytes(data + b"\n")
+    moved = hashlib.sha256(data + b"\n").hexdigest()
+    why = (f"profile {PROF.data['id']!r} names seccomp 'zap-active', and seccomp/zap-active.json has SHA-256 {moved}, not {bound}, "
+           f"the one the call's exec_sha256 bound; nothing was run")
+    with pytest.raises(container.SeccompError, match=rf"^{re.escape(why)}$"):
+        build(bound)
+    with pytest.raises(container.SeccompError, match=r"bound no seccomp file"):
+        build(None)
+    # The copy a call hands Docker is rewritten from the bytes it read, so a copy another writer changed never reaches it.
+    source.write_bytes(data)
+    copy.write_bytes(b"{}")
+    build(bound)
+    assert real(copy) == data
 
 
 def test_the_gvisor_refusal_names_the_structural_reason():
@@ -4187,6 +4271,284 @@ def test_a_key_whose_write_fails_is_zeroed_all_the_same():
     assert pipe.closed and key.key == bytearray(len(CANARY))
 
 
+# --- Docker.run hands container_argv the hash the call bound ----------------------
+# The tests above build container_argv by hand; this one goes through Docker.run with the fake docker command line, so a
+# run that dropped the isolation's seccomp_sha256 on the way would refuse every exploit class call or run it unbound.
+
+
+@pytest.mark.parametrize("backend", ["docker"], indirect=True)
+def test_docker_run_hands_on_the_seccomp_hash_its_isolation_bound(backend, monkeypatch):
+    box, log, _ = backend
+    named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
+    bound = hashlib.sha256((Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()).hexdigest()
+    seen: list[list[str]] = []
+    inner = container._capture
+    monkeypatch.setattr(container, "_capture", lambda cmd, name, timeout, **k: seen.append(list(cmd)) or inner(cmd, name, timeout, **k))
+    outcome = box.run(named, ARGV, "knight-nmap:test", replace(GUARDED, seccomp_sha256=bound), name=NAME)
+    assert outcome.guarded and outcome.proc is not None
+    (cmd,) = seen
+    words = dockerargv.args(cmd)
+    copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{bound}.json"
+    at = words.index(f"seccomp={copy}")
+    assert words[at - 1] == "--security-opt" and copy.is_file()
+    assert log == [("start", f"{NAME}-guard"), ("start", NAME), ("remove", f"{NAME}-guard")]
+    # An isolation that bound no seccomp file is refused before the guard and the commit,
+    # so no guard starts, nothing is committed and the tool's container never starts.
+    log.clear()
+    seen.clear()
+    committed: list[bool] = []
+    with pytest.raises(container.SeccompError, match=r"bound no seccomp file"):
+        box.run(named, ARGV, "knight-nmap:test", replace(GUARDED, seccomp_sha256=None), name=NAME, commit=lambda: committed.append(True) or None)
+    assert seen == [] and log == [] and committed == []
+
+
+# --- PR1b boundary mutation at 498cc357: container.py:710, :718 and :728 survived ----------------------------------------
+# Each raise turns a failure on the way to Docker into a RunError naming it; with the raise deleted, a bad name, an
+# unreadable file or a copy that cannot be written reached Docker as some other error or as a copy never written. The
+# test below failed on each of the three mutants.
+
+
+def test_each_seccomp_failure_before_docker_is_a_run_error_that_names_it(monkeypatch, tmp_path):
+    root = tmp_path / "repo"
+    (root / "seccomp").mkdir(parents=True)
+    source = root / "seccomp" / "zap-active.json"
+    data = (Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()
+    source.write_bytes(data)
+    bound = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(profile, "repo_root", lambda: root)
+
+    def build(prof):
+        # The checked copy first, as Docker.run makes it before the commit, then the argv that names it.
+        return container.container_argv(prof, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test",
+                                        daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, bound))
+
+    # A name that is not a plain file name of seccomp/ (a profile built without validate) is refused as validate words it.
+    with pytest.raises(container.RunError, match=r"^seccomp '\.\./zap-active' must name a file of seccomp/ by its plain name, such as zap-active$"):
+        build(profile.Profile({**PROF.data, "seccomp": "../zap-active"}))
+    named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
+    # A file that is there and cannot be read.
+    real = Path.read_bytes
+
+    def unreadable(self):
+        if self == source:
+            raise PermissionError("denied for the test")
+        return real(self)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", unreadable)
+        why = f"profile {PROF.data['id']!r} names seccomp 'zap-active', and seccomp/zap-active.json cannot be read: denied for the test"
+        with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+            build(named)
+    # A private copy that cannot be written.
+    with monkeypatch.context() as m:
+        m.setattr(container.paths, "replace_private", lambda path, data: (_ for _ in ()).throw(OSError("no space for the test")))
+        with pytest.raises(container.RunError, match=r"^cannot keep a private copy of seccomp/zap-active\.json for Docker to read: no space for the test$"):
+            build(named)
+    # With nothing failing, the same call builds.
+    assert any(w.startswith("seccomp=") for w in dockerargv.args(build(named)))
+
+
+# --- The home seccomp folder Docker reads the copy from must be the operator's and private -------
+# paths.private_dir makes each missing level owner-only and leaves a folder that is there as it found it, so a seccomp
+# folder of the Knight home that was open to others, or owned by another user, took the copy Docker reads and the call
+# ran. Both tests below failed before the fix: _seccomp_copy raised nothing and wrote the copy into the folder.
+
+
+def _seccomp_build():
+    """A container_argv builder for the zap-active seccomp file the repository holds, with the hash it has bound, its
+    checked copy made first as Docker.run makes it before the commit."""
+    named = profile.Profile({**PROF.data, "seccomp": "zap-active"})
+    bound = hashlib.sha256((Path(__file__).resolve().parents[1] / "seccomp" / "zap-active.json").read_bytes()).hexdigest()
+
+    def build():
+        return container.container_argv(named, ARGV, f"container:{NAME}-guard", NAME, "r1", "lab-001", "scout", "knight-nmap:test",
+                                        daemon=daemons.lanes(), seccomp=container._seccomp_copy(named, bound))
+
+    return build
+
+
+def _home_seccomp_folder() -> Path:
+    folder = Path(os.environ["KNIGHT_HOME"]) / "seccomp"
+    folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700)
+    return folder
+
+
+def test_a_home_seccomp_folder_open_to_others_is_refused_and_takes_no_copy():
+    build = _seccomp_build()
+    folder = _home_seccomp_folder()
+    folder.chmod(0o755)
+    why = (f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
+           f"it has mode drwxr-xr-x and owner uid {os.geteuid()}, so nothing was run")
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        build()
+    assert list(folder.iterdir()) == []
+    # The same folder made owner-only takes the copy, and the call builds.
+    folder.chmod(0o700)
+    assert any(w.startswith("seccomp=") for w in dockerargv.args(build())) and len(list(folder.iterdir())) == 1
+
+
+def test_a_home_seccomp_folder_owned_by_another_user_is_refused_and_takes_no_copy(monkeypatch):
+    build = _seccomp_build()
+    folder = _home_seccomp_folder()
+    other = os.geteuid() + 1
+    real = os.lstat
+
+    def owned_by_other(path, *args, **kwargs):
+        found = real(path, *args, **kwargs)
+        if Path(path) == folder:
+            fields = tuple(found)
+            return os.stat_result((*fields[:4], other, *fields[5:]))
+        return found
+
+    monkeypatch.setattr(os, "lstat", owned_by_other)
+    why = (f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
+           f"it has mode drwx------ and owner uid {other}, so nothing was run")
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        build()
+    assert list(folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("link_mode", ["as_made", "owner_only"])
+def test_a_home_seccomp_folder_that_is_a_link_to_a_private_folder_is_refused_and_takes_no_copy(tmp_path, monkeypatch, link_mode):
+    # The check reads the folder without following a link, so a link to an owner-only
+    # folder of the same user, which the link's target alone would pass, is refused as a link. No test put a link there.
+    # A link Linux makes has mode 0777, which the mode test refuses too, so the owner_only case gives the link mode
+    # 0700, as chmod -h can on macOS, and only the S_ISDIR test refuses it. In a scratch worktree, os.stat in place of
+    # os.lstat failed both cases, and the S_ISDIR test removed failed the owner_only case.
+    build = _seccomp_build()
+    folder = Path(os.environ["KNIGHT_HOME"]) / "seccomp"
+    folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    folder.symlink_to(target, target_is_directory=True)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700 and target.stat().st_uid == os.geteuid()
+    if link_mode == "owner_only":
+        real = os.lstat
+
+        def owner_only_link(path, *args, **kwargs):
+            found = real(path, *args, **kwargs)
+            if Path(path) == folder:
+                fields = tuple(found)
+                return os.stat_result((stat.S_IFLNK | 0o700, *fields[1:]))
+            return found
+
+        monkeypatch.setattr(os, "lstat", owner_only_link)
+    mode = stat.filemode(os.lstat(folder).st_mode)
+    assert mode == ("lrwx------" if link_mode == "owner_only" else "lrwxrwxrwx")
+    why = (f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
+           f"it has mode {mode} and owner uid {os.geteuid()}, so nothing was run")
+    argv = None
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        argv = build()
+    assert argv is None and list(target.iterdir()) == []
+
+
+# _seccomp_copy checks the home seccomp folder by path, then
+# makes its copy there through mkstemp, and Docker reads the copy by path, so a user who can rename entries in the
+# Knight home could swap the folder between those steps. The probe below stands in for that user with this one: the
+# copy step is patched to try the swap first, a rename of the checked folder aside and of a folder of the swapper's
+# into its place. With rename rights in the home the swap lands, and the file Docker is told to read sits in the
+# swapper's folder. Without them, here a home that grants no write (the case of a 0700 home for every other user), the
+# rename fails and the copy lands in the checked folder. The seccomp folder's only parent under the home is the home,
+# so the swap needs a home another user can write, which LIMITATIONS.md names; no code changed.
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames entries whatever the home's mode, so the closed home case cannot be shown")
+@pytest.mark.parametrize("home_mode", ["renamable", "closed"])
+def test_low6_probe_a_seccomp_folder_swap_after_its_check_lands_only_for_a_user_who_can_rename_in_the_knight_home(tmp_path, monkeypatch, home_mode):
+    build = _seccomp_build()
+    folder = _home_seccomp_folder()
+    home = folder.parent
+    checked = os.lstat(folder).st_ino
+    planted = tmp_path / "swapper"
+    planted.mkdir(mode=0o700)
+    swapped = planted.stat().st_ino
+    real = container.paths.replace_private
+    tried: list[str] = []
+
+    def swap_then_copy(path, data):
+        # Between the folder check and the copy: the swapper moves the checked folder aside and its own into its place.
+        try:
+            os.rename(folder, home / "seccomp.aside")
+            os.rename(planted, folder)
+            tried.append("landed")
+        except PermissionError:
+            tried.append("refused")
+        return real(path, data)
+
+    monkeypatch.setattr(container.paths, "replace_private", swap_then_copy)
+    if home_mode == "closed":
+        home.chmod(0o500)
+    try:
+        (said,) = [w.removeprefix("seccomp=") for w in dockerargv.args(build()) if w.startswith("seccomp=")]
+    finally:
+        home.chmod(0o700)
+    copy = Path(said)
+    assert copy.parent == folder
+    if home_mode == "renamable":
+        # The swap landed: Docker's path names a file in the swapper's folder, and the checked folder took nothing.
+        assert tried == ["landed"]
+        assert os.stat(copy.parent).st_ino == swapped and list((home / "seccomp.aside").iterdir()) == []
+    else:
+        # The swap needs a write in the home, which it has not got: the copy is in the folder the check read.
+        assert tried == ["refused"]
+        assert os.stat(copy.parent).st_ino == checked and list(planted.iterdir()) == []
+    assert copy.is_file() and stat.S_IMODE(copy.stat().st_mode) == 0o600
+
+
+# LIMITATIONS.md says a user who can rename entries in a folder above the Knight home can
+# make the same swap, and the probe above renamed only inside the home. This one stands in for that user the same way,
+# one level up: in the gap after the folder check it renames the Knight home itself aside, inside its parent, and a home
+# of the swapper's, holding a seccomp folder of its own, into its place. With rename rights in the parent the swap
+# lands; with a parent that grants no write the rename fails and the copy lands in the checked folder.
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root renames entries whatever the parent's mode, so the closed parent case cannot be shown")
+@pytest.mark.parametrize("parent_mode", ["renamable", "closed"])
+def test_low6_probe_a_knight_home_swap_after_the_seccomp_check_lands_only_for_a_user_who_can_rename_in_the_folder_above_it(tmp_path, monkeypatch, parent_mode):
+    above = tmp_path / "above"
+    above.mkdir(mode=0o700)
+    home = above / "home"
+    monkeypatch.setenv("KNIGHT_HOME", str(home))
+    build = _seccomp_build()
+    folder = _home_seccomp_folder()
+    checked = os.lstat(folder).st_ino
+    planted = tmp_path / "swapper-home"
+    planted.mkdir(mode=0o700)
+    (planted / "seccomp").mkdir(mode=0o700)
+    swapped = (planted / "seccomp").stat().st_ino
+    real = container.paths.replace_private
+    tried: list[str] = []
+
+    def swap_then_copy(path, data):
+        # Between the folder check and the copy: the swapper moves the Knight home aside and its own into its place.
+        try:
+            os.rename(home, above / "home.aside")
+            os.rename(planted, home)
+            tried.append("landed")
+        except PermissionError:
+            tried.append("refused")
+        return real(path, data)
+
+    monkeypatch.setattr(container.paths, "replace_private", swap_then_copy)
+    if parent_mode == "closed":
+        above.chmod(0o500)
+    try:
+        (said,) = [w.removeprefix("seccomp=") for w in dockerargv.args(build()) if w.startswith("seccomp=")]
+    finally:
+        above.chmod(0o700)
+    copy = Path(said)
+    assert copy.parent == folder
+    if parent_mode == "renamable":
+        # The swap landed: Docker's path names a file in the swapper's seccomp folder, and the checked one took nothing.
+        assert tried == ["landed"]
+        assert os.stat(copy.parent).st_ino == swapped and list((above / "home.aside" / "seccomp").iterdir()) == []
+    else:
+        # The swap needs a write in the folder above the home, which it has not got: the copy is in the checked folder.
+        assert tried == ["refused"]
+        assert os.stat(copy.parent).st_ino == checked and list((planted / "seccomp").iterdir()) == []
+    assert copy.is_file() and stat.S_IMODE(copy.stat().st_mode) == 0o600
 def test_both_left_names_the_tool_container_and_the_guard_and_keeps_the_guard_as_its_cause():
     container_left = container.RunError("container knight-tool-1 may not have been removed: busy")
     guard_left = container.RunError("the guard knight-guard-1 may still stand")

@@ -1,0 +1,100 @@
+# Replay profile for a finding from ZAP's active scan (exploit class): resend
+# one GET or HEAD request up to three times, one second apart, to one port of
+# the target, and print what came back, so the verifier can judge it with a
+# second tool. Field reference: docs/tools/web.md.
+#
+# This profile does NOT use the per-call egress proxy, which
+# replay.request does. An active scan's finding replays as exploit class on
+# knight-net alone: the proxy pins one request per call, which an exploit-class
+# replay of a scan's many requests cannot hold, and knight-net's per-engagement
+# isolation and the gate's daemon refusals confine the call instead. The
+# gate refuses this profile on any daemon other than knight-net (gate.rego,
+# replay_active_net), so a non-proxied replay never runs on the lanes
+# daemon. replay.request stays proxied and is the default for every other
+# replay.
+#
+# Knight refuses an https origin for this profile before the call connects
+# (run.replay_request): replay.active has no trust source for an https
+# certificate, since it does not use the per-call egress proxy that gives
+# replay.request one. The https argv below, and the certificate check the tool
+# would run for it, never execute for this profile until it has a trust source;
+# an active-scan finding on https is not replay-verified until then
+# (LIMITATIONS.md).
+#
+# Built by Knight from replay/ (replay.py, standard library only, base image
+# by digest, pip, ensurepip and every shell removed). The tool dials the
+# address the gate approved ({resolved_ip}) on the one port the call names
+# directly, with no proxy. For https it sets Server Name Indication to the
+# Host header's name and checks the certificate and that name. It sends a fixed
+# header list (Host, User-Agent: knight-replay (authorized security test),
+# Accept, Connection: close), no cookie and no body, follows no redirect, and
+# refuses a path that is not in origin form before any connection. Each send is
+# cut at 20 seconds and keeps at most 1 MiB of the reply.
+#
+# The call names a finding; the harness looks it up among the candidates the
+# audit chain vouches for (findings.request) and fills the method, the path
+# and the Host header through the replay slots, which only it fills. The Host
+# header is the call's target, with :port when the port is not the scheme's.
+# The tool also takes the call's target as written ({target}) and refuses a
+# Host header that names neither it, as the gate spells it, nor the approved
+# address.
+# The call's chain entry carries replay_of: the finding, the tool and profile
+# that found it, and the SHA-256 of the request built for it.
+#
+# A call with controls 1 ends with one control send: the same request to
+# {replay.control_path}, the finding's path with the attacked parameter left
+# empty, which the harness builds (findings.request). The verifier asks for it
+# on the first call of a request whose row reads the reply's body, so a page
+# that shows the marker to every request is not taken for the attack. The
+# control's arguments are part of the call's argv, so the argument hash an
+# approval signs binds it; a call with controls 0 has the argv it had before.
+#
+# Every replay runs under seccomp/replay.json, Docker's default seccomp
+# profile less the calls one process uses to trace or read another, as ZAP's
+# active profile does, so a replay of exploit work never runs under Docker's
+# default. The file's SHA-256 is bound into exec_sha256.
+id: replay.active
+tool: replay
+lane: web
+catalog_profile: active
+class: verify
+build: replay
+binary: /opt/knight/replay.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595.002]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: replay
+inputs:
+  finding: {type: finding}
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+  # How many times this call sends the request, and which of a request's replays it is. A call with no new
+  # input sends three times as ordinal 1. A request replayed as three one-send calls gives them ordinals 1 to 3:
+  # a call above 1 waits the gap before its one send, and the ordinal makes each call's arguments its own.
+  sends: {type: int, min: 1, max: 3, default: 3}
+  ordinal: {type: int, min: 1, max: 3, default: 1}
+  # One control send after the sends, or none. It is one more request to the target.
+  controls: {type: int, min: 0, max: 1, default: 0}
+argv_by_profile:
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1"]
+# Arguments added at the end of the command line only when the named int input is above 0 (profile.validate checks
+# them as it checks the templates), so a call that asks for no control keeps its argv and argument hash.
+argv_when_set:
+  controls: [--controls, "{inputs.controls}", --control-path, "{replay.control_path}"]
+forbidden_flags: []
+capabilities: []
+# Three sends and a control of at most 20 seconds each and three one-second gaps fit well inside this.
+timeout_seconds: 120
+memory: 128m
+pids: 16
+parser: replay_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): the call's sends input, three when it is left out, plus its
+# controls input, the one control send a call may add. The floor below is used only when a call carries no sends value.
+estimate:
+  requests_at_least: {http: 3, https: 3}

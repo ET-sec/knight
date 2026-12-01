@@ -1,10 +1,11 @@
 """scripts/check_repo.py catalog rules, on a copied catalog: origin and upstream, wrapper folders, one profile file per
 catalog profile, a profile file's class and build folder agreeing with the catalog, the grandfather list, the bar a runnable
-tool in lane re must clear, and the capabilities a profile may add."""
+tool in lane re must clear, the capabilities a profile may add, and the never-auto effects a web exploit profile lists."""
 
 import argparse
 import datetime
 import importlib.util
+import json
 import re
 import shutil
 from pathlib import Path
@@ -31,6 +32,7 @@ def _checker(tmp_path, monkeypatch, dirs):
         shutil.copytree(REPO / d, tmp_path / d)
     (tmp_path / "crawler").mkdir()
     (tmp_path / "zap").mkdir()
+    (tmp_path / "zap-active").mkdir()
     (tmp_path / "osint").mkdir()
     (tmp_path / "replay").mkdir()
     (tmp_path / "naabu").mkdir()
@@ -371,12 +373,19 @@ def test_a_profile_must_name_a_catalog_tool_in_one_of_its_lanes(check):
     assert "catalog: profiles/scout/ghost.yaml is a profile for ghost, which is not in the catalog" in errors
 
 def test_a_planned_profile_needs_no_file_and_may_not_have_one(check):
-    # ZAP's active profile is classed for the gate and has no file, so knight run refuses it.
-    assert check() == []
-    assert any("zap profile active has no file profiles/web/zap.active.yaml" in e for e in check(lambda t: t["zap"].pop("planned_profiles")))
-    (check.root / "profiles" / "web" / "zap.active.yaml").write_text("class: exploit\ncatalog_profile: active\n")
+    # The test plants its own planned profile: ZAP's active profile, classed for the gate, with its file taken out of the
+    # temp tree, so knight run would refuse it. No catalog entry keeps a planned profile once its file lands.
+    def planned(t):
+        t["zap"]["planned_profiles"] = ["active"]
+
+    active = check.root / "profiles" / "web" / "zap.active.yaml"
+    active.unlink(missing_ok=True)
+    gitrepo.stage(check.root, "profiles/web")
+    assert check(planned) == []
+    assert any("zap profile active has no file profiles/web/zap.active.yaml" in e for e in check(lambda t: t["zap"].pop("planned_profiles", None)))
+    active.write_text("class: exploit\ncatalog_profile: active\n")
     gitrepo.stage(check.root, "profiles/web/zap.active.yaml")
-    assert any("zap profile active is planned but profiles/web/zap.active.yaml exists" in e for e in check())
+    assert any("zap profile active is planned but profiles/web/zap.active.yaml exists" in e for e in check(planned))
 
 
 def test_planned_profiles_name_only_known_profiles(check):
@@ -481,6 +490,54 @@ def test_a_profile_must_build_its_tool_wrapper_folder(check):
     assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors
 
 
+def test_zap_active_base_must_equal_zaps_locked_base(check):
+    # zap's second image builds from zap-active/, which the catalog names under extra_builds; wrapper stays zap/.
+    tools = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    assert tools["zap"]["wrapper"] == "zap/" and tools["zap"]["extra_builds"] == ["zap-active"]
+    root = check.root
+    shutil.copy(REPO / "zap" / "tool.lock", root / "zap" / "tool.lock")
+    real = (REPO / "zap-active" / "Dockerfile").read_text()
+    (root / "zap-active" / "Dockerfile").write_text(real)
+
+    def run():
+        errors = []
+        check.mod.check_extra_builds(errors)
+        return errors
+
+    assert run() == []
+    # The checker reads images.STAGED from its source, since the repo-checks job does not install what knight.images imports.
+    assert check.mod._staged_table() == {"zap-active": (("harden.py", "zap/harden.py"),)}
+    locked = json.loads((REPO / "zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
+    assert f"FROM {locked}\n" in real
+    # A base bumped in zap-active/Dockerfile alone, or in zap/tool.lock alone, fails: both FROM lines move together.
+    other = locked.split("@")[0] + "@sha256:" + "0" * 64
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(locked, other))
+    assert run() == [f"zap-active/Dockerfile: its base {other} is not {locked}, the base zap/tool.lock locks; zap's images move to a new base together"]
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked}\nFROM {locked}\n"))
+    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line, the base zap/tool.lock locks"]
+    (root / "zap-active" / "Dockerfile").write_text(real)
+    # The folder holds no lock of its own and no harden.py of its own: zap's lock and zap's harden.py are the ones.
+    (root / "zap-active" / "tool.lock").write_text("{}")
+    (root / "zap-active" / "harden.py").write_text("ADDONS = {}\n")
+    assert run() == [
+        "zap-active/harden.py: zap-active holds its own harden.py; the build stages zap/harden.py there, so delete it",
+        "zap-active/tool.lock: zap-active holds its own tool lock; zap's image is locked once, in zap/tool.lock, so delete it",
+    ]
+    (root / "zap-active" / "tool.lock").unlink()
+    (root / "zap-active" / "harden.py").unlink()
+    (root / "zap" / "tool.lock").unlink()
+    assert run()[0].startswith("zap-active/Dockerfile: cannot read zap/tool.lock to compare its base: ")
+    # The catalog key itself: existing folders around a third-party tool that has a wrapper, which a profile may build.
+    assert "catalog: zap extra_builds ['nowhere'] must list existing folders, each a second image Knight builds around a third_party tool's wrapper" in check(
+        lambda t: t["zap"].update(extra_builds=["nowhere"]))
+    assert "catalog: crtsh extra_builds ['zap-active'] must list existing folders, each a second image Knight builds around a third_party tool's wrapper" in check(
+        lambda t: t["crtsh"].update(extra_builds=["zap-active"]))
+    profile = root / "profiles" / "web" / "zap.baseline.yaml"
+    profile.write_text(profile.read_text().replace("build: zap\n", "build: zap-active\n"))
+    assert check() == []
+    assert "catalog: profiles/web/zap.baseline.yaml builds zap-active/, which is not zap's wrapper folder" in check(lambda t: t["zap"].pop("extra_builds"))
+
+
 def test_an_in_house_tool_builds_from_its_code_folder(check):
     def no_code(tools):
         del tools["crtsh"]["code"]
@@ -544,6 +601,10 @@ def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
     assert any("plugin id" in e for e in errors(lambda rows: rows.update({"10099": rows.pop(10037)})))
     (check.root / "tests/fixtures/replay/10036-negative.jsonl").unlink()
     assert any("10036-negative.jsonl" in e for e in errors())
+    # A row that reads the body needs its static fixture too, a page that shows the marker to every request (a later
+    # addition; this line failed before the fix).
+    (check.root / "tests/fixtures/replay/40018-static.jsonl").unlink()
+    assert any("row 40018 needs the fixture tests/fixtures/replay/40018-static.jsonl" in e for e in errors())
 
 
 def test_the_ai_rows_match_the_garak_profiles_probes_and_the_canary_oracle(tmp_path, monkeypatch):
@@ -1177,7 +1238,13 @@ def test_ffuf_has_one_profile_dir_classed_exploit():
 @pytest.mark.parametrize("name", WEB_WAVE1_IDS)
 def test_sqlmap_or_ffuf_set_to_current_fails_the_checker_for_want_of_a_profile_file(check, name):
     errors = check(lambda t: t[name].update(status="current"))
-    assert errors == [check.mod._no_profile(name, "web")]
+    expected = [check.mod._no_profile(name, "web")]
+    if name == "ffuf":
+        # ffuf's one profile, dir, is exploit class in lane web with no data_change or credential_use, so once ffuf is
+        # current WEB_EXPLOIT_UNSIGNED, a rule beside check_seccomp, also refuses it, since it would run
+        # unsigned at the autonomous level. sqlmap's every profile lists data_change, so only the missing file is read.
+        expected.append(check.mod._web_exploit_unsigned("ffuf", "dir"))
+    assert sorted(errors) == sorted(expected)
 
 
 # mcp-fuzz is current and in house, built from its code folder, and each of its profile files agrees
@@ -1377,3 +1444,65 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_two_named_profiles_
         (check.root / rel).write_text(yaml.safe_dump({"credential_delivery": "stdin", "reads_key_once": True}))
         gitrepo.stage(check.root, rel)
         assert f"catalog: {rel} {words}" in _key_errors(check), rel
+
+
+# The gate's decision D9 rule (policy/gate.rego d9_signed_only) holds exploit class web work to
+# its own signed approval only when the catalog lists data_change or credential_use for it, so a second web exploit
+# profile with no never-auto row would run unsigned at the autonomous level. The checker refuses such a profile unless
+# scripts/check_repo.py WEB_EXPLOIT_UNSIGNED names it with a reason.
+def _second_web_exploit_profile(tool_effects=None, profile_effects=None):
+    def edit(t):
+        zap = t["zap"]
+        zap["profiles"]["probe"] = "exploit"
+        zap["planned_profiles"] = ["probe"]
+        if tool_effects is not None:
+            zap["never_auto"] = tool_effects
+        if profile_effects is not None:
+            zap["profile_never_auto"]["probe"] = profile_effects
+    return edit
+
+
+@pytest.mark.parametrize("profile_effects", [None, ["persistence"], ["privilege_escalation", "persistence"]])
+def test_a_second_web_exploit_profile_with_no_data_change_or_credential_use_is_refused(check, profile_effects):
+    errors = check(_second_web_exploit_profile(profile_effects=profile_effects))
+    assert [e for e in errors if e.startswith("catalog: zap/probe is exploit class in lane web")] == errors
+    assert len(errors) == 1
+    assert errors == [check.mod._web_exploit_unsigned("zap", "probe")]
+    assert "WEB_EXPLOIT_UNSIGNED" in errors[0]
+
+
+@pytest.mark.parametrize("effect", ["data_change", "credential_use"])
+def test_a_web_exploit_profile_that_lists_data_change_or_credential_use_passes(check, effect):
+    # The gate reads the tool's never_auto and the profile's row alike (policy/gate.rego call_effects), and so does the
+    # checker.
+    assert check(_second_web_exploit_profile(profile_effects=[effect])) == []
+    assert check(_second_web_exploit_profile(tool_effects=[effect])) == []
+
+
+def test_a_web_exploit_tool_with_no_profiles_is_refused_once_it_can_run(check):
+    # The gate classes a tool with no profiles map by the tool's own class (policy/gate.rego catalog_class), so a
+    # proposed web exploit tool set to current is held to the same rule; the profile file it lacks is refused apart.
+    errors = check(lambda t: t["smugglex"].update(status="current"))
+    refused = [e for e in errors if e.startswith("catalog: smugglex is exploit class in lane web")]
+    assert len(refused) == 1
+    assert refused == [check.mod._web_exploit_unsigned("smugglex", "")]
+    assert check(lambda t: t["smugglex"].update(status="current", never_auto=["data_change"])) == [
+        check.mod._no_profile("smugglex", "web")]
+
+
+def test_a_web_exploit_profile_named_with_a_reason_passes(check, monkeypatch):
+    monkeypatch.setattr(check.mod, "WEB_EXPLOIT_UNSIGNED", {"zap/probe": "it only reads, through its own read-only policy"})
+    assert check(_second_web_exploit_profile()) == []
+
+
+@pytest.mark.parametrize("reason", ["", "   ", None, 7, ["it only reads"]])
+def test_a_named_web_exploit_profile_needs_a_reason(check, monkeypatch, reason):
+    monkeypatch.setattr(check.mod, "WEB_EXPLOIT_UNSIGNED", {"zap/probe": reason})
+    assert check(_second_web_exploit_profile()) == [
+        "catalog: WEB_EXPLOIT_UNSIGNED in scripts/check_repo.py names zap/probe with no reason; give each entry a line of"
+        " text saying why the profile may run without a signed approval of its own"]
+
+
+def test_no_web_exploit_profile_is_named_today(check):
+    # zap/active lists data_change, so the list stays empty; an entry is a reviewed change to this test.
+    assert check.mod.WEB_EXPLOIT_UNSIGNED == {}

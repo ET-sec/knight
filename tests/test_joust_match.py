@@ -553,6 +553,30 @@ def test_a_call_the_wrapper_refused_before_its_tool_started_is_not_judged(verifi
     assert joust.steps(entries) == ([], [_unjudged_row(call, start, joust.TOOL_NEVER_STARTED)])
 
 
+def test_a_call_container_argv_refused_for_no_seccomp_copy_is_not_judged():
+    # container_argv refuses a profile that names a seccomp profile when its caller passed no checked copy,
+    # after the commit (a stand-in backend that skipped _seccomp_copy; the shipped backend always passes it). run.py
+    # classes the refusal infra_fatal, which is a class only a started tool gives (AFTER_TOOL), so without a fix the
+    # Joust would read it as a tool that ran against a sensor that saw nothing. It reads it as never started instead.
+    from knight import container, daemons, failure, profile
+
+    # Drive the refusal through container_argv itself, and hold its one reason equal across the two modules.
+    named = profile.Profile({**profile.load("scout", "nmap").data, "seccomp": "zap-active"})
+    with pytest.raises(container.SeccompError) as exc:
+        container.container_argv(named, ["nmap"], "net", "n", "r1", "lab-001", "scout", image="img", daemon=daemons.lanes(), seccomp=None)
+    reason = str(exc.value)
+    assert reason == container.SECCOMP_NO_COPY == joust.SECCOMP_NO_COPY
+    # The record that refusal leaves: the commit wrote a start, then the call failed infra_fatal with that one reason.
+    start = {"seq": 0, "kind": audit.CALL_STARTED, "time": "2026-11-09T10:00:00.000000Z",
+             "data": {"call_id": "c-s", "run_id": "r1", "target": "juice-shop.lab.test"}}
+    call = {"seq": 1, "kind": "call", "time": "2026-11-09T10:00:01.000000Z",
+            "data": {"call_id": "c-s", "run_id": "r1", "target": "juice-shop.lab.test", "status": "failed",
+                     "failure_class": failure.INFRA_FATAL, "reasons": [reason], "start_entry": 0,
+                     "resolved_address": DEST, "source_address": SOURCE}}
+    assert joust._ran(call["data"]) is False
+    assert joust.steps([start, call]) == ([], [_unjudged_row(call, start, joust.TOOL_NEVER_STARTED)])
+
+
 @needs_opa
 def test_a_pull_judges_only_the_steps_inside_its_span_and_lists_the_rest_as_not_covered(verified, home, docker, clock):  # noqa: F811
     # Ingest judged every step against any file, so a rotated or partial file wrote `invisible` for a

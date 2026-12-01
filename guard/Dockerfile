@@ -9,6 +9,6 @@
 # (docs/tools/scout.md, "Built images and their pins").
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN apk add --no-cache --upgrade iptables=1.8.13-r0 \
-      libcrypto3=3.5.9-r1 libssl3=3.5.9-r1 zlib=1.4-r0
+      libcrypto3=3.5.9-r2 libssl3=3.5.9-r2 zlib=1.4-r0
 COPY guard.sh /usr/local/bin/guard.sh
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/guard.sh"]

@@ -512,25 +512,115 @@ def test_the_probe_exits_nonzero_when_every_send_failed(capsys):
     assert [x["status"] for x in out] == [0] * len(parse.AGENT_PATHS)
 
 
-def test_a_gateway_error_or_wrong_protocol_reply_counts_as_a_reply_so_the_probe_exits_0_with_no_platform(responder, capsys):
-    """Row 25 item 2 (LIMITATIONS pin): the probe counts any whole reply, a gateway error (502, 503, 429) or a
-    wrong-protocol reply (a 400 a port that speaks TLS gives an http request) among them, as a reply, so a probe that
-    reached only these exits 0, not EXIT_NO_REPLY. None of the replies is 2xx, so agent_platform_v1 names no platform and
-    the call is filed done with an empty platforms field although no service was reached. This pins the behavior the
-    Known gaps row describes, so the honest test_limitations row test can read the prose alone."""
+def test_no_service_is_exactly_the_gateway_statuses():
+    """The closed gateway set the exit decision reads, pinned whole so neither a wider nor a narrower set can drift from
+    the four statuses the LIMITATIONS row names (429, 502, 503, 504); the parametrized tests below cover a narrower set,
+    this covers a wider one too."""
+    assert probe_module().NO_SERVICE == frozenset({429, 502, 503, 504})
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_a_probe_that_reached_only_gateway_replies_exits_no_reply(responder, capsys, status):
+    """Way 1: a gateway status (NO_SERVICE: 429, 502, 503, 504) came from a proxy in front of a starting
+    origin, not the service, so it does not count as a reply. A probe whose paths all got one reached the target only
+    through a gateway, so it exits EXIT_NO_REPLY and the run loop files the call as a tool exit (the failure cap then
+    governs retries), rather than finishing clean and reading as a fingerprinted origin with no platform. The per-path
+    lines are still printed with the gateway status; on a failed call the harness seals the whole stdout as the call's
+    raw evidence and parses nothing from it, so no record and no platforms field are built."""
+    p = probe_module()
+    gateway = reply(f"{status} Gateway", [("Content-Type", "text/html")], b"from the gateway")
+    t = responder({path: gateway for path in parse.AGENT_PATHS})
+    assert p.main(probe_argv(t.port)) == p.EXIT_NO_REPLY
+    t.close()
+    raw = capsys.readouterr().out
+    out = by_path(raw)
+    assert all(out[path]["status"] == status for path in parse.AGENT_PATHS)
+    assert [r["platform"] for r in parse.agent_platform_v1(raw.encode())] == []
+
+
+def test_gateway_replies_mixed_with_failed_sends_exit_no_reply(responder, capsys):
+    """A mix of gateway statuses and sends that got no whole reply at all is still no path the service could have sent,
+    so the probe exits EXIT_NO_REPLY. The even paths answer 502 and the odd paths send bytes that are not an HTTP reply
+    at all, which read as status 0."""
     p = probe_module()
     gateway = reply("502 Bad Gateway", [("Content-Type", "text/html")], b"bad gateway")
+    replies = {path: (gateway if i % 2 == 0 else b"not an http reply\r\n") for i, path in enumerate(parse.AGENT_PATHS)}
+    t = responder(replies)
+    assert p.main(probe_argv(t.port)) == p.EXIT_NO_REPLY
+    t.close()
+    out = by_path(capsys.readouterr().out)
+    # The even paths gave the gateway 502 and the odd paths gave bytes that are not an HTTP reply, read as status 0;
+    # neither counts, so the probe exits EXIT_NO_REPLY.
+    assert all(out[path]["status"] == (502 if i % 2 == 0 else 0) for i, path in enumerate(parse.AGENT_PATHS))
+
+
+def test_an_ordinary_reply_among_gateway_replies_exits_0_with_no_platform(responder, capsys):
+    """A single ordinary reply the service could have sent (here a 404) among gateway replies is a reply, so the probe
+    exits 0. None is 2xx with a deciding marker, so agent_platform_v1 names no platform: the empty platforms field
+    residual (2) of the LIMITATIONS row describes, where one path answered while the deciding paths did not."""
+    p = probe_module()
+    gateway = reply("503 Service Unavailable", [], b"down")
     replies = {path: gateway for path in parse.AGENT_PATHS}
-    # One path answers like a TLS port asked in plain http: a 400, which is a whole reply and not the service either.
-    replies[parse.AGENT_PATHS[0]] = reply("400 Bad Request", [("Content-Type", "text/html")], b"bad request")
+    replies[parse.AGENT_PATHS[0]] = reply("404 Not Found", [], b"nope")
     t = responder(replies)
     assert p.main(probe_argv(t.port)) == 0
     t.close()
     raw = capsys.readouterr().out
-    out = {parse.AGENT_PATHS[x["index"]]: x for x in lines(raw)}
+    out = by_path(raw)
+    assert out[parse.AGENT_PATHS[0]]["status"] == 404 and all(out[path]["status"] == 503 for path in parse.AGENT_PATHS[1:])
+    assert [r["platform"] for r in parse.agent_platform_v1(raw.encode())] == []
+
+
+def test_a_wrong_protocol_400_among_gateway_replies_exits_0_with_no_platform(responder, capsys):
+    """Residual (1): a genuine 400, the kind a port that speaks TLS gives a plain http send, is a reply the probe cannot
+    tell from a service that answers 400, so it counts and the probe exits 0 although no service was reached on the
+    deciding paths. agent_platform_v1 names no platform (no 2xx deciding path), so the call is still filed done with an
+    empty platforms field: the honest residual Way 1 leaves, which the LIMITATIONS row names."""
+    p = probe_module()
+    gateway = reply("502 Bad Gateway", [], b"bad gateway")
+    replies = {path: gateway for path in parse.AGENT_PATHS}
+    replies[parse.AGENT_PATHS[0]] = reply("400 Bad Request", [], b"bad request")
+    t = responder(replies)
+    assert p.main(probe_argv(t.port)) == 0
+    t.close()
+    raw = capsys.readouterr().out
+    out = by_path(raw)
     assert out[parse.AGENT_PATHS[0]]["status"] == 400
     assert all(out[path]["status"] == 502 for path in parse.AGENT_PATHS[1:])
-    # Every reply was non-2xx, so no platform is named: the empty platforms field the row describes.
+    assert [r["platform"] for r in parse.agent_platform_v1(raw.encode())] == []
+
+
+def test_a_fingerprint_among_gateway_replies_exits_0_and_names_the_platform(responder, capsys):
+    """A deciding 2xx reply with its marker among gateway replies both counts (exit 0) and names its platform: here `/`
+    answers 200 'Ollama is running', the ollama platform's deciding path, while every other path answers 502. A gateway
+    in front of some paths never hides a platform a deciding path did answer."""
+    p = probe_module()
+    gateway = reply("502 Bad Gateway", [], b"bad gateway")
+    replies = {path: gateway for path in parse.AGENT_PATHS}
+    replies["/"] = reply("200 OK", [("Content-Type", "text/plain")], b"Ollama is running")
+    t = responder(replies)
+    assert p.main(probe_argv(t.port)) == 0
+    t.close()
+    raw = capsys.readouterr().out
+    out = by_path(raw)
+    assert out["/"]["status"] == 200 and all(out[path]["status"] == 502 for path in parse.AGENT_PATHS if path != "/")
+    assert [r["platform"] for r in parse.agent_platform_v1(raw.encode())] == ["ollama"]
+
+
+@pytest.mark.parametrize("status", [428, 500, 501, 505])
+def test_a_status_just_outside_the_no_service_set_counts_as_a_reply(responder, capsys, status):
+    """A status next to NO_SERVICE but not in it (428, 500, 501, 505) is counted as a reply: the exit decision counts
+    any status that is not 0 and not one of the four, whoever sent it, so a probe that got only them exits 0, not
+    EXIT_NO_REPLY. None is 2xx with a marker, so no platform is named, but the origin is read as reached, which is why
+    the set stays narrow."""
+    p = probe_module()
+    answer = reply(f"{status} Status", [], b"body")
+    t = responder({path: answer for path in parse.AGENT_PATHS})
+    assert p.main(probe_argv(t.port)) == 0
+    t.close()
+    raw = capsys.readouterr().out
+    out = by_path(raw)
+    assert all(out[path]["status"] == status for path in parse.AGENT_PATHS)
     assert [r["platform"] for r in parse.agent_platform_v1(raw.encode())] == []
 
 

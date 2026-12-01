@@ -989,9 +989,9 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/4", "knight.report/5"), renderer="knight.report/5")
-    assert lint(path, signed) == ["the report was rendered by 'knight.report/5', which this version of Knight does not render "
-                                  "(knight.report/1, knight.report/2, knight.report/3, knight.report/4)"]
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/5", "knight.report/99"), renderer="knight.report/99")
+    assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
+                                  "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)

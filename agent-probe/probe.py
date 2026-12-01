@@ -44,9 +44,14 @@ header, no error text and no URL is printed. A send that got no whole reply
 (no connection, a deadline, a header block past its cap, a reply that is not
 HTTP, a close before the final reply) is status 0, content_type other and challenge none, with the hash and
 length of the body bytes that arrived. A path the total deadline left unsent
-is printed the same way. When no listed path got a whole reply, the probe
-exits EXIT_NO_REPLY (3), so an origin it reached nothing at fails as the tool's
-exit rather than ending as a finished, fingerprinted origin with no platform.
+is printed the same way. A path counts as a reply only when its status is one
+the service itself could have sent: not 0, and not a gateway status from
+NO_SERVICE (429, 502, 503, 504), which a proxy in front of a starting origin
+gives. When no listed path counts, the probe exits EXIT_NO_REPLY (3), so an
+origin it reached nothing at, or reached only through a gateway, fails as the
+tool's exit rather than ending as a finished, fingerprinted origin with no
+platform. The per-path line is still printed with the status the path gave,
+the gateway status among them.
 
 Standard library only, so nothing is installed in the image. It reads no file
 and no variable of the process it runs in.
@@ -74,10 +79,17 @@ MAX_CHUNK_LINE = 1024  # bytes of one chunk size line of a chunked body
 DEADLINE_SECONDS = 10  # one request, however slowly the target answers
 TOTAL_SECONDS = 90  # the whole list; the profile gives the container 120
 SOCKET_SECONDS = 5  # one socket operation
-# The exit code when every send failed (no path got a whole reply): the probe reached nothing, so the run loop files
-# the call as a tool exit (the cap of two then governs retries) rather than as a clean, finished probe that
-# fingerprinted the origin. It is outside argparse's own exit 2 and Docker's 125 to 127.
+# The exit code when no path got a reply the service itself could have sent (every send failed, or every reply was a
+# NO_SERVICE status): the probe reached nothing or reached only a gateway, so the run loop files the call as a tool exit
+# (the cap of two then governs retries) rather than as a clean, finished probe that fingerprinted the origin. It is
+# outside argparse's own exit 2 and Docker's 125 to 127.
 EXIT_NO_REPLY = 3
+# Statuses that did not come from the service itself but from a gateway in front of it: a rate limit (429) or a bad
+# gateway, a service unavailable or a gateway timeout (502, 503, 504) while the origin starts. A path that got only
+# one of these is not a reply the exit decision counts, so a probe that reached a target only through a gateway exits
+# EXIT_NO_REPLY and the failure cap governs retries, rather than finishing clean and reading as "nothing there". A
+# genuine 400 (a plain send to a TLS port) and any other status still count: see LIMITATIONS.
+NO_SERVICE = frozenset({429, 502, 503, 504})
 MAX_PATHS = 24  # parse.AGENT_PATHS_MAX
 MAX_PATH = 1024
 MAX_MARKERS = 16  # markers of one path
@@ -503,11 +515,14 @@ def main(argv: list[str]) -> int:
         # A path the total deadline leaves unsent is still printed, as a send that got nothing.
         status, out = failed(index, Body()) if now >= end else fetch(a, index, group, min(now + DEADLINE_SECONDS, end), context)
         print(out, flush=True)
-        if status != 0:
+        # A gateway status (NO_SERVICE) came from a proxy, not the origin, so it is no more a reply than a failed send:
+        # the per-path line is still printed above, but it does not count toward whether the probe reached a service.
+        if status != 0 and status not in NO_SERVICE:
             replies += 1
-    # When every send failed (no path got a whole reply), the probe reached nothing: exit non-zero so the call fails as
-    # a tool exit and the failure cap governs retries, rather than finishing clean and reading as a fingerprinted origin
-    # whose hypothesis was refuted. A run with no paths at all (none is sent today) is not a reached-nothing case.
+    # When no path got a whole reply the service itself could have sent (every send failed, or every reply was a gateway
+    # status), the probe reached nothing: exit non-zero so the call fails as a tool exit and the failure cap governs
+    # retries, rather than finishing clean and reading as a fingerprinted origin whose hypothesis was refuted. A run with
+    # no paths at all (none is sent today) is not a reached-nothing case.
     return EXIT_NO_REPLY if a.groups and replies == 0 else 0
 
 

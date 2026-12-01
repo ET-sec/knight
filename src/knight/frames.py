@@ -172,11 +172,17 @@ class FrameError(Exception):
 
     `reason` is one code from REASONS when this module raises it. A caller may add reason codes of its
     own: run.py adds `status`.
+
+    `exit_status` is the tool's own exit the refusal measured, set on an `empty` refusal of an empty member frame that
+    carries a non-zero exit (a tool that ran, wrote nothing to stdout and exited non-zero), whether the member may be
+    empty or not; None on an exit of 0 and on every other refusal. It lets a caller read that exit as a typed number
+    instead of from the message text (run.py `_framed_started`).
     """
 
-    def __init__(self, reason: str, message: str) -> None:
+    def __init__(self, reason: str, message: str, exit_status: int | None = None) -> None:
         super().__init__(f"{reason}: {message}")
         self.reason = reason
+        self.exit_status = exit_status
 
 
 @dataclass(frozen=True)
@@ -357,11 +363,21 @@ def _read_empty(stream: Readable, name: str, may_be_empty: Set[str], exits: dict
     (status,) = _I32.unpack(raw[8:12])
     (stderr,) = _U64.unpack(raw[12:])
     if name not in may_be_empty:
-        raise FrameError("empty", f"member {name!r} may not be empty")
+        # A member marked may-not-be-empty is refused here, before the stdout and exit checks below. The wrapper still
+        # measured the tool's exit, and a non-zero one with no stdout byte is the tool's own whether or not the member may
+        # be empty, so it is carried as a typed number here too: that lets a caller count a tool that
+        # ran and exited 125 to 127 with no stdout on such a member (nmap's scan.xml), instead of reading the daemon
+        # giving up into it. The stdout == 0 guard keeps this the same as the marked path, where the stdout refusal below
+        # carries None; the honest wrapper writes an empty member frame only with stdout 0. The reason and words do not
+        # change, and nothing about an exit 0 changes (exit_status stays None).
+        raise FrameError("empty", f"member {name!r} may not be empty", exit_status=status if status != 0 and stdout == 0 else None)
     if stdout != 0:
         raise FrameError("empty", f"member {name!r} is empty but {stdout} bytes were read from the tool's stdout")
     if status != 0:
-        raise FrameError("empty", f"member {name!r} is empty but the tool exited {status}")
+        # The tool ran, wrote nothing to stdout and exited non-zero: the wrapper measured that exit here (normally the
+        # wrapper's own exit too). Carried as a typed number so a caller can tell a tool's own docker-exit from the
+        # wrapper giving up without reading this message (run.py `_framed_started`).
+        raise FrameError("empty", f"member {name!r} is empty but the tool exited {status}", exit_status=status)
     exits[name] = status
     return Member(name, b"", hashlib.sha256(b"").hexdigest(), "spoke" if stderr else "clean")
 

@@ -175,7 +175,7 @@ Exploit and capture class calls need an approval. A per-call approval travels wi
 
 It covers that lane, tool, profile and target until its `expires`, at most the window's end, while what the call runs still hashes to `exec_sha256`. The gate reads the time from its own clock, as it does for the window; once an entry's `expires` has passed, the entry covers nothing, and a call it covered needs a signature like any other. Editing the profile, its catalog entry, an image, the limits or anything else the hash covers ends the approval: the call then needs a signature until the entry names the new hash and the scope is signed again. A profile with one egress port hashes its port, so `knight tools list` names the default port its hash was taken with, and a call on another port has another hash. The call must still pass every other check, including exclusions, decoys and the kill switch.
 
-`knight tools list` prints an `exec_sha256` line for each runnable profile of a tool that is off the catalog's grandfather list and outside the osint lane, and `knight tools list --json` gives the same hashes under each tool's `exec_sha256` key. A profile that cannot hash without inputs, such as `web/replay/request`, which needs a finding, gets no hash and a line saying why. The exploit class profiles with a file today are `mcp/mcp-call/call` and `mcp/mcp-call/call_token`, and no capture class profile has one. The example below names ZAP's `active` profile, which has no file yet, so its hash is a placeholder.
+`knight tools list` prints an `exec_sha256` line for each runnable profile of a tool that is off the catalog's grandfather list and outside the osint lane, and `knight tools list --json` gives the same hashes under each tool's `exec_sha256` key. A profile that cannot hash without inputs, such as `web/replay/request`, which needs a finding, gets no hash and a line saying why. The exploit class profiles with a file today are `mcp/mcp-call/call`, `mcp/mcp-call/call_token` and `web/zap/active`, and no capture class profile has one. `web/zap/active` is signed-only (see "Autonomy and never-auto effects" below), so no standing approval covers it. The example below names nuclei's `kev-verify` profile instead, exploit class work with no never-auto effect, which has no profile file yet, so its hash is a placeholder until `knight tools list` prints one.
 
 A scope with a standing approval that names no `exec_sha256`, written before entries carried one, fails the schema check, and the gate refuses every call under it: add the hash to each entry and sign the scope again. A standing approval with no `expires`, written before entries carried one, fails the schema check too. The gate refuses every call under a scope with an entry whose `expires` is missing, cannot be read or is later than `window.end`, with the reason "every standing approval needs an expires no later than the engagement window's end": fix each entry and sign the scope again.
 
@@ -184,9 +184,8 @@ A standing approval counts only when `autonomy.level` is `standing` or `autonomo
 ```yaml
 autonomy:
   level: standing
-  allow_never_auto: [data_change]   # ZAP active changes data on the target
 standing_approvals:
-  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test, exec_sha256: <placeholder: ZAP active has no profile file yet, so knight tools list prints no hash for it>, expires: "2027-12-31T23:59:59Z"}
+  - {lane: infra, tool: nuclei, profile: kev-verify, target: juice-shop.lab.test, exec_sha256: <a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>, expires: "2027-12-31T23:59:59Z"}
 ```
 
 ### Autonomy and never-auto effects
@@ -201,6 +200,8 @@ The operator decides how far Knight runs on its own, and writes it into the sign
 
 Recon, scanning, analysis and verification run on their own at every level, unless the catalog tags the call with a never-auto effect.
 
+Some calls are signed-only: exploit class web work with the never-auto effect `data_change` or `credential_use`, such as ZAP's `active` profile, and every replay of exploit class work, such as a replay of a ZAP `active` finding. Only their own signed approval runs them: for the exact call (`knight approve --call`), or, for work a plan chose, from a signed plan batch (`knight approve --plan`), which the harness expands into one approval per call; no plan holds a replay. No standing approval, autonomy level or `allow_never_auto` entry covers them (`signed_only` in [policy/gate.rego](../policy/gate.rego)).
+
 Some effects ask at every level unless the scope allows them by name. The catalog tags tools and profiles with them, and the gate adds `off_plan` itself:
 
 | Effect | Means | Example |
@@ -208,7 +209,7 @@ Some effects ask at every level unless the scope allows them by name. The catalo
 | `privilege_escalation` | Gains higher rights on the target | Atomic tests for root or SYSTEM |
 | `credential_use` | Signs in with, or replays, credentials | nuclei `default-logins`, jwt_tool `live` |
 | `persistence` | Leaves something behind that survives a restart | Scheduled tasks, new accounts |
-| `data_change` | Changes or deletes data on the target | ZAP `active` submits forms |
+| `data_change` | Changes or deletes data on the target | ZAP `active` sends attack values in the query string of GET requests, which a target may act on; it never submits a form with POST |
 | `off_plan` | Exploit or capture work no recorded plan chose | A hand-written call |
 
 A call with one of these needs a signed approval (`knight approve --call`, or a batch from `knight approve --plan`), even at `autonomous`, unless the scope lists the effect under `allow_never_auto`:
@@ -221,7 +222,7 @@ autonomy:
 
 An `osint` lookup cannot be signed yet, because no approval binds a subject, so for a lookup whose source carries one of these effects `allow_never_auto` is the only way through ("OSINT subjects and sources" below).
 
-Each effect must be named exactly. There is no wildcard and no `all`; an unknown name refuses the scope. Naming all five makes the run fully autonomous. Listing `off_plan` also lets hand-written exploit calls run unsigned. That is the operator's call to sign.
+Each effect must be named exactly. There is no wildcard and no `all`; an unknown name refuses the scope. Naming all five makes the run fully autonomous, except for signed-only calls, which still need their own signed approval. Listing `off_plan` also lets hand-written exploit calls run unsigned. That is the operator's call to sign.
 
 No level treats an unanswered request as a yes. A request nobody signs never runs, and a signed approval still expires (10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most). Every allowed call records what let it through (`signed` for its own approval, `batch` for a plan batch, `standing`, `autonomous`, or `none` for free class work), and `knight audit attempts` shows it. Use that to list everything that ran without its own signature.
 

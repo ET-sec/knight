@@ -77,7 +77,7 @@ def request_of(finding):
     return {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
 
 
-def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha256=None, **replay_of):
+def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha256=None, call_profile=None, **replay_of):
     """A replay call of the finding's request whose three replies are a fixture's, as the run loop records it; its chain entry.
 
     `inputs` changes the call's typed inputs and `reply_sha256` the request hash the replies carry, for the cases a
@@ -85,12 +85,21 @@ def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha2
     """
     loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
     said = reply_sha256 or sha256
-    out = b"".join(json.dumps({**json.loads(line), "request_sha256": said}).encode() + b"\n" for line in (REPLIES / fixture).read_text().splitlines())
+    # A fixture's control line (a row that reads the body) carries the hash of the request with the attacked parameter empty.
+    lines = [json.loads(line) for line in (REPLIES / fixture).read_text().splitlines()]
+    control = web.control_for(finding)
+    controlled = control is not None and any(d.get("control") for d in lines)
+    control_sha256 = findings.request_bytes(loc["method"], control, findings.host_header(loc["host"], loc["scheme"], loc["port"]))[1] if controlled else None
+    out = b"".join(json.dumps({**d, "request_sha256": control_sha256 if d.get("control") and controlled else said}).encode() + b"\n" for d in lines)
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, out)
-    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **replay_of}
-    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
-            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], **(inputs or {})}, "resolved_address": APPROVED, "replay_of": named}
+    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **({"control_sha256": control_sha256} if controlled else {}), **replay_of}
+    # The verifier runs an active-scan finding's replay through the non-proxied replay.active; call_profile
+    # overrides it so a test can forge the mismatch _judged_again refuses.
+    profile = call_profile or ("active" if (named["tool"], named["profile"]) == findings.REPLAY_ACTIVE_SOURCE else "request")
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": profile, "target": SCAN["target"],
+            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], **({"controls": 1} if controlled else {}), **(inputs or {})},
+            "resolved_address": APPROVED, "replay_of": named}
     responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)] if status == "done" else None
     run.write_record(run.Result(status, call, evidence_sha256=ev, responses=responses), {})
     return last_call()
@@ -144,6 +153,31 @@ def test_a_replay_verdict_moves_a_candidate_to_verified_and_fills_reproduce(home
     assert {g["status"] for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"]} == {"candidate"}
     assert cli.main(["findings", ENGAGEMENT]) == 0
     assert f"replay entry {rep['seq']}" in capsys.readouterr().out
+
+
+def test_a_verdict_for_an_active_finding_citing_a_request_profile_replay_is_refused(home):
+    #  The active scan's finding is verified by the non-proxied replay.active. A verdict
+    # whose cited entry is a web/replay/request call whose replay_of still names zap/active passes the replay-of check,
+    # so before this fix its reproduce block claimed an active replay the chain never ran. _judged_again now refuses a
+    # cited entry whose profile is not the one the finding's source is verified by.
+    scan_by("active", "za", json.dumps(SQL_REPORT).encode())
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["found_by"]["profile"] == "active" and web.replayable(f) is None
+    rep = replay(f, "40018-positive.jsonl", profile="active", call_profile="request")
+    verdict("finding_replayed", f, rep)
+    with pytest.raises(findings.FindingError, match="replay/request call, not the replay/active replay"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_verdict_for_a_baseline_finding_citing_an_active_profile_replay_is_refused(home):
+    # The other direction. A baseline finding is verified by the proxied replay.request; a verdict
+    # whose cited entry is a web/replay/active call is refused the same way.
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl", call_profile="active")
+    verdict("finding_replayed", f, rep)
+    with pytest.raises(findings.FindingError, match="replay/active call, not the replay/request replay"):
+        findings.collect(ENGAGEMENT)
 
 
 def unvouched(case, f):
@@ -275,6 +309,108 @@ def test_a_verdict_on_a_replay_a_later_scan_overtook_moves_nothing(home, kind):
     got = by_id(f["id"])
     assert got["status"] == "candidate" and len(got["sources"]) == 2 and got["verification"] is None
     assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [rep["seq"], v["seq"]]
+
+
+# A ZAP report on Juice Shop with one SQL injection alert, which only the active scan's section of the table judges.
+SQL_REPORT = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": [
+    {"pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+     "instances": [{"uri": "http://juice-shop.lab.test:3000/rest/products/search?q=%27%28", "method": "GET", "param": "q", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"}]}]}]}
+
+
+def scan_by(profile, run_id, raw=None):
+    """A finished ZAP call of `profile` reporting `raw`, Juice Shop's baseline report by default, as the run loop records it.
+
+    The active scan's wrapper leaves the passive alerts out of its report; the reader does not lean on that, so an
+    active scan's record here holds the baseline's alerts.
+    """
+    raw = ZAP_JUICE_SHOP.read_bytes() if raw is None else raw
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    inputs = {**SCAN["inputs"], **({"scan_minutes": 1, "policy": "lab-1"} if profile == "active" else {})}
+    call = {**SCAN, "run_id": run_id, "profile": profile, "inputs": inputs, "resolved_address": APPROVED}
+    run.write_record(run.Result("done", call, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    return last_call()
+
+
+@pytest.mark.parametrize("order", [("active", "baseline"), ("baseline", "active")])
+def test_a_finding_both_scans_report_verifies_whichever_reported_it_first(home, order):
+    # Only the baseline's section of the table has rows for the passive rules, so a finding both
+    # scans report is the baseline's work, and verifies, whichever of them reported it first.
+    for n, profile in enumerate(order):
+        scan_by(profile, f"z{n}")
+    f = csp_at_root()
+    assert [s["run_id"] for s in f["sources"]] == ["z0", "z1"]
+    assert (f["found_by"]["tool"], f["found_by"]["profile"]) == ("zap", "baseline")
+    assert web.replayable(f) is None
+    verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+
+
+@pytest.mark.parametrize("order", [("active", "baseline"), ("baseline", "active")])
+def test_a_finding_only_the_active_section_judges_stays_the_active_scans_in_either_order(home, order):
+    # The move goes only to the work whose section has the finding's row, so a rule the active section alone judges keeps
+    # its finding the active scan's, and its replay exploit class work, whichever scan reported it first.
+    for n, profile in enumerate(order):
+        scan_by(profile, f"z{n}", json.dumps(SQL_REPORT).encode())
+    (f,) = findings.collect(ENGAGEMENT)
+    assert len(f["sources"]) == 2
+    assert (f["found_by"]["tool"], f["found_by"]["profile"]) == ("zap", "active") and web.replayable(f) is None
+
+
+def xcto_report(title, risk, confidence, attack, evidence):
+    """A ZAP report on Juice Shop with one X-Content-Type-Options alert at /, which only the baseline's section of the table judges."""
+    return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": [
+        {"pluginid": "10021", "alertRef": "10021", "alert": title, "riskcode": risk, "confidence": confidence, "cweid": "693", "wascid": "15",
+         "instances": [{"uri": "http://juice-shop.lab.test:3000/", "method": "GET", "param": "", "attack": attack, "evidence": evidence}]}]}]}).encode()
+
+
+@pytest.mark.parametrize("order", [("active", "baseline"), ("baseline", "active")])
+def test_low5_probe_a_finding_carries_the_alert_fields_of_the_source_found_by_names(home, order):
+    # When the baseline takes a finding from the active scan, its title, severity,
+    # evidence and attack are the baseline alert's, so the baseline row's only_without_evidence reads the baseline's
+    # evidence and the order the scans ran in does not decide whether the finding can be replayed.
+    reports = {"active": xcto_report("X-Content-Type-Options Header Missing (active)", "2", "3", "x", "text/plain"),
+               "baseline": xcto_report("X-Content-Type-Options Header Missing", "1", "2", "", "")}
+    for n, profile in enumerate(order):
+        scan_by(profile, f"z{n}", reports[profile])
+    (f,) = findings.collect(ENGAGEMENT)
+    assert len(f["sources"]) == 2
+    assert (f["found_by"]["tool"], f["found_by"]["profile"]) == ("zap", "baseline")
+    assert f["title"] == "X-Content-Type-Options Header Missing"
+    assert f["severity"] == {"scale": "zap", "risk": "low", "confidence": "medium"}
+    assert f["evidence_excerpt"] is None and f["attack"] is None
+    assert web.replayable(f) is None
+
+
+def test_a_verdict_on_the_active_scans_finding_moves_nothing_once_the_baseline_reports_it(home):
+    # Reported by the active scan alone, a passive rule's finding has no row: a replay of it is judged inconclusive.
+    scan_by("active", "z0")
+    f = csp_at_root()
+    assert f["found_by"]["profile"] == "active"
+    assert web.replayable(f) == "ZAP rule 10038 has no row in catalog/verification.yaml version 1, so no replay can judge it"
+    old = replay(f, "10038-positive.jsonl", profile="active")
+    v = verdict("finding_replay_inconclusive", f, old)
+    # Once the baseline reports it, that verdict speaks for the finding as it stood before and moves nothing, the listing
+    # still reads, and a replay of the baseline's report verifies it.
+    scan_by("baseline", "z1")
+    f = csp_at_root()
+    assert f["found_by"]["profile"] == "baseline" and f["status"] == "candidate"
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [old["seq"], v["seq"]]
+    verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", run_id="v2"))
+    assert by_id(f["id"])["status"] == "verified"
+
+
+def test_a_replay_of_the_active_scans_report_after_the_baseline_took_its_place_stops_the_listing(home):
+    scan_by("active", "z0")
+    scan_by("baseline", "z1")
+    f = csp_at_root()
+    # Judged as the active scan's finding, which has no row, this verdict holds only if the finding were still the active scan's.
+    verdict("finding_replay_inconclusive", {**f, "found_by": {**f["found_by"], "profile": "active"}}, replay(f, "10038-positive.jsonl", profile="active"))
+    with pytest.raises(findings.FindingError, match="a replay of another request"):
+        findings.collect(ENGAGEMENT)
 
 
 def test_a_verdict_the_judge_does_not_repeat_stops_the_listing(home):
@@ -489,17 +625,17 @@ def test_verifier_entries_are_facts(home):
 
 
 def test_request_resends_only_zap_baseline_work_and_takes_the_host_from_the_call(home):
-    # Work above scan class is not resent in M3: a finding whose first source is another ZAP profile is refused by name.
+    # Only ZAP's baseline and active scan are resent: a finding whose first source is another ZAP profile is refused by name.
     raw = ZAP_JUICE_SHOP.read_bytes()
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
-    other = {**SCAN, "profile": "active", "resolved_address": APPROVED}
+    other = {**SCAN, "profile": "full", "resolved_address": APPROVED}
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("done", other, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
     f = csp_at_root()
-    assert f["found_by"]["profile"] == "active"
+    assert f["found_by"]["profile"] == "full"
     with pytest.raises(findings.FindingError) as got:
         findings.request(ENGAGEMENT, f["id"], SCAN["target"], APPROVED, "http", 3000)
-    assert str(got.value) == f"finding {f['id']} was found by zap/active; only a finding from ZAP's baseline is replayed"
+    assert str(got.value) == f"finding {f['id']} was found by zap/full; only a finding from ZAP's baseline or active scan is replayed"
 
 
 def test_request_for_a_finding_on_the_approved_address_sends_that_address_as_host(home):
@@ -1673,7 +1809,7 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
 
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
-LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_call", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
+LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_call", "replay_calls", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
               "section10", "replay_seqs", "verify")
 
 
@@ -1839,7 +1975,11 @@ def stand_in(monkeypatch, **parts):
     """Install a second row, lane "zz", a copy of the web row with `parts` changed, and let the schema's lane enum name
     it, so a finding of lane zz can be listed. Its record field is zz_alerts unless `parts` names one, since two rows
     never read one field. No real lane is ever named zz."""
-    row = dataclasses.replace(findings.LANES["web"], name="zz", **{"field": "zz_alerts", **parts})
+    parts = {"field": "zz_alerts", **parts}
+    # A stand-in that names its own replay_call matches that one call alone, unless it also names replay_calls.
+    if "replay_call" in parts and "replay_calls" not in parts:
+        parts["replay_calls"] = (parts["replay_call"],)
+    row = dataclasses.replace(findings.LANES["web"], name="zz", **parts)
     monkeypatch.setitem(findings.LANES, "zz", row)
     widened = findings.finding_schema()
     widened["properties"]["lane"]["enum"] = [*widened["properties"]["lane"]["enum"], "zz"]
@@ -1920,9 +2060,9 @@ def test_a_web_verdict_citing_another_rows_replay_entry_is_refused(home, monkeyp
 def test_each_rows_verdict_reader_sees_the_replay_entries_of_its_own_row_alone(home, monkeypatch):
     seen = []
 
-    def zz_judged(reader, f, entry, replays, by_seq):
+    def zz_judged(reader, f, entry, replays, by_seq, moved):
         seen.append((f["lane"], sorted(replays)))
-        return findings._judged_again(reader, f, entry, replays, by_seq)
+        return findings._judged_again(reader, f, entry, replays, by_seq, moved)
 
     stand_in(monkeypatch, replay_call=("zz", "replay", "request"), judged_again=zz_judged)
     zz_scan()

@@ -696,6 +696,138 @@ def test_files_left_beside_a_sealed_store_are_refused_and_kept(chain) -> None:
     assert key_files() == before
 
 
+# --- A knight-net call is refused while its audit chain holds no entries but sealed state is on disk -----------
+# audit.entries reads an absent chain, and a present one of zero bytes, as empty, so without this check a knight-net
+# call of an engagement whose chain was removed, lost or cut short would run though the chain that names its state is
+# gone. keystore.missing_chain_refusal decides it (read only); run.net_missing_chain_refusal wraps it and the caller
+# returns the refusal unrecorded. The fail-open these close is shown failing-first end to end in
+# test_run.py (test_a_knight_net_call_whose_chain_is_gone_...); the cases below pin the pieces.
+
+
+def _home_state() -> dict[str, str]:
+    root = Path(os.environ["KNIGHT_HOME"])
+    state: dict[str, str] = {}
+    for p in root.rglob("*"):
+        rel = p.relative_to(root).as_posix()
+        if p.is_symlink():
+            state[rel] = "L:" + os.readlink(p)
+        elif p.is_file():
+            state[rel] = "F:" + hashlib.sha256(p.read_bytes()).hexdigest()
+        else:
+            state[rel] = "D"
+    return state
+
+
+@pytest.mark.parametrize("chain", ["removed", "emptied"])
+def test_missing_chain_refusal_refuses_a_gone_chain_beside_sealed_state_and_writes_nothing_of_its_own(chain) -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    queuestore.SqliteQueue(queuestore.queue_path(), writer=True).close()  # a write-ahead-logging queue _stored reads; its sidecars are allowed
+    if chain == "emptied":
+        audit.chain_path(ENGAGEMENT).write_bytes(b"")
+    else:
+        audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    before = _home_state()
+    why = keystore.missing_chain_refusal(ENGAGEMENT, audit.entries(ENGAGEMENT))
+    assert why is not None and "no call runs on knight-net" in why and "the store holds" in why
+    assert ("has no audit chain" if chain == "removed" else "has an audit chain of zero bytes") in why
+    after = _home_state()
+    changed = {p for p in set(before) | set(after) if before.get(p) != after.get(p)}
+    assert all(p.endswith(("-wal", "-shm")) for p in changed), changed  # writes nothing of its own; only SQLite sidecars
+
+
+def test_missing_chain_refusal_refuses_key_files_with_a_gone_chain_and_nothing_else_sealed() -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    why = keystore.missing_chain_refusal(ENGAGEMENT, [])
+    assert why is not None and "root.wrapped" in why and "writer.json" in why and "are there" in why
+    assert "the store holds" not in why  # nothing sealed beyond the key files; the text must not claim a store
+
+
+def test_missing_chain_refusal_refuses_a_sealed_store_with_no_key_files_and_a_gone_chain() -> None:
+    # The store-only hole: the chain and the key files are both gone (lost, or set aside under dated names _left skips),
+    # but evidence sealed under the engagement's key remains. _left is empty, so the refusal names the store, not keys.
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    shutil.rmtree(records.keys_dir(ENGAGEMENT))
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    why = keystore.missing_chain_refusal(ENGAGEMENT, [])
+    assert why is not None and "the store holds" in why
+    assert "root.wrapped" not in why and "writer.json" not in why
+
+
+def test_missing_chain_refusal_runs_a_fresh_engagement_and_a_chain_with_entries() -> None:
+    assert keystore.missing_chain_refusal(ENGAGEMENT, []) is None  # nothing sealed, no key files: the first call writes the chain
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    assert keystore.missing_chain_refusal(ENGAGEMENT, audit.entries(ENGAGEMENT)) is None  # the chain holds entries
+
+
+def test_missing_chain_refusal_propagates_a_store_that_cannot_be_read(monkeypatch) -> None:
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+
+    def boom(engagement):
+        raise keystore.KeystoreError("the store cannot be read in the test")
+
+    monkeypatch.setattr(keystore, "_stored", boom)
+    with pytest.raises(keystore.KeystoreError, match="the store cannot be read in the test"):
+        keystore.missing_chain_refusal(ENGAGEMENT, [])
+
+
+@pytest.mark.parametrize("chain", ["removed", "emptied"])
+def test_net_missing_chain_refusal_refuses_a_knight_net_call_whose_chain_is_gone_beside_sealed_state(chain) -> None:
+    from knight import failure, run
+
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    if chain == "emptied":
+        audit.chain_path(ENGAGEMENT).write_bytes(b"")
+    else:
+        audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+    refused = run.net_missing_chain_refusal("knight-net-sock-id", ENGAGEMENT)
+    assert refused is not None
+    reason, cls = refused
+    assert "no call runs on knight-net" in reason and cls == failure.POLICY
+
+
+def test_net_missing_chain_refusal_fails_closed_when_the_store_cannot_be_read(monkeypatch) -> None:
+    from knight import failure, run
+
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    audit.chain_path(ENGAGEMENT).unlink()
+    keystore.forget()
+
+    def boom(engagement):
+        raise keystore.KeystoreError("store unreadable in the test")
+
+    monkeypatch.setattr(keystore, "_stored", boom)
+    refused = run.net_missing_chain_refusal("knight-net-sock-id", ENGAGEMENT)
+    assert refused is not None
+    reason, cls = refused
+    assert "cannot be read" in reason and "no call runs on it" in reason and cls == failure.POLICY
+
+
+def test_net_missing_chain_refusal_runs_a_fresh_engagement_and_passes_an_unreadable_chain(monkeypatch) -> None:
+    from knight import run
+
+    assert run.net_missing_chain_refusal("knight-net-sock-id", "fresh-net-eng-001") is None  # fresh: nothing to protect
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    records.store_evidence(ENGAGEMENT, CANARY)
+    keystore.forget()
+
+    def corrupt(engagement):
+        raise audit.AuditError("corrupt chain in the test")
+
+    monkeypatch.setattr(audit, "entries", corrupt)  # an unreadable chain is net_chain_refusal's recorded branch, not this one
+    assert run.net_missing_chain_refusal("knight-net-sock-id", ENGAGEMENT) is None
+
+
 def mark_closed() -> None:
     """The closed marker close writes (audit.closed_path), with nothing in the chain saying so."""
     marker = audit.closed_path(ENGAGEMENT)

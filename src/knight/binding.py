@@ -65,6 +65,11 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   and the map itself, so an edit to the broker program or to what it may
   forward moves the hash of every call run through it. A profile with no
   map has no such member, so its hash is the one it had before;
+- `seccomp_sha256`: only for a profile that names a seccomp profile
+  (profile.py), the SHA-256 of the file seccomp/<name>.json that
+  container_argv hands Docker, so an edit to the file moves the hash of
+  every call run under it. A named file that is gone is a BindingError. A
+  profile that names none has no such member, so its hash is the one it had
 - `egress_proxy`: only for a profile that opts in to the egress proxy
   with a `proxy` map (profile.py), the proxy's mode, its
   image, `build:egress@<hash of every file in the folder>`, and the four
@@ -152,7 +157,8 @@ def members(
     catalog is read here. `resolver` is the resolver profile and its bytes as `resolver_read` returned them for this
     profile; without it they are read here. Raises
     BindingError for a tool the catalog does not list, a profile file that cannot be read, inputs the profile
-    refuses, or a lock Knight cannot trust (supply.UNTRUSTED).
+    refuses, a profile whose own class is not the class the catalog gives it, or a lock Knight cannot trust
+    (supply.UNTRUSTED).
     """
     entry = _entry(tool, root, catalog_raw)
     if inputs is None:
@@ -170,6 +176,7 @@ def members(
         guard_image = _build_ref(GUARD_FOLDER, root)
         holder_image = _build_ref(container.HOLDER_FOLDER, root)
         brokered = None if prof.broker is None else {"image": _build_ref(BROKER_FOLDER, root), "map": prof.broker}
+        seccomp = None if prof.seccomp is None else _seccomp_sha256(prof, prof.seccomp, root)
         proxied = None if prof.proxy is None else {
             "mode": prof.proxy["mode"],
             "image": _build_ref(EGRESS_FOLDER, root),
@@ -200,6 +207,11 @@ def members(
         most = max_output_mb(tool, entry)
     except BindingError as exc:
         raise BindingError(f"the catalog entry for {tool} holds a value of the wrong type or range: {exc}") from TypeError(str(exc))
+    # The gate and this hash class the call from the catalog; the exploit seccomp rule (profile.validate), the anchor
+    # and the rootless rule (run.py) read the file's own class. Held equal here, on the run path before any gate ask,
+    # so a file edited to another class never runs under that class's rules while the gate judges the catalog's.
+    if prof.data.get("class") != catalog["class"]:
+        raise BindingError(f"profile {prof.data.get('id')!r} has class {prof.data.get('class')!r}, and the catalog classes it {catalog['class']!r}: the call is refused before it is hashed")
     bound: dict[str, Any] = {
         "format": FORMAT,
         "profile": raw.decode("utf-8"),
@@ -221,6 +233,8 @@ def members(
     }
     if brokered is not None:
         bound["broker"] = brokered
+    if seccomp is not None:
+        bound["seccomp_sha256"] = seccomp
     if proxied is not None:
         bound["egress_proxy"] = proxied
     return bound
@@ -322,3 +336,16 @@ def _build_ref(folder: str, root: Path | None) -> str:
     """`build:<folder>@<full hash>`: the image Knight would build from the folder, named without building it, with the
     machine lock's row for its tool in place of its tool.lock when there is one (supply.effective_lock)."""
     return images.build_ref(folder, images.source_sha256(folder, root, lock=supply.effective_lock(folder, root)))
+
+
+def _seccomp_sha256(prof: profile.Profile, name: str, root: Path | None) -> str:
+    """The SHA-256 of the seccomp file the profile names (profile.seccomp_path), in lower-case hex. A file that is gone
+    or cannot be read is a BindingError, so the call is refused before the gate and never hashed as Docker's default."""
+    path = profile.seccomp_path(name, root)
+    shown = f"{profile.SECCOMP_FOLDER}/{name}.json"
+    if not path.is_file():
+        raise BindingError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {shown} is not a file")
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise BindingError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {shown} cannot be read: {exc}") from exc

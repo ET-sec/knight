@@ -28,6 +28,7 @@ from opabin import needs_opa
 from knight import audit, cli, demo, gate, joust, keystore, loot, metrics, output, parse, records, report, scope
 from test_report import fact_lines, index_rows, rows_with, section, seqs_of, text_of
 from test_run import docker, home  # noqa: F401 - fixtures
+from test_report import frozen_table  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = demo_build.DEMO
@@ -745,7 +746,7 @@ FROZEN_SHA256 = {"bundle/manifest.json": "abb23ae4adac762043dc096f46cd9616f9a12f
                  GOLDEN_TIERS["sanitized"]: "64eb22d734fc5c9cc0a915a121ac47fe0b48068c24428dc740f2d3286e8fdbb1"}
 
 
-def test_the_frozen_old_shape_demo_chain_verifies_and_renders_both_tiers_to_the_goldens_main_made(home, tmp_path):  # noqa: F811 - a fixture
+def test_the_frozen_old_shape_demo_chain_verifies_and_renders_both_tiers_to_the_goldens_main_made(home, tmp_path, frozen_table):  # noqa: F811 - a fixture
     from test_report import render_sign_lint
 
     # A chain recorded before this shape is still read at head: it installs, verifies whole to the head its manifest
@@ -766,18 +767,19 @@ def test_the_frozen_old_shape_demo_chain_verifies_and_renders_both_tiers_to_the_
     path = tmp_path / "scope.yaml"
     shutil.copyfile(bundle / demo.SCOPE, path)
     scope.sign(path, private)
-    full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=bundle / demo.NOTES)
-    # Main rendered its goldens as knight.report/3, which this Knight still renders byte for byte. The command renders
-    # knight.report/4, whose section 5 over a chain with no verdict is the same fixed sentence, so its bytes are the
-    # golden's but for the renderer's name in the header. The model is built at the manifest's head, which the command
+    # Main rendered its goldens as knight.report/3, which this Knight still renders byte for byte. An old-shape chain
+    # is rendered at knight.report/3, the renderer its goldens name: the newer renderers change what they read (the
+    # Joust at /4, the isolation basis and its by-design table at /5), so a current report of this chain names /3, the
+    # renderer the chain and its goldens were made for. The model is built at the manifest's head, which the command
     # rendered at, before it appended its own entries.
+    full, clean = render_sign_lint(demo_build.ENGAGEMENT, path, private, pub, tmp_path / "out", notes=bundle / demo.NOTES, renderer=FROZEN_RENDERER)
     model = report.build(demo_build.ENGAGEMENT, scope.verify(path, pub), doc["head"]["seq"], report.load_notes(bundle / demo.NOTES), renderer=FROZEN_RENDERER)
     rendered = {"full": report.render(model, "full"), "sanitized": report.render(report.sanitize(model, demo_build.ENGAGEMENT), "sanitized")}
     for tier, made in (("full", full), ("sanitized", clean)):
         kept = (FROZEN / GOLDEN_TIERS[tier]).read_bytes()
         assert rendered[tier] == kept, f"the frozen chain's {tier} tier as {FROZEN_RENDERER} differs from main's golden"
         assert kept.count(FROZEN_RENDERER.encode()) == 1, tier
-        assert made.read_bytes() == kept.replace(FROZEN_RENDERER.encode(), report.RENDERER.encode()), f"the frozen chain's {tier} tier differs from main's golden"
+        assert made.read_bytes() == kept, f"the frozen chain's {tier} tier differs from main's golden"
     # knight demo itself still refuses such a bundle: it carries no alert file for a verdict to name.
     with pytest.raises(demo.DemoError, match=re.escape(demo.ALERTS_CHANGED)):
         demo.recorded_verdicts(demo.read_bundle(bundle, alerts=False), audit.entries(demo_build.ENGAGEMENT))
@@ -1411,7 +1413,7 @@ def test_the_golden_demo_reports_hold_the_joust_section_in_both_tiers():
     fidelities = list(dict.fromkeys(e["data"]["fidelity"] for e in recorded))
     claims = {}
     for tier, raw in _golden_tiers().items():
-        assert b"Renderer\\: `knight.report/4`" in raw, tier
+        assert b"Renderer\\: `knight.report/5`" in raw, tier
         text = text_of(section(raw, 5).encode())
         assert "Detection scoring comes in milestone M4" not in text and "Falco alerts Knight read from a file" in text, tier
         rows = index_rows(raw)

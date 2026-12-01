@@ -54,6 +54,8 @@ checks_but_approval if {
 	autonomy_sound
 	isolation_ok
 	daemon_ok
+	replay_active_net
+	replay_active_source_ok
 	ipv6_loopback_ok
 	ipv6_space_ok
 	carried_ok
@@ -113,16 +115,25 @@ lane_may_use_tool if {
 # Risk class comes from the catalog, never from the caller. A tool with
 # profiles takes its class from the requested profile, so one tool can have a
 # harmless mode and an exploit mode; an unknown profile has no class.
-call_class := tools[input.tool].profiles[input.profile] if {
+catalog_class := tools[input.tool].profiles[input.profile] if {
 	tool_runnable
 	tools[input.tool].profiles
 }
 
-call_class := tools[input.tool].class if {
+catalog_class := tools[input.tool].class if {
 	tool_runnable
 	not tools[input.tool].profiles
 	object.get(input, "profile", "") == ""
 }
+
+# A replay of exploit class work is exploit class itself (see replay_ok), so
+# every rule that reads the class, the daemon rule among them, treats it so.
+call_class := "exploit" if {
+	catalog_class
+	exploit_source_replay
+}
+
+call_class := catalog_class if not exploit_source_replay
 
 # A profile the catalog lists under single_port reaches one port of the
 # target. The harness reads that port from the profile's typed port input and
@@ -303,17 +314,47 @@ daemon_ok if {
 	call_daemon == daemon_wanted
 }
 
+# The non-proxied replay.active profile (a web active-scan finding's replay) runs on knight-net alone.
+# It is not request-pinned to the per-call egress proxy replay.request uses, so knight-net's per-engagement isolation
+# and daemon refusals confine it instead. The gate refuses it on any other daemon whatever its derived class,
+# so a non-proxied replay never runs on the lanes daemon even when its replay_of source would not raise it to exploit.
+default replay_active_net := true
+
+replay_active_net := false if {
+	input.tool == "replay"
+	input.profile == "active"
+	call_daemon != "knight-net"
+}
+
+# replay.active is the replay of a finding from ZAP's active scan, so its replay_of must name
+# zap/active. The verifier never chooses replay.active for any other source, so a replay.active over a baseline or
+# unnamed source is a hand-built call; the gate refuses it rather than run a non-proxied replay the harness would not
+# plan. A positive check, since `allow` is built from positive checks alone; the deny below gives the reason.
+default replay_active_source_ok := true
+
+replay_active_source_ok := false if {
+	input.tool == "replay"
+	input.profile == "active"
+	replay_source_name != "zap/active"
+}
+
 free_classes := {"recon", "scan", "analyze", "verify"}
 
 # A replay resends a request another call's work observed, so its effective
 # class is the higher of verify and that work's class (docs/research/06-build-review.md).
 # The harness names that work in `replay_of`, from the finding the audit chain
-# vouches for, and discards a caller's value. In M3 a replay may repeat only
-# recon or scan work; a replay of anything above scan class waits for M3b and
-# its approval, and a replay that names no work the catalog classes is refused.
+# vouches for, and discards a caller's value. A replay may repeat recon, scan
+# or exploit work. A replay of exploit work is exploit class and signed-only:
+# it runs only with its own signed approval for that call. A replay of any
+# other class, or one that names no work the catalog classes, is refused.
 replay_ok if input.tool != "replay"
 
-replay_ok if replay_source_class in {"recon", "scan"}
+replay_ok if replay_source_class in {"recon", "scan", "exploit"}
+
+exploit_source_replay if {
+	input.tool == "replay"
+	replay_source_class == "exploit"
+}
 
 replay_source_class := tools[input.replay_of.tool].profiles[input.replay_of.profile] if input.tool == "replay"
 
@@ -330,7 +371,13 @@ replay_source_name := sprintf("%s/%s", [input.replay_of.tool, input.replay_of.pr
 
 deny contains msg if {
 	not replay_ok
-	msg := sprintf("a replay of %s (%s) waits for M3b and its approval", [replay_source_name, replay_source_text])
+	msg := sprintf("a replay of %s (%s) is refused: only recon, scan and exploit work is replayed", [replay_source_name, replay_source_text])
+}
+
+deny contains msg if {
+	exploit_source_replay
+	not signed
+	msg := sprintf("a replay of %s is exploit class work and needs its own signed approval: knight approve --call for this replay; a standing approval never covers it", [replay_source_name])
 }
 
 gated_classes := {"exploit", "capture"}
@@ -1195,12 +1242,28 @@ standing_ok if {
 	s.exec_sha256 == input.exec_sha256
 	object.get(s, "subject_kind", "host") == object.get(input, "subject_kind", "host")
 	time.now_ns() <= time.parse_rfc3339_ns(s.expires)
+	not signed_only
 }
 
 autonomous_ok if {
 	call_class in gated_classes
 	autonomy_level == "autonomous"
 	count(uncovered) == 0
+	not signed_only
+}
+
+# A signed-only call runs on a signed approval for that one call, typed for it
+# or expanded by the harness from a signed plan batch. A standing entry, an
+# autonomy level, an allow_never_auto entry or plan membership alone never runs it.
+signed_only if exploit_source_replay
+
+signed_only if d9_signed_only
+
+# Exploit class web work that changes data or uses credentials (decision D9).
+d9_signed_only if {
+	web_exploit
+	some e in call_effects
+	e in {"data_change", "credential_use"}
 }
 
 approved if signed
@@ -2014,6 +2077,23 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	input.tool == "replay"
+	input.profile == "active"
+	call_daemon != "knight-net"
+	msg := sprintf("the replay.active profile is not request-pinned to the egress proxy, so it runs only on knight-net; the harness reports daemon %s", [call_daemon])
+}
+
+# replay.active is the replay of a finding from ZAP's active scan, so its replay_of must name
+# zap/active. The verifier never chooses replay.active for any other source, so a replay.active over a baseline or
+# unnamed source is a hand-built call; refuse it rather than run a non-proxied replay the harness would not plan.
+deny contains msg if {
+	input.tool == "replay"
+	input.profile == "active"
+	replay_source_name != "zap/active"
+	msg := sprintf("the replay.active profile replays a finding from ZAP's active scan, so its replay_of must be zap/active, not %s", [replay_source_name])
+}
+
+deny contains msg if {
 	not osint_call
 	net_off_web
 	msg := sprintf("lane %s never runs on knight-net, which runs web work only", [input.lane])
@@ -2392,18 +2472,33 @@ deny contains "a black_box scope cannot also provide material or test accounts" 
 
 deny contains "call is outside the engagement window" if not in_window
 
+# A replay of exploit work has its own reason above, and no plan holds a replay.
 deny contains msg if {
 	call_class == "exploit"
 	not approved
+	not exploit_source_replay
 	msg := sprintf("%q is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan", [input.tool])
 }
 
+# Only a signature runs a signed-only call, so this reason, which also offers
+# a plan and allow_never_auto, is never given for one.
 deny contains msg if {
 	not osint_call
 	count(uncovered) > 0
 	not signed
 	never_auto_blocked
+	not signed_only
 	msg := sprintf("%q has never-auto effects %v: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
+}
+
+# At a level that reads standing approvals or runs planned work on its own, a
+# D9 call is told why neither covers it, whatever allow_never_auto lists. The
+# exploit reason above names the commands that sign it.
+deny contains msg if {
+	d9_signed_only
+	not signed
+	autonomy_level in {"standing", "autonomous"}
+	msg := sprintf("%s/%s changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval", [input.tool, profile_text])
 }
 
 # Named when a never-auto effect is what stands in the way: a free class

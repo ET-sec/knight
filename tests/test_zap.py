@@ -3,12 +3,15 @@ the finding record and its schema, `knight findings`, the gate, and a live basel
 
 import copy
 import hashlib
+import http.client
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -30,6 +33,7 @@ from opabin import needs_opa
 from knight import audit, cli, daemons, findings, gate, parse, parsers, profile, records, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
+import childenv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 
@@ -236,9 +240,171 @@ def test_baseline_inputs_are_bounded(inputs, message):
         profile.load("web", "zap", catalog_profile="baseline").argv(inputs, SLOTS)
 
 
-def test_there_is_no_active_profile_file():
-    with pytest.raises(profile.ProfileError, match="no usable profile"):
-        profile.load("web", "zap", catalog_profile="active")
+ACTIVE_INPUTS = {"scheme": "https", "port": 3000, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 4, "policy": "lab-1"}
+
+
+def test_the_active_profile_fills_typed_inputs_and_is_built_from_zap_active():
+    prof = profile.load("web", "zap", catalog_profile="active")
+    argv = prof.argv(ACTIVE_INPUTS, SLOTS)
+    assert argv == ["zap", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "https",
+                    "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--scan-minutes", "4", "--policy", "lab-1"]
+    assert prof.data["build"] == "zap-active" and prof.data["binary"] == "/opt/knight/active.py"
+    assert prof.tool_class == "exploit" and prof.data["catalog_profile"] == "active" and prof.seccomp == "zap-active"
+    assert prof.egress_port_input == "port" and prof.egress_port(ACTIVE_INPUTS) == 3000 and prof.egress_port({}) == 80
+    assert prof.data["parser"] == "zap_json_v1" and prof.data["capabilities"] == []
+    assert prof.tmp_mb == 512 and prof.data["memory"] == "2048m" and prof.data["pids"] == 512
+    # The defaults fill a call that names none, and the policy is the one zap-active/active.py knows.
+    assert prof.argv({}, SLOTS)[-4:] == ["--scan-minutes", "5", "--policy", "lab-1"]
+    # The timeout covers the wrapper's own waits at their caps: ZAP's start, the spider and the active scan each with
+    # their 30 second grace, the passive backlog and the report.
+    wrapper = load_active()
+    waits = wrapper.START_SECONDS + (wrapper.MAX_SPIDER_MINUTES * 60 + 30) + (wrapper.MAX_SCAN_MINUTES * 60 + 30) + wrapper.PASSIVE_SECONDS + 120
+    assert prof.timeout_seconds > waits
+    inputs = prof.data["inputs"]
+    assert inputs["spider_minutes"]["max"] == wrapper.MAX_SPIDER_MINUTES and inputs["scan_minutes"]["max"] == wrapper.MAX_SCAN_MINUTES
+    assert inputs["max_depth"]["max"] == wrapper.MAX_DEPTH and inputs["policy"]["values"] == sorted(wrapper.POLICIES)
+
+
+# --- The active scan's seeds, paths with their query on the call's own origin ---------------------------
+SEED_REFUSAL = "the seeds input must list at most 5 different paths on the call's own origin"
+LAB_SEED = "/rest/products/search?q=apple"
+# A seed the pattern alone takes, which only the 200 character cap refuses, and one of nine pairs.
+LONG_SEED = "/a?" + "&".join(f"k{i}=" + "v" * 30 for i in range(6))
+NINE_PAIRS = "/a?" + "&".join(f"k{i}=v" for i in range(9))
+# A path a dot segment or a double slash turns into another start once a server or proxy removes
+# dot segments; the leading // was refused, these were not.
+DOT_SEEDS = ["/..//evil.example/x?a=b", "/.//x?a=b", "/a//b?a=b", "/a/..?a=b", "/.?a=b", "/a/./b?a=b", "/../x?a=b"]
+
+
+@pytest.mark.parametrize("seeds", [
+    ["http://juice-shop.lab.test:3000/rest/products/search?q=a"],  # a scheme and a host
+    ["//evil.example/x?q=a"],  # a host by a scheme-relative start
+    ["rest/products/search?q=a"],  # no leading slash
+    ["/rest/products/search"],  # no query: the active scanner tests query strings alone
+    ["/rest/products/search?q="],  # an empty value
+    ["/rest/products/search?=a"],  # an empty name
+    ["/a b?q=a"], ["/a?q=a b"], ["/a?q=%27"], ["/a?q=a;b"], ["/a?q=a,b"], ["/a?q=a\n"], ["/\u00e9?q=a"], ["/a?q=a#f"],  # outside the set
+    ["/" + "a" * 196 + "?q=a"],  # 201 characters
+    [LONG_SEED],  # 206 characters the pattern alone would take: the length cap refuses it
+    *([s] for s in DOT_SEEDS),  # a double slash or a dot segment anywhere in the path
+    ["/a?q=" + "v" * 41], ["/a?" + "k" * 41 + "=v"], [NINE_PAIRS],  # a value or a name over 40 characters, nine pairs
+    [f"/a?q={n}" for n in range(6)],  # six seeds
+    [LAB_SEED, LAB_SEED],  # one seed twice
+    LAB_SEED, [1],  # not a list of text
+])
+def test_the_active_profile_refuses_a_seed_that_is_not_a_path_with_its_query_on_the_calls_origin(seeds):
+    prof = profile.load("web", "zap", catalog_profile="active")
+    with pytest.raises(profile.ProfileError) as e:
+        prof.values(dict(ACTIVE_INPUTS, seeds=seeds))
+    assert str(e.value).startswith(SEED_REFUSAL)
+    # Fixed words: nothing the caller wrote is quoted.
+    assert "evil" not in str(e.value) and "%27" not in str(e.value)
+
+
+def test_seeds_are_passed_only_when_named_and_bind_the_argument_hash():
+    prof = profile.load("web", "zap", catalog_profile="active")
+    plain = prof.argv(ACTIVE_INPUTS, SLOTS)
+    # A call that names no seed keeps the command line and the argument hash it had before seeds existed.
+    assert plain == prof.argv(dict(ACTIVE_INPUTS, seeds=[]), SLOTS) and "--seeds" not in plain
+    seeded = prof.argv(dict(ACTIVE_INPUTS, seeds=["/b?x=1", LAB_SEED]), SLOTS)
+    # One argument at the end, the seeds sorted and joined by the comma no seed may hold.
+    assert seeded == [*plain, "--seeds", f"/b?x=1,{LAB_SEED}"]
+    assert seeded == prof.argv(dict(ACTIVE_INPUTS, seeds=[LAB_SEED, "/b?x=1"]), SLOTS)
+    # The hash an approval signs is over the command line with every slot but the address filled (profile.args_sha256).
+    unresolved = {k: v for k, v in SLOTS.items() if k != "resolved_ip"}
+    hashes = {profile.args_sha256(prof.argv(i, unresolved)) for i in (ACTIVE_INPUTS, dict(ACTIVE_INPUTS, seeds=[LAB_SEED]), dict(ACTIVE_INPUTS, seeds=["/b?x=1"]))}
+    assert len(hashes) == 3
+    assert prof.values(dict(ACTIVE_INPUTS, seeds=[LAB_SEED]))["seeds"] == [LAB_SEED] and prof.values(ACTIVE_INPUTS)["seeds"] == []
+
+
+def test_the_wrapper_holds_the_profiles_seed_rule():
+    w = load_active()
+    assert w.SEED.pattern == profile.SEED.pattern and w.MAX_SEEDS == profile.MAX_SEEDS == profile.load("web", "zap", catalog_profile="active").data["inputs"]["seeds"]["max_items"]
+    assert w.MAX_SEED_CHARS == profile.MAX_SEED_CHARS
+
+
+@pytest.mark.parametrize("value", [
+    "http://juice-shop.lab.test:3000/x?q=a", "//evil.example/x?q=a", "/x", "/x?q=", "/x?q=a,", ",/x?q=a", "/x?q=a,/x?q=a",
+    ",".join(f"/a?q={n}" for n in range(6)), "/" + "a" * 196 + "?q=a", "/x?q=a b",
+    LONG_SEED, "/a?q=" + "v" * 41, "/a?" + "k" * 41 + "=v", NINE_PAIRS, *DOT_SEEDS,
+])
+def test_the_active_wrapper_refuses_seeds_that_leave_the_rule_before_zap_starts(value):
+    w = load_active()
+    with pytest.raises(w.ScanError) as e:
+        w.check(aargs(w, seeds=value))
+    assert str(e.value) == w.SEED_RULE
+
+
+@pytest.mark.parametrize("seed", ["/a/b/?a=b", "/.well-known/x?a=b", "/a.b/..c?a=b", "/?q=a", "/a?q=..", LAB_SEED])
+def test_a_dot_in_a_name_or_the_query_is_still_a_seed(seed):
+    w = load_active()
+    assert w.SEED.fullmatch(seed) and profile.SEED.fullmatch(seed)
+    w.check(aargs(w, seeds=seed))
+
+
+def test_the_long_seeds_are_inside_the_pattern_so_the_cap_is_what_refuses_them():
+    w = load_active()
+    assert len(LONG_SEED) > w.MAX_SEED_CHARS and w.SEED.fullmatch(LONG_SEED) and profile.SEED.fullmatch(LONG_SEED)
+
+
+@pytest.mark.parametrize("seed", ["@evil.example/x?q=a", ".evil.example/x?q=a", ":8080/x?q=a"])
+def test_a_seed_that_would_leave_the_origin_stops_the_call_before_zap_opens_anything(monkeypatch, seed):
+    # SEED refuses every such seed first, so the scope check behind it was reached by no test. With
+    # the pattern loosened, the scope check alone stops the call: in check(), and in scan() before any seed is opened.
+    w = load_active()
+    refused = "a seed does not stay on the scanned origin; nothing was scanned"
+    with pytest.raises(w.ScanError, match=refused):
+        w.seed_urls(aargs(w), [LAB_SEED, seed])
+    # The calls reach it only with the pattern loosened, since SEED refuses each of these first.
+    monkeypatch.setattr(w, "SEED", re.compile(r".+"))
+    a = aargs(w, seeds=f"{LAB_SEED},{seed}")
+    with pytest.raises(w.ScanError, match=refused):
+        w.check(a)
+    zap = FakeZap()
+    with pytest.raises(w.ScanError, match=refused):
+        w.scan(a, zap)
+    assert zap.named("core", "accessUrl") == [] and zap.named("spider", "scan") == []
+
+
+def test_the_active_wrapper_opens_each_seed_on_its_origin_in_the_context_before_the_spider():
+    w = load_active()
+    a = aargs(w, seeds=f"{LAB_SEED},/b?x=1")
+    w.check(a)
+    zap = FakeZap()
+    summary = w.scan(a, zap)
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert zap.named("core", "accessUrl") == [{"url": f"http://juice-shop.lab.test:3000{LAB_SEED}", "followRedirects": "false"},
+                                             {"url": "http://juice-shop.lab.test:3000/b?x=1", "followRedirects": "false"}]
+    # After the context holds the origin and the rate rule is kept, before the spider and the active scan.
+    first = names.index(("core", "accessUrl"))
+    assert names.index(("context", "includeInContext")) < first and names.index(("network", "getRateLimitRules")) < first
+    assert first < names.index(("spider", "scan")) < names.index(("ascan", "scan"))
+    # Nothing else moves: the scan still starts at the origin's root, under the same policy, rate and caps.
+    [started] = zap.named("ascan", "scan")
+    assert started["url"] == "http://juice-shop.lab.test:3000/" and summary["seeds"] == 2 and summary["rate"] == 5
+    # With no seeds ZAP opens nothing before the spider.
+    zap = FakeZap()
+    assert w.scan(aargs(w), zap)["seeds"] == 0 and zap.named("core", "accessUrl") == []
+
+
+@pytest.mark.parametrize(
+    "inputs, message",
+    [
+        ({"spider_minutes": 0}, "spider_minutes 0 is not a whole number from 1 to 5"),
+        ({"spider_minutes": 6}, "spider_minutes 6"),
+        ({"scan_minutes": 0}, "scan_minutes 0 is not a whole number from 1 to 10"),
+        ({"scan_minutes": 11}, "scan_minutes 11"),
+        ({"max_depth": 11}, "max_depth 11 is not a whole number from 1 to 10"),
+        ({"policy": "all"}, "policy 'all' is not one of"),
+        ({"policy": "lab-2"}, "policy 'lab-2' is not one of"),
+        ({"scheme": "file"}, "scheme 'file' is not one of"),
+        ({"rules": "40018"}, "unknown input 'rules'"),
+        ({"url": "http://bank.example/"}, "unknown input 'url'"),
+    ],
+)
+def test_active_inputs_are_bounded(inputs, message):
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.load("web", "zap", catalog_profile="active").argv(inputs, SLOTS)
 
 
 def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
@@ -256,10 +422,12 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
 def test_the_image_is_pinned_multi_platform_and_stripped_at_build_time():
     text = (ROOT / "zap" / "Dockerfile").read_text()
     assert "FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af" in text
-    # Both steps run in exec form: no shell is needed, and the check fails the build.
-    assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip"]' in text
-    assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check"]' in text
-    assert text.index("harden.py\", \"strip") < text.index("harden.py\", \"check") < text.index("USER 65534:65534")
+    # Both steps run in exec form: no shell is needed, and the check fails the build. Each names the baseline mode.
+    # The check runs harden.py as a child of a fixed script and needs its positive line beside exit 0.
+    assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip", "baseline"]' in text
+    assert build_step("zap", "harden.py", "check")[:3] == ["/usr/bin/python3", "-B", "-c"]
+    assert "'/opt/knight/harden.py', 'check', 'baseline'" in build_step("zap", "harden.py", "check")[3]
+    assert text.index("harden.py\", \"strip") < text.index("'/opt/knight/harden.py', 'check'") < text.index("USER 65534:65534")
     assert 'ENTRYPOINT ["/opt/knight/baseline.py"]' in text
 
 
@@ -281,6 +449,8 @@ def test_the_add_on_allow_list_holds_no_importer_and_no_active_rules():
     for gone in ("openapi", "soap", "graphql", "postman", "automation", "requester", "retest", "exim", "ascanrules", "fuzz", "scripts", "zest", "spiderAjax", "client", "quickstart"):
         assert gone not in h.ALLOWED_ADDONS
     assert {"spider", "pscan", "pscanrules", "callhome"} <= h.ALLOWED_ADDONS
+    # The baseline mode reads ADDONS, and the ids it allows are ALLOWED_ADDONS.
+    assert h.pinned("baseline") is h.ADDONS and {h.addon_id(f) for f in h.pinned("baseline")} == h.ALLOWED_ADDONS
 
 
 def test_the_build_check_names_every_tool_it_should(tmp_path):
@@ -305,7 +475,7 @@ def test_the_build_check_refuses_an_add_on_with_active_rules(tmp_path, monkeypat
     monkeypatch.setattr(h, "PLUGINS", str(tmp_path))
     monkeypatch.setattr(h, "walk", lambda: iter(()))
     monkeypatch.setattr(h, "bin_dirs", lambda: [])
-    monkeypatch.setattr(h, "stray_programs", lambda root="/": [])
+    monkeypatch.setattr(h, "stray_programs", lambda root="/", mode="baseline": [])
     monkeypatch.setattr(h, "REMOVE_TREES", [])
     monkeypatch.setattr(h, "REMOVE_FILES", [])
     for ident, manifest in (("spider", "<zapaddon/>"), ("pscan", "<zapaddon/>"), ("pscanrules", "<zapaddon/>"), ("callhome", "<zapaddon/>"),
@@ -326,8 +496,260 @@ def test_the_build_check_refuses_an_add_on_with_active_rules(tmp_path, monkeypat
 
 def test_every_pinned_add_on_is_one_allowed_file_with_a_sha256():
     h = load_harden()
-    assert len(h.ADDONS) == len(h.ALLOWED_ADDONS) == 11
-    assert all(len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in h.ADDONS.values())
+    assert len(h.pinned("baseline")) == len(h.ALLOWED_ADDONS) == 11
+    for mode in ("baseline", "active"):
+        assert all(len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in h.pinned(mode).values()), mode
+
+
+# --- the active image's add-on lists (zap-active/) ---------------------------------------
+
+KEEP_OUT = {"ascanrulesBeta", "ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence", "paramdigger",
+            "fuzz", "bruteforce", "mcp", "llm", "scripts", "automation", "requester", "retest", "client", "selenium", "spiderAjax",
+            "accessControl", "encoder", "exim", "grpc"}
+ASCANRULES = ("ascanrules-release-84.zap", "f3c0f8a9c1bcac5a8b43b63d219a698fc5656f96cf4ad4197f8b088d089d2d84")
+# The oast file the pinned base image ships beside an older one (0.24.0), the same bytes on linux/amd64 and linux/arm64.
+OAST = ("oast-beta-0.26.0.zap", "d1471b0bbcd75315d7d142bbd4675d950aefbd31ad39e999b6df8f09a97bda0e")
+NO_RULES = "<zapaddon/>"
+
+
+def rules(n):
+    return "<zapaddon><ascanrules>" + "<ascanrule>x</ascanrule>" * n + "</ascanrules></zapaddon>"
+
+
+def planted(tmp_path, monkeypatch, files):
+    """harden.py over a planted plugin folder holding `files` (file name: ZapAddOn.xml text), with every walk of the
+    image's own filesystem turned off, as `test_the_build_check_refuses_an_add_on_with_active_rules` does."""
+    import zipfile
+
+    h = load_harden()
+    monkeypatch.setattr(h, "PLUGINS", str(tmp_path))
+    monkeypatch.setattr(h, "walk", lambda: iter(()))
+    monkeypatch.setattr(h, "bin_dirs", lambda: [])
+    monkeypatch.setattr(h, "stray_programs", lambda root="/", mode="baseline": [])
+    monkeypatch.setattr(h, "REMOVE_TREES", [])
+    monkeypatch.setattr(h, "REMOVE_FILES", [])
+    for name, manifest in files.items():
+        with zipfile.ZipFile(tmp_path / name, "w") as z:
+            z.writestr("ZapAddOn.xml", manifest)
+    return h
+
+
+def own_problems(problems):
+    """The problems the planted folder causes: the host running the test may have no /usr/bin/java."""
+    return [p for p in problems if p != "java or python3 is missing"]
+
+
+def test_the_active_allow_list_is_the_baseline_list_plus_ascanrules_and_the_oast_it_needs():
+    h = load_harden()
+    assert h.ACTIVE_ADDONS == {**h.ADDONS, ASCANRULES[0]: ASCANRULES[1], OAST[0]: OAST[1]}
+    assert h.pinned("active") is h.ACTIVE_ADDONS
+    assert h.ACTIVE_RULE_ADDONS == {"ascanrules"}
+    # The baseline lists stay as they were: the active rules, oast and the keep-out ids are on neither.
+    assert len(h.ADDONS) == 11 and "ascanrules" not in h.ALLOWED_ADDONS and "oast" not in h.ALLOWED_ADDONS
+    assert h.KEEP_OUT == KEEP_OUT
+    assert not {h.addon_id(f) for f in h.ACTIVE_ADDONS} & h.KEEP_OUT
+    # oast is let in as a dependency alone, with its reason beside it: never on KEEP_OUT, never a holder of active rules.
+    assert set(h.ACTIVE_DEPENDENCIES) == {"oast"} and not set(h.ACTIVE_DEPENDENCIES) & (h.KEEP_OUT | h.ACTIVE_RULE_ADDONS | h.ALLOWED_ADDONS)
+    assert "ascanrules" in h.ACTIVE_DEPENDENCIES["oast"] and ">= 0.7.0" in h.ACTIVE_DEPENDENCIES["oast"]
+    assert ("oast", ">= 0.7.0") in ASCANRULES_NEEDS
+    assert {h.addon_id(f) for f in h.ACTIVE_ADDONS} == h.ALLOWED_ADDONS | h.ACTIVE_RULE_ADDONS | set(h.ACTIVE_DEPENDENCIES)
+    with pytest.raises(ValueError, match="mode"):
+        h.pinned("ascan")
+    assert h.main(["harden.py", "check", "ascan"]) == 2 and h.main(["harden.py", "check", "active", "x"]) == 2
+    # Each image may hold its own wrapper alone; the baseline list is the pattern it was before the active image.
+    assert h.ALLOWED_PROGRAMS["baseline"].pattern == (
+        r"^(/usr/bin/python3\.11|/usr/lib/jvm/[^/]+/(bin/java|lib/jspawnhelper|lib/jexec)|/opt/knight/(baseline|harden)\.py)$")
+    assert h.ALLOWED_PROGRAMS["active"].match("/opt/knight/active.py") and not h.ALLOWED_PROGRAMS["active"].match("/opt/knight/baseline.py")
+    assert not any(h.ALLOWED_PROGRAMS[m].match("/opt/knight/other.py") for m in ("baseline", "active"))
+
+
+def test_the_active_build_check_refuses_an_add_on_on_the_keep_out_list(tmp_path, monkeypatch):
+    h = planted(tmp_path, monkeypatch, {f"{ident}-release-1.zap": NO_RULES for ident in sorted(KEEP_OUT)})
+    problems = h.check("active")
+    for ident in KEEP_OUT:
+        assert f"add-on {ident} ({ident}-release-1.zap) is on the keep-out list" in problems, ident
+        assert f"add-on {ident} ({ident}-release-1.zap) is not on the allow list" in problems, ident
+    assert h.main(["harden.py", "check", "active"]) == 1
+    # The baseline check of the same folder says what it said before the keep-out list existed.
+    assert not any("keep-out" in p for p in h.check("baseline"))
+    # strip active keeps the pinned files alone, so release 78 of ascanrules goes with every keep-out add-on.
+    for name in (ASCANRULES[0], "ascanrules-release-78.zap", "spider-release-0.20.0.zap"):
+        (tmp_path / name).write_bytes(b"")
+    h.strip("active")
+    assert sorted(p.name for p in tmp_path.iterdir()) == [ASCANRULES[0], "spider-release-0.20.0.zap"]
+
+
+def test_the_active_image_keeps_oast_at_its_pinned_file_alone_and_the_baseline_refuses_it(tmp_path, monkeypatch):
+    # The base image ships oast 0.24.0 and 0.26.0; the active image keeps 0.26.0 by its pin.
+    h = planted(tmp_path, monkeypatch, {"oast-beta-0.24.0.zap": NO_RULES, OAST[0]: rules(1)})
+    problems = h.check("active")
+    assert "add-on oast (oast-beta-0.24.0.zap) is a dependency the active image lets in at its pinned file alone" in problems
+    assert "add-on oast (oast-beta-0.24.0.zap) is not on the allow list" in problems
+    assert f"add-on {OAST[0]} does not match its pinned SHA-256" in problems
+    # Being let in as a dependency gives no leave to hold active rules: only ascanrules may.
+    assert "add-on oast (oast-beta-0.26.0.zap) declares 1 active scan rules" in problems
+    assert not any("keep-out" in p for p in problems)
+    assert not any(p.startswith(f"add-on oast ({OAST[0]}) is a dependency") for p in problems)
+    # The baseline check refuses either file as it refuses any add-on off its list, and names neither as a dependency.
+    baseline = h.check("baseline")
+    for name in ("oast-beta-0.24.0.zap", OAST[0]):
+        assert f"add-on oast ({name}) is not on the allow list" in baseline, name
+    assert not any("dependency the active image" in p for p in baseline)
+    assert h.main(["harden.py", "check", "baseline"]) == 1
+    # strip active keeps the pinned file and removes the older one; strip baseline removes both.
+    (tmp_path / ASCANRULES[0]).write_bytes(b"")
+    h.strip("active")
+    assert sorted(p.name for p in tmp_path.iterdir()) == [ASCANRULES[0], OAST[0]]
+    h.strip(mode="baseline")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_active_build_check_refuses_active_rules_from_any_add_on_but_ascanrules(tmp_path, monkeypatch):
+    h = planted(tmp_path, monkeypatch, {
+        "network-beta-0.33.0.zap": rules(1), ASCANRULES[0]: rules(6), "ascanrules-release-78.zap": rules(5),
+        "spider-release-0.20.0.zap": NO_RULES, "pscan-alpha-0.6.0.zap": NO_RULES, "pscanrules-release-77.zap": NO_RULES,
+        "callhome-release-0.23.0.zap": NO_RULES,
+    })
+    problems = h.check("active")
+    assert "add-on network (network-beta-0.33.0.zap) declares 1 active scan rules" in problems
+    assert not [p for p in problems if p.startswith("add-on ascanrules (") and "declares" in p]
+    # The exemption is for the rules, never for the pin: release 84 must be the pinned bytes, release 78 is off the list.
+    assert f"add-on {ASCANRULES[0]} does not match its pinned SHA-256" in problems
+    assert "add-on ascanrules (ascanrules-release-78.zap) is not on the allow list" in problems
+    (tmp_path / ASCANRULES[0]).unlink()
+    (tmp_path / "ascanrules-release-78.zap").unlink()
+    problems = h.check("active")
+    assert f"pinned add-on {ASCANRULES[0]} is missing" in problems
+    assert "add-on ascanrules is missing; the active scan needs it" in problems
+    # The baseline check refuses ascanrules like any add-on with active rules.
+    h = planted(tmp_path, monkeypatch, {ASCANRULES[0]: rules(6)})
+    assert "add-on ascanrules (ascanrules-release-84.zap) declares 6 active scan rules" in h.check("baseline")
+
+
+def test_the_baseline_build_check_is_unchanged(tmp_path, monkeypatch):
+    # Passes before the active image and after it: a bare check is the baseline check, word for word.
+    h = planted(tmp_path, monkeypatch, {
+        ASCANRULES[0]: rules(2), "openapi-release-1.zap": NO_RULES, "oast-beta-0.1.zap": NO_RULES,
+        "pscan-alpha-0.6.0.zap": NO_RULES, "spider-release-0.20.0.zap": NO_RULES,
+    })
+    assert own_problems(h.check()) == [
+        "add-on ascanrules (ascanrules-release-84.zap) is not on the allow list",
+        "add-on ascanrules (ascanrules-release-84.zap) declares 2 active scan rules",
+        "add-on oast (oast-beta-0.1.zap) is not on the allow list",
+        "add-on openapi (openapi-release-1.zap) is not on the allow list",
+        "add-on pscan-alpha-0.6.0.zap does not match its pinned SHA-256",
+        "add-on spider-release-0.20.0.zap does not match its pinned SHA-256",
+        "add-on pscanrules is missing; the baseline needs it",
+        "add-on callhome is missing; the baseline needs it",
+    ] + [f"pinned add-on {f} is missing" for f in sorted(h.ADDONS) if f not in ("pscan-alpha-0.6.0.zap", "spider-release-0.20.0.zap")]
+    assert h.main(["harden.py", "check"]) == 1
+
+
+# --- the add-ons' declared dependencies, in both modes ----------------
+
+
+def addon(version, *needs, extension_needs=()):
+    """A ZapAddOn.xml of `version` that declares the add-ons in `needs`, each (id, range) with None for no range, in the
+    form ZAP's own files use. `extension_needs` go under an extension, as ascanrules' payloader declares custompayloads:
+    ZAP skips only that extension when one is not met, so the check leaves them alone."""
+    from xml.sax.saxutils import escape
+
+    def addons(pairs):
+        return "".join(f"<addon><id>{i}</id>" + ("" if r is None else f"<version>{escape(r)}</version>") + "</addon>" for i, r in pairs)
+
+    ext = "" if not extension_needs else (
+        f"<extensions><extension><classname>x.Payloader</classname><dependencies><addons>{addons(extension_needs)}</addons>"
+        "</dependencies></extension></extensions>")
+    return f"<zapaddon><name>n</name><version>{version}</version><dependencies><addons>{addons(needs)}</addons></dependencies>{ext}</zapaddon>"
+
+
+def dependency_problems(problems):
+    return [p for p in problems if " needs add-on " in p]
+
+
+# What release 84 of ascanrules declares, read from the pinned file in the built active image.
+ASCANRULES_NEEDS = (("commonlib", ">= 1.40.0 & < 2.0.0"), ("network", ">= 0.3.0"), ("oast", ">= 0.7.0"))
+
+
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_the_build_check_names_a_declared_dependency_the_image_does_not_keep(tmp_path, monkeypatch, mode):
+    # Failed before: ascanrules needs oast, the image did not keep it, and ZAP loaded no active rule at all.
+    h = planted(tmp_path, monkeypatch, {
+        ASCANRULES[0]: addon("84", *ASCANRULES_NEEDS, extension_needs=[("custompayloads", ">= 0.15.0 & < 1.0.0")]),
+        "commonlib-release-1.44.0.zap": addon("1.44.0"), "network-beta-0.33.0.zap": addon("0.33.0"),
+        "spider-release-0.20.0.zap": addon("0.20.0", ("commonlib", ">= 1.29.0 & < 2.0.0"), ("database", None), ("network", ">=0.3.0")),
+    })
+    assert dependency_problems(h.check(mode)) == [
+        "add-on ascanrules (ascanrules-release-84.zap) needs add-on oast >= 0.7.0, which the image does not keep",
+        "add-on spider (spider-release-0.20.0.zap) needs add-on database, which the image does not keep",
+    ]
+    assert h.main(["harden.py", "check", mode]) == 1
+
+
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_the_build_check_names_a_dependency_kept_at_a_version_too_old(tmp_path, monkeypatch, mode):
+    h = planted(tmp_path, monkeypatch, {
+        "network-beta-0.2.9.zap": addon("0.2.9"), "database-alpha-0.7.0.zap": addon("0.7.0"), "pscan-alpha-0.6.0.zap": addon("0.6.0"),
+        "spider-release-0.20.0.zap": addon("0.20.0", ("network", ">=0.3.0")),
+        "params-release-0.1.0.zap": addon("0.1.0", ("database", ">=0.8.0 & < 1.0.0"), ("pscan", ">= 0.1.0 & < 1.0.0")),
+    })
+    assert dependency_problems(h.check(mode)) == [
+        "add-on params (params-release-0.1.0.zap) needs add-on database >=0.8.0 & < 1.0.0, and the image keeps database-alpha-0.7.0.zap at 0.7.0",
+        "add-on spider (spider-release-0.20.0.zap) needs add-on network >=0.3.0, and the image keeps network-beta-0.2.9.zap at 0.2.9",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_the_build_check_names_a_dependency_kept_at_a_version_too_new(tmp_path, monkeypatch, mode):
+    # The upper bound is not in the range, and versions compare as numbers: 0.10.0 is after 0.9.0.
+    h = planted(tmp_path, monkeypatch, {
+        "commonlib-release-2.0.0.zap": addon("2.0.0"), "database-alpha-0.10.0.zap": addon("0.10.0"),
+        "pscanrules-release-77.zap": addon("77", ("commonlib", ">= 1.40.0 & < 2.0.0")),
+        "spider-release-0.20.0.zap": addon("0.20.0", ("database", "<= 0.9.0")),
+        # A bare partial version is a range, as jsemver reads it: 1 stops before 2.0.0 and 1.40 before 1.41.0.
+        "reports-release-0.40.0.zap": addon("0.40.0", ("commonlib", "1")),
+        "network-beta-1.41.0.zap": addon("1.41.0"), "pscan-alpha-0.6.0.zap": addon("0.6.0", ("network", "1.40")),
+    })
+    assert dependency_problems(h.check(mode)) == [
+        "add-on pscan (pscan-alpha-0.6.0.zap) needs add-on network 1.40, and the image keeps network-beta-1.41.0.zap at 1.41.0",
+        "add-on pscanrules (pscanrules-release-77.zap) needs add-on commonlib >= 1.40.0 & < 2.0.0, and the image keeps commonlib-release-2.0.0.zap at 2.0.0",
+        "add-on reports (reports-release-0.40.0.zap) needs add-on commonlib 1, and the image keeps commonlib-release-2.0.0.zap at 2.0.0",
+        "add-on spider (spider-release-0.20.0.zap) needs add-on database <= 0.9.0, and the image keeps database-alpha-0.10.0.zap at 0.10.0",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_the_build_check_passes_dependencies_the_image_meets(tmp_path, monkeypatch, mode):
+    # Each form ZAP's files use: no range, '>= x', '>=x' and 'a & b', a bound met exactly, a release number such as 84
+    # read as 84.0.0, a bare partial version read as jsemver reads it (1 is >= 1.0.0 and < 2.0.0, 1.40 is >= 1.40.0
+    # and < 1.41.0, a bare 0.9.0 is that version alone), and a dependency of an extension alone, which the image need
+    # not keep.
+    h = planted(tmp_path, monkeypatch, {
+        ASCANRULES[0]: addon("84", *ASCANRULES_NEEDS, extension_needs=[("custompayloads", ">= 0.15.0 & < 1.0.0")]),
+        "commonlib-release-1.44.0.zap": addon("1.44.0"), "network-beta-0.33.0.zap": addon("0.33.0"), "oast-beta-0.7.0.zap": addon("0.7.0"),
+        "pscan-alpha-0.6.0.zap": addon("0.6.0", ("commonlib", ">= 1.32.0 & < 2.0.0")), "database-alpha-0.9.0.zap": addon("0.9.0"),
+        "reports-release-0.40.0.zap": addon("0.40.0", ("commonlib", "1"), ("database", "0.9.0")),
+        "callhome-release-0.18.0.zap": addon("0.18.0", ("charts", "1.40")), "charts-release-1.40.2.zap": addon("1.40.2"),
+        "pscanrules-release-77.zap": addon("77", ("commonlib", ">= 1.40.0 & < 2.0.0"), ("pscan", None)),
+        "spider-release-0.20.0.zap": addon("0.20.0", ("database", None), ("network", ">=0.3.0"), ("ascanrules", "> 83 & <= 84.0")),
+    })
+    assert dependency_problems(h.check(mode)) == []
+
+
+def test_the_build_check_refuses_a_range_or_a_version_it_cannot_read(tmp_path, monkeypatch):
+    # A form the check does not know fails the build, so a range it misreads can never pass, and so does a manifest
+    # that is not XML.
+    h = planted(tmp_path, monkeypatch, {
+        "commonlib-release-1.44.0.zap": addon("1.44.0"), "database-alpha-0.9.0.zap": addon("0.9.0-SNAPSHOT"),
+        "spider-release-0.20.0.zap": addon("0.20.0", ("commonlib", "^1.40.0"), ("database", ">= 0.6.0")),
+        "pscan-alpha-0.6.0.zap": "<zapaddon><version>0.6.0</version>",
+    })
+    problems = h.check()
+    assert dependency_problems(problems) == [
+        "add-on spider (spider-release-0.20.0.zap) needs add-on commonlib ^1.40.0, a version range this check cannot read",
+        "add-on spider (spider-release-0.20.0.zap) needs add-on database >= 0.6.0, and database-alpha-0.9.0.zap declares no version this check can read",
+    ]
+    assert "add-on pscan (pscan-alpha-0.6.0.zap) has no ZapAddOn.xml this check can read" in problems
 
 
 def test_the_command_folders_keep_only_what_zap_the_jre_and_python3_need(tmp_path, monkeypatch):
@@ -395,6 +817,1279 @@ def test_the_wrapper_never_calls_the_active_scanner_and_caps_the_rate():
     text = (ROOT / "zap" / "baseline.py").read_text()
     assert "ascan" not in text and '"-silent"' in text and 'setOptionPostForm", Boolean="false"' in text
     assert load_wrapper().MAX_RATE == 10
+
+
+# --- the active wrapper (zap-active/active.py), without ZAP ------------------------------
+
+
+def load_active():
+    spec = importlib.util.spec_from_file_location("zap_active_under_test", ROOT / "zap-active" / "active.py")
+    mod = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def aargs(w, **changes):
+    a = {"address": "172.18.0.2", "host": "juice-shop.lab.test", "port": "3000", "scheme": "http", "spider-minutes": "2", "max-depth": "5",
+         "rate": "5", "scan-minutes": "4", "policy": "lab-1", **changes}
+    return w.args([x for k, v in a.items() for x in (f"--{k}", v)])
+
+
+class FakeZap:
+    """ZAP's API as active.py calls it: each call is kept, and each view answers as a finished scan does."""
+
+    def __init__(self, rate=5, enabled=("40018",)):
+        self.calls = []
+        self.views = {
+            ("network", "getRateLimitRules"): {"getRateLimitRules": [{"matchString": "juice-shop.lab.test", "requestsPerSecond": rate, "enabled": True}]},
+            ("spider", "status"): {"status": "100"},
+            ("ascan", "status"): {"status": "100"},
+            ("ascan", "scanners"): {"scanners": [{"id": i, "enabled": "true" if i in enabled else "false"} for i in ("40012", "40018", "40019", "90019")]},
+            ("pscan", "recordsToScan"): {"recordsToScan": "0"},
+            ("core", "numberOfMessages"): {"numberOfMessages": "12"},
+        }
+
+    def action(self, component, name, **params):
+        self.calls.append((component, name, params))
+        return {("context", "newContext"): {"contextId": "1"}, ("spider", "scan"): {"scan": "0"}, ("ascan", "scan"): {"scan": "0"}}.get((component, name), {"Result": "OK"})
+
+    def view(self, component, name, **params):
+        self.calls.append((component, name, params))
+        return self.views[(component, name)]
+
+    def named(self, component, name):
+        return [params for c, n, params in self.calls if (c, n) == (component, name)]
+
+
+def test_the_active_wrapper_scopes_zap_to_one_origin_and_enables_only_the_named_policy(tmp_path):
+    w = load_active()
+    a = aargs(w)
+    w.check(a)
+    assert w.origin(a) == "http://juice-shop.lab.test:3000"
+    rx = re.compile(w.scope_regex(a))
+    assert rx.match("http://juice-shop.lab.test:3000/rest/products/search?q=x")
+    for other in ("http://juice-shop.lab.test:3001/", "https://juice-shop.lab.test:3000/", "http://juice-shop.lab.test.evil.example:3000/", "http://juice-shopxlab.test:3000/"):
+        assert not rx.match(other), other
+    hosts = Path(w.hosts_file(a, str(tmp_path))).read_text().splitlines()
+    assert hosts[1] == "172.18.0.2 juice-shop.lab.test" and len(hosts) == 2
+    # One fixed map of policies; lab-1 is one rule family, the SQL injection rule of the pinned ascanrules release.
+    assert w.POLICIES == {"lab-1": ("40018",)}
+    with pytest.raises(SystemExit):
+        aargs(w, policy="all")
+    # Check's own port, max-depth and rate bounds, tested at the wrapper (the profile's
+    # input bounds sit in front of them). Each case is out of range at exactly one bound and check refuses it.
+    for changes in ({"scan-minutes": "0"}, {"scan-minutes": "11"}, {"spider-minutes": "6"}, {"rate": "0"}, {"rate": "10001"},
+                    {"port": "0"}, {"port": "65536"}, {"max-depth": "0"}, {"max-depth": "11"}, {"host": "bad host"},
+                    {"address": "juice-shop.lab.test"}):
+        with pytest.raises(w.ScanError):
+            w.check(aargs(w, **changes))
+    zap = FakeZap()
+    summary = w.scan(a, zap)
+    assert zap.calls[0] == ("core", "setMode", {"mode": "protect"})
+    assert zap.named("context", "includeInContext") == [{"contextName": "knight", "regex": w.scope_regex(a)}]
+    assert zap.named("network", "addRateLimitRule")[0]["requestsPerSecond"] == 5
+    # Every rule off, then the policy's rules on, in a policy of Knight's own, read back before the scan starts.
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert names.index(("ascan", "disableAllScanners")) < names.index(("ascan", "enableScanners")) < names.index(("ascan", "scanners")) < names.index(("ascan", "scan"))
+    assert zap.named("ascan", "enableScanners") == [{"ids": "40018", "scanPolicyName": "knight"}]
+    [started] = zap.named("ascan", "scan")
+    assert started == {"url": "http://juice-shop.lab.test:3000/", "recurse": "true", "contextId": "1", "scanPolicyName": "knight", "method": "GET"}
+    assert zap.named("ascan", "setOptionMaxScanDurationInMins") == [{"Integer": 4}]
+    assert summary["policy"] == "lab-1" and summary["rules"] == ["40018"] and summary["rate"] == 5
+    # A policy ZAP did not keep as asked runs nothing: no scan starts.
+    for enabled in ((), ("40018", "40019")):
+        zap = FakeZap(enabled=enabled)
+        with pytest.raises(w.ScanError, match="policy"):
+            w.scan(a, zap)
+        assert zap.named("ascan", "scan") == []
+    # Nor does a rate limit ZAP did not keep.
+    zap = FakeZap(rate=9)
+    with pytest.raises(w.ScanError, match="rate limit"):
+        w.scan(a, zap)
+    assert zap.named("spider", "scan") == [] and zap.named("ascan", "scan") == []
+    assert w.MAX_RATE == 10 and w.scan(aargs(w, rate="50"), FakeZap(rate=10))["rate"] == 10
+
+
+class StoringZap(FakeZap):
+    """FakeZap whose rate limit rules are read back as ZAP stores them: the match string active.py handed it."""
+
+    def action(self, component, name, **params):
+        if (component, name) == ("network", "addRateLimitRule"):
+            rule = {"matchString": params["matchString"], "requestsPerSecond": params["requestsPerSecond"], "enabled": True}
+            self.views[("network", "getRateLimitRules")] = {"getRateLimitRules": [rule]}
+        return super().action(component, name, **params)
+
+
+# The rate limit rule's match string was the host as given, lower cased, so an IPv6 literal
+# given in brackets kept them, while the origin and the scope pattern are built from the bare address. The rule now
+# names the bare host, lower cased, for a name and for an IPv6 literal with or without brackets. Failed before the
+# fix for the bracketed literal: the rule named "[2001:db8::7]".
+@pytest.mark.parametrize(("host", "address", "bare"), [
+    ("Juice-Shop.Lab.Test", "172.18.0.2", "juice-shop.lab.test"),
+    ("[2001:DB8::7]", "2001:db8::7", "2001:db8::7"),
+    ("2001:DB8::7", "2001:db8::7", "2001:db8::7"),
+])
+def test_the_active_scans_rate_rule_names_the_bare_host(host, address, bare):
+    w = load_active()
+    a = aargs(w, host=host, address=address)
+    if ":" in bare:
+        # Until row Z6L closes, check refuses an IPv6 literal before ZAP starts (test_the_active_wrapper_refuses_an_
+        # ipv6_literal_origin_before_zap_starts); scan, which that row's fix reaches again, still names the bare host.
+        with pytest.raises(w.ScanError, match="so Knight refuses the literal"):
+            w.check(a)
+    else:
+        w.check(a)
+    zap = StoringZap()
+    assert w.scan(a, zap)["rate"] == 5
+    [rule] = zap.named("network", "addRateLimitRule")
+    assert rule["matchString"] == bare and rule["matchRegex"] == "false" and rule["requestsPerSecond"] == 5
+    # The same host the origin names, without the brackets a URL puts around an IPv6 literal.
+    assert w.url_host(a) == (f"[{bare}]" if ":" in bare else bare)
+    assert w.origin(a) == f"http://{w.url_host(a)}:3000"
+
+
+def test_the_active_wrapper_never_submits_a_post_form_and_injects_only_the_query():
+    w = load_active()
+    zap = FakeZap()
+    w.scan(aargs(w), zap)
+    assert zap.named("spider", "setOptionPostForm") == [{"Boolean": "false"}]
+    # ZAP's injectable targets are bits: 1 the query string, 2 POST data, 4 the URL path, 8 headers, 16 cookies.
+    assert zap.named("ascan", "setOptionTargetParamsInjectable") == [{"Integer": 1}]
+    assert zap.named("ascan", "setOptionTargetParamsEnabledRPC") == [{"Integer": 0}]
+    for option in ("setOptionAddQueryParam", "setOptionScanHeadersAllRequests", "setOptionHandleAntiCSRFTokens", "setOptionInjectPluginIdInHeader"):
+        assert zap.named("ascan", option) == [{"Boolean": "false"}], option
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert names.index(("ascan", "setOptionTargetParamsInjectable")) < names.index(("ascan", "scan"))
+    assert names.index(("spider", "setOptionPostForm")) < names.index(("spider", "scan"))
+    [started] = zap.named("ascan", "scan")
+    assert started["method"] == "GET" and "postData" not in started
+    # The wrapper writes no payload of its own: what is sent is the pinned rule's, and the script names no attack text.
+    text = (ROOT / "zap-active" / "active.py").read_text()
+    assert "postData" not in text and "' OR " not in text.upper() and "UNION" not in text.upper() and "<script" not in text.lower()
+
+
+def test_the_active_report_holds_only_the_alerts_of_the_policys_rules(tmp_path, monkeypatch, capsys):
+    """A passive alert the active scan's own passive scanner raised (10038 at '/') stays out of its report.
+
+    The baseline reports it, and a finding first found by zap/active under a passive rule would have no row of its own
+    source's section, so no replay could judge it even after the baseline found it too.
+    """
+    w = load_active()
+    report = json.loads(FIXTURE.read_text())
+    sqli = {**report["site"][0]["alerts"][0], "pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection"}
+    report["site"][0]["alerts"].append(sqli)
+    assert any(a["pluginid"] == "10038" for a in report["site"][0]["alerts"])
+
+    class Zap:
+        def __init__(self, port, key):
+            pass
+
+        def call(self, kind, component, name, timeout=30, **params):
+            assert (kind, component, name) == ("other", "core", "jsonreport")
+            return json.dumps(report).encode()
+
+        def action(self, component, name, **params):
+            return {"Result": "OK"}
+
+    class Proc:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(w, "Zap", Zap)
+    monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(tmp_path))
+    monkeypatch.setattr(w.subprocess, "Popen", lambda *a, **k: Proc())
+    monkeypatch.setattr(w, "free_port", lambda: 1)
+    monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
+    monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary"})
+    # The oast checks have tests of their own below; this one reads the report alone.
+    monkeypatch.setattr(w, "held_inert", lambda zap: None)
+    monkeypatch.setattr(w, "no_payload", lambda zap: None)
+    argv = vars(aargs(w))
+    assert w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))]) == 0
+    out, err = capsys.readouterr()
+    doc = json.loads(out)
+    assert doc["@programName"] == "ZAP" and [a["pluginid"] for s in doc["site"] for a in s["alerts"]] == ["40018"]
+    # The summary says how many alerts of other rules were left out.
+    left = len(report["site"][0]["alerts"]) - 1
+    assert json.loads(err.splitlines()[-1])["other_rule_alerts_left_out"] == left
+    # What stays parses as the baseline's report does.
+    assert {x["plugin_id"] for x in parse.zap_json_v1(out.encode())} == {40018}
+
+
+# --- the out-of-band application security testing (OAST) add-on, held inert ----
+
+TCP_HEAD = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+TCP6_HEAD = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+# The forms measured in the built active image: ZAP's API and, with the loopback settings, oast's callback listener
+# on ::ffff:127.0.0.1; with the default settings the callback listener on ::, every address.
+MAPPED_LOOPBACK = "0000000000000000FFFF00000100007F"
+ANY6 = "00000000000000000000000000000000"
+
+
+def sock(local, state="0A", remote="00000000:0000"):
+    return f"   0: {local} {remote} {state} 00000000:00000000 00:00000000 00000000 65534        0 4242 1 0000000000000000 100 0 0 10 0"
+
+
+def proc_tables(tmp_path, tcp=(), tcp6=()):
+    """A fake /proc/net/tcp and tcp6 holding a clean container's sockets and the rows given."""
+    folder = tmp_path / "proc"
+    folder.mkdir()
+    # Docker's resolver on 127.0.0.11, a connection out of the container (not a listener) and ZAP's two loopback listeners.
+    (folder / "tcp").write_text("\n".join([TCP_HEAD, sock("0B00007F:A1B2"), sock("020012AC:C350", state="01", remote="030012AC:0BB8"), *tcp]) + "\n")
+    (folder / "tcp6").write_text("\n".join([TCP6_HEAD, sock(f"{MAPPED_LOOPBACK}:D95D", remote=f"{ANY6}:0000"),
+                                            sock(f"{MAPPED_LOOPBACK}:8DA5", remote=f"{ANY6}:0000"), *tcp6]) + "\n")
+    return (str(folder / "tcp"), str(folder / "tcp6"))
+
+
+def test_the_listener_parser_reads_the_kernels_socket_table_forms():
+    w = load_active()
+    # The tables the wrapper reads in the container; the tests below point PROC_NET at fake ones.
+    assert w.PROC_NET == ("/proc/net/tcp", "/proc/net/tcp6")
+    for field, address, port, loopback in [
+        (f"{MAPPED_LOOPBACK}:D95D", "::ffff:127.0.0.1", 55645, True),
+        (f"{ANY6}:83C7", "::", 33735, False),
+        ("00000000000000000000000001000000:1F40", "::1", 8000, True),
+        ("0100007F:1F40", "127.0.0.1", 8000, True),
+        ("0B00007F:A1B2", "127.0.0.11", 41394, True),
+        ("00000000:1F40", "0.0.0.0", 8000, False),
+        ("020012AC:C350", "172.18.0.2", 50000, False),
+        ("0000000000000000FFFF0000020012AC:1F40", "::ffff:172.18.0.2", 8000, False),
+        ("B80D0120000000000000000007000000:1F40", "2001:db8::7", 8000, False),
+    ]:
+        addr, got = w.proc_address(field)
+        assert (str(addr), got, w.loopback(addr)) == (address, port, loopback), field
+    for bad in ("0100007F", "0100007:1F40", "0100007G:1F40", "+100007F:1F40", "0100007F:1F4", "0100007F:1F40:00", "0000000000000000FFFF00000100007:1F40"):
+        with pytest.raises(ValueError):
+            w.proc_address(bad)
+
+
+class InertZap(FakeZap):
+    """FakeZap with oast and its counters as the built active image answers them, held inert, and ZAP's report."""
+
+    def __init__(self, service="", in_memory="true", counters=None):
+        super().__init__()
+        self.views[("oast", "getActiveScanService")] = {"getActiveScanService": service}
+        self.views[("stats", "optionInMemoryEnabled")] = {"InMemoryEnabled": in_memory}
+        self.views[("stats", "stats")] = {} if counters is None else counters
+
+    def call(self, kind, component, name, timeout=30, **params):
+        assert (kind, component, name) == ("other", "core", "jsonreport")
+        self.calls.append((component, name, params))
+        return FIXTURE.read_bytes()
+
+
+def run_active(w, tmp_path, monkeypatch, zap, tables, **changes):
+    """active.py main with ZAP faked, the proc tables pointed at `tables` and the arguments `changes` made: its exit
+    code and the start line, or None when ZAP was never started."""
+    started = []
+
+    class Proc:
+        def wait(self, timeout=None):
+            return 0
+
+    def popen(cmd, **kwargs):
+        started.append(cmd)
+        return Proc()
+
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(w, "PROC_NET", tables, raising=False)
+    monkeypatch.setattr(w, "Zap", lambda port, key: zap)
+    monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(work))
+    monkeypatch.setattr(w.subprocess, "Popen", popen)
+    monkeypatch.setattr(w, "free_port", lambda: 1)
+    monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
+    argv = vars(aargs(w, **changes))
+    rc = w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))])
+    return rc, started[0] if started else None
+
+
+# Each request to the target goes through one of these: nothing of them may run before the checks of conditions 3 and 4.
+TARGET_CALLS = {("core", "setMode"), ("context", "newContext"), ("spider", "scan"), ("core", "accessUrl"), ("ascan", "scan")}
+
+
+def test_the_active_wrapper_starts_oast_inert_and_reads_it_back_before_and_after_the_scan(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    zap = InertZap()
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert json.loads(out)["@programName"] == "ZAP"
+    # ZAP starts with the callback listener's local and remote addresses on loopback and no service for scan rules.
+    configs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "-config"]
+    assert {"oast.callback.localaddr=127.0.0.1", "oast.callback.remoteaddr=127.0.0.1", "oast.activeScanService=None"} <= set(configs)
+    names = [(c, n) for c, n, _ in zap.calls]
+    first_target = min(names.index(x) for x in TARGET_CALLS if x in names)
+    assert names.index(("oast", "getActiveScanService")) < first_target and names.index(("stats", "optionInMemoryEnabled")) < first_target
+    # The counters are read after the active scan and before the report.
+    assert names.index(("ascan", "scan")) < names.index(("stats", "stats")) < names.index(("core", "jsonreport"))
+    assert zap.named("stats", "stats") == [{"keyPrefix": "stats.oast"}]
+
+
+@pytest.mark.parametrize("shape, error", [(["100"], "AttributeError"), ({"status": None}, "TypeError")])
+def test_an_answer_from_zap_of_a_shape_the_active_wrapper_does_not_expect_exits_3(tmp_path, monkeypatch, capsys, shape, error):
+    # A ZAP answer of a shape the wrapper does not read (here spider/status) once left
+    # active.py a traceback at exit 1, with no "zap active:" reason and no tail of ZAP's log; zap/baseline.py names such
+    # an answer and exits 3. active.py now does the same. Fails first: before the catch-all this escaped as exit 1.
+    w = load_active()
+    zap = InertZap()
+    zap.views[("spider", "status")] = shape
+    rc, _ = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == ""
+    assert f"zap active: an answer the wrapper did not expect ({error}" in err
+
+
+@pytest.mark.parametrize(("tcp", "tcp6", "message"), [
+    (["00000000:83C7"], [], "listens on 0.0.0.0 port 33735, an address that is not loopback"),
+    ([], [f"{ANY6}:83C7"], "listens on :: port 33735, an address that is not loopback"),
+    (["020012AC:1F40"], [], "listens on 172.18.0.2 port 8000, an address that is not loopback"),
+    ([], ["0000000000000000FFFF0000020012AC:1F40"], "listens on ::ffff:172.18.0.2 port 8000, an address that is not loopback"),
+])
+def test_the_active_wrapper_refuses_a_listener_on_an_address_that_is_not_loopback(tmp_path, monkeypatch, capsys, tcp, tcp6, message):
+    w = load_active()
+    zap = InertZap()
+    tables = proc_tables(tmp_path, tcp=[sock(x) for x in tcp], tcp6=[sock(x, remote=f"{ANY6}:0000") for x in tcp6])
+    rc, _ = run_active(w, tmp_path, monkeypatch, zap, tables)
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "" and message in err, err
+    assert not TARGET_CALLS & {(c, n) for c, n, _ in zap.calls}
+
+
+class OpensDuringTheScan(InertZap):
+    """InertZap whose container gains a listener, or loses a socket table, once the active scan starts: the tables
+    read clean before the first request and change before the report."""
+
+    def __init__(self, tables, change):
+        super().__init__()
+        self.tables, self.change = tables, change
+
+    def action(self, component, name, **params):
+        if (component, name) == ("ascan", "scan"):
+            self.change(self.tables)
+        return super().action(component, name, **params)
+
+
+def _listen_tcp(tables):
+    with open(tables[0], "a") as fh:
+        fh.write(sock("00000000:83C7") + "\n")
+
+
+def _listen_tcp6(tables):
+    with open(tables[1], "a") as fh:
+        fh.write(sock(f"{ANY6}:83C7", remote=f"{ANY6}:0000") + "\n")
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (_listen_tcp, "after the scan, something in the container listens on 0.0.0.0 port 33735, an address that is not loopback; the report is withheld"),
+    (_listen_tcp6, "after the scan, something in the container listens on :: port 33735, an address that is not loopback; the report is withheld"),
+    (lambda tables: os.remove(tables[0]), "cannot read the socket table {tcp}, so no listener is shown to be on loopback; the report is withheld"),
+])
+def test_the_active_wrapper_reads_the_socket_tables_again_after_the_scan_and_withholds_the_report(tmp_path, monkeypatch, capsys, change, message):
+    # A listener that opens after the first read, while the rules run, withholds the report.
+    w = load_active()
+    tables = proc_tables(tmp_path)
+    zap = OpensDuringTheScan(tables, change)
+    rc, _ = run_active(w, tmp_path, monkeypatch, zap, tables)
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "" and message.format(tcp=tables[0]) in err, err
+    names = {(c, n) for c, n, _ in zap.calls}
+    assert ("ascan", "scan") in names and ("core", "jsonreport") not in names
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+def test_the_active_wrapper_refuses_when_a_socket_table_cannot_be_read(tmp_path, monkeypatch, capsys, missing):
+    w = load_active()
+    zap = InertZap()
+    tables = list(proc_tables(tmp_path))
+    os.remove(tables[missing])
+    rc, _ = run_active(w, tmp_path, monkeypatch, zap, tuple(tables))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "" and f"cannot read the socket table {tables[missing]}" in err, err
+    assert not TARGET_CALLS & {(c, n) for c, n, _ in zap.calls}
+
+
+@pytest.mark.parametrize(("zap", "message", "scanned"), [
+    (InertZap(service="Callback"), "oast's service for scan rules reads 'Callback', where it must be empty", False),
+    (InertZap(service=None), "oast's service for scan rules reads None, where it must be empty", False),
+    (InertZap(in_memory="false"), "ZAP's in-memory statistics are off ('false')", False),
+    (InertZap(counters={"stats.oast.callback.payloadsGenerated": "26"}), "oast counted stats.oast.callback.payloadsGenerated at 26", True),
+    (InertZap(counters={"stats.oast.boast.interactions": "0", "stats.oast.interactsh.interactions": "1"}), "oast counted stats.oast.interactsh.interactions at 1", True),
+    (InertZap(counters={"stats.oast.callback.payloadsGenerated": "x"}), "oast's counter stats.oast.callback.payloadsGenerated reads 'x', not a count", True),
+    (InertZap(counters={"stats.oast.callback.payloadsGenerated": "-1"}), "oast's counter stats.oast.callback.payloadsGenerated reads '-1', not a count", True),
+    (InertZap(counters=["stats.oast.callback.payloadsGenerated"]), "ZAP's oast counters are not a map of counts", True),
+])
+def test_the_active_wrapper_refuses_a_service_set_stats_off_or_a_payload_counted(tmp_path, monkeypatch, capsys, zap, message, scanned):
+    w = load_active()
+    rc, _ = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    # A refusal is a failed call with no report.
+    assert rc == 3 and out == "" and message in err, err
+    names = {(c, n) for c, n, _ in zap.calls}
+    assert ("core", "jsonreport") not in names
+    assert (("ascan", "scan") in names) is scanned and bool(TARGET_CALLS & names) is scanned
+
+
+# --- an IPv6 literal origin, refused before ZAP starts until Knight's ZAP image takes IPv6 -------------
+
+# The reason the wrapper gives, which the live test below finds in what the image prints. The live rate test met it
+# for [::1]: ZAP's spider fetched http://%5B::1%5D:8000/ and ascan/scan answered url_not_found.
+IPV6_LITERAL_REASON = ("ZAP 2.17.0's spider and accessUrl escape a literal's brackets (http://%5B::1%5D:8000/), and its network add-on "
+                       "then cannot reach the host, so Knight refuses the literal; reach an IPv6 host by a name; row Z6L closes this")
+
+
+class InertStoringZap(StoringZap, InertZap):
+    """InertZap whose rate limit rule reads back as active.py set it, so a host other than the default name scans."""
+
+
+@pytest.mark.parametrize(("host", "address"), [
+    ("[::1]", "::1"),
+    ("::1", "::1"),
+    ("[fd7c:25d:384a:1::10]", "fd7c:25d:384a:1::10"),
+    ("fe80::1%eth0", "fe80::1"),
+    ("[FE80::1%eth0]", "fe80::1"),
+    # The spellings that carry an IPv4 address the gate does not read as one. 6to4 (2002::/16),
+    # NAT64 (64:ff9b::/96) and Teredo (2001::/32) are translated ranges to the gate (gate.rego translated_ranges), so
+    # the wrapper does not rewrite them and refuses them as IPv6 literals.
+    ("2002:cb00:7109::1", "203.0.113.9"),
+    ("[64:ff9b::203.0.113.9]", "203.0.113.9"),
+    ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "192.0.2.45"),
+    # A zone is free text to Knight (addresses.canonical refuses it), and a bracket left open is no URL's spelling:
+    # neither is rewritten, so each still meets the refusal.
+    ("[::ffff:127.0.0.1%eth0]", "127.0.0.1"),
+    ("[::ffff:127.0.0.1", "127.0.0.1"),
+    # One trailing dot is the gate's spelling of the same host (gate.rego canonical), so a translated
+    # spelling with one stays an IPv6 literal and meets the same refusal. Failed before: check refused it as no DNS
+    # name or IP address.
+    ("2002:cb00:7109::1.", "203.0.113.9"),
+])
+def test_the_active_wrapper_refuses_an_ipv6_literal_origin_before_zap_starts(tmp_path, monkeypatch, capsys, host, address):
+    w = load_active()
+    with pytest.raises(w.ScanError) as refused:
+        w.check(aargs(w, host=host, address=address))
+    assert IPV6_LITERAL_REASON in str(refused.value)
+    zap = InertStoringZap()
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), host=host, address=address)
+    out, err = capsys.readouterr()
+    # An argument refused: exit 2, the reason on stderr, ZAP never started and no request of any kind made.
+    assert rc == 2 and out == "" and IPV6_LITERAL_REASON in err, err
+    assert cmd is None and zap.calls == []
+
+
+@pytest.mark.parametrize(("host", "address"), [
+    ("juice-shop.lab.test", "172.18.0.2"),
+    ("172.18.0.2", "172.18.0.2"),
+    ("rate6.lab.test", "::1"),
+])
+def test_a_name_or_an_ipv4_address_still_scans_with_the_ipv6_literal_refused(tmp_path, monkeypatch, capsys, host, address):
+    # Controls for the refusal above: a name, one that stands for an IPv6 address among them, and an IPv4 address
+    # start ZAP and scan.
+    w = load_active()
+    w.check(aargs(w, host=host, address=address))
+    zap = InertStoringZap()
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), host=host, address=address)
+    out, err = capsys.readouterr()
+    assert rc == 0 and json.loads(out)["@programName"] == "ZAP", err
+    assert cmd is not None and zap.named("spider", "scan")[0]["url"] == f"http://{host}:3000/"
+
+
+# Knight reads an IPv4-mapped spelling as its IPv4 address (src/knight/run.py call_family
+# and gate.rego call_family make it family 4; tests/test_run.py test_an_ipv4_mapped_literal_is_its_ipv4_address_
+# everywhere), and hands the target on as written into --host, so the wrapper refused a family 4 call as an IPv6
+# literal. It now reads the mapped spelling first, bracketed or bare, in any case, as its IPv4 address, and the IPv6
+# literal refusal looks only at what is left. Failed before the change: check raised the IPv6 literal refusal.
+@pytest.mark.parametrize(("host", "ipv4"), [
+    # A parameter an older version refused.
+    ("::ffff:127.0.0.1", "127.0.0.1"),
+    ("::ffff:203.0.113.9", "203.0.113.9"),
+    ("[::ffff:127.0.0.1]", "127.0.0.1"),
+    ("::FFFF:203.0.113.9", "203.0.113.9"),
+    ("[0:0:0:0:0:FFFF:CB00:7109]", "203.0.113.9"),
+    # The gate and run.py read a target without its trailing dot (gate.rego canonical, run.py
+    # gate_canonical), so Knight calls these family 4 and hands them on as written. Failed before: knight_host left
+    # them as given and check refused them as no DNS name or IP address.
+    ("::ffff:203.0.113.9.", "203.0.113.9"),
+    ("::FFFF:203.0.113.9.", "203.0.113.9"),
+])
+def test_the_active_wrapper_reads_an_ipv4_mapped_host_as_its_ipv4_address_before_the_ipv6_literal_refusal(tmp_path, monkeypatch, capsys, host, ipv4):
+    w = load_active()
+    a = aargs(w, host=host, address=ipv4)
+    w.check(a)
+    assert a.host == ipv4
+    zap = InertStoringZap()
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), host=host, address=ipv4)
+    out, err = capsys.readouterr()
+    assert rc == 0 and json.loads(out)["@programName"] == "ZAP", err
+    assert cmd is not None and w.IPV6_LITERAL not in err
+    # The IPv4 address is what ZAP's context, the spider, the active scan and the rate rule name.
+    [included] = zap.named("context", "includeInContext")
+    assert included["regex"] == f"^http://{re.escape(ipv4)}:3000([/?#].*)?$"
+    assert zap.named("spider", "scan")[0]["url"] == zap.named("ascan", "scan")[0]["url"] == f"http://{ipv4}:3000/"
+    [rule] = zap.named("network", "addRateLimitRule")
+    assert rule["matchString"] == ipv4
+    assert "ffff" not in json.dumps(zap.calls).lower()
+
+
+@pytest.mark.parametrize("host", [
+    "::ffff:203.0.113.9", "::FFFF:7f00:1", "0:0:0:0:0:ffff:cb00:7109",
+    "2002:cb00:7109::1", "64:ff9b::203.0.113.9", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "::203.0.113.9",
+    "2001:db8::7", "::1", "203.0.113.9", "juice-shop.lab.test",
+    # A mapped spelling with the trailing dot the gate takes off. Failed before: left as given.
+    "::ffff:203.0.113.9.", "::FFFF:203.0.113.9.",
+])
+def test_the_active_wrappers_reading_of_a_host_is_knights_own(host):
+    # The wrapper rewrites a host exactly when Knight reads the same spelling as an IPv4 address it names in family 4,
+    # and to the address Knight reads (run.call_family, addresses.canonical), so a translated range stays IPv6 to both.
+    from knight import addresses
+
+    w = load_active()
+    family, refused = run.call_family({"target": host})
+    knights = addresses.canonical(run.gate_canonical(host))
+    rewritten = aargs(w, host=host, address="203.0.113.9").host
+    assert refused is None
+    if host != knights and ":" not in knights:
+        assert family == 4 and rewritten == knights
+    else:
+        assert rewritten == host
+        assert family == (6 if ":" in host else 4)
+
+
+# --- the build-time load check: ZAP has loaded every rule its policies name -----------------
+
+# 47 rules and not 40018: a count above zero, which is not enough.
+FORTY_SEVEN = tuple(str(i) for i in range(40000, 40048) if i != 40018)
+
+
+def loaded(ids, enabled="false"):
+    """FakeZap listing `ids` as the active rules it has loaded, as ascan/view/scanners answers with no scan policy named."""
+    zap = FakeZap()
+    zap.views[("ascan", "scanners")] = {"scanners": [{"id": i, "enabled": enabled, "name": f"rule {i}"} for i in ids]}
+    return zap
+
+
+def test_the_load_check_needs_every_rule_of_every_policy_and_not_a_count(monkeypatch):
+    w = load_active()
+    assert len(FORTY_SEVEN) == 47 and "40018" not in FORTY_SEVEN
+    zap = loaded(FORTY_SEVEN)
+    with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 47 active rules, and not 40018 (policy lab-1)")):
+        w.rules_loaded(zap)
+    # The read is ZAP's whole list of the rules it loaded: no scan policy is named, since a build makes none.
+    assert zap.calls == [("ascan", "scanners", {})]
+    # A rule counts as loaded whether or not ZAP's default policy has it on.
+    assert w.rules_loaded(loaded((*FORTY_SEVEN, "40018"))) == ["40018"]
+    assert w.rules_loaded(loaded(("40018",), enabled="true")) == ["40018"]
+    # Every rule of every policy, not only the first policy's.
+    monkeypatch.setattr(w, "POLICIES", {"lab-1": ("40018",), "lab-2": ("40012", "90019")})
+    with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 48 active rules, and not 90019 (policy lab-2)")):
+        w.rules_loaded(loaded((*FORTY_SEVEN, "40018")))
+    with pytest.raises(w.ScanError, match=re.escape("and not 40018 (policy lab-1), 90019 (policy lab-2)")):
+        w.rules_loaded(loaded(FORTY_SEVEN))
+    assert w.rules_loaded(loaded((*FORTY_SEVEN, "40018", "90019"))) == ["40012", "40018", "90019"]
+    # An answer that is not a list of rules with ids refuses.
+    for answer in ({"scanners": "40018"}, {"scanners": [{"name": "rule 40018"}]}, {"scanners": ["40018"]}, {}, ["40018"]):
+        zap = FakeZap()
+        zap.views[("ascan", "scanners")] = answer
+        with pytest.raises(w.ScanError, match="not a list of active rules with ids"):
+            w.rules_loaded(zap)
+
+
+def run_self_check(w, folder, monkeypatch, zap, up=None):
+    """active.py run as the build runs it, with ZAP faked: its exit code, ZAP's start line and the work folder it made."""
+    started = []
+    work = folder / "work"
+
+    class Proc:
+        def wait(self, timeout=None):
+            return 0
+
+    def popen(cmd, **kwargs):
+        started.append(cmd)
+        return Proc()
+
+    def mkdtemp(**kwargs):
+        work.mkdir(parents=True)
+        return str(work)
+
+    def wait_up(zap, proc):
+        # ZAP writes its home as it starts; the check removes it with the rest of the folder.
+        (work / "home").mkdir()
+        (work / "home" / "zap.log").write_text("started\n")
+        if up is not None:
+            up()
+
+    monkeypatch.setattr(w, "Zap", lambda port, key: zap)
+    monkeypatch.setattr(w.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(w.subprocess, "Popen", popen)
+    monkeypatch.setattr(w, "free_port", lambda: 1)
+    monkeypatch.setattr(w, "wait_up", wait_up)
+    return w.entry(["--self-check"]), started[0], work
+
+
+def test_the_build_load_check_starts_zap_as_a_scan_does_and_leaves_no_file(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    zap = loaded(FORTY_SEVEN)
+    rc, cmd, work = run_self_check(w, tmp_path / "47", monkeypatch, zap)
+    out, err = capsys.readouterr()
+    assert rc == 1 and out == "" and "ZAP has loaded 47 active rules, and not 40018 (policy lab-1)" in err, err
+    assert not work.exists()
+    # It reads the list of loaded rules and shuts ZAP down; nothing is scanned and no target is named.
+    assert zap.calls == [("ascan", "scanners", {}), ("core", "shutdown", {})]
+    zap = loaded((*FORTY_SEVEN, "40018"))
+    rc, cmd, work = run_self_check(w, tmp_path / "48", monkeypatch, zap)
+    out, err = capsys.readouterr()
+    assert rc == 0 and out == "" and "ZAP has loaded every rule of every policy: 40018" in err, err
+    assert not work.exists() and zap.calls == [("ascan", "scanners", {}), ("core", "shutdown", {})]
+    # ZAP starts as a scan starts it, oast's settings included: the same line, but for the run's key and folder and
+    # Java's performance data file, which the check turns off so that its folder in /tmp is not left in the image.
+    key = next(x for x in cmd if x.startswith("api.key="))
+    _, scan_cmd = run_active(w, tmp_path, monkeypatch, InertZap(), proc_tables(tmp_path))
+    scan_key = next(x for x in scan_cmd if x.startswith("api.key="))
+    assert cmd[:3] == ["/usr/bin/java", "-Xmx1g", "-XX:-UsePerfData"] and "-XX:-UsePerfData" not in scan_cmd
+    assert [x.replace(str(work), "W").replace(key, "K") for x in cmd if x != "-XX:-UsePerfData"] == [x.replace(str(tmp_path / "work"), "W").replace(scan_key, "K") for x in scan_cmd]
+    assert {"oast.callback.localaddr=127.0.0.1", "oast.callback.remoteaddr=127.0.0.1", "oast.activeScanService=None"} <= set(cmd)
+    capsys.readouterr()
+
+    # A ZAP that never answers fails the check, and its folder goes too.
+    def down():
+        raise w.ScanError("ZAP's API did not answer in 240 seconds")
+
+    zap = loaded((*FORTY_SEVEN, "40018"))
+    rc, _, work = run_self_check(w, tmp_path / "down", monkeypatch, zap, up=down)
+    out, err = capsys.readouterr()
+    assert rc == 1 and out == "" and "ZAP's API did not answer" in err and not work.exists()
+    assert zap.calls == [("core", "shutdown", {})]
+    # The check runs only when asked for alone; with a scan's arguments beside it, the scan's own parser refuses.
+    with pytest.raises(SystemExit):
+        w.entry(["--self-check", "--policy", "lab-1"])
+
+
+def test_the_active_image_builds_only_once_the_load_check_passes_offline():
+    text = (ROOT / "zap-active" / "Dockerfile").read_text()
+    step = 'RUN --network=none ["/usr/bin/python3", "-B", "-c", '
+    assert text.count(step) == 1 and build_step("zap-active", "active.py", "--self-check")[:3] == ["/usr/bin/python3", "-B", "-c"]
+    assert "'/opt/knight/active.py'" in build_step("zap-active", "active.py", "--self-check")[3]
+    # After the static checks, as the user the scans run as, and with no network: the check starts ZAP offline.
+    assert text.index("'/opt/knight/harden.py', 'check', 'active'") < text.index("USER 65534:65534") < text.index(step) < text.index("ENTRYPOINT")
+    assert text.rstrip().endswith('ENTRYPOINT ["/opt/knight/active.py"]')
+
+
+# --- each image's build checks need their positive line, not exit 0 alone ----------------------
+# Each step is a fixed script in its Dockerfile that runs the check as a child. The tests below run that script, read
+# from the Dockerfile, under this venv's Python against stand-ins for the scripts it runs; the live tests build the
+# real images, whose builds pass only through the same steps.
+
+# The add-on files each mode keeps, written here apart from harden.py's lists, as each Dockerfile step writes its own.
+KEPT = {"baseline": ("zap", 11), "active": ("zap-active", 13)}
+
+
+def build_step(folder, *needles):
+    """The argv of the one RUN line of `folder`/Dockerfile that holds every one of `needles`, as Docker reads its exec form."""
+    lines = [line for line in (ROOT / folder / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("RUN ") and all(n in line for n in needles)]
+    assert len(lines) == 1, lines
+    return json.loads(lines[0][lines[0].index("["):])
+
+
+def run_step(argv, tmp_path, stubs):
+    """The build step `argv` run under this venv's Python, with /opt/knight/ read as the folder `stubs` and the load
+    check's folders in /tmp read in `tmp_path`/tmp: the step's own text, against the stand-ins in `stubs`."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir(exist_ok=True)
+    rest = [arg.replace("/opt/knight/", f"{stubs}/").replace("/tmp/zap-check-", f"{tmp}/zap-check-") for arg in argv[1:]]
+    return subprocess.run([sys.executable, *rest], cwd=tmp_path, env=childenv.child_env(tmp_path / "home"), capture_output=True,
+                          text=True, timeout=120, check=False)
+
+
+def stub(folder, name, text):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text, encoding="utf-8")
+    return folder
+
+
+def without_main(path, line):
+    """The file at `path` with its `__main__` line `line` doing nothing: the script runs and exits 0."""
+    text = path.read_text(encoding="utf-8")
+    assert text.count(line + "\n") == 1
+    return text.replace(line + "\n", "    pass\n")
+
+
+LOADED = "zap active: ZAP has loaded every rule of every policy: "
+
+
+def self_check_stub(policies, says, code=0, leaves=None, runs=None):
+    """An active.py whose POLICIES is `policies` and whose run prints `says` to stderr, makes the folder `leaves` and exits `code`.
+
+    With `runs`, a pair of a folder and a file, it also leaves running a process whose command line names that folder,
+    as ZAP's names its work folder, and writes the process's id to the file.
+    """
+    return (f"import os, subprocess, sys\nPOLICIES = {policies!r}\n"
+            'if __name__ == "__main__":\n'
+            f"    print({says!r}, file=sys.stderr)\n"
+            + (f"    os.makedirs({str(leaves)!r})\n" if leaves else "")
+            + (f"    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', {str(runs[0])!r}], stdin=subprocess.DEVNULL,"
+               " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+               f"    open({str(runs[1])!r}, 'w').write(str(p.pid))\n" if runs else "")
+            + f"    sys.exit({code})\n")
+
+
+def test_the_active_load_check_step_passes_on_its_positive_line_exit_0_and_no_folder_left(tmp_path):
+    w = load_active()
+    assert LOADED + "40018" == LOADED + ", ".join(sorted({r for rules in w.POLICIES.values() for r in rules}))
+    stubs = stub(tmp_path / "knight", "active.py", self_check_stub(w.POLICIES, LOADED + "40018"))
+    ran = run_step(build_step("zap-active", "active.py", "--self-check"), tmp_path, stubs)
+    assert ran.returncode == 0, ran.stderr
+    # The child's output is shown in the build's log.
+    assert LOADED + "40018" in ran.stderr.splitlines()
+
+
+@pytest.mark.parametrize("case", ["entrypoint-does-nothing", "lower-rule-count", "no-rule-named", "leaves-its-folder", "exits-1",
+                                  "a-policy-names-no-rule", "one-of-two-policies-names-no-rule", "no-policy"])
+def test_the_active_load_check_step_fails_without_its_positive_line_exit_0_or_with_its_folder_left(tmp_path, case):
+    w = load_active()
+    folder = tmp_path / "knight"
+    # A policy that names no rule: the child finds no gap in it and prints the line built from the rules there are,
+    # with no rule at all when no policy names one, and a scan under it would run with every rule off.
+    empty = {"a-policy-names-no-rule": ({"lab-1": ()}, LOADED), "one-of-two-policies-names-no-rule": ({"lab-1": ("40018",), "lab-2": ()}, LOADED + "40018"),
+             "no-policy": ({}, LOADED)}
+    if case in empty:
+        stub(folder, "active.py", self_check_stub(*empty[case]))
+    elif case == "entrypoint-does-nothing":
+        # Survivor 17 of the mutation (active.py line 600 deleted): the script runs, does nothing and exits 0.
+        stub(folder, "active.py", without_main(ROOT / "zap-active" / "active.py", "    sys.exit(entry(sys.argv[1:]))"))
+    elif case == "lower-rule-count":
+        stub(folder, "active.py", self_check_stub({"lab-1": ("40018",), "lab-2": ("40012",)}, LOADED + "40018"))
+    elif case == "no-rule-named":
+        stub(folder, "active.py", self_check_stub(w.POLICIES, LOADED))
+    elif case == "leaves-its-folder":
+        # Survivor 10 (active.py line 504 deleted): the folder stays, and the check prints its line and exits 0.
+        stub(folder, "active.py", self_check_stub(w.POLICIES, LOADED + "40018", leaves=tmp_path / "tmp" / "zap-check-left"))
+    else:
+        stub(folder, "active.py", self_check_stub(w.POLICIES, LOADED + "40018", code=1))
+    ran = run_step(build_step("zap-active", "active.py", "--self-check"), tmp_path, folder)
+    assert ran.returncode != 0, (case, ran.stderr)
+    assert "the load check did not pass" in ran.stderr, ran.stderr
+    assert ("a policy names no rule" in ran.stderr) == (case in empty), ran.stderr
+
+
+# The step reads /tmp once, as the child returns. A ZAP still running then, as with active.py's wait after its
+# shutdown call deleted (survivor 14, mutant 541), can write its folder back after that read, so a process whose
+# command line names a zap-check folder, left running by the child, fails the step though no folder is there yet.
+def test_the_active_load_check_step_fails_while_a_process_of_its_folder_still_runs(tmp_path):
+    w = load_active()
+    pid_file = tmp_path / "left.pid"
+    runs = (tmp_path / "tmp" / "zap-check-alive" / "home", pid_file)
+    stubs = stub(tmp_path / "knight", "active.py", self_check_stub(w.POLICIES, LOADED + "40018", runs=runs))
+    try:
+        ran = run_step(build_step("zap-active", "active.py", "--self-check"), tmp_path, stubs)
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    assert ran.returncode != 0 and "the load check did not pass" in ran.stderr, ran.stderr
+    assert f"the processes [{pid_file.read_text()!r}]" in ran.stderr and "the folders []" in ran.stderr, ran.stderr
+
+
+def kept_line(mode, n):
+    """The one line harden.py check prints when the image in `mode` passes, for its first `n` add-on files."""
+    files = sorted(load_harden().pinned(mode))[:n]
+    named = ", ".join(f"{f.split('-', 1)[0]} {f[:-4].split('-', 2)[2]}" for f in files)
+    return f"harden: the {mode} image keeps {n} add-ons: {named}; every add-on dependency they declare is met"
+
+
+def harden_stub(says, code=0):
+    return f"import sys\nprint({says!r}, file=sys.stderr)\nsys.exit({code})\n"
+
+
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_harden_check_prints_one_positive_line_naming_each_add_on_kept(tmp_path, monkeypatch, capsys, mode):
+    _, n = KEPT[mode]
+    # Each add-on file the mode pins, its ZapAddOn.xml naming the version its file name holds, as ZAP's own files do.
+    files = sorted(load_harden().pinned(mode))
+    h = planted(tmp_path, monkeypatch, {f: f"<zapaddon><version>{f[:-4].split('-', 2)[2]}</version></zapaddon>" for f in files})
+    assert len(h.pinned(mode)) == n == len(files)
+    monkeypatch.setattr(h, "check", lambda mode="baseline": [])
+    assert h.main(["harden.py", "check", mode]) == 0
+    out, err = capsys.readouterr()
+    assert out == "" and err == kept_line(mode, n) + "\n"
+    # A check with a problem prints the problem and no positive line.
+    monkeypatch.setattr(h, "check", lambda mode="baseline": ["a problem"])
+    assert h.main(["harden.py", "check", mode]) == 1
+    assert capsys.readouterr().err == "harden: a problem\n"
+
+
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_the_harden_check_step_passes_on_exit_0_and_its_line_for_the_count_its_mode_keeps(tmp_path, mode):
+    folder, n = KEPT[mode]
+    stubs = stub(tmp_path / "knight", "harden.py", harden_stub(kept_line(mode, n)))
+    ran = run_step(build_step(folder, "harden.py", "check"), tmp_path, stubs)
+    assert ran.returncode == 0, ran.stderr
+    assert kept_line(mode, n) in ran.stderr.splitlines()
+
+
+@pytest.mark.parametrize("case", ["main-does-nothing", "one-add-on-short", "exits-1"])
+@pytest.mark.parametrize("mode", ["baseline", "active"])
+def test_the_harden_check_step_fails_without_exit_0_or_its_line_for_the_count_its_mode_keeps(tmp_path, mode, case):
+    folder, n = KEPT[mode]
+    knight = tmp_path / "knight"
+    if case == "main-does-nothing":
+        stub(knight, "harden.py", without_main(ROOT / "zap" / "harden.py", "    sys.exit(main(sys.argv))"))
+    elif case == "one-add-on-short":
+        stub(knight, "harden.py", harden_stub(kept_line(mode, n - 1)))
+    else:
+        stub(knight, "harden.py", harden_stub(kept_line(mode, n), code=1))
+    ran = run_step(build_step(folder, "harden.py", "check"), tmp_path, knight)
+    assert ran.returncode != 0, (case, ran.stderr)
+    assert f"harden.py check {mode} did not pass" in ran.stderr, ran.stderr
+
+
+# --- A test for each survivor -------------------------------------------------------
+# Each test below failed on one mutant the mutation run left alive, and passes on the code as it is; the comment
+# above it names the line and the mutant.
+
+
+# active.py gate_spelling, its lower casing deleted: the function's own contract, held apart from its two callers.
+def test_gate_spelling_is_lower_case_with_one_trailing_dot_taken_off():
+    w = load_active()
+    assert w.gate_spelling("Juice-Shop.LAB.test.") == "juice-shop.lab.test"
+    assert w.gate_spelling("::FFFF:CB00:7109") == "::ffff:cb00:7109"
+    assert w.gate_spelling("juice-shop.lab.test..") == "juice-shop.lab.test."
+
+
+# active.py knight_host, its bracket strip's `and` made `or`: a spelling bracketed on one side only that becomes a
+# valid mapped address once its first and last characters go is left as given and refused, never rewritten to
+# 203.0.113.9.
+@pytest.mark.parametrize(("host", "message"), [
+    ("[::ffff:203.0.113.99", IPV6_LITERAL_REASON),
+    ("x::ffff:203.0.113.9]", "--host must be a DNS name or an IP address"),
+])
+def test_a_spelling_bracketed_on_one_side_is_left_as_given_and_refused(tmp_path, monkeypatch, capsys, host, message):
+    w = load_active()
+    assert w.knight_host(host) == host
+    a = aargs(w, host=host, address="203.0.113.9")
+    assert a.host == host
+    with pytest.raises(w.ScanError, match=re.escape(message)):
+        w.check(a)
+    zap = InertStoringZap()
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), host=host, address="203.0.113.9")
+    out, err = capsys.readouterr()
+    assert rc == 2 and out == "" and message in err and cmd is None and zap.calls == [], err
+
+
+# active.py args, `required=True` made False: each argument a scan needs is refused by argparse when it is missing,
+# exit 2 with its usage error, before check or ZAP. On the mutant for --host, check crashed on None.
+@pytest.mark.parametrize("flag", ["address", "host", "port", "scheme", "spider-minutes", "max-depth", "rate", "scan-minutes", "policy"])
+def test_every_argument_of_a_scan_is_required(capsys, flag):
+    w = load_active()
+    given = {"address": "172.18.0.2", "host": "juice-shop.lab.test", "port": "3000", "scheme": "http", "spider-minutes": "2",
+             "max-depth": "5", "rate": "5", "scan-minutes": "4", "policy": "lab-1"}
+    del given[flag]
+    argv = [x for k, v in given.items() for x in (f"--{k}", v)]
+    for run_it in (w.args, w.main):
+        with pytest.raises(SystemExit) as stopped:
+            run_it(argv)
+        assert stopped.value.code == 2
+        err = capsys.readouterr().err
+        assert "the following arguments are required: --" + flag in err, err
+
+
+class Python311Address(ipaddress.IPv6Address):
+    """An IPv6 address whose is_loopback answers as Python 3.11's does, the Python the active image runs: True for ::1
+    alone, so an IPv4 loopback address mapped into IPv6 reads False. Python 3.13 and later answer True for it."""
+
+    @property
+    def is_loopback(self):
+        return int(self) == 1
+
+
+# active.py loopback, its mapped address line deleted: on the image's Python 3.11 a mapped address then falls to the
+# stdlib's own answer, False for ::ffff:127.0.0.1, so ZAP's own API listener read as a stray and every scan refused.
+def test_a_mapped_loopback_address_is_loopback_whatever_the_stdlib_says_of_it():
+    w = load_active()
+    assert Python311Address("::ffff:127.0.0.1").is_loopback is False and Python311Address("::1").is_loopback is True
+    assert w.loopback(Python311Address("::ffff:127.0.0.1")) is True
+    assert w.loopback(Python311Address("::ffff:127.255.0.9")) is True
+    assert w.loopback(Python311Address("::ffff:10.0.0.1")) is False
+    assert w.loopback(Python311Address("::ffff:0.0.0.0")) is False
+    assert w.loopback(Python311Address("::1")) is True and w.loopback(Python311Address("::")) is False
+
+
+def table(tmp_path, text):
+    path = tmp_path / "tcp"
+    path.write_text(text)
+    return (str(path),)
+
+
+# active.py stray_listeners, its header test's `or` made `and`, and the header refusal deleted: an empty table and a
+# table whose first line is not the kernel's header are refused, with the outcome the caller names. On the first
+# mutant the empty table raised IndexError, which main does not catch; on the second it passed with no rows.
+@pytest.mark.parametrize("text", ["", sock("0100007F:1F40") + "\n" + sock("0100007F:1F41") + "\n", "local_address sl\n" + sock("0100007F:1F40") + "\n"])
+@pytest.mark.parametrize("outcome", ["nothing was scanned", "the report is withheld"])
+def test_a_socket_table_that_is_empty_or_has_no_header_is_refused(tmp_path, text, outcome):
+    w = load_active()
+    tables = table(tmp_path, text)
+    with pytest.raises(w.ScanError) as refused:
+        w.stray_listeners(tables, outcome)
+    assert str(refused.value) == f"cannot read the socket table {tables[0]}: it has no header line; {outcome}"
+
+
+# active.py stray_listeners, the refusal of a row of fewer than 4 fields deleted: the mutant raised IndexError.
+def test_a_socket_table_row_of_three_fields_is_refused(tmp_path):
+    w = load_active()
+    tables = table(tmp_path, "\n".join([TCP_HEAD, sock("0100007F:1F40"), "   1: 0100007F:1F41 00000000:0000"]) + "\n")
+    with pytest.raises(w.ScanError) as refused:
+        w.stray_listeners(tables)
+    assert str(refused.value) == f"cannot read the socket table {tables[0]}: a row holds 3 fields; nothing was scanned"
+
+
+# active.py stray_listeners, the refusal of a listener whose address does not parse deleted: on the mutant a
+# malformed listener after a loopback one was judged by the earlier row's address, read as loopback, and the table
+# passed with no stray.
+@pytest.mark.parametrize("bad", ["ZZZZ:0050", "00000000:1F40:00", "0000000000000000FFFF00000100007:1F40"])
+def test_a_malformed_listener_after_a_loopback_listener_is_refused(tmp_path, bad):
+    w = load_active()
+    tables = table(tmp_path, "\n".join([TCP_HEAD, sock("0100007F:1F40"), sock(bad)]) + "\n")
+    with pytest.raises(w.ScanError) as refused:
+        w.stray_listeners(tables, "the report is withheld")
+    assert str(refused.value) == f"cannot read the socket table {tables[0]}: a listener's address reads {bad!r}; the report is withheld"
+
+
+# active.py self_check, the message and `rc = 1` for a folder it cannot remove deleted: the load check fails, and
+# says which folder stayed. On the second mutant the build passed with the folder left in the image.
+def test_a_load_check_whose_folder_cannot_be_removed_fails_and_names_the_folder(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    work = tmp_path / "zap-check-x"
+    work.mkdir()
+    tried = []
+
+    def rmtree(path, *args, **kwargs):
+        tried.append(path)
+        raise OSError(16, "Device or resource busy")
+
+    monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(work))
+    monkeypatch.setattr(w, "_load_check", lambda folder: 0)
+    monkeypatch.setattr(w.shutil, "rmtree", rmtree)
+    assert w.self_check() == 1
+    assert tried == [str(work)]
+    err = capsys.readouterr().err
+    assert f"zap active: cannot remove the load check's folder {work}: [Errno 16] Device or resource busy" in err, err
+
+
+def load_check_fakes(w, monkeypatch, zap, proc=None, log=b""):
+    """active.py _load_check with ZAP's start faked: the start lines and the hosts file each read back as ZAP starts."""
+    seen = []
+
+    def popen(cmd, stdout=None, **kwargs):
+        hosts = next(x for x in cmd if x.startswith("-Djdk.net.hosts.file=")).split("=", 1)[1]
+        seen.append((cmd, Path(hosts).read_bytes()))
+        stdout.write(log)
+        stdout.flush()
+        return proc or ScriptedProc()
+
+    monkeypatch.setattr(w, "Zap", lambda port, key: zap)
+    monkeypatch.setattr(w.subprocess, "Popen", popen)
+    monkeypatch.setattr(w, "free_port", lambda: 1)
+    monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
+    return seen
+
+
+# active.py _load_check, its hosts line deleted: ZAP is handed a file that holds the one line naming localhost and
+# the container's own name, read back as ZAP starts.
+def test_the_load_check_hands_zap_a_hosts_file_of_one_line(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    seen = load_check_fakes(w, monkeypatch, loaded((*FORTY_SEVEN, "40018")))
+    assert w._load_check(str(tmp_path)) == 0
+    [(cmd, hosts)] = seen
+    assert f"-Djdk.net.hosts.file={tmp_path / 'hosts'}" in cmd
+    assert hosts == f"127.0.0.1 localhost {socket.gethostname()}\n".encode("ascii")
+
+
+HEAD_MARK = b"HEAD-OF-ZAPS-LOG"
+TAIL_MARK = b"TAIL-OF-ZAPS-LOG"
+LONG_LOG = HEAD_MARK + b"." * (5000 - len(HEAD_MARK) - len(TAIL_MARK)) + TAIL_MARK
+
+
+# active.py _load_check, the seek to the log's last 2048 bytes deleted, and the write of that tail deleted: a failed
+# load check shows the last 2048 bytes of ZAP's log after its one line of reason, the tail and not the head. The
+# scan's own failure path reads its log the same way, and is held to the same.
+def test_a_failed_load_check_or_scan_shows_the_last_2048_bytes_of_zaps_log(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    load_check_fakes(w, monkeypatch, loaded(FORTY_SEVEN), log=LONG_LOG)
+    assert w._load_check(str(tmp_path)) == 1
+    err = capsys.readouterr().err
+    reason, tail = err.split("\n", 1)
+    assert reason.startswith("zap active: the load check failed: ZAP has loaded 47 active rules, and not 40018"), err
+    assert tail.encode() == LONG_LOG[-2048:] and TAIL_MARK in tail.encode() and HEAD_MARK not in err.encode()
+
+    w = load_active()
+    work = tmp_path / "scan"
+    work.mkdir()
+    load_check_fakes(w, monkeypatch, InertZap(), log=LONG_LOG)
+    monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(work))
+    monkeypatch.setattr(w, "PROC_NET", table(tmp_path, ""), raising=False)
+    argv = vars(aargs(w))
+    assert w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))]) == 3
+    err = capsys.readouterr().err
+    reason, tail = err.split("\n", 1)
+    assert reason.startswith("zap active: cannot read the socket table"), err
+    assert tail.encode() == LONG_LOG[-2048:] and HEAD_MARK not in err.encode()
+
+
+class ScriptedProc:
+    """ZAP's process with a scripted exit: it exits on the first wait after the shutdown call when `stops` is set, and
+    otherwise only once killed and then waited on, as a ZAP that ignores its shutdown does. Each call is kept in order."""
+
+    def __init__(self, stops=True):
+        self.stops, self.killed, self.exited, self.events = stops, False, False, []
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.events.append(("wait", timeout))
+        if not (self.stops or self.killed):
+            raise subprocess.TimeoutExpired("java", timeout)
+        self.exited, self.returncode = True, 0 if self.stops else -9
+        return self.returncode
+
+    def kill(self):
+        self.events.append(("kill",))
+        self.killed = True
+
+
+# active.py _load_check, the wait after ZAP's shutdown call deleted, the kill after that wait times out deleted, and
+# the wait after the kill deleted: on every path ZAP has exited before self_check removes the folder it writes to.
+# The process's exit is scripted and the removal records whether it had exited, so no mutant passes by chance.
+@pytest.mark.parametrize("stops", [True, False], ids=["exits-on-shutdown", "killed-after-the-wait"])
+@pytest.mark.parametrize("ids", [(*FORTY_SEVEN, "40018"), FORTY_SEVEN], ids=["passes", "fails"])
+def test_zap_has_exited_before_the_load_checks_folder_is_removed(tmp_path, monkeypatch, capsys, stops, ids):
+    w = load_active()
+    work = tmp_path / "zap-check-x"
+    proc = ScriptedProc(stops=stops)
+    zap = loaded(ids)
+    load_check_fakes(w, monkeypatch, zap, proc=proc)
+    removed = []
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path, *args, **kwargs):
+        removed.append((path, proc.exited, list(proc.events)))
+        real_rmtree(path, *args, **kwargs)
+
+    def mkdtemp(**kwargs):
+        work.mkdir()
+        return str(work)
+
+    monkeypatch.setattr(w.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(w.shutil, "rmtree", rmtree)
+    assert w.self_check() == (0 if "40018" in ids else 1)
+    capsys.readouterr()
+    assert ("core", "shutdown", {}) in zap.calls
+    waits = [e for e in proc.events if e[0] == "wait"]
+    assert waits and all(isinstance(t, (int, float)) and t > 0 for _, t in waits), proc.events
+    if stops:
+        assert [e[0] for e in proc.events] == ["wait"]
+    else:
+        # The first wait times out; then the kill, and a wait for the killed process to be gone.
+        assert [e[0] for e in proc.events] == ["wait", "kill", "wait"]
+    assert removed == [(str(work), True, proc.events)] and not work.exists()
+
+
+TEARDOWN = "the scanner did not stop cleanly after the scan"
+TEARDOWN_LINE = f"zap active: {TEARDOWN}"
+
+
+class UnkillableProc(ScriptedProc):
+    """A ZAP that neither its shutdown call nor the kill ends: every wait on it times out."""
+
+    def wait(self, timeout=None):
+        self.events.append(("wait", timeout))
+        raise subprocess.TimeoutExpired("java", timeout)
+
+
+def sqli_report():
+    """The recorded report with one alert of rule 40018, the one rule of policy lab-1, so a finding stays after the
+    wrapper leaves out the alerts of other rules."""
+    report = json.loads(FIXTURE.read_text())
+    report["site"][0]["alerts"].append({**report["site"][0]["alerts"][0], "pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection"})
+    return json.dumps(report).encode()
+
+
+class ShutdownWatchZap(InertZap):
+    """InertZap whose report step answers `report`, or raises it, and which keeps what the wrapper had written to
+    stdout and stderr at the instant it asks ZAP to shut down."""
+
+    def __init__(self, capsys, report):
+        super().__init__()
+        self.capsys, self.report, self.at_shutdown = capsys, report, None
+
+    def action(self, component, name, **params):
+        if (component, name) == ("core", "shutdown"):
+            self.at_shutdown = self.capsys.readouterr()
+        return super().action(component, name, **params)
+
+    def call(self, kind, component, name, timeout=30, **params):
+        super().call(kind, component, name, timeout=timeout, **params)
+        if isinstance(self.report, Exception):
+            raise self.report
+        return self.report
+
+
+def run_scan_main(w, tmp_path, monkeypatch, zap, proc, log=b""):
+    """active.py main as the image runs a scan, with ZAP's start and process faked: its exit code."""
+    work = tmp_path / "work"
+    work.mkdir()
+    load_check_fakes(w, monkeypatch, zap, proc=proc, log=log)
+    monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(work))
+    monkeypatch.setattr(w, "PROC_NET", proc_tables(tmp_path), raising=False)
+    argv = vars(aargs(w))
+    return w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))])
+
+
+# main()'s teardown once killed a ZAP that ignored its shutdown and returned
+# with no wait after the kill, and said nothing. It now waits as _load_check does (30 s, the kill, 30 s), so it does
+# not return while a ZAP that dies only once waited after the kill lives, and ends within that bound for one that
+# never dies. With the report whole on stdout before the shutdown it exits 0, so the findings parse as today, and
+# says so in fixed words on stderr and in the summary. Failed before the fix: no wait after the kill, no marker.
+@pytest.mark.parametrize("make", [lambda: ScriptedProc(stops=False), UnkillableProc], ids=["dies-once-waited-after-the-kill", "never-dies"])
+def test_a_scan_whose_zap_will_not_stop_after_its_report_exits_0_after_a_bounded_wait_marked_in_fixed_words(tmp_path, monkeypatch, capsys, make):
+    w = load_active()
+    proc = make()
+    zap = ShutdownWatchZap(capsys, sqli_report())
+    rc = run_scan_main(w, tmp_path, monkeypatch, zap, proc)
+    after = capsys.readouterr()
+    assert rc == 0, after.err
+    # The report was whole on stdout before the shutdown call, and nothing reaches stdout after it.
+    before = zap.at_shutdown
+    assert before is not None and json.loads(before.out)["@programName"] == "ZAP" and after.out == ""
+    assert {x["plugin_id"] for x in parse.zap_json_v1(before.out.encode())} == {40018}
+    # The bound and shape of _load_check's teardown, and main returns only once a ZAP that can die has died.
+    assert proc.events == [("wait", 30), ("kill",), ("wait", 30)], proc.events
+    assert sum(e[1] for e in proc.events if e[0] == "wait") <= 60
+    assert proc.exited is (not isinstance(proc, UnkillableProc))
+    # One line in the wrapper's own words, then the summary with its teardown field, last as before.
+    lines = after.err.splitlines()
+    assert lines.count(TEARDOWN_LINE) == 1 and lines[-2] == TEARDOWN_LINE, after.err
+    summary = json.loads(lines[-1])
+    assert summary["teardown"] == TEARDOWN and summary["other_rule_alerts_left_out"] >= 1
+    assert TEARDOWN_LINE not in before.err
+    # The bound and shape are read from _load_check itself, on a ZAP that dies once waited after the
+    # kill, so a change to either teardown that the other does not share fails here.
+    lc_proc = ScriptedProc(stops=False)
+    load_check_fakes(w, monkeypatch, loaded((*FORTY_SEVEN, "40018")), proc=lc_proc)
+    (tmp_path / "lc").mkdir()
+    assert w._load_check(str(tmp_path / "lc")) == 0
+    capsys.readouterr()
+    assert lc_proc.events == proc.events, (lc_proc.events, proc.events)
+
+
+# The other side: a ZAP that stops on its shutdown call is waited on once, and the call carries no
+# teardown mark. The summary is written after the teardown, since only then is it known whether ZAP
+# stopped, so it is not on stderr at the shutdown call and is the last line after it. Failed before the fix, which
+# printed the summary before the shutdown call.
+def test_a_scan_whose_zap_stops_on_its_shutdown_carries_no_teardown_mark(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    proc = ScriptedProc(stops=True)
+    zap = ShutdownWatchZap(capsys, sqli_report())
+    assert run_scan_main(w, tmp_path, monkeypatch, zap, proc) == 0
+    after = capsys.readouterr()
+    assert proc.events == [("wait", 30)] and proc.exited
+    assert json.loads(zap.at_shutdown.out)["@programName"] == "ZAP"
+    assert TEARDOWN not in after.err + zap.at_shutdown.err
+    assert '"kind": "zap_active_summary"' not in zap.at_shutdown.err, zap.at_shutdown.err
+    summary = json.loads(after.err.splitlines()[-1])
+    assert summary["kind"] == "zap_active_summary" and "teardown" not in summary, after.err
+
+
+TRUNCATED = sqli_report()[:-7]
+
+
+def _json_reason(body):
+    try:
+        json.loads(body)
+    except ValueError as exc:
+        return str(exc)
+    raise AssertionError("the body parses")
+
+
+# A report step that times out or raises leaves the wrapper unable to show
+# the report is whole, so the call fails by name, exit 3 with its reason first on stderr and the tail of ZAP's log
+# after it, nothing Knight parses, and the same bounded teardown. Failed before the fix: no wait after the kill.
+# A body that ZAP ends early (a chunked answer cut short) raises http.client.IncompleteRead, an
+# HTTPException and neither an OSError nor a ValueError, as does a malformed status line. Failed before the fix: it
+# left main as a traceback, with no reason on stderr and no tail of ZAP's log.
+@pytest.mark.parametrize(("raised", "reason"), [
+    (lambda w: TimeoutError("timed out"), "timed out"),
+    (lambda w: w.ScanError("ZAP's answer is larger than the report cap"), "ZAP's answer is larger than the report cap"),
+    (lambda w: TRUNCATED, _json_reason(TRUNCATED)),
+    (lambda w: http.client.IncompleteRead(b""), str(http.client.IncompleteRead(b""))),
+], ids=["times-out", "over-the-cap", "cut-short", "read-cut-short"])
+def test_a_scan_whose_report_step_raises_fails_by_name_after_the_bounded_teardown(tmp_path, monkeypatch, capsys, raised, reason):
+    w = load_active()
+    proc = ScriptedProc(stops=False)
+    zap = ShutdownWatchZap(capsys, raised(w))
+    rc = run_scan_main(w, tmp_path, monkeypatch, zap, proc, log=b"TAIL-OF-ZAPS-LOG")
+    after = capsys.readouterr()
+    out, err = zap.at_shutdown.out + after.out, zap.at_shutdown.err + after.err
+    assert rc == 3, err
+    assert out == ""
+    assert err.splitlines()[0] == f"zap active: {reason}", err
+    assert "TAIL-OF-ZAPS-LOG" in err and '"kind": "zap_active_summary"' not in err
+    # The teardown mark belongs only to a call whose report is whole on stdout, so a failed call
+    # whose ZAP would not stop carries none.
+    assert TEARDOWN not in err, err
+    assert proc.events == [("wait", 30), ("kill",), ("wait", 30)] and proc.exited, proc.events
+
+
+# active.py `sys.exit(entry(sys.argv[1:]))` under __main__ deleted: run as a script, as the image's entrypoint and
+# its build's load check run it, the file does its work. On the mutant it did nothing and exited 0. zap/baseline.py's
+# __main__ is the same shape, `sys.exit(main())`, with no load check, and is held to the first half.
+@pytest.mark.parametrize("script", ["zap-active/active.py", "zap/baseline.py"])
+def test_the_wrapper_run_as_a_script_with_no_arguments_exits_2(tmp_path, script):
+    ran = subprocess.run([sys.executable, "-B", str(ROOT / script)], cwd=tmp_path, env=childenv.child_env(tmp_path / "home"), capture_output=True,
+                         text=True, timeout=60, check=False)
+    assert ran.returncode == 2 and "the following arguments are required" in ran.stderr, ran.stderr
+    assert ran.stdout == ""
+    # The shape the two share, read from each file rather than assumed.
+    text = (ROOT / script).read_text()
+    assert text.rstrip().splitlines()[-2:] == ['if __name__ == "__main__":', "    sys.exit(" + ("entry(sys.argv[1:])" if "active" in script else "main()") + ")"]
+
+
+def test_the_active_wrapper_run_as_a_script_fails_its_load_check_where_zap_cannot_start(tmp_path):
+    w = load_active()
+    # ZAP's jar (active.py ZAP_JAR) is in the image alone, so here ZAP cannot start and the check must refuse.
+    assert not Path(w.ZAP_JAR).exists()
+    # The child starts active.py JAVA, which exits on the missing jar where it is a Linux binary, as in the image.
+    # Anywhere else it is missing, so the check would end in a traceback, or a stub that can open a dialog.
+    if sys.platform != "linux" or not os.access(w.JAVA, os.X_OK):
+        pytest.skip(f"needs {w.JAVA} to be an executable Linux binary, as in the image")
+    # In a session of its own, so a timeout kills the Java the check started along with it.
+    proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "zap-active" / "active.py"), "--self-check"], cwd=tmp_path,
+                            env=childenv.child_env(tmp_path / "home"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=300)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise
+    # The check's own refusal, not a crash on the way to it.
+    assert proc.returncode == 1 and "zap active: the load check failed: ZAP exited with " in err, (proc.returncode, err)
+    assert "Traceback" not in err and "ZAP has loaded every rule" not in err and out == "", err
+
+
+# zap/harden.py version, its `text = (text or "").strip()` deleted: the function's own contract, as its signature
+# `str | None` says, held apart from its one caller, which strips the text itself.
+def test_harden_reads_a_version_from_none_padded_or_empty_text():
+    h = load_harden()
+    assert h.version(None) is None
+    assert h.version(" 0.26.0 ") == (0, 26, 0) and h.version("\t84\n") == (84, 0, 0)
+    assert h.version("") is None and h.version("  ") is None
 
 
 # --- the wrapper: a scan that reached nothing exits 4 -------------------------------------
@@ -1286,12 +2981,61 @@ def test_the_built_zap_image_passes_its_own_check_and_holds_no_importer():
     tag = images.ensure("zap", daemon=daemons.lanes())
     check = livelab.docker("run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check")
     assert check.returncode == 0, check.stderr
+    # The image built, so its check step saw this line; the image's own check prints it and nothing else.
+    assert check.stderr.splitlines() == [kept_line("baseline", 11)], check.stderr
     probe = livelab.docker(
         "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
-        "import glob, importlib.util, os; print(sorted(os.listdir('/usr/bin')), os.listdir('/usr/sbin'), os.listdir('/usr/local/bin'), os.path.exists('/usr/lib/gcc'), importlib.util.find_spec('pip'), len(glob.glob('/zap/plugin/*.zap')))",
+        "import glob, importlib.util, os; print(sorted(os.listdir('/usr/bin')), os.listdir('/usr/sbin'), os.listdir('/usr/local/bin'), os.path.exists('/usr/lib/gcc'), importlib.util.find_spec('pip'), len(glob.glob('/zap/plugin/*.zap')), sorted(os.listdir('/opt/knight')))",
     )
     assert probe.returncode == 0, probe.stderr
-    assert probe.stdout.strip() == "['java', 'python3', 'python3.11'] [] [] False None 11"
+    # The check step adds no file to the image.
+    assert probe.stdout.strip() == "['java', 'python3', 'python3.11'] [] [] False None 11 ['baseline.py', 'harden.py']"
+
+
+@live
+def test_the_active_image_builds_and_its_check_passes():
+    from knight import images
+
+    tag = images.ensure("zap-active", daemon=daemons.lanes())
+    check = livelab.docker("run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check", "active")
+    assert check.returncode == 0, check.stderr
+    # The image built, so both its check steps saw their lines; the image's own check prints this one and nothing else.
+    assert check.stderr.splitlines() == [kept_line("active", 13)], check.stderr
+    probe = livelab.docker(
+        "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
+        "import glob, json, os; print(json.dumps([sorted(os.listdir('/usr/bin')), sorted(os.listdir('/opt/knight')), sorted(os.path.basename(p) for p in glob.glob('/zap/plugin/*.zap')),"
+        " sorted(os.listdir('/tmp')), sorted(os.listdir('/var/tmp'))]))",
+    )
+    assert probe.returncode == 0, probe.stderr
+    usr_bin, knight, shipped, tmp, var_tmp = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert usr_bin == ["java", "python3", "python3.11"] and knight == ["active.py", "harden.py"]
+    # The build's load check left nothing where it could write: /tmp holds the base image's own folder alone.
+    assert tmp == ["hsperfdata_root"] and var_tmp == []
+    assert len(shipped) == 13 and "ascanrules-release-84.zap" in shipped and "ascanrules-release-78.zap" not in shipped
+    assert OAST[0] in shipped and "oast-beta-0.24.0.zap" not in shipped
+    # The baseline image is unchanged by the active one: the same eleven add-ons, no active rules.
+    baseline = livelab.docker("run", "--rm", "--entrypoint", "/usr/bin/python3", images.ensure("zap", daemon=daemons.lanes()), "-B", "/opt/knight/harden.py", "check", "baseline")
+    assert baseline.returncode == 0 and baseline.stderr.splitlines() == [kept_line("baseline", 11)], baseline.stderr
+
+
+@live
+def test_a_removed_syscall_is_refused_in_the_active_image():
+    # Under seccomp/zap-active.json, ptrace(PTRACE_TRACEME) fails with EPERM; under Docker's own
+    # default, with every other hardening word the same, it succeeds.
+    from knight import images
+
+    tag = images.ensure("zap-active", daemon=daemons.lanes())
+    call = ("import ctypes; libc = ctypes.CDLL(None, use_errno=True); rc = libc.ptrace(0, 0, None, None);"
+            " print(rc, ctypes.get_errno() if rc else 0)")
+    hardened = ("run", "--rm", "--network", "none", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true")
+    confined = livelab.docker(*hardened, "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+                              "--entrypoint", "/usr/bin/python3", tag, "-c", call)
+    assert confined.returncode == 0, confined.stderr
+    assert confined.stdout.split() == ["-1", "1"]
+    default = livelab.docker(*hardened, "--entrypoint", "/usr/bin/python3", tag, "-c", call)
+    assert default.returncode == 0, default.stderr
+    assert default.stdout.split() == ["0", "0"]
 
 
 # The image as Knight runs it, with no network: the live tests below start it this way.
@@ -1318,6 +3062,109 @@ def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
     seen = result["requests"]
     assert seen and {r["path"] for r in seen} >= {"/", "/openapi.json", "/service.wsdl"}
     assert {(r["port"], r["method"]) for r in seen} <= {(8000, "GET"), (8000, "HEAD")}, seen
+
+
+def rate_target(host, address):
+    """tests/live/zap_rate_target.py run in the built active image as Knight runs it, under its seccomp profile and
+    with no network, with active.py given `host` for the target the script serves on `address`."""
+    from knight import images
+
+    tag = images.ensure("zap-active", daemon=daemons.lanes())
+    return livelab.docker(
+        "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={ROOT / 'seccomp' / 'zap-active.json'}",
+        "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
+        # Loopback carries ::1 whatever the daemon does for IPv6 on its networks.
+        "--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.lo.disable_ipv6=0",
+        "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_rate_target.py", host, address,
+        timeout=900,
+    )
+
+
+# The active scan sets a ZAP rate limit rule and reads it back, which shows ZAP kept the rule
+# and not that it matches the target's requests. This counts the sends a target sees against the clock, with the image
+# run as Knight runs it, under its seccomp profile and with no network. A rule that matched nothing would let the
+# scanner send as fast as the target answers. Over any stretch of the scan the target sees at most the rate times its
+# length, plus one second's worth for a limiter that lets a short burst through after an idle spell, plus `slack`
+# seconds for the target's own clock reading. An IPv6 literal origin is refused before ZAP starts, which the test
+# after this one shows.
+#
+# rate6.lab.test is a name the hosts file active.py hands Java resolves to ::1 alone, so ZAP
+# reaches the target by name over IPv6. The target's server socket is IPv6 and every send it saw came from ::1. Like
+# its two siblings this runs with no network, on the container's loopback, so it needs nothing of
+# lab/compose.ipv6.yaml, which is the lab network's IPv6 half for tests that run on the lab network.
+#
+# ::ffff:127.0.0.1 is the IPv4-mapped spelling Knight reads as 127.0.0.1 and hands on as written,
+# which the wrapper reads first as 127.0.0.1, so ZAP reaches the target over IPv4 at the scope's rate.
+@live
+@pytest.mark.parametrize(("host", "address"), [("rate.lab.test", "127.0.0.1"), ("rate6.lab.test", "::1"), ("::ffff:127.0.0.1", "127.0.0.1")])
+def test_the_active_scan_holds_the_sends_a_target_sees_to_the_scopes_rate(host, address):
+    slack = 0.25
+    probe = rate_target(host, address)
+    assert probe.returncode == 0, probe.stderr[-2000:]
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert result["rc"] == 0, probe.stderr[-2000:]
+    rate = result["rate"]
+    assert result["summary"]["rate"] == rate == 2 and result["summary"]["rules"] == ["40018"]
+    assert result["family"] == ("AF_INET6" if ":" in address else "AF_INET")
+    assert {peer for _, _, _, peer in result["sends"]} == {address}, result["sends"]
+    times = [t for t, _, _, _ in result["sends"]]
+    assert {m for _, m, _, _ in result["sends"]} <= {"GET", "HEAD"}
+    # The spider's few pages and then a minute of the SQL injection rule on four query parameters.
+    assert len(times) >= 20, result["sends"]
+    worst = max((j - i - rate * (times[j] - times[i] + slack), i, j) for i in range(len(times)) for j in range(i + 1, len(times)))
+    assert worst[0] <= rate, (f"sends {worst[1]} to {worst[2]} came {times[worst[2]] - times[worst[1]]:.3f} seconds apart at a rate of {rate}",
+                              len(times), times[-1])
+
+
+# The [::1] parameter the rate test held, which failed with ascan/scan's url_not_found since
+# ZAP 2.17.0 escapes a literal's brackets, is now the live proof of the refusal. The image refuses the literal before
+# ZAP starts, says why, and the target, serving on ::1 the whole time, sees no request.
+@live
+def test_the_active_image_refuses_an_ipv6_literal_origin_and_the_target_sees_no_request():
+    probe = rate_target("[::1]", "::1")
+    assert probe.returncode == 0, probe.stderr[-2000:]
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert result["rc"] == 2, probe.stderr[-2000:]
+    assert IPV6_LITERAL_REASON in probe.stderr, probe.stderr[-2000:]
+    assert result["summary"] is None and result["sends"] == []
+
+
+# active.py loopback: the unit tests load the wrapper into the test's own Python, and
+# the image runs it on its Python 3.11, whose ipaddress answers is_loopback False for ::ffff:127.0.0.1 where 3.13 and
+# later answer True. This runs the image's own active.py under the image's python3, with no network, so a difference
+# between the two Pythons in how the wrapper reads an address shows here.
+MAPPED_PROBE = (
+    "import importlib.util, ipaddress, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('active', '/opt/knight/active.py')\n"
+    "m = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(m)\n"
+    "loop = ['::ffff:127.0.0.1', '::ffff:127.255.0.9', '::ffff:10.0.0.1', '::ffff:0.0.0.0', '::1', '::', '127.0.0.1', '0.0.0.0']\n"
+    "hosts = ['::ffff:127.0.0.1', '::FFFF:203.0.113.9.', '[::ffff:127.0.0.1]', '[0:0:0:0:0:FFFF:CB00:7109]', '[::ffff:203.0.113.99', 'x::ffff:203.0.113.9]', '2002:cb00:7109::1']\n"
+    "print(json.dumps({'version': sys.version, 'stdlib': ipaddress.ip_address('::ffff:127.0.0.1').is_loopback,"
+    " 'loopback': {a: m.loopback(ipaddress.ip_address(a)) for a in loop}, 'knight_host': {h: m.knight_host(h) for h in hosts}}))\n"
+)
+
+
+@live
+def test_the_active_images_python_reads_mapped_addresses_as_the_wrapper_means():
+    from knight import images
+
+    tag = images.ensure("zap-active", daemon=daemons.lanes())
+    probe = livelab.docker("run", "--rm", "--network", "none", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL",
+                           "--security-opt", "no-new-privileges:true", "--entrypoint", "/usr/bin/python3", tag, "-B", "-c", MAPPED_PROBE)
+    assert probe.returncode == 0, probe.stderr
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+    print(f"the active image {tag} runs python3 {result['version']}")
+    # The image's Python is 3.11 (harden.py ALLOWED_BIN keeps python3.11), and its stdlib reads a mapped loopback
+    # address as not loopback, so active.py's own reading of the mapped address is what holds.
+    assert result["version"].startswith("3.11."), result["version"]
+    assert result["stdlib"] is False
+    assert result["loopback"] == {"::ffff:127.0.0.1": True, "::ffff:127.255.0.9": True, "::ffff:10.0.0.1": False, "::ffff:0.0.0.0": False,
+                                  "::1": True, "::": False, "127.0.0.1": True, "0.0.0.0": False}
+    assert result["knight_host"] == {"::ffff:127.0.0.1": "127.0.0.1", "::FFFF:203.0.113.9.": "203.0.113.9", "[::ffff:127.0.0.1]": "127.0.0.1",
+                                     "[0:0:0:0:0:FFFF:CB00:7109]": "203.0.113.9", "[::ffff:203.0.113.99": "[::ffff:203.0.113.99",
+                                     "x::ffff:203.0.113.9]": "x::ffff:203.0.113.9]", "2002:cb00:7109::1": "2002:cb00:7109::1"}
 
 
 @live
@@ -1626,6 +3473,24 @@ def test_programs_anywhere_outside_the_allow_list_are_found(tmp_path):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_bytes(data)
     assert h.stray_programs(str(tmp_path)) == ["/usr/lib/gnupg/dirmngr", "/usr/lib/systemd/systemd-executor", "/var/lib/dpkg/info/x.postinst"]
+
+
+def test_each_image_allows_its_own_wrapper_and_no_other(tmp_path, monkeypatch):
+    # The baseline image's allow list is the one it had before the active image existed: active.py in a baseline tree is
+    # a stray program, and baseline.py in an active tree is one too. The build check names it in each mode.
+    (tmp_path / "plugins").mkdir()
+    h = planted(tmp_path / "plugins", monkeypatch, {})
+    tree = tmp_path / "image"
+    for rel in ("opt/knight/baseline.py", "opt/knight/active.py", "opt/knight/harden.py"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_bytes(b"#!/usr/bin/python3\n")
+    real = load_harden().stray_programs
+    assert real(str(tree)) == real(str(tree), "baseline") == ["/opt/knight/active.py"]
+    assert real(str(tree), "active") == ["/opt/knight/baseline.py"]
+    monkeypatch.setattr(h, "stray_programs", lambda root="/", mode="baseline": real(str(tree), mode))
+    assert "/opt/knight/active.py is a program outside the allow list" in h.check("baseline")
+    assert "/opt/knight/baseline.py is a program outside the allow list" in h.check("active")
+    assert "/opt/knight/active.py is a program outside the allow list" not in h.check("active")
 
 
 @needs_opa

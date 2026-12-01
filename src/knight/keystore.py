@@ -763,6 +763,40 @@ def _leftovers_refusal(engagement: str, entries: list[dict[str, Any]], chain: tu
     return None
 
 
+def missing_chain_refusal(engagement: str, entries: list[dict[str, Any]]) -> str | None:
+    """Why a call of `engagement` may not run while its audit chain holds no entries but state it sealed is on disk, or
+    None. It is read only: it makes no key, caches no card and writes nothing of its own; a read of the SQLite queue
+    through `_stored`, in write-ahead-logging mode, may leave its `-wal` and `-shm` sidecars beside it.
+
+    The hole it closes (net_chain_refusal): audit.entries reads an absent chain, and a present one of zero bytes,
+    as an empty list, so a knight-net call of an engagement whose chain was removed, lost or cut short at creation would
+    run though the chain that names its state is gone. `entries` is that verified read, the caller's, so an unreadable
+    chain, which audit.entries refuses, is the caller's own fail-closed branch, not this one. `_stored` may raise
+    KeystoreError when a place cannot be read; the caller turns it into a fail-closed refusal, so a call does not run
+    while the store cannot be read. The decision is built only from `_left`, `_stored` and whether a chain file is there
+    (audit.chain_path, os.path.exists)."""
+    if entries:
+        return None
+    left = _left(engagement)
+    stored = _stored(engagement)
+    if not left and stored is None:
+        return None  # a fresh engagement with nothing sealed; its first call writes the chain
+    parts = []
+    if left:
+        folder = records.keys_dir(engagement)
+        names = " and ".join(str(folder / name) for name in left)
+        parts.append(f"{names} {'are' if len(left) > 1 else 'is'} there")
+    if stored is not None:
+        parts.append(f"the store holds {stored}")
+    found = ", and ".join(parts)
+    abandon = (f"or, to abandon the engagement on purpose, run knight halt {engagement} --reason <why>, then knight "
+               f"engagement close {engagement}, and go on under a new engagement id")
+    chain = audit.chain_path(engagement)
+    where = f"has no audit chain at {chain}" if not os.path.exists(chain) else f"has an audit chain of zero bytes at {chain}"
+    return (f"engagement {engagement} {where}, yet {found}. Its chain was removed, lost, or cut short at creation, and no "
+            f"call runs on knight-net until the chain that names its state is restored from a backup, {abandon}")
+
+
 def _set_aside(folder: Path, names: list[str]) -> list[str]:
     """Move each key file in `names` to a dated name no file holds. Nothing is deleted or written over.
 

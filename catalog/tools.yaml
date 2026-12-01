@@ -25,6 +25,11 @@
 #         in_house (written for Knight; upstream is this repository).
 # wrapper: optional folder in this repository holding Knight's own code
 #         around a third-party tool (for example crawler/ around Scrapling).
+# extra_builds: optional list of further folders whose images Knight builds
+#         around the same third-party tool, beside its wrapper (zap-active/
+#         beside zap/). A profile may build from one. Each holds no tool.lock,
+#         and its Dockerfile builds from the base the wrapper folder's
+#         tool.lock locks, so the images move to a new base together.
 # single_port: optional list of profiles that reach one port of the target.
 #         Their profile file names the port input under egress_port; the gate
 #         refuses a call to one without the port the harness read from it
@@ -133,6 +138,7 @@ catalog:
       status: current
       origin: third_party
       wrapper: zap/
+      extra_builds: [zap-active]
       license: Apache-2.0
       upstream: https://github.com/zaproxy/zaproxy
       profiles:
@@ -140,10 +146,9 @@ catalog:
         active: exploit
       profile_never_auto:
         active: [data_change]
-      planned_profiles: [active]
-      single_port: [baseline]
+      single_port: [baseline, active]
       last_reviewed: 2026-10-16
-      notes: Knight runs ZAP 2.17.0 inside its own image (zap/baseline.py), spider and passive scanner only, sending only GET and HEAD to one origin. The image keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile is classed here so the gate refuses it without an approval, and has no profile file yet, so knight run refuses it too
+      notes: Knight runs ZAP 2.17.0 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's
     playwright:
       lanes: [web, ai, identity]
       class: scan
@@ -341,7 +346,8 @@ catalog:
       upstream: https://github.com/ET-sec/knight
       profiles:
         request: verify
-      single_port: [request]
+        active: verify
+      single_port: [request, active]
       last_reviewed: 2026-10-29
       notes: Knight's own standard library replay tool (replay/replay.py), which resends one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge
     schemathesis:

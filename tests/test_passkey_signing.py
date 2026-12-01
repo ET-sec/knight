@@ -12,6 +12,7 @@ from opabin import needs_opa
 
 from knight import approval, audit, authenticator, batch, cli, decision, doctor, passkey, records, run, schema, scope
 from softauth import SoftAuthenticator
+from test_binding import reclassed
 from test_decision import docker, home, keys  # noqa: F401 - fixtures
 
 # The edition rules are tested here from settings files, and team and enterprise refuse to start until they have code (MODE-01).
@@ -287,10 +288,12 @@ SCAN = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap"
 
 
 @pytest.fixture
-def exploit_scan(monkeypatch, rootless_daemon):
+def exploit_scan(monkeypatch, tmp_path, rootless_daemon):
     from knight import profile
 
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
+    # binding.members refuses a profile whose class is not the catalog's.
+    reclassed("nmap", "exploit", tmp_path, monkeypatch)
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
     monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))

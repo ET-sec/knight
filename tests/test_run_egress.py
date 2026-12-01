@@ -320,7 +320,7 @@ def test_proxied_bytes_do_not_count_toward_the_calls_output_cap(verified, home, 
 def replay_root(tmp_path, monkeypatch):
     """A copy of the repository in which the replay profile opts in to the proxy, read in place of the checkout."""
     root = tmp_path / "repo"
-    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "replay", "egress", "wrapper"):
+    for name in ("catalog", "profiles", "guard", "holder", "nmap", "zap", "replay", "egress", "wrapper", "seccomp"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     read_from(root, monkeypatch)
     path = root / "profiles" / "web" / "replay.request.yaml"
@@ -1026,7 +1026,7 @@ def test_a_proxied_head_replay_reads_a_content_length_reply_head_only(verified, 
     head_reply = b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nServer: lab\r\n\r\n"  # a body promised, none framed (HEAD)
     assert egress.parse_reply(head_reply, b"HEAD") is not None and egress.parse_reply(head_reply, b"GET") is None
     fake.egress_report = exchanged((sent, head_reply))
-    got = replay(verified, None, ftp["id"], run_id="g6")
+    got = replay(verified, None, ftp["id"], run_id="g6", inputs={"finding": ftp["id"], "scheme": "http", "port": 3000, "sends": 1})
     assert got.status == "done", got.reasons
     assert [r["status"] for r in got.responses] == [200], got.responses
     assert got.responses[0].get("error") is None, got.responses  # read head only, not marked unread

@@ -27,6 +27,19 @@
 # address.
 # The call's chain entry carries replay_of: the finding, the tool and profile
 # that found it, and the SHA-256 of the request built for it.
+#
+# A call with controls 1 ends with one control send: the same request to
+# {replay.control_path}, the finding's path with the attacked parameter left
+# empty, which the harness builds (findings.request). The verifier asks for it
+# on the first call of a request whose row reads the reply's body, so a page
+# that shows the marker to every request is not taken for the attack. The
+# control's arguments are part of the call's argv, so the argument hash an
+# approval signs binds it; a call with controls 0 has the argv it had before.
+#
+# Every replay runs under seccomp/replay.json, Docker's default seccomp
+# profile less the calls one process uses to trace or read another, as ZAP's
+# active profile does, so a replay of exploit work never runs under Docker's
+# default. The file's SHA-256 is bound into exec_sha256.
 id: replay.request
 tool: replay
 lane: web
@@ -41,6 +54,7 @@ mode_input: scheme
 # The egress guard opens the approved address on this one port and nothing else; the gate checks the
 # call carries it (catalog single_port).
 egress_port: port
+seccomp: replay
 inputs:
   finding: {type: finding}
   scheme: {type: enum, values: [http, https], default: http}
@@ -50,19 +64,25 @@ inputs:
   # a call above 1 waits the gap before its one send, and the ordinal makes each call's arguments its own.
   sends: {type: int, min: 1, max: 3, default: 3}
   ordinal: {type: int, min: 1, max: 3, default: 1}
+  # One control send after the sends, or none. It is one more request to the target.
+  controls: {type: int, min: 0, max: 1, default: 0}
 argv_by_profile:
   http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1", --proxy, "{proxy.url}", --trust, "{proxy.trust}"]
   https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "1", --proxy, "{proxy.url}", --trust, "{proxy.trust}"]
+# Arguments added at the end of the command line only when the named int input is above 0 (profile.validate checks
+# them as it checks the templates), so a call that asks for no control keeps its argv and argument hash.
+argv_when_set:
+  controls: [--controls, "{inputs.controls}", --control-path, "{replay.control_path}"]
 forbidden_flags: []
 capabilities: []
-# Three sends of at most 20 seconds each and two one-second gaps fit well inside this.
+# Three sends and a control of at most 20 seconds each and three one-second gaps fit well inside this.
 timeout_seconds: 120
 memory: 128m
 pids: 16
 parser: replay_v1
 evidence: [stdout_jsonl]
-# What `knight plan --estimate` counts (decision 0017): the call's sends input, three when it is left out, and nothing
-# more. The floor below is used only when a call carries no sends value.
+# What `knight plan --estimate` counts (decision 0017): the call's sends input, three when it is left out, plus its
+# controls input, the one control send a call may add. The floor below is used only when a call carries no sends value.
 estimate:
   requests_at_least: {http: 3, https: 3}
 # The egress proxy: one exchange per send, no body on a GET or a HEAD.

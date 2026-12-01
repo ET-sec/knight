@@ -1890,7 +1890,7 @@ PLANTED_IN_SCRIPTS = tuple(PLANTED_AS)
 # The checker's own import list: by name from
 # its file in scripts/, the scripts beside it that it imports, and from src/, the package knight. Nothing else is ever
 # looked up in scripts/, src/ or the repository root during a run.
-GUEST_SCRIPTS = ("facts", "livemods", "locked_policy", "make_metrics", "pins", "tracked")
+GUEST_SCRIPTS = ("facts", "livemods", "locked_policy", "make_metrics", "make_seccomp", "pins", "tracked")
 SUMMARY = re.compile(r"[0-9]+ errors, [0-9]+ warnings")
 # A sitecustomize.py for the checker's child. A path hook first on sys.path_hooks wraps the finder of every folder on
 # the import path and notes each name looked up in it, from the moment python -m starts runpy, marked "before", and

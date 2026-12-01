@@ -218,23 +218,34 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     lines = capsys.readouterr().out.splitlines()
     nmap = binding.exec_sha256("scout", "nmap")
     zap = binding.exec_sha256("web", "zap", "baseline")
+    active = binding.exec_sha256("web", "zap", "active")
     assert f"{'':<15} exec_sha256 scout/nmap: {nmap}" in lines
     # A one-port profile's hash holds its port, so the line names the default it was taken with.
     assert f"{'':<15} exec_sha256 web/zap/baseline: {zap} (port 80, its default; another port has another hash)" in lines
+    assert f"{'':<15} exec_sha256 web/zap/active: {active} (port 80, its default; another port has another hash)" in lines
     assert f"{'':<15} exec_sha256 web/replay/request: none until a call names its inputs (finding None is not a finding id: F- and 24 lower-case hex digits)" in lines
     # An OSINT lookup needs no approval, so it binds no hash.
     assert not [line for line in lines if "exec_sha256 osint/" in line]
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows["nmap"]["exec_sha256"] == {"scout/nmap": nmap}
-    assert rows["zap"]["exec_sha256"] == {"web/zap/baseline": zap}
-    assert rows["replay"]["exec_sha256"] == {"web/replay/request": None}
+    assert rows["zap"]["exec_sha256"] == {"web/zap/active": active, "web/zap/baseline": zap}
+    assert rows["replay"]["exec_sha256"] == {"web/replay/request": None, "web/replay/active": None}
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
-    # docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and mcp/mcp-call/call_token as the
-    # two exploit class profiles tools list hashes since K4, and say no capture class profile has a file; their
-    # standing-entry examples name profiles that have none.
+    # docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call, mcp/mcp-call/call_token (since K4)
+    # and web/zap/active as the exploit class profiles tools list hashes, and say no capture class
+    # profile has a file. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
+    # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
+    # grandfathered Metasploit. A new exploit or capture class profile with a hash fails here, so the scope.md example
+    # is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
-    assert classes and {name for name, c in classes.items() if c in {"exploit", "capture"}} == {"mcp/mcp-call/call", "mcp/mcp-call/call_token"}
+    assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {"mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active"}
+    scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
+    assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
+    example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
+    entries = [line for line in example.splitlines() if line.lstrip().startswith("- {")]
+    assert entries and not [line for line in entries if "tool: zap" in line and "profile: active" in line]
+    assert "web/zap/active" not in example
 
 
 # Knight's agent fingerprint probe entered the catalog as proposed, and became current with
@@ -335,8 +346,9 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once; the holder, the mcpfuzz folder, the egress proxy and the
-    # agent probe are harness images too; the third-party folders are left to knight tools install.
-    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
+    # agent probe are harness images too, and zap-active carries no tool.lock of its own (it builds from the
+    # line zap/tool.lock locks), so it is built here; the third-party folders are left to knight tools install.
+    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
     assert "osint: knight-osint:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
@@ -349,7 +361,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
+    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):

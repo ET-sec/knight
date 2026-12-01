@@ -69,8 +69,9 @@ def named_pull(pull: dict) -> dict:
     return {"entry": pull["seq"], "time": pull["time"], "file_sha256": pull["data"]["file_sha256"], "alerts_read": pull["data"]["alerts_read"]}
 
 
-def tiers(scoped, at=None, renderer=None) -> tuple[bytes, bytes]:  # noqa: F811 - the fixture's value
-    """The full and the sanitized tier at `at` (the head when None), built and rendered without writing anything."""
+def tiers(scoped, at=None, renderer="knight.report/4") -> tuple[bytes, bytes]:  # noqa: F811 - the fixture's value
+    """The full and the sanitized tier at `at` (the head when None), built and rendered without writing anything. The
+    Joust renderer knight.report/4 by default, since this file tests it and it is no longer the newest renderer."""
     r = report()
     more = {} if renderer is None else {"renderer": renderer}
     model = r.build(ENGAGEMENT, scoped[0], at, r.load_notes(NOTES), **more)
@@ -605,12 +606,15 @@ def alert_words(alert: str) -> list[str]:
 def test_the_golden_lab_joust_reports_match(home, tmp_path, keys, signed, docker, monkeypatch):  # noqa: F811
     assert not set(JOUST_GOLDEN.values()) & MAIN_RENDERS
     path, pub, _before, written = joust_lab(tmp_path, keys, signed, docker, monkeypatch)
+    # The committed pair is the default renderer's, since knight report render (test below) names no renderer: that is
+    # knight.report/5, which lists the Joust's verdicts in section 5 as knight.report/4 does and adds no isolation basis
+    # line over a chain with no knight-net call.
     full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / "out")
     golden(JOUST_GOLDEN["full"], full.read_bytes())
     golden(JOUST_GOLDEN["sanitized"], clean.read_bytes())
     full, clean = full.read_bytes(), clean.read_bytes()
     for raw in (full, clean):
-        assert b"Renderer\\: `knight.report/4`" in raw
+        assert b"Renderer\\: `knight.report/5`" in raw
         joust_section(raw, written)
     assert [cid for _shown, cid in fact_lines(clean, 5)] == [cid for _shown, cid in fact_lines(full, 5)]
     # The sanitized tier names no target or address a verdict holds, and no tier holds text an alert carried.
@@ -651,6 +655,7 @@ def test_the_golden_lab_pair_without_verdicts_is_unchanged(home, tmp_path, keys,
     _path, _pub, before, written = joust_lab(tmp_path, keys, signed, docker, monkeypatch)
     assert written and all(e["seq"] > before for e in written)
     r = report()
-    model = r.build(ENGAGEMENT, scope.verify(*signed), before, r.load_notes(NOTES))
+    # LAB_GOLDEN is the knight.report/3 pair, so the pre-verdict chain is rendered at that renderer to match it.
+    model = r.build(ENGAGEMENT, scope.verify(*signed), before, r.load_notes(NOTES), renderer="knight.report/3")
     assert r.render(model, "full") == (GOLDEN / LAB_GOLDEN["full"]).read_bytes()
     assert r.render(r.sanitize(model, ENGAGEMENT), "sanitized") == (GOLDEN / LAB_GOLDEN["sanitized"]).read_bytes()

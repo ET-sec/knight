@@ -1,6 +1,6 @@
 """Two of the three dry runs that ask the gate, knight run --calls --dry-run and knight plan --dry-run, under a scope
 that plans knight-net for its web calls. The third, knight ci --dry-run, prints each call through the same _dry_blocks
-as knight run --calls --dry-run.
+as knight run --calls --dry-run. knight gate check, which reaches no daemon either, prints the same line after its allow.
 
 This file imports knight.cli, knight.audit, knight.scope and the test helpers, never knight.run, knight.admission or
 knight.container."""
@@ -123,4 +123,20 @@ def test_plan_dry_run_prints_the_knight_net_line_beside_a_candidate_the_gate_ref
     assert outside.index("  gate, before the name lookup: refuse\n") < outside.index(NET_LINE)
     assert outside.endswith(NET_LINE)
     assert out.endswith("dry run: 1 candidates, 0 allowed, 1 refused; nothing ran and nothing was written\n")
+    assert audit.entries("lab-001") == []
+
+
+@needs_opa
+def test_gate_check_names_the_knight_net_line_after_its_allow_and_a_lanes_call_prints_allow_alone(net_scope, tmp_path, capsys):
+    # Failed before its fix: knight gate check printed a bare allow for a ZAP call
+    # whose planned daemon is knight-net, where the three dry runs print the line that the daemon and its confinement
+    # are checked only when the call runs. It now prints that line once, after the allow. The scout call, which runs on
+    # the lanes daemon under the same scope, still prints allow and nothing more.
+    outputs = []
+    for call in (ZAP, NMAP):
+        path = tmp_path / f"{call['tool']}.json"
+        path.write_text(json.dumps(call))
+        assert cli.main(["gate", "check", "--scope", str(net_scope[0]), "--pub", str(net_scope[1]), "--call", str(path)]) == 0
+        outputs.append(capsys.readouterr().out)
+    assert outputs == ["allow\n" + NET_LINE, "allow\n"]
     assert audit.entries("lab-001") == []

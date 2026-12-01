@@ -372,8 +372,14 @@ def test_a_lab_n_with_the_capture_upload_dropped_is_refused(lab_list):
 
 # The same edit made to BOTH lab and lab-2 kept them equal, so the older rules passed it.
 # lab is now held to the pinned LAB_STEPS constant, not only to lab-N, so the edit is refused in both jobs.
+def _lab_names(doc):
+    """Every lab job in the doc (lab, lab-2, lab-3, ...), so a helper that puts "all lab jobs" on a shape covers each;
+    a lab job is lab or lab-<n> (LAB_JOB in scripts/check_repo.py)."""
+    return [n for n in doc["jobs"] if n == "lab" or (n.startswith("lab-") and n[len("lab-"):].isdigit())]
+
+
 def _both(doc, fn):
-    for name in ("lab", "lab-2"):
+    for name in _lab_names(doc):
         fn(doc["jobs"][name])
 
 
@@ -448,15 +454,15 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-# The two sets of lab jobs the rule accepts: lab and lab-2, or those and lab-3 (ZAP's job), widened before
-# the workflow change that adds lab-3, as the guard judges with main's copy (docs/maintenance.md, The workflow guard).
-LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2"}), frozenset({"lab", "lab-2", "lab-3"}))
+# The one set of lab jobs the rule accepts: lab, lab-2 and lab-3 (ZAP's job). A new lab job widens it to
+# two sets first, as the guard judges with main's copy (docs/maintenance.md, The workflow guard).
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3"}),)
 
 
 def _names_refused(*names):
-    return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2') or"
-            " ('lab', 'lab-2', 'lab-3') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull"
-            " request that merges before the ci.yml change that adds it, since the workflow guard judges with main's copy"]
+    return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2', 'lab-3')"
+            " (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull request that merges"
+            " before the ci.yml change that adds it, since the workflow guard judges with main's copy"]
 
 
 def _move_to(name):
@@ -474,7 +480,7 @@ def _fold_into(doc, name, into):
     del doc["jobs"][name]
 
 
-def test_the_lab_job_name_sets_are_lab_and_lab_2_with_or_without_lab_3():
+def test_the_lab_job_name_sets_are_lab_lab_2_and_lab_3():
     assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
 
 
@@ -483,52 +489,35 @@ def test_the_real_lab_jobs_are_one_of_the_sets():
     assert frozenset(_lab_jobs(doc)) in LAB_JOB_NAME_SETS
 
 
-def test_a_lab_3_beside_lab_and_lab_2_passes(lab_list):
-    # lab-3 is named in LAB_JOB_NAME_SETS, so a ci.yml that adds it, with a live module moved onto it, passes.
-    assert lab_list.edit(_move_to("lab-3")) == []
-
-
 def test_the_lab_jobs_pass_in_any_order(lab_list):
     # A set, not a sequence: lab-3 written first and lab last passes as the sorted order does.
     def reorder(doc):
-        _move_to("lab-3")(doc)
         lab = {n: doc["jobs"].pop(n) for n in ("lab-3", "lab-2", "lab")}
         doc["jobs"].update(lab)
     assert lab_list.edit(reorder) == []
 
 
-def test_lab_and_lab_2_alone_pass(lab_list):
-    # The set main holds before the workflow change; any later lab job folded back into lab-2, whatever main lists today.
-    def only_two(doc):
-        for name in [n for n in _lab_jobs(doc) if n not in ("lab", "lab-2")]:
-            _fold_into(doc, name, "lab-2")
-    assert lab_list.edit(only_two) == []
+def test_lab_and_lab_2_alone_are_refused(lab_list):
+    # The set before lab-3, which the rule accepted only while lab-3 landed.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-3", "lab-2"))
+    assert errors == _names_refused("lab", "lab-2"), errors
 
 
 @pytest.mark.parametrize("name", ["lab-4", "lab-30", "lab-03"])
 def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
-    # M5: a lab-<n> no set names is refused, so it cannot take a module off lab's list without being named.
+    # M5: a lab-<n> no set names (lab-4 beside lab-3 among them) is refused, so it cannot take a module off lab's
+    # list without being named.
     errors = lab_list.edit(_move_to(name))
-    assert errors == _names_refused("lab", "lab-2", name), errors
-
-
-def test_a_lab_4_beside_lab_3_is_refused(lab_list):
-    errors = lab_list.edit(lambda doc: (_move_to("lab-3")(doc), _move_to("lab-4")(doc)))
-    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4"), errors
+    assert errors == _names_refused("lab", "lab-2", "lab-3", name), errors
 
 
 def test_lab_3_without_lab_2_is_refused(lab_list):
-    def swap(doc):
-        doc["jobs"]["lab-3"] = doc["jobs"].pop("lab-2")
-        for s in doc["jobs"]["lab-3"]["steps"]:
-            if "upload-artifact" in str(s.get("uses", "")):
-                s["with"]["name"] = "capture-witness-lab-3"
-    errors = lab_list.edit(swap)
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-2", "lab-3"))
     assert errors == _names_refused("lab", "lab-3"), errors
 
 
 def test_lab_alone_is_refused(lab_list):
-    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-2", "lab"))
+    errors = lab_list.edit(lambda doc: (_fold_into(doc, "lab-2", "lab"), _fold_into(doc, "lab-3", "lab")))
     assert errors == _names_refused("lab"), errors
 
 
@@ -617,14 +606,15 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total (1500 pushes it to ~3021 s) passes the 2400 s stop line.
+    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3021 s) passes the 2400 s stop line.
     errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 660 puts lab at ~2181 s, inside the 2160 to 2400 band. It is chosen close to 2160 so that dropping setup_seconds
-    # (38) or install_seconds (284) from the total would fall below 2160: both are load-bearing in the check.
+    # 660 puts lab at ~2181 s, inside the 2160 to 2400 band (the change's two heaviest modules moved to lab-3, so lab's base
+    # is back near the train's). It is chosen close to 2160 so that dropping setup_seconds (38) or install_seconds (284)
+    # from the total would fall below 2160: both are load-bearing in the check.
     errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 660.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
@@ -664,10 +654,10 @@ def test_a_lab_job_with_no_minutes_table_is_an_error(lab_minutes):
 
 
 def test_a_minutes_table_for_a_missing_lab_job_is_an_error(lab_minutes):
-    # A stale [lab-3] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger.
-    extra = '\n[lab-3]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-3.modules]\n"tests/test_zap.py" = 1.0\n'
+    # A stale [lab-4] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger.
+    extra = '\n[lab-4]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-4.modules]\n"tests/test_zap.py" = 1.0\n'
     errors, _ = lab_minutes.toml(lambda t: t + extra)
-    assert any("[lab-3]" in e and "does not hold" in e for e in errors), errors
+    assert any("[lab-4]" in e and "does not hold" in e for e in errors), errors
 
 
 def test_run_wires_in_check_lab_minutes():
@@ -1224,7 +1214,7 @@ def _joust(job, edits=JOUST_EDITS):
 
 
 def _both_joust(doc):
-    for name in ("lab", "lab-2"):
+    for name in _lab_names(doc):
         _joust(doc["jobs"][name])
 
 
@@ -1251,10 +1241,10 @@ def _before(job):
 
 
 def _from_before(fn):
-    """Part 3 switches ci.yml's lab jobs to the joust shape. The tests below were written for lab and lab-2 on
-    LAB_STEPS_BEFORE_JOUST, so each puts both jobs back on that shape, then makes its own edit."""
+    """Part 3 switches ci.yml's lab jobs to the joust shape. The tests below were written for the lab jobs on
+    LAB_STEPS_BEFORE_JOUST, so each puts every lab job (lab, lab-2, lab-3) back on that shape, then makes its own edit."""
     def edit(doc):
-        for name in ("lab", "lab-2"):
+        for name in _lab_names(doc):
             _before(doc["jobs"][name])
         fn(doc)
     return edit
@@ -1360,19 +1350,21 @@ HYBRID_POINTERS = {
 @pytest.mark.parametrize("hybrid", sorted(HYBRIDS))
 def test_a_hybrid_of_the_two_shapes_is_refused(lab_list, hybrid, job, other_shape):
     # A job that holds part of part 3's edits, or all of them with one changed, equals neither shape whole, and is
-    # refused whatever shape the other lab job holds. "every_edit_but_the_step" with the other job on the joust shape
+    # refused whatever shape the other lab jobs hold. "every_edit_but_the_step" with the other jobs on the joust shape
     # is the new step in one lab job only.
-    other = "lab-2" if job == "lab" else "lab"
+    others = [n for n in _lab_names(yaml.safe_load((REPO / CI).read_text())) if n != job]
 
     def edit(doc):
         HYBRIDS[hybrid](doc["jobs"][job])
         if other_shape == "joust":
-            _joust(doc["jobs"][other])
+            for name in others:
+                _joust(doc["jobs"][name])
 
     errors = lab_list.edit(_from_before(edit))
     assert errors, hybrid
     assert any(e.startswith(f"{CI}: the {job} job") and ("pinned lab step" in e or "steps, not" in e) for e in errors), errors
-    assert not any(e.startswith(f"{CI}: the {other} job") for e in errors), errors
+    for name in others:
+        assert not any(e.startswith(f"{CI}: the {name} job") for e in errors), (name, errors)
     assert all("LAB_STEPS_BEFORE_JOUST" in e for e in errors if e.startswith(f"{CI}: the {job} job")), errors
     # The error compares the job with the shape of its own length and points at the first differing
     # step by its number in the job and its place in that constant.

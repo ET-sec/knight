@@ -557,6 +557,11 @@ def _approve(args: argparse.Namespace) -> int:
     out = Path(args.out)
     out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
     print(f"approved {t(call['tool'])} on {t(call['target'])} for run {t(call['run_id'])} until {signed['expires']}; wrote {out}")
+    # The seeds a call names are in the argument hash just signed, so each is shown, in the order the command line
+    # holds them; the dry run above has already held them to the profile's rule.
+    seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
+    for seed in sorted(seeds) if isinstance(seeds, list) else []:
+        print(f"  seed {t(str(seed))}")
     return 0
 
 
@@ -598,6 +603,17 @@ def _check(args: argparse.Namespace) -> int:
         call["mcp_server"] = server
     # The daemon is the harness's to name as well, so a caller's own value is dropped here.
     call.pop("daemon", None)
+    # So is the work a replay resends (replay_of): knight run takes it from the finding the audit chain vouches for
+    # (run.replay_request), and so does a dry run of the call here, which refuses as knight run would when it does not build.
+    call.pop("replay_of", None)
+    if _replays(call):
+        dry = run.execute(dict(call), verified, Path(args.pub), dry_run=True)
+        if dry.status != "dry_run":
+            print("refuse")
+            for reason in dry.reasons:
+                print(f"  - {t(reason)}")
+            return 2
+        call["replay_of"] = dry.call["replay_of"]
     if args.approval:
         signed = approval.load_json(Path(args.approval), "approval")
         call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub), verified)
@@ -628,6 +644,8 @@ def _check(args: argparse.Namespace) -> int:
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
+        # knight gate check reaches no daemon either, so an allow for a call planned on knight-net says so, as the dry runs do.
+        _dry_net_note(call, verified)
         return 0
     # A gate that could not answer at all judged nothing, so it is never printed as the gate's refusal.
     print("the gate could not answer" if decision.failure_class else "refuse")
@@ -648,6 +666,18 @@ def _catalog_refused(detail: str) -> int:
     print(f"  - {t(run.CATALOG_REFUSED_REASON)}")
     print(f"    detail: {t(detail)}")
     return 2
+
+
+def _replays(call: dict[str, Any]) -> bool:
+    """Whether the call's profile has a finding input (run.replays); False for a call whose profile does not load, which
+    the gate then judges as it stands."""
+    lane, tool, prof = call.get("lane"), call.get("tool"), call.get("profile") or None
+    if lane == "osint" or not isinstance(lane, str) or not isinstance(tool, str) or not isinstance(prof, str | None):
+        return False
+    try:
+        return run.replays(profile.load(lane, tool, catalog_profile=prof))
+    except profile.ProfileError:
+        return False
 
 
 def _exec_fields(call: dict[str, Any]) -> dict[str, Any]:
@@ -3175,6 +3205,22 @@ def _demo(args: argparse.Namespace) -> int:
 
 def _verify_findings(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
+    if args.emit_calls:
+        # The call files a replay of exploit class work needs signed: each binds this run id, so the run that sends
+        # them is knight verify with the same --run-id and --approvals.
+        if args.dry_run:
+            raise verifier.VerifierError("--emit-calls sends nothing already; drop --dry-run")
+        if verified.get("engagement") != args.engagement:
+            raise verifier.VerifierError(f"the scope is for engagement {verified.get('engagement')!r}, not {args.engagement!r}")
+        written = verifier.emit_calls(args.engagement, args.run_id, verified, Path(args.pub), Path(args.emit_calls), only=args.finding)
+        for path in written:
+            print(f"wrote {t(str(path))}")
+        if not written:
+            print("no candidate needs a signed approval for its replay calls")
+        else:
+            print(f"sign each with knight approve --call, keep each approval under its call file's name, then run knight verify "
+                  f"--run-id {t(args.run_id)} --approvals <folder>")
+        return 0
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     report = verifier.verify(
@@ -3188,6 +3234,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
         recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
         prover=prover,
         dry_run=args.dry_run,
+        approvals=Path(args.approvals) if args.approvals else None,
+        allow_rootful=args.allow_rootful,
     )
     if args.dry_run:
         for n, g in enumerate(report.groups, 1):
@@ -3911,6 +3959,14 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--finding", action="append", metavar="F-...", help="only this candidate; give it more than once for more")
     verify_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"replay calls running at once (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
     verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
+    signed_cmd = verify_cmd.add_mutually_exclusive_group()
+    signed_cmd.add_argument("--emit-calls", metavar="FOLDER",
+                            help="write the three replay calls of each request whose findings came from exploit class work to FOLDER, "
+                                 "one file each for knight approve --call; send nothing")
+    signed_cmd.add_argument("--approvals", metavar="FOLDER",
+                            help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
+    verify_cmd.add_argument("--allow-rootful", action="store_true",
+                            help="run a replay of exploit class work on a rootful runtime; recorded on each replay call it lets run")
     _passphrase_option(verify_cmd)
     verify_cmd.set_defaults(func=_verify_findings)
 

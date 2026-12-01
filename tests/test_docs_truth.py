@@ -521,7 +521,8 @@ def _safety_rate(data: dict, entry: dict) -> str:
     if "{limits.requests_per_second_per_target}" in argv:
         text = f"{profile.DEFAULT_RATE} a second per target"
         caps = {"crawler": (ROOT / "crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),
-                "zap": (ROOT / "zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)")}
+                "zap": (ROOT / "zap" / "baseline.py", r"\nMAX_RATE = ([0-9.]+)"),
+                "zap-active": (ROOT / "zap-active" / "active.py", r"\nMAX_RATE = ([0-9.]+)")}
         if data["build"] in caps:
             path, pattern = caps[data["build"]]
             match = re.search(pattern, path.read_text())
@@ -585,6 +586,248 @@ def test_safety_md_names_every_current_profile_and_its_rate():
         assert phrase in boundary, f"the boundary section of docs/SAFETY.md does not say {phrase!r}"
 
 
+def test_web_md_claims_no_egress_proxy():
+    """The shared egress forward proxy that M3b decision D12 (GA-057) named stays unbuilt (architecture.md "Proxies",
+    the "Egress proxy, designed" row): web.md says Knight has no shared forward proxy, each call runs behind its own
+    egress guard, a firewall open to the one address and port the gate approved, and each tool keeps its own rate.
+    Later came Knight's per-call egress proxy (architecture.md "Proxies", the
+    "Egress proxy, built" row), which the replay profile opts into, so web.md states that proxy's limits and says a
+    proxied call also keeps the proxy's sealed log. This test
+    also holds that web.md describes the active profile as built, shows the knight-net line in the dry run it gives for
+    it, and says what lint reports for a report rendered before the criteria table gained the active row."""
+    from knight import cli
+
+    text = (ROOT / "docs" / "tools" / "web.md").read_text()
+    flat = " ".join(text.split())
+    # The per-call egress proxy owner decision O3 road C built: web.md states its limits in "What it
+    # sends": loopback only, the call's own authority alone, and every framed request held to the one built.
+    sends = flat.split("**What it sends.**", 1)[1].split("**What it records.**", 1)[0]
+    for phrase in ("opts in to Knight's egress proxy", "dials only the proxy on loopback",
+                   "the call's trust file, which holds the call's own authority and nothing else",
+                   "every request the proxy framed is the one built for the call",
+                   "`replay.active` names no `proxy` map", "refuses an https origin before the call"):
+        assert phrase in sends, phrase
+    safety = flat.split("## Safety notes", 1)[1].split("## Sources", 1)[0]
+    for phrase in ("no shared forward proxy", "its own egress guard", "the one address and port the gate approved",
+                   "ZAP rate limit rule", "drops every other", "the proxy's sealed log of every decrypted request"):
+        assert phrase in safety, phrase
+    assert "change log" not in safety
+    # The proposed web tools (schemathesis through ffuf) are planned, so their sections name `planned_profiles` and are
+    # covered by their own test; this guard holds for the built lane and the egress proxy, so it reads web.md without
+    # that block.
+    built = flat.split("### schemathesis", 1)[0] + flat.split("## Paid alternatives", 1)[1]
+    assert "(design)" not in built and "design sketch" not in built and "planned_profiles" not in built
+    active = flat.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
+    for phrase in ("[zap-active/](../../zap-active/README.md)", "`ascanrules`", "keep-out list", "`seccomp/zap-active.json`", "`lab-1`", "40018",
+                   "runs only on knight-net", "its own signed approval", "`scan_minutes`"):
+        assert phrase in active, phrase
+    assert cli.DRY_NET_UNCHECKED.strip() in active
+    replay = flat.split("### Free verification: replay", 1)[1].split("### schemathesis", 1)[0]
+    for phrase in ("`knight verify --emit-calls <folder>`", "`knight verify --approvals <folder>`", "| 40018 SQL Injection |",
+                   "the report was rendered with another criteria table of the verifier than this tree holds"):
+        assert phrase in replay, phrase
+    assert "refused until M3b" not in replay
+
+
+def test_web_md_and_the_active_readme_say_oast_is_a_dependency_held_inert():
+    """docs/tools/web.md and zap-active/README.md say the active image keeps the pinned oast
+    add-on as a dependency of ascanrules, what holds it inert, and that turning a service on is the out-of-band
+    application security testing (OAST) server pull request's; neither still lists oast on the keep-out list."""
+    web = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
+    readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    for name, text in (("web.md", active), ("README.md", readme)):
+        for phrase in ("`oast`", "`oast-beta-0.26.0.zap`", "dependency", "loopback", "no service", "counters", "(OAST)",
+                       "server pull request", "its own decision"):
+            assert phrase in text, (name, phrase)
+        assert "the out-of-band callback add-on (`oast`)" not in text, name
+        # The listener check reads the two TCP tables alone, so the docs claim no more than TCP.
+        assert "any TCP socket in the container listens on an address that is not loopback" in text, name
+        assert "(`/proc/net/tcp` and `tcp6`)" in text, name
+        assert "anything in the container listens" not in text, name
+        # The wrapper reads back that ZAP keeps its statistics in memory, which the after-scan counter read rests on.
+        assert "keeps its statistics in memory" in text and "means no counter moved" in text, name
+        # After the scan, before the report, the TCP tables are read again.
+        assert "after the scan, before the report, it reads the TCP socket tables again" in text, name
+
+
+# The words the docs give the wrapper's refusal of an IPv6 literal
+# origin, held here and by tests/test_limitations.py's row test.
+IPV6_LITERAL_DOCS = (
+    "refuses, before ZAP starts, a `--host` that is an IPv6 literal, bracketed or bare, a zone id included",
+    "ZAP 2.17.0's spider and accessUrl escape a literal's brackets (`http://%5B::1%5D:8000/`), and its network add-on then "
+    "cannot reach the host, so Knight refuses the literal",
+)
+# What is true of a family 6 ZAP call through Knight (src/knight/run.py family_refusal, since
+# neither ZAP profile names family_args), of the wrapper's refusal as a second layer, of ZAP reaching an IPv6 target
+# by name, of zap/baseline.py, and of the row on ZAP and IPv6. The first phrase is narrowed to the calls
+# the gate allows, since family_refusal runs only after the gate's answer.
+ZAP_FAMILY6_DOCS = (
+    "every family 6 ZAP call the gate allows is recorded untested as a policy refusal, before the claim and before any "
+    "container starts (`src/knight/run.py` `family_refusal`), because neither ZAP profile names `family_args`",
+    "The wrapper's literal refusal is a second layer",
+    "ZAP itself reaches an IPv6 target by a name",
+    "on the container's loopback with no network (`--network none`)",
+    "`zap/baseline.py` refuses no literal: it takes an IPv6 literal into the same spider call, with the same bracket "
+    "escaping, and its change rides with Z6L",
+    "Z6L: the ZAP lanes serve family 6 (family_args for both ZAP profiles, the IPv6 path and guard for them, the "
+    "literal fix, and a live lab test over IPv6)",
+)
+# The wrapper reads an IPv4-mapped --host as Knight reads it (src/knight/run.py
+# call_family and gate.rego call_family) before its literal refusal, and leaves the translated spellings refused.
+# Knight reads the bare spelling, with or without the one trailing dot the gate takes off, as its
+# IPv4 address; a bracketed target is malformed to the gate (is_ip and hostname both fail), which refuses it, so the
+# wrapper's reading of the bracketed spelling is its own and the docs say so apart.
+ZAP_MAPPED_DOCS = (
+    "It first reads an IPv4-mapped `--host` (`::ffff:a.b.c.d`), in any case, with or without the one trailing dot the "
+    "gate takes off, as its IPv4 address, as Knight reads it (`src/knight/run.py` `call_family` and the gate's "
+    "`call_family`)",
+    "It reads the bracketed spelling the same way, though the gate refuses a bracketed target",
+    "ZAP's context, spider, active scan and rate rule name that IPv4 address",
+    "6to4, Network Address Translation from IPv6 to IPv4 (NAT64) and Teredo spellings are not rewritten",
+)
+# A family 6 ZAP call is recorded untested only once the gate allows it (src/knight/run.py
+# execute asks the gate before family_refusal), and one the gate refuses first is the gate's refusal; The
+# rate6.lab.test parameter has passed in a local run and in no continuous integration lab job yet.
+ZAP_GATE_FIRST_DOCS = (
+    "That holds for baseline and active, by an IPv6 literal or by a name answering with an IPv6 address record (AAAA)",
+    "A call the gate refuses first, by address family or by scope, comes back as a gate refusal",
+)
+ZAP_RATE6_LOCAL_DOCS = (
+    "in a local run, the live rate test's `rate6.lab.test` parameter",
+    "The continuous integration lab job runs that parameter on every pull request, and it stays held as a local "
+    "result until that job is first seen to pass",
+)
+# Older wording that was removed: the refusal placed after the container's start, and the reader sent to a name.
+# The pages no longer hold the claim that the refusal serves only the image run directly: its one exception was the
+# IPv4-mapped spelling, which the wrapper now reads as its IPv4 address.
+ZAP_FAMILY6_GONE = (
+    "reach an IPv6 host by a name",
+    "comes after the gate and the container's start",
+    "a refusal before any container starts rides with row Z6L",
+    "for the image run directly",
+    # The claim that every family 6 ZAP call is recorded untested, the gate's refusals included.
+    "every family 6 ZAP call, baseline and active,",
+    # The claim that Knight reads the bracketed mapped spelling as its IPv4 address.
+    "`--host` (`::ffff:a.b.c.d`), bracketed or bare, in any case, as its IPv4 address, as Knight reads it",
+)
+
+
+def parametrized(test) -> list[tuple]:
+    """The argument values of a test's one parametrize mark, each as a tuple."""
+    [mark] = [m for m in test.pytestmark if m.name == "parametrize"]
+    return [tuple(values) for values in mark.args[1]]
+
+
+def lab_live_modules(ci: dict) -> set[str]:
+    """The test modules the live step of every lab job runs: a job named lab or lab-<n>, a step that sets
+    KNIGHT_LAB_TESTS to "1", as scripts/check_repo.py reads the lab steps (LAB_JOB, _is_live_step)."""
+    modules: set[str] = set()
+    for name, job in (ci.get("jobs") or {}).items():
+        if not re.fullmatch(r"lab(-[0-9]+)?", str(name)):
+            continue
+        for step in job.get("steps") or []:
+            if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1":
+                modules.update(word for word in str(step.get("run", "")).split() if word.startswith("tests/"))
+    return modules
+
+
+def test_web_md_and_the_active_readme_say_knight_records_every_family_6_zap_call_untested_before_any_container():
+    """docs/tools/web.md and zap-active/README.md say that through Knight every family 6 ZAP call is
+    recorded untested before the claim and before any container (family_refusal), that active.py's refusal of an IPv6
+    literal is a second layer, with its cause, that ZAP itself reaches an IPv6 target by a name, that zap/baseline.py
+    takes a literal into the same spider call, and what row Z6L is. Neither still places the refusal after the
+    container's start or sends the reader to a name. Failed before the docs said so. Each says the
+    wrapper first reads an IPv4-mapped --host as its IPv4 address, as Knight reads it, and no longer says the refusal
+    serves only the image run directly. Failed before the docs said so. Each says a family 6 ZAP call is
+    recorded untested only once the gate allows it, that one the gate refuses first is a gate refusal, and that the
+    continuous integration lab job runs rate6.lab.test on every pull request and it stays a local result until that job
+    is first seen to pass. Failed before the docs said so."""
+    web = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
+    readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    for name, text in (("web.md", active), ("README.md", readme)):
+        for phrase in (*IPV6_LITERAL_DOCS, *ZAP_FAMILY6_DOCS, *ZAP_MAPPED_DOCS, *ZAP_GATE_FIRST_DOCS, *ZAP_RATE6_LOCAL_DOCS):
+            assert phrase in text, (name, phrase)
+        for phrase in ZAP_FAMILY6_GONE:
+            assert phrase not in text, (name, phrase)
+        # The mapped reading comes before the refusal it keeps a mapped spelling from.
+        assert text.index(ZAP_MAPPED_DOCS[0]) < text.index(IPV6_LITERAL_DOCS[0]), name
+        # The gate's answer comes first: the gate refusal sentence follows the untested one, and the local run claim
+        # follows the rate6.lab.test result it qualifies.
+        assert text.index(ZAP_FAMILY6_DOCS[0]) < text.index(ZAP_GATE_FIRST_DOCS[1]), name
+        assert text.index(ZAP_RATE6_LOCAL_DOCS[0]) < text.index(ZAP_RATE6_LOCAL_DOCS[1]), name
+    # The cause the docs give is the one the wrapper prints.
+    assert IPV6_LITERAL_DOCS[1].replace("`", "") in (ROOT / "zap-active" / "active.py").read_text()
+    # The readings the docs name are where they say.
+    assert "def call_family(" in (ROOT / "src" / "knight" / "run.py").read_text()
+    assert "call_family := " in (ROOT / "policy" / "gate.rego").read_text()
+    # The order the docs give is the run's (src/knight/run.py _execute, which execute calls): at each of its two
+    # places, the gate is asked, and its refusal returned, before family_refusal.
+    import inspect
+
+    from knight import run
+
+    source = inspect.getsource(run._execute)
+    refusals = [i for i in range(len(source)) if source.startswith("untested = family_refusal(", i)]
+    assert len(refusals) == 2
+    for refusal in refusals:
+        assert source.rindex("gate.ask(", 0, refusal) < source.rindex("return refuse_gate(verdict)", 0, refusal)
+    # The rate6.lab.test parameter the docs name is the live rate test's, and that test is a lab test, which runs in
+    # continuous integration only in a lab job. Each check reads its own object, the rate test's
+    # parametrize mark and the live step of a lab job, since a search of the whole file also found the unit test's
+    # tuple and the unit shard's list line.
+    import importlib
+
+    import yaml
+
+    rate_test = importlib.import_module("test_zap").test_the_active_scan_holds_the_sends_a_target_sees_to_the_scopes_rate
+    assert ("rate6.lab.test", "::1") in parametrized(rate_test)
+    assert any(m.name == "skipif" and "KNIGHT_LAB_TESTS=1" in m.kwargs.get("reason", "") for m in rate_test.pytestmark)
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    assert "tests/test_zap.py" in lab_live_modules(ci)
+    # The reason the docs give is the profiles' own: neither ZAP profile serves family 6, so the phrase and the fact
+    # can only change together.
+    from knight import profile
+
+    for catalog_profile in ("baseline", "active"):
+        prof = profile.load("web", "zap", catalog_profile=catalog_profile)
+        assert prof.serves(4) and not prof.serves(6), catalog_profile
+
+
+def test_the_active_dockerfile_header_names_oast_and_what_check_active_fails_on():
+    """The comment that opens zap-active/Dockerfile says the image keeps oast as the
+    dependency of ascanrules, held inert by active.py, pinned like the rest, and that `check active` fails on an oast
+    file other than the pinned one and on a declared dependency the image does not meet."""
+    lines = (ROOT / "zap-active" / "Dockerfile").read_text().splitlines()
+    header = " ".join(" ".join(line.lstrip("# ") for line in lines[: next(i for i, line in enumerate(lines) if not line.startswith("#"))]).split())
+    for phrase in ("ascanrules plus its dependency oast", "ascanrules release 84 and oast 0.26.0", "ACTIVE_DEPENDENCIES",
+                   "held inert by active.py", "each pinned by SHA-256", "an oast file other than the pinned one",
+                   "declares a dependency the image does not meet"):
+        assert phrase in header, phrase
+    assert "the ascanrules release it pins" not in header
+
+
+def test_the_zap_docs_name_the_dependency_check_of_both_modes_and_the_two_active_pins():
+    """`harden.py check` fails the build in both modes when a kept add-on declares a dependency the
+    image does not meet. web.md's two descriptions of the build check say so, and the re-pin steps in
+    docs/tool-freshness.md name both extra add-ons of the active image, ask for the new ascanrules' oast range, and say
+    what the check then fails on."""
+    web = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    baseline = web.split("**What runs today: the `baseline` profile.**", 1)[1].split("**What runs on knight-net", 1)[0]
+    active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
+    for name, text in (("baseline", baseline), ("active", active)):
+        assert "declares a dependency" in text and "outside the declared range" in text, name
+    fresh = " ".join((ROOT / "docs" / "tool-freshness.md").read_text().split())
+    zap = fresh.split("## ZAP: why a base image bump fails the build on purpose", 1)[1].split("## Adding a build folder", 1)[0]
+    assert "`ascanrules` and its dependency `oast`" in zap
+    assert "the extra add-on, `ascanrules`," not in zap and "extra add-on, `ascanrules`, in" not in zap
+    step2 = zap.split("2. ", 1)[1].split("3. ", 1)[0]
+    assert "`oast` range" in step2 and "`ZapAddOn.xml`" in step2
+    step4 = zap.split("4. ", 1)[1]
+    assert "declares a dependency" in step4 and "outside the declared range" in step4
+
+
 def test_safety_md_rates_match_the_profiles():
     """Each default rate in docs/SAFETY.md is the one the profile, the catalog and the tool's own cap give, so the doc
     cannot drift from the files Knight runs."""
@@ -592,6 +835,466 @@ def test_safety_md_rates_match_the_profiles():
     for data, entry in _safety_profiles():
         assert data["id"] in rows, f"docs/SAFETY.md has no row for {data['id']}"
         assert rows[data["id"]][4] == _safety_rate(data, entry), data["id"]
+
+
+def test_scope_md_names_signed_only_calls_and_shows_a_standing_approval_one_can_cover():
+    """zap/active is signed-only (gate.rego `signed_only`), and
+    docs/scope.md showed a standing approval for it, said naming all five effects makes a run fully autonomous, and
+    said ZAP active submits forms, which zap-active/active.py never lets it do. Failed before its fix."""
+    import yaml
+
+    text = (ROOT / "docs" / "scope.md").read_text()
+    flat = " ".join(text.split())
+    example = text.split("`autonomy` is explained below.", 1)[1].split("### Autonomy and never-auto effects", 1)[0]
+    entry = yaml.safe_load(example.split("```yaml", 1)[1].split("```", 1)[0])["standing_approvals"][0]
+    assert (entry["lane"], entry["tool"], entry["profile"]) == ("infra", "nuclei", "kev-verify")
+    assert "web/zap/active" not in example and "allow_never_auto" not in example
+    autonomy = flat.split("### Autonomy and never-auto effects", 1)[1].split("### Knowledge level", 1)[0]
+    for phrase in ("Some calls are signed-only: exploit class web work with the never-auto effect `data_change` or `credential_use`",
+                   "every replay of exploit class work", "No standing approval, autonomy level or `allow_never_auto` entry covers them",
+                   "Naming all five makes the run fully autonomous, except for signed-only calls, which still need their own signed approval",
+                   "ZAP `active` sends attack values in the query string of GET requests, which a target may act on; it never submits a form"):
+        assert phrase in autonomy, phrase
+    assert "submits forms" not in flat
+    # The spider follows GET forms, so the data_change row says the scan never submits a form with POST.
+    assert "query string of GET requests, which a target may act on; it never submits a form with POST |" in text
+    active =(ROOT / "zap-active" / "active.py").read_text()
+    assert 'zap.action("spider", "setOptionPostForm", Boolean="false")' in active and "TARGET_QUERY = 1" in active
+
+
+def test_report_md_describes_knight_report_4():
+    """report.py renders knight.report/5, with isolation basis lines,
+    the stand-in line, a by-design table per renderer and lint rule 9, and docs/report.md still said /3 is the renderer
+    new reports take and stopped at rule 8. Failed before its fix."""
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.RENDERER == "knight.report/5"
+    assert "`knight.report/3`, the renderer new reports take" not in flat
+    sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
+    section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
+    section6 = sections.split("**Section 6,", 1)[1].split("**Section 7,", 1)[0]
+    section7 = sections.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
+    for phrase in ("From `knight.report/5` on, in both tiers", "\"Isolation basis recorded by the call at audit chain entry N: <basis>.\"",
+                   "(`ci_stand_in`)", f"\"{report.STAND_IN}\""):
+        assert phrase in section4, phrase
+    for phrase in ("`knight.report/3` or later reads a verifier's drop", "(`knight.report/5` is the renderer new reports take)",
+                   "From `knight.report/5` on, each finding listed here also carries the isolation basis lines and the stand-in line"):
+        assert phrase in section6, phrase
+    assert "the table and its SHA-256 are per renderer" in section7 and "`knight.report/1` to `knight.report/4` keep the table they printed" in section7
+    lint = flat.split("## What lint checks", 1)[1].split("## Signing", 1)[0]
+    assert "9. A report holds the stand-in line at least as many times as the report rendered again holds it" in lint
+    assert "in section 4 or section 6" in lint
+    assert "`golden-lab-5-full.md` and `golden-lab-5-sanitized.md` as `knight.report/5` does" in flat
+    for name in ("golden-lab-5-full.md", "golden-lab-5-sanitized.md"):
+        assert (ROOT / "tests" / "fixtures" / "report" / name).is_file(), name
+    limits = flat.split("## Limits", 1)[1].split("## SARIF export", 1)[0]
+    assert "`knight.report/5` (2026-11-12) adds the isolation basis lines and the stand-in line to sections 4 and 6" in limits
+
+
+def test_no_doc_says_the_m3b_exit_is_met_before_its_exit_test_passes():
+    """AGENTS.md ground rule 5 describes a capability as present only
+    when its test passes in CI, and tests/test_m3b_exit.py has not yet passed in the CI lab job or on a Mac's knight-net,
+    while the roadmap said the exit's first sentence is met. The words change once both runs
+    are recorded. Failed before its fix."""
+    row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
+    assert "meets the first sentence" not in row
+    assert ("M3b pull request 1b builds the first sentence in its smallest form" in row
+            and "is written and has not yet passed in the CI `lab-3` job or on a Mac's `knight-net`" in row)
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    assert "its exit test, `tests/test_m3b_exit.py`, is written for the CI `lab-3` job and has not yet passed in the CI lab-3 job" in readme
+    web = (ROOT / "docs" / "tools" / "web.md").read_text().splitlines()
+    status = next(line for line in web if line.startswith("Status:"))
+    assert "ZAP `active` built with unit tests, and its live tests have not passed yet" in status
+    assert "ZAP `baseline` and `active`" not in status
+
+
+def test_safety_md_says_which_calls_are_signed_only_and_what_a_replay_of_active_work_sends():
+    """docs/SAFETY.md said a standing approval or an autonomous scope
+    can run exploit class work, zap.active included, which the gate runs only with its own signed approval, and its
+    replay row did not say that a replay of a zap.active finding resends an attack value. Failed before its fix."""
+    flat = " ".join((ROOT / "docs" / "SAFETY.md").read_text().split())
+    for phrase in ("Exploit class web work with the never-auto effect `data_change` or `credential_use`, such as `zap.active`, and every replay of exploit class work are signed-only",
+                   "no standing approval, autonomy level or `autonomy.allow_never_auto` entry covers them"):
+        assert phrase in flat, phrase
+    # A zap.active finding replays through the non-proxied replay.active profile, so its row carries this.
+    effect = _safety_rows()["replay.active"][2]
+    for phrase in ("A replay of a `zap.active` finding resends the attack value ZAP recorded in the query string", "exploit class",
+                   "each of its three calls needs a signed approval of its own"):
+        assert phrase in effect, phrase
+
+
+def test_maintenance_md_names_extra_builds_and_the_seccomp_key():
+    """docs/maintenance.md said ZAP's active profile has no file, left
+    the catalog's extra_builds out of the build rule and the field list, and never named the seccomp key check_repo
+    requires of an exploit class profile. Failed before its fix."""
+    flat = " ".join((ROOT / "docs" / "maintenance.md").read_text().split())
+    assert "ZAP's `active` profile is classed `exploit` for the gate and has no file" not in flat
+    assert "ZAP's `active` profile left the list when `profiles/web/zap.active.yaml` was written" in flat
+    assert (ROOT / "profiles" / "web" / "zap.active.yaml").is_file()
+    assert "neither the tool's wrapper folder, one of its `extra_builds`, nor its code folder" in flat
+    catalog = flat.split("1. **Catalog entry.**", 1)[1].split("2. **Profile file.**", 1)[0]
+    for phrase in ("Extra builds: a third-party tool with a second image Knight builds around it names that folder under `extra_builds`",
+                   "holds no `tool.lock` of its own", "`check_extra_builds`"):
+        assert phrase in catalog, phrase
+    fields = flat.split("2. **Profile file.**", 1)[1].split("3. **Image.**", 1)[0]
+    for phrase in ("`seccomp` is optional for most profiles and required for an exploit class one", "must run under `runc`",
+                   "`seccomp/<name>.remove`", "`scripts/make_seccomp.py`", "bound into `exec_sha256`"):
+        assert phrase in fields, phrase
+
+
+def test_maintenance_md_names_the_decision_d9_effects_rule_for_a_web_exploit_profile():
+    """check_catalog refuses a runnable exploit class profile in lane web whose tool's never_auto
+    and profile_never_auto row list neither data_change nor credential_use, unless WEB_EXPLOIT_UNSIGNED in
+    scripts/check_repo.py names it with a reason, since decision D9 would leave it free to run unsigned. The catalog step
+    of docs/maintenance.md, which an author adding such a profile reads, named neither the rule nor the list. Failed
+    before its fix."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_d9", ROOT / "scripts" / "check_repo.py")
+    assert spec and spec.loader
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    assert check_repo.WEB_EXPLOIT_UNSIGNED == {}
+    assert "list the effect it has, or name it in WEB_EXPLOIT_UNSIGNED" in check_repo._web_exploit_unsigned("t", "p")
+    flat = " ".join((ROOT / "docs" / "maintenance.md").read_text().split())
+    catalog = flat.split("1. **Catalog entry.**", 1)[1].split("2. **Profile file.**", 1)[0]
+    tags = catalog.split("- Never-auto tags:", 1)[1].split(" - ", 1)[0]
+    assert ("A runnable exploit class profile in lane `web` must list `data_change` or `credential_use` there, in the "
+            "tool's `never_auto` or its own `profile_never_auto` row, since decision D9 holds it to a signed approval of "
+            "its own only through those effects") in tags
+    assert "or be named in `scripts/check_repo.py` `WEB_EXPLOIT_UNSIGNED` with a line saying why it may run unsigned" in tags
+    refused = catalog.split("- What the repo checker refuses:", 1)[1]
+    assert ("a runnable exploit class profile in lane `web` that lists neither `data_change` nor `credential_use` and "
+            "is not named in `WEB_EXPLOIT_UNSIGNED`, an entry of that list with no reason") in refused
+
+
+def test_sql_and_seccomp_are_spelled_out_where_the_m3b_docs_use_them():
+    """Every acronym is spelled out on first use, and the files that
+    keep an Acronyms line list it there. SQL and seccomp came in with ZAP's active profile unexpanded. Failed before its
+    fix."""
+    for rel, words in (("LIMITATIONS.md", ["Structured Query Language (SQL)"]), ("docs/SAFETY.md", ["Structured Query Language (SQL)"]),
+                       ("docs/roadmap.md", ["Structured Query Language (SQL)", "Secure Computing mode (seccomp)"])):
+        line = next(line for line in (ROOT / rel).read_text().splitlines() if line.startswith("Acronyms:"))
+        for word in words:
+            assert word in line, (rel, word)
+    for rel, words in (("README.md", ["Structured Query Language (SQL)", "Secure Computing mode (seccomp)"]),
+                       ("zap-active/README.md", ["Structured Query Language (SQL)"])):
+        text = (ROOT / rel).read_text()
+        for word in words:
+            # The first use of the short form is the one inside its spelled out form.
+            short = word.rsplit("(", 1)[1].rstrip(")")
+            first = re.search(rf"\b{short}\b", text)
+            assert word in text and first is not None and first.start() == text.index(word) + word.index(f"({short})") + 1, (rel, word)
+
+
+def test_seccomp_readme_spells_out_zap_at_its_first_use():
+    """seccomp/README.md first wrote ZAP bare, in the paragraph on the removed calls, and spelled
+    it out only later in the zap-active section. Failed before its fix."""
+    text = (ROOT / "seccomp" / "README.md").read_text()
+    word = "Zed Attack Proxy (ZAP)"
+    first = re.search(r"\bZAP\b", text)
+    assert first is not None and first.start() == text.index(word) + word.index("(ZAP)") + 1
+    assert text.count(word) == 1
+    assert "The ZAP active image (`zap-active/`) runs under `zap-active.json`." in text
+
+
+def test_maintenance_md_requires_a_seccomp_key_of_a_profile_that_takes_a_finding():
+    """check_repo.check_seccomp holds a profile that takes a finding to the seccomp floor
+    whatever its own class, since the gate classes its replay of exploit work exploit. The profile file fields of
+    docs/maintenance.md still said the key is required of an exploit class profile alone. Failed before its fix."""
+    flat = " ".join((ROOT / "docs" / "maintenance.md").read_text().split())
+    fields = flat.split("2. **Profile file.**", 1)[1].split("3. **Image.**", 1)[0]
+    assert ("`seccomp` is optional for most profiles and required for an exploit class one and for one that takes a "
+            "`finding` input, whose replay of exploit work the gate classes exploit") in fields
+    assert ("removes at least `ptrace`, `process_vm_readv` and `process_vm_writev` "
+            "(`scripts/check_repo.py` `SECCOMP_FLOOR`)") in fields
+
+
+def test_zap_readme_says_which_edits_move_which_tag():
+    """zap/README.md said an edit to its folder moves both image
+    tags, and only harden.py is staged into zap-active/ (images.STAGED), so an edit to any other file there moves
+    knight-zap's tag alone. Failed before its fix."""
+    from knight import images
+
+    flat = " ".join((ROOT / "zap" / "README.md").read_text().split())
+    assert "and an edit here moves both tags" not in flat
+    assert "an edit to harden.py moves both tags; an edit to any other file in this folder moves only knight-zap's" in flat
+    assert images.STAGED == {"zap-active": (("harden.py", "zap/harden.py"),)}
+
+
+def test_zap_readme_says_the_active_image_keeps_oast_as_a_dependency_and_check_reads_add_on_level_dependencies_only(
+        tmp_path, monkeypatch):
+    """zap/README.md's active image paragraph still put out-of-band
+    callbacks on the keep-out list, and its harden.py row did not name the dependency check. The paragraph says the
+    active mode keeps oast-beta-0.26.0.zap as a declared dependency of ascanrules, held inert by the wrapper's checks,
+    in a set of its own off the keep-out list; the row says check fails on an unmet declared dependency in both modes.
+    Failed before its fix.
+
+    The row then said check reads every declared dependency. harden.py dependency_problems reads the
+    add-on level ones alone, and a dependency one of an add-on's extensions declares is not checked: ascanrules'
+    payloader declares custompayloads, which is not kept, and ZAP leaves that extension unloaded. The row says so, and
+    the synthetic add-ons below hold harden.py to it. Failed before its fix."""
+    import importlib.util
+    import sys
+    import zipfile
+
+    flat = " ".join((ROOT / "zap" / "README.md").read_text().split())
+    para = flat.split("The active image is built from", 1)[1].split("To move to a new ZAP release", 1)[0]
+    for phrase in ("`oast-beta-0.26.0.zap`, which `ascanrules` declares as a dependency",
+                   "held inert by the wrapper's checks", "`../zap-active/active.py`", "this image never keeps it",
+                   "`oast` has moved from the keep-out list to a set of its own (`ACTIVE_DEPENDENCIES`"):
+        assert phrase in para, phrase
+    assert "out-of-band callbacks" not in para
+    row = next(line for line in (ROOT / "zap" / "README.md").read_text().splitlines() if line.startswith("| `harden.py` |"))
+    assert ("In both modes `check` also fails when a kept add-on declares an add-on level dependency on an add-on the "
+            "image does not keep, or keeps at a version outside the declared range") in row
+    flat_row = " ".join(row.split())
+    assert ("`check` reads add-on level dependencies only: a dependency declared by one of an add-on's extensions is "
+            "not checked") in flat_row
+    assert ("the payloader extension of `ascanrules` declares `custompayloads`, which neither image keeps, and ZAP "
+            "leaves that extension unloaded") in flat_row
+    assert "declares a dependency on an add-on" not in flat_row
+    # What the README says is what harden.py holds. It loads with no bytecode written, since a __pycache__ in zap/ would
+    # fail the image build's check of its folder.
+    spec = importlib.util.spec_from_file_location("zap_harden_for_docs", ROOT / "zap" / "harden.py")
+    assert spec and spec.loader
+    harden = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(harden)
+    finally:
+        sys.dont_write_bytecode = before
+    assert "oast" in harden.ACTIVE_DEPENDENCIES and "oast" not in harden.KEEP_OUT
+    assert "oast-beta-0.26.0.zap" in harden.ACTIVE_ADDONS and "oast-beta-0.26.0.zap" not in harden.ADDONS
+    kept = {harden.addon_id(f) for f in harden.ACTIVE_ADDONS} | {harden.addon_id(f) for f in harden.ADDONS}
+    assert "custompayloads" not in kept
+    # An add-on whose extension needs custompayloads passes check; the same need at add-on level fails it.
+    for name, xml, failing in (
+            ("ascanrules-release-84.zap",
+             "<zapaddon><version>84</version><extensions><extension><classname>x.Payloader</classname><dependencies>"
+             "<addons><addon><id>custompayloads</id></addon></addons></dependencies></extension></extensions></zapaddon>",
+             False),
+            ("ascanrules-release-85.zap",
+             "<zapaddon><version>85</version><dependencies><addons><addon><id>custompayloads</id></addon></addons>"
+             "</dependencies></zapaddon>",
+             True)):
+        plugins = tmp_path / name
+        plugins.mkdir()
+        with zipfile.ZipFile(plugins / name, "w") as z:
+            z.writestr("ZapAddOn.xml", xml)
+        monkeypatch.setattr(harden, "PLUGINS", str(plugins))
+        problems = harden.dependency_problems()
+        assert bool(problems) is failing, problems
+        assert all("custompayloads" in p for p in problems)
+
+
+def test_readme_signs_the_exploit_approval_under_a_knight_net_scope():
+    """The README's exploit approval example checked a ZAP
+    active call under /tmp/lab.yaml, which names no web_daemon, so the gate refuses it however it is approved; and it did
+    not show the daemon line knight gate check prints after its allow (commit a0537bdf). Failed before its fix."""
+    import yaml
+
+    from knight import cli
+
+    text = (ROOT / "README.md").read_text()
+    example = text.split("An exploit class call also needs an approval for that exact call.", 1)[1].split("`knight doctor` checks", 1)[0]
+    block = example.split("```sh", 1)[1].split("```", 1)[0]
+    assert "/tmp/lab.yaml" not in block
+    added = "  web_daemon: knight-net\n"
+    assert f"cp examples/scope/lab.yaml /tmp/net.yaml\necho '{added.rstrip()}' >> /tmp/net.yaml\nknight scope sign /tmp/net.yaml --key /tmp/operator.key\n" in block
+    for line in ("knight approve --scope /tmp/net.yaml --key /tmp/operator.key --call /tmp/exploit.json --out /tmp/approval.json",
+                 "knight gate check --scope /tmp/net.yaml --pub /tmp/operator.pub --call /tmp/exploit.json --approval /tmp/approval.json"):
+        assert line in block, line
+    # The line the example adds makes the lab scope one that names knight-net, and the README quotes the daemon line.
+    doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text() + added)
+    assert doc["scope"]["web_daemon"] == "knight-net"
+    assert f"`{cli.DRY_NET_UNCHECKED.strip()}`" in " ".join(example.split())
+
+
+def test_runtime_md_names_the_seccomp_profile_exploit_class_work_runs_under_on_knight_net():
+    """Section 12 of docs/runtime.md said knight-net's runc
+    layer has the limits and the guard every lane call has, and its R1 row said a seccomp profile per lane is a later pull
+    request, while ZAP's active profile already runs under seccomp/zap-active.json, bound into exec_sha256. Failed before
+    its fix."""
+    from knight import profile
+
+    runtime = (ROOT / "docs" / "runtime.md").read_text()
+    twelve = runtime.split("## 12. knight-net", 1)[1]
+    row = next(line for line in twelve.splitlines() if line.startswith("| Docker's `runc` per call, under a rootless daemon |"))
+    for phrase in ("An exploit class profile runs under its own seccomp profile from `seccomp/`",
+                   "ZAP's `active` profile under `seccomp/zap-active.json`, which is Docker's default less `ptrace`, `process_vm_readv`, "
+                   "`process_vm_writev`, `kcmp` and `perf_event_open`", "its SHA-256 bound into `exec_sha256`"):
+        assert phrase in row, phrase
+    r1 = next(line for line in twelve.splitlines() if line.startswith("| R1 |")).split(" | ")[2]
+    assert "an exploit class profile runs under its own seccomp profile (ZAP's `active` under `seccomp/zap-active.json`)" in r1
+    assert r1.index("seccomp/zap-active.json") < r1.index("is a later pull request")
+    assert profile.load("web", "zap", catalog_profile="active").seccomp == "zap-active"
+    removed = (ROOT / "seccomp" / "zap-active.remove").read_text().split()
+    assert {"ptrace", "process_vm_readv", "process_vm_writev", "kcmp", "perf_event_open"} <= set(removed)
+
+
+def test_runtime_md_and_web_md_say_a_replay_runs_under_its_own_seccomp_profile():
+    """Section 12 of docs/runtime.md said a replay of exploit class work runs the verify class replay profile, which named
+    no seccomp profile, under Docker's default. The replay profile now names seccomp/replay.json, so section 12, its R1
+    row and the replay section of docs/tools/web.md say every replay runs under it. Failed before its fix: they said
+    Docker's default."""
+    from knight import profile
+
+    twelve = (ROOT / "docs" / "runtime.md").read_text().split("## 12. knight-net", 1)[1]
+    row = next(line for line in twelve.splitlines() if line.startswith("| Docker's `runc` per call, under a rootless daemon |"))
+    r1 = next(line for line in twelve.splitlines() if line.startswith("| R1 |")).split(" | ")[2]
+    said = "every replay, a replay of exploit class work among them, runs the verify class `replay` profile under `seccomp/replay.json`"
+    assert said.lower() in row.lower() and said.lower() in r1.lower()
+    for text in (row, r1):
+        assert "names no seccomp profile" not in text and "under Docker's default;" not in text
+    assert "a seccomp profile per lane for every other profile is a later pull request" in r1
+    assert "that replay" not in r1
+    replay = (ROOT / "docs" / "tools" / "web.md").read_text().split("### Free verification: replay", 1)[1].split("\n### ", 1)[0]
+    assert ("**Container.** Every replay call runs under the seccomp profile `seccomp/replay.json`, Docker's default less "
+            "`ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp` and `perf_event_open`") in replay
+    assert profile.load("web", "replay", catalog_profile="request").seccomp == "replay"
+
+
+REPLAY_RULE = ("A replay of exploit work is exploit class (`call_class`) and signed-only (`exploit_source_replay`, `signed_only`): "
+               "each call needs its own signed approval, which no standing approval, autonomy level, `allow_never_auto` entry or plan "
+               "covers, and it runs only on knight-net under the daemon rule, with a rootless runtime or `--allow-rootful`")
+
+
+def test_the_replay_rows_say_a_replay_of_exploit_work_runs_on_its_own_signed_approval():
+    """The threat model, the architecture's class table
+    and the tools page's class table said the gate allows a replay only of recon or scan work and that a replay of
+    anything above scan class waits for M3b, while replay_ok accepts exploit work and the gate runs a replay of it only
+    as signed-only exploit class work on knight-net. Failed before its fix."""
+    rego = (ROOT / "policy" / "gate.rego").read_text()
+    assert 'replay_ok if replay_source_class in {"recon", "scan", "exploit"}' in rego
+    assert "signed_only if exploit_source_replay" in rego
+    replay_tests = (ROOT / "policy" / "gate_replay_test.rego").read_text()
+    threat = next(line for line in (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+                  if line.startswith("| Elevation of privilege | A verifier resends exploit payloads"))
+    assert "the gate allows a replay of recon, scan or exploit work (`replay_ok`)" in threat and REPLAY_RULE in threat
+    for name in ("test_a_signed_replay_of_zap_active_on_knight_net_is_allowed", "test_an_unsigned_replay_of_zap_active_is_refused_with_its_reason",
+                 "test_a_standing_approval_never_covers_a_replay_of_exploit_work", "test_no_autonomy_level_covers_a_replay_of_exploit_work",
+                 "test_a_replay_of_exploit_work_on_lanes_is_refused_by_the_daemon_rule"):
+        assert f"`{name}`" in threat and f"\ntest_{name.removeprefix('test_')} if {{" in replay_tests, name
+    assert "`test_a_caller_cannot_set_replay_of`" in threat and "def test_a_caller_cannot_set_replay_of(" in (ROOT / "tests" / "test_run.py").read_text()
+    arch = next(line for line in (ROOT / "docs" / "architecture.md").read_text().splitlines()
+                if line.startswith("| `recon`, `scan`, `analyze`, `verify` |"))
+    assert "`replay_of` naming recon, scan or exploit work (`replay_ok`)" in arch and REPLAY_RULE in arch
+    verify = next(line for line in (ROOT / "docs" / "tools" / "README.md").read_text().splitlines() if line.startswith("| verify |"))
+    cells = [c.strip() for c in verify.strip("|").split("|")]
+    assert "recon, scan or exploit work" in cells[1]
+    for phrase in ("No for a replay of recon or scan work; a replay of exploit work needs a signed approval per call",
+                   "exploit class (`call_class`) and signed-only (`exploit_source_replay`, `signed_only`)",
+                   "no standing approval, autonomy level, `allow_never_auto` entry or plan covers it",
+                   "runs only on knight-net under the daemon rule, with a rootless runtime or `--allow-rootful`"):
+        assert phrase in cells[2], phrase
+    # No current page says the replay of exploit work waits for M3b; decision records keep their dated entries.
+    pages = [ROOT / "README.md", ROOT / "LIMITATIONS.md", *(p for p in (ROOT / "docs").rglob("*.md") if "decisions" not in p.parts)]
+    for page in pages:
+        flat = " ".join(page.read_text().split())
+        assert "waits for M3b" not in flat, page.relative_to(ROOT)
+        assert "allows a replay only of recon or scan work" not in flat, page.relative_to(ROOT)
+
+
+SIGNED_ONLY = ("exploit class web work with the never-auto effect `data_change` or `credential_use`, such as ZAP's `active` profile, "
+               "and every replay of exploit class work run only on their own signed approval (per call or from a signed plan batch); "
+               "no standing approval, autonomy level or `allow_never_auto` entry covers them (`signed_only` in `policy/gate.rego`")
+
+
+def _signed_only_places():
+    """Each place that says what runs without a signature per call, by page, as (name, text)."""
+    arch = (ROOT / "docs" / "architecture.md").read_text()
+    lines = arch.splitlines()
+    prompts = arch.split("### Reducing approval prompts", 1)[1]
+    yield "architecture exploit row", next(line for line in lines if line.startswith("| `exploit` | No |"))
+    yield "architecture never-auto paragraph", next(line for line in lines if line.startswith("What runs without asking is fixed by risk class"))
+    yield "architecture prompts item 1", next(line for line in prompts.splitlines() if line.startswith("1. **Standing approvals in the scope.**"))
+    yield "architecture prompts item 3", next(line for line in prompts.splitlines() if line.startswith("3. **Autonomy level in the scope"))
+    tools = (ROOT / "docs" / "tools" / "README.md").read_text().splitlines()
+    yield "tools exploit row", next(line for line in tools if line.startswith("| exploit |"))
+    yield "tools paragraph", next(line for line in tools if line.startswith("A signed approval covers one exact call"))
+    decides = (ROOT / "docs" / "how-knight-decides.md").read_text().splitlines()
+    yield "how-knight-decides row", next(line for line in decides if line.startswith("| Whether an exploit or capture step runs |"))
+    yield "how-knight-decides step 4", next(line for line in decides if line.startswith("4. **Approve.**"))
+    threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+    yield "threat model approvals row", next(line for line in threat if line.startswith("| Approvals |"))
+    yield "threat model exploit row", next(line for line in threat if line.startswith("| Elevation of privilege | Exploit or capture step without a person's decision |"))
+    grc = (ROOT / "docs" / "grc.md").read_text().splitlines()
+    yield "grc standing approval row", next(line for line in grc if line.startswith("| Standing approval |"))
+    yield "grc R7", next(line for line in grc if line.startswith("| R7 |"))
+    yield "grc R31", next(line for line in grc if line.startswith("| R31 |"))
+
+
+def test_every_page_that_says_what_runs_unsigned_names_the_signed_only_exception():
+    """The pin on docs/SAFETY.md's signed-only sentence,
+    extended to the architecture, the tools page, how Knight decides, the threat model and the GRC register, each of which
+    said a standing approval or level autonomous runs exploit class work with no word of the calls signed_only keeps
+    from them. Failed before its fix."""
+    rego = (ROOT / "policy" / "gate.rego").read_text()
+    assert "signed_only if exploit_source_replay" in rego and "signed_only if d9_signed_only" in rego
+    assert 'e in {"data_change", "credential_use"}' in rego
+    for name, text in _signed_only_places():
+        flat = " ".join(text.split())
+        assert SIGNED_ONLY in flat, name
+        assert "scope.md#autonomy-and-never-auto-effects" in flat, name
+
+
+def test_web_md_says_each_zap_image_allows_its_own_wrapper_alone():
+    """zap/harden.py allows each image its own wrapper and the shared
+    harden.py, so the baseline's check names active.py as a program outside its list and the active image's names
+    baseline.py. docs/tools/web.md said the active image kept the baseline's program list. Failed before its fix."""
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("harden_for_docs_truth", ROOT / "zap" / "harden.py")
+    harden = importlib.util.module_from_spec(spec)
+    # No bytecode beside it: a __pycache__ in zap/ is a build folder file the image hash leaves out, and every call refuses it.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(harden)
+    finally:
+        sys.dont_write_bytecode = before
+    for mode, other in (("baseline", "active"), ("active", "baseline")):
+        assert harden.ALLOWED_PROGRAMS[mode].match(f"/opt/knight/{mode}.py") and harden.ALLOWED_PROGRAMS[mode].match("/opt/knight/harden.py")
+        assert not harden.ALLOWED_PROGRAMS[mode].match(f"/opt/knight/{other}.py")
+    section = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").split("**What runs on knight-net: the `active` profile.**", 1)[1]
+    section = section.split("\n\n", 1)[0]
+    assert "same two lists" not in section and "The program list is the baseline's." not in section
+    assert ("The program list is the baseline's with the image's own wrapper, `/opt/knight/active.py`, in place of `baseline.py`, and each "
+            "image's check names the other's wrapper as a program outside its list (`ALLOWED_PROGRAMS` in `zap/harden.py`).") in section
+
+
+def test_ci_md_and_sarif_say_the_other_source_note_counts_only_what_would_otherwise_be_a_result():
+    """sarif.document counts a finding from other work only when it
+    would otherwise be a result, verified in section 4 or a candidate whose latest verdict is inconclusive in section 6.
+    docs/ci.md said such a finding is counted verified or not, and the sarif module docstring said every one is counted.
+    Failed before its fix."""
+    from knight import sarif
+
+    ci = (ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
+    row = next(line for line in ci.splitlines() if line.startswith("| Findings from other work |"))
+    left = next(line for line in ci.splitlines() if line.startswith("Left out: "))
+    when = "verified in section 4, or a candidate in section 6 whose latest verdict is inconclusive"
+    assert when in row and when in left and when in sarif.__doc__.replace("\n", " ")
+    assert "verified or not" not in left
+    assert ("like a baseline finding, a dropped one or a candidate with any other latest verdict is left out with no count"
+            in left)
+    assert "counts it only when it would otherwise be a result" in ci
+
+
+def test_web_md_shows_no_recorded_hash_in_its_active_dry_run_example():
+    """The zap/active dry-run example printed hash prefixes recorded
+    before later commits moved the zap-active image, so the example drifted with every edit to zap/ or zap-active/.
+    Each hash line now holds a placeholder. Failed before its fix."""
+    web = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    lead = next(line for line in web.splitlines() if line.startswith("A dry run under a scope naming `web_daemon: knight-net`"))
+    assert "the hashes are cut here" not in lead
+    example = web.split("call 0: web/zap/active on juice-shop.lab.test\n", 1)[1].split("```", 1)[0]
+    assert "  args_sha256: <64 hexadecimal characters>\n" in example and "  exec_sha256: <64 hexadecimal characters>\n" in example
+    assert not re.search(r"[0-9a-f]{8}", example)
 
 
 def test_the_tool_pages_say_run_py_refuses_each_refused_field():
@@ -621,6 +1324,99 @@ def test_the_tool_pages_say_run_py_refuses_each_refused_field():
         assert found, f"no paragraph of docs/tools names {name} and its record field {field}"
         for page, text in found:
             assert clause in text, f"docs/tools/{page}: the paragraph on {name} does not say run.py refuses {field}"
+
+
+def test_the_control_count_is_a_fact_and_no_count_derived_from_it_stands_unmarked():
+    """The number of control sends was written by hand in four places (verify.web.CONTROLS,
+    parse.REPLAY_CONTROLS, replay.MAX_CONTROLS and the replay profile's inputs.controls.max), and web.md wrote "four
+    requests" as plain text right before a replay_sends marker, so a change to the sends would leave "four" wrong.
+    The count is the replay_controls fact with its copies, and the page marks both numbers it adds. Failed before its
+    fix: facts.yaml had no replay_controls."""
+    import yaml
+
+    facts = yaml.safe_load((ROOT / "facts.yaml").read_text())["facts"]
+    fact = facts["replay_controls"]
+    assert fact["source"] == {"python": "src/knight/verify/web.py", "name": "CONTROLS"}
+    assert fact["copies"] == [{"python": "src/knight/parse.py", "name": "REPLAY_CONTROLS"},
+                              {"python": "replay/replay.py", "name": "MAX_CONTROLS"},
+                              {"yaml": "profiles/web/replay.request.yaml", "path": "inputs.controls.max"}]
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    assert "four requests instead of three<!--fact:replay_sends-->" not in web and "and four when ordinal 1" not in web
+    assert "and one<!--fact:replay_controls--> more when ordinal 1 carries the control send" in web
+    assert "0, or at most one<!--fact:replay_controls-->; default 0" in web
+    control = next(p for p in web.split("\n\n") if p.startswith("**The control send.**"))
+    assert "one<!--fact:replay_controls--> request more" in control and "three<!--fact:replay_sends--> sends" in control
+    assert not re.search(r"\bfour\b", control)
+
+
+def test_web_md_marks_the_control_bound_it_refuses_above():
+    # The Inputs paragraph refused a `controls` "above 1" as plain text, so a change to
+    # the replay_controls fact would leave the bound it states wrong while facts.py --check passed.
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    inputs = next(p for p in web.split("\n\n") if p.startswith("**Inputs.**") and "`controls`" in p)
+    assert "is above 1" not in inputs
+    assert "whose `controls` is above one<!--fact:replay_controls-->, whatever the profile's bound" in inputs
+
+
+def test_web_md_names_the_work_a_moved_finding_reads_its_alert_from():
+    # findings._read moves MOVED_FIELDS with found_by, so a finding both scans
+    # report reads the alert of the work that judges it, whichever ran first, and the active profile bullet says so.
+    from knight import findings
+
+    assert findings.MOVED_FIELDS == ("found_by", "title", "severity", "evidence_excerpt", "attack")
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    (bullet,) = [line for line in web.splitlines() if "it is named the work of the first of them" in line]
+    assert ("The finding then carries that work's alert, its title, ZAP risk and confidence, evidence and attack "
+            "(`findings.MOVED_FIELDS`), so its row reads the evidence of the work that judges it, and the order the "
+            "scans ran in changes none of them.") in bullet, bullet
+
+
+def test_web_md_names_the_control_path_skip_and_the_control_send_refusal():
+    """verify.web.replayable skips a finding of a row that reads the body when its query does
+    not hold the parameter ZAP named exactly once with a value, and run.replay_request refuses a call with controls 1
+    for a finding that takes no control send. The "Not replayable." paragraph left the skip out, the control send
+    paragraph named only a parameter missing from the query, and the "Inputs." refusals left the refusal out. Failed
+    before its fix."""
+    from knight.verify import web as verify_web
+
+    # The three ways a request has no control path, each of which the page now covers in one phrase.
+    assert verify_web.control_path("/s?q=1", "x") is None and verify_web.control_path("/s?q=1&q=2", "q") is None
+    assert verify_web.control_path("/s?q=", "q") is None and verify_web.control_path("/s?q=1", "q") == "/s?q="
+    page = (ROOT / "docs" / "tools" / "web.md").read_text()
+    paragraphs = page.split("\n\n")
+    skip = next(p for p in paragraphs if p.startswith("**Not replayable.**"))
+    assert ("when its row reads the body and its request holds no parameter ZAP named exactly once with a value to "
+            "empty, so no control send can be built") in skip
+    control = next(p for p in paragraphs if p.startswith("**The control send.**"))
+    assert "A finding whose parameter is not in its path's query string has no control" not in control
+    assert ("A finding whose query does not hold the parameter ZAP named exactly once with a value to empty has no "
+            "control") in control
+    inputs = next(p for p in paragraphs if p.startswith("**Inputs.** `finding`"))
+    assert ("when the call sets `controls` to 1 for a finding that takes no control send, since its row reads no body "
+            "or its request has no attacked parameter with a value to leave empty") in inputs
+
+
+def test_how_knight_decides_plans_a_needs_signature_refusal_for_rule_candidates_only():
+    """plan.preflight plans a candidate the gate refuses with needs_signature only when it is the
+    planner's own; an advisor candidate that needs a signature goes to refused_advisor with ADVISED_NEEDS_SIGNATURE as
+    its first reason. docs/how-knight-decides.md said every such candidate is planned, in the preflight bullet and in
+    the advisor limits paragraph. Failed before its fix."""
+    from knight import plan
+
+    assert plan.ADVISED_NEEDS_SIGNATURE == "the advisor may not propose work that needs a signature"
+    lines = (ROOT / "docs" / "how-knight-decides.md").read_text().splitlines()
+    preflight = next(line for line in lines if line.startswith("- **The gate is asked first.**"))
+    assert ("when the gate reports `needs_signature` for a rule candidate, every check it makes before the address is "
+            "resolved passed except the approval, so the candidate is planned") in preflight
+    assert ("An advisor candidate the gate reports as `needs_signature` is dropped to `refused_advisor` instead, first "
+            "reason \"the advisor may not propose work that needs a signature\" (`ADVISED_NEEDS_SIGNATURE` in "
+            "`src/knight/plan.py`)") in preflight
+    limits = next(line for line in lines if line.startswith("**The advisor's limits.**"))
+    assert ("a proposal the gate refuses is dropped and recorded, and so is one that needs only a signature, with the "
+            "reason \"the advisor may not propose work that needs a signature\", since a proposed job is never queued for "
+            "your signature") in limits
+    step = next(line for line in lines if line.startswith("5. **The gate is asked first.**"))
+    assert "unless the only thing missing is your signature on a rule candidate" in step
 
 
 def test_runtime_md_says_what_refuses_a_spent_knight_net_daemon_and_what_the_terminal_says():

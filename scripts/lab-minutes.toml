@@ -82,3 +82,18 @@ install_seconds = 195
 # the temp roots, a halt and a close, one controls call whose direct dial waits out its 5 s timeout, and the plain
 # request control; replaced by the measured number after lab-2's first run.
 "tests/live/test_m5_proxy_exit.py" = 120.0
+
+# The third lab job: this change's two heaviest live modules leave the lab job for it, so lab,
+# lab-2 and lab-3 each sit under the warning line with no recorded number lowered (the join put both trains' live tests
+# in one lab job, over the stop line). setup_seconds and install_seconds are the lab job's own numbers, since lab-3 is
+# built from lab's shape; both are a PROJECTION, not a measurement, because lab-3 has never run. Replaced with the
+# measured numbers after lab-3's first run.
+[lab-3]
+setup_seconds = 38
+install_seconds = 284
+
+[lab-3.modules]
+# A PROJECTION, not a CI measurement: the M3b exit path on one CPU; carried at the lab job's recorded number, unchanged.
+# Replaced with the measured number after lab-3's first run.
+"tests/test_m3b_exit.py" = 360.0
+"tests/live/test_zap_oast_live.py" = 300.0  # projected: ZAP's start on one CPU, a scan stopped at 3 minutes, the capture flush

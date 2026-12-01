@@ -38,7 +38,13 @@ every one of them, and with more than one the full tier gives each its own
 "Replay k of n" line, a call claim on that entry's record and evidence, so
 lint rehashes each. A finding with one replay entry renders as it did under
 `knight.report/1`, which `build` still renders for a report that names it:
-that version cites only the last replay entry of a verdict.
+that version cites only the last replay entry of a verdict. From
+`knight.report/5` on, a finding whose calls record an `isolation_basis`
+(a call on knight-net, `run.py`) names that basis in both tiers, one line per
+basis on a claim that rests on the calls recording it, and a finding from
+CI's stand-in (`ci_stand_in`) also carries the fixed line `STAND_IN`, which
+says it is test evidence only. The renderers of `BEFORE_THE_BASIS` were
+written before a call entry held the key, and never read it.
 
 Sections 4, 6 and 10 print each finding through its lane's row of
 `findings.LANES`: section 4 gives the heading and the tester's notes, and the
@@ -82,7 +88,13 @@ A dropped finding cites every replay entry its verdict rests on
 (`_replay_entries`), an inconclusive verdict cites its `replay_entries`, and
 a replay with no verdict cites each replay call that names the finding;
 `knight.report/1` cites only the verdict's `replay_entry` when it names one,
-or the last replay call when no verdict was recorded.
+or the last replay call when no verdict was recorded. From `knight.report/5`
+on, each finding section 6 lists carries the isolation basis lines of the
+calls that reported it, and of the replay entries its drop rests on when the
+verifier dropped it, and `STAND_IN` when one of them is CI's stand-in, as
+section 4 does; and a finding the verifier dropped as `not_reproduced` carries
+`REPLAY_APART` under its line, in both tiers, since a target can tell the
+replay from the scan by its fixed User-Agent and its lack of a cookie.
 Section 7 lists every scope target no call finished on, the refused, failed
 and stopped calls and OSINT queries grouped by target, lane, tool and
 reason with their failure class (`failure.of`; "unclassified" when the
@@ -97,11 +109,17 @@ failed on in any other way, naming the server and fixed words keyed by the
 call's failure word (`INSPECT_FAILED`), a "No tool listed" line for each
 MCP server a done inspect call read with no error and found listing no
 tool (`findings.mcp_no_tools`), saying in fixed words that the server lists
-no tools, what the latest plan skipped, the tester's own rows from the
-notes, and what Knight does not test by design.
-The
-by-design rows come from the constant `BY_DESIGN`, rest on no entry and so
-carry no claim; its SHA-256 is printed and recorded in `report_rendered`.
+no tools, what the latest plan skipped, the tester's
+own rows from the notes, and what Knight does not test by design. The
+by-design rows come from the table of the report's renderer (`by_design`):
+`knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
+printed, and `knight.report/5` prints `BY_DESIGN`. The rows rest on no entry and
+so carry no claim; the table's SHA-256 is printed and recorded in
+`report_rendered`, and lint holds it to the table of the renderer the
+report names. From `knight.report/5` on, when any call entry records CI's
+stand-in as its isolation basis, one line after the rows names those calls
+on a claim that rests on them, since the row on exploit class web work says
+it runs in knight-net's virtual machine.
 Section 8 lists every halt, resume, lane stop, injection pause, pause
 acknowledgement, credential revocation, revoked authorization, failed
 credential renewal, stopped OSINT source and chain repair, one line each,
@@ -164,7 +182,7 @@ the scope cannot be read. The rules:
 1. The header names the engagement, the tier, the head the report is pinned
    at and a renderer this version still renders (`RENDERERS`), and a
    `report_rendered` entry names the file's SHA-256 with the same tier,
-   head, renderer, hashes and by-design table.
+   head, renderer, hashes and the by-design table of that renderer.
 2. The chain verifies, and the entry the report is pinned at is in it with
    the hash the report gives.
 3. Rendered again from the chain at that head, with the recorded tier and
@@ -203,6 +221,9 @@ the scope cannot be read. The rules:
    report whose signature verifies with the operator's public key, a
    signer the scope's signer policy takes, and as its verified set the
    findings section 4 holds.
+9. A report holds the line `STAND_IN` at least as many times as the report rendered
+   again holds it, so a finding from CI's stand-in never loses the line that
+   says it is test evidence only.
 
 A problem under rule 6 or 7 names the line and the kind of value it found,
 never the value.
@@ -252,15 +273,25 @@ from knight.verify import VerifyError
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 
-RENDERER = "knight.report/4"
+RENDERER = "knight.report/5"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
 # one of them wrote renders and lints as it did; knight.report/3 and every later one read a drop a later scan reported again as reopened.
 DROPS_FINAL = (CITES_ONE_REPLAY, "knight.report/2")
 # The renderers written before the Joust wrote verdicts: section 5 is their one fixed sentence whatever the chain holds,
-# so a report one of them wrote renders and lints as it did; only knight.report/4 lists the newest verdict of each step there.
+# so a report one of them wrote renders and lints as it did; knight.report/4 and every later one list the newest verdict of each step there.
 NO_JOUST = (*DROPS_FINAL, "knight.report/3")
+# The renderers written before a call entry could hold isolation_basis: none of them reads it, and each prints the
+# by-design table it printed then (`by_design`). knight.report/4 (the Joust) is one of them; knight.report/5 is the first to read the basis.
+BEFORE_THE_BASIS = (*NO_JOUST, "knight.report/4")
+# The line a finding from CI's stand-in carries in both tiers under a renderer that reads the basis.
+STAND_IN = "This finding came from a test stand-in, not a confined VM; it is test evidence only."
+# The line under section 6's line for a finding the verifier dropped as not_reproduced, in both tiers, from knight.report/5
+# on: the replay sends findings.REPLAY_USER_AGENT and no cookie, so a target can answer it apart
+# from the scan. The renderers of BEFORE_THE_BASIS were written before it and never print it.
+REPLAY_APART = ("The replay is a separate request a target can tell apart from the scan: it sends Knight's own fixed User-Agent and "
+                "no cookie or session, so a clean answer to it does not show that the weakness is gone.")
 TIERS = ("full", "sanitized")
 RENDERED = "report_rendered"
 SIGNED = "report_signed"
@@ -462,7 +493,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _findings(chain, verified, life, notes, renderer),
         _detection(chain, renderer),
         six,
-        _not_tested(chain, verified_scope, calls, failed, notes),
+        _not_tested(chain, verified_scope, calls, failed, notes, renderer),
         _stops(chain),
         nine,
         _machine_only(chain, calls, candidates, osint, renderer),
@@ -934,6 +965,8 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
     ran = _replay_entries(rep, renderer)
     cites = [seq for seq, _run, _evidence, _sends in ran]
     replay = chain.claim("call", cites, [h for seq, _run, evidence, _sends in ran for h in (_record_sha(chain, seq), evidence)])
+    if renderer not in BEFORE_THE_BASIS:
+        lines += _isolation(chain, [*sources, *cites])
     lines.append(_fact(replay, "Reproduced by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
                        ", run ", _v(rep["run_id"], "id"), ": ", _v(req["method"], "name"), " ", _v(req["url"], "url"), ", request SHA-256 ",
                        _v(req["request_sha256"], "hash"), ", evidence ", _v(rep.get("evidence_sha256"), "hash"), ".", full_only=True))
@@ -968,6 +1001,24 @@ def _excerpt(claim: Claim, f: dict[str, Any]) -> list[Line]:
         out.append(_fact(claim, "Evidence excerpt the scanner kept: ", _v(f["evidence_excerpt"], "excerpt"), ".", full_only=True))
     if f.get("attack"):
         out.append(_fact(claim, "Attack the scanner sent: ", _v(f["attack"], "excerpt"), ".", full_only=True))
+    return out
+
+
+def _isolation(chain: _Chain, seqs: list[int]) -> list[Line]:
+    """The isolation basis the call entries `seqs` record, in both tiers: one line per basis on a claim that rests on the
+    calls recording it, then `STAND_IN` when one of them is CI's stand-in. A call recording none (every lanes call) adds
+    nothing."""
+    held: dict[str, list[int]] = {}
+    for seq in sorted(set(seqs)):
+        basis = (chain.by_seq.get(seq, {}).get("data") or {}).get("isolation_basis")
+        if isinstance(basis, str) and basis:
+            held.setdefault(basis, []).append(seq)
+    out: list[Line] = [_fact(chain.claim("call", at, [_record_sha(chain, seq) for seq in at]),
+                 f"Isolation basis recorded by the call at audit chain entry {at[0]}: " if len(at) == 1 else
+                 f"Isolation basis recorded by the calls at audit chain entries {', '.join(str(s) for s in at[:-1])} and {at[-1]}: ",
+                 _v(basis, "name"), ".") for basis, at in sorted(held.items())]
+    if run.CI_STAND_IN in held:
+        out.append(_text(STAND_IN))
     return out
 
 
@@ -1321,9 +1372,11 @@ UNFINISHED = ("refused", "failed", "halted")
 ABANDONED = "abandoned"
 OSINT_QUERY = "osint_query"
 UNCLASSIFIED = "unclassified: the entry records no failure class"
-# What Knight does not test by design, in every report. Each row is fixed text that rests on no chain entry, so it
-# carries no claim; the table's SHA-256 is in the report and in its `report_rendered` entry.
-BY_DESIGN: tuple[tuple[str, str], ...] = (
+# What Knight does not test by design, in every report, one table per renderer (`by_design`). Each row is fixed text
+# that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
+# `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /3 printed, kept so a report any of them wrote
+# renders and lints as it did; BY_DESIGN is the table of RENDERER.
+BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
     ("Exploit class web work", "ZAP's active scan, out of band callbacks, the two account replayer and the browser crawl come in milestone M3b; "
@@ -1331,7 +1384,27 @@ BY_DESIGN: tuple[tuple[str, str], ...] = (
     ("Authenticated testing", "This version of Knight holds no account on a target; every web call ran without logging in."),
     ("Mobile applications", "Knight has no lane for mobile applications."),
 )
+BY_DESIGN_3_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_3, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+# The honest sentence of decision 0020, as amended, in the report's words.
+BY_DESIGN: tuple[tuple[str, str], ...] = (
+    ("Denial of service", "No Knight profile floods or exhausts a target."),
+    ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
+    ("Exploit class web work", "ZAP's active scan runs, under a signed approval, in knight-net: a virtual machine of Knight's own, confined from "
+                               "the host's side, where each call runs under runc behind its own guard and records its isolation basis. It does not "
+                               "run under gVisor; decision 0020 records why, and the risks that remain. Out of band callbacks, the two account "
+                               "replayer and the browser crawl come later in milestone M3b."),
+    ("Authenticated testing", "This version of Knight holds no account on a target; every web call ran without logging in."),
+    ("Mobile applications", "Knight has no lane for mobile applications."),
+)
 BY_DESIGN_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
+    """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS, and
+    BY_DESIGN for any other, so lint compares a report naming a renderer this version does not hold with the newest."""
+    if renderer in BEFORE_THE_BASIS:
+        return BY_DESIGN_3, BY_DESIGN_3_SHA256
+    return BY_DESIGN, BY_DESIGN_SHA256
 
 
 def _class(data: dict[str, Any]) -> list[Part]:
@@ -1431,6 +1504,15 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             seqs += more
             used = used or Value(table, "hash") in said
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
+        if renderer not in BEFORE_THE_BASIS and f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced":
+            lines.append(_text(REPLAY_APART))
+        if renderer not in BEFORE_THE_BASIS:
+            # As section 4 does, the basis the calls that reported it recorded, and that a stand-in's is test evidence only;
+            # a drop by replays adds the replay entries it rests on, as a verdict does there.
+            calls = [s["chain_seq"] for s in f["sources"]]
+            if f["status"] == "dropped" and ver:
+                calls += [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
+            lines += _isolation(chain, calls)
     return lines, (table if used else None)
 
 
@@ -1807,9 +1889,9 @@ def _reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
     return min(later)
 
 
-def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes) -> Section:
+def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes, renderer: str) -> Section:
     """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, what the planner
-    skipped, the tester's own rows, and what Knight does not test by design."""
+    skipped, the tester's own rows, and what Knight does not test by design, from the table of `renderer`."""
     lines: list[Line] = [_text("What the scope covered that was not tested, and why, from the audit chain at this head.")]
     calls_at = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
     key: tuple[str, ...]
@@ -1866,11 +1948,28 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
                                    ": ", _v(note.get("why"), "text"), "."))
     for row in notes.data.get("not_tested") or []:
         lines.append(_prose(f"Area: {row['area']}\nReason: {row['reason']}"))
-    lines.append(_text("Not tested by design, from Knight's fixed table with SHA-256 ", _v(BY_DESIGN_SHA256, "hash"),
+    table, table_sha256 = by_design(renderer)
+    lines.append(_text("Not tested by design, from Knight's fixed table with SHA-256 ", _v(table_sha256, "hash"),
                        ". These rows rest on no audit chain entry, so they carry no claim."))
-    for area, reason in BY_DESIGN:
+    for area, reason in table:
         lines.append(_text(f"By design: {area}: {reason}"))
+    if renderer not in BEFORE_THE_BASIS:
+        lines += _stand_in_calls(chain, calls_at)
     return Section(7, "Not tested and why", tuple(lines))
+
+
+def _stand_in_calls(chain: _Chain, calls_at: list[dict[str, Any]]) -> list[Line]:
+    """One line, from `knight.report/5` on, naming every call entry that records CI's stand-in as its isolation basis,
+    on a claim that rests on them: the by-design row on exploit class web work says it runs in knight-net's virtual
+    machine, and a stand-in call that found nothing section 4 or 6 lists is named nowhere else."""
+    at = [e["seq"] for e in calls_at if e["data"].get("isolation_basis") == run.CI_STAND_IN]
+    if not at:
+        return []
+    said, they, them = (f"The call at audit chain entry {at[0]} recorded", "it", "it") if len(at) == 1 else \
+        (f"The calls at audit chain entries {', '.join(str(s) for s in at[:-1])} and {at[-1]} recorded", "they", "them")
+    return [_fact(chain.claim("call", at, [_record_sha(chain, seq) for seq in at]), f"{said} the isolation basis ", _v(run.CI_STAND_IN, "name"),
+                  f": {they} ran on a test stand-in, not a confined VM, so the by-design row on exploit class web work does not describe {them},"
+                  f" and what {they} found is test evidence only.")]
 
 
 # What refused an MCP server's inventory, by the cap or check that did, in fixed words: section 7 names the server by
@@ -2875,7 +2974,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
         "renderer": model.renderer,
         "notes_sha256": model.notes_sha256,
         "scope_sha256": model.scope_sha256,
-        "by_design_sha256": BY_DESIGN_SHA256,
+        "by_design_sha256": by_design(model.renderer)[1],
         "catalog_sha256": model.catalog_sha256,
         "criteria_sha256": model.criteria_sha256,
     })
@@ -2886,7 +2985,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_JOUST, RENDERER)
+RENDERERS = (*BEFORE_THE_BASIS, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -3104,7 +3203,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         for key in ("tier", "renderer", "at", "notes_sha256", "scope_sha256"):
             if key in said and said[key] != recorded.get(key):
                 problems.append(f"the header's {key} is not the one the {RENDERED} entry at audit chain entry {named[0]['seq']} records")
-        if recorded.get("by_design_sha256") != BY_DESIGN_SHA256:
+        if recorded.get("by_design_sha256") != by_design(str(recorded.get("renderer")))[1]:
             problems.append("the report was rendered with another table of what Knight does not test by design than this version holds")
     tier, renderer, at = recorded.get("tier"), recorded.get("renderer"), recorded.get("at")
     if tier not in TIERS:
@@ -3161,6 +3260,14 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     first = next((i for i, line in enumerate(lines) if line.startswith("## ") and marks[i] == BODY), len(lines))
     body_end = index_at if index_at is not None else len(lines)
     problems += _claims(engagement, lines, marks, first, body_end, index_at, by_seq, seq, scope_sha)
+
+    # Rule 9: each finding from CI's stand-in the report rendered again holds, in section 4 or section 6, keeps the line
+    # saying it is test evidence only. Rule 3 names the first line that differs; this names what is missing, whatever else moved.
+    if model is not None:
+        stand_in = markdown_text(STAND_IN)
+        held_lines = sum(1 for i, line in enumerate(lines) if line == stand_in and marks[i] == BODY)
+        if held_lines < again.decode("utf-8").split("\n").count(stand_in):
+            problems.append("a finding from a test stand-in is in the report without the line that says it is test evidence only")
 
     # Rule 8, with --signed: a report_signed entry names this file, its signature verifies and it signed what section 4 holds.
     if signed:

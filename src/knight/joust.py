@@ -162,6 +162,11 @@ UNKNOWN_RUN = "it was halted, or failed in a way that does not say whether its t
 # The reason a call fails when the in-image wrapper refused an input member before its tool started (run.WRAPPER_REFUSED,
 # held equal by a test). It is the one failure of class `tool` whose tool never ran.
 WRAPPER_REFUSED = "the in-image wrapper refused an input member before the tool started"
+# The reason a call fails infra_fatal after its commit when container_argv is given no checked seccomp copy
+# (container.SECCOMP_NO_COPY, held equal by a test). Its container was never built, so its tool never started; it is the
+# one infra_fatal failure whose tool never ran. Only a stand-in backend reaches it; the shipped backend always passes
+# the copy, so no call carries this reason today.
+SECCOMP_NO_COPY = "a profile named a seccomp profile and the backend passed no checked copy of it, so the container never started"
 # The failure classes a `failed` call written after its commit carries only once its tool ran: `tool`, the tool's own
 # exit or Knight's timeout of it; `target_caused`, output the target shaped that the parser or the gate's own check
 # refused; and `infra_fatal`, a parse of that output that failed on Knight's side (its sandbox, a record its parser's
@@ -595,12 +600,13 @@ def _ran(data: dict[str, Any]) -> bool | None:
     It started for `done`; for `failed` of a class only a started tool gives (AFTER_TOOL); for the loot store's refusal
     of its parsed output (LOOT_REFUSED); and for a replay whose tool wrote another request, the one `failed` call with
     no class, which names the output it stored. It never started for `refused` after the commit (a halt or a stop that
-    landed after it), for the wrapper's input refusal, and for a halt because the window ended before the tool started
-    (WINDOW_BEFORE_TOOL). A halt while the tool ran, docker run's own exit and any other `infra_transient` failure, and
+    landed after it), for the wrapper's input refusal, for container_argv's refusal of a profile that names a seccomp
+    profile when no checked copy was passed (SECCOMP_NO_COPY, an infra_fatal after the commit whose container was never
+    built), and for a halt because the window ended before the tool started (WINDOW_BEFORE_TOOL). A halt while the tool ran, docker run's own exit and any other `infra_transient` failure, and
     any other status, leave it unknown.
     """
     status, reasons, cls = data.get("status"), data.get("reasons"), data.get("failure_class")
-    if status == "refused" or (status == "failed" and reasons == [WRAPPER_REFUSED]):
+    if status == "refused" or (status == "failed" and reasons in ([WRAPPER_REFUSED], [SECCOMP_NO_COPY])):
         return False
     if status == "halted" and data.get("cause") == WINDOW_CLOSED and _one_reason(reasons, WINDOW_BEFORE_TOOL.fullmatch):
         return False

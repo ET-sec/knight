@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 import yaml
 from opabin import needs_opa
-from test_graph_channels import fingerprint, garak, inspect
+from test_graph_channels import failed_fingerprint, fingerprint, garak, inspect
 from test_plan import GARAK_ENDPOINT, MCP_SERVER, PINNED_LAB_PLAN, PINNED_LAB_PLAN_2, TARGET, home, keys, scan, signed, sweep  # noqa: F401 - home and keys are fixtures
 from test_plan_frozen import PUB, frozen
 from test_rules_hashing import SRC, copy_of, own_entry, point_at
@@ -334,6 +334,54 @@ def test_a_job_that_failed_twice_for_a_cause_the_target_produced_is_not_planned_
     jobs, notes = mcp_1._rule_jobs(TARGET, [], nodes, failed)
     assert not any(j["lane"] == "mcp" for j in jobs)
     assert {"entry": TARGET, "why": "mcp/mcp-scan/inspect on port 8000 failed 2 times (parser), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"} in notes
+
+
+def test_a_fingerprint_probe_that_failed_once_is_proposed_again_and_at_the_cap_is_dropped():
+    """Way 1 makes a probe that reached a target only through a gateway a failed call (tool_exit); the
+    failure cap then governs it as any counted failure. One counted failure leaves the fingerprint proposed again; two
+    drop it with the rule set's skipped note, so a broken or hostile gateway cannot make the probe run without end."""
+    nodes = [service(3000)]
+    once = [failure("scout", "agent-probe", {"scheme": "http", "port": 3000}, ["tool_exit"], failures=1)]
+    jobs, notes = agents.fingerprint(TARGET, [], nodes, once)
+    assert [j["inputs"] for j in jobs] == [{"scheme": "http", "port": 3000}]
+    assert not any("failed" in n["why"] for n in notes)
+    twice = [failure("scout", "agent-probe", {"scheme": "http", "port": 3000}, ["tool_exit"], failures=2)]
+    jobs, notes = agents.fingerprint(TARGET, [], nodes, twice)
+    assert jobs == []
+    assert {"entry": TARGET, "why": "scout/agent-probe/http on port 3000 failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"} in notes
+
+
+def test_a_failed_probe_filed_by_the_run_loop_is_proposed_again_through_the_chain_and_capped(home):
+    """The whole path Way 1 relies on, end to end, not in pieces: a failed agent-probe call as the run loop files one on
+    exit 3 (status failed, failure tool_exit, its scheme and port) goes through graph.build(lanes=None), whose `failed`
+    list is what agents.fingerprint reads. One such failure on a port, the fingerprint is proposed again; two, it is
+    dropped with the skipped note. Filed under an uncounted word instead (here docker), the graph leaves it out of
+    `failed`, so the probe is proposed as if it never failed; that is what pins exit 3's tool_exit class as load bearing:
+    were exit 3 filed under such a word, the cap would never trigger."""
+    # One counted tool_exit failure on port 3000: the fingerprint is proposed again.
+    failed_fingerprint(port=3000, run_id="pf1", failure="tool_exit")
+    one = graph.build("lab-001", lanes=None)["failed"]
+    jobs, notes = agents.fingerprint(TARGET, [], [service(3000)], one)
+    assert [j["inputs"] for j in jobs] == [{"scheme": "http", "port": 3000}]
+    assert not any("failed" in n["why"] for n in notes)
+    # A second counted failure on 3000, and two failures on 3001 filed under an uncounted word.
+    failed_fingerprint(port=3000, run_id="pf2", failure="tool_exit")
+    failed_fingerprint(port=3001, run_id="pu1", failure="docker")
+    failed_fingerprint(port=3001, run_id="pu2", failure="docker")
+    built = graph.build("lab-001", lanes=None)["failed"]
+    # Only the tool_exit origin is in the graph's failed list; the docker failures are dropped (not COUNTED_FAILURES).
+    scout_failed = [j for j in built if j["lane"] == "scout" and j["tool"] == "agent-probe"]
+    assert len(scout_failed) == 1
+    assert scout_failed[0]["inputs"] == {"scheme": "http", "port": 3000}
+    assert scout_failed[0]["failures"] == 2 and scout_failed[0]["causes"] == ["tool_exit"]
+    # Port 3000 at two counted failures: dropped with the note.
+    capped_jobs, capped_notes = agents.fingerprint(TARGET, [], [service(3000)], built)
+    assert capped_jobs == []
+    assert {"entry": TARGET, "why": "scout/agent-probe/http on port 3000 failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"} in capped_notes
+    # Port 3001, failed twice but under an uncounted word: still proposed, no note.
+    open_jobs, open_notes = agents.fingerprint(TARGET, [], [service(3001)], built)
+    assert [j["inputs"] for j in open_jobs] == [{"scheme": "http", "port": 3001}]
+    assert not any("failed" in n["why"] for n in open_notes)
 
 
 def test_a_failure_nobody_blames_on_the_target_never_counts():

@@ -25,6 +25,7 @@ from test_findings import APPROVED, ENGAGEMENT, SCAN, VERIFIER, ZAP_JUICE_SHOP, 
 from test_report import (EXAMPLE, HOSTILE, NOTES, at_ledgerline, keys, mcp_scan_through_the_run_loop, refused_call,  # noqa: F401 - fixtures
                          scan_session_values, server_words, signed, verified_csp)
 from test_run import home, verified  # noqa: F401 - fixtures
+from test_verifier import ACTIVE_REPORT
 from test_zap import CANARIES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -657,6 +658,92 @@ def test_the_vendored_schema_carries_its_license():
     assert "The name \"OASIS\" is a trademark of OASIS" in flat
 
 
+# --- A finding ZAP's active scan reported -----------------------------------------
+# SARIF names rules for ZAP's baseline alone (reanchor Q8), so a verified or inconclusive active finding is left out of the
+# document, and one coverage result in fixed text says findings were left out; document() and knight ci still run. The
+# first round gave the active scan rule ids of its own; these tests failed against that.
+
+OTHER_SOURCE_TEXT = ("Findings from work other than ZAP's baseline, ZAP's active scan among them, are left out of this document; "
+                     "the Markdown report lists them.")
+
+
+def active_scanned():
+    """A ZAP active scan's SQL injection candidate on Juice Shop, its record written as the run loop writes it."""
+    raw = json.dumps(ACTIVE_REPORT).encode()
+    sealed.key(ENGAGEMENT)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    call = {**SCAN, "run_id": "za", "profile": "active", "inputs": {**SCAN["inputs"], "scan_minutes": 1, "policy": "lab-1"}, "resolved_address": APPROVED}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["found_by"]["profile"] == "active"]
+    return f
+
+
+def active_verified():
+    """The active scan's candidate and the verdict a replay of its request reproduced."""
+    f = active_scanned()
+    rep = replay(f, "40018-positive.jsonl", run_id="v1", profile="active")
+    return f, rep, verdict("finding_replayed", f, rep)
+
+
+def other_source(doc):
+    """The one coverage result that says findings from other work were left out."""
+    (r,) = [r for r in results(doc) if r["ruleId"] == "knight/coverage/other_source"]
+    return r
+
+
+def assert_left_out(doc, f, count):
+    """No result or rule names the finding, and the coverage note says `count` findings were left out."""
+    primary = sarif().fingerprints({**f, "found_by": {**f["found_by"], "profile": "baseline"}})["primary"]
+    assert all(r["partialFingerprints"]["knight/primary/v1"] != primary for r in results(doc))
+    rules = [x["id"] for x in doc["runs"][0]["tool"]["driver"]["rules"]]
+    assert all(RULE.fullmatch(x) or COVERAGE_RULE.fullmatch(x) for x in rules), rules
+    note = other_source(doc)
+    assert note["kind"] == "open" and note["level"] == "none" and note["message"]["text"] == OTHER_SOURCE_TEXT
+    assert note["properties"] == {"findings_left_out": count} and "locations" not in note
+    rule = {"rule": "knight/coverage/other_source"}
+    assert note["partialFingerprints"] == {"knight/primary/v1": sarif()._sha256(rule), "knight/class/v1": sarif()._sha256(rule)}
+    (described,) = [x for x in doc["runs"][0]["tool"]["driver"]["rules"] if x["id"] == "knight/coverage/other_source"]
+    assert described["shortDescription"]["text"] == OTHER_SOURCE_TEXT
+
+
+def test_a_verified_active_finding_is_left_out_with_a_fixed_coverage_note(home, signed):
+    f, _rep, _v = active_verified()
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]] == "verified"
+    doc = document(signed)
+    assert_left_out(doc, f, 1)
+    assert [r for r in results(doc) if r["kind"] == "fail"] == []
+    # rule_id names ZAP's baseline alone, and the baseline's rule ids are as they were.
+    with pytest.raises(sarif().SarifError, match="zap/active"):
+        sarif().rule_id(f)
+    assert sarif().rule_id({**f, "found_by": {**f["found_by"], "profile": "baseline"}}) == "knight/web/zap_baseline/40018"
+    errors = sorted(validator().iter_errors(doc), key=lambda e: list(e.path))
+    assert not errors, errors[0].message
+    metadata_only(doc, findings.collect(ENGAGEMENT), scope.verify(*signed)["targets"])
+
+
+def test_an_inconclusive_active_candidate_is_left_out_too(home, signed):
+    f = active_scanned()
+    verdict("finding_replay_inconclusive", f, replay(f, "40018-positive.jsonl", run_id="v1", status="failed", profile="active"))
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]] == "candidate"
+    doc = document(signed)
+    assert_left_out(doc, f, 1)
+    assert [r for r in results(doc) if r["ruleId"].startswith("knight/web/")] == []
+
+
+def test_a_document_that_leaves_nothing_out_holds_no_note(home, signed):
+    verified_csp()
+    doc = document(signed)
+    assert [r for r in results(doc) if r["ruleId"] == "knight/coverage/other_source"] == []
+    assert [r["ruleId"] for r in results(doc) if r["ruleId"].startswith("knight/web/")] == ["knight/web/zap_baseline/10038"]
+
+
+def test_a_finding_from_work_sarif_names_no_rule_for_has_no_rule(home):
+    for profile in ("full", "active"):
+        f = {"id": "F-" + "0" * 16, "found_by": {"lane": "web", "tool": "zap", "profile": profile}, "standards": {"zap_plugin_id": 40018}}
+        with pytest.raises(sarif().SarifError, match=f"zap/{profile}"):
+            sarif().rule_id(f)
+
+
 # --- The Static Analysis Results Interchange Format (SARIF) document and knight ci hold the web lane alone, and refuse any other by name ---
 
 
@@ -689,11 +776,10 @@ def test_knight_ci_refuses_to_read_a_risk_from_a_verified_finding_of_another_lan
     ci = importlib.import_module("knight.ci")
     verified_csp()
     model = model_of(signed)
-    doc = sarif().document(model, scope.verify(*signed))
-    assert ci.highest(doc, ENGAGEMENT, model.head["seq"]) == "medium"
+    assert ci.highest(model) == "medium"
     relaned_after_build(monkeypatch, lambda f: f["status"] == "verified")
     with pytest.raises(ci.CiError) as err:
-        ci.highest(doc, ENGAGEMENT, model.head["seq"])
+        ci.highest(model)
     assert str(err.value) == "knight ci reads a ZAP risk only from findings of lane 'web', and a verified finding is of lane 'no-such-lane'"
 
 
@@ -704,8 +790,7 @@ def test_knight_ci_refuses_an_incomplete_scan_when_a_record_caps_at_read(home, s
     ci = importlib.import_module("knight.ci")
     verified_csp()
     model = model_of(signed)
-    doc = sarif().document(model, scope.verify(*signed))
-    assert ci.highest(doc, ENGAGEMENT, model.head["seq"]) == "medium"
+    assert ci.highest(model) == "medium"
     real = loot.scrub
 
     def fake(engagement, run_id, tool, rows, fields):
@@ -715,7 +800,7 @@ def test_knight_ci_refuses_an_incomplete_scan_when_a_record_caps_at_read(home, s
 
     monkeypatch.setattr(loot, "scrub", fake)
     with pytest.raises(ci.CiError) as err:
-        ci.highest(doc, ENGAGEMENT, model.head["seq"])
+        ci.highest(model)
     assert "incomplete scan" in str(err.value) and "knight findings" in str(err.value)
 
 
@@ -754,8 +839,8 @@ def test_sarif_verifier_and_metrics_refuse_an_incomplete_scan(home, signed, monk
 OTHER_LANE_RULE = "knight/other_lane_findings"
 # The bytes knight ci writes for two fixtures, each SHA-256 in them replaced by its order of first appearance (since a
 # chain's hashes move with its timestamps), as the older code wrote them.
-WEB_ONLY = {"verified_csp": "781e8edddce974f8bd704e6154019292628af31ba31091b910b4b398a9ae2c32",
-            "mixed": "d979e43397cf6418c08d753ad1257f40e5df770b53a6b4b8f9d7461ccff2b36c"}
+WEB_ONLY = {"verified_csp": "b0ad89fef397bb6dacfc1c0ac7ca03b4f40ace1066ec6fb137032a47220a4d8e",
+            "mixed": "9f1d55723b22506c8e5ccd0a152c0509674b5d6f17dcd30a5e72449d9095397e"}
 
 
 def normal_bytes(doc):
@@ -895,7 +980,7 @@ def test_knight_ci_reads_no_risk_from_the_counted_result_of_another_lane(home, s
     counted = {"ruleId": OTHER_LANE_RULE, "kind": "fail", "level": "error", "message": {"text": "x"},
                "partialFingerprints": {"knight/primary/v1": "0" * 64, "knight/class/v1": "0" * 64}, "properties": {"lane": "mcp", "findings": 1, "verified": 1}}
     doc["runs"][0]["results"].append(counted)
-    assert ci.highest(doc, ENGAGEMENT, model.head["seq"]) == "medium"
+    assert ci.highest(model) == "medium"
 
 
 

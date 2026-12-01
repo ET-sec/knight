@@ -1,8 +1,9 @@
 """One container pipeline for every tool call, behind a backend seam.
 
 run.py and osint.py decide whether a call may run. This module runs it.
-For one call it asks the caller's `stopped()` whether a halt or a stop has
-come, starts an egress guard open to the one address the gate approved,
+For one call it holds the seccomp file the profile names, if any, to the
+hash the call bound and copies it for Docker, then asks the caller's
+`stopped()` whether a halt or a stop has come, starts an egress guard open to the one address the gate approved,
 asks `stopped()` again once the guard is up, then calls the caller's
 `commit()`, which writes the call's one start entry, its claim and its
 spend, under the audit chain's lock (commit.py, run.py), asks `stopped()`
@@ -189,6 +190,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -201,7 +203,7 @@ from typing import IO, Any, Protocol
 
 from knight import broker as brokers
 from knight import commit as commits
-from knight import daemons, frames, guard, images, lab, observe, parse, profile, wire
+from knight import anchor, daemons, frames, guard, images, lab, observe, parse, paths, profile, wire
 from knight import egress as proxies
 
 MAX_OUTPUT = 64 * 1024 * 1024
@@ -307,6 +309,17 @@ class RunError(Exception):
     egress: proxies.Report | None = None
 
 
+class SeccompError(RunError):
+    """The seccomp file a profile names, or the Knight home's seccomp folder, refused the call.
+
+    _seccomp_copy raises it, and Docker._run asks for the copy before the guard and the commit, so a call it refuses
+    spends no approval, claims no plan rank and writes no start. container_argv also raises it, after the commit, for a
+    profile that names a seccomp file when its caller passed no copy; Docker._run always passes the one _seccomp_copy
+    returned, so only a caller that skipped _seccomp_copy meets that second stop, and nothing runs. The file and the
+    folder are Knight's own state, which a retry meets again, so the run loop records it infra_fatal (run._execute).
+    """
+
+
 class UnstoppedError(RunError):
     """A container of the call may still run: its daemon did not confirm the tool's kill or the guard's removal.
 
@@ -363,14 +376,24 @@ class Isolation:
     # The holder image the call already made ready: ensured with its bound build ref
     # before the claim, as guard_image is, and handed in here so _holder_start never ensures one unbound at call time.
     # None only for a spec that runs no holder (no call id and attempt); a holder-path spec that carries none is refused
-    # at the holder start, not ensured there. Last, so every spec built by position reads as it did before.
+    # at the holder start, not ensured there. Last-but-one, so every spec built by position reads as it did before.
     holder_image: str | None = None
+    # The SHA-256 of the seccomp file the call's exec_sha256 bound (binding.members `seccomp_sha256`), for a profile that
+    # names one; Docker.run copies those bytes before the commit (_seccomp_copy) and container_argv runs the container
+    # under the copy or not at all. Last; every spec is built by keyword, so the two added fields keep every call reading as before.
+    seccomp_sha256: str | None = None
 
 
 # Why a gVisor tool never runs behind a guard (decision 0020, as amended): the reason is structural, so no fix to the
 # guard's rules lifts it. class_refusal and container_argv both give it.
 UNGUARDED_GVISOR = ("a guard's rules live in the network namespace, and a gVisor tool's frames and loopback never pass through it,"
                     " so a gVisor tool behind a guard would be an unguarded tool")
+
+# The fixed reason container_argv gives when a profile names a seccomp profile but its caller passed no checked copy of
+# it. It is raised after the commit; Docker._run always passes the copy _seccomp_copy made, so only a stand-in backend
+# that skipped _seccomp_copy meets it, and the container never starts. A fixed string, so the Joust reads this failure
+# as a tool that never started rather than one that ran (joust.SECCOMP_NO_COPY, held equal by a test).
+SECCOMP_NO_COPY = "a profile named a seccomp profile and the backend passed no checked copy of it, so the container never started"
 
 
 def class_refusal(isolation: object, mode: object) -> str | None:
@@ -1053,6 +1076,50 @@ def key_feed(credential: brokers.Credential) -> daemons.Feed:
     return feed
 
 
+def _seccomp_copy(prof: profile.Profile, bound: str | None) -> Path:
+    """The private copy of the seccomp file the profile names, which Docker reads for the call, from one read of the file.
+
+    The profile's file in seccomp/ is read once and its SHA-256 held to `bound`, the one the call's exec_sha256 bound
+    (binding.members): a file that changed since, or a call that bound none, is refused, never run under other bytes or Docker's default.
+    The bytes read are written, owner-only, to seccomp/<SHA-256>.json in the Knight home, an
+    owner-only folder of this user (one already there that is not is refused), through a new temp file that takes the name (paths.replace_private), so Docker reads those
+    bytes and no later edit of the repository's file. The Docker client reads the file and hands the daemon its
+    contents, so the copy holds wherever the daemon runs. Docker.run calls it before the guard and the commit, and
+    every refusal is a SeccompError, so a refused call spends nothing.
+    """
+    name = prof.seccomp
+    shown = f"{profile.SECCOMP_FOLDER}/{name}.json"
+    try:
+        path = profile.seccomp_path(str(name))
+    except profile.ProfileError as exc:
+        raise SeccompError(str(exc)) from exc
+    if not path.is_file():
+        raise SeccompError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {path} is not a file")
+    if bound is None:
+        raise SeccompError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and the call bound no seccomp file to its exec_sha256; nothing was run")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise SeccompError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {shown} cannot be read: {exc}") from exc
+    got = hashlib.sha256(data).hexdigest()
+    if got != bound:
+        raise SeccompError(f"profile {prof.data.get('id')!r} names seccomp {name!r}, and {shown} has SHA-256 {got}, not {bound}, "
+                           "the one the call's exec_sha256 bound; nothing was run")
+    try:
+        folder = paths.private_dir(paths.home() / profile.SECCOMP_FOLDER)
+        # private_dir leaves a folder that is already there as it found it, so its kind, owner and mode are read here,
+        # without following a link: a folder another user owns or can open could swap the copy before Docker reads it.
+        found = os.lstat(folder)
+        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+            raise SeccompError(f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
+                               f"it has mode {stat.filemode(found.st_mode)} and owner uid {found.st_uid}, so nothing was run")
+        copy = folder / f"{got}.json"
+        paths.replace_private(copy, data)
+    except (OSError, anchor.AnchorError) as exc:
+        raise SeccompError(f"cannot keep a private copy of {shown} for Docker to read: {exc}") from exc
+    return copy
+
+
 # Where a proxied call's tool finds the one certificate it may trust, inside its container (profile.PROXY_TRUST), the
 # name of the file trust_file writes, and the host paths a --mount can name whole: docker reads its value as comma
 # separated key=value fields, so a path with a comma, an equals sign, a quote or a space could add a field of its own.
@@ -1080,7 +1147,7 @@ def trust_file(issued: proxies.Issued, folder: Path) -> Path:
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
     call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None, wrapped: bool = False,
-    stdin: bool = False, cgroup_parent: str | None = None, trust: str | None = None,
+    stdin: bool = False, cgroup_parent: str | None = None, seccomp: Path | None = None, trust: str | None = None,
 ) -> list[str]:
     if runtime is not None and network != NONE:
         # A second stop under class_refusal, whatever spec reached here: the one runtime Knight names is gVisor's, and
@@ -1090,6 +1157,13 @@ def container_argv(
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
     memory = str(prof.data.get("memory", "512m"))
+    # `seccomp` is the checked copy _seccomp_copy made of the file the profile names, before the call's commit: the caller
+    # passes only the path _seccomp_copy returned (Docker._run), and none at all is refused below.
+    words: tuple[str, ...] = ()
+    if prof.seccomp is not None:
+        if seccomp is None:
+            raise SeccompError(SECCOMP_NO_COPY)
+        words = ("--security-opt", f"seccomp={seccomp}")
     # --log-driver none: Docker keeps no copy of the tool's output under its data root, so the output lives only in
     # the folders records.py writes under $KNIGHT_HOME (06-build-review).
     # No --rm: Docker's State of the container, which alone records whether the memory limit killed a process in it,
@@ -1115,6 +1189,9 @@ def container_argv(
         *(("--cgroup-parent", cgroup_parent) if cgroup_parent else ()),
         # A gvisor call's runtime, named after --cpus so every other word stays where it was; runc names none.
         *(("--runtime", runtime) if runtime else ()),
+        # A profile's seccomp file, named after the runtime words so every other word stays where it was; a profile
+        # that names none runs under Docker's default and names nothing.
+        *words,
     )
     for cap in prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
@@ -1834,6 +1911,10 @@ class Docker:
         check_isolation(isolation, broker=launch, egress=proxy)
         check_delivery(prof, isolation, credential, launch, proxy)
         check_runtime(isolation, self.identity)
+        # The seccomp file is held to the hash the call bound and copied into the home's owner-only seccomp folder here,
+        # before the guard and the commit, so a changed file or a folder others can open refuses a call that has spent
+        # nothing. container_argv takes this copy and no other.
+        seccomp = _seccomp_copy(prof, isolation.seccomp_sha256) if prof.seccomp is not None else None
         why = stopped(False) if stopped else None
         if why:
             return Outcome(stopped=why)
@@ -2018,7 +2099,7 @@ class Docker:
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
                     runtime="runsc" if not guarded and isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None,
-                    cgroup_parent=parent, trust=trust,
+                    cgroup_parent=parent, seccomp=seccomp, trust=trust,
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
                 keep = isolation.max_output or MAX_OUTPUT

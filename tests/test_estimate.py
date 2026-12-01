@@ -311,6 +311,15 @@ JWT_OFFLINE = candidate(3, "identity", "jwt_tool", prof="offline")
 ZAP_ACTIVE = candidate(4, "web", "zap", prof="active")
 ZAP_BASELINE = candidate(4, "web", "zap", prof="baseline")
 TSHARK = candidate(5, "capture", "tshark")
+# A replay as the harness asks for it, with the work it repeats in replay_of; a candidate in a plan carries none.
+FINDING = "F-0123456789abcdef01234567"
+REPLAY_OF_ACTIVE = candidate(6, "web", "replay", {"finding": FINDING, "port": 3000}, "request") | {
+    "exec_sha256": EXEC,
+    "replay_of": {"finding": FINDING, "tool": "zap", "profile": "active", "request_sha256": "5" * 64},
+}
+REPLAY_OF_BASELINE = REPLAY_OF_ACTIVE | {"replay_of": REPLAY_OF_ACTIVE["replay_of"] | {"profile": "baseline"}}
+ACTIVE_ENTRY = {"lane": "web", "tool": "zap", "profile": "active", "target": TARGET, "exec_sha256": EXEC, "expires": END}
+REPLAY_ENTRY = {"lane": "web", "tool": "replay", "profile": "request", "target": TARGET, "exec_sha256": EXEC, "expires": END}
 
 
 def approval_of(c, **scope_fields):
@@ -347,7 +356,17 @@ def approval_of(c, **scope_fields):
             "signature",
             "exploit class under autonomy level standing",
         ),
-        (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}, "web_daemon": "knight-net"}, "autonomous", "autonomous"),
+        # As in the gate, exploit class web work that changes data or uses credentials runs only with its own signature.
+        (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}, "web_daemon": "knight-net"}, "signature", "needs its own signed approval"),
+        (
+            ZAP_ACTIVE | {"exec_sha256": EXEC},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["data_change"]}, "web_daemon": "knight-net", "standing_approvals": [ACTIVE_ENTRY]},
+            "signature",
+            "needs its own signed approval",
+        ),
+        (REPLAY_OF_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["off_plan"]}, "web_daemon": "knight-net"}, "signature", "needs its own signed approval"),
+        (REPLAY_OF_ACTIVE, {"autonomy": {"level": "autonomous"}}, "refused", "runs only on knight-net"),
+        (REPLAY_OF_BASELINE, {"autonomy": {"level": "autonomous"}}, "none", "verify class runs without asking"),
         # Exploit class web work runs only on knight-net, so under a scope that does not name it no approval lets it run.
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}}, "refused", "runs only on knight-net"),
         (ZAP_ACTIVE, {"web_daemon": "lanes"}, "refused", "runs only on knight-net"),
@@ -488,6 +507,14 @@ def test_the_estimate_reads_a_time_as_the_gate_does():
         (ZAP_BASELINE, {}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}, "web_daemon": "knight-net"}),
+        # Signed-only calls: no autonomy level and no standing entry approves them.
+        (ZAP_ACTIVE | {"exec_sha256": EXEC}, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}, "web_daemon": "knight-net"}),
+        (ZAP_ACTIVE | {"exec_sha256": EXEC}, {"autonomy": {"level": "standing", "allow_never_auto": ["data_change"]}, "web_daemon": "knight-net", "standing_approvals": [ACTIVE_ENTRY]}),
+        (REPLAY_OF_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["off_plan"]}, "web_daemon": "knight-net"}),
+        (REPLAY_OF_ACTIVE, {"autonomy": {"level": "standing"}, "web_daemon": "knight-net", "standing_approvals": [REPLAY_ENTRY]}),
+        (REPLAY_OF_ACTIVE, {"web_daemon": "knight-net"}),
+        (REPLAY_OF_BASELINE, {"autonomy": {"level": "autonomous"}, "web_daemon": "knight-net"}),
+        (REPLAY_OF_BASELINE, {}),
         (TSHARK, {}),
         (TSHARK, {"capture": [TARGET], "autonomy": {"level": "autonomous"}}),
         (TSHARK, {"capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}, "autonomy": {"level": "autonomous"}}),
@@ -501,6 +528,8 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
     call = {"engagement": "lab-001", "run_id": "est", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | ({"profile": c["profile"]} if c.get("profile") else {})
     # The hash the harness sets on the call; the plan records the same one on the candidate.
     call |= {"exec_sha256": c["exec_sha256"]} if c.get("exec_sha256") else {}
+    # The work a replay repeats, which the harness names from the finding.
+    call |= {"replay_of": c["replay_of"]} if c.get("replay_of") else {}
     # The run loop hands the gate a one-port profile's port; the gate check here does the same.
     call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
     # The daemon the signed scope plans for the candidate's lane, as the planner's preflight names it.
@@ -542,7 +571,7 @@ def fake_profile(root, lane, tool, catalog_profile=None):
     """A runnable profile for a catalog tool that has none yet, so the estimate can be shown its class."""
     name = f"{tool}.{catalog_profile}.yaml" if catalog_profile else f"{tool}.yaml"
     data = {
-        "tool": tool, "lane": lane, "class": "exploit", "binary": f"/usr/bin/{tool}", "image": f"example/{tool}@sha256:{'a' * 64}",
+        "tool": tool, "lane": lane, "class": "exploit", "seccomp": "zap-active", "binary": f"/usr/bin/{tool}", "image": f"example/{tool}@sha256:{'a' * 64}",
         "inputs": {"mode": {"type": "enum", "values": ["one"], "default": "one"}}, "mode_input": "mode",
         "argv_by_profile": {"one": [tool, "{resolved_ip}"]}, "forbidden_flags": [], "timeout_seconds": 60,
         "estimate": {"requests_at_least": {"one": 10}},
@@ -839,3 +868,20 @@ def test_one_replayed_request_counts_its_three_sends_as_one_call_or_three():
         est = estimate.summarize(doc_with(cands))
         assert [(j["requests"], j["requests_bound"]) for j in est["jobs"]] == [(each, "at_least")] * len(cands)
         assert est["batch"]["targets"][TARGET]["requests"] == 3
+
+
+# A replay of a finding verified on a body marker (ZAP rule 40018) makes one control send on its
+# first call, the same request with the attacked parameter left empty. The call's controls input asks for it, so the
+# argument hash binds it and the estimate counts it. This test failed before the fix.
+def test_a_replay_call_with_a_control_send_counts_it_as_one_more_request():
+    asked = {"finding": "F-" + "0" * 24, "scheme": "http", "port": 3000}
+    three = [candidate(n, "web", "replay", asked | {"sends": 1, "ordinal": n} | ({"controls": 1} if n == 1 else {}), "request")
+             | {"key": f"web/replay/request/{TARGET}/{n}"} for n in (1, 2, 3)]
+    est = estimate.summarize(doc_with(three))
+    assert [(j["requests"], j["requests_bound"]) for j in est["jobs"]] == [(2, "at_least"), (1, "at_least"), (1, "at_least")]
+    assert est["batch"]["targets"][TARGET]["requests"] == 4
+    # One call of three sends and its control is the same four requests.
+    one = estimate.summarize(doc_with([candidate(1, "web", "replay", asked | {"controls": 1}, "request")]))
+    assert [j["requests"] for j in one["jobs"]] == [4]
+    with pytest.raises(estimate.EstimateError, match="controls 2 is not a whole number from 0 to 1"):
+        estimate.summarize(doc_with([candidate(1, "web", "replay", asked | {"controls": 2}, "request")]))

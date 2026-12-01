@@ -38,10 +38,18 @@ What becomes a result:
 A finding's rule id is Knight's own, `knight/web/zap_baseline/<ZAP plugin id>`,
 built from the integer `standards.zap_plugin_id` of a finding ZAP's baseline
 reported, the source the verifier's criteria table keys its rows on
-(catalog/verification.yaml, `web.zap_baseline`). The CWE goes in the rule's
-properties and as a cross reference to the CWE taxonomy. No title, scanner
-text or model text reaches a rule id, a rule or a message: every message is
-Knight's fixed text and the standard ids.
+(catalog/verification.yaml, `web.zap_baseline`). SARIF names rules for that
+source alone (`SOURCE`): a finding other work reported, ZAP's active scan
+among them, is left out of the document. One coverage result,
+`knight/coverage/other_source`, says so in fixed text and counts in its
+properties each such finding that would otherwise be a result: verified in
+section 4, or a candidate in section 6 whose latest verdict is inconclusive.
+Like a baseline finding, a dropped one or a candidate with any other latest
+verdict is left out with no count. So the document and `knight ci` still read
+such an engagement.
+The CWE goes in the rule's properties and as a cross reference to the CWE
+taxonomy. No title, scanner text or model text reaches a rule id, a rule or a
+message: every message is Knight's fixed text and the standard ids.
 
 `fingerprints` gives each finding result two SHA-256 values under
 `partialFingerprints`: `knight/primary/v1` over the rule id, the alert
@@ -94,6 +102,9 @@ REPOSITORY = "https://github.com/ET-sec/knight"
 # failed result, so informational reads as note too.
 LEVELS = {"high": "error", "medium": "warning", "low": "note", "informational": "note"}
 RULE_PREFIX = "knight/web/zap_baseline/"
+# The one source SARIF names rules for. A finding other work reported is left out, and OTHER_SOURCE's note says so.
+SOURCE = ("zap", "baseline")
+OTHER_SOURCE = "other_source"
 PRIMARY = "knight/primary/v1"
 CLASS = "knight/class/v1"
 CWE = {"name": "CWE"}
@@ -125,6 +136,8 @@ COVERAGE_TEXT = {
     "planner_skipped": "The planner skipped this area.",
     "by_design": "Knight does not test this area by design.",
     "not_tested": "The report's section 7 lists this as not tested.",
+    OTHER_SOURCE: ("Findings from work other than ZAP's baseline, ZAP's active scan among them, are left out of this document; "
+                   "the Markdown report lists them."),
 }
 # The last cut a path takes before it becomes a location: a query, a fragment or a path parameter can carry a value a
 # target or a session wrote.
@@ -157,11 +170,18 @@ def _hashes(values: list[Any]) -> list[str]:
     return list(dict.fromkeys(v for v in values if isinstance(v, str) and records.SHA256.fullmatch(v)))
 
 
+def exported(finding: dict[str, Any]) -> bool:
+    """Whether the finding is one SARIF names a rule for: one ZAP's baseline reported (SOURCE)."""
+    by = finding.get("found_by") or {}
+    return by.get("lane") == "web" and (by.get("tool"), by.get("profile")) == SOURCE
+
+
 def rule_id(finding: dict[str, Any]) -> str:
     """Knight's rule id for a finding ZAP's baseline reported, from its integer plugin id alone."""
-    by = finding.get("found_by") or {}
-    if by.get("lane") != "web" or (by.get("tool"), by.get("profile")) not in findings.REPLAY_SOURCES:
-        raise SarifError(f"finding {finding.get('id')} was not reported by ZAP's baseline, the one source SARIF names rules for")
+    if not exported(finding):
+        by = finding.get("found_by") or {}
+        raise SarifError(f"finding {finding.get('id')} was reported by {by.get('tool')}/{by.get('profile')}, "
+                         "and SARIF names rules for ZAP's baseline alone")
     plugin = (finding.get("standards") or {}).get("zap_plugin_id")
     if type(plugin) is not int or plugin < 0:
         raise SarifError(f"finding {finding.get('id')} carries no ZAP plugin id")
@@ -361,6 +381,12 @@ def _ids(lines: tuple[report.Line, ...], style: str, start: str | None = None) -
     return out
 
 
+def listed(model: report.Model) -> list[str]:
+    """The ids of the findings section 4 of `model` lists: verified at its head and rejected by no tester, whether or
+    not SARIF names a rule for them (`exported`)."""
+    return _ids(_section(model, 4).lines, "heading")
+
+
 def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, Any]:
     """The SARIF 2.1.0 document for the full report model `model`, built under `verified_scope`."""
     if model.sanitized:
@@ -381,7 +407,9 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
     other = _other_lanes(found)
     rules: dict[str, dict[str, Any]] = {}
     out: list[dict[str, Any]] = []
-    for fid in _ids(_section(model, 4).lines, "heading"):
+    # Findings from work SARIF names no rule for, left out and counted in one coverage note.
+    left = 0
+    for fid in listed(model):
         f = found.get(fid)
         ver = (f or {}).get("verification") or {}
         if f is None or f["status"] != "verified":
@@ -391,12 +419,18 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         verdict = next((e for e in life.get(fid, []) if e.get("seq") == ver.get("chain_seq")), None)
         if verdict is None or verdict.get("kind") not in findings.VERDICTS:
             raise SarifError(f"finding {fid} has no verdict entry at audit chain entry {ver.get('chain_seq')}")
+        if not exported(f):
+            left += 1
+            continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "fail", verdict))
     for fid in _ids(_section(model, 6).lines, "fact", "Not verified:"):
         f = found.get(fid)
         verdicts = [e for e in life.get(fid, []) if e.get("kind") in findings.VERDICTS]
         if f is None or f["lane"] != WEB_LANE or f["status"] != "candidate" or not verdicts or verdicts[-1].get("kind") != INCONCLUSIVE:
+            continue
+        if not exported(f):
+            left += 1
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
@@ -406,6 +440,12 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             name = result["ruleId"].removeprefix("knight/coverage/")
             rules.setdefault(result["ruleId"], _coverage_rule(name))
             out.append(result)
+    if left:
+        rule = f"knight/coverage/{OTHER_SOURCE}"
+        rules[rule] = _coverage_rule(OTHER_SOURCE)
+        out.append({"ruleId": rule, "kind": "open", "level": "none", "message": {"text": COVERAGE_TEXT[OTHER_SOURCE]},
+                    "partialFingerprints": {PRIMARY: _sha256({"rule": rule}), CLASS: _sha256({"rule": rule})},
+                    "properties": {"findings_left_out": left}})
     for key, counts in other.items():
         rules.setdefault(OTHER_LANE_RULE, {"id": OTHER_LANE_RULE, "name": "OtherLaneFindings", "shortDescription": {"text": OTHER_LANE_TEXT}})
         out.append(_other_lane_result(key, counts))

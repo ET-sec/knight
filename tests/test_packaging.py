@@ -3,8 +3,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # Folders the code reads through gate.repo_root() that the packaging tests hold to setup.py `RESOURCES` and MANIFEST.in;
-# build folders (broker, egress, osint, replay) are held by `RESOURCES` alone.
-NEEDED = ("policy", "catalog", "profiles", "guard", "crawler", "zap", "garak", "lab", "schemas", "examples/scope", "config", "demo")
+# build folders (broker, egress, osint, replay, zap-active) are held by `RESOURCES` alone.
+NEEDED = ("policy", "catalog", "profiles", "guard", "crawler", "zap", "seccomp", "garak", "lab", "schemas", "examples/scope", "config", "demo")
 
 
 def _resources():

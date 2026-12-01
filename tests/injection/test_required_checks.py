@@ -4,8 +4,8 @@ The exit criterion of the recorded advisor attacks ends with "the
 required-check count is unchanged". Every job in .github/workflows/ci.yml is
 either a required check on main or one of the unit test shards the required
 `policy` job needs (facts.yaml, `required_checks`), and scripts/facts.py
-counts that fact as the ci.yml jobs outside `policy`'s needs. The count is six
-once the second lab job lab-2 lands, and AGENTS.md names the six jobs beside the
+counts that fact as the ci.yml jobs outside `policy`'s needs. The count is seven
+once the third lab job lab-3 lands, and AGENTS.md names the seven jobs beside the
 `required_checks` marker. The recorded attacks run in those shards, which
 between them name every test module under tests/, so they add no check.
 
@@ -59,11 +59,12 @@ CI = FOLDER / "ci.yml"
 GUARD = FOLDER / "workflow-guard.yml"
 NEGATIVE = Path(__file__).resolve().parent / "data" / "workflow-pull-request.yml"
 
-# The required checks, by the name GitHub gives each one (lab-2 is the second lab job).
-BEFORE = ("policy", "lab", "lab-2", "repo-checks", "secrets", "workflow-audit")
+# The required checks, by the name GitHub gives each one (lab-2 is the second lab job; lab-3 the
+# third).
+BEFORE = ("policy", "lab", "lab-2", "lab-3", "repo-checks", "secrets", "workflow-audit")
 # The unit test shards the policy job needs, which are not required checks of their own.
 SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4")
-WORDS = {"six": 6}
+WORDS = {"seven": 7}
 
 # The one place a ci.yml job reads the schedule: the freshness flag of check_repo.py.
 FRESHNESS_FLAG = ("repo-checks", "${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}")
@@ -90,7 +91,7 @@ def agents_line() -> tuple[str, tuple[str, ...]]:
     return word, tuple(n.strip() for n in names.split(","))
 
 
-def test_ci_has_the_six_jobs_the_docs_count() -> None:
+def test_ci_has_the_seven_jobs_the_docs_count() -> None:
     ci = workflows.load(CI)
     facts = facts_module()
     word, named = agents_line()

@@ -1,6 +1,8 @@
-"""The web judge: whether three replay replies reproduce a ZAP baseline finding.
+"""The web judge: whether three replay replies reproduce a finding from ZAP's baseline or ZAP's active scan.
 
-The criteria live in catalog/verification.yaml, one row per ZAP plugin id,
+The criteria live in catalog/verification.yaml, one section per source
+(SOURCES) and one row per ZAP plugin id in it; a finding is judged only by
+the section of the work that found it. The table is
 loaded and checked on first use (`table()`), never when this module is
 imported, so a broken table stops only what judges or parses a replay and
 never the kill switch. A table that is missing or malformed raises
@@ -9,7 +11,8 @@ VerifyError, so no replay is judged by a rule that was not written down.
 version and web rows; verify/ai.py reads the ai rows), and every verdict carries it.
 
 `replayable(finding)` says why a finding cannot be judged (no row for its
-rule, a variant or scheme the row does not judge, another source or method,
+rule in its source's section, a variant or scheme the row does not judge,
+evidence the row does not judge, another source or method,
 a path the parser cut, a path the replay tool would refuse, a loot
 placeholder) or returns None. `judge(finding,
 responses)` reads the records parse.replay_v1 made of one replay call's
@@ -17,13 +20,33 @@ three sends and returns a Verdict:
 
 - `reproduced` when all three replies arrived and each meets every
   criterion of the row;
-- `not_reproduced` when all three arrived and none meets them;
+- `not_reproduced` when all three arrived and none meets them, except for
+  a row that judges an alert on its status line alone
+  (only_with_status_evidence) while a payload reply still got that status
+  (`_inconclusive_if_status_kept`), which is inconclusive;
 - `inconclusive` otherwise: fewer than three replies, a send that failed or
   got no status, replies that disagree, a truncated body a criterion needs, a
   header value the record does not keep, or a finding that is not replayable.
 
 So a drop needs three replies that all arrived and all missed, and anything
 the replay could not show leaves the finding a candidate.
+
+A row that reads the reply's body (a body_contains criterion, `needs_control`)
+is verified on a marker word, and a page that shows the word to every request
+would meet it. Such a replay therefore ends with one control send: the same
+request with the attacked parameter left empty (`control_path`), and the
+record of that send is marked `control`. `reproduced` then also needs the
+control reply to have arrived whole, with the normal answer the row's
+`control` names in the table (a 2xx status and a body that is not empty), and
+without any marker the row reads; a control reply that got another answer
+(a redirect, an error or an empty body), holds a marker, was cut before it
+could be ruled out, did not arrive, or is missing leaves the finding a
+candidate. The payload replies' status is never compared with the control's,
+so an error page that holds the marker against a normal page without it
+verifies. A drop needs no control.
+A row that reads no body takes no control send, and a replay that holds one
+for it is inconclusive. The three replies a verdict counts are the payload
+replies alone.
 `judge_replays(finding, calls)` judges the replies of one call of three sends,
 or of three one-send calls joined in chain order, with `judge`, and gives
 `inconclusive` for any other shape, so three one-send calls and one call of
@@ -45,6 +68,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from urllib.parse import unquote_plus
+
 import yaml
 
 from knight.verify import VerifyError
@@ -52,16 +77,31 @@ from knight.verify import VerifyError
 TABLE_PATH = "catalog/verification.yaml"
 FINDING_SCHEMA = "schemas/finding.schema.json"
 SENDS = 3  # replies one replay call gets back, and the number a verdict needs
+CONTROLS = 1  # control sends a replay of a row that reads the body adds, after the sends (needs_control)
 CRITERIA_MAX = 8  # schemas/finding.schema.json reproduce.criteria maxItems
 VALUE_MAX = 256  # schemas/finding.schema.json criteria value maxLength
 REASON_MAX = 512  # schemas/finding.schema.json verification.reason maxLength
-SOURCE = ("zap", "baseline")  # the work whose findings the table judges in M3
+BASELINE = ("zap", "baseline")
+ACTIVE = ("zap", "active")
+# The work whose findings the table judges, each by its own section of verification.web. The baseline section is
+# required; the active one may be absent, as it was before ZAP's active scan.
+SOURCES = {BASELINE: "zap_baseline", ACTIVE: "zap_active"}
 METHODS = ("GET", "HEAD")
 SCHEMES = ("http", "https")
 ROW_KEYS = {"alert_refs", "criteria", "markers"}
-ROW_OPTIONAL = {"schemes", "only_without_evidence"}
+ROW_OPTIONAL = {"schemes", "only_without_evidence", "only_with_marker_evidence", "only_with_status_evidence", "control"}
+# The keys that narrow a row to the alerts whose evidence it judges; a row has at most one of them.
+EVIDENCE_KEYS = ("only_with_marker_evidence", "only_with_status_evidence", "only_without_evidence")
+# The answer a control send must get to count, as a row that reads the body states it: a status in the 2xx class, the
+# whole class or a narrower one, and a body that is not empty.
+CONTROL_KEYS = {"status_is", "body"}
+CONTROL_STATUS = re.compile(r"^2[0-9x][0-9x]$")
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9a-z-]{1,256}$")  # an HTTP token (RFC 9110), lowercase
 STATUS = re.compile(r"^[1-5][0-9x][0-9x]$")
+# An HTTP status line as ZAP writes a reply's in an alert's evidence: a version, a three digit status and an optional reason
+# phrase of letters. Knight's fixed pattern, matched in full against the evidence, which is text a target shaped and is
+# never compiled, copied or printed; the row's only_with_status_evidence names the status (`_status_line_is`).
+STATUS_LINE = re.compile(r"HTTP/(?:1\.[01]|2) ([1-5][0-9]{2})(?: [A-Za-z][A-Za-z' -]{0,62})?")
 # Copies of replay/replay.py PATH and MAX_PATH: the tool is standard library only and runs in its own image, so it is
 # never imported here, and tests/test_verify.py holds the two to the same answers.
 ORIGIN_FORM = re.compile(r"/(?!/)[\x21\x22\x24-\x5b\x5d-\x7e]*")
@@ -75,9 +115,9 @@ class Table(NamedTuple):
     kinds: tuple[str, ...]  # the finding schema's criteria kinds it was checked against
     sha256: str  # of its web part's canonical JSON, carried by every verdict
     version: int
-    rows: dict[int, dict[str, Any]]  # by ZAP plugin id
-    headers: frozenset[str]  # the header names whose values a replay record keeps (parse.replay_v1)
-    markers: tuple[str, ...]  # the fixed body strings a replay record looks for
+    rows: dict[tuple[str, str], dict[int, dict[str, Any]]]  # by source (SOURCES), then by ZAP plugin id
+    headers: frozenset[str]  # the header names whose values a replay record keeps (parse.replay_v1), from every section
+    markers: tuple[str, ...]  # the fixed body strings a replay record looks for, from every section
 
 
 class Verdict(NamedTuple):
@@ -128,8 +168,8 @@ def _criterion_problems(at: str, c: Any, kinds: Sequence[str], markers: Sequence
     return []
 
 
-def _row_problems(plugin: Any, row: Any, kinds: Sequence[str]) -> list[str]:
-    at = f"{TABLE_PATH}: web.zap_baseline.{plugin}"
+def _row_problems(section: str, plugin: Any, row: Any, kinds: Sequence[str]) -> list[str]:
+    at = f"{TABLE_PATH}: web.{section}.{plugin}"
     if type(plugin) is not int or plugin <= 0:
         return [f"{at}: a ZAP plugin id is a positive integer"]
     if not isinstance(row, dict) or not ROW_KEYS <= set(row) <= ROW_KEYS | ROW_OPTIONAL:
@@ -160,7 +200,30 @@ def _row_problems(plugin: Any, row: Any, kinds: Sequence[str]) -> list[str]:
         problems.append(f"{at}: schemes lists http, https or both")
     if row.get("only_without_evidence", True) is not True:
         problems.append(f"{at}: only_without_evidence is true when present")
+    if row.get("only_with_marker_evidence", True) is not True:
+        problems.append(f"{at}: only_with_marker_evidence is true when present")
+    elif "only_with_marker_evidence" in row and not markers:
+        problems.append(f"{at}: only_with_marker_evidence needs the row's markers")
+    if "only_with_status_evidence" in row and not (isinstance(row["only_with_status_evidence"], str) and STATUS.fullmatch(row["only_with_status_evidence"])):
+        problems.append(f"{at}: only_with_status_evidence names a status, three characters, a digit or x each, such as 500 or 5xx")
+    if sum(k in row for k in EVIDENCE_KEYS) > 1:
+        problems.append(f"{at}: a row has at most one of {', '.join(EVIDENCE_KEYS[:-1])} and {EVIDENCE_KEYS[-1]}")
+    if criteria and not wrong:
+        problems += _control_problems(at, row)
     return problems
+
+
+def _control_problems(at: str, row: Mapping[str, Any]) -> list[str]:
+    """A row that reads the body states the answer its control send must get to count; no other row holds one."""
+    if not needs_control(row):
+        return [f"{at}: control is only for a row that reads the body"] if "control" in row else []
+    if "control" not in row:
+        return [f"{at}: a row that reads the body holds control, the answer its control send must get to count"]
+    control = row["control"]
+    if (not isinstance(control, dict) or set(control) != CONTROL_KEYS or not isinstance(control["status_is"], str)
+            or not CONTROL_STATUS.fullmatch(control["status_is"]) or control["body"] != "not_empty"):
+        return [f"{at}: control is a mapping of status_is, a 2xx status such as 2xx or 200, and body, not_empty"]
+    return []
 
 
 def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
@@ -171,11 +234,15 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "scout"} or type(body["version"]) is not int or body["version"] < 1:
         return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp and scout (verify/ai.py, verify/mcp.py and verify/scout.py check them)"]
     web = body["web"]
-    if not isinstance(web, dict) or set(web) != {"zap_baseline"} or not isinstance(web["zap_baseline"], dict) or not web["zap_baseline"]:
-        return [f"{TABLE_PATH}: verification.web holds zap_baseline, the rows for ZAP's baseline"]
+    sections = set(SOURCES.values())
+    if (not isinstance(web, dict) or SOURCES[BASELINE] not in web or not set(web) <= sections
+            or not all(isinstance(rows, dict) and rows for rows in web.values())):
+        return [f"{TABLE_PATH}: verification.web holds zap_baseline, the rows for ZAP's baseline, and may hold zap_active, "
+                "the rows for ZAP's active scan"]
     problems = []
-    for plugin, row in web["zap_baseline"].items():
-        problems += _row_problems(plugin, row, kinds)
+    for section, rows in web.items():
+        for plugin, row in rows.items():
+            problems += _row_problems(section, plugin, row, kinds)
     return problems
 
 
@@ -260,10 +327,84 @@ def _root() -> Path:
 def table() -> Table:
     """The table under the repository root, loaded and checked on first use; VerifyError says what is wrong, and is not cached."""
     doc, kinds = load(_root())
-    rows: dict[int, dict[str, Any]] = doc["verification"]["web"]["zap_baseline"]
-    headers = frozenset(c["name"] for row in rows.values() for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
-    markers = tuple(sorted({m for row in rows.values() for m in row["markers"]}))
+    web = doc["verification"]["web"]
+    rows: dict[tuple[str, str], dict[int, dict[str, Any]]] = {source: web.get(section) or {} for source, section in SOURCES.items()}
+    every = [row for section in rows.values() for row in section.values()]
+    headers = frozenset(c["name"] for row in every for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
+    markers = tuple(sorted({m for row in every for m in row["markers"]}))
     return Table(doc, kinds, table_sha256(doc), doc["verification"]["version"], rows, headers, markers)
+
+
+def _row(finding: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The row of the finding's own source section for its rule, or None."""
+    by, plugin = finding["found_by"], finding["standards"].get("zap_plugin_id")
+    section = table().rows.get((by.get("tool"), by.get("profile")))
+    return section.get(plugin) if section is not None and type(plugin) is int else None
+
+
+def has_row(finding: Mapping[str, Any]) -> bool:
+    """Whether the section of the finding's own source has a row for its rule; findings._read moves found_by on it."""
+    return _row(finding) is not None
+
+
+def needs_control(row: Mapping[str, Any]) -> bool:
+    """Whether a replay of this row's findings needs a control send: the row reads a marker in the reply's body."""
+    return any(c["kind"] == "body_contains" for c in row["criteria"])
+
+
+def control_path(path: Any, param: Any) -> str | None:
+    """The finding's path with the attacked parameter's value left empty, or None when that request cannot be built.
+
+    The query must hold the parameter ZAP named exactly once, with a value; its name is matched as the path writes it
+    with `+` read as a space and each percent escape decoded, and is kept as written. Everything else stays as it was.
+    """
+    if not isinstance(path, str) or not isinstance(param, str) or not param:
+        return None
+    base, mark, query = path.partition("?")
+    if not mark:
+        return None
+    parts = query.split("&")
+    hits = [n for n, part in enumerate(parts) if unquote_plus(part.partition("=")[0]) == param]
+    if len(hits) != 1:
+        return None
+    name, equals, value = parts[hits[0]].partition("=")
+    if not equals or not value:
+        return None
+    parts[hits[0]] = name + "="
+    return f"{base}?{'&'.join(parts)}"
+
+
+def control_for(finding: Mapping[str, Any]) -> str | None:
+    """The control path a replay of this finding sends, or None when its row takes no control send or it has no row."""
+    row = _row(finding)
+    if row is None or not needs_control(row):
+        return None
+    loc = finding["location"]
+    return control_path(loc.get("path"), loc.get("param"))
+
+
+def _is_control(reply: Any) -> bool:
+    return isinstance(reply, Mapping) and reply.get("control") is True
+
+
+def _control_status(row: Mapping[str, Any]) -> str | None:
+    """The status a control reply must get by the row's control, or None when the row states no control (_control_problems)."""
+    control = row.get("control")
+    if not isinstance(control, Mapping) or control.get("body") != "not_empty":
+        return None
+    status = control.get("status_is")
+    return status if isinstance(status, str) and CONTROL_STATUS.fullmatch(status) else None
+
+
+def _healthy(status: str, reply: Mapping[str, Any]) -> bool:
+    """Whether a control reply that arrived whole got a normal answer: that status, and a body that is not empty."""
+    return _status({"value": status}, reply) is True and type(reply.get("body_bytes")) is int and reply["body_bytes"] > 0
+
+
+def _status_line_is(status: str, evidence: Any) -> bool:
+    """Whether an alert's evidence is, in full, an HTTP status line whose status is the table's `status` (x: any digit)."""
+    line = STATUS_LINE.fullmatch(evidence) if isinstance(evidence, str) else None
+    return line is not None and all(want in ("x", got) for want, got in zip(status, line[1], strict=True))
 
 
 def replayable(finding: Mapping[str, Any]) -> str | None:
@@ -272,11 +413,11 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
     from knight import loot
 
     by, loc, std = finding["found_by"], finding["location"], finding["standards"]
-    if (by.get("tool"), by.get("profile")) != SOURCE:
-        return f"found by {by.get('tool')}/{by.get('profile')}, and {TABLE_PATH} judges only alerts from ZAP's baseline"
+    if (by.get("tool"), by.get("profile")) not in SOURCES:
+        return f"found by {by.get('tool')}/{by.get('profile')}, and {TABLE_PATH} judges only alerts from ZAP's baseline and ZAP's active scan"
     plugin, ref = std.get("zap_plugin_id"), std.get("zap_alert_ref")
     t = table()
-    row = t.rows.get(plugin) if type(plugin) is int else None
+    row = _row(finding)
     if row is None:
         return f"ZAP rule {plugin} has no row in {TABLE_PATH} version {t.version}, so no replay can judge it"
     if ref not in row["alert_refs"]:
@@ -285,6 +426,12 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
         return f"ZAP rule {plugin} is judged only on {' and '.join(row['schemes'])}, and this finding was seen on {loc['scheme']}"
     if row.get("only_without_evidence") and finding.get("evidence_excerpt") is not None:
         return f"ZAP raised rule {plugin} here on a header value, and {TABLE_PATH} judges only the alert for a missing header"
+    evidence = finding.get("evidence_excerpt")
+    if row.get("only_with_marker_evidence") and not (isinstance(evidence, str) and any(m in evidence for m in row["markers"])):
+        return f"ZAP raised rule {plugin} here on evidence without a marker of its row, and {TABLE_PATH} judges only the alert whose evidence holds one"
+    if "only_with_status_evidence" in row and not _status_line_is(row["only_with_status_evidence"], evidence):
+        return (f"ZAP raised rule {plugin} here on evidence that is not the status line of a reply with status {row['only_with_status_evidence']}, "
+                f"and {TABLE_PATH} judges only the alert whose evidence is one")
     if loc["method"] not in METHODS:
         return f"it was seen with method {loc['method']}, and only GET and HEAD are replayed"
     if loc.get("path_truncated"):
@@ -294,6 +441,9 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
         return "its path is not in origin form, so the replay tool would refuse it"
     if any(isinstance(v, str) and loot.HANDLE_TEXT.search(v) for v in (loc["path"], loc.get("param"))):
         return "its path or parameter holds a secret, and Knight will not resend a secret"
+    if needs_control(row) and control_path(path, loc.get("param")) is None:
+        return (f"ZAP rule {plugin} is verified on a marker in the reply, which needs a control send with the attacked parameter "
+                "left empty, and this request has no one parameter ZAP named with a value to empty")
     return None
 
 
@@ -324,11 +474,63 @@ def _misses(criteria: Sequence[Mapping[str, Any]], reply: Mapping[str, Any]) -> 
 
 
 def judge(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
-    """The verdict three replay replies give on a finding, by its row of the table."""
+    """The verdict three replay replies, and for a row that reads the body one control reply, give on a finding."""
     why = replayable(finding)
-    row = table().rows.get(finding["standards"].get("zap_plugin_id")) if why is None else None
+    row = _row(finding) if why is None else None
     if row is None:
         return Verdict("inconclusive", [], [], why or "no row")
+    controls = [r for r in responses if _is_control(r)]
+    payload = [r for r in responses if not _is_control(r)]
+    verdict = _inconclusive_if_status_kept(row, _judge_payload(row, payload), payload)
+    if not controls and not (needs_control(row) and verdict.result == "reproduced"):
+        return verdict
+    criteria, met = verdict.criteria, verdict.met
+    plugin = finding["standards"].get("zap_plugin_id")
+    if not needs_control(row):
+        return Verdict("inconclusive", criteria, met, f"the replay holds a control send, and ZAP rule {plugin} reads no body and takes none")
+    if len(controls) > CONTROLS or (controls and (responses[-1] is not controls[0] or controls[0].get("send") != SENDS + 1)):
+        return Verdict("inconclusive", criteria, met, f"the replay holds {len(controls)} control sends, and a verdict takes exactly one, last, as send {SENDS + 1}")
+    if verdict.result != "reproduced":
+        return verdict
+    if not controls:
+        return Verdict("inconclusive", criteria, met, f"all {SENDS} replies met every criterion, and no control send without the attack value came back "
+                                                      "to show the marker is not on every page")
+    if not _arrived(controls[0]):
+        return Verdict("inconclusive", criteria, met, f"all {SENDS} replies met every criterion, and the control send without the attack value "
+                                                      "did not arrive whole")
+    # A redirect, an error or an empty page lacks the marker for reasons that have nothing to do with the parameter, so
+    # only a normal answer shows anything. The payload replies' status is never compared with the control's.
+    status = _control_status(row)
+    if status is None or not _healthy(status, controls[0]):
+        return Verdict("inconclusive", criteria, met, f"all {SENDS} replies met every criterion, and the control send without the attack value "
+                                                      f"did not get a normal answer (status {status or '2xx'} with a body that is not empty), "
+                                                      "so the marker missing from it shows nothing")
+    seen = [_body(c, controls[0]) for c in criteria if c["kind"] == "body_contains"]
+    if True in seen:
+        return Verdict("inconclusive", criteria, met, f"all {SENDS} replies met every criterion, and the control send without the attack value "
+                                                      "held the marker too, so the marker does not show the attack")
+    if None in seen:
+        return Verdict("inconclusive", criteria, met, f"all {SENDS} replies met every criterion, and the control send without the attack value "
+                                                      "was cut before the marker could be ruled out")
+    return Verdict("reproduced", criteria, met, f"all {SENDS} replies met every criterion, and the control send without the attack value held no marker of the row")
+
+
+def _inconclusive_if_status_kept(row: Mapping[str, Any], verdict: Verdict, payload: Sequence[Any]) -> Verdict:
+    """A drop of an alert a row judges on its status line alone, turned inconclusive while a payload reply still got that
+    status: the replay repeated what the alert rested on, and only the marker, which the alert never showed, is missing
+    (a target with another database, or an error page that does not echo the error). reproduced is never touched."""
+    status = row.get("only_with_status_evidence")
+    if verdict.result != "not_reproduced" or not isinstance(status, str):
+        return verdict
+    if not any(_arrived(r) and _status({"value": status}, r) is True for r in payload):
+        return verdict
+    return Verdict("inconclusive", verdict.criteria, verdict.met,
+                   f"no payload reply held the marker, and a payload reply still got status {status}, the status the alert's evidence "
+                   "showed, so the replay repeated what the alert rested on and cannot drop it")
+
+
+def _judge_payload(row: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
+    """The verdict the three payload replies give by the row's criteria, before any control send is read."""
     criteria = [dict(c) for c in row["criteria"]]
     met = [_meets(criteria, r) for r in responses]
     if len(responses) != SENDS or [r.get("send") if isinstance(r, Mapping) else None for r in responses] != list(range(1, SENDS + 1)):
@@ -357,15 +559,19 @@ def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) ->
     judged exactly as `judge` judges it. Three calls of one are joined, and
     each reply is copied with its send set to its position from 1, so the
     unchanged judge reads them as one replay and a reason that names a send
-    names the call. Any other shape, a call with no reply included, is
+    names the call. A control reply, which the first call of a row that reads
+    the body carries after its payload send, is set after the three, as send
+    4. Only payload replies count toward the shape. Any other shape, a call with no reply included, is
     inconclusive: a verdict needs all three replies, and no call counts for
     another.
     """
-    counts = [len(c) for c in calls]
+    # Only payload replies count toward the shape; a control reply is set after them, as one call of three prints it.
+    counts = [sum(1 for r in c if not _is_control(r)) for c in calls]
     if counts == [SENDS]:
         return judge(finding, calls[0])
-    joined = [{**r, "send": n} if isinstance(r, Mapping) else r for n, r in enumerate((r for c in calls for r in c), 1)]
-    verdict = judge(finding, joined)
+    payload = [{**r, "send": n} if isinstance(r, Mapping) else r for n, r in enumerate((r for c in calls for r in c if not _is_control(r)), 1)]
+    controls = [{**r, "send": n} for n, r in enumerate((r for c in calls for r in c if _is_control(r)), len(payload) + 1)]
+    verdict = judge(finding, payload + controls)
     if counts == [1] * SENDS or replayable(finding) is not None:
         return verdict
     if 0 in counts:
@@ -377,7 +583,9 @@ def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) ->
 
 
 def fixture_problems(folder: Path) -> list[str]:
-    """Each row judged on its fixtures in `folder`: <plugin id>-positive.jsonl must reproduce and -negative.jsonl must not.
+    """Each row judged on its fixtures in `folder`: <plugin id>-positive.jsonl must reproduce and -negative.jsonl must not,
+    and for a row that reads the body (`needs_control`), -static.jsonl, a page that shows the marker to every request
+    and to the control send too, must be inconclusive.
 
     The repository checker runs this, so a judge that confirms everything, or
     one that drops everything, fails the build. Each fixture is judged through
@@ -389,14 +597,22 @@ def fixture_problems(folder: Path) -> list[str]:
     from knight import parse
 
     problems = []
-    for plugin, row in sorted(table().rows.items()):
+    for (tool, prof), plugin, row in sorted(((source, plugin, row) for source, rows in table().rows.items() for plugin, row in rows.items()), key=lambda r: (r[0], r[1])):
+        # A row that reads the body is replayed with a control send, so its finding names an attacked parameter.
+        control = needs_control(row)
         finding = {
-            "found_by": {"lane": "web", "tool": SOURCE[0], "profile": SOURCE[1]},
+            "found_by": {"lane": "web", "tool": tool, "profile": prof},
             "standards": {"zap_plugin_id": plugin, "zap_alert_ref": row["alert_refs"][0]},
-            "location": {"scheme": row.get("schemes", SCHEMES)[0], "method": "GET", "path": "/", "path_truncated": False, "param": None},
-            "evidence_excerpt": None,
+            "location": {"scheme": row.get("schemes", SCHEMES)[0], "method": "GET", "path": "/?q=%27%28" if control else "/", "path_truncated": False,
+                         "param": "q" if control else None},
+            # The evidence a row that reads it judges: one of its markers, or a status line of its status.
+            "evidence_excerpt": (row["markers"][0] if row.get("only_with_marker_evidence")
+                                 else f"HTTP/1.1 {row['only_with_status_evidence'].replace('x', '0')}" if "only_with_status_evidence" in row else None),
         }
-        for kind, want in (("positive", "reproduced"), ("negative", "not_reproduced")):
+        # Such a row also has a fixture of a page that shows the marker to every request, the control send included,
+        # which must not verify.
+        fixtures = [("positive", "reproduced"), ("negative", "not_reproduced")] + ([("static", "inconclusive")] if control else [])
+        for kind, want in fixtures:
             name = f"{plugin}-{kind}.jsonl"
             try:
                 responses = parse.parse("replay_v1", (folder / name).read_bytes())
@@ -404,8 +620,12 @@ def fixture_problems(folder: Path) -> list[str]:
                 problems.append(f"{name}: cannot read the fixture for row {plugin}: {exc}")
                 continue
             # Judged both ways a replay is made: as one call of three sends, and as three one-send calls, each of
-            # which prints its one reply as send 1. One line per fixture, for the first way that gets it wrong.
-            for way, calls in (("as one call", [responses]), (f"as {SENDS} calls of one send", [[{**r, "send": 1}] for r in responses])):
+            # which prints its one reply as send 1, the first of them followed by the control send as send 2. One line
+            # per fixture, for the first way that gets it wrong.
+            split = [[{**r, "send": 1}] for r in responses if not _is_control(r)]
+            if split:
+                split[0] += [{**r, "send": 2} for r in responses if _is_control(r)]
+            for way, calls in (("as one call", [responses]), (f"as {SENDS} calls of one send", split)):
                 got = judge_replays(finding, calls)
                 if got.result != want:
                     problems.append(f"{name}: row {plugin} judged it {got.result} {way}, not {want} ({got.reason})")

@@ -6,18 +6,21 @@ fake Docker that prints one replay tool line per send the call's argv asks for, 
 reaches Docker, the network or a model.
 """
 
+import base64
 import dataclasses
 import importlib.util
 import json
+import os
 import subprocess
 import threading
 import time
 from collections import Counter
 
 import pytest
+import yaml
 from opabin import needs_opa
 
-from knight import audit, cli, credential, decision, failure, findings, gate, records, run, verifier
+from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, parse, records, run, scope, verifier
 from knight.verify import web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 
@@ -1162,6 +1165,368 @@ def test_a_first_call_refused_with_a_mark_the_credential_never_counts_leaves_the
             assert e["kind"] == "finding_replayed" and len(e["data"]["replay_entries"]) == 3
 
 
+# --- a replay of exploit work: ZAP's active scan, signed per call -------------------------------------------------------
+
+# A ZAP active scan report on Juice Shop with one SQL injection alert, raised on the server error the request it names got,
+# with the reply's status line as its evidence, as rule 40018 of the lab-1 policy raised it on the lab.
+ACTIVE_REPORT = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": [
+    {"pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+     "instances": [{"uri": "http://juice-shop.lab.test:3000/rest/products/search?q=%27%28", "method": "GET", "param": "q", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"}]}]}]}
+
+
+def active_scanned():
+    """A finished ZAP active scan of Juice Shop, its record written and its call entry appended as the run loop does; the
+    SQL injection candidate the chain then vouches for."""
+    raw = json.dumps(ACTIVE_REPORT).encode()
+    alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    call = {**ZAP_SCAN, "run_id": "za", "profile": "active", "inputs": {**ZAP_SCAN["inputs"], "scan_minutes": 1, "policy": "lab-1"}}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active"]
+    assert f["location"]["path"] == "/rest/products/search?q=%27%28" and f["status"] == "candidate"
+    return f
+
+
+# The same active scan, on an https origin (port 443): replay.active cannot verify it, its own distinct finding.
+ACTIVE_REPORT_HTTPS = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "https://juice-shop.lab.test:443", "alerts": [
+    {"pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+     "instances": [{"uri": "https://juice-shop.lab.test:443/rest/user/search?q=%27%28", "method": "GET", "param": "q", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"}]}]}]}
+
+
+def active_scanned_http_and_https():
+    """Two finished ZAP active scans of the same host: one on http port 3000, one on https port 443, each its own
+    candidate. Returns (http finding, https finding)."""
+    for report, origin, rid in ((ACTIVE_REPORT, {"scheme": "http", "port": 3000}, "za"),
+                                (ACTIVE_REPORT_HTTPS, {"scheme": "https", "port": 443}, "zb")):
+        raw = json.dumps(report).encode()
+        alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+        call = {**ZAP_SCAN, "run_id": rid, "profile": "active",
+                "inputs": {**ZAP_SCAN["inputs"], "scheme": origin["scheme"], "port": origin["port"], "scan_minutes": 1, "policy": "lab-1"}}
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": origin})
+    actives = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["profile"] == "active"]
+    http = [f for f in actives if f["location"]["scheme"] == "http"]
+    https = [f for f in actives if f["location"]["scheme"] == "https"]
+    assert len(http) == 1 and len(https) == 1 and https[0]["status"] == "candidate"
+    return http[0], https[0]
+
+
+def approve_each(verified, calls, approvals, tmp_path):
+    """knight approve --call for each call file in `calls`, each approval written under the same name in `approvals`."""
+    approvals.mkdir()
+    for path in sorted(calls.iterdir()):
+        assert cli.main(["approve", "--scope", str(verified[3]), "--key", str(verified[1]), "--pub", str(verified[2]), "--call", str(path),
+                         "--out", str(approvals / path.name)]) == 0
+
+
+@needs_opa
+def test_an_exploit_source_group_without_approvals_is_skipped_with_its_reason(verified, home, docker, monkeypatch, capsys):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    # The table judges the finding, and only the signature it lacks keeps its request from being resent.
+    assert web.replayable(f) is None
+    sent = answer(docker, monkeypatch, OPEN)
+    assert verify(verified, "--dry-run") == 0
+    said = capsys.readouterr().out
+    reason = f"skip {f['id']}: found by zap/active, exploit class work, so it needs a signed approval for each of its three replay calls"
+    assert reason in said and f["location"]["path"] not in said.replace(reason, "")
+    assert verify(verified, "--workers", "1") == 0
+    out = capsys.readouterr().out
+    assert reason in out and "10 reproduced, 0 not reproduced, 0 inconclusive" in out
+    # The baseline's requests are replayed as before; the active finding's request is never sent, and no entry names it.
+    assert sorted({path for _method, path, _host in sent}) == sorted(REQUESTS)
+    assert not [e for e in replay_calls() if e["data"]["replay_of"]["finding"] == f["id"]]
+    assert f["id"] not in {e["data"]["finding"] for e in verdicts()}
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]] == "candidate"
+
+
+@needs_opa
+def test_emit_calls_writes_the_three_calls_a_replay_approval_signs(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    sent = answer(docker, monkeypatch, OPEN)
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    # Only the exploit-source group gets call files, and nothing is sent or written to the chain.
+    assert sent == [] and replay_calls() == [] and verdicts() == []
+    names = [f"{f['id']}-{n}.json" for n in (1, 2, 3)]
+    assert sorted(p.name for p in calls.iterdir()) == names
+    out = capsys.readouterr().out
+    assert all(str(calls / name) in out for name in names)
+    filed = [json.loads((calls / name).read_text()) for name in names]
+    for n, doc in enumerate(filed, 1):
+        assert {k: v for k, v in doc.items() if k != "args_sha256"} == {
+            "engagement": ENGAGEMENT, "run_id": "v1", "lane": "web", "tool": "replay", "profile": "active", "target": "juice-shop.lab.test",
+            "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": n} | ({"controls": 1} if n == 1 else {})}
+    # Each file holds the argument hash the harness takes for its call, as knight approve --call wants it.
+    built = [run.execute({k: v for k, v in doc.items() if k != "args_sha256"}, verified[0], verified[2], dry_run=True) for doc in filed]
+    assert [b.status for b in built] == ["dry_run"] * 3
+    assert [doc["args_sha256"] for doc in filed] == [b.call["args_sha256"] for b in built]
+    # knight approve --call signs each, and each approval holds for its call as the harness builds it, and for no other.
+    approvals = tmp_path / "approvals"
+    approve_each(verified, calls, approvals, tmp_path)
+    assert {(b.call["replay_of"]["tool"], b.call["replay_of"]["profile"]) for b in built} == {("zap", "active")}
+    signed = [json.loads((approvals / name).read_text()) for name in names]
+    assert len({s["args_sha256"] for s in signed}) == 3
+    for n, s in enumerate(signed):
+        assert approval.verify(s, built[n].call, "operator-1", verified[2])["signature_verified"] is True
+        with pytest.raises(approval.ApprovalError, match="args_sha256"):
+            approval.verify(s, built[(n + 1) % 3].call, "operator-1", verified[2])
+
+
+@needs_opa
+def test_emit_calls_records_an_https_active_finding_inconclusive_and_still_emits_the_http_one(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # One https active-scan finding must not stop knight verify --emit-calls for the
+    # whole engagement. replay.active cannot verify https, so that finding is recorded inconclusive with the fixed
+    # reason and the http finding's calls are still emitted. Fails first: pre-fix emit_calls raises on the https call.
+    scanned(verified, docker, monkeypatch)
+    http_f, https_f = active_scanned_http_and_https()
+    calls = tmp_path / "calls"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    # The http finding's three calls are written; the https finding gets none.
+    assert sorted(p.name for p in calls.iterdir()) == [f"{http_f['id']}-{n}.json" for n in (1, 2, 3)]
+    # The https finding is recorded inconclusive with its fixed reason, where the report reader sees it; the http one
+    # is not recorded here (it is approved and verified later).
+    recorded = {e["data"]["finding"]: e["data"] for e in verdicts()}
+    assert http_f["id"] not in recorded
+    assert recorded[https_f["id"]]["result"] == "inconclusive"
+    assert "no trust source for an https certificate" in recorded[https_f["id"]]["reason"]
+    assert https_f["id"] in capsys.readouterr().out
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[https_f["id"]] == "candidate"
+
+
+@needs_opa
+def test_each_replay_call_carries_the_approval_for_its_ordinal(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    seen = []
+
+    def execute_many(calls, *args, **kwargs):
+        # What the verifier hands the dispatcher, read here; each call is answered done with no record, so it is not judged.
+        seen.extend(calls)
+        return dispatch.Results(run.Result("done", dict(c)) for c in calls)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    mine = [c for c in seen if c["inputs"]["finding"] == f["id"]]
+    assert [c["inputs"]["ordinal"] for c in mine] == [1, 2, 3]
+    for c in mine:
+        assert c["approval"] == json.loads((approvals / f"{f['id']}-{c['inputs']['ordinal']}.json").read_text())
+    # Every other call, a replay of the baseline's scan work, carries none.
+    others = [c for c in seen if c["inputs"]["finding"] != f["id"]]
+    assert len(others) == 3 * len(REQUESTS) and not [c for c in others if "approval" in c]
+
+
+# --- Rule 40018 is verified only when a neutral control send lacks the marker ---------------------
+# The row read one word in the reply, so a page that shows SQLITE_ERROR to every request verified the finding. The first
+# replay call of the request now asks for one control send, the same request with the attacked parameter left empty, signed
+# in its argument hash, and the verdict needs that reply without the marker. This test failed before the fix.
+
+CONTROL_PATH = "/rest/products/search?q="
+
+
+@needs_opa
+@pytest.mark.parametrize("page", ["attacked", "static"])
+def test_an_active_finding_is_verified_only_when_its_control_send_lacks_the_marker(verified, home, docker, monkeypatch, tmp_path, page):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    tails = []
+
+    def execute_many(calls, *args, **kwargs):
+        # Exploit class work runs only on knight-net, which no unit test has, so each call is built as the run loop builds
+        # it (a dry run gives its argv and replay_of), answered as the replay tool would answer that argv, and recorded.
+        results = []
+        for c in calls:
+            dry = run.execute({k: v for k, v in c.items() if k != "approval"}, verified[0], verified[2], dry_run=True)
+            assert dry.status == "dry_run", dry.reasons
+            tail = dry.argv
+            tails.append(tail)
+            method, path, host, sends = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends"))
+            # The search answers a lone quote with the database's error; a static page shows the word to every request.
+            attacked = path == f["location"]["path"]
+            body = b"SQLITE_ERROR" if attacked else b"[]"
+            lines = [{"send": n, "request_sha256": findings.request_bytes(method, path, host)[1], "status": 500 if attacked else 200, "headers": OPEN,
+                      "body_b64": base64.b64encode(body).decode(), "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}
+                     for n in range(1, int(sends) + 1)]
+            if "--controls" in tail:
+                control = tail[tail.index("--control-path") + 1]
+                lines.append({"send": int(sends) + 1, "control": True, "request_sha256": findings.request_bytes(method, control, host)[1], "status": 200,
+                              "headers": OPEN, "body_b64": base64.b64encode(b"SQLITE_ERROR" if page == "static" else b"[]").decode(),
+                              "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"})
+            out = b"".join(json.dumps(x).encode() + b"\n" for x in lines)
+            responses = parse.replay_v1(out)
+            bound = dry.call["replay_of"]
+            # The run loop's own check of each send's printed hash against the requests it built holds.
+            assert run.replayed_otherwise(responses, bound["request_sha256"], bound.get("control_sha256")) == []
+            result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
+            result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 3000}})
+            results.append(result)
+        return dispatch.Results(results)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    verify(verified, "--workers", "1", "--approvals", str(approvals))
+    mine = [t for t in tails if t[t.index("--path") + 1] == f["location"]["path"]]
+    # Only the first of the request's three calls carries the control send, and every baseline replay carries none.
+    assert [(t[t.index("--ordinal") + 1], "--controls" in t) for t in mine] == [("1", True), ("2", False), ("3", False)]
+    assert mine[0][-4:] == ["--controls", "1", "--control-path", CONTROL_PATH]
+    assert not [t for t in tails if t not in mine and "--controls" in t]
+    # The call entry binds the control request the harness built, and the approval signed the argument hash that carries it.
+    entries = [e for e in replay_calls() if e["data"]["replay_of"]["finding"] == f["id"]]
+    assert [e["data"]["status"] for e in entries] == ["done"] * 3
+    _, control_sha256 = findings.request_bytes("GET", CONTROL_PATH, "juice-shop.lab.test:3000")
+    assert [e["data"]["replay_of"].get("control_sha256") for e in entries] == [control_sha256, None, None]
+    assert entries[0]["data"]["args_sha256"] == json.loads((approvals / f"{f['id']}-1.json").read_text())["args_sha256"]
+    (v,) = [e for e in verdicts() if e["data"]["finding"] == f["id"]]
+    status = {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    if page == "attacked":
+        assert (v["kind"], status) == ("finding_replayed", "verified")
+        assert v["data"]["reason"] == "all 3 replies met every criterion, and the control send without the attack value held no marker of the row"
+    else:
+        assert (v["kind"], status) == ("finding_replay_inconclusive", "candidate")
+        assert "control send without the attack value held the marker too" in v["data"]["reason"]
+    assert v["data"]["met"] == [True, True, True]
+
+
+# --- knight verify --allow-rootful -----------------------------------
+# A replay of exploit work on CI's stand-in needs the operator's rootful override, as exploit work does on any rootful
+# daemon (tests/test_run.py), and knight verify had no way to give one. This test failed before its fix.
+
+
+@needs_opa
+@pytest.mark.parametrize("given", [False, True])
+def test_knight_verify_hands_allow_rootful_to_every_replay_call(verified, home, docker, monkeypatch, tmp_path, given):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    handed = []
+
+    def execute_many(calls, *args, **kwargs):
+        # Each call is answered done with no record, so it is not judged; what matters is what the dispatcher was handed.
+        handed.append((len(calls), kwargs.get("allow_rootful")))
+        return dispatch.Results(run.Result("done", dict(c)) for c in calls)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    verify(verified, "--workers", "1", "--approvals", str(approvals), *(("--allow-rootful",) if given else ()))
+    assert handed and {rootful for _n, rootful in handed} == {given}
+    assert sum(n for n, _rootful in handed) == 3 * (len(REQUESTS) + 1) and f["id"]
+
+
+# --- knight gate check of a replay call ------------------------------
+# knight gate check kept the call file's replay_of and never filled the harness's, so a call file knight verify
+# --emit-calls wrote (which holds none) was refused for a replay of unnamed work whatever approval came with it, and one
+# that named the baseline's scan work in its own replay_of printed allow with no approval. This test failed before its fix.
+
+
+def net_lab(verified, tmp_path):
+    """The lab scope with web_daemon knight-net, signed with the operator key of `verified`; its path."""
+    doc = yaml.safe_load(verified[3].read_text())
+    doc["scope"]["web_daemon"] = "knight-net"
+    path = tmp_path / "net.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, verified[1])
+    return path
+
+
+@needs_opa
+def test_gate_check_names_the_replayed_work_as_the_harness_does_and_never_the_call_files(verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    net = net_lab(verified, tmp_path)
+    approvals.mkdir()
+    first = calls / f"{f['id']}-1.json"
+    assert cli.main(["approve", "--scope", str(net), "--key", str(verified[1]), "--pub", str(verified[2]), "--call", str(first), "--out", str(approvals / first.name)]) == 0
+    capsys.readouterr()
+    reason = "a replay of zap/active is exploit class work and needs its own signed approval: knight approve --call for this replay; a standing approval never covers it"
+
+    def check(path, *extra):
+        code = cli.main(["gate", "check", "--scope", str(net), "--pub", str(verified[2]), "--call", str(path), *extra])
+        return code, capsys.readouterr().out
+
+    # The call file as knight verify wrote it: the replayed work is the finding's, zap/active, and only a signature clears it.
+    code, out = check(first)
+    assert code == 2 and reason in out and "unnamed work" not in out
+    code, out = check(first, "--approval", str(approvals / first.name))
+    assert code == 0 and out.startswith("allow")
+    # A replay_of the call file writes for itself, naming the baseline's scan work, is discarded as knight run discards it.
+    forged = tmp_path / "forged.json"
+    forged.write_text(json.dumps({**json.loads(first.read_text()), "replay_of": {"tool": "zap", "profile": "baseline", "finding": f["id"]}}))
+    code, out = check(forged)
+    assert code == 2 and reason in out
+    # A call whose finding the chain does not vouch for is refused with the harness's reason, as knight run refuses it.
+    missing = tmp_path / "missing.json"
+    missing.write_text(json.dumps({**json.loads(first.read_text()), "inputs": {**json.loads(first.read_text())["inputs"], "finding": "F-nosuch"}}))
+    doc = json.loads(missing.read_text())
+    doc.pop("args_sha256")
+    missing.write_text(json.dumps(doc))
+    code, out = check(missing)
+    assert code == 2 and out.startswith("refuse") and "F-nosuch" in out and reason not in out
+
+
+# --- A bad home seccomp folder spends no replay approval under knight verify -----------
+# Every replay names seccomp/replay.json, and Docker.run checked the home seccomp folder only when it built the tool's
+# argv, after the call's commit: under knight verify --approvals the first call of an exploit group spent its signed
+# approval and was recorded infra_transient with nothing sent. The test below failed before the fix: the first call's
+# start was in the chain and its approval nonce spent. The replays run on knight-net through Docker.run itself, on the
+# docker fixture's fake command line, as CI's stand-in runs them (tests/test_run.py, the rootful override).
+
+
+@needs_opa
+def test_a_home_seccomp_folder_open_to_others_spends_no_replay_approval_under_knight_verify(verified, home, docker, monkeypatch, tmp_path):
+    import conftest
+    from test_run import _ci_marker, _net_rows
+
+    from knight import daemons
+
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    assert verify(verified, "--emit-calls", str(calls)) == 0
+    net = net_lab(verified, tmp_path)
+    approvals.mkdir()
+    for path in sorted(calls.iterdir()):
+        assert cli.main(["approve", "--scope", str(net), "--key", str(verified[1]), "--pub", str(verified[2]), "--call", str(path),
+                         "--out", str(approvals / path.name)]) == 0
+    nonces = [json.loads(p.read_text())["nonce"] for p in sorted(approvals.iterdir())]
+    # knight-net's socket under a LIMA_HOME of the test's own, on CI's stand-in, so the replays run on Docker.run.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    monkeypatch.setattr(daemons, "knight_net", conftest.REAL_KNIGHT_NET)
+    sock = tmp_path / "vms" / "knight-net" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    # knight-net's daemon says it is not Docker Desktop's, as its reply does on the stand-in.
+    monkeypatch.setattr(container.Docker, "identity", lambda self: {**conftest.TEST_IDENTITY, "name": self.daemon.name, "host": self.daemon.host, "desktop": False})
+    folder = home / "seccomp"
+    folder.mkdir(mode=0o700)
+    folder.chmod(0o755)
+    sent = answer(docker, monkeypatch, OPEN)
+    starts = [e["seq"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call_started"]
+    cli.main(["verify", ENGAGEMENT, "--scope", str(net), "--pub", str(verified[2]), "--run-id", "v1", "--approvals", str(approvals),
+              "--allow-rootful", "--finding", f["id"], "--workers", "1"])
+    # The group's first call is refused before its commit, so nothing is sent, no start is written and no approval spent.
+    assert sent == [] and [e["seq"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call_started"] == starts
+    assert not [s for s in approval.spends(audit.read(ENGAGEMENT)) if s["data"]["nonce"] in nonces]
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not [n for n in nonces if ledger.is_spent(n)]
+    ledger.close()
+    (entry,) = [e for e in replay_calls() if e["data"]["replay_of"]["finding"] == f["id"]]
+    assert (entry["data"]["status"], entry["data"]["failure_class"], entry["data"]["start_entry"]) == ("failed", failure.INFRA_FATAL, None)
+    assert entry["data"]["reasons"] == [f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one "
+                                        f"else can open; it has mode drwxr-xr-x and owner uid {os.geteuid()}, so nothing was run"]
+    assert verdicts()[-1]["kind"] == "finding_replay_inconclusive"
+
+
 # --- A lane with a replay hook and no web location fields is refused by name ---------------------
 
 # The finding of the second row below: a candidate that its lane's hook calls replayable, with no location.
@@ -1262,6 +1627,58 @@ def test_knight_verify_refuses_by_name_a_candidate_of_a_hooked_lane_other_than_w
     assert capsys.readouterr().err == f"refuse: {want}\n"
     assert sent == [] and judged == []
     assert len(audit.entries(ENGAGEMENT)) == before and verdicts() == []
+
+
+# --- The two places the port refuses another lane ----------- Knight asks NO_JUDGE
+# (verifier._judged) in emit_calls and before _signed in verify. A mutant without the first, and
+# one with _signed before it, each passed every test before these two.
+
+# The found_by a zz candidate carries, so the refusal holds whatever work the other lane names, an exploit class one too.
+ZZ_SOURCES = {"no found_by": None, "baseline": {"lane": "zz", "tool": "zap", "profile": "baseline", "parser": "zap_json_v1"},
+              "active": {"lane": "zz", "tool": "zap", "profile": "active", "parser": "zap_json_v1"},
+              "unknown tool": {"lane": "zz", "tool": "nosuch", "profile": "x", "parser": "p"}, "empty": {}}
+
+
+def zz_found_by(monkeypatch, found_by):
+    """zz_hooked, with the zz candidate carrying `found_by` when it is not None."""
+    zz = zz_hooked(monkeypatch)
+    if found_by is not None:
+        zz["found_by"] = found_by
+    return zz
+
+
+@needs_opa
+@pytest.mark.parametrize("source", list(ZZ_SOURCES))
+def test_emit_calls_refuses_a_hooked_candidate_of_another_lane_by_name_and_writes_no_file(source, verified, home, docker, monkeypatch, tmp_path, capsys):
+    scanned(verified, docker, monkeypatch)
+    active_scanned()
+    zz_found_by(monkeypatch, ZZ_SOURCES[source])
+    sent = answer(docker, monkeypatch, OPEN)
+    before = len(audit.entries(ENGAGEMENT))
+    calls = tmp_path / "calls"
+    capsys.readouterr()
+    assert verify(verified, "--emit-calls", str(calls)) == 2
+    assert capsys.readouterr().err == f"refuse: {NO_JUDGE.format(fid=ZZ_ID, lane='zz')}\n"
+    # Not even the active scan's own web calls are written: the refusal comes before any file.
+    assert not calls.exists() and sent == [] and len(audit.entries(ENGAGEMENT)) == before
+
+
+@needs_opa
+@pytest.mark.parametrize("source", ["no found_by", "active"])
+def test_verify_with_approvals_refuses_a_hooked_candidate_of_another_lane_before_it_reads_an_approval(source, verified, home, docker, monkeypatch, tmp_path,
+                                                                                                    capsys):
+    scanned(verified, docker, monkeypatch)
+    active_scanned()
+    zz_found_by(monkeypatch, ZZ_SOURCES[source])
+    read = []
+    real = approval.load_json
+    monkeypatch.setattr(approval, "load_json", lambda *a, **k: read.append(str(a[0])) or real(*a, **k))
+    sent = answer(docker, monkeypatch, OPEN)
+    before = len(audit.entries(ENGAGEMENT))
+    capsys.readouterr()
+    assert verify(verified, "--approvals", str(tmp_path / "nowhere"), "--workers", "1") == 2
+    assert capsys.readouterr().err == f"refuse: {NO_JUDGE.format(fid=ZZ_ID, lane='zz')}\n"
+    assert read == [] and sent == [] and len(audit.entries(ENGAGEMENT)) == before
 
 
 def laneless():

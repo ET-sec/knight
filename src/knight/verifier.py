@@ -16,16 +16,26 @@ The steps, in order:
    of its own lane is refused by name (`NO_JUDGE`), before any call and
    before a dry run returns.
 3. Group the replayable ones by lane and request (scheme, port, method,
-   path, host), so one request's calls cover every finding seen at that
-   request. A row's verify part may give the key instead (findings.Verifying
-   `group`): a scout finding is grouped by its origin alone, since one second
-   probe reads the whole fixed path list and names every platform there. A
-   web request gets three replay calls of one send, ordinals 1 to 3, naming
-   the lowest finding id of the group; an MCP server gets one more
-   mcp-scan inspect call, of the target and port the finding's location
-   names, its server set by the harness from the signed scope as for any
-   call. The groups are ordered by their lowest finding id, so the same
-   chain gives the same calls.
+   path, host) and by the work that found them (a replay call names one
+   source), so one request's calls cover every finding seen at that request.
+   A row's verify part may give the key instead (findings.Verifying `group`):
+   a scout finding is grouped by its origin alone, since one second probe
+   reads the whole fixed path list and names every platform there. A web
+   finding whose row reads the reply's body also groups by its control path
+   (verify.web.control_for), and the first of its request's calls asks for
+   one control send (controls 1): the request with the attacked parameter
+   left empty, one more request to the target, which that call's argument
+   hash and approval bind. A web request gets three replay calls of one send,
+   ordinals 1 to 3, naming the lowest finding id of the group; an MCP server
+   gets one more mcp-scan inspect call, of the target and port the finding's
+   location names, its server set by the harness from the signed scope as for
+   any call. The groups are ordered by their lowest finding id, so the same
+   chain gives the same calls. A replay of exploit class work, ZAP's active
+   scan, runs each call only with its own signed approval: `emit_calls`
+   writes the three calls of each such group to a folder for `knight approve
+   --call`, and with `approvals`, the folder of the signed files, each call
+   carries the approval for its ordinal. Without them, or with one missing,
+   the group's findings are skipped with the reason.
 4. Run the calls through dispatch.execute_many, the path `knight run
    --calls` takes, with the run's prover and scope recheck, in two passes:
    ordinal 1 of every request first, then ordinals 2 and 3 of each request
@@ -74,21 +84,27 @@ chain, so a verdict entry written here proves nothing on its own.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import audit, authorize, decision, dispatch, failure, findings, records, run
+from knight import approval, audit, authorize, decision, dispatch, failure, findings, records, run, tools
 from knight.verify import web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
 Key = tuple[str, int, str, str, str]
+# The class of work whose replay the gate allows only with a signed approval for each call (policy/gate.rego, replay_ok).
+SIGNED_ONLY = "exploit"
+NEEDS_APPROVALS = "needs a signed approval for each of its three replay calls"
 # The verdict kinds by the result each states, and the kinds that move a finding (findings.TRANSITIONS).
 KINDS = {result: kind for kind, result in findings.VERDICTS.items()}
 MOVES = frozenset(row[1] for row in findings.TRANSITIONS)
 # The sends each web replay call asks for: a request's three calls of one send give the replies a verdict needs.
 CALL_SENDS = findings.CALL_SENDS
+# The one lane whose findings get a control send: a web finding whose row reads the reply's body (web.control_for).
+JUDGED = "web"
 # Why a candidate whose lane row has no verify hook is not replayed, naming its lane.
 NO_HOOK = "knight verify replays no finding of lane {lane!r}"
 # The location fields plan, Group and _append read, with the types they need: param may be null, and a bool is no port.
@@ -117,19 +133,36 @@ class NotMade:
 
 @dataclass
 class Group:
-    """One distinct request and the candidate findings seen at it, ordered by id."""
+    """One distinct request and the candidate findings seen at it by one source, ordered by id."""
 
     key: Key
     findings: list[dict[str, Any]]
+    # The tool and profile whose work found them, and the signed approval for each call by ordinal, when it needs them.
+    source: tuple[str, str] = web.BASELINE
+    approvals: list[dict[str, Any]] | None = None
+    # The control path its findings' row needs (web.control_for), or None: the first call then adds one control send.
+    control: str | None = None
 
     @property
     def url(self) -> str:
         scheme, port, _method, path, host = self.key
         return f"{scheme}://{findings.host_header(host, scheme, port)}{path}"
 
+    @property
+    def signed_only(self) -> bool:
+        """Whether its replay calls repeat work the gate allows only with a signed approval for each call."""
+        entry = tools.catalog().get(self.source[0]) or {}
+        return ((entry.get("profiles") or {}).get(self.source[1]) or entry.get("class")) == SIGNED_ONLY
+
+    def names(self) -> list[str]:
+        """The file name of each call's file and of its approval, by ordinal: the lowest finding id and the ordinal."""
+        return [f"{self.findings[0]['id']}-{n}.json" for n in range(1, web.SENDS + 1)]
+
     def calls(self, engagement: str, run_id: str) -> list[dict[str, Any]]:
         """The group's calls, as its row's verify part shapes them: for web, three replay calls of one send each that
-        name the group's lowest finding id, from which the harness builds the request, differing only in their ordinal;
+        name the group's lowest finding id, from which the harness builds the request, differing only in their ordinal
+        and in the approval each carries, and for a web group whose row reads the reply's body the first call also asks
+        for the one control send (controls 1), so its argument hash, and the approval that signs it, binds that send too;
         for mcp, one more inspect call of the server, which names no finding and no server, on the target as the
         finding's newest source call wrote it (the part's `target`). The second look at an MCP server is a new inspect
         call, never a replay of a finding's input, so it never goes through findings.request, which builds a web
@@ -137,12 +170,26 @@ class Group:
         host = self.key[4]
         # A group holds findings of one lane (plan), and its row names the call and shapes its inputs.
         row = findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}")
-        lane, tool, prof = row.replay_call
+        # A web finding from ZAP's active scan replays through the non-proxied replay.active on knight-net; every other
+        # web finding, and every ai or mcp finding, through its lane's one replay call.
+        lane, tool, prof = findings.web_replay_call(*self.source) if row.name == "web" else row.replay_call
         # verify refuses a row whose part judges another lane before any call (NO_JUDGE); a plan may still shape its calls.
         part = row.verify if row.verify is not None else _part(row, self.findings[0])
         target = part.target(engagement, self.findings[0]) if part.target is not None else host
-        return [{"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool, "profile": prof, "target": target,
-                 "inputs": part.inputs(self.key, self.findings[0], n)} for n in range(1, part.calls + 1)]
+        signed = self.approvals or [None] * part.calls
+        out: list[dict[str, Any]] = []
+        for n in range(1, part.calls + 1):
+            inputs = part.inputs(self.key, self.findings[0], n)
+            # A web group whose row reads the reply's body asks for one control send on its first call (controls 1).
+            if self.control is not None and n == 1:
+                inputs = inputs | {"controls": web.CONTROLS}
+            call: dict[str, Any] = {"engagement": engagement, "run_id": run_id, "lane": lane, "tool": tool,
+                                    "profile": prof, "target": target, "inputs": inputs}
+            # A replay of exploit class work runs each call only with its own signed approval.
+            if signed[n - 1] is not None:
+                call["approval"] = signed[n - 1]
+            out.append(call)
+        return out
 
 
 def _part(row: findings.Lane, f: dict[str, Any]) -> findings.Verifying:
@@ -191,7 +238,7 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
             if fid not in ids:
                 raise VerifierError(f"finding {fid} is not a candidate the audit chain vouches for in engagement {engagement}")
         candidates = [f for f in candidates if f["id"] in set(only)]
-    groups: dict[tuple[str, Key], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, Key, tuple[str, str], str | None], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
         hook = findings.lane_row(f.get("lane"), f"finding {f['id']}").replayable
@@ -205,18 +252,113 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
         loc = f.get("location")
         if not _located(loc):
             raise VerifierError(NO_LOCATION.format(fid=f["id"], lane=f["lane"]))
-        # One group per lane and request, so each group's calls are its own row's replay call. A row's verify part may
-        # name the request a finding is grouped by (the scout row groups by origin, as one probe reads every path).
+        by = f.get("found_by") or {}
+        # One group per lane and request, so each group's calls are its own row's replay call. A replay call names the
+        # work it repeats (replay_of), so one request seen by two sources is two groups. A web finding whose row reads
+        # the body is judged against a control send of its own attacked parameter, so findings with another control,
+        # or none, at the same request are another group; a finding of any other lane is refused by NO_JUDGE. A row's
+        # verify part may name the request a finding is grouped by instead (the scout row groups by origin, as one
+        # probe reads every path).
         part = findings.lane_row(f["lane"], f"finding {f['id']}").verify
-        key: Key = part.group(f) if part is not None and part.group is not None else (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])
-        groups.setdefault((f["lane"], key), []).append(f)
-    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"]))) for (_lane, k), v in groups.items()]
+        request: Key = part.group(f) if part is not None and part.group is not None else (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])
+        control = web.control_for(f) if f["lane"] == JUDGED else None
+        key = (f["lane"], request, (by.get("tool"), by.get("profile")), control)
+        groups.setdefault(key, []).append(f)
+    ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control) for (_lane, k, source, control), v in groups.items()]
     return sorted(ordered, key=lambda g: str(g.findings[0]["id"])), skipped
 
 
 def _located(loc: Any) -> bool:
     """Whether a finding's location holds every field of LOCATION with its type."""
     return isinstance(loc, dict) and all(k in loc and isinstance(loc[k], t) and not isinstance(loc[k], bool) for k, t in LOCATION.items())
+
+
+def _judged(groups: list[Group]) -> None:
+    """Refuse by name a group's finding whose lane row brings no verify part of its own lane (NO_JUDGE): its findings
+    are judged with that part's judge and table (_judge_group, _append), so a hooked lane that brings none of its own is
+    refused before the dry run returns, before any call, and before emit_calls writes a call."""
+    for group in groups:
+        for f in group.findings:
+            _part(findings.lane_row(f.get("lane"), f"finding {f['id']}"), f)
+
+
+def _signed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], approvals: Path | None) -> list[Group]:
+    """The groups that may be replayed: each exploit-source group carries the approval for each of its calls from the
+    `approvals` folder, or its findings join `skipped` with the reason. The gate checks each approval against its call."""
+    kept = []
+    for g in groups:
+        if not g.signed_only:
+            kept.append(g)
+            continue
+        said = f"found by {g.source[0]}/{g.source[1]}, {SIGNED_ONLY} class work, so it {NEEDS_APPROVALS}"
+        why = said if approvals is None else None
+        signed: list[dict[str, Any]] = []
+        if approvals is not None:
+            for n, name in enumerate(g.names(), 1):
+                try:
+                    signed.append(approval.load_json(approvals / name, "approval"))
+                except approval.ApprovalError as exc:
+                    why = f"{said}, and the approval for replay call {n} of {web.SENDS} cannot be read: {exc}"
+                    break
+        if why is not None:
+            skipped += [(f, why) for f in g.findings]
+            continue
+        g.approvals = signed
+        kept.append(g)
+    return kept
+
+
+def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, folder: Path,
+               only: list[str] | None = None) -> list[Path]:
+    """Write the three replay calls of each exploit-source group to `folder`, one file per call named by the group's
+    lowest finding id and the ordinal, for `knight approve --call`; the files written. Each holds the argument hash the
+    harness takes for it, from a dry run that sends nothing and records nothing, and `knight verify --approvals` reads
+    each signed file back under the same name."""
+    groups, _skipped = plan(engagement, only)
+    _judged(groups)
+    files = []
+    unverifiable: list[Group] = []
+    for g in groups:
+        if not g.signed_only:
+            continue
+        # replay.active has no trust source for an https certificate, so the gate refuses its replay before any
+        # container (run.replay_request). Such a group can never be emitted; record its finding inconclusive
+        # with that fixed reason, where knight verify's report reader sees it, and emit no call for it, rather than
+        # failing emit_calls for the whole engagement. Every other group's calls are still written.
+        if g.source == findings.REPLAY_ACTIVE_SOURCE and g.key[0] == "https":
+            unverifiable.append(g)
+            continue
+        for name, call in zip(g.names(), g.calls(engagement, run_id), strict=True):
+            dry = run.execute(dict(call), verified_scope, public_key, dry_run=True)
+            if dry.status != "dry_run":
+                raise VerifierError(f"replay call {call['inputs']['ordinal']} of finding {call['inputs']['finding']} does not build: {'; '.join(dry.reasons)}")
+            files.append((folder / name, call | {"args_sha256": dry.call["args_sha256"]}))
+    _record_unverifiable(engagement, run_id, verified_scope, public_key, unverifiable)
+    folder.mkdir(parents=True, exist_ok=True)
+    for path, call in files:
+        path.write_text(json.dumps(call, indent=2) + "\n", encoding="utf-8")
+    return [path for path, _call in files]
+
+
+def _record_unverifiable(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path,
+                         groups: list[Group]) -> None:
+    """Record an inconclusive verdict for each finding of a group `emit_calls` cannot emit because the gate refuses its
+    replay before any call (today only an https `replay.active` group, which has no trust source for the certificate).
+    The finding keeps its candidate state and carries the gate's own fixed reason, read from a dry run that sends and
+    records nothing, so the report reader names it inconclusive without a call ever running."""
+    if not groups:
+        return
+    listed = _listed(engagement)
+    if isinstance(listed, str):
+        raise VerifierError(listed)
+    for g in groups:
+        dry = run.execute(dict(g.calls(engagement, run_id)[0]), verified_scope, public_key, dry_run=True)
+        reason = "; ".join(dry.reasons)
+        row = findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}")
+        part = row.verify if row.verify is not None else _part(row, g.findings[0])
+        for f in g.findings:
+            _append(engagement, f, None, part.inconclusive(f, reason), {}, listed=listed)
+            print(f"record {f['id']} inconclusive, not emitted: {reason}")
 
 
 def verify(
@@ -229,8 +371,13 @@ def verify(
     recheck: Callable[[], dict[str, Any]] | None = None,
     prover: authorize.Prover | None = None,
     dry_run: bool = False,
+    approvals: Path | None = None,
+    allow_rootful: bool = False,
 ) -> Report:
-    """Replay the engagement's replayable candidates and append a verdict for each finding; with `dry_run`, only plan."""
+    """Replay the engagement's replayable candidates and append a verdict for each finding; with `dry_run`, only plan.
+    `approvals` is the folder of signed approvals for the calls of exploit-source groups (`emit_calls`). `allow_rootful`
+    is the operator's override that lets a replay of exploit class work run on a rootful runtime (run.rootless_refusal),
+    handed to every replay call and recorded on each one it lets run."""
     if not 1 <= workers <= dispatch.MAX_WORKERS:
         raise VerifierError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
     if verified_scope.get("engagement") != engagement:
@@ -242,11 +389,8 @@ def verify(
     if why is not None:
         raise VerifierError(why)
     groups, skipped = plan(engagement, only)
-    # Every group's findings are judged with their own row's judge and table (_judge_group, _append), so a hooked lane
-    # that brings none of its own is refused here, before the dry run returns and before any call.
-    for group in groups:
-        for f in group.findings:
-            _part(findings.lane_row(f.get("lane"), f"finding {f['id']}"), f)
+    _judged(groups)
+    groups = _signed(groups, skipped, approvals)
     report = Report(groups, skipped)
     if dry_run or not groups:
         return report
@@ -256,7 +400,7 @@ def verify(
 
     def execute(calls: list[dict[str, Any]]) -> list[Any]:
         results = dispatch.execute_many(calls, verified_scope, public_key, workers=workers, per_target=min(dispatch.DEFAULT_PER_TARGET, workers),
-                                        recheck=recheck, prover=prover, reader=reader)
+                                        allow_rootful=allow_rootful, recheck=recheck, prover=prover, reader=reader)
         report.paused = report.paused or results.paused
         return list(results)
 
@@ -440,7 +584,11 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         **({"replay_entries": [e["seq"] for e in cited]} if replays is not None else {}),
         **extra,
     }
-    run_id, call_lane = cdata.get("run_id"), row.replay_call
+    by = f.get("found_by") or {}
+    # A web active-scan finding's replays carry replay.active, not replay.request, so match this finding's own
+    # replay call by its source; other lanes have one replay call.
+    call_lane = findings.web_replay_call(by.get("tool"), by.get("profile")) if row.name == "web" else row.replay_call
+    run_id = cdata.get("run_id")
     held_reader = records.open(engagement)
 
     def ours(e: dict[str, Any]) -> bool:

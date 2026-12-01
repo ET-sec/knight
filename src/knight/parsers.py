@@ -206,6 +206,8 @@ FIELDS: dict[str, dict[str, Field]] = {
     },
     "replay_v1": {
         "send": INT,
+        # Only on the control send's record (parse.replay_v1), and then true.
+        "control": Field("bool", optional=True),
         "request_sha256": _text(nullable=True),
         "status": Field("int", nullable=True),
         "headers": Field("list", REPLAY_HEADERS_MAX),

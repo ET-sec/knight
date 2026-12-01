@@ -348,16 +348,26 @@ def test_an_empty_member_is_accepted_only_when_marked_and_measured_as_nothing_re
     (alpha, beta) = _read(head + _empty(b"alpha") + tail, manifest, marked)
     assert (alpha.name, alpha.data, alpha.sha256, alpha.empty) == ("alpha", b"", hashlib.sha256(b"").hexdigest(), "clean")
     assert beta.empty == ""
-    # Not marked, or marked for another member: refused, as is any zero length body frame.
+    # Not marked, or marked for another member: refused "may not be empty", before the stdout and exit checks, as is any
+    # zero length body frame. That refusal still carries the tool's measured exit as a typed number when it is non-zero
+    # and no stdout byte was read, so a tool that ran and exited non-zero with no stdout on a
+    # may-not-be-empty member can still be counted; an exit of 0, or any stdout byte, carries None, which keeps this the
+    # same as the marked path's stdout refusal. The reason and words do not change.
     assert _reason(head + _empty(b"alpha") + tail, manifest) == "empty"
-    with pytest.raises(frames.FrameError, match="may not be empty"):
-        _read(head + _empty(b"alpha") + tail, manifest, frozenset({"beta"}))
-    # Bytes read from stdout, or a non-zero exit, refuse the frame even for a marked member.
-    for raw, check in [(_empty(b"alpha", stdout=1), "1 bytes were read"), (_empty(b"alpha", status=1), "exited 1"),
-                       (_empty(b"alpha", status=-9), "exited -9")]:
+    for stdout, status, exit_status in [(0, 0, None), (0, 127, 127), (0, -9, -9), (5, 127, None)]:
+        with pytest.raises(frames.FrameError, match="may not be empty") as not_marked:
+            _read(head + _empty(b"alpha", stdout=stdout, status=status) + tail, manifest, frozenset({"beta"}))
+        assert not_marked.value.reason == "empty" and not_marked.value.exit_status == exit_status
+    # Bytes read from stdout, or a non-zero exit, refuse the frame even for a marked member. A non-zero exit is carried on
+    # the refusal as a typed number (exit_status), so a reader can tell a tool's own docker-exit from the wrapper giving
+    # up without parsing this message; the stdout refusal comes before the exit is read, so it carries none.
+    for raw, check, exit_status in [(_empty(b"alpha", stdout=1), "1 bytes were read", None),
+                                    (_empty(b"alpha", status=1), "exited 1", 1),
+                                    (_empty(b"alpha", status=-9), "exited -9", -9)]:
         with pytest.raises(frames.FrameError) as caught:
             _read(head + raw + tail, manifest, marked)
         assert caught.value.reason == "empty" and check in str(caught.value), str(caught.value)
+        assert caught.value.exit_status == exit_status
     assert _reason(head + _member(b"alpha", b"") + tail, manifest) == "empty"
 
 

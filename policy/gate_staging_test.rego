@@ -102,7 +102,8 @@ test_a_staging_only_tool_runs_on_a_staging_row_and_still_needs_every_other_check
 	D(g.with_approval(g.signoff), g.scope, msf_marked) == {target_msg("metasploit", "juice-shop", "juice-shop")}
 }
 
-zap_call(p) := object.union(g.recon, {"lane": "web", "tool": "zap", "profile": p, "daemon": "knight-net"})
+# Both ZAP profiles reach one port (catalog single_port), so each call carries egress_port.
+zap_call(p) := object.union(g.recon, {"lane": "web", "tool": "zap", "profile": p, "daemon": "knight-net", "egress_port": 3000})
 
 zap_baseline := object.union(zap_call("baseline"), {"egress_port": 3000})
 

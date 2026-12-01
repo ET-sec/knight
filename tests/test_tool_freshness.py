@@ -927,6 +927,22 @@ def test_a_folder_with_no_tool_lock_builds_from_the_checkout_as_before(tmp_path,
     assert call.endswith("-f guard/Dockerfile -t knight-freshness/guard-dockerfile:check guard")
 
 
+def test_a_folder_with_no_tool_lock_that_takes_a_staged_file_builds_from_a_copy_holding_it(tmp_path, monkeypatch, fakes):
+    # zap-active's Dockerfile copies zap's harden.py, which the folder does not hold: the scan builds from a copy that
+    # images.stage_wrapper filled, as images._build does, and never from the checkout folder.
+    locked_build_rows(monkeypatch, "zap-active")
+    docker, log, seen = capturing_docker(tmp_path)
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=docker)
+    assert r["errors"] == []
+    assert (seen / "harden.py").read_bytes() == (REPO / "zap" / "harden.py").read_bytes()
+    assert (seen / "Dockerfile").read_bytes() == (REPO / "zap-active" / "Dockerfile").read_bytes()
+    assert not (REPO / "zap-active" / "harden.py").exists()
+    [call] = log.read_text().splitlines()
+    context = call.split()[-1]
+    assert Path(context) != REPO / "zap-active" and not Path(context).exists()
+    assert f"-f {context}/Dockerfile" in call and "-t knight-freshness/zap-active-dockerfile:check" in call
+
+
 def test_naabu_is_staged_with_its_lock_and_nothing_fetched_on_the_host(tmp_path, monkeypatch, routes, fakes):
     locked_build_rows(monkeypatch, "naabu")
     docker, log, seen = capturing_docker(tmp_path)

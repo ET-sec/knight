@@ -192,7 +192,7 @@ def test_the_suite_id_covers_the_scoring_source_and_the_data_it_reads():
     names = {p.name for p in advisor_eval.ASSERTION_SOURCES}
     assert names == {"advisor_eval.py", "advisor.py", "schema.py", "plan.py", "graph.py", "profile.py", "parse.py", "output.py", "tools.py"}
     data = {p.relative_to(ROOT).as_posix() for p in advisor_eval.data_sources()}
-    assert data == {"catalog/tools.yaml", "profiles/ai/garak.fixed-probes.yaml", "profiles/mcp/mcp-fuzz.authorization.yaml", "profiles/mcp/mcp-fuzz.definitions.yaml", "profiles/mcp/mcp-fuzz.protocol.yaml", "profiles/mcp/mcp-scan.inspect.yaml", "profiles/scout/agent-probe.fingerprint.yaml", "profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/replay.request.yaml", "profiles/web/scrapling.fetch.yaml", "profiles/web/zap.baseline.yaml"}
+    assert data == {"catalog/tools.yaml", "profiles/ai/garak.fixed-probes.yaml", "profiles/mcp/mcp-fuzz.authorization.yaml", "profiles/mcp/mcp-fuzz.definitions.yaml", "profiles/mcp/mcp-fuzz.protocol.yaml", "profiles/mcp/mcp-scan.inspect.yaml", "profiles/scout/agent-probe.fingerprint.yaml", "profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/replay.active.yaml", "profiles/web/replay.request.yaml", "profiles/web/scrapling.fetch.yaml", "profiles/web/zap.baseline.yaml"}
     assert all(p.is_file() for p in advisor_eval.data_sources())
 
 

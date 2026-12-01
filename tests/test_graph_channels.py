@@ -118,6 +118,22 @@ def fingerprint(fixture: str = "ollama", scheme: str = "http", port: int = SCOUT
     return write("platforms", call, data, found, {"origin": origin if origin is not None else {"scheme": scheme, "port": port}})
 
 
+def failed_fingerprint(scheme: str = "http", port: int = SCOUT_PORT, run_id: str = "pf", target: str = TARGET,
+                       resolved: str | None = ADDRESS, failure: str = "tool_exit") -> Path:
+    """A failed agent-probe fingerprint call as the run loop files one on EXIT_NO_REPLY (exit 3): status failed,
+    exit_code 3, its `failure` word, its inputs the scheme and port. A failed call parses no records; its whole stdout
+    is sealed as the call's raw evidence. `failure` lets a test file the same call under an uncounted word, to show the
+    cap stops counting it."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": target, "inputs": {"scheme": scheme, "port": port}}
+    if resolved is not None:
+        call["resolved_address"] = resolved
+    sealed.key("lab-001")
+    result = run.Result(status="failed", call=call, reasons=["tool exited with 3"], exit_code=3)
+    result.evidence_sha256 = run.store_evidence("lab-001", b'{"index":0,"status":502,"platforms":[]}\n')
+    return run.write_record(result, {"failure": failure})
+
+
 def evidence(data: bytes) -> str:
     return run.store_evidence("lab-001", data)
 

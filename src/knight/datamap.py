@@ -964,4 +964,28 @@ ROWS: tuple[Row, ...] = (
             ('src/knight/supply.py', '_open'),
         ),
     ),
+    Row(
+        id='seccomp-copy',
+        cls='D',
+        where='H/seccomp/<SHA-256>.json, in an owner-only seccomp folder of this user',
+        holds="the bytes of the seccomp profile a profile names (a repository file under seccomp/), copied so Docker reads them for an exploit class call; no client content",
+        cap='one file per distinct seccomp profile; the repository holds a fixed, small set',
+        lifetime='a checked copy made before each exploit class call and read by Docker; reused and overwritten, not destroyed at close',
+        gap='',
+        sites=(
+            ('src/knight/container.py', '_seccomp_copy'),
+        ),
+    ),
+    Row(
+        id='emit-calls-files',
+        cls='D',
+        where='the folder knight verify --emit-calls names, one file per replay call (the group lowest finding id and the ordinal)',
+        holds="the replay calls of exploit-source groups, each the call inputs and its argument hash, for knight approve --call; no client content, no evidence and no secret",
+        cap='three files per exploit-source finding group',
+        lifetime="the operator's, in a folder the operator names outside the Knight home; Knight makes them and never removes them",
+        gap='',
+        sites=(
+            ('src/knight/verifier.py', 'emit_calls'),
+        ),
+    ),
 )

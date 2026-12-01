@@ -20,14 +20,18 @@ priority of a Joust count of 0.
 Findings are counted as `report.sign` counts the lists it signs: verified is
 a finding with status verified that no `finding_rejected` entry names;
 dropped is one with status dropped, or verified and named by a rejection;
-candidates are the rest. A false positive is a verified or candidate finding
-whose Zed Attack Proxy (ZAP) rule the key does not list, or whose origin (the
-target the gate approved and its port) is not the key's, and an open service
-the scans report on a host, port or protocol the key does not list. Coverage
+candidates are the rest. The key lists the rules of Zed Attack Proxy (ZAP)
+baseline alone, so only a finding whose `found_by` names ZAP's baseline
+(`SCORED`) is judged against it; a finding other work reported, ZAP's active
+scan among them, is counted by status and is neither a false positive nor
+coverage. A false positive is a verified or candidate baseline finding whose
+rule the key does not list, or whose origin (the target the gate approved and
+its port) is not the key's, and an open service the scans report on a host,
+port or protocol the key does not list. Coverage
 is found over expected, as two whole numbers each, so nothing is divided: a
 port the key lists is found when the chain holds an open service on the key's
-host and protocol at that port, and a rule is found when any finding, of any
-status, carries its rule id.
+host and protocol at that port, and a rule is found when any baseline finding,
+of any status, carries its rule id.
 
 The document names the chain head it was scored at and the Secure Hash
 Algorithm 256 (SHA-256) digest of the key file, so a reader can tell which
@@ -77,6 +81,9 @@ REJECTED = findings.REJECTED
 NOTE = ("Every number here is counted from the tool output the audit chain recorded up to the head named here, "
         "scored against the answer key named by its SHA-256; the key is pinned to recorded output.")
 PORTS = range(1, 65536)
+# The work whose findings the key judges: it lists ZAP baseline rules alone (`zap_baseline`), so a finding other work
+# reported, ZAP's active scan among them, is counted by its status and judged against no key row.
+SCORED = ("zap", "baseline")
 
 
 # The counts beside a verdict's status the Joust block sums under `hidden`, each a count with its highest priority
@@ -271,14 +278,17 @@ def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], k
     for f in found:
         status, fid = f.get("status"), str(f["id"])
         rule = f["standards"]["zap_plugin_id"]
-        raised.add(rule)
+        by = f.get("found_by") or {}
+        scored = (by.get("tool"), by.get("profile")) == SCORED
+        if scored:
+            raised.add(rule)
         if status == "dropped" or (status == "verified" and fid in named):
             counts["dropped"] += 1
             continue
         if status not in ("verified", "candidate"):
             raise MetricsError("a finding holds a status the scorer does not know")
         counts[status] += 1
-        if rule not in expected_rules or (f["target"], f["location"]["port"]) != (lab["host"], lab["port"]):
+        if scored and (rule not in expected_rules or (f["target"], f["location"]["port"]) != (lab["host"], lab["port"])):
             wrong.append(fid)
     seen: set[int] = set()
     extra: list[str] = []

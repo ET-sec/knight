@@ -63,6 +63,9 @@ HOST_PORT = re.compile(r"([^\s/:\[\]@#?]+@)?(\[[0-9a-fA-F:.]+\]|[^\s/:\[\]@#?]+)
 # One code fence around the whole answer: ```json or ``` on its own line, then the answer, then ```.
 FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\s*```", re.DOTALL)
 UNTRUSTED_FIELDS = ("service", "product", "version")
+# Classes the menu never offers: the gate's gated_classes in policy/gate.rego, whose work always needs an approval.
+# tests/test_advisor.py holds the two sets equal.
+MENU_NEVER = frozenset({"exploit", "capture"})
 SCHEMES = graph.SCHEMES
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
@@ -149,7 +152,11 @@ def menu(root: Path | None = None) -> list[dict[str, Any]]:
     The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. A
     tool in NOT_ON_MENU is left out too. So is a profile that takes its key on standard input (mcp-fuzz's audience):
     each call spends a token the operator adds for it, so menu() skips every profile that names credential_delivery
-    and no planner surface offers one.
+    and no planner surface offers one. Profiles of a class in MENU_NEVER, exploit and capture, are left out too,
+    whatever their files, so the model is never offered work of a class that always needs an approval, such as ZAP's
+    active profile. A free class profile whose catalog row names a never-auto effect is still offered. The gate asks a
+    signed approval for such a call unless the scope allows the effect under autonomy.allow_never_auto, and
+    plan.preflight refuses an advised call that needs a signature.
     """
     items = []
     for name, entry in sorted(tools.catalog(root).items()):
@@ -159,12 +166,15 @@ def menu(root: Path | None = None) -> list[dict[str, Any]]:
             if "credential_delivery" in p.data:
                 continue
             prof = p.data.get("catalog_profile")
+            klass = (entry.get("profiles") or {}).get(prof) or entry.get("class")
+            if klass in MENU_NEVER:
+                continue
             items.append(
                 {
                     "lane": p.data["lane"],
                     "tool": name,
                     "profile": prof,
-                    "class": (entry.get("profiles") or {}).get(prof) or entry.get("class"),
+                    "class": klass,
                     "inputs": _input_menu(p),
                 }
             )

@@ -1768,6 +1768,21 @@ def test_the_infrastructure_row_names_the_install_lock_held_past_its_bound():
     assert "a call waited on the install lock past the same limit while `knight tools install` held it" in effect, effect
 
 
+def test_the_seccomp_refusal_is_an_uncounted_infra_fatal_cause_in_0039_and_the_infrastructure_row():
+    # A seccomp file whose bytes lost the bound hash, or a Knight home seccomp folder
+    # _seccomp_copy refuses, fails the call infra_fatal before its commit (run.failed_run), and neither place said so.
+    from knight import container, failure
+    assert issubclass(container.SeccompError, container.RunError) and failure.INFRA_FATAL == "infra_fatal"
+    gap, effect, closed = _row_with(_gap_rows(), "Infrastructure refusals are not counted")
+    assert "a seccomp file no longer had the hash the call bound, or the Knight home's seccomp folder was a link" in effect, effect
+    adr = (ROOT / "docs" / "decisions" / "0039-failure-classes.md").read_text()
+    notes = adr.split("## Notes", 1)[1]
+    (line,) = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-14:")]
+    for words in ("a link, belongs to another user or is open to group or others", "before its commit", "class `infra_fatal`",
+                  "`src/knight/container.py` `SeccompError`", "`src/knight/run.py` `failed_run`", "spending no approval"):
+        assert words in line, words
+
+
 def test_the_0016_note_and_the_platforms_corpus_limit_the_one_slot_claim_to_text_and_name_what_the_reply_steers() -> None:
     """A hostile platform's text reaches the parser only through the version and the choice of closed
     word, but the reply also sets the status, the marker indices, the length and the truncated flag, which decide the
@@ -1815,6 +1830,27 @@ def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> No
     assert "can keep a finding dropped this way, as the next row says" in client
     names = [row[0] for row in rows]
     assert names.index("The replay User-Agent is a fixed public string") == names.index("The replay is not the scanner's client") + 1
+
+
+def test_limitations_says_a_target_can_tell_the_replay_from_the_active_scan_and_section_6_says_so() -> None:
+    """The row on the replay's client says in plain words that a target can tell the replay
+    from the scan by its fixed User-Agent and its lack of a cookie, that a clean answer moves a finding of ZAP's active
+    scan to section 6 as not reproduced, and that from knight.report/5 on section 6 says so under each such drop, in the
+    words of `report.REPLAY_APART`. The row on the fixed User-Agent points at that line."""
+    from knight import report
+    rows = _gap_rows()
+    _, client, _ = _row_with(rows, "The replay is not the scanner's client")
+    for phrase in ("a target can tell the replay apart from the scan by its fixed User-Agent and by its lack of a cookie or session",
+                   "a finding of ZAP's active scan", "moves from the findings to section 6 as `not_reproduced`",
+                   "From `knight.report/5` on, section 6 says under each finding dropped this way, in both tiers,",
+                   "`report.REPLAY_APART`", "The renderers `knight.report/1` to `knight.report/3` print no such line"):
+        assert phrase in client, phrase
+    assert "the replay is a separate request a target can tell apart from the scan" in client
+    assert report.REPLAY_APART.startswith("The replay is a separate request a target can tell apart from the scan: ")
+    for words in ("User-Agent", "no cookie or session"):
+        assert words in report.REPLAY_APART, words
+    _, effect, _ = _row_with(rows, "The replay User-Agent is a fixed public string")
+    assert "from `knight.report/5` on, a fixed line under it says the replay is a separate request a target can tell apart from the scan" in effect
 
 
 def test_limitations_says_the_agent_probe_user_agent_is_a_fixed_public_string_a_platform_can_hide_from() -> None:
@@ -1887,24 +1923,33 @@ def test_limitations_says_a_scout_finding_can_be_dropped_when_the_second_probe_c
     assert (verdict.result, verdict.present, verdict.reason) == ("not_reproduced", False, scout.GONE)
 
 
-def test_limitations_says_a_probe_that_reached_only_a_gateway_error_is_filed_as_done_with_no_platform() -> None:
-    """agent-probe exits non-zero only when every send got no whole reply, so a single reply that is not
-    the service (a gateway error or a wrong-protocol reply) ends the probe at exit 0 with no platform, and the origin is
-    not probed again. A Known gaps row says so, names the consequence and names the queued fix. This test reads the row's
-    prose only; the probe's exit 0 on such a reply is pinned by test_agent_probe.py."""
+def test_limitations_says_a_reply_outside_the_gateway_statuses_with_no_fingerprint_is_filed_as_done_with_no_platform() -> None:
+    """agent-probe counts a path as a reply only when its status is one the
+    service could have sent, not a gateway status (`NO_SERVICE`), so a probe that reached a target only through a gateway
+    exits `EXIT_NO_REPLY` (3), fails as a tool exit (`tool_exit`), is proposed again, and is dropped at the failure cap of
+    2 with its note. The narrowing is only of the four statuses: any other status counts, whoever sent it, so the row
+    names a class, not two cases, with the genuine 400 and the gateway mix among its examples, and says the record's
+    `paths_answered` count still includes the gateway paths. This test reads the row's prose only; the probe's exits are
+    pinned by test_agent_probe.py."""
     rows = _gap_rows()
-    _, effect, closed = _row_with(rows, "A probe that reached only a gateway error or a wrong-protocol reply is filed as done with no platform")
+    _, effect, closed = _row_with(rows, "A probe that got a reply outside the four gateway statuses but no fingerprint is filed as done with no platform")
     for phrase in (
-        "counts any status other than 0 as a reply",
-        "`EXIT_NO_REPLY`, 3",
-        "only when every one of its sends got no whole reply",
-        "a 502, 503 or 429 from a gateway",
+        "counts a path as a reply only when its status is one the service itself could have sent",
+        "`NO_SERVICE` (429, 502, 503, 504)",
+        "exits `EXIT_NO_REPLY` (3)",
+        "fails as the tool's exit (`tool_exit`)",
+        "is proposed again",
+        "dropped at the failure cap of 2 with its skipped note",
+        "any reply whose status is outside them counts as a reply, whoever sent it",
+        "a genuine 400 from a port that speaks TLS asked in plain http",
+        "a mixed set, where a platform's deciding paths got a gateway status while another path answered an ordinary reply",
+        "the 520 to 530 codes some front services send when the origin is down",
         "`agent_platform_v1` names no platform",
         "empty `platforms` field",
-        "never propose a fingerprint of it again in the engagement",
+        "`paths_answered` count still includes paths that got one of the four gateway statuses",
     ):
         assert phrase in effect, phrase
-    for phrase in ("a status class the probe counts as no service", "a per-path status"):
+    for phrase in ("Way 1 of the design note", "a per-path status"):
         assert phrase in closed, phrase
 
 
@@ -1943,13 +1988,13 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
     gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
     for phrase in ("`unit-1`, `unit-2`, `unit-3` and `unit-4`", "skip on a pull request", "only when every shard was skipped",
                    "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
-                   "next daily run", "`lab`, `lab-2`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
+                   "next daily run", "`lab`, `lab-2`, `lab-3`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
         assert phrase in effect, phrase
     assert closed.startswith("The debut") and "run on pull requests again" in closed
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     for shard in ("unit-1", "unit-2", "unit-3", "unit-4"):
         assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
-    for job in ("lab", "lab-2", "repo-checks", "secrets", "workflow-audit", "policy"):
+    for job in ("lab", "lab-2", "lab-3", "repo-checks", "secrets", "workflow-audit", "policy"):
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
 
 
@@ -1985,7 +2030,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab` and `lab-2`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2` and `lab-3`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase
@@ -2402,6 +2447,123 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
     assert "`KNIGHT_NET_TESTS=1`" in closed and "section 9" in closed, closed
     merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
     assert "M3b pull request 1a" in merged and "M3b" not in merged
+
+
+def test_limitations_says_what_zap_active_runs_and_where() -> None:
+    """ZAP's active profile runs in its smallest form, one rule family under one named
+    policy, on knight-net alone and under its own signed approval, and a replay of what it finds needs a signed
+    approval for each of its three calls. Its one criteria row is a prediction until the first run against the lab.
+    One row says so, the roadmap's M3b exit cell holds both sentences of the exit, and facts.yaml lists this pull
+    request as merged."""
+    from knight import verifier
+
+    gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family")
+    for phrase in ("`web/zap/active`", "exploit class", "its own signed approval", "`autonomy.allow_never_auto`",
+                   "runs only on knight-net", "`lab-1`", "40018", "query string of GET requests", "POST form",
+                   "`seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
+                   "prediction", "`ci_stand_in`", "test evidence"):
+        assert phrase in effect, phrase
+    for phrase in ("active image first runs green against the lab on GitHub", "two-account replayer", "OAST"):
+        assert phrase in closed, phrase
+    prof = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
+    assert prof["class"] == "exploit" and prof["seccomp"] == "zap-active"
+    assert prof["inputs"]["policy"]["values"] == ["lab-1"]
+    table = yaml.safe_load((ROOT / "catalog" / "verification.yaml").read_text())["verification"]["web"]["zap_active"]
+    assert list(table) == [40018] and table[40018]["only_with_status_evidence"] == "500"
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text()
+    [row] = [line for line in roadmap.splitlines() if line.startswith("| M3b |")]
+    exit_cell = row.strip().strip("|").split(" | ")[3]
+    for phrase in ("In `knight-net`, a ZAP `active` scan of the lab run under a signed approval gives a finding that an "
+                   "independent signed replay confirms, and the same scan without its approval, or on any daemon other "
+                   "than `knight-net`, is refused with its reason in the audit log.",
+                   "A request recorded as one lab test account and replayed as a second reads an object only the first "
+                   "owns and is verified by the differential, and a blind lab weakness is confirmed only by a callback "
+                   "to Knight's own OAST server, with no packet to any other callback host.",
+                   "`tests/test_m3b_exit.py`"):
+        assert phrase in exit_cell, phrase
+    assert "nothing in M3b starts before then" not in row
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    assert merged.index("M3b pull request 1b") == merged.index("M3b pull request 1a") + 1
+
+
+def test_limitations_says_oast_is_in_the_active_image_held_inert() -> None:
+    """The active image keeps the pinned oast add-on because ascanrules declares it, and the
+    baseline does not. One row says so, names what holds it inert on every run, and leaves turning any of its services
+    on to the out-of-band application security testing (OAST) server pull request under a decision of its own."""
+    gap, effect, closed = _row_with(_gap_rows(), "`oast` add-on")
+    for phrase in ("`oast-beta-0.26.0.zap`", "SHA-256", "`ascanrules`", ">= 0.7.0", "dependency", "`ACTIVE_DEPENDENCIES`",
+                   "baseline image does not keep it", "no active scan rule", "`zap-active/active.py`", "loopback",
+                   "socket table", "no service", "counters", "no report",
+                   "any TCP socket in the container listens on an address that is not loopback",
+                   "(`/proc/net/tcp` and `tcp6`)", "keeps its statistics in memory",
+                   "means no counter moved",
+                   "after the scan, before the report, it reads the TCP socket tables again"):
+        assert phrase in effect, phrase
+    assert "anything in the container listens" not in effect
+    for phrase in ("OAST server pull request", "its own decision"):
+        assert phrase in closed, phrase
+
+
+def test_limitations_says_a_zap_call_whose_scanner_did_not_stop_cleanly_reads_done() -> None:
+    """When the report is whole on stdout and ZAP does not stop after the
+    bounded wait, zap-active/active.py exits 0 with a fixed stderr line and a summary field, and Knight reads neither
+    yet. One row says so, quotes the wrapper's line as active.py writes it, and leaves the close
+    to a named exit of its own, which removes the row. Failed before the row said so."""
+    gap, effect, closed = _row_with(_gap_rows(), "a ZAP call whose scanner did not stop cleanly")
+    # The row's sentence word for word; the name of the pull request is set as code, as the docs' acronym rule asks.
+    assert ("a ZAP call whose scanner did not stop cleanly reads done in the record and the report, with the teardown "
+            "fault only in the sealed stderr, until the named exit lands with PR TWO") in effect.replace("`PR TWO`", "PR TWO"), effect
+    for phrase in ("`zap active: the scanner did not stop cleanly after the scan`", '`"teardown"`', "`zap-active/active.py`",
+                   "kills it and waits up to 30 seconds more", "then exits 0", "the end of its container",
+                   "A report step that times out or raises"):
+        assert phrase in effect, phrase
+    assert "named exit" in closed and "removes this row" in closed and "`src/knight/run.py`" in closed, closed
+    active = (ROOT / "zap-active" / "active.py").read_text()
+    assert 'TEARDOWN = "the scanner did not stop cleanly after the scan"' in active
+    assert 'print(f"zap active: {TEARDOWN}", file=sys.stderr)' in active
+    # The unwrapped zap.active call gets no --init=false, so on a daemon that sets init, docker-init is
+    # the container's process 1 and the wrapper its child. The row and the wrapper's comment say what holds either
+    # way. Failed before: both said the wrapper is the container's process 1.
+    for text in (effect, active):
+        assert "docker-init when the Docker daemon sets init" in text
+        assert "measured on the built image without docker-init" in text.lower()
+    assert "the wrapper is the container's process 1" not in effect, effect
+    assert "This wrapper is the image's entrypoint, process 1" not in active
+
+
+def test_limitations_says_knight_records_every_family_6_zap_call_untested_and_names_row_z6l() -> None:
+    """Through Knight every family 6 ZAP call is recorded untested before the claim and before any
+    container (src/knight/run.py family_refusal), and active.py's refusal of an IPv6 literal, whose cause is ZAP
+    2.17.0 escaping the brackets, is a second layer. One row says so in the words the docs use, with what the live rate
+    test shows by name, what zap/baseline.py does with a literal, and the lab network IPv6 test through the
+    guard as the first test owed under Z6L; its closing column is the one line that says what Z6L is. The row no
+    longer places the refusal after the container's start or sends the reader to a name. Failed before the row said
+    so. The row says the wrapper first reads an IPv4-mapped --host as its IPv4 address, as Knight reads
+    it, and no longer says the refusal serves only the image run directly. Failed before the row said so. The
+    row says a family 6 ZAP call is recorded untested only once the gate allows it, that one the gate refuses first
+    is a gate refusal, and that the continuous integration lab job runs rate6.lab.test on every pull request and it
+    stays a local result until that job is first seen to pass. Failed before the row said so."""
+    from test_docs_truth import (
+        IPV6_LITERAL_DOCS,
+        ZAP_FAMILY6_DOCS,
+        ZAP_FAMILY6_GONE,
+        ZAP_GATE_FIRST_DOCS,
+        ZAP_MAPPED_DOCS,
+        ZAP_RATE6_LOCAL_DOCS,
+    )
+
+    gap, effect, closed = _row_with(_gap_rows(), "IPv6 literal origin")
+    assert "family 6 ZAP call" in gap and "`zap/active`" in gap
+    for phrase in (*IPV6_LITERAL_DOCS, *ZAP_FAMILY6_DOCS[:-1], *ZAP_MAPPED_DOCS, *ZAP_GATE_FIRST_DOCS, *ZAP_RATE6_LOCAL_DOCS,
+                   "`zap-active/active.py`", "exit code 2", "no report",
+                   "The first test owed under Z6L is the lab network IPv6 test through the guard"):
+        assert phrase in effect, phrase
+    assert effect.index(ZAP_MAPPED_DOCS[0]) < effect.index(IPV6_LITERAL_DOCS[0])
+    assert effect.index(ZAP_FAMILY6_DOCS[0]) < effect.index(ZAP_GATE_FIRST_DOCS[1])
+    assert effect.index(ZAP_RATE6_LOCAL_DOCS[0]) < effect.index(ZAP_RATE6_LOCAL_DOCS[1])
+    assert closed == ZAP_FAMILY6_DOCS[-1]
+    for phrase in ZAP_FAMILY6_GONE:
+        assert phrase not in f"{gap} {effect} {closed}", phrase
 
 
 def test_limitations_says_knight_nets_gateway_answers_the_guests_name_questions() -> None:
@@ -3663,6 +3825,66 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
         assert phrase in note, phrase
 
 
+def test_limitations_says_zap_active_is_built_outside_the_install_consent():
+    """zap-active/ holds no tool.lock, so Knight builds ZAP's code into
+    it with no consent screen, and the README said no third-party image is built outside knight tools install. The row
+    names the cost and what holds the base equal; the README names the one exception. Failed before its fix."""
+    from knight import images
+
+    tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    assert tools["zap"]["extra_builds"] == ["zap-active"] and not images.third_party("zap-active", ROOT) and images.third_party("zap", ROOT)
+    gap, effect, closed = _row_with(_gap_rows(), "`zap-active/` is built outside `knight tools install`")
+    for phrase in ("no `tool.lock`", "`knight tools build`", "no install consent screen, no tools-chain record and no manifest row",
+                   "`check_extra_builds`", "`zap/tool.lock`", "the trust of that locked digest"):
+        assert phrase in effect, phrase
+    assert "lets one tool own two folders" in closed
+    readme = (ROOT / "README.md").read_text()
+    assert "Knight never builds a third-party image outside `knight tools install`" not in readme
+    assert ("The one exception is `zap-active/`, the second image of the ZAP tool: Knight builds it itself" in readme
+            and "without the install consent screen or a tools-chain record" in readme)
+
+
+def test_limitations_and_readme_name_the_paths_that_build_zap_active():
+    """The row and the README said a zap/active call builds
+    zap-active/, but a zap/active call runs only on knight-net, where images.ready refuses every build, and left out
+    knight net images export, which builds it on the lanes daemon. Failed before its fix."""
+    from knight import images
+
+    assert "image builds on knight-net are refused" in images._net_refusal("zap-active")
+    gap, effect, closed = _row_with(_gap_rows(), "`zap-active/` is built outside `knight tools install`")
+    assert "a `zap/active` call and" not in effect
+    assert "`knight tools build`, `knight net images export` and the CI stand-in's image step pull ZAP's base image" in effect
+    assert "A `zap/active` call never builds it, since every image build on knight-net is refused." in effect
+    readme = (ROOT / "README.md").read_text()
+    assert "at a `zap/active` call" not in readme
+    assert "Knight builds it itself, in `knight tools build` or `knight net images export`, from the base image" in readme
+
+
+def test_the_replay_row_counts_the_control_send_of_a_row_that_reads_the_body():
+    """Since Medium 3, ordinal 1 of a replay of a row that reads the body (40018) adds one
+    control GET or HEAD of the same path with the attacked parameter's value left empty, a request the scan never sent.
+    The row an operator reads before running knight verify against a target where a GET changes state said only that
+    each replay sends the finding's request three more times. Failed before its fix: the row named no control send."""
+    from knight.verify import web
+
+    assert web.CONTROLS == 1 and any(web.needs_control(row) for rows in web.table().rows.values() for row in rows.values())
+    gap, effect, closed = _row_with(_gap_rows(), "A replay sends a GET again")
+    for phrase in ("For a row that reads the reply's body (40018 today), the first call also sends one<!--fact:replay_controls--> control",
+                   "GET or HEAD of the same path with the attacked parameter's value left empty",
+                   "a request in a form the scan did not send",
+                   "three<!--fact:replay_sends--> sends and the control",
+                   "a GET that changes state does so on the control send too"):
+        assert phrase in effect, phrase
+
+
+def test_the_verifier_row_names_the_control_path_skip_and_the_static_fixture():
+    """A finding of a row that reads the body stays a candidate when its request holds no
+    parameter ZAP named exactly once with a value to empty, and check_verification asks a row that reads the body for a
+    static fixture besides the positive and the negative one. The verifier row named neither. Failed before its fix."""
+    gap, effect, closed = _row_with(_gap_rows(), "The verifier judges only the ZAP rules its table lists")
+    assert ("and, for a row that reads the reply's body (40018, from ZAP's active scan), with a request that holds no "
+            "parameter ZAP named exactly once with a value to empty, so no control send can be built") in effect
+    assert closed.endswith("given a positive and a negative fixture, and a static one for a row that reads the body")
 # agent_scan_inspect_v1 joins the registry with the sixteenth family, tool_descriptions. Each
 # test below failed before its fix: the row and decision 0016 named no such family.
 def test_limitations_names_the_tool_descriptions_family_and_says_no_description_is_kept():
@@ -3885,7 +4107,8 @@ def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_a
     assert run._exit_hint(4, None, {}, None, {}) == ("", "tool_exit")
     assert 4 not in run.DOCKER_EXITS
     # The reason moved into _exit_reason; a memory kill is the memory verdict's now (OOM-FC), so _exit_reason
-    # names only the exit: an exit 4 reads as the number alone.
+    # names only the exit, with no memory kill recorded there: an exit 4 reads as the number alone.
+    assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
     assert run._exit_reason(4, None, {}, None, {}) == ("tool exited with 4", "tool_exit")
     assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
     assert "result.reasons = [reason]" in (ROOT / "src" / "knight" / "run.py").read_text()
@@ -3925,26 +4148,20 @@ def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_a
     assert "words" in closed and "exit 4" in closed
 
 
-def test_known_gaps_says_the_zap_image_add_on_check_passes_on_its_exit_code_alone_until_pull_request_219(monkeypatch, capsys) -> None:
-    """Z-empty-scan part 1: on main the build step that runs `harden.py check` passes on the command's exit
-    code alone and the check prints nothing when it passes, so it would pass if harden.py's entry point ever did nothing.
-    No such regression has happened: the check exits 1 on any problem. Pull request #219's build fix makes the step need
-    a positive line; when the step changes, this test fails and the row is closed."""
-    gap, effect, closed = _row_with(_gap_rows(), "passes on its exit code alone")
-    runs = [line for line in (ROOT / "zap" / "Dockerfile").read_text().splitlines() if line.startswith("RUN ")]
-    assert runs == ['RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip"]',
-                    'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check"]'], "the check step changed: say what it needs now, or close the row"
-    harden = _zap_module(monkeypatch, "harden")
-    monkeypatch.setattr(harden, "check", lambda: [])
-    assert harden.main(["harden.py", "check"]) == 0
-    assert capsys.readouterr() == ("", ""), "a passing check prints a line now: say so in the row, or close it"
-    monkeypatch.setattr(harden, "check", lambda: ["add-on spider-release-0.20.0.zap does not match its pinned SHA-256"])
-    assert harden.main(["harden.py", "check"]) == 1
-    assert "#219" in gap and "ZAP image" in gap
-    for phrase in ("`harden.py check`", "`zap/Dockerfile`", "exit code", "prints nothing", "did nothing", "has not happened",
-                   "add-on pins", "exits 1", "`tests/test_zap.py`"):
-        assert phrase in effect, phrase
-    assert "#219" in closed and "positive line" in closed
+def test_the_zap_image_add_on_check_row_is_closed_now_that_its_build_step_needs_the_positive_line() -> None:
+    """A Known gaps row stood while main's build step passed `harden.py check` on its exit code alone
+    and the check printed nothing when it passed. The build now runs the check as a child of a fixed
+    script that needs its one positive line beside exit 0, in both images, so the row is closed here. The step's own
+    behaviour is held by tests/test_zap.py, both ways, for each mode."""
+    assert not [row for row in _gap_rows() if "passes on its exit code alone" in " ".join(row)]
+    for folder, mode in (("zap", "baseline"), ("zap-active", "active")):
+        runs = [line for line in (ROOT / folder / "Dockerfile").read_text().splitlines() if line.startswith("RUN ")]
+        assert f'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check", "{mode}"]' not in runs, folder
+        assert any(f"'/opt/knight/harden.py', 'check', '{mode}'" in line and "subprocess.run" in line for line in runs), folder
+    tests = (ROOT / "tests" / "test_zap.py").read_text()
+    for name in ("test_the_harden_check_step_passes_on_exit_0_and_its_line_for_the_count_its_mode_keeps",
+                 "test_the_harden_check_step_fails_without_exit_0_or_its_line_for_the_count_its_mode_keeps"):
+        assert f"def {name}(" in tests, name
 
 
 def test_decisions_0016_notes_the_falco_family() -> None:
@@ -5546,7 +5763,7 @@ def test_every_mcp_call_approval_claim_names_the_autonomous_path_past_it() -> No
     exploit class reaches it. Each place that tells the reader what an mcp-call call needs says so."""
     gate = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
     assert 'gated_classes := {"exploit", "capture"}' in gate
-    assert re.search(r'(?m)^autonomous_ok if \{\n\tcall_class in gated_classes\n\tautonomy_level == "autonomous"\n\tcount\(uncovered\) == 0\n\}', gate)
+    assert re.search(r'(?m)^autonomous_ok if \{\n\tcall_class in gated_classes\n\tautonomy_level == "autonomous"\n\tcount\(uncovered\) == 0\n\tnot signed_only\n\}', gate)
     assert re.search(r"(?m)^approved if autonomous_ok$", gate)
     said = ("A scope at autonomy level `autonomous` whose `autonomy.allow_never_auto` names both effects is a second way "
             "past the approval: the gate lets the call through unsigned (`autonomous_ok` in `policy/gate.rego`), binding "

@@ -118,7 +118,7 @@ def a_repo(tmp_path, catalog_change=None, cleanup=None, profile_for=METASPLOIT):
     if profile_for:
         lane, tool, prof = profile_for["lane"], profile_for["tool"], profile_for["profile"]
         data = {
-            "tool": tool, "lane": lane, "class": "exploit", "catalog_profile": prof, "binary": f"/usr/bin/{tool}", "image": f"example/{tool}@sha256:{'a' * 64}",
+            "tool": tool, "lane": lane, "class": "exploit", "seccomp": "zap-active", "catalog_profile": prof, "binary": f"/usr/bin/{tool}", "image": f"example/{tool}@sha256:{'a' * 64}",
             "inputs": {"mode": {"type": "enum", "values": ["one"], "default": "one"}}, "mode_input": "mode",
             "argv_by_profile": {"one": [tool, "{resolved_ip}"]}, "forbidden_flags": [],
             "estimate": {"requests_at_least": {"one": 1}},

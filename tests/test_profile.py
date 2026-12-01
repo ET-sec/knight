@@ -457,6 +457,27 @@ def test_a_class_above_runc_is_refused_in_the_osint_lane_alone(lane, name):
         profile.validate(dict(osint, isolation=name), "osint", "rdap")
 
 
+# --- A seccomp key is a plain name on a runc profile ----------------------------
+# The test below failed before profile.validate read the key: any value loaded, on any class.
+
+
+def test_a_seccomp_key_is_a_plain_name_on_a_runc_profile():
+    data = yaml.safe_load((ROOT / "profiles" / "web" / "zap.baseline.yaml").read_text())
+    assert profile.Profile(data).seccomp is None
+    profile.validate(dict(data, seccomp="zap-active"), "web", "zap")
+    assert profile.Profile(dict(data, seccomp="zap-active")).seccomp == "zap-active"
+    profile.validate(dict(data, seccomp="zap-active", isolation="runc"), "web", "zap")
+    for value in ("", "../zap-active", "zap-active.json", "/etc/seccomp", "ZAP", None, 1, ["zap-active"]):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.validate(dict(data, seccomp=value), "web", "zap")
+        assert str(refused.value) == f"seccomp {value!r} must name a file of seccomp/ by its plain name, such as zap-active"
+    # The file is passed to runc; gVisor and a virtual machine (VM) filter system calls their own way.
+    for name in ("gvisor", "vm"):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.validate(dict(data, seccomp="zap-active", isolation=name), "web", "zap")
+        assert str(refused.value) == f"seccomp is for a runc profile, and this one names isolation {name!r}"
+
+
 # --- A profile serves family 6 only when it names its family 6 arguments ---------------------------------
 # Each test below failed before its fix.
 
@@ -780,6 +801,69 @@ def test_a_capability_is_refused_on_a_profile_handed_a_key(delivery):
     profile.validate({**_brokered(), "capabilities": ["CHOWN"]}, "osint", "rdap")
 
 
+# --- No profile names both seccomp and its own resolve step ---------
+# run.resolve runs a profile with resolve_argv as its own lookup, under an Isolation that binds no seccomp hash, so
+# container_argv would refuse every lab-name lookup of such a profile. The test below failed before profile.validate
+# refused the pair: it loaded.
+
+
+def test_a_profile_with_its_own_resolve_step_names_no_seccomp_profile():
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+    assert "resolve_argv" in data
+    profile.validate(data, "scout", "nmap")
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(dict(data, seccomp="zap-active"), "scout", "nmap")
+    assert str(refused.value) == ("seccomp is refused on a profile with its own resolve_argv: its name lookup runs the same "
+                                  "profile under no bound seccomp hash")
+
+
+# --- An exploit class runc profile names a seccomp profile -------------
+# check_repo's check_seccomp held this in CI and the pre-commit hook alone, so a profile file edited on the operator's
+# machine without its seccomp key loaded, bound no seccomp hash and ran under Docker's default. validate now refuses it
+# when the profile is read. A verify, scan or recon class profile, and an exploit class one under gVisor or a VM, keep
+# loading without one. This test failed before validate read the class: the edited active profile loaded.
+
+
+def test_an_exploit_class_runc_profile_names_a_seccomp_profile():
+    data = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
+    profile.validate(data, "web", "zap")
+    bare = {k: v for k, v in data.items() if k != "seccomp"}
+    for edited in (bare, dict(bare, isolation="runc")):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.validate(edited, "web", "zap")
+        assert str(refused.value) == "an exploit class profile under runc names a seccomp profile of seccomp/, such as zap-active; this one names none"
+    for cls in ("verify", "scan", "recon"):
+        profile.validate(dict(bare, **{"class": cls}), "web", "zap")
+    # Every shipped profile still loads.
+    for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        shipped = yaml.safe_load(f.read_text())
+        profile.validate(shipped, shipped["lane"], shipped["tool"])
+
+
+# --- A runc profile that takes a finding names a seccomp profile when it is read ----------------
+# A replay takes the class of the work it replays, so a profile with a finding input runs exploit class work whatever
+# class its own file says. scripts/check_repo.py seccomp_holder held it to a seccomp key in CI alone, so the replay
+# profile edited on the operator's machine without its key loaded and its replays of exploit work ran under Docker's
+# default. This test failed before validate read the finding input: the edited replay profile loaded.
+
+
+def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_read(tmp_path):
+    text = (ROOT / "profiles" / "web" / "replay.request.yaml").read_text(encoding="utf-8")
+    assert text.count("\nseccomp: replay\n") == 1
+    assert profile.load("web", "replay", catalog_profile="request").seccomp == "replay"
+    for edited in (text.replace("\nseccomp: replay\n", "\n"), text.replace("\nseccomp: replay\n", "\nisolation: runc\n")):
+        root = tmp_path / str(len(list(tmp_path.iterdir())))
+        (root / "profiles" / "web").mkdir(parents=True)
+        (root / "profiles" / "web" / "replay.request.yaml").write_text(edited, encoding="utf-8")
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.load("web", "replay", root, "request")
+        assert str(refused.value) == ("a runc profile that takes a finding, whose replay of exploit work is exploit class, "
+                                      "names a seccomp profile of seccomp/, such as replay; this one names none")
+    # Every shipped profile still loads, each from its own file.
+    for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        shipped = yaml.safe_load(f.read_text(encoding="utf-8"))
+        loaded = profile.load(shipped["lane"], shipped["tool"], catalog_profile=shipped.get("catalog_profile"))
+        assert loaded.data == shipped
 # --- garak's fixed-probes profile -------------------------------------
 # The profile fills garak's Representational State Transfer (REST) generator config from the ai_endpoints entry the
 # signed scope lists for the call's target, through slots only the harness fills, and takes no text from the call.
@@ -1703,3 +1787,42 @@ def test_the_profiles_proxy_bounds_are_the_proxys():
     }
     assert profile.PROXY_MODES == ("terminate",)
     assert profile.PROXY_TRUST == container.TRUST_TARGET
+
+
+# --- A seed_list input, the paths with their query a scan starts from on the call's own origin -----------
+
+
+def _active_doc():
+    return yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda d: d["inputs"]["seeds"].pop("max_items"), "needs a whole-number max_items from 1 to 5"),
+    (lambda d: d["inputs"]["seeds"].update(max_items=0), "needs a whole-number max_items from 1 to 5"),
+    (lambda d: d["inputs"]["seeds"].update(max_items=6), "needs a whole-number max_items from 1 to 5"),
+    (lambda d: d["inputs"]["seeds"].update(default=["/a?q=1"]), "takes no default but an empty list"),
+    (lambda d: d["argv_by_profile"]["http"].extend(["--seeds", "{inputs.seeds}"]), "passed only through argv_when_set"),
+    (lambda d: d.pop("argv_when_set"), "needs argv_when_set seeds to pass it"),
+    (lambda d: d["argv_when_set"].update(seeds=["--seeds", "x"]), "needs argv_when_set seeds to pass it"),
+    # A list where the mapping belongs was an AttributeError, and a value under seeds that is not
+    # a list a TypeError, not the profile's refusal.
+    (lambda d: d.update(argv_when_set=["--seeds", "{inputs.seeds}"]), "needs argv_when_set seeds to pass it"),
+    (lambda d: d["argv_when_set"].update(seeds=None), "needs argv_when_set seeds to pass it"),
+    (lambda d: d["argv_when_set"].update(seeds=5), "needs argv_when_set seeds to pass it"),
+])
+def test_a_seed_list_input_is_held_to_its_rules_in_the_profile_file(tmp_path, edit, message):
+    doc = _active_doc()
+    edit(doc)
+    (tmp_path / "profiles" / "web").mkdir(parents=True)
+    (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.load("web", "zap", tmp_path, catalog_profile="active")
+
+
+def test_argv_when_set_takes_an_int_or_a_seed_list_and_nothing_else(tmp_path):
+    doc = _active_doc()
+    doc["argv_when_set"]["policy"] = ["--x"]
+    (tmp_path / "profiles" / "web").mkdir(parents=True)
+    (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
+    with pytest.raises(profile.ProfileError, match="must name an int input or a seed_list input"):
+        profile.load("web", "zap", tmp_path, catalog_profile="active")

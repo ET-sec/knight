@@ -20,7 +20,7 @@
 # (docs/tools/scout.md, "Built images and their pins").
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
-      openssl-dev=3.5.9-r1 libssh2-dev=1.11.1-r4 zlib-dev=1.4-r0
+      openssl-dev=3.5.9-r2 libssh2-dev=1.11.1-r4 zlib-dev=1.4-r0
 COPY artifacts/nmap-7.993.tar.bz2 /src/nmap.tar.bz2
 WORKDIR /src
 # The --top-ports and --port-ratio checks in 7.992 and 7.993 read errno after
@@ -79,7 +79,7 @@ RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", 
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
-     "libcrypto3=3.5.9-r1", "libssl3=3.5.9-r1", "zlib=1.4-r0", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
+     "libcrypto3=3.5.9-r2", "libssl3=3.5.9-r2", "zlib=1.4-r0", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap
 COPY --from=build /out/usr/share/nmap /usr/share/nmap
 COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper

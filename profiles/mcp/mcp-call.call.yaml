@@ -52,6 +52,10 @@ mode_input: port_profile
 # else; the gate checks the call carries it (catalog single_port) and that it
 # is the port of the call's mcp_servers entry.
 egress_port: port
+# The client runs under seccomp/mcp-call.json, Docker's default seccomp
+# profile less the calls one process uses to trace or read another: a
+# Knight-built Python client with every shell removed has no use for them.
+seccomp: mcp-call
 inputs:
   port_profile: {type: enum, values: [call], default: call}
   port: {type: port}

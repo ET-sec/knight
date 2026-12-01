@@ -524,6 +524,10 @@ def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
     return {"profile": candidate["profile"]} if candidate.get("profile") else {}
 
 
+# The reason preflight gives for an advisor's candidate the gate says needs a signature.
+ADVISED_NEEDS_SIGNATURE = "the advisor may not propose work that needs a signature"
+
+
 def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.Prover | None = None, refused_advisor: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Ask the real gate about every candidate. One refusal of a rule candidate means the planner and the gate disagree, so no plan is made.
 
@@ -538,6 +542,9 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     check the gate makes before the address is resolved passed except the
     approval, and nobody signs before a plan exists, so the candidate is
     planned and its rank listed under `needs_signature` for `knight approve --plan`.
+    That holds for the planner's own candidates only: an advisor candidate that
+    needs a signature is added to `refused_advisor`, first reason
+    ADVISED_NEEDS_SIGNATURE, whatever the advisor's menu offered.
 
     The ranking is computed from the planner's copy of the gate's rules, which
     keeps it reproducible with no gate and no clock. This asks the gate itself,
@@ -582,6 +589,10 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
             # The same for a decoy candidate refused while the gate was down, which carries no failure class: its
             # no_answer says the gate is down, and its decoy words stay out of the error.
             raise PlanError(f"the gate could not be asked about {c['key']}: {decision.no_answer}")
+        if decision.needs_signature and advised:
+            # The planner's own wall behind the advisor's menu: work an advisor proposed is never queued for a signature.
+            refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": [ADVISED_NEEDS_SIGNATURE, *decision.reasons]})
+            continue
         if decision.needs_signature:
             needs.append(c["rank"])
         elif not decision.allow:

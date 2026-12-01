@@ -6,6 +6,8 @@ graft broker
 graft egress
 graft crawler
 graft zap
+graft zap-active
+graft seccomp
 graft garak
 graft osint
 graft replay

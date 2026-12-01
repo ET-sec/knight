@@ -66,9 +66,11 @@ The exit code: `ERROR` (1) on any problem, `REACHED` (2) when a verified finding
 failed for an infrastructure failure class (failure.INFRASTRUCTURE), or a finding whose verdict could not be recorded;
 1 wins over 2. A call the gate refuses or a tool that fails is coverage the SARIF file reports, and no problem, until
 the gate has refused dispatch.PAUSE_AFTER_REFUSALS calls of the run for failure class target_caused: the dispatcher
-then pauses the run as likely injection, and the pause is a problem. Only
-the findings the SARIF file holds as `fail` results count, at the risk ZAP gave them; a candidate, an inconclusive
-finding and the tester's own severity do not.
+then pauses the run as likely injection, and the pause is a problem. Every
+finding section 4 of the report lists counts (`highest`): verified at the chain's head and rejected by no tester, at
+the risk ZAP gave it, whether or not the SARIF file holds it as a `fail` result. A finding other work reported, ZAP's
+active scan among them, has no SARIF rule and is counted in the file's coverage note only, and it sets the exit code
+all the same. A candidate, an inconclusive finding and the tester's own severity do not count.
 """
 
 from __future__ import annotations
@@ -742,30 +744,32 @@ def result_line(n: int, result: runner.Result, targets: tuple[str, ...]) -> str:
             f"{result.failure_class or '-'} {result.reason_code or '-'}")
 
 
-def highest(doc: dict[str, Any], engagement: str, seq: int) -> str | None:
-    """The highest ZAP risk among the document's `fail` results, read from the findings at the head it names. Only a web
-    finding has a ZAP risk, so a verified finding of any other lane is refused (sarif.WEB_LANE), though the document
-    counts it in a fail result at error of the rule sarif.OTHER_LANE_RULE, which is passed over by name. knight ci asks
-    before it writes the file, so a refusal leaves none."""
+def highest(model: report.Model) -> str | None:
+    """The highest ZAP risk among the findings section 4 of the full model `model` lists (sarif.listed), read from the
+    findings at its head: every finding verified there that no tester rejected, whether or not the SARIF document
+    names a rule for it. A finding other work reported, ZAP's active scan among them, is left out of the document and
+    counted in its coverage note (sarif.exported), and it sets the exit code all the same. Only a web finding has a ZAP
+    risk, so a verified finding of any other lane is refused (sarif.WEB_LANE); the document counts such a finding in a
+    fail result at error of the rule sarif.OTHER_LANE_RULE, which knight ci reads no risk from. knight ci scores the
+    scan, so a record left not judged when its secrets capped at read makes the scan incomplete, and knight ci refuses
+    to attest it rather than pass a job silently. knight ci asks before it writes the file, so a refusal leaves
+    none."""
+    seq = model.head["seq"]
     capped: list[str] = []
-    collected = findings.collect(engagement, seq, capped=capped)
+    verified = [f for f in findings.collect(model.engagement, seq, capped=capped) if f["status"] == "verified"]
     if capped:
         # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
         # missing, so the scan is incomplete and knight ci refuses to attest it rather than pass a job silently.
         raise CiError(f"knight ci refuses an incomplete scan: {len(capped)} record(s) not judged (secrets capped); run knight findings to see which record")
-    verified = [f for f in collected if f["status"] == "verified"]
     other = sorted({findings.lane_text(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
-    risk = {sarif.fingerprints(f)["primary"]: f["severity"]["risk"] for f in verified}
+    risk = {f["id"]: f["severity"]["risk"] for f in verified}
     found = []
-    for result in doc["runs"][0]["results"]:
-        if result.get("kind") != "fail" or result.get("ruleId") == sarif.OTHER_LANE_RULE:
-            continue
-        primary = result["partialFingerprints"][sarif.PRIMARY]
-        if risk.get(primary) not in RANK:
-            raise CiError(f"a fail result names no verified finding with a known risk at audit chain entry {seq}")
-        found.append(risk[primary])
+    for fid in sarif.listed(model):
+        if risk.get(fid) not in RANK:
+            raise CiError(f"section 4 lists a finding that is not verified with a known risk at audit chain entry {seq}")
+        found.append(risk[fid])
     return max(found, key=RANK.__getitem__, default=None)
 
 
@@ -977,7 +981,7 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
         model = report.build(engagement, verified, None, note)
         doc = sarif.document(model, verified)
         # highest refuses before the file is written, so a refused run leaves no SARIF file that looks like a result.
-        top = highest(doc, engagement, model.head["seq"])
+        top = highest(model)
         sha256 = write(sarif_path, doc)
         if trouble:
             code = ERROR

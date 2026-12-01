@@ -1,9 +1,11 @@
 # Re-recorded with `python scripts/check_repo.py --record-long-functions` only when changes are merged, never inside a feature's own pull request; each row is a file, a function and its length in lines.
 src/knight/audit.py _stopped 158
-src/knight/cli.py build_parser 558
-src/knight/container.py Docker._run 305
+src/knight/cli.py build_parser 566
+src/knight/container.py Docker._run 309
 src/knight/dispatch.py execute_many 387
 src/knight/loot.py scrub 185
 src/knight/osint.py _execute 562
+src/knight/profile.py validate 166
 src/knight/pump.py Pump.run_submission 277
-src/knight/run.py _execute 1700
+src/knight/report.py lint 153
+src/knight/run.py _execute 1729

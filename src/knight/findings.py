@@ -77,7 +77,7 @@ A replay call names a finding, and `request` gives the request to resend:
 the finding's method and path, with a Host header built from the call's
 approved target or address, never from the finding. It refuses a finding the
 chain does not vouch for, one that is no longer a candidate, one another tool
-or profile than ZAP's baseline reported, a method other than GET or HEAD, an
+or profile than ZAP's baseline or active scan reported, a method other than GET or HEAD, an
 origin other than the call's, a path the parser cut, and a path or parameter
 that holds a loot placeholder, since that is a secret Knight will not resend.
 `request_bytes` gives the exact bytes the replay tool writes for a request
@@ -167,7 +167,7 @@ from typing import TYPE_CHECKING, Any
 from knight import loot, parse, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
-from knight.verify import ai, mcp, scout, web
+from knight.verify import VerifyError, ai, mcp, scout, web
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -180,9 +180,11 @@ SCHEMA_IDS = ("knight.finding/1", "knight.finding/2")
 STATUSES = ("candidate", "verified", "dropped")
 # Which record field holds scanner alerts, and the tool and parser each came from.
 ALERT_PARSERS = {"zap": "zap_json_v1"}
-# The work a finding may come from to be replayed in M3: ZAP's passive baseline, scan class. A replay of anything
-# above scan class waits for M3b, and the gate refuses it too (policy/gate.rego, replay_ok).
-REPLAY_SOURCES = {("zap", "baseline")}
+# The work a finding may come from to be replayed: ZAP's passive baseline, scan class, and ZAP's active scan, exploit
+# class. The gate allows a replay of exploit class work only with its own signed approval (policy/gate.rego, replay_ok).
+REPLAY_SOURCES = {("zap", "baseline"), ("zap", "active")}
+# What a finding takes from the alert of a later source that takes its found_by (_read): the work and what it reported.
+MOVED_FIELDS = ("found_by", "title", "severity", "evidence_excerpt", "attack")
 REPLAY_METHODS = ("GET", "HEAD")
 # The replay tool's fixed header list, in the order it writes them (replay/replay.py).
 REPLAY_USER_AGENT = "knight-replay (authorized security test)"
@@ -201,8 +203,21 @@ NAME_MAX = 128
 # The verifier's three verdict kinds and the result each states. The inconclusive kind has no row above: it moves nothing.
 VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced", "finding_replay_inconclusive": "inconclusive"}
 VERIFIER = {"kind": "verifier", "name": "knight verify"}
-# The lane, tool and profile of a replay call, as a reproduce block names them.
+# The lane, tool and profile of a replay call, as a reproduce block names them. replay.request is proxied
+# and is the default. A finding from ZAP's active scan (exploit class) replays through its own non-proxied
+# profile, replay.active, on knight-net alone (gate.rego replay_active_net): a scan sends many
+# requests the proxy's one-request pin cannot hold, and knight-net's per-engagement isolation confines it instead.
 REPLAY_CALL = ("web", "replay", "request")
+REPLAY_ACTIVE_CALL = ("web", "replay", "active")
+REPLAY_ACTIVE_SOURCE = ("zap", "active")
+
+
+def web_replay_call(tool: str | None, profile: str | None) -> tuple[str, str, str]:
+    """The lane, tool and profile of the replay call for a web finding found by `tool`/`profile`: the non-proxied
+    replay.active for ZAP's active scan, replay.request for every other work a replay may come from."""
+    return REPLAY_ACTIVE_CALL if (tool, profile) == REPLAY_ACTIVE_SOURCE else REPLAY_CALL
+
+
 REPRODUCE_FIELDS = ("lane", "tool", "profile", "request", "criteria", "run_id", "chain_seq", "evidence_sha256")
 # The ai lane: the work an ai finding comes from, the parser whose canary count makes it, and the fields of the
 # reproduce block a verdict of verify/ai.py fills. The fresh sessions run the same tool and profile that found it.
@@ -334,7 +349,10 @@ class Lane:
     that holds the lane's parsed results, `parsers` the tool each comes from
     and its parser, and `build` turns one record's results into candidate
     findings. `fold` adds a later record's finding to the one an earlier
-    record built under the same id. `problems` holds a finding/2 document of the lane to the rules
+    record built under the same id, and for the web lane a later source whose
+    work owns the finding takes its found_by and the alert fields move with
+    it, so the work it named before and that source's chain entry are handed
+    to `judged_again`. `problems` holds a finding/2 document of the lane to the rules
     the schema cannot state. `replay_call` is the lane, tool and profile of the
     call a verdict is judged on, `judged_again` judges a verdict entry again
     from the chain, on the finished replay calls of that call alone, `blocks`
@@ -377,8 +395,11 @@ class Lane:
     fold: Callable[[dict[str, Any], dict[str, Any]], None]
     problems: Callable[[dict[str, Any]], list[str]]
     replay_call: tuple[str, str, str]
-    judged_again: Callable[[records.Reader, dict[str, Any], dict[str, Any], dict[int, tuple[dict[str, Any], dict[str, Any]]], dict[int, dict[str, Any]]],
-                           tuple[dict[str, Any], dict[str, Any]] | None]
+    # Every (lane, tool, profile) a replay call of this lane may carry; web has two (replay.request and the
+    # non-proxied replay.active), every other lane one. Record matching reads this set, not replay_call alone.
+    replay_calls: tuple[tuple[str, str, str], ...]
+    judged_again: Callable[[records.Reader, dict[str, Any], dict[str, Any], dict[int, tuple[dict[str, Any], dict[str, Any]]], dict[int, dict[str, Any]],
+                            tuple[tuple[Any, Any], int] | None], tuple[dict[str, Any], dict[str, Any]] | None]
     blocks: Callable[..., tuple[dict[str, Any], dict[str, Any]]]
     reported_after: Callable[[dict[str, Any], int, list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]] | None], int | None]
     replayable: Callable[[dict[str, Any]], str | None] | None
@@ -762,7 +783,7 @@ def _web_finding_2_problems(f: dict[str, Any]) -> list[str]:
         stale = [n for n in seqs if earlier and n <= max(earlier)]
         if stale:
             out.append(f"finding.reproduce.replays: the entries at chain_seq {stale} are not after {max(earlier)}, the last source the finding had at its verdict")
-    for key, want in zip(("lane", "tool", "profile"), REPLAY_CALL, strict=True):
+    for key, want in zip(("lane", "tool", "profile"), web_replay_call(by.get("tool"), by.get("profile")), strict=True):
         if rep[key] != want:
             out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the replay call's {want!r}")
     # Compared by equality, as a hostile document may hold a list where a name belongs.
@@ -1362,8 +1383,20 @@ def _add_source(held: dict[str, Any], later: dict[str, Any]) -> None:
 
 
 def _web_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
-    """The web row's fold: the first record's finding stands as it was built, and a later record adds its source alone."""
+    """The web row's fold: a later record adds its source, and when that source's work takes the held finding's
+    found_by the alert fields move with it (MOVED_FIELDS), so the finding states what that work reported.
+
+    Two works can report one finding, a passive rule's alert in an active scan's record among
+    them, and only the baseline's section of the table has rows for the passive rules. A finding is the work of the
+    first source whose section has its row, or of its first source when none has, so the order the scans ran in does
+    not decide whether it verifies, and a finding moves to exploit class work only when that work's section judges it.
+    The alert fields move with found_by, so the row the new work's section holds reads
+    that work's own evidence."""
     _add_source(held, later)
+    # The takeover applies to real web candidates, which carry found_by; a fold of findings without it only adds the source.
+    if "found_by" in held and "found_by" in later and held["found_by"] != later["found_by"] and not _has_row(held) and _has_row(later):
+        for key in MOVED_FIELDS:
+            held[key] = later[key]
 
 
 def _mcp_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
@@ -1539,6 +1572,9 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
     # The finished replay calls the chain vouches for, by the row whose replay call each is and then by sequence number,
     # each with its entry data and record, so a row judges a verdict again only on its own lane's replays.
     replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]] = {name: {} for name in LANES}
+    # For a finding whose found_by a later source took (its row's `fold`), the work it named before and the chain entry
+    # of that source.
+    moved: dict[str, tuple[tuple[Any, Any], int]] = {}
     try:
         if reader is not None and reader.engagement != engagement:
             raise FindingError(f"the reader given is for engagement {reader.engagement}, not {engagement}")
@@ -1547,7 +1583,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
         for entry, data, body in vouched:
             called = (data.get("lane"), data.get("tool"), data.get("profile"))
             for row in LANES.values():
-                if called == row.replay_call:
+                if called in row.replay_calls:
                     replays[row.name][entry["seq"]] = (data, body)
             # Each lane's results field gives that lane's candidates, built by its row, and so does each further field
             # the row reads (EXTRA_READINGS), each with its own parsers and build.
@@ -1584,8 +1620,12 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                         if held.get("lane") != f.get("lane"):
                             raise FindingError(f"finding {f['id']} is held under lane {held.get('lane')!r}, and record {data.get('record')} "
                                                f"reports it under lane {f.get('lane')!r}; an id names one finding of one lane")
-                        # A later record's finding on an id already held is folded in by its row (Lane.fold).
+                        # A later record's finding on an id already held is folded in by its row (Lane.fold); when the
+                        # fold moves the finding's found_by to a later source's work, that move is handed to judged_again.
+                        before = held["found_by"]
                         row.fold(held, f)
+                        if held["found_by"] != before:
+                            moved[f["id"]] = ((before["tool"], before["profile"]), entry["seq"])
                         continue
                     found[f["id"]] = f
         # A further reading's candidate that does not stand once every record is folded in is no finding yet.
@@ -1594,7 +1634,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 for fid in [fid for fid, f in found.items() if f.get("lane") == name and not reading.stands(f)]:
                     del found[fid]
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
-        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen, bool(capped))
+        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen, bool(capped), moved)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -1611,6 +1651,14 @@ def _readings() -> list[tuple[Lane, str, Mapping[str, str], Callable[..., list[d
             for reading in (row, *EXTRA_READINGS.get(row.name, ()))]
 
 
+def _has_row(f: dict[str, Any]) -> bool:
+    """Whether the table has a row for the finding as its found_by names it; False when the table does not load, as then nothing verifies."""
+    try:
+        return web.has_row(f)
+    except VerifyError:
+        return False
+
+
 def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any]]:
     """The chain entries up to the head the records were read at, and no further, so verdicts and records come from one chain."""
     if head is None:
@@ -1622,10 +1670,13 @@ def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any
 
 
 def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]],
-              entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False) -> dict[str, list[dict[str, Any]]]:
+              entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False,
+              moved: dict[str, tuple[tuple[Any, Any], int]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
     A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
-    False no scan reopens a drop."""
+    False no scan reopens a drop. `moved` holds, for a finding whose found_by a later source took, the work it named
+    before and that source's chain entry (_read)."""
+    moved = moved or {}
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
     by_seq = {e["seq"]: e for e in entries}
@@ -1683,7 +1734,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
-        held = own.judged_again(reader, f, entry, replays[own.name], by_seq)
+        held = own.judged_again(reader, f, entry, replays[own.name], by_seq, moved.get(f["id"]))
         row = rows.get((f["status"], kind))
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
@@ -1799,7 +1850,8 @@ def reject(
         raise FindingError(str(exc)) from exc
 
 
-def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]],
+                  moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The reproduce and verification blocks a verdict entry gives once it holds; FindingError says why it does not.
 
     A verdict written before `replay_entries` names one replay call in
@@ -1810,14 +1862,19 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     inconclusive verdict whose `replay_entry` is None, since its first call
     never reached the chain, may name none; the ones it names are held to the
     same order. Each finished call's record holds as many replies as its
-    `sends` input asked for (three when the input is left out), and the
+    `sends` input asked for (three when the input is left out) plus its
+    `controls` input, and a control reply carries no hash or the hash of the
+    finding's request with the attacked parameter empty (web.control_for); the
     replies of all of them, in chain order, are judged again as one replay
     (web.judge_replays).
 
     None for an inconclusive verdict on a call that did not finish, which
     has no replies to judge again, and for a verdict whose first replay entry
     is older than a source the finding had when the verdict was written,
-    which speaks for an earlier state of the target. Both move nothing.
+    which speaks for an earlier state of the target. Both move nothing. So
+    does a verdict on replays of the work the finding named before a later
+    source took its found_by (`moved`, from _read), each replay older than
+    that source: it was judged for the finding as it stood then.
     """
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
@@ -1828,6 +1885,10 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if data.get("result") != VERDICTS[kind]:
         raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
     loc, by = f["location"], f["found_by"]
+    # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
+    # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
+    # two. Other lanes have a single replay call, which the pooling already pins, so no extra check is owed.
+    want_call = web_replay_call(by.get("tool"), by.get("profile")) if own.name == REPLAY_CALL[0] else None
     header = host_header(loc["host"], loc["scheme"], loc["port"])
     _, sha256 = request_bytes(loc["method"], loc["path"], header)
     ref = data.get("replay_entry")
@@ -1842,6 +1903,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         # The first call of the replay was refused or halted before it had a chain entry; nothing to judge, and the verdict moves nothing.
         return None
     done: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    # Whether a replay it cites is of the work the finding named before a later source took its found_by.
+    stood_before = False
     unfinished = []
     for n in refs:
         call = by_seq.get(n) if type(n) is int and 0 <= n < seq else None
@@ -1860,9 +1923,15 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         cdata, body = replays[n]
         named, call_body = cdata.get("replay_of"), body["call"]
         inputs = call_body.get("inputs") or {}
-        if (not isinstance(named, dict) or named.get("request_sha256") != sha256 or (named.get("tool"), named.get("profile")) != (by["tool"], by["profile"])
+        work = (named.get("tool"), named.get("profile")) if isinstance(named, dict) else None
+        before = moved is not None and work == moved[0] and n < moved[1]
+        if (not isinstance(named, dict) or named.get("request_sha256") != sha256 or (work != (by["tool"], by["profile"]) and not before)
                 or call_body.get("replay_of") != named or (inputs.get("scheme"), inputs.get("port")) != (loc["scheme"], loc["port"])):
             raise FindingError(f"{where} cites replay entry {n}, a replay of another request")
+        stood_before = stood_before or before
+        if want_call is not None and not before and (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) != want_call:
+            raise FindingError(f"{where} cites replay entry {n}, a {cdata.get('tool')}/{cdata.get('profile')} call, not "
+                               f"the {want_call[1]}/{want_call[2]} replay a {by['tool']}/{by['profile']} finding is verified by")
         done.append((n, cdata, body))
     if unfinished:
         # The calls that finished give no credit without the one that did not, so the verdict moves nothing.
@@ -1884,14 +1953,22 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if earlier and refs[0] <= max(earlier):
         # A scan that reported the finding after the replay began: the verdict is stale, not forged, and moves nothing.
         return None
+    if stood_before:
+        # Judged for the work the finding named before a later source with a row took its place: stale as well.
+        return None
+    # A control send, which a row that reads the body adds, wrote the finding's request with the attacked parameter empty.
+    control_path = web.control_for(f)
+    control_sha256 = None if control_path is None else request_bytes(loc["method"], control_path, header)[1]
     replies: list[list[Any]] = []
     held: list[dict[str, Any]] = []
     for (n, cdata, body), digest in zip(done, evidence, strict=True):
         responses = body.get("responses")
-        if not isinstance(responses, list) or any(isinstance(r, dict) and r.get("request_sha256") not in (None, sha256) for r in responses):
+        if not isinstance(responses, list) or any(
+                isinstance(r, dict) and r.get("request_sha256") not in (None, control_sha256 if r.get("control") is True else sha256) for r in responses):
             raise FindingError(f"{where} cites replay entry {n}, whose record holds no replies to this finding's request")
-        sends = (body["call"].get("inputs") or {}).get("sends", web.SENDS)
-        if several and (type(sends) is not int or sends != len(responses)):
+        inputs = body["call"].get("inputs") or {}
+        sends, controls = inputs.get("sends", web.SENDS), inputs.get("controls", 0)
+        if several and (type(sends) is not int or type(controls) is not int or sends + controls != len(responses)):
             raise FindingError(f"{where} cites replay entry {n}, whose call asked for {sends!r} sends and whose record holds {len(responses)} "
                                f"repl{'y' if len(responses) == 1 else 'ies'}")
         replies.append(responses)
@@ -1900,20 +1977,24 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if [got.result, got.criteria, got.met, got.reason] != [data.get(k) for k in ("result", "criteria", "met", "reason")]:
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
-    return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None)
+    return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None, f["found_by"])
 
 
 def blocks(request: dict[str, Any], criteria: list[dict[str, Any]], run_id: Any, ref: int, evidence: Any, result: str, reason: str,
-           time: str, seq: int, replays: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+           time: str, seq: int, replays: list[dict[str, Any]] | None = None, found_by: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The reproduce and verification blocks a verdict at entry `seq`, judged on replay entry `ref`, fills in a finding.
 
     `replays` lists the replay entries the verdict rests on, in chain order,
     the last of them `ref`. With none, the block holds the one replay call
     `knight verify` makes today, at `ref`, carrying all the sends a verdict needs.
+    `found_by` names the work the finding came from, which chooses the replay
+    call's profile: replay.active for ZAP's active scan, replay.request else.
     """
     if replays is None:
         replays = [{"chain_seq": ref, "run_id": run_id, "evidence_sha256": evidence, "sends": web.SENDS}]
-    reproduce = {"lane": REPLAY_CALL[0], "tool": REPLAY_CALL[1], "profile": REPLAY_CALL[2], "request": request, "criteria": criteria,
+    by = found_by or {}
+    call = web_replay_call(by.get("tool"), by.get("profile"))
+    reproduce = {"lane": call[0], "tool": call[1], "profile": call[2], "request": request, "criteria": criteria,
                  "run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence, "replays": replays}
     verification = {"result": result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": reason}
     return reproduce, verification
@@ -1994,7 +2075,7 @@ def _web_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> st
 
 def _web_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
                        held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
-    return row.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"], data["reason"], time, seq, held)
+    return row.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"], data["reason"], time, seq, held, f["found_by"])
 
 
 WEB_VERIFY = Verifying(lane="web", calls=web.SENDS, which=_web_which, gave="replies", inputs=_web_inputs, judge=_web_judge,
@@ -2048,7 +2129,7 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
         raise FindingError(f"finding {finding_id} is {f['status']}, and only a candidate is replayed")
     by, loc = f["found_by"], f["location"]
     if (by["tool"], by["profile"]) not in REPLAY_SOURCES:
-        raise FindingError(f"finding {finding_id} was found by {by['tool']}/{by['profile']}; only a finding from ZAP's baseline is replayed")
+        raise FindingError(f"finding {finding_id} was found by {by['tool']}/{by['profile']}; only a finding from ZAP's baseline or active scan is replayed")
     if loc["method"] not in REPLAY_METHODS:
         raise FindingError(f"finding {finding_id} was seen with method {loc['method']}; only GET and HEAD are replayed")
     if (loc["scheme"], loc["port"]) != (scheme, port):
@@ -2072,12 +2153,20 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     if any(isinstance(v, str) and loot.HANDLE_TEXT.search(v) for v in (loc["path"], loc["param"])):
         raise FindingError(f"finding {finding_id} holds a secret in its path or parameter, and Knight will not resend a secret")
     header = host_header(host, scheme, port)
+    try:
+        control = web.control_for(f)
+    except VerifyError:
+        # A table that does not load names no control; a call that asks for one is then refused (run.replay_request),
+        # and any other call fails at its parser, as it did before.
+        control = None
     return {
         "method": loc["method"],
         "path": loc["path"],
         "host_header": header,
         "url": f"{scheme}://{header}{loc['path']}",
         "source": {"tool": by["tool"], "profile": by["profile"]},
+        # The path of the control send a row that reads the body needs (web.control_path), or None.
+        "control_path": control,
     }
 
 
@@ -2146,7 +2235,7 @@ def _ai_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
 
 
 def _ai_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
-                     by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+                     by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """An ai verdict is judged by verify/ai.py over ten fresh sessions, and the chain holds none yet, so a verdict entry
     naming an ai finding is refused by name and moves nothing."""
     raise _ai_unread("verdict", f)
@@ -2380,7 +2469,7 @@ def _mcp_before(reader: records.Reader, f: dict[str, Any], where: str, seqs: lis
 
 
 def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
-                      by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+                      by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The reproduce and verification blocks an mcp verdict entry gives once it holds; FindingError says why it does not.
 
     The verdict names one second inventory call in `replay_entry` and in `replay_entries`, and the finding's source
@@ -2890,7 +2979,7 @@ def _scout_before(reader: records.Reader, f: dict[str, Any], where: str, seqs: l
 
 
 def _scout_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
-                        by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+                        by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The reproduce and verification blocks a scout verdict entry gives once it holds; FindingError says why it does not.
 
     The verdict names one second probe call in `replay_entry` and in `replay_entries`, and the finding's source entries
@@ -3020,6 +3109,7 @@ LANES: dict[str, Lane] = {
         fold=_web_fold,
         problems=_web_problems,
         replay_call=REPLAY_CALL,
+        replay_calls=(REPLAY_CALL, REPLAY_ACTIVE_CALL),
         judged_again=_judged_again,
         blocks=blocks,
         reported_after=reported_after,
@@ -3041,6 +3131,7 @@ LANES: dict[str, Lane] = {
         problems=_ai_problems,
         # The fresh sessions are calls of the tool and profile that found the finding, in the ai lane.
         replay_call=("ai", *AI_SOURCE),
+        replay_calls=(("ai", *AI_SOURCE),),
         judged_again=_ai_judged_again,
         blocks=_ai_blocks,
         reported_after=_ai_reported_after,
@@ -3063,6 +3154,7 @@ LANES: dict[str, Lane] = {
         fold=_mcp_fold,
         problems=_mcp_problems,
         replay_call=("mcp", *MCP_SOURCE),
+        replay_calls=(("mcp", *MCP_SOURCE),),
         judged_again=_mcp_judged_again,
         blocks=_mcp_blocks,
         reported_after=_mcp_reported_after,
@@ -3086,6 +3178,7 @@ LANES: dict[str, Lane] = {
         problems=_scout_problems,
         # The second probe is a call of the tool and profile that found the finding, in the scout lane.
         replay_call=("scout", *SCOUT_SOURCE),
+        replay_calls=(("scout", *SCOUT_SOURCE),),
         judged_again=_scout_judged_again,
         blocks=_scout_blocks,
         reported_after=_scout_reported_after,

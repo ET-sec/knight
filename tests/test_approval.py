@@ -260,9 +260,10 @@ def lab(tmp_path, keys):
 def check_profile(monkeypatch):
     """A profile file for metasploit's check profile, which the repository does not ship: nmap's, so this exploit class
     call dry-runs and hashes the way knight approve --call and knight gate check need. knight run refuses a tool on the
-    catalog's grandfather list, metasploit among them, so the list is emptied too."""
+    catalog's grandfather list, metasploit among them, so the list is emptied too. It takes the exploit class the
+    catalog gives the check profile, since binding.members refuses a profile whose class is not the catalog's."""
     nmap = ROOT / "profiles" / "scout" / "nmap.yaml"
-    data = profile.load("scout", "nmap").data
+    data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
     real = profile.read
 
     def read(lane, tool, root=None, catalog_profile=None):
@@ -345,13 +346,17 @@ def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, caps
     assert not out.exists()
 
 
-def test_approve_call_refuses_a_profile_with_no_file(lab, keys, tmp_path, capsys):
-    # ZAP's active profile is exploit class in the catalog and has no profile file, so the dry run has nothing to hash.
+def test_approve_call_refuses_a_profile_with_no_file(lab, keys, tmp_path, capsys, monkeypatch):
+    # ZAP's active profile is exploit class in the catalog. Its file is read here from a folder that holds none, as
+    # before that file was written, so the dry run has nothing to hash.
+    real = profile.read
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: real(lane, tool, tmp_path if catalog_profile == "active" else root, catalog_profile))
     active = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test"}
     call, out = tmp_path / "call.json", tmp_path / "approval.json"
     call.write_text(json.dumps(active))
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
-    assert "the call does not run" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "the call does not run" in err and "no usable profile for web/zap/active" in err, err
     assert not out.exists()
 
 
@@ -473,3 +478,28 @@ def test_cli_unreadable_call_is_refused(lab, keys, tmp_path, capsys):
     call.write_text("[1, 2]")
     assert check(lab, keys, call) == 2
     assert "not a JSON object" in capsys.readouterr().err
+
+
+# knight approve --call printed the tool, target and run of an active call, and not the seeds the signature
+# covers, so an operator signed seeds unseen. It now names each one, as the call holds them, after what it signed. The
+# signed document is unchanged. Failed before the print.
+ACTIVE_CALL = dict(ZAP_CALL, profile="active", inputs={"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3,
+                                                        "scan_minutes": 2, "policy": "lab-1",
+                                                        "seeds": ["/rest/products/search?q=apple", "/b?x=1"]})
+
+
+def test_approve_call_names_the_seeds_it_signs(lab, keys, tmp_path, capsys):
+    call, out = tmp_path / "active.json", tmp_path / "approval.json"
+    body = file_call(lab, keys, ACTIVE_CALL)
+    call.write_text(json.dumps(body))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("approved zap on juice-shop.lab.test for run r1 until ")
+    assert lines[1:] == ["  seed /b?x=1", "  seed /rest/products/search?q=apple"]
+    signed = json.loads(out.read_text())
+    assert signed["args_sha256"] == body["args_sha256"]
+    # A call that names no seed prints the one line it always did.
+    call.write_text(json.dumps(file_call(lab, keys, dict(ACTIVE_CALL, inputs={k: v for k, v in ACTIVE_CALL["inputs"].items() if k != "seeds"}))))
+    out.unlink()
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1

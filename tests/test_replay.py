@@ -608,3 +608,85 @@ def test_a_target_reply_that_merely_carries_the_egress_header_is_kept_as_the_rep
     (line,) = [json.loads(x) for x in proc.stdout.decode().splitlines()]
     assert line["status"] == 200 and line.get("error") is None, line
     assert base64.b64decode(line["body_b64"]) == b"ok", line
+
+
+# --- The control send of a row verified on a body marker ---------------------------------------
+# A replay of ZAP rule 40018 rested on one word in the reply. The call that asks for it (controls 1) now ends with one
+# control send, the same request with the attacked parameter left empty, whose reply must lack the marker. These tests
+# failed before the fix.
+
+SQL_ERROR = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 12\r\n\r\nSQLITE_ERROR"
+EMPTY = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]"
+
+
+def test_a_control_send_goes_to_the_control_path_after_the_payload_sends(target, monkeypatch, capsys):
+    r = replay_module()
+    t = target({"/s?q=%27": SQL_ERROR, "/s?q=": EMPTY})
+    slept: list[tuple[float, int]] = []
+    monkeypatch.setattr(r, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: slept.append((s, len(t.requests)))))
+    argv = args(t.port, "/s?q=%27", sends=1, ordinal=1) + ["--controls", "1", "--control-path", "/s?q="]
+    argv[argv.index("--gap") + 1] = "1"
+    assert r.main(argv) == 0
+    host = f"juice-shop.lab.test:{t.port}"
+    assert t.requests == [findings.request_bytes("GET", "/s?q=%27", host)[0], findings.request_bytes("GET", "/s?q=", host)[0]]
+    # The control waits the gap after the payload send, as a second send of the call would.
+    assert slept == [(1.0, 1)]
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [(x["send"], x.get("control")) for x in lines] == [(1, None), (2, True)]
+    assert lines[1]["request_sha256"] == findings.request_bytes("GET", "/s?q=", host)[1] and lines[1]["status"] == 200
+    assert base64.b64decode(lines[1]["body_b64"]) == b"[]"
+    # Three sends and the control: four lines, the control last.
+    proc = run(args(t.port, "/s?q=%27") + ["--controls", "1", "--control-path", "/s?q="])
+    assert proc.returncode == 0, proc.stderr
+    assert [(x["send"], x.get("control")) for x in map(json.loads, proc.stdout.decode().splitlines())] == [(1, None), (2, None), (3, None), (4, True)]
+    # No control is sent unless asked, and a control path out of origin form, or a count out of range, stops the run first.
+    seen = len(t.requests)
+    for bad in (["--controls", "1"], ["--controls", "2", "--control-path", "/s?q="], ["--controls", "1", "--control-path", "//other/s"],
+                ["--controls", "1", "--control-path", "/s#q"], ["--control-path", "/s?q="]):
+        proc = run(args(t.port, "/s?q=%27") + bad)
+        assert proc.returncode == 2 and proc.stdout == b"" and b"--control" in proc.stderr, bad
+    assert len(t.requests) == seen
+
+
+def test_the_replay_profile_adds_the_control_arguments_only_when_a_call_asks_for_one():
+    prof = profile.load("web", "replay", catalog_profile="request")
+    slots = {"target": "juice-shop.lab.test", "replay.host_header": "juice-shop.lab.test:3000", "replay.method": "GET",
+             "replay.path": "/s?q=%27", "replay.control_path": "/s?q="}
+    base = {"finding": FINDING, "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1}
+    plain = prof.argv(base, slots)
+    # A call that asks for no control has the command line, and so the argument hash, it had before.
+    assert "--controls" not in plain and "--control-path" not in plain
+    assert prof.argv({**base, "controls": 0}, slots) == plain
+    asked = prof.argv({**base, "controls": 1}, slots)
+    assert asked == [*plain, "--controls", "1", "--control-path", "/s?q="]
+    # The argument hash an approval signs binds the control send.
+    assert profile.args_sha256(asked) != profile.args_sha256(plain)
+    assert prof.data["inputs"]["controls"] == {"type": "int", "min": 0, "max": 1, "default": 0}
+    with pytest.raises(profile.ProfileError, match="controls 2 is not a whole number from 0 to 1"):
+        prof.argv({**base, "controls": 2}, slots)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda d: d["argv_when_set"].update(other=["--x"]), "argv_when_set other must name an int input"),
+    (lambda d: d["inputs"]["controls"].update(default=1), "argv_when_set controls must name an int input with min 0 and default 0"),
+    (lambda d: d["argv_when_set"].update(controls=["--controls", "{inputs.nosuch}"]), "unknown slot"),
+    (lambda d: d["argv_when_set"].update(controls=["--controls", "x{inputs.controls}"]), "must be a whole argument"),
+    (lambda d: d["argv_when_set"].update(controls="--controls"), "argv_when_set controls must be a list"),
+    (lambda d: d.update(forbidden_flags=["controls"]), "forbidden flag"),
+    (lambda d: d["argv_when_set"]["controls"].append(7), "is not a string"),
+])
+def test_argv_when_set_is_checked_as_the_templates_are(change, message):
+    data = yaml.safe_load((ROOT / "profiles" / "web" / "replay.request.yaml").read_text())
+    profile.validate(copy.deepcopy(data), "web", "replay")
+    change(data)
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(data, "web", "replay")
+
+
+def test_a_control_send_is_held_to_the_control_request_hash():
+    sends = [{"send": 1, "request_sha256": "aa"}, {"send": 2, "request_sha256": "cc", "control": True}]
+    assert loop.replayed_otherwise(sends, "aa", "cc") == []
+    # A control send that wrote the payload request, or any control send on a call that asked for none, is named.
+    assert loop.replayed_otherwise(sends, "aa", "aa") == [2]
+    assert loop.replayed_otherwise(sends, "aa") == [2]
+    assert loop.replayed_otherwise([{"send": 1, "request_sha256": "cc"}, sends[1]], "aa", "cc") == [1]

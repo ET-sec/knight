@@ -134,9 +134,10 @@ HEAD = {"seq": 7, "hash": "a" * 64}
 HOST = "juice-shop.lab.test"
 
 
-def _finding(fid: str, status: str, rule: int = 10038, host: str = HOST, port: int = 3000) -> dict:
+def _finding(fid: str, status: str, rule: int = 10038, host: str = HOST, port: int = 3000, profile: str = "baseline") -> dict:
     """The fields of a knight.finding/2 document the scorer reads, as findings.candidate writes them."""
-    return {"id": fid, "status": status, "target": host, "location": {"host": host, "port": port}, "standards": {"zap_plugin_id": rule}}
+    return {"id": fid, "status": status, "target": host, "location": {"host": host, "port": port}, "standards": {"zap_plugin_id": rule},
+            "found_by": {"lane": "web", "tool": "zap", "profile": profile}}
 
 
 def _service(port: int, state: str = "open", host: str = HOST, protocol: str = "tcp") -> dict:
@@ -260,6 +261,26 @@ def test_score_coverage_is_found_over_expected_for_services_and_rules_and_is_who
     with pytest.raises(metrics.MetricsError, match="whole numbers and text only"):
         metrics.render({**doc, "rate": None})
     assert b'"highest_priority": null' in metrics.render(doc)
+
+
+def test_score_judges_only_zap_baseline_findings_against_the_key():
+    # The key lists ZAP baseline rules alone, so a finding
+    # ZAP's active scan reported (rule 40018, SQL injection) was a false positive, and an active finding of a baseline
+    # rule counted as that rule's coverage. Such findings are counted by status and judged against no key row.
+    key = metrics.load_key(_key_path())
+    found = [_finding("F-1", "verified"), _finding("F-2", "candidate", 10098)]
+    before = metrics.score(found, [_service(3000)], key, HEAD)
+    active = [_finding("F-sqli", "candidate", 40018, profile="active"), _finding("F-csp", "verified", 10109, profile="active")]
+    after = metrics.score(found + active, [_service(3000)], key, HEAD)
+    assert after["false_positives"]["findings"] == before["false_positives"]["findings"] == {"count": 0, "ids": []}
+    assert after["coverage"]["zap_rules"] == before["coverage"]["zap_rules"] == {"found": 2, "expected": 3}
+    assert after["findings"] == {"verified": 2, "dropped": 0, "candidate": 2}
+    # The same rule from the baseline still counts and is still judged.
+    assert metrics.score(found + [_finding("F-3", "candidate", 10109)], [], key, HEAD)["coverage"]["zap_rules"]["found"] == 3
+    # Nor is an active finding at an origin the key does not list.
+    elsewhere = _finding("F-5", "candidate", 40018, port=8080, profile="active")
+    assert metrics.score([elsewhere], [], key, HEAD)["false_positives"]["findings"] == {"count": 0, "ids": []}
+    assert metrics.score([_finding("F-4", "candidate", 40018)], [], key, HEAD)["false_positives"]["findings"]["ids"] == ["F-4"]
 
 
 def _installed(home: Path) -> dict:
@@ -548,13 +569,13 @@ def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdi
     assert after["joust"]["by_fidelity"]["behavior"]["invisible"] == before["joust"]["by_fidelity"]["behavior"]["invisible"] + 1
 
 
-@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3"])
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5"])
 def test_compute_reads_a_drop_a_later_scan_reported_again_as_the_renderer_it_is_given_does(home, renderer):  # noqa: F811 - a fixture
     from test_findings import ENGAGEMENT, csp_at_root, replay, scan, verdict
 
     # report.sign reads findings with the reopen off under a renderer of report.DROPS_FINAL, so a drop a later scan
-    # reported again stays dropped in a knight.report/1 or /2 signature and is a candidate once more in a /3 one. The
-    # metrics at that head count as the signature of the renderer they are given counts, knight.report/3 by default.
+    # reported again stays dropped in a knight.report/1 or /2 signature and is a candidate once more in a /3 or /4 one. The
+    # metrics at that head count as the signature of the renderer they are given counts, knight.report/4 by default.
     scan()
     f = csp_at_root()
     verdict("finding_dropped", f, replay(f, "10038-negative.jsonl"))
