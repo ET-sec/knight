@@ -2250,8 +2250,16 @@ SHARD_STEP_ID = "pytest"
 # Actions minutes trim); the policy job's gate step passes a pull request only when every shard was skipped
 # (scripts/facts.py gate_step), so a shard that ran and failed there still fails it.
 SHARD_IF = "github.event_name != 'pull_request'"
-SHARD_JOB = {"runs-on": "ubuntu-latest", "timeout-minutes": 30,
+SHARD_JOB = {"runs-on": "ubuntu-latest",
              "outputs": {"collected": f"${{{{ steps.{SHARD_STEP_ID}.outputs.collected }}}}"}, "if": SHARD_IF}
+# The shapes the shards may take: how many shards the policy job needs, and the timeout-minutes every one of them has.
+# Three of 30 is the shape ci.yml held until the unit suite outgrew it (CI run 46540025582, 2026-11-30: unit-3 ran for
+# 46 minutes 36 seconds, and one runner took up to 1.72 times as long as another over the same modules). Four of 45
+# gives every shard about 15 minutes of room on the slowest module times seen. Both are accepted while ci.yml moves from
+# one to the other, since the workflow guard judges a pull request with main's copy of this rule; a later change
+# narrows it to the new shape alone (docs/maintenance.md, "The workflow guard"). Every other count, every other limit
+# and a limit that differs between shards is refused.
+SHARD_SHAPES = {3: 30, 4: 45}
 SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1"}
 # The setup steps of the policy job and of every shard, held whole: name, run, with and env. Only the ref after the
 # `@` of an action is taken from the policy job, so a Dependabot bump that moves one pin in every job alike passes.
@@ -2323,9 +2331,10 @@ def is_test_module(name: str) -> bool:
 def shard_job(policy: dict, number: int, count: int, modules: list[str],
               setup: tuple[dict, ...] | None = None) -> dict | str:
     """The one job unit test shard `number` of `count` may be: the `setup` steps, by default this repository's
-    shard_setup, each action at the ref the policy job pins, then one pytest step over `modules`. Only the module list
-    differs from shard to shard. The policy job's own setup steps must equal `setup` too; a string names one it lacks,
-    has twice, or has changed."""
+    shard_setup, each action at the ref the policy job pins, then one pytest step over `modules`, with the
+    timeout-minutes SHARD_SHAPES gives `count` (None for a count it does not hold). Only the module list differs from
+    shard to shard. The policy job's own setup steps must equal `setup` too; a string names one it lacks, has twice, or
+    has changed."""
     steps = []
     for template in shard_setup() if setup is None else setup:
         key, value = _setup_key(template)
@@ -2343,7 +2352,26 @@ def shard_job(policy: dict, number: int, count: int, modules: list[str],
     run = " ".join([*SHARD_RUN, *modules])
     steps.append({"name": f"Python unit tests, shard {number} of {count}", "id": SHARD_STEP_ID, "env": dict(SHARD_ENV),
                   "run": run})
-    return {**SHARD_JOB, "outputs": dict(SHARD_JOB["outputs"]), "steps": steps}
+    return {**SHARD_JOB, "timeout-minutes": SHARD_SHAPES.get(count), "outputs": dict(SHARD_JOB["outputs"]),
+            "steps": steps}
+
+
+def shard_shape(shards: list[str], jobs: dict) -> tuple[int | None, str | None]:
+    """The timeout-minutes every one of `shards`, the jobs the policy job needs, must have, with the finding on their
+    count or their names, if any. Needs scripts/facts.py gate_errors refuses (a name that is no shard's, a need given
+    twice, a need that is no job in `jobs`) give no limit and no finding here, so each mistake is reported once."""
+    if len(set(shards)) != len(shards) or not all(facts.SHARD_NAME.fullmatch(shard) and isinstance(jobs.get(shard), dict)
+                                                  for shard in shards):
+        return None, None
+    limit = SHARD_SHAPES.get(len(shards))
+    if limit is None:
+        shapes = " or ".join(f"{count} shards of {minutes} minutes each" for count, minutes in SHARD_SHAPES.items())
+        return None, (f"{CI}: the {facts.GATE} job needs {len(shards)} unit test shards; there are {shapes}"
+                      " (scripts/check_repo.py SHARD_SHAPES)")
+    if shards != [f"unit-{n}" for n in range(1, len(shards) + 1)]:
+        return limit, (f"{CI}: the {facts.GATE} job needs {', '.join(shards)}; {len(shards)} shards are named unit-1 to"
+                       f" unit-{len(shards)} in that order, each pytest step naming its place")
+    return limit, None
 
 
 def _first_difference(job: dict, want: dict) -> str:
@@ -2363,8 +2391,9 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
 
     Each shard names its modules one by one, so a new module no shard names would never run in CI and its tests
     would pass review unrun (the pytest shards, 2026-11-04). Each shard job must equal `shard_job` for its module
-    list, so no key, step or environment can let it pass with its tests unrun. The policy job's gate over the
-    shards is held by scripts/facts.py `gate_errors`, reported here too.
+    list, so no key, step or environment can let it pass with its tests unrun. The shards take one of SHARD_SHAPES,
+    named unit-1 onward in order, so every shard has the limit of their count (`shard_shape`). The policy job's gate
+    over the shards is held by scripts/facts.py `gate_errors`, reported here too.
     """
     source = tree or facts.Tree(ROOT)
     if CI not in source.names():
@@ -2385,6 +2414,9 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
     except facts.FactError as exc:
         errors.append(str(exc))
         return
+    limit, finding = shard_shape(shards, ci.get("jobs") or {})
+    if finding:
+        errors.append(finding)
     seen: dict[str, list[str]] = {}
     for shard in shards:
         job = (ci.get("jobs") or {}).get(shard)
@@ -2404,6 +2436,10 @@ def check_shards(errors: list[str], tree: facts.Tree | None = None) -> None:
         if isinstance(want, str):
             errors.append(want)
             return
+        if limit is None:  # no shape gives these needs a limit; the finding on them stands for it
+            want.pop("timeout-minutes")
+            if "timeout-minutes" in job:
+                want["timeout-minutes"] = job["timeout-minutes"]
         # Job keys reach every step: a job that may fail reports success to the job that needs it, a matrix changes
         # how it runs and an if other than SHARD_IF whether it runs, env and defaults change what the pytest step runs,
         # a container or services change where, and a name of its own could be a second check called policy.

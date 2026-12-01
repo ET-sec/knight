@@ -25,6 +25,10 @@ SHARDS = ("unit-1", "unit-2", "unit-3")
 # The one way a shard runs pytest: work stealing evens out the workers, and the 30 slowest tests' times are printed for
 # balancing the shards. No other option is accepted, so a shard cannot add -k, -m, --deselect and the like.
 RUN = "python -m pytest -q -n auto --dist worksteal --durations=30"
+# The shapes the shards may take: how many there are, and the timeout-minutes each of them has. Three of 30 is what
+# ci.yml held until the unit suite outgrew it; four of 45 gives every shard about 15 minutes of room on the slowest
+# module times seen. Both are accepted while ci.yml moves from one to the other (docs/maintenance.md, the workflow guard).
+SHAPES = {3: 30, 4: 45}
 
 
 def _module(root):
@@ -432,13 +436,168 @@ def test_a_fourth_shard_is_named_one_of_four(shards, rename):
         needs = [*SHARDS, "unit-4"]
         jobs["policy"]["needs"] = needs
         jobs["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
+        for shard in needs:  # four shards have the four shard limit
+            doc["jobs"][shard]["timeout-minutes"] = SHAPES[4]
         if rename:
             for n, shard in enumerate(SHARDS, 1):
                 _shard_step(doc["jobs"][shard])["name"] = f"Python unit tests, shard {n} of 4"
 
-    assert shards(four) == [] if rename else [
+    assert shards(four) == ([] if rename else [
         f"{CI}: shard {s} differs from the shard template at step 7; only its module list may change"
-        " (scripts/check_repo.py shard_job)" for s in SHARDS]
+        " (scripts/check_repo.py shard_job)" for s in SHARDS])
+
+
+DROPPED = object()
+
+
+def _reshape(doc, count, minutes, names=None):
+    """Spread the real modules over `count` shards copied from unit-1, named `names` (by default unit-1 to unit-count)
+    and each with `minutes` as its timeout-minutes (DROPPED leaves the key out), with the policy job needing them."""
+    jobs = doc["jobs"]
+    modules = [f for shard in SHARDS for f in _files(doc, shard)]
+    names = names or [f"unit-{n}" for n in range(1, count + 1)]
+    made = {}
+    for n, name in enumerate(names):
+        job = copy.deepcopy(jobs["unit-1"])
+        if minutes is DROPPED:
+            job.pop("timeout-minutes")
+        else:
+            job["timeout-minutes"] = minutes
+        step = _shard_step(job)
+        step["name"] = f"Python unit tests, shard {name.split('-')[1]} of {count}"
+        step["run"] = " ".join([RUN, *modules[n::len(names)]])
+        made[name] = job
+    rest = {k: v for k, v in jobs.items() if k not in SHARDS}
+    doc["jobs"] = {**made, **rest}
+    rest["policy"]["needs"] = list(names)
+    rest["policy"]["steps"][0] = check_repo_facts().gate_step(list(names))
+
+
+def _differs_at_limit(*names):
+    return [f"{CI}: shard {name} differs from the shard template at timeout-minutes; only its module list may change"
+            " (scripts/check_repo.py shard_job)" for name in names]
+
+
+def test_the_shapes_are_three_shards_of_30_minutes_and_four_of_45():
+    assert _module(REPO).SHARD_SHAPES == SHAPES
+
+
+def test_the_real_shards_take_one_of_the_shapes():
+    doc = yaml.safe_load((REPO / CI).read_text())
+    needs = doc["jobs"]["policy"]["needs"]
+    assert needs == [f"unit-{n}" for n in range(1, len(needs) + 1)]
+    assert {doc["jobs"][shard]["timeout-minutes"] for shard in needs} == {SHAPES[len(needs)]}
+
+
+@pytest.mark.parametrize("count, minutes", SHAPES.items())
+def test_each_shape_passes(shards, count, minutes):
+    assert shards(lambda doc: _reshape(doc, count, minutes)) == []
+
+
+@pytest.mark.parametrize("count, minutes", [
+    (3, 29), (3, 31), (3, 40), (3, 45), (3, 60), (3, "30"), (3, None), (3, DROPPED),
+    (4, 30), (4, 40), (4, 44), (4, 46), (4, 60), (4, "45"), (4, None), (4, DROPPED),
+])
+def test_a_limit_off_the_shape_is_reported_on_every_shard(shards, count, minutes):
+    # Three shards have 30 minutes and four have 45, so neither limit passes with the other count.
+    errors = shards(lambda doc: _reshape(doc, count, minutes))
+    assert errors == _differs_at_limit(*(f"unit-{n}" for n in range(1, count + 1)))
+
+
+@pytest.mark.parametrize("count, odd", [(3, 1), (3, 3), (4, 1), (4, 4)])
+@pytest.mark.parametrize("other", [30, 45, 40, 60])
+def test_a_limit_that_differs_between_shards_is_reported(shards, count, odd, other):
+    if other == SHAPES[count]:
+        pytest.skip("the shape's own limit")
+
+    def mixed(doc):
+        _reshape(doc, count, SHAPES[count])
+        doc["jobs"][f"unit-{odd}"]["timeout-minutes"] = other
+
+    assert shards(mixed) == _differs_at_limit(f"unit-{odd}")
+
+
+def _count_error(count):
+    return (f"{CI}: the policy job needs {count} unit test shards; there are 3 shards of 30 minutes each or 4 shards of"
+            " 45 minutes each (scripts/check_repo.py SHARD_SHAPES)")
+
+
+@pytest.mark.parametrize("count", [1, 2, 5, 6])
+@pytest.mark.parametrize("minutes", [30, 45, 40, None, DROPPED])
+def test_any_other_number_of_shards_is_reported(shards, count, minutes):
+    # The count's one finding stands for the limit, which no shape gives that count.
+    errors = shards(lambda doc: _reshape(doc, count, minutes))
+    assert errors == [_count_error(count)]
+
+
+def test_another_number_of_shards_still_has_each_shard_held_to_the_template(shards):
+    def soften(doc):
+        _reshape(doc, 2, SHAPES[3])
+        _shard_step(doc["jobs"]["unit-1"])["env"]["KNIGHT_SHARD_COUNT"] = "0"
+
+    assert shards(soften) == [_count_error(2), f"{CI}: shard unit-1 differs from the shard template at step 7; only its"
+                              " module list may change (scripts/check_repo.py shard_job)"]
+
+
+def test_another_number_of_shards_out_of_order_is_reported_once(shards):
+    assert shards(lambda doc: _reshape(doc, 2, SHAPES[3], ["unit-1", "unit-3"])) == [_count_error(2)]
+
+
+def test_a_need_given_twice_is_left_to_the_gate_errors(shards):
+    # Four needs, but three shards: no count, limit or order finding is added to gate_errors' own.
+    def twice(doc):
+        needs = [*SHARDS, SHARDS[-1]]
+        doc["jobs"]["policy"]["needs"] = needs
+        doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
+
+    errors = shards(twice)
+    assert f"ci.yml: the policy job needs {SHARDS[-1]} more than once" in errors
+    assert not [e for e in errors if "timeout-minutes" in e or "unit test shards;" in e or "in that order" in e], errors
+
+
+def test_a_need_that_is_no_job_is_left_to_the_gate_errors(shards):
+    # Four needs on three shards of 30 minutes: the one finding is the missing job, not the four shard limit.
+    def missing(doc):
+        needs = [*SHARDS, "unit-4"]
+        doc["jobs"]["policy"]["needs"] = needs
+        doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
+        for n, shard in enumerate(SHARDS, 1):
+            _shard_step(doc["jobs"][shard])["name"] = f"Python unit tests, shard {n} of 4"
+
+    assert shards(missing) == ["ci.yml: the policy job needs unit-4, which is not a job in ci.yml"]
+
+
+@pytest.mark.parametrize("names", [
+    ["unit-1", "unit-2", "unit-4"],
+    ["unit-2", "unit-1", "unit-3"],
+    ["unit-1", "unit-2", "unit-3", "unit-5"],
+    ["unit-2", "unit-3", "unit-4", "unit-5"],
+])
+def test_shards_not_named_unit_1_onward_in_order_are_reported(shards, names):
+    # Each pytest step names its place among the shards, so a shard of three is never unit-4.
+    errors = shards(lambda doc: _reshape(doc, len(names), SHAPES[len(names)], names))
+    assert errors == [f"{CI}: the policy job needs {', '.join(names)}; {len(names)} shards are named unit-1 to"
+                      f" unit-{len(names)} in that order, each pytest step naming its place"]
+
+
+@pytest.mark.parametrize("key, value", [("env", {"PYTEST_ADDOPTS": "--collect-only"}), ("continue-on-error", True)])
+def test_a_fourth_shard_off_the_template_is_reported(shards, key, value):
+    def soften(doc):
+        _reshape(doc, 4, SHAPES[4])
+        doc["jobs"]["unit-4"][key] = value
+
+    assert shards(soften) == [f"{CI}: shard unit-4 sets {key}; a shard job has only runs-on, timeout-minutes, outputs,"
+                              " steps and the one if that skips it on a pull request, so nothing around its steps changes"
+                              " what they run"]
+
+
+def test_a_fourth_shard_whose_pytest_step_differs_is_reported(shards):
+    def soften(doc):
+        _reshape(doc, 4, SHAPES[4])
+        _shard_step(doc["jobs"]["unit-4"])["env"]["KNIGHT_SHARD_COUNT"] = "0"
+
+    assert shards(soften) == [f"{CI}: shard unit-4 differs from the shard template at step 7; only its module list may"
+                              " change (scripts/check_repo.py shard_job)"]
 
 
 OPA_CHECK = "Check the OPA binary against the SHA-256 src/knight/opa.py pins"
@@ -519,7 +678,7 @@ def test_a_key_given_twice_in_ci_yml_is_reported(shards):
     # PyYAML keeps the last value of a key given twice, so this check could read another job than the one that runs.
     path = shards.root / CI
     text = path.read_text()
-    limit = f"    timeout-minutes: {_module(REPO).SHARD_JOB['timeout-minutes']}\n"
+    limit = f"    timeout-minutes: {_module(REPO).SHARD_SHAPES[3]}\n"
     path.write_text(text.replace(limit, limit + "    timeout-minutes: 1\n", 1))
     line = text[:text.index(limit)].count("\n") + 2
     assert shards() == [f"{CI}: line {line}: the key timeout-minutes is given twice in one mapping; GitHub and these"
