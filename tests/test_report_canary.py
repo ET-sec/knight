@@ -41,7 +41,7 @@ def made(home, tmp_path, keys, monkeypatch):
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
-           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "sqlmap", "ffuf")
+           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "sqlmap", "ffuf", "scout_version")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -141,19 +141,29 @@ def test_the_full_tier_never_reads_hidden(made):
 # redirect_location and the four _truncated flags). The mcp-fuzz canary record adds the mcp-fuzz tool name, its
 # definitions, authorization and protocol profiles, the run id m3, and the record field names it keeps. The mcp-call
 # canary record adds the mcp-call tool name, its call profile, the run id m4, its run record field tool_calls and the
-# record field names and closed words it keeps (call_total, error, hit_hashes, list_invoices, ok). The count and the
+# record field names and closed words it keeps (call_total, error, hit_hashes, list_invoices, ok). 481 -> 500, the 19
+# leaves the scout agent-probe records and the verified scout finding add, measured as the difference from a build with
+# no scout record: the agent_platform_v1 record field names this record is the first to read (auth_required,
+# body_length, paths_answered, paths_marked, platform, platforms, token_marker), the closed words no earlier record
+# holds (the content type html, the challenge none, the auth value no), the tool agent-probe, the parser
+# agent_platform_v1, the platform id flowise, the finding type scout.exposed_agent_platform, the second probe's verdict
+# reason, and, as the test's own rendered words, the finding's title, its origin url and the run ids ap1 and ap2. The
+# version 3.1.4 is not among them: it is a marked value under the version excuse, not an excused leaf. The count and the
 # SHA-256 are measured from the merged canary output.
-EXCUSED_COUNT = 481
-EXCUSED_SHA256 = "08a0e84b79ea512928c8a9201865fc2cd7cef77a2abb6a59f434ec36ecd99730"
+EXCUSED_COUNT = 500
+EXCUSED_SHA256 = "4d56b2d79356cc4bc4fc2dad1f7b16543c6a2567a6e31f137894758c3b9ca796"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
-# its class, source, shape and the excuse's name in canary.EXCUSES: how many, and the SHA-256 of their
-# sorted list. A new excuse, or a named one used at a new site, changes both, and its commit says why.
+# its class, source, shape, the excuse's name in canary.EXCUSES and the value itself: how many, and the
+# SHA-256 of their sorted list. A new excuse, a named one used at a new site, or a change to an excused value changes
+# both, and its commit says why.
 # X-sanitized fix round: 7 -> 5, the ZAP title excuse (deviation 2, option (ii)) and the short parameter name's
-# (candidate 8) are gone.
-EXCUSES_COUNT = 5
-EXCUSES_SHA256 = "e4f25f47975f51525b2cd75d9fd2247874eee4e385a004460a67f9b743ad1055"
+# (candidate 8) are gone. 5 -> 6, the scout version excuse: the agent platform's version is the one target value the
+# report prints in both tiers by design, so the canary issues it as a marked value under the named "version" excuse.
+# The value is now part of the pinned tuple, so the pin holds the version the judge watches.
+EXCUSES_COUNT = 6
+EXCUSES_SHA256 = "7850de59aa522fd7fe15f1038e95543cbee64eb17e150d7f69944f4e6d98d604"
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
 # fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
 # judged, so a new one changes these counts, and its commit says why.
@@ -164,13 +174,15 @@ OWN_MARKED = {"number": 23, "time": 2}
 # The sqlmap and ffuf records add report own words, times and signatures: the hashes, times and signatures their
 # records and chain entries hold, the ffuf record the recorded 302 with its content type and redirect target marked and
 # the sqlmap record with its place and dbms marked too. The mcp-fuzz and mcp-call records add
-# their own hashes, times and signatures. The four counts are measured from the merged canary output.
-OWN_READ = {"report own": 5187, "number": 24, "time": 1013, "signature": 99}
+# their own hashes, times and signatures. The scout agent-probe records and the verified scout finding add report own
+# words and times: the body, record, evidence and criteria hashes its two probe records, its chain entries and its
+# verdict hold, and the times those entries carry. The four counts are measured from the merged canary output.
+OWN_READ = {"report own": 5401, "number": 24, "time": 1051, "signature": 99}
 
 
 def test_every_excuse_is_named_and_pinned(made):
     names = {text: name for name, text in canary.EXCUSES.items()}
-    excused = sorted((i.cls, i.source, i.shape, names[i.excuse]) for i in made.ledger.issued.values() if i.excuse is not None)
+    excused = sorted((i.cls, i.source, i.shape, names[i.excuse], i.value) for i in made.ledger.issued.values() if i.excuse is not None)
     got = (len(excused), hashlib.sha256(json.dumps(excused).encode()).hexdigest())
     assert got == (EXCUSES_COUNT, EXCUSES_SHA256), f"the excused values changed: {excused}"
 
@@ -188,6 +200,29 @@ def test_a_token_shaped_like_a_hash_is_judged(made):
     assert sorted((i.source, i.shape) for i in issued) == sorted((s, shape) for s in ("replay", "crawl", "osint") for shape in ("hex", "base64"))
     assert not any(canary.shaped_own(i.value) or i.excuse for i in issued)
     assert canary.judge(made, issued) == []
+
+
+def test_the_judge_pins_the_scout_version_to_its_two_section_4_lines():
+    # The judge's VERSION rule holds the version to exactly two reader lines, one Affected and one Probed
+    # again, besides the whole-text counts, so a report that prints both slots on one line and none on the other is
+    # caught where the counts alone pass. A synthetic Canary drives the VERSION branch over crafted tier bytes.
+    ledger = canary.Ledger()
+    ledger.issue("S", "scout_version", "version", value=canary.SCOUT_VERSION, excuse=canary.VERSION)
+    issued = list(ledger.issued.values())
+
+    def canary_of(full: bytes, san: bytes) -> canary.Canary:
+        return canary.Canary(ledger=ledger, full=full, sanitized=san,
+                             walked=[("r", "a", f"version {canary.SCOUT_VERSION}")], read=[], lint={},
+                             full_without_hidden=b"", found=[], entries=[], bodies=[], clean_hidden=0, hidden=(), table=0)
+
+    slot = f"version {canary.SCOUT_VERSION}, auth_required no"
+    good = f"- Affected: {slot}\n- Probed again: {slot}\n".encode()
+    assert canary.judge(canary_of(good, good), issued) == []
+    # Both slots on the Affected line and none on the Probed again line: the counts are still two and two, but the per-
+    # line pin catches it. The full tier is correct, so only the sanitized tier is named.
+    one_line = f"- Affected: {slot}, {slot}\n- Probed again: the platform was gone\n".encode()
+    problems = canary.judge(canary_of(good, one_line), issued)
+    assert len(problems) == 1 and "sanitized" in problems[0] and "Probed again line" in problems[0], problems
 
 
 def excused_and_uncovered(c):
@@ -236,7 +271,7 @@ def _lane_sources(row):
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
 CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1",
                   "garak_report_v1": "g1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
-                  "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4"}
+                  "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",

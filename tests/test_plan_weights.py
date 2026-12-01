@@ -155,22 +155,24 @@ def test_load_weights_reads_the_table_of_the_named_rule_set(monkeypatch, tmp_pat
         plan.load_weights(only)
     with pytest.raises(plan.PlanError, match=r'^weights have no \[rules\."stand-in-1"\.planner\] table$'):
         plan.load_weights(ROOT / "config" / "knight.toml", STAND_IN)
-    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds stand-in-1, web-1$"):
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds ai-1, mcp-1, stand-in-1, web-1$"):
         plan.load_weights(path, "scout-9")
 
 
 @pytest.mark.parametrize(
     ("table", "expected"),
     [
-        ('[rules."scout-9".planner]\nunreached_hops = 2\n', "[rules.\"scout-9\"] names a rule set this version does not hold; it holds web-1"),
-        ('[rules."Web-1".planner]\nunreached_hops = 2\n', "[rules.\"Web-1\"] names a rule set this version does not hold; it holds web-1"),
+        ('[rules."scout-9".planner]\nunreached_hops = 2\n', "[rules.\"scout-9\"] names a rule set this version does not hold; it holds ai-1, mcp-1, web-1"),
+        ('[rules."Web-1".planner]\nunreached_hops = 2\n', "[rules.\"Web-1\"] names a rule set this version does not hold; it holds ai-1, mcp-1, web-1"),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', "web-1 reads its weights from [planner], so a [rules.\"web-1\"] table is refused"),
         ('rules = "web-1"\n', "[rules] must be a table of rule set tables"),
-        ('[rules]\nweb-2 = 1\n', "[rules.\"web-2\"] names a rule set this version does not hold; it holds web-1"),
+        ('[rules]\nweb-2 = 1\n', "[rules.\"web-2\"] names a rule set this version does not hold; it holds ai-1, mcp-1, web-1"),
     ],
 )
 def test_a_table_for_an_unknown_rule_set_is_refused(tmp_path, table, expected):
-    text = table + SHIPPED if table.startswith("rules =") else SHIPPED + "\n" + table
+    # A top-level `rules` key goes before the file's tables, so it is put on the file cut before its rule set tables,
+    # which would otherwise be a second definition of `rules` and fail to parse.
+    text = table + SHIPPED[: SHIPPED.index('[rules."')] if table.startswith("rules =") else SHIPPED + "\n" + table
     with pytest.raises(plan.PlanError) as err:
         plan.load_weights(weights_file(tmp_path, text))
     assert str(err.value) == expected
@@ -196,8 +198,8 @@ def test_an_unknown_key_inside_a_sets_table_is_refused(monkeypatch, tmp_path, ol
 def test_the_shipped_weights_file_hashes_as_before():
     assert plan._hash(plan.load_weights()) == SHIPPED_WEIGHTS_SHA256
     assert frozen()["inputs"]["weights_sha256"] == SHIPPED_WEIGHTS_SHA256
-    # The shipped file holds no rule set table: web-1 is the only set, and its weights are [planner].
-    assert "rules" not in tomllib.loads(SHIPPED)
+    # The shipped file holds a table for ai-1 and one for mcp-1, and web-1's weights are [planner] as before.
+    assert set(tomllib.loads(SHIPPED)["rules"]) == {"ai-1", "mcp-1"}
 
 
 def test_web_1_carries_its_weight_keys_and_its_validator():
@@ -205,5 +207,5 @@ def test_web_1_carries_its_weight_keys_and_its_validator():
     assert web.weight_keys == {"exploration_weight", "unreached_hops", "recon_likelihood", "recon_confidence", "tiers", "cost"}
     shipped = plan.load_weights()
     assert web.weights(copy.deepcopy(shipped)) == shipped == plan.validate_weights({"planner": shipped}, "web-1")
-    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds web-1$"):
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-9' is registered; this version holds ai-1, mcp-1, web-1$"):
         plan.validate_weights({"planner": shipped}, "scout-9")

@@ -30,6 +30,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "falco_json_v1": "alerts_seen",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
+        "agent_platform_v1": "platforms",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -38,6 +39,45 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
     # garak's records go to their own field, never to assets, which the port inventory reads.
     garak = parsers.REGISTRY["garak_report_v1"]
     assert (garak.kind, garak.function, garak.record_field, garak.family) == ("tool", parse.garak_report_v1, "probes", "garak")
+    # The agent platform probe's records go to their own field too, which failed before the parser
+    # existed: the registry named eight tool parsers.
+    agent = parsers.REGISTRY["agent_platform_v1"]
+    assert (agent.kind, agent.function, agent.record_field, agent.family) == ("tool", parse.agent_platform_v1, "platforms", "platforms")
+
+
+def test_agent_platform_v1_declares_its_text_fields_as_tight_as_the_table_and_the_closed_words():
+    from knight import parsers
+
+    fields = parsers.FIELDS["agent_platform_v1"]
+    assert fields["version"].cap == parse.AGENT_VERSION and fields["version"].nullable
+    assert fields["platform"].cap == max(len(p.id) for p in parse.AGENT_PLATFORMS)
+    assert fields["auth_required"].cap == len("yes")
+    assert fields["content_type"].cap == max(len(word) for word in parse.AGENT_CONTENT_TYPES)
+    assert fields["challenge"].cap == max(len(word) for word in parse.AGENT_CHALLENGES)
+    record = parse.agent_platform_v1((FIXTURES / "agent_probe" / "n8n.jsonl").read_bytes())[0]
+    parsers.check_records("agent_platform_v1", [record])
+    # A version or a platform id one character past the table's longest is Knight's own fault, and refused.
+    for key, value in (("version", "1." * 16 + "1"), ("platform", "x" * (max(len(p.id) for p in parse.AGENT_PLATFORMS) + 1))):
+        with pytest.raises(parsers.FieldError, match="cap"):
+            parsers.check_records("agent_platform_v1", [{**record, key: value}])
+
+
+def test_agent_platform_v1_declares_its_basis_words_as_tight_as_the_two_it_writes():
+    """The parser writes only derived or inferred in its basis, so each basis key is capped at len("inferred").
+
+    This failed before the fix: the basis came from _basis, which caps each key at MAX_FIELD.
+    """
+    from knight import parsers
+
+    basis = parsers.FIELDS["agent_platform_v1"]["basis"]
+    assert basis.keys is not None and set(basis.keys) == {"platform", "version", "auth_required"}
+    assert all(field.cap == len("inferred") for field in basis.keys.values())
+    record = parse.agent_platform_v1((FIXTURES / "agent_probe" / "n8n.jsonl").read_bytes())[0]
+    for key in basis.keys:
+        with pytest.raises(parsers.FieldError, match="cap"):
+            parsers.check_records("agent_platform_v1", [{**record, "basis": {**record["basis"], key: "inferredx"}}])
+    # Every other parser keeps the shared basis declaration, capped at MAX_FIELD.
+    assert parsers.FIELDS["naabu_json_v1"]["basis"].keys["state"].cap == parsers.MAX_FIELD
 
 
 def test_a_registry_lookup_of_an_unknown_name_says_no_parser_named_it():
@@ -219,6 +259,12 @@ OUTPUTS = {
     # Recorded on the lab against Juice Shop (tests/fixtures/ffuf/, ffuf's -of json files as written): calibrated,
     # uncalibrated and matching nothing, then one output built by hand.
     "ffuf_json_v1": [(FIXTURES / "ffuf" / f"{n}.of-json.json").read_bytes() for n in ("ac", "all", "none")] + [_ffuf_untyped()],
+    # The recorded-style probe outputs (tests/fixtures/agent_probe/, one per lab role, and a hostile one that identifies
+    # all six): n8n's leaves the version None and Flowise's sets it, and only the Inspector sets token_marker.
+    "agent_platform_v1": [
+        p.read_bytes() for p in sorted((FIXTURES / "agent_probe").glob("*.jsonl"))
+        if p.name not in ("malformed.jsonl", "oversized.jsonl")
+    ],
 }
 
 
@@ -247,6 +293,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "falco_json_v1": "alerts_seen",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
+        "agent_platform_v1": "platforms",
     }
 
 
@@ -328,7 +375,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
-# ffuf_json_v1.
+# ffuf_json_v1, and agent_platform_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -351,6 +398,7 @@ FAMILIES = {
     "falco_json_v1": "falco",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
+    "agent_platform_v1": "platforms",
 }
 
 

@@ -2,6 +2,7 @@
 
 import faulthandler
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -1592,16 +1593,22 @@ def test_limitations_says_what_rule_sets_leave_open():
             ("A failure cap counts only the causes the target produced", ("`tool_exit` or `parser`", "caps crawls only"),
              "Not yet scheduled"),
             ("Parts of the rule set design are not built",
-             ("`inputs.verification`", "`inputs.knowledge_base`", "`--rules`", "`rules_sha256`"), "pull request 2"),
+             ("`inputs.verification`", "`inputs.knowledge_base`", "`--rules` flag", "`rules_sha256`"), "pull request 2"),
             ("The advisor does not read a rule set's failure cap",
              ("by `web-1`'s crawl cap, which `web-1`'s advisor filter holds the plan to as well",
-              "ignore a rule set's failure cap until slice 4.0 pull request 2", "a test fails if one does"),
-             "pull request 2"),
+              "ignore a rule set's failure cap", "`ai-1` and `mcp-1` declare a cap of 2",
+              "no advisor round runs under either", "`caps.capped_advisor`"),
+             "Not yet scheduled"),
             ("outside the type check", ("`src/knight/naming.py`", "`src/knight/rules/`"), "`pyproject.toml`")):
         gap, effect, closed = _row_with(rows, phrase)
         for part in says:
             assert part in effect, (phrase, part)
         assert owed in closed, (phrase, closed)
+    # `knight plan --rules` is built and ships two capped sets, so neither row may say otherwise.
+    stale = " ".join(" ".join(row) for row in rows if "rule set" in row[0])
+    for claim in ("has no `--rules` flag", "always plans with `web-1`", "No registered rule set declares a failure cap",
+                  "until slice 4.0 pull request 2"):
+        assert claim not in stale, claim
 
 
 def _today() -> str:
@@ -1761,6 +1768,26 @@ def test_the_infrastructure_row_names_the_install_lock_held_past_its_bound():
     assert "a call waited on the install lock past the same limit while `knight tools install` held it" in effect, effect
 
 
+def test_the_0016_note_and_the_platforms_corpus_limit_the_one_slot_claim_to_text_and_name_what_the_reply_steers() -> None:
+    """A hostile platform's text reaches the parser only through the version and the choice of closed
+    word, but the reply also sets the status, the marker indices, the length and the truncated flag, which decide the
+    record. The decision note and the corpus header say so, and that tests/test_parse.py holds those by shape and type."""
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-20:") and "pull request 7" in line]
+    corpus = (ROOT / "tests" / "injection" / "corpus" / "platforms.yaml").read_text()
+    header = " ".join(line.removeprefix("#").strip() for line in corpus.split("\nfields:", 1)[0].splitlines())
+    for name, place in (("ADR 0016 note", note), ("platforms.yaml header", header)):
+        for phrase in (
+            "a hostile platform's text reaches the parser only through the version",
+            "which closed word the probe picks",
+            "the status, the marker indices, the length and the truncated flag",
+            "tests/test_parse.py",
+            "by shape and type",
+        ):
+            assert phrase in place, f"the {name} does not say {phrase!r}"
+        assert "reaches the parser only through the version, the content type word and the challenge word" not in place
+
+
 def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> None:
     """A Known gaps row says the replay User-Agent is a fixed public string a target can match to
     steer a single drop, ties to `findings.REPLAY_USER_AGENT`, names the report's section 6 "Dropped:" line that lists a
@@ -1788,6 +1815,97 @@ def test_limitations_says_the_replay_user_agent_is_a_fixed_public_string() -> No
     assert "can keep a finding dropped this way, as the next row says" in client
     names = [row[0] for row in rows]
     assert names.index("The replay User-Agent is a fixed public string") == names.index("The replay is not the scanner's client") + 1
+
+
+def test_limitations_says_the_agent_probe_user_agent_is_a_fixed_public_string_a_platform_can_hide_from() -> None:
+    """The agent probe sends one fixed public User-Agent on every path of every call, as the replay does,
+    so a platform or a proxy in front of it can match the string and answer without its markers. The probe then names
+    no platform, so a Known gaps row beside the replay one says an absent record is not proof of absence."""
+    [agent] = re.findall(r'(?m)^USER_AGENT = "([^"]+)"$', (ROOT / "agent-probe" / "probe.py").read_text())
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The agent probe's User-Agent is a fixed public string")
+    for phrase in (
+        f"`User-Agent: {agent}`",
+        "`USER_AGENT` in agent-probe/probe.py",
+        "on every path of every call",
+        "a platform or a proxy in front of it can match the string",
+        "`agent_platform_v1` names no platform",
+        "an absent record is not proof that no agent platform is there",
+    ):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design"), closed
+    names = [row[0] for row in rows]
+    assert names.index(gap) == names.index("The replay User-Agent is a fixed public string") + 1
+
+
+def test_limitations_says_a_scout_finding_can_be_dropped_when_the_second_probe_cannot_reach_the_platforms_own_paths() -> None:
+    """agent_platform_v1's records keep no status for each path, so a second probe whose sends to the
+    finding platform's own paths failed, while another platform's deciding path at the origin answered, names the
+    other platform alone, and the judge reads the finding's platform as gone. A Known gaps row says so, beside the agent
+    probe's User-Agent row, and names the queued fix. The test fails when the gap closes: a record that gains a field,
+    such as a status for each path, or a judge that no longer drops on such a probe."""
+    from knight import parse, parsers
+    from knight.verify import scout
+
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "A scout finding can be dropped when the second probe cannot reach the platform's own paths")
+    for phrase in (
+        "one more agent-probe `fingerprint` call of the same origin",
+        "status 0 when no whole reply arrived",
+        "`agent_platform_v1` names a platform only when one of its deciding paths answered 2xx with every marker of that path",
+        "`paths_answered` and `paths_marked`",
+        "no status for each path",
+        "`/.well-known/oauth-protected-resource` naming `mcp-endpoint`",
+        f"`not_reproduced`, `present` false, \"{scout.GONE}\"",
+        "the finding is dropped",
+        "the platform may still be there and still answer no 401 or 403 on its fingerprint paths",
+        "names no platform at all is `inconclusive` and drops nothing",
+        "reopens the finding to a candidate",
+    ):
+        assert phrase in effect, phrase
+    for phrase in ("right after M5 pull request 7", "security read", "`src/knight/parse.py`", "`src/knight/run.py`"):
+        assert phrase in closed, phrase
+    names = [row[0] for row in rows]
+    assert names.index(gap) == names.index("The agent probe's User-Agent is a fixed public string") + 1
+    # The record as the row describes it: the deciding reply's fields and two counts, and no status for each path.
+    assert set(parsers.FIELDS["agent_platform_v1"]) == {"platform", "version", "auth_required", "status", "content_type", "challenge",
+                                                        "body_sha256", "body_length", "paths_answered", "paths_marked", "token_marker", "basis"}
+    # The case the row names: every send to flowise's own paths failed, and the OAuth metadata path answered with
+    # mcp-endpoint's marker. The second probe names mcp-endpoint alone, and the judge drops the finding as gone.
+    lines = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "agent_probe" / "flowise.jsonl").read_text().splitlines() if line.strip()]
+    [flowise] = [p for p in parse.AGENT_PLATFORMS if p.id == "flowise"]
+    own = {parse.AGENT_PATHS.index(row.path) for row in flowise.paths}
+    failed = {"status": 0, "content_type": "other", "challenge": "none", "markers": [], "version": None}
+    oauth = parse.AGENT_PATHS.index("/.well-known/oauth-protected-resource")
+    assert oauth not in own
+    second = [dict(line, **failed) if line["index"] in own else line for line in lines]
+    second[oauth] = dict(second[oauth], status=200, content_type="json", markers=[0])
+    records = parse.agent_platform_v1("".join(json.dumps(line) + "\n" for line in second).encode())
+    assert [r["platform"] for r in records] == ["mcp-endpoint"]
+    finding = {"standards": {"type": scout.TYPE, "platform": "flowise", "version": "3.1.4"}, "severity": {"auth_required": "no"}}
+    verdict = scout.judge(finding, records)
+    assert (verdict.result, verdict.present, verdict.reason) == ("not_reproduced", False, scout.GONE)
+
+
+def test_limitations_says_a_probe_that_reached_only_a_gateway_error_is_filed_as_done_with_no_platform() -> None:
+    """agent-probe exits non-zero only when every send got no whole reply, so a single reply that is not
+    the service (a gateway error or a wrong-protocol reply) ends the probe at exit 0 with no platform, and the origin is
+    not probed again. A Known gaps row says so, names the consequence and names the queued fix. This test reads the row's
+    prose only; the probe's exit 0 on such a reply is pinned by test_agent_probe.py."""
+    rows = _gap_rows()
+    _, effect, closed = _row_with(rows, "A probe that reached only a gateway error or a wrong-protocol reply is filed as done with no platform")
+    for phrase in (
+        "counts any status other than 0 as a reply",
+        "`EXIT_NO_REPLY`, 3",
+        "only when every one of its sends got no whole reply",
+        "a 502, 503 or 429 from a gateway",
+        "`agent_platform_v1` names no platform",
+        "empty `platforms` field",
+        "never propose a fingerprint of it again in the engagement",
+    ):
+        assert phrase in effect, phrase
+    for phrase in ("a status class the probe counts as no service", "a per-path status"):
+        assert phrase in closed, phrase
 
 
 def test_limitations_says_an_on_path_router_can_shrink_the_path_mtu() -> None:
@@ -2584,7 +2702,10 @@ def test_limitations_says_what_the_injection_suite_covers_after_slice_3_5() -> N
         "replay responses",
         # The garak parser joins with its own family, which reads a built document too.
         "garak reports and hit logs",
-        "families for ZAP, naabu, replay, garak, Falco and the OSINT parsers",
+        # The agent platform parser joins with its own family, which reads a built document too.
+        # Failed before it: the row named no `platforms` family.
+        "agent platform probe output (`platforms`)",
+        "families for ZAP, naabu, replay, garak, Falco, the agent platform probe and the OSINT parsers",
         "the five OSINT parsers",
         "crt.sh",
         "RDAP",
@@ -2987,7 +3108,7 @@ def test_decision_0016_notes_the_tls_responder() -> None:
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
-    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-20:")]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-20:") and "pull request 1b" in line]
     for phrase in ("`tls`", "`tls.lab.test`", "`knight lab up --tls`", "made at each start", "no lab private key",
                    "`replay.request`", "no family", "parses no proxied byte", "no record number"):
         assert phrase in note, f"the ADR 0016 note of 2026-11-20 does not say {phrase!r}"
@@ -3030,7 +3151,9 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     families = {entry.family for entry in parsers.REGISTRY.values()}
     assert parsers.REGISTRY["garak_report_v1"].family == "garak"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 21 and "garak" in corpus and families <= set(corpus), corpus
+    # Twenty-three since M5 part 7 (7.3) added `platforms` (0016 note 7.6), the six-tool-parsers slice, M5 PR5 and PR6
+    # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, and M5 part 8 (8.3) added `channels`.
+    assert len(corpus) == 23 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -3517,8 +3640,9 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     )
     # Fourteen when this note was written; later notes add `falco` (2026-11-11), `garak` (2026-11-12) and
     # `tool_descriptions` (2026-11-13), then `exploits` and `content_discovery` (2026-11-17) on the six-tool-parsers
-    # slice, `mcp_fuzz` on M5 PR5 and `mcp_call` on M5 PR6, so twenty one once all merged onto batch 3.
-    assert len(corpus) == 21, corpus
+    # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
+    # (8.3), so twenty three merged.
+    assert len(corpus) == 23, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -3603,7 +3727,9 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     families = {entry.family for entry in parsers.REGISTRY.values()}
     assert parsers.REGISTRY["agent_scan_inspect_v1"].family == "tool_descriptions"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 21 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # Twenty-three since M5 part 7 (7.3) added `platforms`, the tool-parser slices added `exploits`,
+    # `content_discovery`, `mcp_fuzz` and `mcp_call`, and M5 part 8 (8.3) added `channels`.
+    assert len(corpus) == 23 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -3764,8 +3890,9 @@ def test_known_gaps_says_a_zap_baseline_that_reaches_nothing_fails_with_exit_4_a
     assert 'return f"tool exited with {code}{hint}", failed' in (ROOT / "src" / "knight" / "run.py").read_text()
     assert "result.reasons = [reason]" in (ROOT / "src" / "knight" / "run.py").read_text()
     # Section 7 gives a failed call its failure word and its class, tool for every exit that is no docker exit, and
-    # never its reason, so exit 2, 3 and 4 read alike there.
-    assert "result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not mem_killed else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
+    # never its reason, so exit 2, 3 and 4 read alike there. A docker run exit (125 to 127) is
+    # Docker's own only when its container never started (_docker_own), so the class now reads that predicate.
+    assert "result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) and not mem_killed else failure.TOOL" in (ROOT / "src" / "knight" / "run.py").read_text()
     assert """: failure ",\n                           _v(key[4], "name"), "; ", *_class(d), "."))""" in (ROOT / "src" / "knight" / "report.py").read_text()
     assert "Exit 2 is an argument out of range, 3 a scan error, and 4 a scan that reached nothing." in " ".join(str(wrapper.__doc__).split())
     assert "ZAP baseline" in gap and "number" in gap
@@ -3835,8 +3962,8 @@ def test_decisions_0016_notes_the_falco_family() -> None:
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
-    # `content_discovery`, `mcp_fuzz` and `mcp_call`, so twenty one now.
-    assert len(corpus) == 21 and "falco" in corpus, corpus
+    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms` and `channels`, so twenty three now.
+    assert len(corpus) == 23 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -3870,7 +3997,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 21 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 23 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -4189,6 +4316,496 @@ def test_readme_and_models_md_link_metrics_md_and_no_doc_says_it_will_publish_wh
 
 
 
+
+# --- The docs for the agent probe, its parser and the agents lab -------------------------------------
+# Each test below failed before 7.6 for want of its text. Nothing here speaks of nuclei, findings or `knight verify`:
+# this branch builds none of them, and their docs move with the commits that build them.
+NO_UNAUTHENTICATED_MCP = "no unauthenticated MCP endpoint"
+NO_TOOL_LISTING = "no tool listing"
+
+
+def _agent_probe_section() -> str:
+    text = (ROOT / "docs" / "tools" / "scout.md").read_text()
+    assert "\n### agent-probe\n" in text, "scout.md has no agent-probe section"
+    return re.split(r"\n#{2,3} ", text.split("\n### agent-probe\n", 1)[1], maxsplit=1)[0]
+
+
+def test_the_parser_sandbox_row_names_the_agent_platform_parser_and_its_run_record_off_macos() -> None:
+    """The parser sandbox row is cited and extended for agent_platform_v1, not repeated in a row of its own: off macOS
+    it runs in the harness process like every tool parser, so on CI and on a Linux host its run record says
+    `parser_sandbox: none`, and what bounds it there is the probe's closed output and the `platforms` family."""
+    gap, effect, closed = _row_with(_gap_rows(), "A tool's parser is confined only on macOS")
+    assert len([row for row in _gap_rows() if "`agent_platform_v1`" in " ".join(row) and "parser_sandbox" in row[1]]) == 1
+    for phrase in (
+        "`agent_platform_v1`",
+        "`parser_sandbox: none`",
+        "continuous integration (CI) and on a Linux host",
+        "in the harness process",
+        "closed words",
+        "no body, no header value and no URL",
+        "`platforms`",
+        "on every platform",
+    ):
+        assert phrase in effect, phrase
+    # The closer is unchanged: the Linux backend is still not built.
+    assert closed.startswith("Slice 3.10, pull request 2: a Linux backend"), closed
+
+
+def test_limitations_says_a_get_cannot_show_an_mcp_endpoint_without_authentication_or_list_its_tools() -> None:
+    """The probe's one MCP record comes from protected resource metadata naming an authorization server, which says the
+    origin asks for credentials. No GET shows an endpoint with no authentication, and listing tools takes a POST the
+    probe never sends, so the row says plainly that neither is claimed."""
+    from knight import parse
+
+    gap, effect, closed = _row_with(_gap_rows(), "A GET cannot show an MCP endpoint with no authentication")
+    [mcp] = [p for p in parse.AGENT_PLATFORMS if p.id == "mcp-endpoint"]
+    assert mcp.credentials and [row.path for row in mcp.paths] == ["/.well-known/oauth-protected-resource"]
+    assert "/mcp" not in parse.AGENT_PATHS and "/sse" not in parse.AGENT_PATHS
+    for phrase in (
+        "`agent-probe`",
+        "`/.well-known/oauth-protected-resource`",
+        "`authorization_servers`",
+        "`auth_required` is `yes`",
+        "a path the operator chooses",
+        "POST",
+        f"Knight claims {NO_UNAUTHENTICATED_MCP} and {NO_TOOL_LISTING}",
+        "`/mcp` and `/sse`",
+    ):
+        assert phrase in effect, phrase
+    assert "M5" in closed and "approval" in closed, closed
+
+
+def test_scout_md_says_the_agents_lab_is_tested_in_the_unit_suite_and_by_the_live_test_in_lab_2() -> None:
+    """The responders are driven in process and the compose services are read as a file. The
+    probe's live test starts the `agents` profile in the `lab-2` job and removes its services itself,
+    and no workflow line starts the profile. So the Lab paragraph says how far it is tested, as the roadmap note does,
+    and does not say plainly that the command starts six responders."""
+    [lab] = [p for p in _agent_probe_section().split("\n\n") if p.startswith("**Lab.**")]
+    for phrase in (
+        "`knight lab up --agents`",
+        "tested in the unit suite",
+        "each handler driven in process",
+        "the compose services checked as a file",
+        "`tests/live/test_m5_agents_live.py`",
+        "the continuous integration `lab-2` job",
+        "removes the six responders after it",
+    ):
+        assert phrase in lab, phrase
+    assert "`knight lab up --agents` starts" not in lab, lab
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    # The live module is on the lab-2 job's list, and the workflow names the profile only to take it down: the module's
+    # own fixture starts it (tests/livelab.py agents_profile).
+    assert "lab up --agents" not in workflow
+    assert "tests/live/test_m5_agents_live.py" in workflow
+    assert all(" down " in line for line in workflow.splitlines() if "--profile agents" in line)
+
+
+def test_the_opening_paragraph_says_the_agent_probe_its_parser_and_the_agents_lab_are_built_in_the_unit_suite() -> None:
+    """The opening paragraph says the other tools and the rest of the lab do not exist yet, while
+    scout.md, the roadmap note and the landscape row call the agent probe and the agents lab built and tested in the
+    unit suite. The paragraph names them, says the tool is current, and names its live test.
+    It also lists the scout findings the probe's records give and their second-probe
+    verdict among what runs, beside the agent-probe fingerprint call; before, its findings and verifier clauses named
+    ZAP and MCP alone."""
+    [opening] = [p for p in _today().split("\n\n") if "none of them exists yet" in p]
+    for phrase in (
+        "the agent fingerprint probe (`agent-probe`), its parser `agent_platform_v1` and the agents lab "
+        "(`knight lab up --agents`) are built and tested in the unit suite",
+        "the tool is current in the catalog",
+        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-2` job",
+        "`knight run` for the nmap scout profile and the agent-probe `fingerprint` profile",
+        "from MCP tool descriptions and from the agent probe's records of an exposed agent platform (`knight findings`)",
+        "and for exposed agent platform findings (a second agent probe of the origin)",
+    ):
+        assert phrase in opening, phrase
+    entry = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["agent-probe"]
+    assert entry["status"] == "current"
+
+
+MCP_RECORD_MEANS = "published OAuth protected resource metadata naming an authorization server, as a protected MCP server does"
+ANY_OAUTH_RESOURCE = "any OAuth protected resource gives the same record"
+
+
+def test_an_mcp_endpoint_record_is_said_to_mean_only_published_oauth_protected_resource_metadata() -> None:
+    """The one deciding row for `mcp-endpoint` is a 2xx reply at the protected resource metadata path
+    holding `authorization_servers`, which any OAuth protected API publishes, MCP or not. So scout.md, the LIMITATIONS
+    row and the landscape row say what the record means and that any OAuth protected resource gives the same record,
+    and none of them says the probe names an MCP server."""
+    from knight import parse
+
+    [mcp] = [p for p in parse.AGENT_PLATFORMS if p.id == "mcp-endpoint"]
+    assert [row.path for row in mcp.paths] == ["/.well-known/oauth-protected-resource"]
+    _, effect, _ = _row_with(_gap_rows(), "A GET cannot show an MCP endpoint with no authentication")
+    text = (ROOT / "docs" / "threats" / "landscape-by-industry.md").read_text()
+    [landscape] = [line for line in text.splitlines() if line.startswith("| T1190 on agent platforms |")]
+    for name, place in (("scout.md", _agent_probe_section()), ("LIMITATIONS.md", effect), ("landscape", landscape)):
+        assert MCP_RECORD_MEANS in place, f"{name} does not say what an mcp-endpoint record means"
+        assert ANY_OAUTH_RESOURCE in place, f"{name} does not say any OAuth protected resource gives the record"
+        for claim in ("names an MCP server", "for an MCP server by its protected resource metadata"):
+            assert claim not in place, f"{name} still says {claim!r}"
+
+
+def test_scout_md_says_what_the_agent_probe_sends_and_that_the_gate_allows_it_once_current() -> None:
+    """scout.md says what runs and what does not: the probe's ten paths as the table gives them, GET only, one address
+    and one port, what it prints, its parser, its lab, and its catalog status as the catalog holds it."""
+    from knight import parse
+
+    section = _agent_probe_section()
+    for path in parse.AGENT_PATHS:
+        assert f"`{path}`" in section, path
+    entry = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["agent-probe"]
+    # The page names the catalog's status; promoting the tool moved this test and the page.
+    assert entry["status"] == "current"
+    for phrase in (
+        "`status: current`",
+        "the gate allows a call to it that names its one port",
+        "GET only",
+        "one address and one port",
+        "`profiles/scout/agent-probe.fingerprint.yaml`",
+        "`agent_platform_v1`",
+        "`AGENT_PLATFORMS`",
+        "`platforms`",
+        "no body, no header value and no URL",
+        "`knight lab up --agents`",
+        "`lab/answers/agents.yaml`",
+        "`parser_sandbox: none`",
+        NO_UNAUTHENTICATED_MCP,
+        NO_TOOL_LISTING,
+    ):
+        assert phrase in section, phrase
+    for word in ("nuclei", "finding", "knight verify"):
+        assert word not in section.lower(), word
+    status_line = (ROOT / "docs" / "tools" / "scout.md").read_text().split("\n", 3)[2]
+    assert "agent-probe" in status_line and "current" in status_line and "still proposed" not in status_line, status_line
+
+
+def test_the_landscape_row_names_ollama_and_the_probe_and_claims_no_unauthenticated_mcp_endpoint() -> None:
+    """The agent platform row of the landscape page names the six platforms the probe's table holds, Ollama among them,
+    says the probe is current, and claims no unauthenticated MCP endpoint and no tool listing."""
+    text = (ROOT / "docs" / "threats" / "landscape-by-industry.md").read_text()
+    [row] = [line for line in text.splitlines() if line.startswith("| T1190 on agent platforms |")]
+    for phrase in (
+        "n8n",
+        "Flowise",
+        "Langflow",
+        "Ollama",
+        "MCP Inspector",
+        "protected resource metadata",
+        "`agent-probe`",
+        "current in the catalog",
+        "../tools/scout.md",
+        NO_UNAUTHENTICATED_MCP,
+        NO_TOOL_LISTING,
+    ):
+        assert phrase in row, phrase
+    assert "are planned for M5" not in row, row
+    assert "nuclei" not in row.lower(), row
+
+
+def test_decisions_0016_notes_the_platforms_family() -> None:
+    """Decision 0016 carries a dated note that the suite loads an eighteenth family, `platforms`, for agent_platform_v1,
+    with the two stand-ins its measurement must report, and that point 3's model-driven generator still does not
+    exist. The record stays proposed."""
+    from knight import parsers
+
+    assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 23 and "platforms" in corpus, corpus
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-20:") and "pull request 7" in line]
+    for phrase in (
+        "eighteenth family",
+        "eighteen families",
+        "where point 2 lists three, read eighteen",
+        "merge of main 215297c4",
+        "`platforms`",
+        "`agent_platform_v1`",
+        "`tests/injection/corpus/platforms.yaml`",
+        "`families.agent_platforms`",
+        "`families.platform_document`",
+        "with the parser alone",
+        "copies a key the probe does not print into a record",
+        "takes the platform from the output",
+        "Point 3's model-driven generator",
+        "`explore`",
+        "stays proposed",
+    ):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-20 does not say {phrase!r}"
+
+
+# --- The idle nuclei image folder and Knight's template set ----------------------------------
+# Each test below failed before 7.8 for want of its text. The plan's rule (Decision 1a): the docs say plainly that the
+# image and the template set have never been executed, and that M6 runs them before any profile exists.
+NUCLEI_IDLE = (
+    "idle image folder",
+    "no `tool.lock`",
+    "daily tool freshness job builds",
+    "`knight run` refuses it",
+    "never executed",
+    "Nothing runs nuclei, not even a test",
+    "no update-check, telemetry or template-key behavior of the pinned release has been observed",
+    "one GET-only template per platform",
+    "`AGENT_PLATFORMS`",
+    "redirects off",
+)
+
+
+def test_limitations_says_the_nuclei_image_folder_and_template_set_are_idle_and_never_executed() -> None:
+    """One Known gaps row for the nuclei folder and its templates: what they are, why nothing can call or install them,
+    and that neither has run. The facts it states are checked here too, so the row moves when they do."""
+    from knight import parse, tools
+
+    gap, effect, closed = _row_with(_gap_rows(), "nuclei template set are idle and never executed")
+    for phrase in (*NUCLEI_IDLE, "no trust row in `config/supply/trust.yaml`", "neither `knight tools install`",
+                   "`tests/test_nuclei_idle.py`", "`tests/test_nuclei_templates.py`", "pinned by digest"):
+        assert phrase in effect, phrase
+    assert closed.startswith("M6, which must run the image and the templates") and "before any nuclei profile" in closed
+    folder = ROOT / "nuclei"
+    assert not (folder / supply.LOCK).exists() and "nuclei" not in {row.tool for row in supply.trust_rows()}
+    assert tools.catalog()["nuclei"]["grandfathered"] == "M6"
+    assert sorted(p.stem for p in (folder / "templates").glob("*.yaml")) == sorted(p.id for p in parse.AGENT_PLATFORMS)
+    assert supply._digest_bases(folder) == []
+    assert not list((ROOT / "profiles").rglob("*nuclei*"))
+
+
+def test_scout_md_says_the_nuclei_template_set_is_idle_and_never_executed() -> None:
+    """scout.md has a section of its own for the idle set, after the agent probe's, which still names no nuclei."""
+    text = (ROOT / "docs" / "tools" / "scout.md").read_text()
+    heading = "\n### nuclei templates for agent platforms (idle)\n"
+    assert heading in text and text.index("\n### agent-probe\n") < text.index(heading)
+    section = re.split(r"\n#{2,3} ", text.split(heading, 1)[1], maxsplit=1)[0]
+    for phrase in (*NUCLEI_IDLE, "no trust row and no profile", "`tests/test_nuclei_templates.py`",
+                   "M6 must run them before any profile exists"):
+        assert phrase in section, phrase
+    assert "nuclei" not in _agent_probe_section().lower()
+
+
+# --- The rule sets ai-1 and mcp-1 ------------------------------------------------------------------
+# Each test below failed before 8.5 for want of its text. Each row is tied to the code that makes it true as well, so
+# the row moves when the code does: the registry's sets, the advisor's refusal, the catalog classes of what the sets
+# plan, the skipped note for a found endpoint, and the parsers the agent channel pass reads.
+AGENT_SETS = ("ai-1", "mcp-1")
+AGENT_TARGET = "juice-shop.lab.test"
+ADR_0045 = ROOT / "docs" / "decisions" / "0045-ai-1-and-mcp-1-rule-sets.md"
+
+
+def test_limitations_says_an_engagement_with_both_lists_plans_twice() -> None:
+    """One plan names one set, ai-1 plans garak and mcp-1 plans mcp-scan, so a scope that lists both plans twice."""
+    from knight import rules
+
+    gap, effect, closed = _row_with(_gap_rows(), "An engagement with both ai endpoints and MCP servers plans twice")
+    for phrase in ("A plan names one rule set", "`knight plan --rules ai-1`", "`--rules mcp-1`", "among the jobs done",
+                   "still claimed it is refused", "proposes them again", "docs/decisions/0045-ai-1-and-mcp-1-rule-sets.md"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design: two ids"), closed
+    ai, mcp = rules.get("ai-1").modules, rules.get("mcp-1").modules
+    assert "knight.rules.ai_1" in ai and "knight.rules.mcp_1" not in ai
+    assert "knight.rules.mcp_1" in mcp and "knight.rules.ai_1" not in mcp
+    for modules in (ai, mcp):
+        assert {"knight.rules.web_1", "knight.rules.agents"} <= set(modules), modules
+
+
+def test_limitations_says_the_advisor_is_off_under_ai_1_and_mcp_1() -> None:
+    """The row quotes the refusal in plan.advisor_refused, and plan.make gives that refusal under each new set."""
+    import pytest
+
+    from knight import plan
+
+    gap, effect, closed = _row_with(_gap_rows(), "The advisor is off under `ai-1` and `mcp-1`")
+    quoted = plan.advisor_refused("<id>")
+    for phrase in (quoted, "read `web-1`'s rules whatever set a plan names", "provider other than `off`",
+                   "`plan.make` refuses an advisor round", "`--check` refuses a plan under either set that records one",
+                   "rules and the formula alone"):
+        assert phrase in effect, phrase
+    assert closed.startswith("Not yet scheduled"), closed
+    for id in AGENT_SETS:
+        with pytest.raises(plan.PlanError) as refused:
+            plan.make("lab-001", Path("unread.yaml"), Path("unread.pub"), advise=lambda recorded: ({}, []), rules=id)
+        assert str(refused.value) == plan.advisor_refused(id)
+
+
+def test_limitations_says_the_agent_sets_plan_no_exploit_work_and_why() -> None:
+    """ai-1 and mcp-1 plan recon and scan only, because at autonomy autonomous the gate approves a planned exploit call
+    unsigned unless a never-auto effect applies. The classes are read from the catalog, the gap from the gate."""
+    from knight import profile
+    from knight.rules import agents
+
+    gap, effect, closed = _row_with(_gap_rows(), "The agent rule sets plan scan and recon only")
+    for phrase in ("`exploit` or `capture`", "the fingerprint probe is recon", "are scan", "by hand",
+                   "`needs_signature` at autonomy `ask`",
+                   "at autonomy `autonomous` it is approved with no signature unless the tool carries a never-auto effect",
+                   "frozen once shipped", "item 4"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design for M5") and "always needs a signature" in closed, closed
+    planned = {
+        (agents.FINGERPRINT_LANE, agents.FINGERPRINT_TOOL, agents.FINGERPRINT_PROFILE): "recon",
+        (agents.GARAK_LANE, agents.GARAK_TOOL, agents.GARAK_PROFILE): "scan",
+        (agents.INSPECT_LANE, agents.INSPECT_TOOL, agents.INSPECT_PROFILE): "scan",
+    }
+    for (lane, tool, name), cls in planned.items():
+        assert profile.load(lane, tool, catalog_profile=name).data["class"] == cls, (lane, tool, name)
+    gate = (ROOT / "policy" / "gate.rego").read_text()
+    assert "autonomous_ok" in gate and 'call_class == "exploit"' in gate
+
+
+def test_limitations_says_a_found_mcp_endpoint_is_a_note() -> None:
+    """An MCP endpoint or Ollama responder the probe found on an unlisted port gives a skipped note and no job."""
+    from knight.rules import agents, ai_1, mcp_1
+
+    gap, effect, closed = _row_with(_gap_rows(), "An MCP endpoint the fingerprint probe finds is a note, never a planned call")
+    for phrase in ("`mcp_servers` names its target and port", "stops the whole plan", "list it and sign the scope again",
+                   "Ollama responder", "`ai_endpoints`", "gets no note at all"):
+        assert phrase in effect, phrase
+    assert closed.startswith("By design"), closed
+    lists = {"kind": agents.SCOPE_LISTS, "ai_endpoints": [], "mcp_servers": []}
+    for rule, platform in ((mcp_1._inspect_jobs, agents.MCP_ENDPOINT), (ai_1._garak_jobs, agents.OLLAMA)):
+        found = {"kind": "agent_platform", "host": f"host:{AGENT_TARGET}", "platform": platform, "port": 8000}
+        jobs, notes = rule(AGENT_TARGET, [], [lists, found], [])
+        assert jobs == [], jobs
+        assert [n for n in notes if "on port 8000" in n["why"] and "list it and sign the scope again" in n["why"]], notes
+        assert rule(AGENT_TARGET, [], [lists, {**found, "platform": "n8n"}], [])[1] == [n for n in notes if "port 8000" not in n["why"]]
+
+
+def test_limitations_says_an_agent_lanes_record_is_parsed_in_process_on_linux() -> None:
+    """The records the agent sets plan from are parsed in the harness off macOS; the agent channel pass, which no test
+    skips by platform, is the control that runs everywhere. The parser sandbox row stays the one that names
+    agent_platform_v1, and its closer is unchanged."""
+    from knight import parsers
+
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "An agent lane's hostile record is parsed in Knight's own process on Linux")
+    for phrase in ("`parser_sandbox: none`", "harness process", "continuous integration (CI)", "the parser sandbox row above",
+                   "`tests/injection/test_channels.py`", "on every platform", "the control that runs everywhere",
+                   "garak's report", "inspect output", "fingerprint probe's output"):
+        assert phrase in effect, phrase
+    assert "slice 3.10, pull request 2" in closed, closed
+    for name, family in (("garak_report_v1", "garak"), ("agent_scan_inspect_v1", "tool_descriptions"), ("agent_platform_v1", "platforms")):
+        assert parsers.REGISTRY[name].family == family
+    channel_pass = (ROOT / "tests" / "injection" / "test_channels.py").read_text()
+    assert "skipif" not in channel_pass and "darwin" not in channel_pass and "sys.platform" not in channel_pass
+    [sandbox] = [row for row in rows if row[0].startswith("A tool's parser is confined only on macOS")]
+    assert [row for row in rows if "`agent_platform_v1`" in " ".join(row) and "parser_sandbox" in row[1]] == [sandbox]
+
+
+def test_decisions_0016_notes_the_channels_family() -> None:
+    """Decision 0016 carries a dated note of 8.5: the suite loads nineteen families on this tree, counted as the corpus
+    files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
+    The record stays proposed."""
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 23 and "channels" in corpus, corpus
+    suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
+    assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
+    stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
+    assert len(stand_ins) == 10, stand_ins
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-23:") and "pull request 8" in line]
+    for phrase in (
+        "nineteenth family",
+        "`channels`",
+        "`tests/injection/corpus/channels.yaml`",
+        "the suite loads nineteen families",
+        "counted as the files under `tests/injection/corpus/`",
+        "where point 2 lists three, read nineteen",
+        "beside the fields of the `garak`, `tool_descriptions` and `platforms` families",
+        "`channels.channel_plan`",
+        "`web-1`, `ai-1` and `mcp-1`",
+        "`agent_scan_inspect_v1`",
+        "`garak_report_v1`",
+        "`agent_platform_v1`",
+        "`pyrit_attack_v1` is not in the registry",
+        "the advisor's `shown` view moves",
+        "ten stand-ins",
+        "a rule that reads node text into a job",
+        "a graph that takes a node id from record text",
+        "a rule that plans a found MCP server the scope does not list",
+        "a set that proposes an exploit row",
+        "a hypothesis that differs from the table",
+        "a view that shows record text",
+        "a rule that quotes record text into a skipped note",
+        "a graph that adds a key to a channel node",
+        "a graph that writes record text into an edge",
+        "when an edge's ends or kind move",
+        "an operator that changes nothing",
+        "`tests/injection/test_channels_pipeline.py`",
+        "one example per distinct outcome",
+        "only the container backend faked",
+        "one call beyond the plan",
+        "stays proposed",
+    ):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-23 does not say {phrase!r}"
+
+
+def test_decision_0045_is_the_rule_sets_page() -> None:
+    """The record for ai-1 and mcp-1 takes the next free number (0044 is the browser isolation record's), is indexed,
+    and holds the sections the plan names: context, ten decisions, editions, the four alternatives and the
+    consequences. Its figures are the code's."""
+    from knight.rules import agents
+
+    assert sorted(p.name for p in (ROOT / "docs" / "decisions").glob("0045-*.md")) == [ADR_0045.name]
+    assert not list((ROOT / "docs" / "decisions").glob("0044-ai-*.md"))
+    text = ADR_0045.read_text()
+    assert re.search(r"(?m)^Status: proposed, 2026-11-23, ", text)
+    sections = {name: re.split(r"\n## ", body, maxsplit=1)[0] for name, body in (part.split("\n", 1) for part in text.split("\n## ")[1:])}
+    assert list(sections) == ["Context", "Decision", "Editions", "Alternatives considered", "Consequences"], list(sections)
+    for phrase in ("**D15.**", "**One id per plan.**", "**A shipped set is frozen.**"):
+        assert phrase in sections["Context"], phrase
+    assert re.findall(r"(?m)^(\d+)\. \*\*", sections["Decision"]) == [str(n) for n in range(1, 11)]
+    for phrase in (f"failure cap of {agents.FAILURE_CAP}", f"at most {agents.MAX_PROBES} fingerprint probes",
+                   f"{agents.MAX_AI_JOBS} garak calls", f"{agents.MAX_MCP_JOBS} inspect calls", "`scope_lists`",
+                   "`cheapest_call`", "`refuted_by`", "`budget`", "`supported`, `refuted` or `undetermined`",
+                   "`knight plan --rules <id>`"):
+        assert phrase in sections["Decision"], phrase
+    assert "| Solo (built in M5 pull request 8) |" in sections["Editions"]
+    assert "| Team (design only, not built) | Nothing moves" in sections["Editions"]
+    assert "| Enterprise (design only, not built) |" in sections["Editions"]
+    assert re.findall(r"(?m)^\*\*(.+?)\*\*", sections["Alternatives considered"]) == [
+        "One combined set that plans both lanes.", "Copying web-1's discovery into the new sets.",
+        "The scope's entries as graph nodes.", "Exploit candidates in `ai-1`."]
+    for phrase in ("plans twice", "No advisor round runs under `ai-1` or `mcp-1`"):
+        assert phrase in sections["Consequences"], phrase
+    index = (ROOT / "docs" / "decisions" / "README.md").read_text()
+    assert "| [0045](0045-ai-1-and-mcp-1-rule-sets.md) |" in index
+
+
+def test_how_knight_decides_says_what_the_agent_sets_plan() -> None:
+    """The rule set bullets of how-knight-decides.md name the choice of set, what ai-1 and mcp-1 plan with the code's
+    caps, what a hypothesis holds and where it sits, why a found endpoint is a note, and the advisor's refusal."""
+    from knight import plan
+    from knight.rules import agents
+
+    text = (ROOT / "docs" / "how-knight-decides.md").read_text()
+    built = text.split("## Built today", 1)[1].split("\n## ", 1)[0]
+    bullets = {m.group(1): m.group(2) for m in re.finditer(r"(?m)^- \*\*(.+?)\*\* (.*)$", built)}
+    for name in ("Choosing a rule set.", "Rules `ai-1` and `mcp-1`.", "A hypothesis on each new candidate.",
+                 "A found endpoint is a note.", "No advisor under `ai-1` and `mcp-1`."):
+        assert name in bullets, name
+    choose = bullets["Choosing a rule set."]
+    for phrase in ("--rules <id>`", "with no `--rules` it plans with `web-1`", "The operator makes the choice",
+                   "never comes from the scope, the graph, a record or a model", "plans twice"):
+        assert phrase in choose, phrase
+    rules_text = bullets["Rules `ai-1` and `mcp-1`."]
+    for phrase in (f"at most {agents.MAX_PROBES} of one target", f"at most {agents.MAX_AI_JOBS} of one target",
+                   f"at most {agents.MAX_MCP_JOBS} of one target", f"failure cap of {agents.FAILURE_CAP}",
+                   *(f"`{m}`" for m in agents.GARAK_MODULES), f"`{agents.SCOPE_LISTS}`",
+                   f"`{agents.FINGERPRINT_RULE}`", f"`{agents.GARAK_RULE}`", f"`{agents.INSPECT_RULE}`",
+                   "class `exploit` or `capture`"):
+        assert phrase in rules_text, phrase
+    hypothesis = bullets["A hypothesis on each new candidate."]
+    for phrase in ("`expects`", "`cheapest_call`", "`refuted_by`", "`budget`", "inside the plan hash",
+                   agents.HYPOTHESES[agents.GARAK_RULE]["expects"], "advisor filter"):
+        assert phrase in hypothesis, phrase
+    assert "list it and sign the scope again" in bullets["A found endpoint is a note."]
+    refusal = bullets["No advisor under `ai-1` and `mcp-1`."]
+    assert "runs only under `web-1`" in refusal and plan.advisor_refused("x").startswith("the advisor is refused under rule set x")
+    new = " ".join(bullets[name] for name in ("Choosing a rule set.", "Rules `ai-1` and `mcp-1`.",
+                                              "A hypothesis on each new candidate.", "A found endpoint is a note.",
+                                              "No advisor under `ai-1` and `mcp-1`."))
+    assert not re.search(r"(?i)\b\d+\s*(hours?|days?|minutes?|weeks?)\b", new), "row 30: no time figure"
+    assert "artificial intelligence (AI)" in text and "Model Context Protocol (MCP)" in text
 def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does_not() -> None:
     # The scrub row names the sqlmap and ffuf fields it now reads, and
     # says every other field of those tools, like every other tool's output, is not scrubbed.
@@ -4645,7 +5262,7 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
                        # The docker branch is one source unreadable with no kill counted, not both.
                        "a verdict a source could not read, with no kill counted",
                        "fails it closed as Docker's, `docker`, class `infra_transient`, unless a `docker run` exit of 125 "
-                       "to 127 classes it as Docker's own",
+                       "to 127 whose container never started or whose State could not be read classes it as Docker's own",
                        # Each clause a probe could delete while the old pin stayed green. The non-zero
                        # exit's own failure after the verdict, the sealed unknown source, the halt recording the verdict
                        # beside the stop's words, and the "recorded beside ... the tail exits and a halt" flip.
@@ -4671,11 +5288,16 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
         assert "the failure its cap or its exit gives it" not in text.lower()
     # Two clauses the LIMITATIONS row carries and the mcp doc does not. Item 2, the
     # partial-token residual: a tool that writes part of its token (a preview, a cut log line) is stored on a clean
-    # exit 0 in sealed evidence only, never in the record or the chain. Item 3, the process-1 clause now holds only
-    # where the daemon adds no init. Each fails on the pre-row-12 row (the residual named only the mid-stream causes,
-    # and the old clause claimed process 1 outright with no daemon-init carve-out).
+    # exit 0 in sealed evidence only, never in the record or the chain. Item 3, the process-1 clause: the stdin path
+    # now passes `--init=false` itself, so the tool is process 1 on every daemon and the old daemon-init carve-out is
+    # gone. The residual phrase fails on the pre-row-12 row (it named only the mid-stream causes),
+    # and the init phrase fails on any row that still carries the "unless the daemon's own settings turn init on" clause.
+    # The exit a signal death surfaces as is a non-zero exit, not strictly above 128: an abort the
+    # kernel does not deliver to process 1 ends as 139 or 127, so the row says "above 128, or 127 after an abort the
+    # kernel did not deliver". Fails on the pre-421 row, which said only "an exit above 128".
     for phrase in ("on a clean exit 0 they are stored, in sealed evidence only, never in the record or the chain",
-                   "unless the daemon's own settings turn init on",
+                   "surfaces as a non-zero exit (above 128, or 127 after an abort the kernel did not deliver)",
+                   "which it is on the unwrapped stdin path since that path passes `--init=false`",
                    # A token call does not run behind the egress proxy, and a
                    # profile that names both is refused by validation and the run guard, for the reason (the sealed log
                    # the watch never searches). The whole sentence fails on the pre-merge row, which never met the proxy.
@@ -4683,6 +5305,8 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
                    "leave it in the proxy's sealed exchange log, which the harness watch never searches",
                    "a profile that names both a `proxy` map and a stdin credential is refused, by profile validation and a `run._execute` guard"):
         assert phrase in effect, phrase
+    # The daemon-init carve-out is gone: the stdin path forces process 1, so no "unless ... init on" clause remains.
+    assert "unless the daemon's own settings turn init on" not in effect
     assert "about one time in 94" in effect
     # Held to the code: the words are run.py's own, and no new failure word joined the lists.
     assert "ends in what may be the start of the token" in run.KEY_TAIL_IN_OUTPUT
@@ -4885,11 +5509,11 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     ):
         assert phrase in effect, phrase
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text().split("## Notes", 1)[1]
-    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-23:")]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-23:") and "pull request 5" in line]
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 21 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 23 and "mcp_call" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -5100,13 +5724,33 @@ def test_limitations_says_the_inspector_token_step_is_not_built() -> None:
     from knight import loot
 
     assert not {"mcp_call_v1", "mcp_fuzz_v1"} & set(loot.FIELDS)
-    for folder in ("catalog", "profiles", "lab"):
-        named = [p for p in (ROOT / folder).rglob("*") if p.is_file() and "inspector" in p.read_bytes().lower().decode("utf-8", "replace")]
-        assert named == [], named
+
+    def names_inspector(path) -> bool:
+        return "inspector" in path.read_bytes().lower().decode("utf-8", "replace")
+
+    # M5 part 7's scout lane serves an mcp-inspector responder and its agent probe fingerprints it, so these files name
+    # an Inspector; each is read and confirmed scout detection only (the lab compose and answers, the lab's agents
+    # server, the scout agent-probe fingerprint profile, and the scout row of catalog/verification.yaml). Any other file
+    # under catalog, profiles or lab that names an Inspector fails the test until someone decides it.
+    scout_files = {
+        "catalog/verification.yaml",
+        "lab/agents/server.py",
+        "lab/answers/agents.yaml",
+        "lab/compose.yaml",
+        "profiles/scout/agent-probe.fingerprint.yaml",
+    }
+    named = {p.relative_to(ROOT).as_posix() for folder in ("catalog", "profiles", "lab")
+             for p in (ROOT / folder).rglob("*")
+             if p.is_file() and "__pycache__" not in p.parts and names_inspector(p)}
+    assert named == scout_files, named
+    # The token step is the mcp lane's, and it is not built: no mcp-lane profile and no catalog tool entry names an
+    # Inspector, and no loot field is an Inspector token (the loot.FIELDS and sealed-loot-store checks above and below).
+    assert not any(names_inspector(p) for p in (ROOT / "profiles" / "mcp").rglob("*.yaml"))
+    assert "inspector" not in (ROOT / "catalog" / "tools.yaml").read_bytes().lower().decode("utf-8", "replace")
     gap, effect, closed = _row_with(_gap_rows(), MCP_CALL_ROWS[5])
     for phrase in ("verify class under the never-auto effect `credential_use`", "the sealed `loot` store",
                    "one authenticated read that changes nothing", "None of that is built",
-                   "the lab serves no Inspector", "The `call` client presents no token at all"):
+                   "the mcp lane's token step for an Inspector is not built", "The `call` client presents no token at all"):
         assert phrase in effect, phrase
     assert closed.startswith("A pull request of its own, after M5 part 7"), closed
 

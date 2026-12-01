@@ -59,6 +59,12 @@ TARGET = "juice-shop.lab.test"
 APPROVED = "172.18.0.2"
 ORIGIN = f"http://{TARGET}:3000"
 RANGE = "198.51.100.0/24"
+# The agent platform the agent-probe flowise fixture names, and the version it reports. The version is the one value a
+# platform wrote that the scout parser keeps (held to digits and dots). The report prints it in both tiers by design, so
+# the canary issues it as a marked target value under the named `version` excuse (it is watched, but its printing in
+# both tiers is not a leak), not among the test's own words. The finding's title and origin url are Knight's own.
+SCOUT_PLATFORM = "flowise"
+SCOUT_VERSION = "3.1.4"
 FIXTURES = ROOT / "tests" / "fixtures"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?|[0-9]{8}T[0-9]+Z")
 NUMBER = re.compile(r"[-+]?[0-9]+(\.[0-9]+)?")
@@ -113,6 +119,13 @@ class Ledger:
     def issue(self, cls: str, source: str, kind: str, shape: str = "plain", value: str | None = None,
               forms: tuple[str, ...] = (), excuse: str | None = None) -> str:
         assert excuse is None or excuse in EXCUSES.values(), f"an excuse that EXCUSES does not name: {excuse}"
+        if excuse == VERSION:
+            from knight import parse
+            report = importlib.import_module("knight.report")
+            assert value is not None and parse.AGENT_VERSION_TEXT.fullmatch(value), \
+                f"the version excuse needs a value of digits and dots (parse.AGENT_VERSION_TEXT): {value!r}"
+            assert report._version_shown(value), \
+                f"the version excuse needs a value the sanitized tier prints (report._version_shown): {value!r}"
         made = value if value is not None else self.fresh()
         self.issued.setdefault(made, Issued(made, cls, source, kind, shape, forms, excuse))
         return made
@@ -201,8 +214,9 @@ def own() -> frozenset[str]:
     lab = walk(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8")))
     return frozenset({*(s for _at, s in lab), ENGAGEMENT, "tester", TARGET, APPROVED, RANGE, "proof_stale", "0a1b2c3d", "{}", "max_depth",
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
-                      *(f"{p}{n}" for p in "mgs" for n in range(10)), "sq1", "ff1", MCP_SERVER, MCP_PATH, f"http://{TARGET}:{MCP_PORT}{MCP_PATH}",
-                      AI_ENDPOINT["id"]})
+                      *(f"{p}{n}" for p in "mgs" for n in range(10)), "sq1", "ff1", "ap1", "ap2",
+                      findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
+                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"]})
 
 
 def is_word(text: str) -> bool:
@@ -310,9 +324,10 @@ AWKWARD_KINDS = ("path", "param", "query_value", "excerpt", "owner")
 AWKWARD_SHAPES = ("markdown", "upper", "space", "non_ascii", "percent", "prefix", "three")
 SHORT = "short: a value under 4 characters is left alone unless it is shaped like a path, URL, address or host (LIMITATIONS)"
 STATEMENT = "the report prints no attestation statement"
+VERSION = "version: the digits and dots a platform wrote about itself, which the scout parser keeps and the report prints in both tiers by design"
 # Every excuse an issued value may carry, by name; `Ledger.issue` refuses any other, and the test pins where each is used.
 # A ZAP title is judged like any other leaf; its excuse is gone.
-EXCUSES = {"short": SHORT, "statement": STATEMENT}
+EXCUSES = {"short": SHORT, "statement": STATEMENT, "version": VERSION}
 
 
 def awkward(ledger: Ledger, kind: str, shape: str) -> list[str]:
@@ -473,6 +488,39 @@ def call_scans(ledger: Ledger) -> None:
     raw = (FIXTURES / "mcp_call" / "call-ok.json").read_bytes()
     keep_record(ledger, "mcp_call_v1", raw, {**INSPECT, "tool": "mcp-call", "profile": "call", "run_id": "m4"},
                 {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+
+
+def scout_scans(ledger: Ledger) -> None:
+    """Two agent-probe fingerprint calls of an exposed agent platform at the canary's web origin, through the scout
+    lane's parser (agent_platform_v1), and the verdict knight verify writes on the second probe. The fixture
+    tests/fixtures/agent_probe/flowise.jsonl names flowise answering without credentials at version 3.1.4, so collect
+    lists one scout candidate and the reproduced verdict moves it to verified. The probe prints no body or header value;
+    the parser keeps the platform id, the closed words it chose, a version of digits and dots and body hashes, so the
+    finding and its verdict hold the platform, that version and the auth value alone. The version is the one byte the
+    platform wrote that reaches both tiers, by design: it is issued as a marked value under the named `version` excuse,
+    so the judge checks the full tier holds it and the sanitized tier prints it on exactly the two section 4 lines that
+    print a version (the Affected line and the Probed again line) and nowhere else, not just that the build read it. The
+    verdict entry
+    is the one knight verify appends (findings._scout_second_look gives its result, reason, present, version, auth value
+    and table hash), as test_verify's scout case shows it."""
+    ledger.issue("S", "scout_version", "version", value=SCOUT_VERSION, excuse=VERSION)
+    raw = (FIXTURES / "agent_probe" / "flowise.jsonl").read_bytes()
+    probe = {"engagement": ENGAGEMENT, "lane": "scout", "tool": "agent-probe", "profile": "fingerprint", "target": TARGET,
+             "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000}}
+    origin = {"origin": {"scheme": "http", "port": 3000}}
+    keep_record(ledger, "agent_platform_v1", raw, {**probe, "run_id": "ap1"}, origin, {"target": TARGET})
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "scout"]
+    second = keep_record(ledger, "agent_platform_v1", raw, {**probe, "run_id": "ap2"}, origin, {"target": TARGET})
+    data = second["data"]
+    body = records.open(ENGAGEMENT).read_record(data)
+    v = findings._scout_second_look(f, body)
+    assert v.result == "reproduced", v.reason
+    entry = {"finding": f["id"], "replay_entry": second["seq"], "replay_entries": [second["seq"]], "run_id": data["run_id"],
+             "record": data["record"], "record_sha256": data["record_sha256"], "evidence_sha256": data["evidence_sha256"],
+             "source_entries": [s["chain_seq"] for s in f["sources"]], "present": v.present, "version": v.version,
+             "auth_required": v.auth_required, "result": v.result, "reason": v.reason, "table_sha256": v.criteria_sha256,
+             "by": dict(findings.VERIFIER)}
+    audit.append(ENGAGEMENT, "finding_replayed", entry)
 
 
 # The garak fixed-probes call of the canary's AI endpoint, the signed scope's ai_endpoints entry it names, and the
@@ -734,6 +782,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     mcp_scans(ledger)
     fuzz_scans(ledger)
     call_scans(ledger)
+    scout_scans(ledger)
     ai_found = garak_scan(ledger)
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)
@@ -900,6 +949,21 @@ def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]
             continue
         if k not in (met if i.cls == "S" else channels):
             out.append(f"{name}: planted, and the walk never met it: the report read it through a reader the test does not spy on")
+        if i.excuse == VERSION:
+            # The version is the one target byte the report keeps. It prints in exactly the two section 4 version slots,
+            # "version <v>, auth_required ...", on the Affected line and the Probed again line, in both tiers. On the
+            # reader's text (which unescapes and strips the code span): the slot stands twice and the bare value twice
+            # (the "and nowhere else" check), and the two lines holding the slot are one Affected line and one Probed
+            # again line, so both slots on one line and none on the other is caught, as the per-line pin did at 9b2ecb21.
+            from test_report import text_of
+            for tier, raw in (("full", c.full), ("sanitized", c.sanitized)):
+                t = text_of(raw).lower()
+                slots = [ln for ln in t.splitlines() if f"version {k}, auth_required" in ln]
+                if (t.count(f"version {k}, auth_required") != 2 or t.count(k) != 2 or len(slots) != 2
+                        or sum("affected" in ln for ln in slots) != 1 or sum("probed again" in ln for ln in slots) != 1):
+                    out.append(f"{name}: the {tier} tier must hold the version on exactly the two section 4 slots, the "
+                               f"Affected line and the Probed again line, and nowhere else")
+            continue
         if i.excuse is not None:
             continue
         if i.cls == "S":

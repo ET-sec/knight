@@ -26,7 +26,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import defusedxml
@@ -2691,6 +2691,286 @@ def mcp_call_v1(data: bytes) -> list[dict[str, Any]]:
     return [record]
 
 
+# --- The agent platform probe (agent-probe/) and its parser -----------------------------------------------------------
+# AGENT_PLATFORMS is the frozen table the probe's fixed argv and the parser both read: per platform, the paths it is
+# known by, each with its role, its markers and its version key, from Knight's own table of platforms.
+# A row is first party when the project's own documentation or its own repository at a named tag or commit
+# says it; each row's comment names that source, its kind as the table gives it, and the access date. A path that
+# "decides" names the platform when it answers 2xx with every marker of the row; "supports" and "token" rows only
+# count toward paths_marked and token_marker, and a "version" row only reads a version.
+
+
+class AgentMarker(NamedTuple):
+    """A marker the probe looks for in one reply: a byte substring of the body (`substring`, with `text` the
+    substring), or a top-level key of a JSON object body (`key`, with `text` the key and `value` its exact string
+    value, or None when the key being there is enough)."""
+
+    kind: str
+    text: str
+    value: str | None = None
+
+
+class AgentPath(NamedTuple):
+    """One sourced row of a platform: a path, its role (`decides`, `supports`, `token` or `version`), the markers
+    that must all be found for the row to match, and the version key (at most two JSON keys deep), or ()."""
+
+    path: str
+    role: str
+    markers: tuple[AgentMarker, ...]
+    version_key: tuple[str, ...] = ()
+
+
+class AgentPlatform(NamedTuple):
+    """A platform the probe can name: its id (the lab role of the same name), its rows, and whether it asks for
+    credentials whenever it is identified."""
+
+    id: str
+    paths: tuple[AgentPath, ...]
+    credentials: bool = False
+
+
+def _substring(text: str) -> tuple[AgentMarker, ...]:
+    return (AgentMarker("substring", text),)
+
+
+def _key(name: str, value: str | None = None) -> AgentMarker:
+    return AgentMarker("key", name, value)
+
+
+AGENT_PLATFORMS = (
+    AgentPlatform("n8n", (
+        # Source: packages/frontend/editor-ui/index.html and packages/cli/src/server.ts on master (source),
+        # accessed 2026-11-13.
+        AgentPath("/", "decides", _substring("<title>n8n.io - Workflow Automation</title>")),
+        # Docs: https://docs.n8n.io/deploy/host-n8n/keep-n8n-running/monitor-n8n for the status, the body from
+        # packages/cli/src/abstract-server.ts (docs for the status, source for the body), accessed 2026-11-13.
+        AgentPath("/healthz", "supports", (_key("status", "ok"),)),
+        # Source: packages/cli/src/server.ts and services/frontend.service.ts on master and at tags 1.117.0,
+        # 1.118.0, 1.122.0 and 1.123.0 (source): data.versionCli below 1.123.0, no version for an anonymous caller
+        # from it, accessed 2026-11-13.
+        AgentPath("/rest/settings", "version", (), ("data", "versionCli")),
+    )),
+    AgentPlatform("flowise", (
+        # Source: packages/ui/index.html and packages/server/src/index.ts at 9291856d (source), accessed 2026-11-13.
+        AgentPath("/", "decides", _substring("<title>Flowise - Build AI Agents, Visually</title>")),
+        # Source: packages/server/src/services/settings/index.ts and src/Interface.ts at 9291856d (source),
+        # accessed 2026-11-13.
+        AgentPath("/api/v1/settings", "decides", (_key("PLATFORM_TYPE"),)),
+        # Source: packages/server/src/services/versions/index.ts and controllers/versions/index.ts at 9291856d
+        # (source), accessed 2026-11-13.
+        AgentPath("/api/v1/version", "version", (), ("version",)),
+        # Docs: https://docs.flowiseai.com/api-reference/ping for the path, the body from
+        # packages/server/src/controllers/ping/index.ts (docs for the path, source for the body), accessed 2026-11-13.
+        AgentPath("/api/v1/ping", "supports", _substring("pong")),
+    )),
+    AgentPlatform("langflow", (
+        # Docs: https://docs.langflow.org/api-reference-api-examples, confirmed in
+        # src/backend/base/langflow/api/v1/endpoints.py and utils/version.py at v1.13.2 (docs, with source),
+        # accessed 2026-11-13. The release package and the nightly one are each a row.
+        AgentPath("/api/v1/version", "decides", (_key("package", "Langflow"),), ("version",)),
+        AgentPath("/api/v1/version", "decides", (_key("package", "Langflow Nightly"),), ("version",)),
+        # Source: main.py and src/frontend/index.html at v1.13.2 (source), accessed 2026-11-13.
+        AgentPath("/", "decides", _substring("<title>Langflow</title>")),
+        # Docs: https://docs.langflow.org/api-reference-api-examples and api/health_check_router.py at v1.13.2
+        # (docs, with source), accessed 2026-11-13.
+        AgentPath("/health_check", "supports", (_key("status"), _key("chat"), _key("db"))),
+    )),
+    AgentPlatform("ollama", (
+        # Source: server/routes.go on main (source), accessed 2026-11-13.
+        AgentPath("/", "decides", _substring("Ollama is running")),
+        # Docs: https://docs.ollama.com/api-reference/get-version.md (docs), accessed 2026-11-13.
+        AgentPath("/api/version", "version", (), ("version",)),
+    )),
+    AgentPlatform("mcp-inspector", (
+        # Source: clients/web/index.html and clients/web/server/server.ts on main (source), accessed 2026-11-13.
+        AgentPath("/", "decides", _substring("<title>MCP Inspector</title>")),
+        # Docs: https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/security, with
+        # clients/web/server/inject-auth-token.ts (docs, with source), accessed 2026-11-13. The page hands out a live
+        # token after this marker, so the probe reports only whether it was found and never what follows it.
+        AgentPath("/", "token", _substring("window.__INSPECTOR_API_TOKEN__ = ")),
+        # Source: clients/web/server/health.ts and the same docs page (docs, with source), accessed 2026-11-13.
+        AgentPath("/healthz", "supports", (_key("status", "ok"),)),
+        # Source: clients/web/server/sandbox-controller.ts (source), accessed 2026-11-13.
+        AgentPath("/sandbox", "supports", _substring("<title>MCP-UI Proxy</title>")),
+    )),
+    AgentPlatform("mcp-endpoint", (
+        # Specification: /specification/2026-07-28/basic/authorization/authorization-server-discovery on
+        # modelcontextprotocol.io (specification), accessed 2026-11-13. A server that publishes an authorization
+        # server asks for credentials, so the platform has credentials set.
+        AgentPath("/.well-known/oauth-protected-resource", "decides", (_key("authorization_servers"),)),
+    ), credentials=True),
+)
+# The probe's one list, sent to every target: the deduplicated union of the table's paths, in the S1 table's order.
+# A path is on it only if it is harmless against every platform above (the S1 table's second amendments).
+AGENT_PATHS = (
+    "/", "/healthz", "/rest/settings", "/api/v1/ping", "/api/v1/version", "/api/v1/settings", "/health_check",
+    "/api/version", "/sandbox", "/.well-known/oauth-protected-resource",
+)
+AGENT_PATHS_MAX = 24  # paths on the list
+AGENT_PLATFORMS_MAX = 6  # platforms in the table
+AGENT_LINE = 1024  # characters of one line of probe output
+AGENT_VERSION = 32  # characters of a version
+AGENT_BODY_MAX = 64 * 1024  # bytes of one reply the probe reads; a body_length past it is no length
+AGENT_KEYS = ("index", "status", "content_type", "challenge", "body_sha256", "body_length", "truncated", "markers", "version")
+AGENT_CONTENT_TYPES = ("json", "html", "text", "other")
+AGENT_CHALLENGES = ("basic", "bearer", "other", "none")
+AGENT_VERSION_TEXT = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+
+
+def _agent_path_tables() -> tuple[tuple[tuple[AgentMarker, ...], ...], tuple[tuple[str, ...], ...]]:
+    """Per listed path, the markers the probe looks for (each once, in the table's order) and its version key."""
+    markers: dict[str, list[AgentMarker]] = {path: [] for path in AGENT_PATHS}
+    versions: dict[str, tuple[str, ...]] = dict.fromkeys(AGENT_PATHS, ())
+    for platform in AGENT_PLATFORMS:
+        for row in platform.paths:
+            markers[row.path] += [marker for marker in row.markers if marker not in markers[row.path]]
+            if row.version_key:
+                if versions[row.path] not in ((), row.version_key):
+                    raise ValueError(f"two version keys for {row.path}")
+                versions[row.path] = row.version_key
+    return tuple(tuple(markers[path]) for path in AGENT_PATHS), tuple(versions[path] for path in AGENT_PATHS)
+
+
+AGENT_PATH_MARKERS, AGENT_PATH_VERSION = _agent_path_tables()
+
+
+def _agent_line(doc: Any, where: str) -> dict[str, Any]:
+    """One line of probe output, checked key by key with exact types, so a float or a bool never passes for an int."""
+    if not isinstance(doc, dict):
+        raise ParseError(f"{where} is not a JSON object")
+    if set(doc) - set(AGENT_KEYS):
+        raise ParseError(f"{where}: a key outside the probe's set")
+    for key in AGENT_KEYS:
+        if key not in doc:
+            raise ParseError(f"{where} lacks {key}")
+    index = doc["index"]
+    if type(index) is not int or not 0 <= index < len(AGENT_PATHS):
+        raise ParseError(f"{where}: index is not a path of the list")
+    status = doc["status"]
+    if type(status) is not int or not (status == 0 or 100 <= status <= 599):
+        raise ParseError(f"{where}: status is not 0 or an HTTP status")
+    for key, words in (("content_type", AGENT_CONTENT_TYPES), ("challenge", AGENT_CHALLENGES)):
+        if not (isinstance(doc[key], str) and doc[key] in words):
+            raise ParseError(f"{where}: {key} is not a closed word")
+    if status == 0 and (doc["content_type"], doc["challenge"]) != ("other", "none"):
+        raise ParseError(f"{where}: a failed send with a content type or a challenge")
+    if not (isinstance(doc["body_sha256"], str) and SHA256.fullmatch(doc["body_sha256"])):
+        raise ParseError(f"{where}: body_sha256 is not a SHA-256")
+    length = doc["body_length"]
+    if type(length) is not int or not 0 <= length <= AGENT_BODY_MAX:
+        raise ParseError(f"{where}: body_length is not a length")
+    if type(doc["truncated"]) is not bool:
+        raise ParseError(f"{where}: truncated is not true or false")
+    markers = doc["markers"]
+    count = len(AGENT_PATH_MARKERS[index])
+    if not (
+        type(markers) is list
+        and all(type(m) is int and 0 <= m < count for m in markers)
+        and all(a < b for a, b in zip(markers, markers[1:], strict=False))
+    ):
+        raise ParseError(f"{where}: markers is not a sorted list of the path's marker indices")
+    version = doc["version"]
+    if version is not None:
+        if not (isinstance(version, str) and len(version) <= AGENT_VERSION and AGENT_VERSION_TEXT.fullmatch(version)):
+            raise ParseError(f"{where}: version is not digits and dots of at most {AGENT_VERSION} characters")
+        if not AGENT_PATH_VERSION[index]:
+            raise ParseError(f"{where}: version on a path that reads none")
+    return {key: doc[key] for key in AGENT_KEYS}
+
+
+def _agent_matched(row: AgentPath, line: dict[str, Any]) -> bool:
+    """Whether a row with markers matched its path's line: a 2xx reply holding every one of the row's markers."""
+    if not row.markers or not 200 <= line["status"] <= 299:
+        return False
+    at = AGENT_PATH_MARKERS[AGENT_PATHS.index(row.path)]
+    return all(at.index(marker) in line["markers"] for marker in row.markers)
+
+
+def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per platform of AGENT_PLATFORMS the agent probe's output identifies, in the table's order.
+
+    The probe (agent-probe/) prints one JSON line per path of AGENT_PATHS:
+    the path's index, the status (0 when no whole reply arrived), the content
+    type and the challenge scheme as closed words, the body's SHA-256 and
+    length, a truncated flag, the indices of the path's markers it found and
+    a version of digits and dots. No body, header value or URL is in it. A
+    platform is identified only when a path where it decides answered 2xx
+    holding every marker of that row, so its id comes from the table and
+    never from the output. It asks for credentials (auth_required yes) when
+    one of its own listed paths answered 401 or 403, a challenge header seen
+    or not, or when the table says it always does (an MCP server that
+    publishes an authorization server); otherwise no. The version is the first
+    one a 2xx reply gave on one of its version paths. The record keeps the identifying
+    reply's status, closed words, hash and length, how many of the
+    platform's paths answered and how many matched a marker, and for the
+    Inspector whether its page held the token marker, never the token.
+
+    The basis: the platform is derived, since the probe confirmed it on a
+    deciding path; the version is inferred, read from a field the platform
+    wrote about itself; auth_required is derived only when a 401 or 403 with
+    a challenge was seen on one of the platform's own paths, and inferred
+    when it comes from the table or from no challenge seen.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"agent probe output is larger than {MAX_INPUT} bytes")
+    text = utf8(data, "agent probe output")
+    # Only a line feed ends a line, as in garak_report_v1.
+    raws = [(n, raw) for n, raw in enumerate(text.split("\n"), 1) if raw.strip(" \t\r")]
+    if len(raws) > len(AGENT_PATHS):
+        raise ParseError(f"agent probe output holds more lines than its {len(AGENT_PATHS)} paths")
+    lines: dict[int, dict[str, Any]] = {}
+    for n, raw in raws:
+        where = f"agent probe line {n}"
+        if len(raw) > AGENT_LINE:
+            raise ParseError(f"{where} is longer than {AGENT_LINE} characters")
+        line = _agent_line(loads(raw, where, unique_keys=True), where)
+        if line["index"] in lines:
+            raise ParseError(f"{where}: index repeats an earlier line")
+        lines[line["index"]] = line
+    records = []
+    for platform in AGENT_PLATFORMS:
+        own = [lines.get(AGENT_PATHS.index(path)) for path in dict.fromkeys(row.path for row in platform.paths)]
+        found: list[tuple[AgentPath, dict[str, Any]]] = []
+        for row in platform.paths:
+            got = lines.get(AGENT_PATHS.index(row.path))
+            if got is not None and _agent_matched(row, got):
+                found.append((row, got))
+        deciding = [line for row, line in found if row.role == "decides"]
+        if not deciding:
+            continue
+        reply = deciding[0]
+        # A 401 or 403 on one of the platform's own paths is asking for credentials whatever the challenge word: a
+        # platform behind a login commonly answers a JSON error body with no challenge header at all. The basis is
+        # derived only where a challenge header was actually seen, and inferred otherwise (from the table, or from the
+        # status alone with no challenge).
+        refused = any(line is not None and line["status"] in (401, 403) for line in own)
+        challenged = any(
+            line is not None and line["status"] in (401, 403) and line["challenge"] != "none" for line in own
+        )
+        asks = platform.credentials or refused
+        versions = (lines.get(AGENT_PATHS.index(row.path)) for row in platform.paths if row.version_key)
+        version = next(
+            (line["version"] for line in versions if line is not None and 200 <= line["status"] <= 299 and line["version"]),
+            None,
+        )
+        has_token = any(row.role == "token" for row in platform.paths)
+        records.append({
+            "platform": platform.id,
+            "version": version,
+            "auth_required": "yes" if asks else "no",
+            "status": reply["status"],
+            "content_type": reply["content_type"],
+            "challenge": reply["challenge"],
+            "body_sha256": reply["body_sha256"],
+            "body_length": reply["body_length"],
+            "paths_answered": sum(1 for line in own if line is not None and line["status"] != 0),
+            "paths_marked": len({row.path for row, _ in found}),
+            "token_marker": any(row.role == "token" for row, _ in found) if has_token else None,
+            "basis": {"platform": "derived", "version": "inferred", "auth_required": "derived" if challenged else "inferred"},
+        })
+    return records
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -2706,6 +2986,7 @@ PARSERS = {
     "ffuf_json_v1": ffuf_json_v1,
     "mcp_fuzz_v1": mcp_fuzz_v1,
     "mcp_call_v1": mcp_call_v1,
+    "agent_platform_v1": agent_platform_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -2715,7 +2996,7 @@ PARSERS = {
 # sent and saw, by hash and closed word, and tool_calls holds what Knight's own MCP call client got back from one
 # tools/call, by count, hash and closed word. No profile names falco_json_v1, so its records, the alerts a sensor saw,
 # reach no run record field; the Joust reads them. injections hold the injection points sqlmap found, and paths the
-# paths ffuf found.
+# paths ffuf found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -2731,6 +3012,7 @@ RECORD_FIELD = {
     "ffuf_json_v1": "paths",
     "mcp_fuzz_v1": "fuzz",
     "mcp_call_v1": "tool_calls",
+    "agent_platform_v1": "platforms",
 }
 
 

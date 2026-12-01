@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Knight finding",
-  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the probe that found it; in the mcp lane, by a second, fresh inventory of the server), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
+  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the probe that found it; in the mcp lane, by a second, fresh inventory of the server; in the scout lane, by a second probe of the same origin), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
   "type": "object",
   "required": [
     "schema",
@@ -33,7 +33,8 @@
       "enum": [
         "web",
         "ai",
-        "mcp"
+        "mcp",
+        "scout"
       ]
     },
     "id": {
@@ -130,11 +131,11 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp, or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
-      "description": "A web finding's shape is $defs/severity_web, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp, or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/severity_web, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
       "type": "object"
     },
     "evidence_excerpt": {
@@ -152,10 +153,11 @@
       "maxLength": 256
     },
     "basis": {
-      "description": "derived for the web and ai lanes, whose findings are a tool's reading; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
+      "description": "derived for the web and ai lanes, whose findings are a tool's reading; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
       "enum": [
         "derived",
-        "observed"
+        "observed",
+        "inferred"
       ]
     },
     "found_by": {
@@ -566,6 +568,25 @@
         ],
         "properties": {
           "lane": {
+            "const": "scout"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "basis": {
+            "const": "inferred"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
             "const": "mcp"
           }
         }
@@ -724,6 +745,95 @@
               "first_description_sha256s",
               "first_signals",
               "changed",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane"
+        ],
+        "properties": {
+          "lane": {
+            "const": "scout"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_scout"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_scout"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "const": false
+              },
+              "method": {
+                "const": "GET"
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "reproduce": {
+            "$ref": "#/$defs/reproduce_scout"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification"
+        ],
+        "properties": {
+          "lane": {
+            "const": "scout"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "present",
+              "version",
+              "auth_required",
               "criteria_sha256"
             ]
           }
@@ -1183,6 +1293,101 @@
       "description": "No replay judges a fuzz finding (findings._mcp_replayable), so its reproduce block is empty.",
       "type": "object",
       "additionalProperties": false
+    },
+    "standards_scout": {
+      "description": "A scout finding's standards: the finding type, the platform of parse.AGENT_PLATFORMS the agent probe named at the finding's origin, and the version the probe read from a field the platform wrote about itself, digits and dots alone, at most 32 characters (null when it read none). The version is the one field a reply wrote that a scout finding keeps, and there is no field for any other byte of a reply.",
+      "type": "object",
+      "required": [
+        "type",
+        "platform",
+        "version"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "scout.exposed_agent_platform"
+        },
+        "platform": {
+          "enum": [
+            "n8n",
+            "flowise",
+            "langflow",
+            "ollama",
+            "mcp-inspector",
+            "mcp-endpoint"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32,
+          "pattern": "^[0-9]+(\\.[0-9]+)*$"
+        }
+      }
+    },
+    "severity_scout": {
+      "description": "A scout finding has no scanner risk. Its measure is the auth value the probe gave the platform, and only a platform none of whose fingerprint paths answered 401 or 403 is a finding, so it is always no.",
+      "type": "object",
+      "required": [
+        "scale",
+        "auth_required"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "auth_required"
+        },
+        "auth_required": {
+          "const": "no"
+        }
+      }
+    },
+    "reproduce_scout": {
+      "description": "The reproduce block of a knight.finding/2 scout finding: the second agent probe of the same origin the verdict rests on (verify/scout.py), its chain entry and evidence, whether it names the platform, the version it read and the auth value it gave (null when it names no platform), and the SHA-256 of the criteria rows it was judged by. Empty while the finding is a candidate. findings.problems() holds the verdict to these fields, as the schema cannot state it. It names no byte of a reply but the version, held to digits and dots.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "scout"
+        },
+        "tool": {
+          "$ref": "#/$defs/reproduce/properties/tool"
+        },
+        "profile": {
+          "$ref": "#/$defs/reproduce/properties/profile"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "present": {
+          "type": "boolean"
+        },
+        "version": {
+          "$ref": "#/$defs/standards_scout/properties/version"
+        },
+        "auth_required": {
+          "enum": [
+            "yes",
+            "no",
+            null
+          ]
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
     },
     "reproduce": {
       "description": "Empty while the finding is a candidate. The verifier fills it: the second tool it ran, the exact request it replayed, what it checked, and the chain entry and stored response of the replay.",

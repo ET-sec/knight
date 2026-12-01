@@ -310,6 +310,19 @@ catalog:
       license: MIT
       upstream: https://github.com/projectdiscovery/subfinder
       last_reviewed: 2026-10-13
+    agent-probe:
+      lanes: [scout]
+      class: recon
+      status: current
+      origin: in_house
+      code: agent-probe/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        fingerprint: recon
+      single_port: [fingerprint]
+      last_reviewed: 2026-11-13
+      notes: Knight's own standard library fingerprint probe (agent-probe/probe.py), which sends GET only to the fixed list of ten paths its profile carries, on the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-agent-probe (authorized security test), Accept, Connection close), no cookie, no credential, no body and no redirect followed, and prints per path only the status, a content type word, a challenge word, the body's SHA-256 and length, the markers found and a version, for the agent_platform_v1 parser to name the platform
     testssl:
       lanes: [scout]
       class: scan

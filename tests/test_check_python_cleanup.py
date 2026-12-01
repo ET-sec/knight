@@ -207,8 +207,8 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-scan", "broker", "crawler", "egress", "garak", "lab/assistant", "lab/counter", "lab/ledgerapi",
-                 "lab/ledgerline", "lab/lure", "mcp-call", "mcpfuzz", "osint", "replay")
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "lab/agents", "lab/assistant", "lab/counter",
+                 "lab/ledgerapi", "lab/ledgerline", "lab/lure", "mcp-call", "mcpfuzz", "osint", "replay")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -228,7 +228,7 @@ BEFORE = {
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
 }
-COMPILED = {"agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
+COMPILED = {"agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

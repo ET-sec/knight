@@ -13,8 +13,10 @@ from pathlib import Path
 
 import childenv
 import yaml
+from opabin import needs_opa
 from knight import parse
 from knight.verify import web
+from test_run import home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "replay"
@@ -208,14 +210,14 @@ def test_the_table_is_hashed_and_one_key_holds_it():
 
 
 def test_the_web_rows_take_a_table_that_also_holds_the_mcp_part():
-    # The table file holds the web, ai and mcp parts; the web check takes the mcp part (verify/mcp.py checks it) and
-    # still refuses a part no judge reads.
+    # The table file holds the web, ai, mcp and scout parts; the web check takes the mcp and scout parts (verify/mcp.py
+    # and verify/scout.py check them) and still refuses a part no judge reads.
     full = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
-    assert {"version", "web", "ai", "mcp"} == set(full["verification"])
+    assert {"version", "web", "ai", "mcp", "scout"} == set(full["verification"])
     assert web.table_problems(full, web.table().kinds) == []
     full["verification"]["re"] = {}
     assert web.table_problems(full, web.table().kinds) == [
-        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai and mcp (verify/ai.py and verify/mcp.py check them)"]
+        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp and scout (verify/ai.py, verify/mcp.py and verify/scout.py check them)"]
 
 
 def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
@@ -475,3 +477,173 @@ def test_the_fixture_check_judges_each_fixture_as_one_call_and_as_three_calls_of
         assert sorted(p.split(":")[0] for p in problems) == sorted(f"{plugin}-negative.jsonl" for plugin in ROWS), (split, problems)
         way = f"as {web.SENDS} calls of one send" if split else "as one call"
         assert all(f"judged it reproduced {way}, not not_reproduced" in p for p in problems), (split, problems)
+
+
+# --- knight verify takes a second agent probe of a scout finding -------------------------------------------
+# The scout row brings its own judge (verify/scout.py), table hash and call shape, so the shared knight verify driver makes
+# one more agent-probe fingerprint call of the finding's origin through the run loop and appends the verdict itself. The
+# test below failed before its fix: the table had no scout row, so no scout candidate was listed and none was judged.
+# agent-probe is current in the catalog, so every scout test here asks the real gate (needs_opa),
+# and a stub that allowed every call no longer stands between the test and the policy knight verify's call meets.
+
+@needs_opa
+def test_knight_verify_runs_the_scout_second_probe_and_writes_the_verdict_entry(verified, home, monkeypatch, capsys):
+    import fakebackend
+    from knight import audit, cli, findings, records, run
+    from knight.verify import scout
+
+    output = (Path(__file__).parent / "fixtures" / "agent_probe" / "flowise.jsonl").read_bytes()
+    asked = []
+    real = run.gate.ask
+
+    def gate_ask(call, s, *args, **kwargs):
+        asked.append(dict(call))
+        return real(call, s, *args, **kwargs)
+
+    monkeypatch.setattr(run.gate, "ask", gate_ask)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    runs = []
+    fake.answers["agent-probe.fingerprint"] = lambda r: runs.append(r) or output
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    (f,) = findings.collect("lab-001")
+    assert (f["lane"], f["status"], f["standards"]["platform"]) == ("scout", "candidate", "flowise")
+    before = len(audit.entries("lab-001"))
+    # The command, as an operator runs it: it plans the second probe, makes it and writes the verdict entry.
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == 0
+    assert "1 reproduced, 0 not reproduced, 0 inconclusive" in capsys.readouterr().out
+    assert len(runs) == 2 and {c["run_id"] for c in asked} >= {"s1", "v1"}
+    later = audit.entries("lab-001")[before:]
+    (second,) = [e for e in later if e["kind"] == "call"]
+    assert (second["data"]["lane"], second["data"]["tool"], second["data"]["profile"], second["data"]["status"]) == ("scout", "agent-probe", "fingerprint", "done")
+    (v,) = [e for e in later if e["kind"] in findings.VERDICTS]
+    d = v["data"]
+    assert v["kind"] == "finding_replayed" and v["seq"] > second["seq"] and d["by"] == findings.VERIFIER
+    assert (d["finding"], d["replay_entry"], d["replay_entries"], d["run_id"]) == (f["id"], second["seq"], [second["seq"]], "v1")
+    assert (d["present"], d["version"], d["auth_required"], d["source_entries"]) == (True, "3.1.4", "no", [s["chain_seq"] for s in f["sources"]])
+    assert d["table_sha256"] == scout.table().sha256 != web.table().sha256
+    assert "request" not in d and "criteria" not in d
+    (after,) = [g for g in findings.collect("lab-001") if g["id"] == f["id"]]
+    assert after["status"] == "verified" and findings.problems(after) == []
+    body = records.open("lab-001").read_record(second["data"])
+    want = findings.reproduce_scout(f, scout.judge(f, body["platforms"]),
+                                    {"run_id": "v1", "chain_seq": second["seq"], "evidence_sha256": second["data"]["evidence_sha256"]})
+    assert after["reproduce"] == want
+    # The report prints the verified finding through the scout row, with no byte the platform wrote, and lints.
+    from knight import report
+    notes = ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"
+    model = report.build("lab-001", verified[0], None, report.load_notes(notes))
+    for m, tier in ((model, "full"), (report.sanitize(model, "lab-001"), "sanitized")):
+        raw = report.render(m, tier)
+        text = raw.decode() if isinstance(raw, bytes) else str(raw)
+        assert "020f67e3" not in text, tier
+        path, _ = report.write(m, tier, raw)
+        assert report.lint(path, "lab-001", pub=verified[2], scope=verified[3], notes=notes) == [], tier
+    full = report.render(model, "full")
+    full = full.decode() if isinstance(full, bytes) else str(full)
+    assert "Agent platform flowise is reachable and none of its fingerprint paths answered 401 or 403" in full and "judged on the second probe" in full
+    # A second run finds no candidate left and makes no call.
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v2", "--workers", "1"]) == 0
+    assert len(runs) == 2
+
+
+@needs_opa
+def test_knight_verify_drops_a_scout_finding_the_second_probe_does_not_name(verified, home, monkeypatch, capsys):
+    import fakebackend
+    from knight import cli, findings, report, run
+    from knight.verify import scout
+
+    fixtures = Path(__file__).parent / "fixtures" / "agent_probe"
+    answers = [(fixtures / "flowise.jsonl").read_bytes(), (fixtures / "ollama.jsonl").read_bytes()]
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["agent-probe.fingerprint"] = lambda r: answers.pop(0)
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    (f,) = findings.collect("lab-001")
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == 0
+    assert "0 reproduced, 1 not reproduced, 0 inconclusive" in capsys.readouterr().out
+    # The second probe named ollama alone, so the flowise finding is dropped, and ollama is a candidate of its own.
+    found = {g["standards"]["platform"]: g for g in findings.collect("lab-001")}
+    dropped = found["flowise"]
+    assert (dropped["id"], dropped["status"], dropped["verification"]["result"]) == (f["id"], "dropped", "not_reproduced")
+    assert (dropped["reproduce"]["present"], dropped["reproduce"]["version"], dropped["reproduce"]["auth_required"]) == (False, None, None)
+    assert findings.scout_dropped_words(dropped["reproduce"]) == [scout.GONE] and found["ollama"]["status"] == "candidate"
+    notes = ROOT / "tests" / "fixtures" / "report" / "notes-lab.yaml"
+    model = report.build("lab-001", verified[0], None, report.load_notes(notes))
+    for m, tier in ((model, "full"), (report.sanitize(model, "lab-001"), "sanitized")):
+        raw = report.render(m, tier)
+        path, _ = report.write(m, tier, raw)
+        assert report.lint(path, "lab-001", pub=verified[2], scope=verified[3], notes=notes) == [], tier
+    full = report.render(model, "full")
+    full = full.decode() if isinstance(full, bytes) else str(full)
+    assert "judged on the second probe at audit chain entry" in full and "The second probe does not name the platform" in full
+
+
+@needs_opa
+def test_knight_verify_keeps_a_scout_finding_a_candidate_when_its_second_probe_got_no_reply(verified, home, monkeypatch, capsys):
+    # The probe prints status 0 for every send that got no whole reply, and the parser then names no
+    # platform. Before the fix the judge read that empty list as the platform gone and knight verify dropped the finding.
+    import hashlib
+
+    import fakebackend
+    from knight import cli, findings, run
+    from knight.verify import scout
+
+    fixtures = Path(__file__).parent / "fixtures" / "agent_probe"
+    first = (fixtures / "flowise.jsonl").read_bytes()
+    nothing = hashlib.sha256(b"").hexdigest()
+    silent = "".join(json.dumps({"index": i, "status": 0, "content_type": "other", "challenge": "none", "body_sha256": nothing, "body_length": 0,
+                                 "truncated": False, "markers": [], "version": None}, separators=(",", ":")) + "\n"
+                     for i in range(len(first.splitlines()))).encode()
+    assert parse.agent_platform_v1(silent) == []
+    answers = [first, silent]
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["agent-probe.fingerprint"] = lambda r: answers.pop(0)
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    (f,) = findings.collect("lab-001")
+    # An inconclusive verdict makes the command exit 1.
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == 1
+    assert "0 reproduced, 0 not reproduced, 1 inconclusive" in capsys.readouterr().out
+    (after,) = findings.collect("lab-001")
+    assert (after["id"], after["status"], after["reproduce"], after["verification"]) == (f["id"], "candidate", {}, None)
+    from knight import audit
+    (v,) = [e for e in audit.entries("lab-001") if e["kind"] in findings.VERDICTS]
+    assert (v["kind"], v["data"]["reason"]) == ("finding_replay_inconclusive", scout.NOTHING)
+
+
+@needs_opa
+def test_one_second_probe_judges_every_scout_finding_at_an_origin_whatever_its_primary_path(verified, home, monkeypatch, capsys):
+    # Langflow's finding sits at /api/v1/version and Flowise's at /, and one fingerprint record names
+    # both platforms. Before the fix knight verify grouped them by path and made two second probes of the one origin;
+    # each probe was then a source of the other group's finding, so the reader held both verdicts stale and moved
+    # neither, while the command reported 2 reproduced. One probe of the origin now judges both.
+    import fakebackend
+    from knight import audit, cli, findings, run, verifier
+
+    fixtures = Path(__file__).parent / "fixtures" / "agent_probe"
+    flowise, langflow = ((fixtures / f"{p}.jsonl").read_bytes().splitlines() for p in ("flowise", "langflow"))
+    both = b"\n".join(langflow[i] if i == parse.AGENT_PATHS.index("/api/v1/version") else line for i, line in enumerate(flowise)) + b"\n"
+    assert [r["platform"] for r in parse.agent_platform_v1(both)] == ["flowise", "langflow"]
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    runs = []
+    fake.answers["agent-probe.fingerprint"] = lambda r: runs.append(r) or both
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    found = {f["standards"]["platform"]: f for f in findings.collect("lab-001")}
+    assert (found["flowise"]["location"]["path"], found["langflow"]["location"]["path"]) == ("/", "/api/v1/version")
+    (group,) = verifier.plan("lab-001")[0]
+    assert sorted(f["id"] for f in group.findings) == sorted(f["id"] for f in found.values())
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--workers", "1"]) == 0
+    assert "2 reproduced, 0 not reproduced, 0 inconclusive" in capsys.readouterr().out
+    assert len(runs) == 2
+    (second,) = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "v1"]
+    verdicts = [e for e in audit.entries("lab-001") if e["kind"] in findings.VERDICTS]
+    assert len(verdicts) == 2 and {e["data"]["replay_entry"] for e in verdicts} == {second["seq"]}
+    after = {f["standards"]["platform"]: f for f in findings.collect("lab-001")}
+    assert {p: f["status"] for p, f in after.items()} == {"flowise": "verified", "langflow": "verified"}
+    assert all(findings.problems(f) == [] for f in after.values())

@@ -259,7 +259,7 @@ Regulatory note: retailers that take cards fall under PCI DSS v4 requirement 11.
 | T1552.001, T1213.003 | cicd | P5 | Needs a secret scanner in the lane (gitleaks or trufflehog), proposed in research gap 8 |
 | T1199, T1550.001 | cloud-audit (SaaS configuration, proposed tools) | P1 | Integration token inventory with scopes and last use |
 | T1543 (runner) | cicd | P5 | Gato-X enumerates runners; unexpected registration is not yet checked |
-| T1190 on agent platforms | scout, infra | P5 | Fingerprints for n8n, Flowise, Langflow and MCP Inspector are planned for M5 ([../roadmap.md](../roadmap.md)) |
+| T1190 on agent platforms | scout, infra | P5 | Fingerprints for n8n, Flowise, Langflow, Ollama and MCP Inspector through Knight's own GET only probe `agent-probe` ([../tools/scout.md](../tools/scout.md#agent-probe)), built and tested, current in the catalog, with its live test in the CI `lab-2` job. Its `mcp-endpoint` record means only that the origin published OAuth protected resource metadata naming an authorization server, as a protected MCP server does; any OAuth protected resource gives the same record. A GET cannot show an MCP endpoint with no authentication, so the probe claims no unauthenticated MCP endpoint and no tool listing |
 | AML.T0051.001 in CI and SaaS | ai, cicd | P5 | Canary-content harness; see [agent-attacks.md](agent-attacks.md) |
 | AML.T0115.002 | mcp | P5 | Schema pinning and hash diff between versions; see [mcp-compromise.md](mcp-compromise.md) |
 

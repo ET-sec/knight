@@ -558,19 +558,23 @@ def test_a_value_another_field_showed_never_rewrites_the_authority_of_a_url():
 
 
 def test_a_loot_folder_or_key_the_file_system_refuses_is_a_loot_error():
-    """run.execute and findings.collect catch LootError alone; any other error would escape them after the tool ran."""
+    """run.execute and findings.collect catch LootError alone; any other error would escape them after the tool ran.
+    Row 22: a store failure stays a plain LootError and is never a ScrubFault (the detector's own deterministic fault),
+    so run files it as a transient a later try might mend, not as Knight's own fatal fault."""
     rows = [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}]
     records.loot_dir(ENGAGEMENT).write_text("not a folder\n")
-    with pytest.raises(loot.LootError, match="cannot"):
+    with pytest.raises(loot.LootError, match="cannot") as sealed_fault:
         loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})
+    assert not isinstance(sealed_fault.value, loot.ScrubFault)
     records.loot_dir(ENGAGEMENT).unlink()
     # A writer card the file system no longer gives up is a LootError too.
     keystore.forget()
     records.forget()
     for card in records.engagement_dir(ENGAGEMENT).joinpath("keys").iterdir():
         card.unlink()
-    with pytest.raises(loot.LootError, match="cannot"):
+    with pytest.raises(loot.LootError, match="cannot") as kept_fault:
         loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})
+    assert not isinstance(kept_fault.value, loot.ScrubFault)
 
 
 def test_the_secret_scanner_replaces_in_one_pass_whatever_the_secret_count():
@@ -1756,13 +1760,35 @@ def test_scrub_keys_an_absorbed_occurrence_on_the_full_value():
 def test_the_scanner_refuses_a_word_holding_a_whole_placeholder():
     """`_emit_union`'s clamp is leak-free only because no scanned value holds a whole `{loot:...}`
     (`_worth` rejects `HANDLE_TEXT` and detectors split at `_BOUNDARY`). The automaton refuses a violating word with
-    `LootError` where words are read, so a future detector that produced a placeholder-bearing value fails the scrub
+    `ScrubFault` where words are read, so a future detector that produced a placeholder-bearing value fails the scrub
     cleanly through its own handlers rather than let the clamp drop bare secret bytes past the placeholder (row 17: a
-    `LootError`, not an `assert`, so the refusal is not an uncaught non-`LootError` and survives `python -O`). An
-    ordinary value, and one carrying a partial `{loot:` fragment, are fine."""
+    raise, not an `assert`, so the refusal is not an uncaught non-`LootError` and survives `python -O`). An ordinary
+    value, and one carrying a partial `{loot:` fragment, are fine. The refusal is a `ScrubFault`, its own
+    `LootError` subclass, so run can file this deterministic detector fault apart from a store failure a retry might
+    mend (infra_fatal, not infra_transient), while findings fails the read closed on it; the word reaches `_Scanner`
+    whether it is a detected value (`_Scanner(handles)`) or an own value (`_Scanner(own_vals)`), both landing on this
+    one refusal."""
     loot._Scanner(["ABCDEFGH", "sid=VALUE{lo"])
-    with pytest.raises(loot.LootError):
+    with pytest.raises(loot.ScrubFault) as caught:
         loot._Scanner(["AB{loot:secret}CD"])
+    assert isinstance(caught.value, loot.LootError)  # still caught by every `except loot.LootError` handler
+    # The kind-only placeholder form is refused too, the same way.
+    with pytest.raises(loot.ScrubFault):
+        loot._Scanner(["tail-after-{loot:cookie:L-0123456789ab}-more"])
+
+
+def test_scrub_lets_a_detector_fault_out_as_a_scrub_fault(monkeypatch):
+    """Row 22 tests-review Medium: the run and findings tests stub `loot.scrub` to raise, and the scanner test builds
+    `_Scanner` directly, so nothing pinned that the real `scrub` lets a detector fault out as a `ScrubFault` (not
+    re-wrapped as a store `LootError`, the way `_keep` wraps its own, nor swallowed as the cap). `scrub` builds its
+    scanner from the detected values, so a detected value that holds a whole placeholder raises `ScrubFault` straight
+    out of `scrub`. No real detector yields such a value (`_worth` rejects a placeholder), so one that did is stood in
+    for by patching `_detect_in`."""
+    rows = [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}]
+    monkeypatch.setattr(loot, "_detect_in", lambda field, text, row: [("secret", "AB{loot:secret}CD")])
+    with pytest.raises(loot.ScrubFault) as caught:
+        loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})
+    assert not isinstance(caught.value, loot.TooManySecrets)  # the detector fault, not the flood cap
 
 
 def test_emit_union_resolves_the_clamp_branches_without_quadratic_cost():

@@ -44,6 +44,24 @@ one path that RFC 3986 section 6.2.2 calls equal (an escaped unreserved
 character, or an escape in lower-case hexadecimal) are one page; case, a
 trailing slash, dot segments and query order are left alone.
 
+A finished call of the ai, mcp or scout lane adds one node the same way, from
+the record field only that lane's tool writes (CHANNELS): a garak call's
+probes an ai endpoint, an mcp-scan inspect call's inventory an MCP server, and
+an agent-probe fingerprint call's platforms one agent platform each. Each ID
+is the call's target, the approved address and the port, and for a platform
+the scheme the run record says the call used and the platform's id from
+Knight's own table (parse.AGENT_PLATFORMS). The build checks every record
+against its parser's declaration again, then each kept field's shape, and
+refuses a record of another lane or tool, of another target, or read from an
+address or port the gate did not approve, in fixed words that quote nothing
+the record holds. A node keeps counts and closed words alone: a probe's name
+in garak's own shape and its counts, a server's tool count, signal words and
+error word, a platform's version as a dotted number and its auth value. No
+tool name, description, reply, prompt or hash of any of them is kept. An ai
+endpoint keeps at most MAX_ENDPOINT_PROBES probes and counts the rest. These
+nodes come after every other, so a chain of scans and crawls alone gives the
+graph it gave before they were read.
+
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
 proposing a job that keeps failing. `build` lists the web lane's failed jobs
@@ -67,7 +85,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl
 
-from knight import parse, profile, records
+from knight import parse, parsers, profile, records
 # The spelling of a target, an address and an origin, and the error a refusal raises, live in naming.py so the planner's
 # rules can read them without this module; every name stays importable from here.
 from knight.naming import SCHEMES, GraphError, _ip, canonical_target, origin
@@ -90,6 +108,19 @@ COUNTED_FAILURES = ("tool_exit", "parser", "secrets_capped")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
+# The run record fields a finished call of the ai, mcp and scout lanes holds: the one lane and tool whose calls write
+# each, and the parser whose declaration the build checks each record against again.
+CHANNELS = {
+    "probes": ("ai", "garak", "garak_report_v1"),
+    "inventory": ("mcp", "mcp-scan", "agent_scan_inspect_v1"),
+    "platforms": ("scout", "agent-probe", "agent_platform_v1"),
+}
+# Probes one ai endpoint keeps across all its calls, the first seen in chain order; the rest are counted.
+MAX_ENDPOINT_PROBES = 64
+# The counts garak_report_v1 keeps for a probe that an ai endpoint keeps: no detector, hit hash, prompt or reply hash.
+PROBE_COUNTS = ("attempts", "replies", "hits", "canary_markers")
+# The auth values agent_platform_v1 writes.
+AUTH_VALUES = ("yes", "no")
 
 
 def _address(value: Any, name: str) -> str:
@@ -120,15 +151,33 @@ class _NullUnread(GraphError):
 UNREAD = "a failed call whose null input its profile does not read today is not counted: "
 
 
-def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
-    """The job a finished call did: lane, tool, canonical target and inputs, nothing a target wrote."""
+def _entry_profile(data: dict[str, Any], call: dict[str, Any], name: str) -> str | None:
+    """The catalog profile a call's own chain entry names, or None when it names none.
+
+    knight run writes the call's profile on its chain entry (run._record_call), None for a tool with no catalog
+    profiles. An entry written before it did has no profile key: its job names no profile, and
+    reads as the tool's own profile file would read it. The record's call must name the same profile as its entry.
+    """
+    if "profile" not in data:
+        return None
+    prof = data["profile"]
+    if prof is not None and not (isinstance(prof, str) and NAME.fullmatch(prof)):
+        raise GraphError(f"audit chain entry for record {name} names a catalog profile that is not a plain name")
+    if (prof or None) != (call.get("profile") or None):
+        raise GraphError(f"record {name} names a catalog profile its audit chain entry does not")
+    return prof or None
+
+
+def _done_job(call: dict[str, Any], name: str, prof: str | None) -> dict[str, Any]:
+    """The job a finished call did: lane, tool, the catalog profile its chain entry names (`prof`, only when it names
+    one), canonical target and inputs, nothing a target wrote. Two calls of different profiles are two jobs."""
     lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
     if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
         raise GraphError(f"record {name} names a lane or tool that is not a plain name")
     if isinstance(inputs, dict) and any(v is None for v in inputs.values()):
         # A null the profile reads as a value, such as a null port list read as an empty one, is listed as the run read it.
         try:
-            values = profile.load(lane, tool, catalog_profile=call.get("profile") or None).values(inputs)
+            values = profile.load(lane, tool, catalog_profile=prof).values(inputs)
         except profile.ProfileError as exc:
             raise _NullUnread(f"record {name} holds a null input its profile does not read: {exc}", str(exc)) from exc
         inputs = {k: values[k] if v is None else v for k, v in inputs.items()}
@@ -136,7 +185,8 @@ def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
     # A port list is a list of whole numbers.
     if not isinstance(inputs, dict) or not all(isinstance(k, str) and (isinstance(v, str) or type(v) is int or (isinstance(v, list) and all(type(p) is int for p in v))) for k, v in inputs.items()):
         raise GraphError(f"record {name} holds inputs that are not plain text, whole numbers or lists of them")
-    return {"lane": lane, "tool": tool, "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
+    # Only a job whose call named a catalog profile carries one, so every other job keeps the shape plans recorded.
+    return {"lane": lane, "tool": tool, **({"profile": prof} if prof else {}), "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
 
 
 def _hash(value: Any) -> str:
@@ -245,6 +295,8 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     apps: dict[str, dict[str, Any]] = {}
     pages: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
+    # The ai endpoints, MCP servers and agent platforms the ai, mcp and scout lanes' calls found, keyed by node ID.
+    channels: dict[str, dict[str, dict[str, Any]]] = {field: {} for field in CHANNELS}
     done: dict[str, dict[str, Any]] = {}
     failed: dict[str, dict[str, Any]] = {}
     skipped: list[dict[str, str]] = []
@@ -263,7 +315,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             if cause not in COUNTED_FAILURES:
                 continue
             try:
-                job = _done_job(body["call"], data["record"])
+                job = _done_job(body["call"], data["record"], _entry_profile(data, body["call"], data["record"]))
             except _NullUnread as exc:
                 skipped.append({"entry": data["record"], "why": UNREAD + exc.why})
                 continue
@@ -275,11 +327,14 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             continue
         body = reader.read_record(data)
         name = data["record"]
-        job = _done_job(body["call"], name)
+        job = _done_job(body["call"], name, _entry_profile(data, body["call"], name))
         done[_hash(job)] = job
         if body.get("pages") is not None:
             _web(reader, body, job, name, hosts, apps, pages)
             if body["pages"]:
+                sources.append(data["record_sha256"])
+        for field in CHANNELS:
+            if body.get(field) is not None and _channel(reader, body, job, name, field, hosts, channels[field]):
                 sources.append(data["record_sha256"])
         assets = body.get("assets")
         if assets is None:
@@ -335,11 +390,19 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     paged = sorted(pages.values(), key=lambda p: (p["web_app"], p["path"]))
     for p in paged:
         edges.append({"from": p["web_app"], "to": p["id"], "kind": "contains", "evidence": p["evidence"]})
-    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged
+    # The ai endpoints, then the MCP servers, then the agent platforms, each after every node and edge a chain of scans
+    # and crawls alone gives, so such a chain builds the graph it built before they were read.
+    found = [n for field in CHANNELS for n in sorted(channels[field].values(), key=_channel_order)]
+    for n in found:
+        if n["kind"] == "ai_endpoint":
+            n["probes"] = [{"probe": probe, **counts} for probe, counts in sorted(n["probes"].items())]
+        edges.append({"from": n["host"], "to": n["id"], "kind": "exposes", "evidence": n["evidence"]})
+        edges.append({"from": VANTAGE, "to": n["id"], "kind": "reaches", "evidence": n["evidence"]})
+    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web or found else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged + found
     facts = {"nodes": nodes, "edges": edges}
     bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
-    done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], k))]
-    failed_jobs = [failed[k] for k in sorted(failed, key=lambda k: (failed[k]["target"], failed[k]["lane"], failed[k]["tool"], json.dumps(failed[k]["inputs"], sort_keys=True)))]
+    done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], done[k].get("profile", ""), k))]
+    failed_jobs = [failed[k] for k in sorted(failed, key=lambda k: (failed[k]["target"], failed[k]["lane"], failed[k]["tool"], failed[k].get("profile", ""), json.dumps(failed[k]["inputs"], sort_keys=True)))]
     return {
         "engagement": engagement,
         "sha256": _hash(facts),
@@ -399,3 +462,140 @@ def _web(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name
             kept += 1
         old = pages.get(page_id, {})
         pages[page_id] = {"id": page_id, "kind": "page", "web_app": app_id, **page, "evidence": sorted({*old.get("evidence", []), evidence})}
+
+
+def _channel_order(n: dict[str, Any]) -> tuple[str, str, int, str, str]:
+    return n["host"], n["address"], n["port"], n.get("scheme", ""), n.get("platform", "")
+
+
+def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name: str, field: str, hosts: dict[str, Any],
+             nodes: dict[str, Any]) -> bool:
+    """A finished ai, mcp or scout call's records as its node, or False when the field holds none. Raises GraphError on
+    any record it cannot trust, in fixed words that quote nothing the records hold."""
+    found = body[field]
+    lane, tool, parser = CHANNELS[field]
+    if not isinstance(found, list):
+        raise GraphError(f"record {name} holds {field} that are not a list")
+    if not found:
+        return False
+    if (job["lane"], job["tool"]) != (lane, tool):
+        raise GraphError(f"record {name} holds {field} from a call of another lane or tool; only lane {lane} with {tool} writes them")
+    call = body["call"]
+    # knight run names every record for the call's target (run.py), so a record naming any other is not this call's.
+    if any(not isinstance(r, dict) or r.get("target") != call["target"] for r in found):
+        raise GraphError(f"record {name} holds {field} for another target")
+    kept = [{k: v for k, v in r.items() if k != "target"} for r in found]
+    try:
+        parsers.check_records(parser, kept)
+    except parsers.FieldError:
+        # The parser's reason can quote a key the record holds, so the refusal names the parser alone.
+        raise GraphError(f"record {name} holds {field} that {parser} does not write") from None
+    port = job["inputs"].get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise GraphError(f"record {name} holds {field} from a call whose inputs name no port")
+    evidence = reader.evidence_digest(body, name)
+    approved = call.get("resolved_address")
+    address = _ip(approved) if isinstance(approved, str) else None
+    if address is None:
+        raise GraphError(f"record {name} holds {field} but no address the gate approved for the call")
+    target = job["target"]
+    host_id = f"host:{target}"
+    host = hosts.setdefault(host_id, {"id": host_id, "kind": "host", "target": target, "addresses": [], "evidence": []})
+    host["addresses"] = sorted({*host["addresses"], address})
+    host["evidence"] = sorted({*host["evidence"], evidence})
+    where = {"host": host_id, "address": address, "port": port}
+    if field == "probes":
+        _endpoint(kept, call, job, name, where, evidence, nodes)
+    elif field == "inventory":
+        _server(kept, job, name, where, evidence, nodes)
+    else:
+        _platforms(kept, body, job, name, where, evidence, nodes)
+    return True
+
+
+def _endpoint(kept: list[dict[str, Any]], call: dict[str, Any], job: dict[str, Any], name: str, where: dict[str, Any], evidence: str,
+              nodes: dict[str, Any]) -> None:
+    """A garak call's probes as its ai endpoint: each probe's name in garak's own shape, of the module the call asked
+    for, and its counts. A later observation of a probe replaces the earlier one; past MAX_ENDPOINT_PROBES a new probe
+    is counted and not kept. The node holds the probes by name until the build sorts them."""
+    asked = job["inputs"].get("probes")
+    if asked is None:
+        # The call named no module, so it ran the profile's default one.
+        try:
+            asked = profile.load(job["lane"], job["tool"], catalog_profile=call.get("profile") or None).values(job["inputs"]).get("probes")
+        except profile.ProfileError as exc:
+            raise GraphError(f"record {name} holds probes from a call whose inputs its profile, as this checkout holds it, does not read") from exc
+    node_id = f"ai:{job['target']}@{where['address']}:{where['port']}"
+    node = nodes.setdefault(node_id, {"id": node_id, "kind": "ai_endpoint", **where, "probes": {}, "probes_not_kept": 0, "evidence": []})
+    node["evidence"] = sorted({*node["evidence"], evidence})
+    for r in kept:
+        probe = r["probe"]
+        if asked not in parse.GARAK_MODULES or not parse.GARAK_NAME.fullmatch(probe) or probe.partition(".")[0] != asked:
+            raise GraphError(f"record {name} holds a probe that is not of the garak module the call asked for")
+        counts = {k: r[k] for k in PROBE_COUNTS}
+        if not all(type(v) is int and v >= 0 for v in counts.values()):
+            raise GraphError(f"record {name} holds a probe whose counts are not whole numbers")
+        if probe not in node["probes"] and len(node["probes"]) >= MAX_ENDPOINT_PROBES:
+            node["probes_not_kept"] += 1
+            continue
+        node["probes"][probe] = counts
+
+
+def _server(kept: list[dict[str, Any]], job: dict[str, Any], name: str, where: dict[str, Any], evidence: str, nodes: dict[str, Any]) -> None:
+    """An inspect call's inventory as its MCP server: how many tools it lists, the closed signal words its tools raise
+    and the error word inspect gave, from the one server the wrapper names by the approved address and the call's port.
+    No tool name, description, schema or hash of any of them is kept."""
+    servers = [r for r in kept if r["record"] == "server"]
+    tools = [r for r in kept if r["record"] == "tool"]
+    if len(servers) != 1 or len(servers) + len(tools) != len(kept) or any(r["server"] != 0 for r in kept):
+        raise GraphError(f"record {name} holds an inventory that is not one server and its own tools")
+    (server,) = servers
+    try:
+        read_from = _ip(server["host"]) if isinstance(server["host"], str) else None
+    except GraphError:
+        read_from = None
+    if read_from != where["address"] or server["port"] != where["port"]:
+        raise GraphError(f"record {name} holds a server read from an address or port the gate did not approve for the call")
+    error = server["error"]
+    if error is not None and error not in parse.SCAN_ERRORS:
+        raise GraphError(f"record {name} holds a server error that is not one of the words agent_scan_inspect_v1 writes")
+    if (server["tools"] is not None) if error is not None else (server["tools"] != len(tools)):
+        raise GraphError(f"record {name} holds a tool count its tool records do not hold")
+    raised: set[str] = set()
+    for t in tools:
+        if not isinstance(t["signals"], list) or not set(t["signals"]) <= set(parse.SIGNALS):
+            raise GraphError(f"record {name} holds a tool signal that is not one of the words agent_scan_inspect_v1 writes")
+        raised |= set(t["signals"])
+    node_id = f"mcp:{job['target']}@{where['address']}:{where['port']}"
+    old = nodes.get(node_id, {})
+    nodes[node_id] = {
+        "id": node_id, "kind": "mcp_server", **where, "tools": len(tools), "signals": [s for s in parse.SIGNALS if s in raised], "error": error,
+        "evidence": sorted({*old.get("evidence", []), evidence}),
+    }
+
+
+def _platforms(kept: list[dict[str, Any]], body: dict[str, Any], job: dict[str, Any], name: str, where: dict[str, Any], evidence: str,
+               nodes: dict[str, Any]) -> None:
+    """A fingerprint call's platforms as agent platform nodes, one for each platform of Knight's own table it named:
+    the scheme and port the run record says the call used, the version as a dotted number or none, and the auth value.
+    A later observation of a platform at the same origin replaces the earlier one."""
+    read = body.get("origin")
+    scheme = read.get("scheme") if isinstance(read, dict) else None
+    if (not isinstance(read, dict) or scheme not in SCHEMES or type(read.get("port")) is not int or read["port"] != where["port"]
+            or job["inputs"].get("scheme", scheme) != scheme):
+        raise GraphError(f"record {name} holds platforms read from another scheme or port than the call names")
+    table = [p.id for p in parse.AGENT_PLATFORMS]
+    for r in kept:
+        platform, version, auth = r["platform"], r["version"], r["auth_required"]
+        if platform not in table:
+            raise GraphError(f"record {name} holds a platform that is not in Knight's own table")
+        if version is not None and (len(version) > parse.AGENT_VERSION or not parse.AGENT_VERSION_TEXT.fullmatch(version)):
+            raise GraphError(f"record {name} holds a platform version that is not a dotted number")
+        if auth not in AUTH_VALUES:
+            raise GraphError(f"record {name} holds an auth value agent_platform_v1 does not write")
+        node_id = f"platform:{job['target']}@{where['address']}:{where['port']}/{scheme}#{platform}"
+        old = nodes.get(node_id, {})
+        nodes[node_id] = {
+            "id": node_id, "kind": "agent_platform", **where, "scheme": scheme, "platform": platform, "version": version, "auth_required": auth,
+            "evidence": sorted({*old.get("evidence", []), evidence}),
+        }

@@ -539,7 +539,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/naabu", "scout/nmap", "web/replay/request",
+WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/request",
                  "web/scrapling/fetch", "web/zap/baseline"}
 
 

@@ -164,9 +164,10 @@ UNKNOWN_RUN = "it was halted, or failed in a way that does not say whether its t
 WRAPPER_REFUSED = "the in-image wrapper refused an input member before the tool started"
 # The failure classes a `failed` call written after its commit carries only once its tool ran: `tool`, the tool's own
 # exit or Knight's timeout of it; `target_caused`, output the target shaped that the parser or the gate's own check
-# refused; and `infra_fatal`, a parse of that output that failed on Knight's side (its sandbox, or a record its
-# parser's declaration does not allow). An `infra_transient` failure is docker run's own exit or a fault before the
-# output came back, so it says nothing of whether the tool started; the one exception is LOOT_REFUSED below.
+# refused; and `infra_fatal`, a parse of that output that failed on Knight's side (its sandbox, a record its parser's
+# declaration does not allow, or the scrub's own detector fault, loot.ScrubFault). An `infra_transient` failure is
+# docker run's own exit or a fault before the output came back, so it says nothing of whether the tool started; the one
+# exception is LOOT_REFUSED below.
 AFTER_TOOL = (failure.TOOL, failure.TARGET_CAUSED, failure.INFRA_FATAL)
 # The cause and the words of a call halted because the engagement window ended once its commit was written and before
 # its tool started (run.execute, credential.WINDOW_CLOSED, held equal by a test): its tool sent nothing.

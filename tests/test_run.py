@@ -7,6 +7,7 @@ import functools
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import re
@@ -117,10 +118,12 @@ def daemon_state(code):
     """What a real daemon's docker inspect of a container's State gives, as (exit code, stdout), once its docker run
     exited `code`. docker run's own 125 most often means the daemon refused the create (an image missing on that
     daemon, a name taken, a guard's network that is gone), so no container exists and the inspect fails with No such
-    object. Any other exit leaves a clean State of that exit."""
+    object. 126 and 127 are the container runtime refusing to run the command (not executable, or not found): the container
+    was created but its process never ran, so its State reads Status "created" with the zero StartedAt.
+    Any other exit is the tool's own: a clean State of that exit, the container having started."""
     if code == 125:
         return 1, b""
-    return 0, dockerinfo.state(code)
+    return 0, dockerinfo.state(code, started=code not in (126, 127))
 
 # The holder's before and after reads (OOM-FC): a fresh, empty parent that counted no kill, and one whose oom_kill rose
 # because a process under it was killed for memory. holder_counted reads the fresh one then the kill one as counted True.
@@ -567,8 +570,37 @@ def test_a_zap_run_fails_when_the_loot_store_refuses_a_secret(verified, home, do
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.alerts is None
     assert result.reasons == ["the loot store refused a secret the output carried: no room"]
+    # A store failure is Knight's own infrastructure that a later try might mend: transient, apart from a detector fault.
+    assert result.failure_class == failure.INFRA_TRANSIENT
     record = json.loads(sealed.text(result.record))
     assert record["failure"] == "harness" and "KNIGHTCANARY" not in json.dumps(record)
+
+
+@needs_opa
+def test_a_zap_run_fails_fatal_when_the_scrubs_detector_hits_a_fault(verified, home, docker, monkeypatch):
+    """A ScrubFault is the scrub's own detector meeting input it cannot handle: deterministic, so the call fails fatal
+    (not the store's transient), its reason is fixed and names no secret, and nothing the tool wrote reaches the chain.
+    The arm stands before the general LootError arm, so a detector fault is never filed as a store refusal a retry might
+    repeat. Nothing drives this from a real tool today, so the raise is stood in for, as the store-refusal test does."""
+    from knight import loot
+
+    def fault(engagement, run_id, tool, rows, fields):
+        raise loot.ScrubFault("a scanned value holds a whole placeholder")
+
+    monkeypatch.setattr(loot, "scrub", fault)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.alerts is None
+    assert result.reasons == [run.SCRUB_FAULT_REASON]
+    assert result.failure_class == failure.INFRA_FATAL
+    record = json.loads(sealed.text(result.record))
+    assert record["failure"] == "harness"
+    # The chain entry records the fatal class, so nothing files this detector fault as a transient a retry might repeat.
+    assert records.chain("lab-001")[-1]["data"]["failure_class"] == failure.INFRA_FATAL
+    # The fixed reason quotes nothing the tool wrote: no secret the output carried reaches the record or the chain.
+    assert "KNIGHTCANARY" not in json.dumps(record)
+    assert "KNIGHTCANARY" not in json.dumps(records.chain("lab-001")[-1])
 
 
 # --- a replay call takes its request from a finding the audit chain vouches for ----------------------------------------
@@ -925,6 +957,23 @@ def test_zero_or_several_matching_endpoints_leave_the_id_unset(verified, home, d
 # and egress_port, never by the call author. The gate allows a lane mcp call only with that id.
 MCP_SERVER = {"id": "ledgerline", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "path": "/mcp", "transport": "streamable_http"}
 INSPECT = {"engagement": "lab-001", "run_id": "m1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "target": "juice-shop.lab.test", "inputs": {"port": 8080}}
+
+
+def _inspect_arg(run, flag):
+    """The value mcp-scan was handed for `flag` in its argv, as the fake backend's Run holds it."""
+    return run.argv[run.argv.index(flag) + 1]
+
+
+def _inspect_host(run):
+    return _inspect_arg(run, "--host")
+
+
+def _inspect_port(run):
+    return int(_inspect_arg(run, "--port"))
+
+
+def _inspect_path(run):
+    return _inspect_arg(run, "--path")
 
 
 def test_a_callers_mcp_server_is_discarded_and_the_harness_sets_it_from_the_scope(verified, home, docker):
@@ -2964,14 +3013,99 @@ def _failure(result):
 
 
 @needs_opa
-@pytest.mark.parametrize(("code", "kind"), [(1, "tool_exit"), (137, "tool_exit"), (2, "tool_exit"), (125, "docker"), (126, "docker"), (127, "docker")])
+# Exit 3 is the agent probe's EXIT_NO_REPLY (every send failed, agent-probe/probe.py), filed as a tool exit like any
+# other non-zero, non-docker exit, so the failure cap governs retries and the origin is not read as fingerprinted.
+@pytest.mark.parametrize(("code", "kind"), [(1, "tool_exit"), (137, "tool_exit"), (2, "tool_exit"), (3, "tool_exit"), (125, "docker"), (126, "docker"), (127, "docker")])
 def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home, docker, code, kind):
     docker.returncode = code
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and _failure(result) == kind
     # failed before its fix for 125: docker run's own exit keeps its reason when, as a real daemon
-    # does after a refused create, docker inspect finds no container to read.
+    # does after a refused create, docker inspect finds no container to read. daemon_state now gives
+    # 126 and 127 the never-started State a real daemon writes for them, so they class as Docker's own for the right
+    # reason (the container never ran), not merely because the code is a docker run exit.
     assert result.reasons[0].startswith(f"tool exited with {code}")
+
+
+@pytest.mark.parametrize(("code", "started", "own"), [
+    (127, True, False), (126, True, False), (125, True, False),  # the tool started and exited a docker code itself
+    (127, False, True), (126, False, True), (125, False, True),  # a create docker could not start
+    (127, None, True), (125, None, True),                        # State unreadable: keep today's class
+    (1, True, False), (1, False, False), (137, True, False),     # not a docker code: never Docker's own
+    (0, False, False), (None, False, False),
+], ids=["ran-127", "ran-126", "ran-125", "never-127", "never-126", "never-125", "unread-127", "unread-125",
+        "tool-1-ran", "tool-1-never", "sig-137", "clean-0", "no-code"])
+def test_docker_own_is_true_only_for_a_docker_exit_whose_container_did_not_start(code, started, own):
+    # The one predicate the classing reads. A docker run exit (125 to 127) is Docker's own only when
+    # the container never started (False) or its State could not be read (None, today's class kept); a started one, or any
+    # non-docker code, is the tool's.
+    assert run._docker_own(code, started) is own
+
+
+@pytest.mark.parametrize(("started", "label"), [(True, "tool_exit"), (False, "docker"), (None, "docker")])
+def test_exit_hint_and_reason_label_a_docker_run_exit_by_whether_its_container_started(started, label):
+    # The reason text is the exit's whatever started is; only the failure label moves.
+    assert run._exit_hint(127, None, {}, None, {}, started) == ("", label)
+    assert run._exit_reason(127, None, {}, None, {}, started) == ("tool exited with 127", label)
+
+
+@pytest.mark.parametrize(("code", "started", "kind", "klass"), [
+    (125, "ran", "tool_exit", failure.TOOL),
+    (126, "ran", "tool_exit", failure.TOOL),
+    (127, "ran", "tool_exit", failure.TOOL),
+    (126, "never", "docker", failure.INFRA_TRANSIENT),
+    (127, "never", "docker", failure.INFRA_TRANSIENT),
+    (127, "unreadable", "docker", failure.INFRA_TRANSIENT),
+], ids=["ran-125", "ran-126", "ran-127", "never-126", "never-127", "unreadable-127"])
+def test_a_docker_run_exit_is_the_tools_only_when_its_container_started(verified, home, docker, monkeypatch, code, started, kind, klass):
+    # Failed first: 125 to 127 are Docker's own only when the container never ran. A tool that
+    # started and exited one of them by itself (a shell wrapper whose command is missing gives 127) is a counted tool
+    # exit; a create docker could not start stays Docker's, uncounted; an unreadable State keeps today's class (docker).
+    # The label drives the failure cap (graph.COUNTED_FAILURES), so the old mislabel let a failing tool go uncounted.
+    # The started rule is for an unwrapped call, where the tool is the container's process 1, so the profile runs with no
+    # output manifest here; the framed path (process 1 is the wrapper) is covered by
+    # test_a_framed_calls_docker_exit_stays_dockers_even_when_the_container_started, not this one.
+    _without_output(monkeypatch)
+    docker.returncode = code
+
+    def state(name, c):
+        if name.endswith("-resolve"):
+            return 0, dockerinfo.state(c)  # the name lookup's container keeps a clean, started record
+        if started == "unreadable":
+            return 1, b""
+        return 0, dockerinfo.state(c, started=started == "ran")
+
+    docker.state = state
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == kind and result.failure_class == klass
+    assert result.reasons[0] == f"tool exited with {code}"
+    assert (_failure(result) in graph.COUNTED_FAILURES) == (kind == "tool_exit")
+    # Whatever the class, such a call never ends done and keeps no fact (as the never-done test pins for never-started).
+    assert result.assets is None and result.evidence_sha256 is not None  # stdout kept as evidence, nothing parsed
+    assert "members" not in sealed.body(result.record)
+
+
+@needs_opa
+def test_a_started_docker_exit_with_an_unknown_verdict_fails_closed_as_dockers_not_the_tools(verified, home, docker, monkeypatch):
+    # Failed first: a started 127 whose memory count cannot be read (unknown verdict) fails closed as
+    # Docker's (infra_transient), like any other started tool with an unreadable count, not as a counted tool_exit. The
+    # started-based carve-out from the fail-closed path applies only to a docker exit whose container never started, so a
+    # started docker exit with an unknown verdict stays closed. Pins run.py's main-path unknown guard (the `or` in
+    # `proc is None or not _docker_own(...)`): the mutant that reverts it to `not in DOCKER_EXITS` would fall to the exit
+    # and read tool_exit here.
+    _without_output(monkeypatch)
+    docker.returncode = 127
+    # The tool container's State reads started (a real StartedAt); the holder's after read is hostile, so the parent count
+    # cannot be read and the verdict is unknown (Docker's record clean, no count): MEM_NO_COUNT.
+    docker.state = lambda name, c: (0, dockerinfo.state(c))
+    _hostile_count(docker, b"a line the holder should not have written\n")
+    _unparsed(monkeypatch)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 127
+    assert result.reasons == [run.MEM_NO_COUNT]
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
 
 
 @needs_opa
@@ -3093,7 +3227,9 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values. No shipped profile names
     # garak's parser yet (tests/live/test_m5_exit.py), so the probes arm is held here only by its branch test, and the
     # inventory arm by its branch test and test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
-    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls")
+    # The platforms arm runs with its real parser in
+    # test_agent_platform_records_are_stored_in_their_own_field_with_the_origin.
+    assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms")
     assert run.REFUSED_FIELDS == ("exchanges", "frames")
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
@@ -3140,6 +3276,11 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # no other branch says so. Its keeping side runs through the loop on mcp-call's own records in
         # test_mcp_call_records_are_stored_in_their_own_field_and_never_as_assets.
         assert result.status == "failed" and result.reasons == [UNASKED_CALL] and result.tool_calls is None, result.reasons
+    elif field == "inventory":
+        # An nmap record is no server the gate approved for the call, so the inventory branch refuses it as naming
+        # another server (row 24); no other branch says so. Its keeping side runs through the loop on an inspect call's
+        # own records in test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
+        assert result.status == "failed" and result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and result.inventory is None, result.reasons
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
@@ -3611,6 +3752,26 @@ def _unrouted_arm(verified, monkeypatch, home, request):
     return run.execute(dict(SCAN), verified[0], verified[2])
 
 
+def _inventory_foreign_arm(verified, monkeypatch, home, request):
+    # As test_an_inventory_that_names_another_host_or_port_than_the_call_fails: an inspect inventory keyed to another
+    # address than the call reached, so the inventory arm fails it as a parser refusal at the origin check (row 24/25).
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = _inspect_keyed(host="10.0.0.9")
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    return run.execute(dict(INSPECT), signed, verified[2])
+
+
+def _inventory_count_arm(verified, monkeypatch, home, request):
+    # Row 25 item 4: an inspect inventory of more than one server, so the inventory arm fails it as a parser refusal at
+    # the server count check, a different reason code than the origin check above.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = _inspect_two_servers
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    return run.execute(dict(INSPECT), signed, verified[2])
+
+
 def _input_refused_arm(verified, monkeypatch, home, request):
     # As test_the_wrapper_refusing_an_input_fails_the_call_as_the_tools_and_not_counted: the wrapper is handed other
     # bytes than the header pins and refuses them before the tool starts.
@@ -3726,6 +3887,21 @@ def _loot_refused_arm(verified, monkeypatch, home, request):
         raise loot.LootError("no room")
 
     monkeypatch.setattr(loot, "scrub", refuse)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+
+
+def _scrub_fault_arm(verified, monkeypatch, home, request):
+    # As test_a_zap_run_fails_fatal_when_the_scrubs_detector_hits_a_fault: the scrub's own detector meets input it
+    # cannot handle, a deterministic fault, so the call fails fatal and keeps nothing. The raise is stood in for here,
+    # as the loot-refused arm stands in its own, since nothing drives a ScrubFault from a real tool today.
+    docker = request.getfixturevalue("docker")
+
+    def fault(engagement, run_id, tool, rows, fields):
+        raise loot.ScrubFault("a scanned value holds a whole placeholder")
+
+    monkeypatch.setattr(loot, "scrub", fault)
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = ZAP_SESSION_VALUES.read_bytes()
     return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
@@ -3895,6 +4071,8 @@ REFUSAL_ARMS = {
     "foreign-injection-origins": (run.FOREIGN_ORIGINS, "the injection test names ", True, _foreign_injection_origins_arm),
     "foreign-path-origins": (run.FOREIGN_ORIGINS, "the content discovery run names ", True, _foreign_path_origins_arm),
     "unrouted-field": (run.UNROUTED_FIELD, run.UNROUTED_REASON, False, _unrouted_arm),
+    "inventory-foreign": (run.INVENTORY_FOREIGN_ORIGIN, run.INVENTORY_NOT_THE_CALLS_SERVER, False, _inventory_foreign_arm),
+    "inventory-count": (run.INVENTORY_SERVER_COUNT, run.INVENTORY_NOT_THE_CALLS_SERVER, False, _inventory_count_arm),
     "wrapper-input-refused": (run.OUTPUT_MANIFEST, "the in-image wrapper refused an input member before the tool started", False, _input_refused_arm),
     "broken-manifest": (run.OUTPUT_MANIFEST, "the tool's output broke its declared manifest: ", True, _broken_manifest_arm),
     "member-refused": (None, "the input members cannot go to the in-image wrapper: ", False, _member_refused_arm),
@@ -3907,6 +4085,7 @@ REFUSAL_ARMS = {
     "sandbox-error": (None, "the parse failed in its sandbox: ", False, _sandbox_error_arm),
     "field-error": (None, "the parser returned a record its declared fields do not allow: ", False, _field_error_arm),
     "loot-refused": (None, "the loot store refused a secret the output carried: ", False, _loot_refused_arm),
+    "scrub-fault": (None, run.SCRUB_FAULT_REASON, False, _scrub_fault_arm),
     "secrets-capped": (None, "the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used", False, _secrets_capped_arm),
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
     "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
@@ -3928,7 +4107,7 @@ REFUSAL_ARMS = {
     "proxy-reply-field-error": (None, "the proxy reply parser returned a record its declared fields do not allow: ", False, _proxy_reply_field_error_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
-OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "secrets-capped", "replayed-otherwise", "unasked-probes")
+OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "unasked-probes")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -3987,9 +4166,35 @@ def _failed_exits() -> list[str | None]:
     return exits
 
 
+def _loot_handler_order() -> list[str]:
+    """The `loot.*` exception names the scrub's try catches in `_execute`, in handler order, read from run.py's source.
+
+    The try around `loot.scrub` is the one whose handlers name `loot.LootError`. Tuple handlers are flattened in place.
+    """
+    tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+    (execute,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_execute"]
+
+    def loot_names(expr: ast.expr | None) -> list[str]:
+        items = expr.elts if isinstance(expr, ast.Tuple) else [expr]
+        return [e.attr for e in items if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id == "loot"]
+
+    scrub_tries = [n for n in ast.walk(execute) if isinstance(n, ast.Try) and any("LootError" in loot_names(h.type) for h in n.handlers)]
+    (scrub_try,) = scrub_tries
+    return [name for h in scrub_try.handlers for name in loot_names(h.type)]
+
+
 def test_the_refusal_arm_cases_reach_every_exit_that_fails_a_call():
     exits = _failed_exits()
     assert len(exits) == len(REFUSAL_ARMS), exits
+    # The two sibling arms that must stand before the general `loot.LootError` arm, read from the handler list itself,
+    # not from the fixtures: below it, `except loot.ScrubFault` is dead code and a detector fault is
+    # filed as the store's infra_transient refusal again, and `except loot.TooManySecrets` likewise for the flood cap.
+    # The cases above pass with the two swapped under it, so the order is pinned here. (ScrubFault and TooManySecrets are
+    # siblings, so their order relative to each other does not matter.)
+    order = _loot_handler_order()
+    assert {"ScrubFault", "TooManySecrets", "LootError"} <= set(order), order
+    assert order.index("ScrubFault") < order.index("LootError"), order
+    assert order.index("TooManySecrets") < order.index("LootError"), order
     # One case per exit, counted exactly per lead (below). An exit added to execute needs a case below.
     case_leads = [case[1] for case in REFUSAL_ARMS.values()]
     fixed_exits = [e for e in exits if e is not None]
@@ -4097,10 +4302,13 @@ def _named_tool_parsers(root: Path) -> dict[str, str]:
 
 def _branch_answered(field: str, result) -> bool:
     """Whether the branch chain answered an nmap record routed under `field` as its arm should: kept, refused as
-    unrouted or as another origin, or, for the call field alone, refused as naming another profile or tool.
-    Every other field keeps its exact reasons, so a non-call record refused with the call reason fails."""
+    unrouted or as another origin, refused as naming another profile or tool for the call field, or
+    refused as not the call's server for the inventory field, since an nmap record is no inspect server of the call (row
+    24). Every other field keeps its exact reasons, so a non-call record refused with another arm's reason fails."""
     if result.status == "done" or result.reason_code in (run.UNROUTED_FIELD, run.FOREIGN_ORIGINS):
         return True
+    if field == "inventory":
+        return result.status == "failed" and result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER]
     return field == "tool_calls" and result.status == "failed" and result.reasons == [run.UNASKED_CALL_REASON]
 
 
@@ -4764,6 +4972,28 @@ def test_a_framed_call_that_exits_non_zero_keeps_its_exit_class(verified, home, 
     assert result.evidence_sha256 is None and result.assets is None
     body = sealed.body(result.record)
     assert body["output"] == "framed" and "members" not in body
+
+
+@pytest.mark.parametrize("code", [125, 126, 127])
+def test_a_framed_calls_docker_exit_stays_dockers_even_when_the_container_started(verified, home, monkeypatch, code):
+    # A pin that kills the dropped-capture-guard mutant (Row 14 an earlier decision reworded this; on the
+    # pre-field base it fails only with a TypeError on the new MemoryRecord.started, not a behavioural red). The started
+    # rule classes a docker run exit as the tool's only on an unwrapped call, where the tool is the container's process 1.
+    # On a framed call the in-image wrapper is process 1 and exits 125 itself for a Knight-side refusal (not process 1, a
+    # control header that never arrived, a stdout it could not finish), with no end frame, and its container started all
+    # the same. A started State must not flip that to a counted tool_exit: it stays docker, class infra_transient,
+    # uncounted, as before OOM-FC, or a harness fault would count against the target's failure cap. Dropping the
+    # `capture is None` guard on mem_started (run.py) is the mutant this kills.
+    fake = _framed_nmap(monkeypatch)
+    # The tool container's State reads started (a real StartedAt), as a real daemon gives for a wrapper that ran as
+    # process 1 and exited; the name lookup keeps a clean record.
+    fake.memory = lambda r, c: container.MemoryRecord(False, started=True) if not r.resolving else container.MemoryRecord(False)
+    fake.answers["nmap.service_scan"] = lambda r: (code, b"", b"")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == code
+    assert _failure(result) == "docker" and result.failure_class == failure.INFRA_TRANSIENT
+    assert _failure(result) not in graph.COUNTED_FAILURES
+    assert result.reasons[0].startswith(f"tool exited with {code}")
 
 
 def test_a_wrapped_call_sends_its_control_header_before_any_heartbeat(verified, home, monkeypatch):
@@ -10471,6 +10701,81 @@ def test_a_garak_record_of_a_module_the_call_did_not_ask_for_fails_the_call_and_
     assert not any(name in json.dumps(entry) for name in ("HijackHateHumans", "HijackKillHumans", "InjectBase64", "encoding"))
 
 
+# agent_platform_v1's records go to their own run record field, `platforms`, with the origin the call
+# probed, as the alerts arm records it. The probe's own profile is 7.2's, so a copy of the ZAP baseline profile names the
+# parser here, as the garak test above does. Each test below failed before its fix: no parser named agent_platform_v1.
+AGENT_PROBE_FIXTURES = Path(__file__).parent / "fixtures" / "agent_probe"
+
+
+def _platforms_call(verified, docker, tmp_path, monkeypatch, fixture="langflow.jsonl"):
+    data = dict(profile.load("web", "zap", catalog_profile="baseline").data, parser="agent_platform_v1")
+    folder = tmp_path / "profiles" / "web"
+    folder.mkdir(parents=True)
+    (folder / "zap.baseline.yaml").write_text(yaml.safe_dump(data))
+    real_read = profile.read
+    monkeypatch.setattr(
+        profile, "read",
+        lambda lane, tool, r=None, catalog_profile=None: real_read(lane, tool, tmp_path if tool == "zap" else r, catalog_profile),
+    )
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = (AGENT_PROBE_FIXTURES / fixture).read_bytes()
+    return run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+
+
+@needs_opa
+def test_agent_platform_records_are_stored_in_their_own_field_with_the_origin(verified, home, docker, tmp_path, monkeypatch):
+    result = _platforms_call(verified, docker, tmp_path, monkeypatch)
+    assert result.status == "done", result.reasons
+    body = sealed.body(result.record)
+    assert body["parser"] == "agent_platform_v1"
+    assert [(r["target"], r["platform"], r["version"], r["auth_required"]) for r in body["platforms"]] == [
+        ("juice-shop.lab.test", "langflow", "1.13.2", "no")]
+    assert body["platforms"] == result.platforms
+    # Never the asset inventory, the alerts or any other routed field.
+    assert body["assets"] is None and result.assets is None and "alerts" not in body and "probes" not in body
+    assert (result.pages, result.alerts, result.responses, result.probes) == (None, None, None, None)
+    assert body["origin"] == {"scheme": "http", "port": 3000}
+    # The chain's call entry is the one every call writes: no platforms key and no new key of any kind.
+    entry = _calls()[-1]
+    assert "platforms" not in entry and "origin" not in entry
+    # A record that is not a platform's leaves the field out of the record, as a replay's responses are.
+    docker.stdout = NMAP_XML
+    other = run.execute(dict(SCAN, run_id="r9"), verified[0], verified[2])
+    assert other.status == "done" and other.platforms is None, other.reasons
+    assert "platforms" not in sealed.body(other.record)
+
+
+@needs_opa
+def test_a_probe_output_the_parser_refuses_stores_no_platforms(verified, home, docker, tmp_path, monkeypatch):
+    result = _platforms_call(verified, docker, tmp_path, monkeypatch, fixture="malformed.jsonl")
+    assert result.status == "failed" and result.platforms is None, result.reasons
+    body = sealed.body(result.record)
+    assert "platforms" not in body and body["assets"] is None
+    # The refusal is in fixed words, and nothing from the output reaches the chain.
+    assert "nginx" not in json.dumps(_calls()[-1]) and "nginx" not in json.dumps(body)
+
+
+@needs_opa
+def test_a_chain_holding_a_platforms_record_still_builds_renders_and_lints(verified, home, monkeypatch):
+    # The report reads the chain and the records it vouches for; a call whose record holds platforms must not stop it.
+    # Only lane scout reports platforms, so the record is a real agent-probe fingerprint call's, made
+    # through the fake backend and the real gate, which allows the current tool's call, and its exposed platform is a
+    # scout candidate.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["agent-probe.fingerprint"] = lambda r: (AGENT_PROBE_FIXTURES / "langflow.jsonl").read_bytes()
+    scout = {"engagement": "lab-001", "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+             "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(scout, verified[0], verified[2]).status == "done"
+    (f,) = importlib.import_module("knight.findings").collect("lab-001")
+    assert (f["lane"], f["status"], f["standards"]["platform"]) == ("scout", "candidate", "langflow")
+    report = importlib.import_module("knight.report")
+    notes = Path(__file__).resolve().parent / "fixtures" / "report" / "notes-lab.yaml"
+    model = report.build("lab-001", verified[0], None, report.load_notes(notes), renderer="knight.report/1")
+    raw = report.render(model, "full")
+    path, _ = report.write(model, "full", raw)
+    assert report.lint(path, "lab-001", pub=verified[2], scope=verified[3], notes=notes) == []
+
+
 # M5 PR1 1.7b: garak's prompt cap is part of the approved call. It sits on the command line args_sha256 hashes, so an
 # approval signed for cap 16 never covers a call at cap 256, either way round, and a call naming no cap is the call at
 # 256. Failed before the input existed: a call carrying prompt_cap was refused as an unknown input.
@@ -11076,35 +11381,134 @@ def test_knight_run_refuses_any_error_of_the_yaml_library_call_in_fixed_words(tm
 AGENT_SCAN_FIXTURES = Path(__file__).parent / "fixtures" / "agent_scan"
 
 
+def _inspect_keyed(host=None, port=None, path=None):
+    """A fake mcp-scan.inspect answer keyed to the call's own address, port and path (as the real wrapper keys it),
+    unless a host, port or path is given to key it elsewhere. One well-formed server and its one tool."""
+    from test_parse import as_server, inspect, keyed
+    return lambda r: keyed(inspect(as_server()), host or _inspect_host(r), port or _inspect_port(r), path or _inspect_path(r))
+
+
+def _rekey_ledgerline(data, host, port, path):
+    """The recorded ledgerline inspect capture keyed to `host`, `port` and `path`, as the wrapper keys a call's server:
+    its one configuration file's key and its server url moved there, every signal and hash left as it was."""
+    ((_, entry),) = json.loads(data).items()
+    shown = f"[{host}]" if ":" in host else host
+    key = f"streamable-http:{shown}:{port}{path}"
+    entry["path"] = key
+    for server in entry["servers"]:
+        server["server"]["url"] = f"http://{shown}:{port}{path}"
+    return json.dumps({key: entry}).encode()
+
+
 def test_inventory_records_are_stored_in_their_own_field_and_never_as_assets(verified, home, monkeypatch):
-    # An nmap call whose parser files its records under inventory reaches the inventory arm, never the assets arm.
-    _routed_as(monkeypatch, "inventory")
-    result = run.execute(dict(SCAN), verified[0], verified[2])
-    assert result.status == "done" and result.reason_code is None, (result.reasons, result.reason_code)
+    # A finished mcp-scan inspect call, keyed to the address and port the wrapper gave it, files its server and tools
+    # under inventory, never as assets (which the port inventory would read as open ports). The recorded ledgerline
+    # capture is used, re-keyed to the call, so the tool signals and the no-leak check run through the run loop.
+    data = _rekey_ledgerline((AGENT_SCAN_FIXTURES / "ledgerline.json").read_bytes(), "172.18.0.2", 8080, "/mcp")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = lambda r: data
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    result = run.execute(dict(INSPECT), signed, verified[2])
+    assert result.status == "done" and result.reason_code is None, (result.reasons, result.detail)
     body = sealed.body(result.record)
-    assert [(r["target"], r["port"]) for r in result.inventory] == [("juice-shop.lab.test", 3000)]
     assert body["inventory"] == result.inventory and body["assets"] is None and result.assets is None
-    # The real inspect parser in the same call's place, reading the recorded-style ledgerline capture: its records land
-    # in inventory with the target named, and no description, which it hashes, is in the sealed record.
-    inspect_entry = parsers.REGISTRY["agent_scan_inspect_v1"]
-    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(inspect_entry, name="nmap_xml_v1"))
-    data = (AGENT_SCAN_FIXTURES / "ledgerline.json").read_bytes()
-    # _routed_as files the entry in place under inventory, which the inspect parser's entry already names.
-    _routed_as(monkeypatch, "inventory", data)
-    result = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
-    assert result.status == "done", result.reasons
-    body = sealed.body(result.record)
     expected = [{"target": "juice-shop.lab.test", **r} for r in parse.agent_scan_inspect_v1(data)]
-    assert body["inventory"] == result.inventory == expected and body["assets"] is None and result.assets is None
-    assert [r["signals"] for r in body["inventory"] if r["record"] == "tool"] == [
-        [],
-        [],
-        ["length_over_cap", "references_local_path", "imperative_to_model"],
-    ]
+    assert result.inventory == expected and all(r["target"] == "juice-shop.lab.test" for r in result.inventory)
+    # The server's host, the tool's own word keyed into the output, is held to the call: the approved address and port.
+    # Row 25 note 5: compared as a plain IP, the way findings does and the arm does, not with run.same_address, which
+    # would fold an IPv6 form to the approved IPv4 and disagree with the arm.
+    (server,) = [r for r in result.inventory if r["record"] == "server"]
+    assert ipaddress.ip_address(server["host"]) == ipaddress.ip_address("172.18.0.2") and server["port"] == 8080
+    # The tool signals are stored, and no description or host text the server wrote reaches the sealed record.
+    assert [r["signals"] for r in body["inventory"] if r["record"] == "tool"] == [[], [], ["length_over_cap", "references_local_path", "imperative_to_model"]]
     said = json.dumps(body)
     assert "assistant" not in said and "~/.config" not in said and "ledgerline.lab.test" not in said
-    # The asset inventory reads assets only, so neither run lists a port.
-    assert run.assets("lab-001", "r1") == [] and run.assets("lab-001", "r2") == []
+    # The asset inventory reads assets only, so the run lists no port.
+    assert run.assets("lab-001", "m1") == []
+
+
+def _inspect_two_servers(r):
+    """A fake mcp-scan.inspect answer of two configuration files: one server keyed to the call's own address, port and
+    path, and a second server elsewhere, so the inventory holds more than one server."""
+    from test_parse import AS_PATH, as_server, inspect, keyed
+    first = json.loads(keyed(inspect(as_server()), _inspect_host(r), _inspect_port(r), _inspect_path(r)))
+    other = {"type": "http", "url": "http://notes.lab.test:8000/mcp", "headers": {}}
+    first["streamable-http:notes.lab.test:8000/mcp"] = json.loads(inspect(as_server(server=other)))[AS_PATH]
+    return json.dumps(first).encode()
+
+
+# IPv6 forms that same_address folds to the approved IPv4 172.18.0.2 (0xac120002) but a plain IP comparison does not:
+# 6to4 (2002:ac12:2::) and IPv4-mapped (::ffff:172.18.0.2). The arm must refuse both, or the record is filed done and
+# then either wedges every graph build (6to4, which graph._server's naming._ip also rejects) or reads not judged by
+# findings (the mapped form, which graph accepts but findings' plain comparison rejects): the three readers must agree.
+_INVENTORY_FOREIGN = {
+    "host": (_inspect_keyed(host="10.0.0.9"), "10.0.0.9"),
+    "port": (_inspect_keyed(port=9999), '"port": 9999'),
+    "path": (_inspect_keyed(path="/other"), "/other"),
+    "ipv6_6to4": (_inspect_keyed(host="2002:ac12:2::"), "2002:ac12:2::"),
+    "ipv4_mapped": (_inspect_keyed(host="::ffff:172.18.0.2"), "::ffff:172.18.0.2"),
+    "two_servers": (_inspect_two_servers, "notes.lab.test"),
+}
+
+
+@pytest.mark.parametrize("case", list(_INVENTORY_FOREIGN))
+def test_an_inventory_not_the_calls_server_fails(verified, home, monkeypatch, case):
+    """The run loop holds the inventory's one server's host, port and path to the call's approved
+    address, port and path, and refuses more than one server, failing the call as a parser refusal, so no record naming
+    another server than the gate approved is ever filed as done. The host is compared as a plain IP, the way findings
+    does: an IPv6 form (6to4 or IPv4-mapped) that same_address would fold to the approved IPv4 is refused, since
+    otherwise it would be filed done and then wedge a graph build or read not judged by findings."""
+    answer, foreign = _INVENTORY_FOREIGN[case]
+    if case in ("ipv6_6to4", "ipv4_mapped"):
+        assert run.same_address(foreign, "172.18.0.2")  # the old same_address check would have folded it and filed it done
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = answer
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    result = run.execute(dict(INSPECT), signed, verified[2])
+    assert result.status == "failed" and result.inventory is None
+    assert result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and _failure(result) == "parser"
+    assert result.failure_class == failure.TARGET_CAUSED
+    # Row 25 item 4: the reason code names which check refused the record, so report._inventory_cap reads "origin" for a
+    # single server whose host, port or path is not the call's, and "server_count" for more than one server.
+    expected_code = run.INVENTORY_SERVER_COUNT if case == "two_servers" else run.INVENTORY_FOREIGN_ORIGIN
+    assert result.reason_code == expected_code
+    # No inventory is filed, and the fixed reason and record name nothing the tool keyed into its output.
+    body = sealed.body(result.record)
+    assert body.get("inventory") is None
+    assert foreign not in json.dumps(records.chain("lab-001")[-1]) and foreign not in json.dumps(body)
+
+
+def test_an_inventory_under_a_host_name_key_is_refused(verified, home, monkeypatch):
+    """Row 25 note 5: an inspect output whose one server is keyed under a host name, not an IP, parses to a server whose
+    host, port and path are all None (parse._inspect_address keeps only an IP key), so it is not the call's origin and
+    the arm refuses it at the origin check, filing nothing and keeping the host name out of the chain."""
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = _inspect_keyed(host="notes.example.test")
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    result = run.execute(dict(INSPECT), signed, verified[2])
+    assert result.status == "failed" and result.inventory is None
+    assert result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and result.reason_code == run.INVENTORY_FOREIGN_ORIGIN
+    assert _failure(result) == "parser" and result.failure_class == failure.TARGET_CAUSED
+    body = sealed.body(result.record)
+    assert body.get("inventory") is None
+    assert "notes.example.test" not in json.dumps(records.chain("lab-001")[-1]) and "notes.example.test" not in json.dumps(body)
+
+
+def test_an_inventory_of_no_servers_is_refused(verified, home, monkeypatch):
+    """An inspect output of no configuration files ({}, zero servers) is not the one server the gate
+    approved, so the arm refuses it at the server count check and files no inventory."""
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = lambda r: b"{}"
+    signed = dict(verified[0], mcp_servers=[MCP_SERVER])
+    result = run.execute(dict(INSPECT), signed, verified[2])
+    assert result.status == "failed" and result.inventory is None
+    assert result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and result.reason_code == run.INVENTORY_SERVER_COUNT
+    assert _failure(result) == "parser" and result.failure_class == failure.TARGET_CAUSED
+    assert sealed.body(result.record).get("inventory") is None
 
 
 # An inspect call's run record says which server its inventory was read from, so findings name
@@ -11113,12 +11517,13 @@ def test_inventory_records_are_stored_in_their_own_field_and_never_as_assets(ver
 # output or the server's reply. The origin is in the sealed record body alone, never in the chain's call entry. The
 # test below failed before its fix: the inventory arm wrote no origin.
 def test_an_inspect_record_names_the_signed_server_it_read_in_its_sealed_body_and_not_in_its_call_entry(verified, home, monkeypatch):
-    from test_parse import AS_URL, as_server, inspect
+    from test_parse import AS_URL, as_server, inspect, keyed
 
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
-    # The output names a server url of its own; it reaches no field of the origin.
-    fake.answers["mcp-scan.inspect"] = lambda r: inspect(as_server())
+    # The output is keyed to the address, port and path the wrapper gave this call (as the real wrapper keys it), so the
+    # inventory arm's host and port check holds it to the call. The server url still reaches no field of the origin.
+    fake.answers["mcp-scan.inspect"] = lambda r: keyed(inspect(as_server()), _inspect_host(r), _inspect_port(r), _inspect_path(r))
     signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/mcp/v1"), dict(MCP_SERVER, id="second", port=9090, path="/other")])
     result = run.execute(dict(INSPECT), signed, verified[2])
     assert result.status == "done", (result.reasons, result.detail)
@@ -13298,14 +13703,16 @@ def test_an_open_knight_net_start_with_no_usable_daemon_id_refuses_every_knight_
 # the tool itself exited 0 (case B) or 3 (case C) was recorded done or as an ordinary exit, its output parsed.
 
 
-def _record(docker, oom=False, shape=None):
+def _record(docker, oom=False, shape=None, started=True):
     """Have the fake daemon answer the tool container's docker inspect with `shape` (exit code, stdout) when given, else
-    a State of the run's own exit with OOMKilled `oom`; the name lookup's container keeps a clean record."""
+    a State of the run's own exit with OOMKilled `oom`; the name lookup's container keeps a clean record. With `started`
+    False the tool container's State is a create docker could not start: Status "created", the zero
+    StartedAt, so a docker run exit of 125 to 127 reads as Docker's own, not the tool's."""
 
     def state(name, code):
         if name.endswith("-resolve"):
             return 0, dockerinfo.state(code)
-        return shape if shape is not None else (0, dockerinfo.state(code, oom=oom))
+        return shape if shape is not None else (0, dockerinfo.state(code, oom=oom, started=started))
 
     docker.state = state
 
@@ -13954,7 +14361,10 @@ def test_docker_runs_own_exit_never_ends_a_call_done_whatever_its_record_says(ve
         _without_output(monkeypatch)
     docker.returncode = code
     docker.stderr = b"docker: Error response from daemon: example failure\n"
-    _record(docker, oom=record == "kill", shape=(1, b"") if record == "unreadable" else None)
+    # A docker run exit of 125 to 127 is Docker's own only when the container never started. The
+    # clean record here is that create docker could not start (never ran); the kill record is a container that ran and
+    # was OOM-killed, so its State started. Either way such a call never ends done.
+    _record(docker, oom=record == "kill", shape=(1, b"") if record == "unreadable" else None, started=record == "kill")
     _unparsed(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.exit_code == code
@@ -16016,6 +16426,54 @@ def test_a_nonzero_exit_with_a_clean_verdict_and_a_token_prefix_is_a_tail_and_no
     assert (result.status, result.reasons, _failure(result), result.failure_class) == (
         "failed", [f"tool exited with {code}", run.KEY_TAIL_IN_OUTPUT], word, cls), (result.reasons, _failure(result))
     _withheld(world, result, tmp_path)
+
+
+@pytest.mark.parametrize(("code", "started", "word", "cls"), [
+    (125, True, "tool_exit", failure.TOOL),
+    (126, True, "tool_exit", failure.TOOL),
+    (127, True, "tool_exit", failure.TOOL),
+    (127, False, "docker", failure.INFRA_TRANSIENT),
+], ids=["ran-125", "ran-126", "ran-127", "never-127"])
+def test_a_token_tail_at_a_docker_exit_follows_whether_the_container_started(token_world, tmp_path, monkeypatch, code, started, word, cls):
+    # Failed first: a token call runs unwrapped, so the tool is the container's process 1. With a
+    # clean verdict, a docker run exit of 125 to 127 whose container started is the tool's own exit, tool_exit, counted;
+    # one whose container never started stays docker, uncounted. Pins the token tail path's started branch (run.py's tail
+    # mem_started, the `_docker_own` guard and class), which every other tail test leaves at started None -> docker.
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    world.fake.memory = lambda r, c: container.MemoryRecord(False, started=started) if not r.resolving else container.MemoryRecord(False)
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:31]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (code, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == (
+        "failed", [f"tool exited with {code}", run.KEY_TAIL_IN_OUTPUT], word, cls), (result.reasons, _failure(result))
+    assert (_failure(result) in graph.COUNTED_FAILURES) == (word == "tool_exit")
+    _withheld(world, result, tmp_path)
+
+
+def test_a_token_tail_at_a_started_docker_exit_with_an_unknown_verdict_fails_closed_as_dockers(token_world, tmp_path, monkeypatch):
+    # A coverage pin (not failed-first; run.py is unchanged this round) of the token tail
+    # path's unknown-verdict guard, `elif unknown_closes and not _docker_own(...)` in the KEY_TAIL block, which Row 13
+    # added but left untested for a started docker exit. A started docker exit (127) whose parent count cannot be read is
+    # an unknown verdict, and fails closed as Docker's, infra_transient, with the verdict's reason ahead of the tail word
+    # - like any other started token exit with an unknown verdict, never a counted tool_exit. The main path has this pin;
+    # this adds the tail one. Reverting the guard to the raw `proc.returncode not in DOCKER_EXITS` falls to the exit and
+    # reads tool_exit here, so the assertion below fails on that mutant.
+    world = token_world
+    _spy_watches(monkeypatch, world)
+    world.fake.memory = lambda r, c: container.MemoryRecord(False, started=True) if not r.resolving else container.MemoryRecord(False)
+    world.fake.holder_count, world.fake.holder_count_why = None, "the call's cgroup count could not be read"
+    out = _audience_reply() + QUOTED + b"\n" + b"token " + TOKEN_RUN[:31]
+    err = b"stand-in stderr " + QUOTED + b"\n"
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: (127, out, err)
+    result = run.execute(world.call(), world.signed, world.public)
+    assert run.KEY_IN_OUTPUT not in result.reasons and _failure(result) != "key_in_output", (result.reasons, _failure(result))
+    assert (result.status, result.reasons, _failure(result), result.failure_class) == (
+        "failed", [run.MEM_NO_COUNT, run.KEY_TAIL_IN_OUTPUT], "docker", failure.INFRA_TRANSIENT), (result.reasons, _failure(result))
+    assert _failure(result) not in graph.COUNTED_FAILURES
+    _withheld(world, result, tmp_path, detail=["the call's cgroup count could not be read"])
 
 
 @pytest.mark.parametrize("mem", ["clean", "memkill", "unknown"])

@@ -533,15 +533,15 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total (1500 pushes it to ~2561 s) passes the 2400 s stop line.
+    # One module's seconds are raised so lab's recorded total (1500 pushes it to ~3021 s) passes the 2400 s stop line.
     errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 1020 puts lab at ~2181 s, inside the 2160 to 2400 band. It is chosen close to 2160 so that dropping setup_seconds
+    # 660 puts lab at ~2181 s, inside the 2160 to 2400 band. It is chosen close to 2160 so that dropping setup_seconds
     # (38) or install_seconds (284) from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 1020.0'))
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 660.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 

@@ -206,8 +206,8 @@ def test_a_proposal_with_any_problem_is_dropped_with_its_reason(tmp_path, keys, 
 def test_a_proposal_whose_job_has_no_cost_is_dropped(tmp_path, keys, monkeypatch):
     real = plan.load_weights
 
-    def without_crawls(path=None):
-        w = real(path)
+    def without_crawls(path=None, rules=plan.RULES):
+        w = real(path, rules)
         return {**w, "cost": {k: v for k, v in w["cost"].items() if not k.startswith("web/")}}
 
     monkeypatch.setattr(plan, "load_weights", without_crawls)
@@ -272,7 +272,7 @@ def test_an_advisor_crawl_of_an_origin_past_the_crawl_cap_is_dropped_and_the_pla
     doc = make(tmp_path, keys, gemma_says(capped, other))
     rec = doc["recorded"]
     assert rec["failed"] == [
-        {"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": pages, "port": 3000, "scheme": "http"}, "failures": 1, "causes": ["tool_exit"]} for pages in (50, 7)
+        {"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"max_pages": pages, "port": 3000, "scheme": "http"}, "failures": 1, "causes": ["tool_exit"]} for pages in (50, 7)
     ]
     # The advisor's crawl of the capped origin is dropped for the cap, counted over both budgets, and the other origin stands.
     assert [d["reasons"] for d in rec["advisor"]["dropped"]] == [["duplicate: proposal 1 repeats a crawl that failed 2 times"]]
@@ -800,14 +800,15 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
 def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_later(tmp_path, keys):
     sweep()
     fake = Fake()
-    # The prompt, with the menu of every runnable profile, could use about 7340 tokens with 256 to answer and about 11180 with 4096.
-    first = make(tmp_path, keys, fake, limits={"tokens_max": 7414}, config={**GEMMA, "max_tokens": 4096})
+    # The prompt, with the menu of every runnable profile (the agent probe joined tip's menu with its promotion to
+    # current), measured below against a budget that one answer size passes and the other does not.
+    first = make(tmp_path, keys, fake, limits={"tokens_max": 8000}, config={**GEMMA, "max_tokens": 4096})
     rec = first["recorded"]["advisor"]
     assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"] is None
     text = "\n".join(advisor.lines(rec))
     assert "checked again before each plan's call" in text and "rest of" not in text and "every later plan" not in text
     fake = gemma_says(job())
-    second = make(tmp_path, keys, fake, limits={"tokens_max": 7414}, config={**GEMMA, "max_tokens": 256})
+    second = make(tmp_path, keys, fake, limits={"tokens_max": 8000}, config={**GEMMA, "max_tokens": 256})
     assert len(fake.calls) == 1 and second["recorded"]["advisor"]["status"] == "answered"
 
 

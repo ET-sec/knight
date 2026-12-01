@@ -213,18 +213,20 @@ def _job(lane: Any, tool: Any, prof: Any, target: Any, inputs: Any, root: Path |
 def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path | None) -> dict[str, Any] | None:
     """A done job's inputs as the view shows them, or None when the job is left out of the shown view.
 
-    Only a job whose lane and tool are plain names and on the menu is shown,
-    with only the inputs that tool's profile declares, and only when that
-    profile accepts their values. A job done records no catalog profile, so
-    any menu profile of the lane and tool will do. Anything else in the record
-    stays in the hidden part, where the duplicate check reads it.
+    Only a job whose lane, tool and catalog profile are one menu entry is
+    shown, with only the inputs that profile declares, and only when that
+    profile accepts their values. A job done carries the profile its call's
+    chain entry named, and none when it named none (graph._done_job), so a
+    job is read only under its own profile: one of a tool split into catalog
+    profiles that names none is left out. Anything else in the record stays
+    in the hidden part, where the duplicate check reads it.
     """
-    lane, tool, inputs = job.get("lane"), job.get("tool"), job.get("inputs")
+    lane, tool, prof, inputs = job.get("lane"), job.get("tool"), job.get("profile"), job.get("inputs")
     if not isinstance(lane, str) or not isinstance(tool, str) or not profile.NAME.fullmatch(lane) or not profile.NAME.fullmatch(tool):
         return None
     inputs = inputs if isinstance(inputs, dict) else {}
     for entry in on_menu:
-        if (entry["lane"], entry["tool"]) != (lane, tool):
+        if (entry["lane"], entry["tool"], entry["profile"]) != (lane, tool, prof):
             continue
         declared = {k: v for k, v in inputs.items() if k in entry["inputs"]}
         try:
@@ -286,8 +288,11 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
             continue
         inputs = _done_inputs(j, on_menu, root)
         if inputs is not None:
-            shown_done.append({"lane": j["lane"], "tool": j["tool"], "target": refs[j["target"]], "inputs": inputs})
-    shown_done.sort(key=lambda d: (int(d["target"].split("#")[1]), str(d["lane"]), str(d["tool"]), json.dumps(d["inputs"], sort_keys=True)))
+            # Shown under its own profile, the one its menu entry names, and only when it names one, so the view of a job
+            # of a tool with no catalog profiles keeps its shape and a plan's advisor facts hash stays the same.
+            prof = j.get("profile")
+            shown_done.append({"lane": j["lane"], "tool": j["tool"], **({"profile": prof} if prof else {}), "target": refs[j["target"]], "inputs": inputs})
+    shown_done.sort(key=lambda d: (int(d["target"].split("#")[1]), str(d["lane"]), str(d["tool"]), d.get("profile") or "", json.dumps(d["inputs"], sort_keys=True)))
 
     return {
         "format": VIEW_FORMAT,
@@ -561,8 +566,9 @@ def duplicates(proposals: Any, v: dict[str, Any]) -> dict[str, list[int]]:
         mine = _job(lane, tool, prof, real, item.get("inputs"), root)
         if mine in rules:
             out["rule_candidates"].append(n)
-        # A job done records no catalog profile, so it is read with the proposal's.
-        if any(_job(j.get("lane"), j.get("tool"), prof, j.get("target"), j.get("inputs"), root) == mine for j in v["hidden"]["done"]):
+        # A job done is read with its own catalog profile, the one its call's chain entry named, so a proposal repeats
+        # only a job of the same profile: one profile's defaults never make another profile's job look done.
+        if any(_job(j.get("lane"), j.get("tool"), j.get("profile"), j.get("target"), j.get("inputs"), root) == mine for j in v["hidden"]["done"]):
             out["done"].append(n)
     return out
 

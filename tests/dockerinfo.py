@@ -32,16 +32,19 @@ ROOTFUL = ["name=seccomp,profile=builtin", "name=cgroupns"]
 ROOTLESS = [*ROOTFUL, "name=rootless"]
 
 
-def state(code: int | None, oom: bool = False, runtime: str = "runc") -> bytes:
+def state(code: int | None, oom: bool = False, runtime: str = "runc", started: bool = True) -> bytes:
     """What the one inspect `container.STATE_FORMAT` asks prints for an exited container: `{"state": <State>,
     "runtime": <.HostConfig.Runtime>}`. The State carries its exit code and whether Docker recorded an out-of-memory
     kill; the runtime is the one it ran under. A runsc container's State is in the same shape, with timestamps
-    of its own, so the reader tells the runtime only from the runtime field, never the State."""
+    of its own, so the reader tells the runtime only from the runtime field, never the State. With `started` False it is
+    a container docker could not start: Status still "created" and the zero StartedAt Docker writes
+    for a process that never ran, as a real daemon writes for a `docker run` exit of 126 or 127 the runtime refused."""
     gvisor = runtime == "runsc"
     inner = {
-        "Status": "exited", "Running": False, "Paused": False, "Restarting": False, "OOMKilled": oom, "Dead": False,
-        "Pid": 0, "ExitCode": code, "Error": "",
-        "StartedAt": "2026-11-14T15:00:01.25" + ("9" if gvisor else "1") + "Z", "FinishedAt": "2026-11-14T15:00:03.5Z",
+        "Status": "exited" if started else "created", "Running": False, "Paused": False, "Restarting": False,
+        "OOMKilled": oom, "Dead": False, "Pid": 0, "ExitCode": code, "Error": "",
+        "StartedAt": ("2026-11-14T15:00:01.25" + ("9" if gvisor else "1") + "Z") if started else "0001-01-01T00:00:00Z",
+        "FinishedAt": "2026-11-14T15:00:03.5Z" if started else "0001-01-01T00:00:00Z",
     }
     return json.dumps({"state": inner, "runtime": runtime}, separators=(",", ":")).encode()
 

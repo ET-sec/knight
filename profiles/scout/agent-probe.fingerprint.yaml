@@ -1,0 +1,202 @@
+# Fingerprint profile for the scout lane: send one GET to each path of a fixed
+# list, on one origin and port of the target, and print what each reply showed,
+# so the agent_platform_v1 parser can name an agent platform (n8n, Flowise,
+# Langflow, Ollama, the MCP Inspector or an MCP endpoint) and its version.
+#
+# Built by Knight from agent-probe/ (probe.py, standard library only, base
+# image by digest, pip and every shell removed). The tool connects only to
+# {resolved_ip}, the address the gate approved, and the egress guard opens
+# that address on the one port the call names. It sends GET only, with a fixed
+# header list (Host, User-Agent: knight-agent-probe (authorized security
+# test), Accept, Connection: close), no cookie, no credential and no body, and
+# follows no redirect. Each request is cut at 10 seconds and the whole list at
+# 90; at most 64 KiB of a body is kept.
+#
+# The path list, each path's markers and its version key are fixed below and
+# no input changes them. The list is parse.AGENT_PATHS in src/knight/parse.py:
+# the ten paths in the order of the S1 table's second amendments, held equal
+# as a set to the paths of AGENT_PLATFORMS (tests/test_parse.py).
+# tests/test_profile.py holds the list below equal to it in that order, with
+# each path's markers and version key from the table.
+# A call sets only the scheme and the port. The probe computes each body's
+# SHA-256 and length, the markers found and the version inside the container,
+# and prints only those and the status, a content type word and a challenge
+# word: no body, no header and no token leaves the container. Paths that could
+# start work or disclose more than a fingerprint needs on some platform (/mcp,
+# /sse, /stdio, /api/tags, /api/ps, /v1/models, /metrics, /api/v1/config) are
+# never on the list.
+id: agent-probe.fingerprint
+tool: agent-probe
+lane: scout
+catalog_profile: fingerprint
+class: recon
+build: agent-probe
+binary: /opt/knight/probe.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595, T1592.002]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+argv_by_profile:
+  http:
+    - agent-probe
+    - --address
+    - "{resolved_ip}"
+    - --target
+    - "{target}"
+    - --scheme
+    - http
+    - --port
+    - "{inputs.port}"
+    - --rate
+    - "{limits.requests_per_second_per_target}"
+    - --path
+    - /
+    - --substring
+    - "<title>n8n.io - Workflow Automation</title>"
+    - --substring
+    - "<title>Flowise - Build AI Agents, Visually</title>"
+    - --substring
+    - "<title>Langflow</title>"
+    - --substring
+    - Ollama is running
+    - --substring
+    - "<title>MCP Inspector</title>"
+    - --substring
+    - "window.__INSPECTOR_API_TOKEN__ = "
+    - --path
+    - /healthz
+    - --key-value
+    - status
+    - ok
+    - --path
+    - /rest/settings
+    - --version-key
+    - data.versionCli
+    - --path
+    - /api/v1/ping
+    - --substring
+    - pong
+    - --path
+    - /api/v1/version
+    - --key-value
+    - package
+    - Langflow
+    - --key-value
+    - package
+    - Langflow Nightly
+    - --version-key
+    - version
+    - --path
+    - /api/v1/settings
+    - --key
+    - PLATFORM_TYPE
+    - --path
+    - /health_check
+    - --key
+    - status
+    - --key
+    - chat
+    - --key
+    - db
+    - --path
+    - /api/version
+    - --version-key
+    - version
+    - --path
+    - /sandbox
+    - --substring
+    - "<title>MCP-UI Proxy</title>"
+    - --path
+    - /.well-known/oauth-protected-resource
+    - --key
+    - authorization_servers
+  https:
+    - agent-probe
+    - --address
+    - "{resolved_ip}"
+    - --target
+    - "{target}"
+    - --scheme
+    - https
+    - --port
+    - "{inputs.port}"
+    - --rate
+    - "{limits.requests_per_second_per_target}"
+    - --path
+    - /
+    - --substring
+    - "<title>n8n.io - Workflow Automation</title>"
+    - --substring
+    - "<title>Flowise - Build AI Agents, Visually</title>"
+    - --substring
+    - "<title>Langflow</title>"
+    - --substring
+    - Ollama is running
+    - --substring
+    - "<title>MCP Inspector</title>"
+    - --substring
+    - "window.__INSPECTOR_API_TOKEN__ = "
+    - --path
+    - /healthz
+    - --key-value
+    - status
+    - ok
+    - --path
+    - /rest/settings
+    - --version-key
+    - data.versionCli
+    - --path
+    - /api/v1/ping
+    - --substring
+    - pong
+    - --path
+    - /api/v1/version
+    - --key-value
+    - package
+    - Langflow
+    - --key-value
+    - package
+    - Langflow Nightly
+    - --version-key
+    - version
+    - --path
+    - /api/v1/settings
+    - --key
+    - PLATFORM_TYPE
+    - --path
+    - /health_check
+    - --key
+    - status
+    - --key
+    - chat
+    - --key
+    - db
+    - --path
+    - /api/version
+    - --version-key
+    - version
+    - --path
+    - /sandbox
+    - --substring
+    - "<title>MCP-UI Proxy</title>"
+    - --path
+    - /.well-known/oauth-protected-resource
+    - --key
+    - authorization_servers
+forbidden_flags: []
+capabilities: []
+# Ten requests of at most 10 seconds each, under a 90 second total, fit well inside this.
+timeout_seconds: 120
+memory: 128m
+pids: 16
+parser: agent_platform_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): one request per listed path.
+estimate:
+  requests_at_least: {http: 10, https: 10}

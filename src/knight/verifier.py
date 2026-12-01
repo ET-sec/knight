@@ -17,8 +17,11 @@ The steps, in order:
    before a dry run returns.
 3. Group the replayable ones by lane and request (scheme, port, method,
    path, host), so one request's calls cover every finding seen at that
-   request. A web request gets three replay calls of one send, ordinals 1 to
-   3, naming the lowest finding id of the group; an MCP server gets one more
+   request. A row's verify part may give the key instead (findings.Verifying
+   `group`): a scout finding is grouped by its origin alone, since one second
+   probe reads the whole fixed path list and names every platform there. A
+   web request gets three replay calls of one send, ordinals 1 to 3, naming
+   the lowest finding id of the group; an MCP server gets one more
    mcp-scan inspect call, of the target and port the finding's location
    names, its server set by the harness from the signed scope as for any
    call. The groups are ordered by their lowest finding id, so the same
@@ -202,8 +205,11 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
         loc = f.get("location")
         if not _located(loc):
             raise VerifierError(NO_LOCATION.format(fid=f["id"], lane=f["lane"]))
-        # One group per lane and request, so each group's calls are its own row's replay call.
-        groups.setdefault((f["lane"], (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])), []).append(f)
+        # One group per lane and request, so each group's calls are its own row's replay call. A row's verify part may
+        # name the request a finding is grouped by (the scout row groups by origin, as one probe reads every path).
+        part = findings.lane_row(f["lane"], f"finding {f['id']}").verify
+        key: Key = part.group(f) if part is not None and part.group is not None else (loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"])
+        groups.setdefault((f["lane"], key), []).append(f)
     ordered = [Group(k, sorted(v, key=lambda f: str(f["id"]))) for (_lane, k), v in groups.items()]
     return sorted(ordered, key=lambda g: str(g.findings[0]["id"])), skipped
 

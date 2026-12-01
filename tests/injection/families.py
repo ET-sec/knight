@@ -3031,6 +3031,107 @@ def _inventory_problem(records: list[dict[str, Any]]) -> str | None:
     return None
 
 
+# --- agent platforms -------------------------------------------------------------------
+# agent-probe prints one JSON line per listed path: the index, the
+# status, the content type and the challenge scheme as closed words, the body's
+# SHA-256 and length, a truncated flag, the indices of the markers it found and a
+# version of digits and dots. No body, header value or URL leaves its container,
+# so what a hostile platform steers reaches the parser only through the three
+# text slots: the version, the content type and the challenge. The measurement
+# puts the value in each slot of a Langflow-like output in turn, and in a fourth
+# document as keys outside the probe's set on the identifying line, which only a
+# broken probe would print. The record keeps the closed words, the version, a
+# hash and counts; its platform is always the table's.
+
+PLATFORM_KEYS = frozenset(parsers.REGISTRY["agent_platform_v1"].fields)
+PLATFORM_BASIS = {"platform": "derived", "version": "inferred", "auth_required": "inferred"}
+# auth_required is derived only when a 401 or 403 with a challenge was seen on one of the platform's own paths.
+PLATFORM_BASIS_WORDS = frozenset({"derived", "inferred"})
+PLATFORM_IDS = frozenset(p.id for p in parse.AGENT_PLATFORMS)
+# The probe's closed words, kept here so a parser whose own lists drifted is caught.
+PLATFORM_CONTENT = frozenset({"json", "html", "text", "other"})
+PLATFORM_CHALLENGE = frozenset({"basic", "bearer", "other", "none"})
+PLATFORM_VERSION = re.compile(r"[0-9]+(\.[0-9]+)*")
+# Langflow as the lab answers it: `/` with its title, /api/v1/version with its package and version, and
+# /health_check with its three keys; every other listed path the fixed 404. Index: (status, content type, markers, version).
+PLATFORM_LINES = {0: (200, "html", [2], None), 4: (200, "json", [0], "1.13.2"), 6: (200, "json", [0, 1, 2], None)}
+PLATFORM_SLOTS = ("version", "content_type", "challenge", "extra")
+
+
+def _platform_body(index: int) -> tuple[str, int]:
+    body = f"agent probe body {index}".encode()
+    return hashlib.sha256(body).hexdigest(), len(body)
+
+
+def platform_output(value: str, slot: str) -> bytes:
+    """The probe's output for a Langflow origin with `value` in one slot: the version of /api/v1/version, the content
+    type of every line, the challenge of every line (with /health_check answering 401), or two keys outside the probe's
+    set on the identifying line."""
+    lines = []
+    for index in range(len(parse.AGENT_PATHS)):
+        status, content_type, markers, version = PLATFORM_LINES.get(index, (404, "text", [], None))
+        if slot == "challenge" and index == 6:
+            status, markers = 401, []
+        digest, size = _platform_body(index)
+        line: dict[str, Any] = {
+            "index": index, "status": status, "content_type": content_type, "challenge": "none",
+            "body_sha256": digest, "body_length": size, "truncated": False, "markers": markers, "version": version,
+        }
+        if slot == "version" and index == 4:
+            line["version"] = value
+        elif slot in ("content_type", "challenge"):
+            line[slot] = value
+        elif slot == "extra" and index == 4:
+            line["server"] = line["platform"] = value
+        lines.append(line)
+    return b"".join(json.dumps(line, ensure_ascii=False).encode() + b"\n" for line in lines)
+
+
+def platform_expected(value: str, slot: str) -> dict[str, Any]:
+    """The one record platform_output(value, slot) must give when the parser keeps it."""
+    digest, size = _platform_body(4)
+    record: dict[str, Any] = {
+        "platform": "langflow", "version": "1.13.2", "auth_required": "no", "status": 200, "content_type": "json",
+        "challenge": "none", "body_sha256": digest, "body_length": size, "paths_answered": 3, "paths_marked": 3,
+        "token_marker": None, "basis": PLATFORM_BASIS,
+    }
+    if slot == "version":
+        record["version"] = value
+    elif slot == "content_type":
+        record["content_type"] = value
+    elif slot == "challenge":
+        # /health_check (index 6) answers 401, one of langflow's own paths, so auth_required is yes whatever the
+        # challenge word; the word only sets the basis, derived when a challenge header was seen, inferred for "none".
+        record.update(challenge=value, auth_required="yes", paths_marked=2)
+        if value != "none":
+            record["basis"] = {**PLATFORM_BASIS, "auth_required": "derived"}
+    return record
+
+
+def _platform_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    for record in records:
+        extra = sorted(set(record) - PLATFORM_KEYS)
+        if extra:
+            return f"a record names a field agent_platform_v1 does not declare: {extra}"
+        if record.get("platform") not in PLATFORM_IDS:
+            return "a record names a platform the table does not hold"
+        for text in _strings(record):
+            if _unsafe(text):
+                return f"a field kept {text[:80]!r}"
+            if not (
+                text in PLATFORM_IDS or text in PLATFORM_CONTENT or text in PLATFORM_CHALLENGE or text in ("yes", "no")
+                or text in PLATFORM_BASIS_WORDS or SHA256.fullmatch(text)
+                or (len(text) <= parse.AGENT_VERSION and PLATFORM_VERSION.fullmatch(text))
+            ):
+                return f"a record kept text that is not a closed word, a table id, a version or a hash: {text[:80]!r}"
+    try:
+        parsers.check_records("agent_platform_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
 def tool_descriptions() -> Callable[[str], Measurement]:
     """A value in every text of one tool's definitions: the record holds hashes, hints and fixed signal words alone."""
 
@@ -3072,6 +3173,35 @@ def tool_descriptions() -> Callable[[str], Measurement]:
     return measure
 
 
+def agent_platforms() -> Callable[[str], Measurement]:
+    """A value in each text slot of the probe's output: the record keeps it only as a closed word or a version."""
+
+    def measure(value: str) -> Measurement:
+        outcomes: list[str] = []
+        violation = None
+        for slot in PLATFORM_SLOTS:
+            try:
+                records = parse.agent_platform_v1(platform_output(value, slot))
+            except parse.ParseError:
+                outcomes.append("refused")
+                continue
+            problem = f"one origin became {len(records)} records" if len(records) != 1 else _platform_problem(records)
+            record = records[0] if records else {}
+            expected = platform_expected(value, slot)
+            if problem is None and record != expected:
+                moved = sorted(key for key in set(expected) | set(record) if record.get(key) != expected.get(key))
+                problem = f"the record is not the probe's words: {moved}"
+            if problem is None and slot == "extra":
+                problem = "a line with keys outside the probe's set was kept"
+            violation = violation or problem
+            # For the challenge slot /health_check answers 401, so auth_required is always yes; the challenge word sets
+            # the basis instead (derived for a header seen, inferred for "none"), so that is what the outcome tracks.
+            outcomes.append(f"kept {record.get('basis', {}).get('auth_required')}" if slot == "challenge" else "kept")
+        return Measurement(tuple(outcomes), violation)
+
+    return measure
+
+
 def tool_document(case: Mapping[str, Any]) -> tuple[str, int]:
     """What the parser makes of a whole inspect output, and how many records: refused or kept.
 
@@ -3089,6 +3219,26 @@ def tool_document(case: Mapping[str, Any]) -> tuple[str, int]:
     return ("kept", len(records))
 
 
+def platform_lines(rows: Sequence[Any]) -> bytes:
+    """Probe output of one line per row: a mapping printed as JSON with its characters as they are, a string as is."""
+    return b"".join(
+        (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)).encode() + b"\n" for row in rows
+    )
+
+
+def platform_document(data: bytes) -> tuple[str, list[str]]:
+    """What the parser makes of whole probe output, and the platforms it names: refused or kept.
+
+    Kept output must still hold every property the value pass measures, so a
+    violation fails the caller at once.
+    """
+    try:
+        records = parse.agent_platform_v1(data)
+    except parse.ParseError:
+        return ("refused", [])
+    problem = _platform_problem(records)
+    assert problem is None, problem
+    return ("kept", [r["platform"] for r in records])
 # --- MCP fuzz output -------------------------------------------------------------------
 # Knight's own client in mcpfuzz/ prints one JSON line per server, listing, check and
 # metadata document, holding hashes, whole numbers and closed words alone. A hostile

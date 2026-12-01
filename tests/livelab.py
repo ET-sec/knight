@@ -117,20 +117,30 @@ def attached() -> list[str]:
     return sorted(set(ps("--filter", "label=knight.engagement", "--format", '{{.Label "knight.engagement"}}')))
 
 
+def profile_services(name: str) -> list[str]:
+    """The services of the lab's `name` profile, in the compose file's order."""
+    doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
+    return [service for service, row in doc["services"].items() if name in row.get("profiles", [])]
+
+
+def remove_services(name: str) -> None:
+    """Stop and remove the `name` profile's services, and only those, so the rest of the lab stays up for the live
+    tests after this one, as tests/live/test_crash_points_live.py removes the crash profile's counter. A removal touches
+    no network, so the IPv6 override is not named, as lab.down names none."""
+    out = docker("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", name,
+                 "rm", "--stop", "--force", *profile_services(name), timeout=lab.WAIT_SECONDS + 60)
+    if out.returncode != 0:
+        raise AssertionError(f"the {name} services were not removed: {out.stderr.strip()[-300:]}")
+
+
 def ai_services() -> list[str]:
     """The services of the lab's ai profile, in the compose file's order."""
-    doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
-    return [name for name, row in doc["services"].items() if lab.AI in row.get("profiles", [])]
+    return profile_services(lab.AI)
 
 
 def remove_ai_services() -> None:
-    """Stop and remove the ai profile's services, and only those, so the rest of the lab stays up for the live tests
-    after this one, as tests/live/test_crash_points_live.py removes the crash profile's counter. A removal touches no
-    network, so the IPv6 override is not named, as lab.down names none."""
-    out = docker("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.AI,
-                 "rm", "--stop", "--force", *ai_services(), timeout=lab.WAIT_SECONDS + 60)
-    if out.returncode != 0:
-        raise AssertionError(f"the ai services were not removed: {out.stderr.strip()[-300:]}")
+    """Stop and remove the ai profile's services, and only those (`remove_services`)."""
+    remove_services(lab.AI)
 
 
 @contextmanager
@@ -149,6 +159,21 @@ def ai_profile(**profiles: bool):
         remove_ai_services()
 
 
+@contextmanager
+def agents_profile(**profiles: bool):
+    """The lab up with the agents profile and `profiles` for the block, and the six agent platform responders removed
+    after it.
+
+    Main's pinned down line names lab.PROFILES and leaves agents out, as it leaves ai out, so the one live module that
+    starts the agents profile (tests/live/test_m5_agents_live.py) does it here, in its agents_run fixture, and the
+    removal is in a finally, so it runs when the block raises and when the lab does not come up
+    (tests/test_livelab.py test_only_livelab_starts_the_agents_profile).
+    """
+    try:
+        lab.up(agents=True, **profiles)
+        yield
+    finally:
+        remove_services(lab.AGENTS)
 def mcp_services() -> list[str]:
     """The services of the lab's mcp profile, in the compose file's order."""
     doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))

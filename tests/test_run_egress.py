@@ -10,7 +10,9 @@ proxied call before anything started (run.NO_PROXY_RUN), and egress.py named nei
 
 import hashlib
 import json
+import re
 import shutil
+import traceback
 
 import pytest
 import yaml
@@ -1172,3 +1174,147 @@ def test_report_lint_rehashes_the_proxys_sealed_exchange_log(verified, home, tmp
     sealed.evidence_file("lab-001", log_sha).unlink()
     why = report._rehash("lab-001", entry, entry["seq"], [])
     assert why is not None and "egress exchange log" in why and "is missing" in why, why
+
+
+# --- Eight mutation survivors in the egress proxy lines of run.py ----------------------------------------
+# A mutation run by another lane covered these lines and found no test fails when each is changed. Each test below
+# fails on its mutant and passes on the real line; one line (item 5, the getattr default) is an equivalent mutant,
+# written up in the status file, not here.
+
+
+def test_proxy_witness_reads_a_none_facts_as_an_empty_record():
+    # Item 1: run.proxy_witness opens with `facts = facts or {}`, so a call whose proxy said nothing (facts None) is
+    # read as no exchanges, not crashed on. Deleting the line makes facts.get(...) raise AttributeError on None.
+    assert run.proxy_witness("a" * 64, None, []) == run.PROXY_UNSENT
+    # A send the tool wrote with None facts counts as more writes than outcomes, so the proxy does not bear it out.
+    assert run.proxy_witness("a" * 64, None, [{"request_sha256": "b" * 64}]) == run.PROXY_REQUEST
+
+
+def _at_the_pre_authority_check() -> bool:
+    # True while the call is inside the proxy block's pre-authority stop, `why = stopped(False)` (item 2's line), and
+    # nowhere else: the stop callbacks fire there exactly, whatever the resolve stage asked before it. The source text
+    # is matched (not a line number or a call count) so a line shift or an extra resolve ask does not move the target,
+    # and `stopped(` matches the real `(False)` and the mutant `(True)` alike. The pre-claim check `stopped_why =
+    # stopped(False)` does not match (it does not start with `why = stopped(`).
+    return any(
+        fr.filename.endswith("run.py") and fr.line is not None and fr.line.strip().startswith("why = stopped(")
+        for fr in traceback.extract_stack()
+    )
+
+
+def test_a_halt_before_the_authority_refuses_as_the_halt_not_the_lane_stop(verified, home, tmp_path, monkeypatch):
+    # Item 2: the pre-authority check is `why = stopped(False)`. With guard_up False the halt file is read first, so a
+    # halt standing here refuses with the halt's own wording and the policy class; the mutant stopped(True) reads the
+    # run and lane stops first, so a lane stop standing beside the halt answers instead, with its wording and the decoy
+    # class. A halt and a lane stop both stand at this check and nowhere else, to tell the two readings apart.
+    fake, ftp, sent, digest = _ftp_finding(verified, tmp_path, monkeypatch)
+    before = len(chain())
+    call = {**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}
+    monkeypatch.setattr(run.audit, "halted", lambda engagement: _at_the_pre_authority_check())
+
+    def lane_stopped():
+        return "lane web stopped beside the halt" if _at_the_pre_authority_check() else None
+
+    result = run.execute(call, verified[0], verified[2], lane_stopped=lane_stopped, reader=run.replay_reader([call], "lab-001"))
+    assert result.status == "refused", (result.status, result.reasons)
+    # The real line answers with the halt (policy), not the lane stop (decoy) the mutant stopped(True) reads first.
+    assert result.reasons == ["engagement halted by kill switch before the tool started"], result.reasons
+    assert result.failure_class == failure.POLICY, result.failure_class
+    assert [e["kind"] for e in chain()[before:] if e["kind"] in (egress.AUTHORITY, egress.AUTHORITY_END)] == []
+
+
+def test_a_lane_stop_before_the_authority_refuses_not_held_and_writes_no_authority(verified, home, tmp_path, monkeypatch):
+    # Item 3: `return held_back() if why == HELD_BEFORE_COMMIT else refuse([why], stop_class())`. A lane stop (not a
+    # hold) at the pre-authority check must refuse, not hand the call back held: the `==`->`!=` mutant hands it back,
+    # and deleting the statement falls through and makes the authority. The call stays refused, not held, no authority.
+    fake, ftp, sent, digest = _ftp_finding(verified, tmp_path, monkeypatch)
+    before = len(chain())
+    call = {**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}
+
+    def lane_stopped():
+        return "lane web stopped at the pre-authority check" if _at_the_pre_authority_check() else None
+
+    result = run.execute(call, verified[0], verified[2], lane_stopped=lane_stopped, reader=run.replay_reader([call], "lab-001"))
+    assert result.status == "refused", (result.status, result.reasons)
+    # Not handed back held: the `==`->`!=` mutant hands a lane stop back held instead of refusing it.
+    assert result.held_back is False, result.held_back
+    assert result.failure_class == failure.DECOY, result.failure_class
+    # Deleting the return falls through to make the authority; a refused-before-authority call writes neither entry.
+    assert [e["kind"] for e in chain()[before:] if e["kind"] in (egress.AUTHORITY, egress.AUTHORITY_END)] == []
+
+
+def test_an_unstopped_proxied_calls_unrecorded_error_names_its_egress_container(verified, home, tmp_path, monkeypatch):
+    # Item 4: `may_run.append(f"{tool_name}-egress")` adds the proxy container to the ones a call may leave running. When
+    # the chain cannot take the call's `call` entry, the error names each container to halt; without the append, the
+    # egress one is missing from that list.
+    fake, ftp, sent, digest = _ftp_finding(verified, tmp_path, monkeypatch)
+    real_run = fake.run
+
+    def unstopped_proxied_run(*a, egress=None, **k):
+        if egress is not None:  # only the committed proxied run leaves a container that may still stand
+            egress.issued.leaf.zero()
+            raise container.UnstoppedError("the proxied tool's container and its guard may still run")
+        return real_run(*a, egress=egress, **k)
+
+    monkeypatch.setattr(fake, "run", unstopped_proxied_run)
+    real_append = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == "call" and data.get("unstopped"):
+            raise audit.AuditError("the volume is full")
+        return real_append(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", append)
+    with pytest.raises(audit.AuditError) as raised:
+        replay(verified, None, ftp["id"], run_id="egr")
+    # The container names in the halt message are `(<tool> or <tool>-guard or <tool>-holder or <tool>-egress)`, one
+    # base name with the four suffixes. The egress one is tied to that base, so deleting the append (which leaves the
+    # holder last) cannot pass: a stray name ending in -egress would not share the base the pattern pins.
+    assert re.search(r"\((\S+) or \1-guard or \1-holder or \1-egress\)", str(raised.value)), str(raised.value)
+
+
+def test_a_proxied_box_run_that_raises_still_zeroes_the_leaf_in_the_finally(verified, home, tmp_path, monkeypatch):
+    # Item 6: `launch.issued.leaf.zero()` in the finally after box.run. The real backend zeroes the leaf on its own way
+    # out; this stub raises without zeroing, so only run.execute's finally can clear the signed leaf's key. Deleting the
+    # line leaves the proxy leaf's private key bytes in memory after the call fails.
+    fake, ftp, sent, digest = _ftp_finding(verified, tmp_path, monkeypatch)
+    real_run = fake.run
+    captured = []
+
+    def raising_run_that_leaves_the_leaf(*a, egress=None, **k):
+        if egress is not None:
+            # Snapshot the leaf and its key bytes as box.run is entered: the leaf was signed by egress.issue, so its
+            # key is non-zero here. Not zeroed in this stub: the finally in run.execute must do it.
+            captured.append((egress.issued.leaf, bytes(egress.issued.leaf.key)))
+            raise container.RunError("the proxied tool's backend broke before it could zero the leaf")
+        return real_run(*a, egress=egress, **k)
+
+    monkeypatch.setattr(fake, "run", raising_run_that_leaves_the_leaf)
+    got = replay(verified, None, ftp["id"], run_id="z6")
+    assert got.status == "failed", got.reasons
+    (entered,) = captured
+    leaf, key_on_entry = entered
+    # The leaf held a real key when box.run was entered, and run.execute's finally zeroed it: if a later change zeroed
+    # it earlier the first assert would still hold, so the second is what pins the finally's line.
+    assert any(key_on_entry), "the proxy leaf must hold a signed key when box.run is entered"
+    assert not any(leaf.key), "the proxy leaf's key must be all zero after box.run raises"
+
+
+def test_a_proxied_call_stopped_in_box_run_with_no_report_writes_no_proxy_facts(verified, home, tmp_path, monkeypatch):
+    # Item 7: `if launch is not None and report is not None:` guards proxy_facts. report is outcome.egress, which is None
+    # when the proxy never ran (a stop landed inside box.run after the authority was made but before the proxy started).
+    # The mutant `or` would then call proxy_facts on a None report and raise; the real `and` writes no proxy facts.
+    fake, ftp, sent, digest = _ftp_finding(verified, tmp_path, monkeypatch)
+    real_run = fake.run
+
+    def stopped_after_authority(*a, egress=None, **k):
+        if egress is not None:  # the authority was already made; box.run stops before the proxy starts, so no report
+            egress.issued.leaf.zero()
+            return container.Outcome(stopped="lane web stopped after the egress authority was made")
+        return real_run(*a, egress=egress, **k)
+
+    monkeypatch.setattr(fake, "run", stopped_after_authority)
+    got = replay(verified, None, ftp["id"], run_id="z7")
+    assert got.status == "refused", got.reasons
+    record = sealed.body(got.record)
+    assert "proxy" not in record, record

@@ -177,6 +177,14 @@ class LootError(Exception):
     """A secret the output carried could not be moved to the loot store."""
 
 
+class ScrubFault(LootError):
+    """The scrub's own detector met input it cannot handle, a fault in Knight's code rather than the store failing: the
+    same output faults the same way every time, so a later try cannot mend it. Run files it apart from a store failure
+    (infra_fatal, not the store's infra_transient a retry might mend), so its record names Knight's own fault and
+    invites no retry; findings fails the read closed on it as on a store failure, and never lists it not judged as it
+    does the cap (TooManySecrets)."""
+
+
 class TooManySecrets(LootError):
     """The output carried more distinct secrets than the scrub's cap: the target flooded a field, so the call fails as
     the target's doing rather than build an N-way replacement and write one store object per secret in the Knight parent."""
@@ -470,10 +478,12 @@ class _Scanner:
             # No scanned value holds a whole `{loot:...}`: `_worth` rejects any value matching `HANDLE_TEXT` and a
             # detector splits its capture at `_BOUNDARY`. `_emit_union`'s clamp relies on this (a value that spanned a
             # whole placeholder could leave secret bytes past it bare), so it is refused here where the words are read.
-            # A `LootError` fails the scrub cleanly through its own handlers; an `assert` would escape as an uncaught
-            # non-`LootError` after the tool ran, and vanish under `python -O`.
+            # A `ScrubFault` (a `LootError` subclass) fails the scrub cleanly through its own handlers; an `assert` would
+            # escape as an uncaught non-`LootError` after the tool ran, and vanish under `python -O`. Its own class lets
+            # run file this deterministic detector fault apart from a store failure (infra_fatal, not infra_transient);
+            # findings fails the read closed on either.
             if WRITTEN.search(word):
-                raise LootError("a scanned value holds a whole placeholder")
+                raise ScrubFault("a scanned value holds a whole placeholder")
             state = 0
             for ch in reversed(word):
                 nxt = goto[state].get(ch)
@@ -575,8 +585,8 @@ def _emit_union(text: str, best: Mapping[int, int], repl: Callable[[str], str], 
         # contain a whole `{loot:...}`: `_worth` rejects any value matching `HANDLE_TEXT` (every placeholder holds
         # `loot:`), and a detector splits its capture at `_BOUNDARY`, so an occurrence reaches a later placeholder by at
         # most its `{loot` prefix (placeholder text, not secret) and any real secret past the placeholder is a separate
-        # occurrence with its own handle. `_Scanner.__init__` refuses a violating word with `LootError` where the
-        # automaton is built (row 16 L3, raised not asserted since row 17).
+        # occurrence with its own handle. `_Scanner.__init__` refuses a violating word with `ScrubFault` where the
+        # automaton is built.
         for s, length in best.items():
             i = span_of(s)
             if i is None:

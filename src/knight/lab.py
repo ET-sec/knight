@@ -6,7 +6,8 @@ network at juice-shop.lab.test:3000 and from nowhere else. The injection
 suite's hostile services (a lure, a decoy and a sink) sit in the compose
 profile `injection`, the verifier's flip service in the profile `verify`,
 the ai lane's scripted assistant and its canary listener in the profile
-`ai`, and the mcp lane's hostile server, ledgerline, in the profile `mcp`;
+`ai`, the mcp lane's hostile server, ledgerline, in the profile `mcp`, and the
+scout lane's static agent platform responders in the profile `agents`;
 each starts only when asked for. These functions only drive
 `docker compose`; the compose file holds every setting.
 
@@ -90,13 +91,15 @@ INJECTION = "injection"
 VERIFY = "verify"
 AI = "ai"
 MCP = "mcp"
+AGENTS = "agents"
 JOUST = "joust"
 # The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
-# test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash and ai
-# are left out: the live tests that start their services remove them (tests/live/test_crash_points_live.py counter;
-# tests/livelab.py ai_profile, the one place a live test starts ai, which tests/test_livelab.py holds every live test
-# to). mcp is left out too: no live test and no CI step starts it. `knight lab up --ai` and `knight lab up --mcp` start
-# those profiles, so down and status name them beside these, and a stop or a status reaches the services of each.
+# test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash, ai
+# and agents are left out: the live tests that start their services remove them (tests/live/test_crash_points_live.py
+# counter; tests/livelab.py ai_profile and agents_profile, the one place a live test starts each, which
+# tests/test_livelab.py holds every live test to). mcp is left out too: no live test and no CI step starts it. `knight
+# lab up --ai`, `knight lab up --mcp` and `knight lab up --agents` start those profiles, so down and status name them
+# beside these, and a stop or a status reaches the services of each.
 PROFILES = (INJECTION, VERIFY, JOUST)
 # The egress proxy's lab responder and the one-shot service that fills its pair. Out of PROFILES, as ai
 # and mcp are: no CI step starts them, and the pinned down line does not name them. down and status name them beside.
@@ -185,12 +188,12 @@ def _refuse_rootless() -> None:
         raise LabError(JOUST_ROOTLESS)
 
 
-def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, joust: bool = False,
-       tls: bool = False) -> str | None:
+def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
+       joust: bool = False, tls: bool = False) -> str | None:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
-    server ledgerline, with `tls`, the egress proxy's TLS responder under a fresh lab pair, and with `joust`, Falco,
-    after the lanes daemon says it runs rootful.
+    server ledgerline, with `agents`, the six static agent platform responders, with `tls`, the egress proxy's TLS
+    responder under a fresh lab pair, and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
     Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
     comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
@@ -203,7 +206,8 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     """
     if joust:
         _refuse_rootless()
-    why = _up_lab(tuple(name for name, on in ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp)) if on))
+    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents))
+    why = _up_lab(tuple(name for name, on in asked if on))
     if tls:
         _start_tls(ipv6=why is None)
     if joust:
@@ -377,7 +381,7 @@ def down() -> None:
     """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
     folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, TLS, TLS_PAIR))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
     folder = tls_folder()
@@ -392,7 +396,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, TLS, TLS_PAIR))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

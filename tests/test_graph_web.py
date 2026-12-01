@@ -328,7 +328,7 @@ def test_failed_crawls_are_listed_with_how_many_times_each_failed(home):
     failed_crawl(run_id="rf2")
     failed_crawl(port=8080, run_id="rf3")
     g = graph.build("lab-001")
-    job = {"lane": "web", "tool": "scrapling", "target": TARGET}
+    job = {"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET}
     assert g["failed"] == [
         {**job, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]},
         {**job, "inputs": {"max_pages": 50, "port": 8080, "scheme": "http"}, "failures": 1, "causes": ["tool_exit"]},

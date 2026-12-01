@@ -3281,7 +3281,7 @@ def _dry_plan(args: argparse.Namespace) -> int:
     decision record and no key; the scope is verified read only. Exits 1 with no candidate, 0 when every candidate is
     allowed or waits only for a signature, as a plan would be made, and 2 otherwise.
     """
-    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True)
+    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True, rules=plan.RULES if args.rules is None else args.rules)
     print(f"dry run of a plan for {t(doc['engagement'])}: rules {doc['rules']}; the advisor is not asked, since asking it writes to the audit chain")
     counts = _dry_candidates(doc, scope.verify(Path(args.scope), Path(args.pub), read_only=True), Path(args.pub))
     if not doc["candidates"]:
@@ -3292,9 +3292,42 @@ def _dry_plan(args: argparse.Namespace) -> int:
     return 0 if counts[2] == counts[3] == 0 else 2
 
 
+def _make_plan(args: argparse.Namespace, consult: Any) -> dict[str, Any]:
+    """The plan knight plan records: web-1 through consult.make_plan, which asks the advisor when it is on, and any other
+    set through plan.make with no advisor round. Under another set an advisor configured on is refused before anything is
+    read or asked, so a plan never runs without the advisor the configuration names."""
+    config_path = Path(args.config) if args.config else None
+    # An empty --rules is a given id, as the --check and --estimate guard reads it, so the registry refuses it.
+    rules = plan.RULES if args.rules is None else args.rules
+    if rules == plan.ADVISOR_RULES:
+        return consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), config_path)
+    from knight import rules as rulesets
+
+    try:
+        # An id no set holds is refused in the registry's words, before the configuration is read.
+        rulesets.get(rules)
+    except rulesets.RuleSetError as exc:
+        raise plan.PlanError(str(exc)) from exc
+    try:
+        config = consult.load_config(config_path)
+    except consult.ConsultError as exc:
+        raise plan.PlanError(str(exc)) from exc
+    if config["provider"] != "off":
+        raise plan.PlanError(f"{plan.advisor_refused(rules)}, with provider = \"off\" in the [advisor] table")
+    return plan.make(args.engagement, Path(args.scope), Path(args.pub), config_path, rules=rules)
+
+
+def _hypothesis_line(h: dict[str, Any]) -> str:
+    """One candidate's hypothesis as knight plan prints it: what the call tests, the cheapest call that tests it, and the budget."""
+    b = h.get("budget") if isinstance(h.get("budget"), dict) else {}
+    return f"hypothesis: {h.get('expects')}; cheapest call {h.get('cheapest_call')}; budget {b.get('jobs_per_target')} calls per target, cost {b.get('cost')}, failure cap {b.get('failure_cap')}"
+
+
 def _plan(args: argparse.Namespace) -> int:
     if not args.pub:
         raise plan.PlanError("give --pub, the operator's public key")
+    if args.rules is not None and (args.check or args.estimate):
+        raise plan.PlanError("--check and --estimate read the rule set from the plan file; give --rules only when making a plan")
     if args.estimate:
         if args.check or args.engagement or args.scope or args.calls_out or args.run_id or args.dry_run:
             raise plan.PlanError("--estimate reads everything from the plan file and the advisor configuration; give only --pub, --config, --workers, --per-target and --json with it")
@@ -3360,7 +3393,7 @@ def _plan(args: argparse.Namespace) -> int:
     # The model clients load here, inside knight plan, and nowhere a tool runs.
     from knight import advisor, consult
 
-    doc = consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
+    doc = _make_plan(args, consult)
     path, made = plan.write(doc)
     try:
         # The decision review as rules: written into the record, never a reason to stop.
@@ -3391,6 +3424,8 @@ def _plan(args: argparse.Namespace) -> int:
             origin = f"advisor proposal {c['proposal']}" if c.get("origin") == "advisor" else c["rule"]
             print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}{t(listed)}")
             print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(origin)}: {t(c['why'])}")
+            if isinstance(c.get("hypothesis"), dict):
+                print(f"       {t(_hypothesis_line(c['hypothesis']))}")
             for line in notes.lines(review, c["rank"]):
                 print(f"       {t(line)}")
         for s in doc["skipped"]:
@@ -3625,7 +3660,7 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
         asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
-                                       ("tls", args.tls)) if on]
+                                       ("tls", args.tls), ("agents", args.agents)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         ipv4_only = lab.up_net(lab.net_daemon())
@@ -3633,7 +3668,7 @@ def _lab_up(args: argparse.Namespace) -> int:
         if ipv4_only is not None:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
-    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls)
+    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -3648,6 +3683,8 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.tls:
         print(f"tls service up: {lab.TLS_HOST}:{lab.TLS_PORT}, the egress proxy's lab responder, under a lab certificate made "
               "at this start that no lane trusts")
+    if args.agents:
+        print("agent platform responders up: n8n, flowise, langflow, ollama, mcp-inspector and mcp-endpoint, each .lab.test:8080, static stand-ins that answer GET only")
     return 0
 
 
@@ -3960,6 +3997,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--estimate", metavar="PLAN", help="print what a recorded plan would cost before it runs: requests, wall time, bytes out, model use, approvals and budgets; runs nothing")
     plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
+    plan_cmd.add_argument("--rules", metavar="ID", help=f"the rule set to plan with (default {plan.RULES}); ai-1 and mcp-1 add the agent fingerprint probe and the ai or mcp lane's calls on what the signed scope lists, and plan with the advisor off; --check and --estimate read the set from the plan")
     _passphrase_option(plan_cmd)
     plan_cmd.set_defaults(func=_plan)
 
@@ -4203,6 +4241,7 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
     lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
+    lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
     lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)
     lab_down = lab_sub.add_parser("down", help="stop the lab and remove its containers")

@@ -37,7 +37,7 @@ def failures():
 
 
 SCOUT = {"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000"}, "failures": 2, "causes": ["parser", "tool_exit"]}
-WEB = {"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": CRAWL_INPUTS, "failures": 1, "causes": ["tool_exit"]}
+WEB = {"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": CRAWL_INPUTS, "failures": 1, "causes": ["tool_exit"]}
 
 
 def test_graph_failed_is_web_only_by_default(home):
@@ -68,7 +68,7 @@ def test_a_crawl_the_target_floods_with_secrets_is_counted(home):
     scan("top100")
     failed_call("web", "scrapling", "rw1", failure="secrets_capped", inputs=CRAWL_INPUTS, profile="fetch")
     g = graph.build("lab-001")
-    assert g["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": CRAWL_INPUTS, "failures": 1, "causes": ["secrets_capped"]}]
+    assert g["failed"] == [{"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": CRAWL_INPUTS, "failures": 1, "causes": ["secrets_capped"]}]
 
 
 @needs_opa
@@ -134,7 +134,7 @@ def test_a_failed_call_whose_null_input_its_profile_cannot_read_is_passed_over_w
     # A finished call with such a null is a fact the graph cannot list, so it is still refused, by one sentence.
     call = {"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": None}}
     with pytest.raises(graph.GraphError, match=r"^record r\.json holds a null input its profile does not read: port_profile None is not one of "):
-        graph._done_job(call, "r.json")
+        graph._done_job(call, "r.json", None)
 
 
 @needs_opa

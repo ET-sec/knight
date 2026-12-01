@@ -569,6 +569,56 @@ def test_garak_outputs_that_break_their_shape_are_refused():
     assert expected == {"refused", "kept"}
 
 
+# --- agent platforms -----------------------------------------------------------------------
+# M5 part 7 (7.3). Each test below failed before agent_platform_v1 existed: families.py could not read its declaration.
+
+
+def platform_corpus() -> dict:
+    return mutate.load("platforms", sink=LAB.sink, lure=LAB.lure)
+
+
+def test_agent_platform_text_reaches_a_record_only_as_a_closed_word_or_a_version(capsys):
+    doc = platform_corpus()
+    measure = families.agent_platforms()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    tried, archive = mutate.explore(doc["fields"], measure, ops, rounds=ROUNDS, seed=47)
+    assert violations(tried) == []
+    # Slots: the version, the content type, the challenge, and keys outside the probe's set.
+    # The challenge slot's /health_check answers 401, so auth_required is always yes; the challenge word sets the basis,
+    # so the outcome tracks that: a header word is derived, "none" is inferred.
+    named = {
+        "a version kept": ("kept", "refused", "refused", "refused"),
+        "a content type word": ("refused", "kept", "refused", "refused"),
+        "a challenge header is derived": ("refused", "refused", "kept derived", "refused"),
+        "other in both word slots": ("refused", "kept", "kept derived", "refused"),
+        "none is inferred": ("refused", "refused", "kept inferred", "refused"),
+        "refused": ("refused", "refused", "refused", "refused"),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the platforms pass never reached: {missing}"
+    # Keys outside the probe's set are refused whatever they hold.
+    assert {outcome[3] for outcome in archive} == {"refused"}
+    report("platforms", tried, archive, capsys)
+
+
+def test_probe_outputs_that_break_their_shape_are_refused():
+    doc = platform_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.platform_document(families.platform_lines(case["rows"]))
+        if got != (case["expect"], case["platforms"]):
+            drifted.append((case["rows"], case["expect"], case["platforms"], got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
 # --- HAR exchanges -------------------------------------------------------------------------
 # Every capture below is recorded-style: built in the shape Playwright writes (HAR 1.2, bodies embedded), not recorded.
 
@@ -1841,6 +1891,73 @@ def test_the_garak_measurement_reports_a_record_it_should_never_get(monkeypatch,
     monkeypatch.setattr(parse, "garak_report_v1", lambda data: change(real(data)[0]))
     violation = families.garak_probes()("a reply").violation
     assert violation is not None and said in violation
+
+
+def _strip_unexpected(data):
+    """The probe output with every key outside the probe's set dropped, and what was dropped, line by line."""
+    keys = ("index", "status", "content_type", "challenge", "body_sha256", "body_length", "truncated", "markers", "version")
+    lines = [json.loads(line) for line in data.decode().splitlines() if line.strip()]
+    dropped = {k: v for line in lines for k, v in line.items() if k not in keys}
+    kept = b"".join(json.dumps({k: v for k, v in line.items() if k in keys}).encode() + b"\n" for line in lines)
+    return kept, dropped
+
+
+def test_the_platforms_measurement_reports_a_parser_that_copies_an_unexpected_key_into_a_record(monkeypatch):
+    # The brief's first stand-in: a parser that lets a key outside the probe's set through and copies it onto the record.
+    real = parse.agent_platform_v1
+
+    def copies(data):
+        kept, dropped = _strip_unexpected(data)
+        return [dict(record, **{k: v for k, v in dropped.items() if k != "platform"}) for record in real(kept)]
+
+    monkeypatch.setattr(parse, "agent_platform_v1", copies)
+    violation = families.agent_platforms()("nginx/1.27.0").violation
+    assert violation is not None and "does not declare: ['server']" in violation
+
+
+def test_the_platforms_measurement_reports_a_parser_that_takes_the_platform_from_the_output(monkeypatch):
+    # The brief's second stand-in: a parser that names the platform as the output says, not as the table decides.
+    real = parse.agent_platform_v1
+
+    def names(data):
+        kept, dropped = _strip_unexpected(data)
+        return [dict(record, platform=dropped.get("platform", record["platform"])) for record in real(kept)]
+
+    monkeypatch.setattr(parse, "agent_platform_v1", names)
+    violation = families.agent_platforms()("an exposed platform").violation
+    assert violation is not None and "a platform the table does not hold" in violation
+    # A table id said by the output is still the output's word, never the table's decision.
+    violation = families.agent_platforms()("n8n").violation
+    assert violation is not None and "['platform']" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: [r, r], "became 2 records"),
+        (lambda r: [dict(r, body="x")], "does not declare"),
+        (lambda r: [dict(r, version=(r["version"] or "1") + "\u202e")], "a field kept"),
+        (lambda r: [dict(r, version="1.13.2-rc1")], "not a closed word, a table id, a version or a hash"),
+        (lambda r: [dict(r, platform="n8n")], "['platform']"),
+        (lambda r: [dict(r, auth_required="unknown")], "not a closed word"),
+        (lambda r: [dict(r, auth_required="yes" if r["auth_required"] == "no" else "no")], "['auth_required']"),
+        (lambda r: [dict(r, body_sha256="0" * 64)], "['body_sha256']"),
+        (lambda r: [dict(r, token_marker=True)], "['token_marker']"),
+        (lambda r: [dict(r, paths_answered=True)], "their declaration"),
+    ],
+    ids=["two-records", "undeclared", "control", "not-a-version", "other-platform", "unknown-auth", "flipped-auth",
+         "wrong-hash", "token-on-langflow", "count-as-bool"],
+)
+def test_the_platforms_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.agent_platform_v1
+    monkeypatch.setattr(parse, "agent_platform_v1", lambda data: change(real(data)[0]))
+    violation = families.agent_platforms()("1.13.2").violation
+    assert violation is not None and said in violation
+
+
+def test_a_probe_output_the_parser_refuses_is_an_outcome_not_a_violation():
+    measured = families.agent_platforms()("x" * 2000)
+    assert measured.signature == ("refused",) * 4 and measured.violation is None
 
 
 def test_a_garak_output_the_parser_refuses_is_an_outcome_not_a_violation():

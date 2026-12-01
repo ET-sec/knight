@@ -532,7 +532,7 @@ def test_a_finished_crawl_with_whole_number_inputs_counts_as_done(home):
     result.pages = [{"target": TARGET, **p} for p in parse.scrapling_crawl_v1(data)]
     run.write_record(result, {})
     g = graph.build("lab-001")
-    assert g["done"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 80, "scheme": "http"}}]
+    assert g["done"] == [{"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"max_pages": 50, "port": 80, "scheme": "http"}}]
     # Its page is a fact now too (tests/test_graph_web.py).
     assert [n["kind"] for n in g["nodes"]] == ["vantage", "host", "web_app", "page"]
 
@@ -580,7 +580,8 @@ def test_done_jobs_list_every_finished_call_once_in_canonical_form(home):
     record(nmap(""), run_id="r2")
     record(b"", status="refused")
     g = graph.build("lab-001")
-    assert g["done"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}]
+    # record() writes the catalog profile service-scan on the call, so its chain entry names it and the job carries it.
+    assert g["done"] == [{"lane": "scout", "tool": "nmap", "profile": "service-scan", "target": TARGET, "inputs": {}}]
     assert g["done_sha256"] == graph._hash(g["done"])
 
 
@@ -687,3 +688,109 @@ def test_a_tool_set_entry_leaves_the_graph_as_it_was(home):
     after = graph.build("lab-001")
     assert after["chain_head"] == {"seq": entry["seq"], "hash": entry["hash"]}
     assert dict(after, chain_head=None) == dict(before, chain_head=None) and after["facts_sha256"] == PINNED_FACTS
+
+
+# --- a finished job carries its catalog profile, read from the chain's own call entry --------------------------------
+
+
+def fuzz_done(profile_name: str | None, run_id: str = "r1", inputs: dict | None = None) -> Path:
+    """Record a finished mcp-fuzz call the way `knight run` does, its chain entry naming the call's catalog profile."""
+    sealed.key("lab-001")
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "mcp", "tool": "mcp-fuzz", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port": 8000} if inputs is None else inputs}
+    if profile_name is not None:
+        call["profile"] = profile_name
+    return run.write_record(run.Result(status="done", call=call), {})
+
+
+def test_two_finished_calls_of_different_profiles_are_two_done_jobs_each_under_its_own_profile(home):
+    # One port, two catalog profiles of one tool, inputs spelled the same: the profile alone tells the jobs apart.
+    fuzz_done("authorization")
+    fuzz_done("protocol", run_id="r2")
+    done = graph.build("lab-001")["done"]
+    assert done == [
+        {"lane": "mcp", "tool": "mcp-fuzz", "profile": "authorization", "target": TARGET, "inputs": {"port": 8000}},
+        {"lane": "mcp", "tool": "mcp-fuzz", "profile": "protocol", "target": TARGET, "inputs": {"port": 8000}},
+    ]
+
+
+def test_a_finished_job_of_one_profile_called_twice_is_one_done_job(home):
+    fuzz_done("authorization")
+    fuzz_done("authorization", run_id="r2")
+    assert [j["profile"] for j in graph.build("lab-001")["done"]] == ["authorization"]
+
+
+# (the entry's profile, the record's): an entry that writes a null still names a profile, none, and must agree too.
+DISAGREE = [("authorization", "protocol"), (None, "authorization"), ("authorization", None)]
+
+
+@pytest.mark.parametrize(("entry", "recorded"), DISAGREE)
+def test_the_done_profile_is_the_chain_entrys_and_a_record_that_names_another_is_refused(home, entry, recorded):
+    body = body_from(fuzz_done("authorization"))
+    body["call"]["profile"] = recorded
+    plant(body, name="other-profile.json", profile=entry)
+    assert audit.read("lab-001")[-1]["data"]["profile"] == entry
+    with pytest.raises(graph.GraphError, match="names a catalog profile its audit chain entry does not"):
+        graph.build("lab-001")
+
+
+def fuzz_failed(profile_name: str | None, run_id: str = "f1") -> Path:
+    """Record a failed mcp-fuzz call the way `knight run` does: its run record names a cause the target produced."""
+    sealed.key("lab-001")
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "mcp", "tool": "mcp-fuzz", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port": 8000}}
+    if profile_name is not None:
+        call["profile"] = profile_name
+    return run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": "tool_exit"})
+
+
+@pytest.mark.parametrize(("entry", "recorded"), DISAGREE)
+def test_the_failed_profile_is_the_chain_entrys_and_a_record_that_names_another_is_refused(home, entry, recorded):
+    body = body_from(fuzz_failed("authorization"))
+    body["call"]["profile"] = recorded
+    plant(body, name="other-profile.json", run_id="f1", status="failed", profile=entry)
+    with pytest.raises(graph.GraphError, match="names a catalog profile its audit chain entry does not"):
+        graph.build("lab-001", lanes=None)
+
+
+def test_an_old_failed_chain_entry_that_names_no_profile_is_a_failed_job_with_no_profile(home):
+    body = body_from(fuzz_failed("authorization"))
+    plant(body, name="old-entry.json", run_id="f1", status="failed")
+    assert "profile" not in audit.read("lab-001")[-1]["data"]
+    failed = graph.build("lab-001", lanes=None)["failed"]
+    assert [(j.get("profile"), j["failures"]) for j in failed] == [(None, 1), ("authorization", 1)]
+
+
+@pytest.mark.parametrize("value", ["Protocol", "a b", 7, ["protocol"]])
+def test_a_chain_entry_whose_profile_is_not_a_plain_name_stops_the_build(home, value):
+    body = body_from(fuzz_done("authorization"))
+    plant(body, name="odd-profile.json", profile=value)
+    with pytest.raises(graph.GraphError, match="names a catalog profile that is not a plain name"):
+        graph.build("lab-001")
+
+
+def test_an_old_chain_entry_that_names_no_profile_is_a_done_job_with_no_profile(home):
+    # A call entry written before chain entries named the profile has no profile key: the job is
+    # listed with none, as the tool's own profile file would read it, whatever its record's call says.
+    body = body_from(fuzz_done("authorization"))
+    plant(body, name="old-entry.json")
+    entry = audit.read("lab-001")[-1]["data"]
+    assert "profile" not in entry
+    old = [j for j in graph.build("lab-001")["done"] if "profile" not in j]
+    assert old == [{"lane": "mcp", "tool": "mcp-fuzz", "target": TARGET, "inputs": {"port": 8000}}]
+
+
+def test_a_call_that_names_no_profile_keeps_the_done_jobs_shape(home):
+    # Only a call that names a catalog profile carries one, so a scout job keeps the shape every plan recorded.
+    sealed.key("lab-001")
+    run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}), {})
+    assert graph.build("lab-001")["done"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}]
+
+
+def test_failed_calls_of_two_profiles_are_two_failed_jobs(home):
+    # The failed map keys a job the way the done map does, so one profile's failures never count against another's.
+    sealed.key("lab-001")
+    # Written protocol first, so only the profile in the sort key puts authorization first, whatever the chain order.
+    for run_id, name in (("f1", "protocol"), ("f2", "protocol"), ("f3", "authorization")):
+        call = {"engagement": "lab-001", "run_id": run_id, "lane": "mcp", "tool": "mcp-fuzz", "profile": name, "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port": 8000}}
+        run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 1"]), {"failure": "tool_exit"})
+    failed = graph.build("lab-001", lanes=None)["failed"]
+    assert [(j["profile"], j["failures"]) for j in failed] == [("authorization", 1), ("protocol", 2)]

@@ -26,13 +26,15 @@ checked for its length where its declaration gives one, and a list of text
 for each item's length. The parsers clean list items themselves, except
 replay_v1's markers, which are Knight's own criteria table values, checked
 only for item length. garak_report_v1's records hold no text a model or a probe wrote: garak's plugin
-names, which the parser keeps only in garak's own shape, and SHA-256 digests, beside counts. agent_scan_inspect_v1's
-records hold no text an MCP server wrote but a tool name of the MCP pattern, beside digests, counts, hints and signal
-words from a closed set, and a server record the address its key names, which the wrapper writes from its own checked
-arguments: an IP address, a port and a path of the scope pattern. mcp_fuzz_v1's records hold no text an MCP server
-wrote: digests, counts, true or false and words from closed sets, and a server record the address, port and path the
-fuzz client was given. mcp_call_v1's record holds no text an MCP server wrote: counts, a status, an error code, digests
-and words from closed sets.
+names, which the parser keeps only in garak's own shape, and SHA-256 digests, beside counts. Nor do
+agent_platform_v1's: the agent probe prints no body or header value, and the parser keeps the table's platform id,
+closed words, a version of digits and dots, a digest and counts. agent_scan_inspect_v1's records hold no text an MCP
+server wrote but a tool name of the MCP pattern, beside digests, counts, hints and signal words from a closed set, and
+a server record the address its key names, which the wrapper writes from its own checked arguments: an IP address, a
+port and a path of the scope pattern. mcp_fuzz_v1's records hold no text an MCP server wrote: digests, counts, true or
+false and words from closed sets, and a server record the address, port and path the fuzz client was given.
+mcp_call_v1's record holds no text an MCP server wrote: counts, a status, an error code, digests and words from closed
+sets.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -65,6 +67,10 @@ from typing import Any, Literal
 
 from knight import osint_parse
 from knight.parse import (
+    AGENT_CHALLENGES,
+    AGENT_CONTENT_TYPES,
+    AGENT_PLATFORMS,
+    AGENT_VERSION,
     CONTROL,
     INSPECT_MAX_HOST,
     INSPECT_MAX_PATH,
@@ -349,6 +355,24 @@ FIELDS["garak_report_v1"] = {
         MAX_ITEMS,
     ),
     "basis": _basis("detectors", "canary_markers"),
+}
+# agent_platform_v1's records hold the table's platform id, the closed words the probe chose, a version of digits and
+# dots, a SHA-256, counts and a yes or no for the Inspector's token marker: no text of any reply. Each text field is
+# capped at the longest value the table or the closed word list holds, the basis words too: the parser writes only
+# derived or inferred there, so its basis is its own and the shared _basis is left as it is.
+FIELDS["agent_platform_v1"] = {
+    "platform": _text(max(len(platform.id) for platform in AGENT_PLATFORMS)),
+    "version": _text(AGENT_VERSION, nullable=True),
+    "auth_required": _text(len("yes")),
+    "status": INT,
+    "content_type": _text(max(len(word) for word in AGENT_CONTENT_TYPES)),
+    "challenge": _text(max(len(word) for word in AGENT_CHALLENGES)),
+    "body_sha256": _SHA256,
+    "body_length": INT,
+    "paths_answered": INT,
+    "paths_marked": INT,
+    "token_marker": Field("bool", nullable=True),
+    "basis": Field("map", keys={key: _text(len("inferred")) for key in ("platform", "version", "auth_required")}),
 }
 
 
@@ -665,6 +689,7 @@ _FAMILIES = {
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
     "agent_scan_inspect_v1": "tool_descriptions",
+    "agent_platform_v1": "platforms",
     "mcp_fuzz_v1": "mcp_fuzz",
     "mcp_call_v1": "mcp_call",
     "crtsh_json_v1": "crtsh",

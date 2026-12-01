@@ -1727,6 +1727,39 @@ def test_an_inventory_between_the_plan_and_the_second_call_leaves_the_verdict_un
     assert verdicts() == [] and [g["status"] for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]] == ["candidate"]
 
 
+# --- A second agent probe that does not finish never moves a scout finding -----------------
+# The scout counterpart of the mcp test above: knight verify takes one more agent-probe fingerprint of the finding's
+# origin through the real gate and run loop, and a second probe the gate refuses, that fails, or whose output the parser
+# refuses gives an inconclusive verdict, and the finding stays a candidate for the next knight verify.
+@needs_opa
+@pytest.mark.parametrize("case", ["refused", "failed", "parse refused"])
+def test_a_second_agent_probe_the_gate_refuses_or_that_fails_writes_an_inconclusive_verdict(case, verified, home, monkeypatch):
+    from pathlib import Path
+
+    import fakebackend
+
+    output = (Path(__file__).parent / "fixtures" / "agent_probe" / "flowise.jsonl").read_bytes()
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    second = {"refused": output, "failed": (1, b"", b"probe stopped"), "parse refused": b"not a probe line\n"}[case]
+    runs: list[object] = []
+    fake.answers["agent-probe.fingerprint"] = lambda r: runs.append(r) or (output if len(runs) == 1 else second)
+    call = {"engagement": ENGAGEMENT, "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+            "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+    assert run.execute(call, verified[0], verified[2]).status == "done"
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["lane"] == "scout"]
+    if case == "refused":
+        real = run.gate.ask
+        monkeypatch.setattr(run.gate, "ask", lambda c, s, *a, **k: run.gate.Decision(False, ["refused for this test"]) if c["run_id"] == "v1"
+                            else real(c, s, *a, **k))
+    report = verifier.verify(ENGAGEMENT, "v1", verified[0], verified[2], workers=1)
+    assert len(runs) == (1 if case == "refused" else 2)
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "inconclusive") and o.reason.startswith("the second probe call was "), o.reason
+    (v,) = verdicts()
+    assert v["kind"] == "finding_replay_inconclusive"
+    (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert after["status"] == "candidate" and after["reproduce"] == {} and findings.problems(after) == []
+    assert [[g["id"] for g in group.findings] for group in verifier.plan(ENGAGEMENT)[0]] == [[f["id"]]]
 # --- M5 key route fix round --------------------------------------------------------------------------
 # M1: a second call that failed because its output held the token it was handed (failure word key_in_output) gives an
 # inconclusive verdict that names that word, as it names every word of run.FAILURES. The record here is written by the

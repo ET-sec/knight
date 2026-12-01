@@ -62,6 +62,7 @@ they were the defaults.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import stat
 import sys
@@ -90,6 +91,8 @@ FORMAT_1_RULES = "web-1"
 # The rule set a plan is made with when its caller names none (rules/__init__.py).
 RULES = rulesets.DEFAULT
 ADVISOR = "off"
+# The one rule set an advisor round runs under: advisor.view, its checks and the replay in `check` rank with it.
+ADVISOR_RULES = "web-1"
 # Audit chain entries for an advisor call change no fact a plan is made from.
 ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
 
@@ -196,6 +199,16 @@ def load_weights(path: Path | None = None, rules: str = rulesets.DEFAULT) -> dic
 
 # --- candidates ------------------------------------------------------------------
 
+# The node `compute` hands every job rule beside the graph's: a copy of the signed scope's ai_endpoints and mcp_servers
+# lists, and nothing else. web-1 reads no node of this kind, so its plans are what they were.
+SCOPE_LISTS = "scope_lists"
+
+
+def _scope_lists(sc: Any) -> dict[str, Any]:
+    """The scope_lists node for a recorded scope: each list copied as the scope holds it, an empty list when it holds none."""
+    sc = sc if isinstance(sc, dict) else {}
+    return {"kind": SCOPE_LISTS, "ai_endpoints": copy.deepcopy(sc.get("ai_endpoints", [])), "mcp_servers": copy.deepcopy(sc.get("mcp_servers", []))}
+
 
 def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
     """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network.
@@ -213,7 +226,10 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
             failed = recorded.get("failed") or []
             hashes = recorded.get("exec_sha256")
             failed = failed if isinstance(failed, list) else []
-            ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
+            # The job rule sees the graph's nodes and one more, the signed scope's two lists, since a rule cannot see the
+            # scope (rules/agents.py reads it). A copy, so no rule can change the recorded scope or graph.
+            nodes = [*(nodes if isinstance(nodes, list) else []), _scope_lists(recorded["scope"])]
+            ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
             # The set's own module holds the advisor's proposals to its checks, such as a failure cap its job rule applies.
             return rule_set.advisor_filter(ranked, failed)
     except graph.GraphError as exc:
@@ -301,11 +317,11 @@ def _exec_hashes(candidates: list[dict[str, Any]]) -> dict[str, str]:
     return found
 
 
-def _bind(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
+def _bind(engagement: str, recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
     """The plan with each candidate's exec_sha256 recorded as an input, so check replays it with no files."""
     recorded["exec_sha256"] = {}
-    recorded["exec_sha256"] = _exec_hashes(_assemble(engagement, recorded)["candidates"])
-    return _assemble(engagement, recorded)
+    recorded["exec_sha256"] = _exec_hashes(_assemble(engagement, recorded, rules)["candidates"])
+    return _assemble(engagement, recorded, rules)
 
 
 def _chain(engagement: str) -> list[dict[str, Any]]:
@@ -316,7 +332,12 @@ def _chain(engagement: str) -> list[dict[str, Any]]:
         raise PlanError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
 
 
-def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False) -> dict[str, Any]:
+def advisor_refused(rules: str) -> str:
+    """Why no advisor round runs under this rule set: its view, its checks and its replay read web-1's rules."""
+    return f"the advisor is refused under rule set {rules}: its view and its checks read web-1's rules, so it runs only under web-1; plan with the advisor off"
+
+
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False, rules: str = rulesets.DEFAULT) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
 
     `advise` is the advisor round (`consult.make_plan` passes it when the
@@ -328,17 +349,25 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     recorded, and the gate is not asked, since knight plan --dry-run asks it about
     each candidate and prints every answer. An advisor round records its call, so
     a dry run plans with the rules alone and refuses `advise`.
+
+    `rules` is the id of the rule set to plan with, as the caller names it (`knight plan --rules`), never taken from the
+    scope, a record or a model. An advisor round runs only under web-1, and is refused under any other set before
+    anything is read.
     """
     if dry_run and advise is not None:
         raise PlanError("a dry run plans with the rules alone, since an advisor round records its call")
+    # The named set, or a PlanError naming the sets this version holds.
+    rule_set = _rule_set(rules)
+    if advise is not None and rule_set.id != ADVISOR_RULES:
+        raise PlanError(advisor_refused(rule_set.id))
     # A frozen set whose module differs from its frozen table would record hashes no shipped version holds, so the plan
     # is refused before the chain is read or written.
     try:
-        frozen = hashing.frozen_problems(rulesets.get(rulesets.DEFAULT))
+        frozen = hashing.frozen_problems(rule_set)
     except rulesets.RuleSetError as exc:
         raise PlanError(str(exc)) from exc
     if frozen:
-        raise PlanError(f"rule set {rulesets.DEFAULT} is frozen and this checkout differs from it: {'; '.join(frozen)}")
+        raise PlanError(f"rule set {rule_set.id} is frozen and this checkout differs from it: {'; '.join(frozen)}")
     try:
         # Read only in a dry run, as knightd verifies, so no passkey state is written.
         verified = scope.verify(scope_path, pub, read_only=True) if dry_run else scope.verify(scope_path, pub)
@@ -391,11 +420,11 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "done": g["done"],
         "failed": g["failed"],
         "chain_head": g["chain_head"],
-        "weights": load_weights(weights_path),
+        "weights": load_weights(weights_path, rule_set.id),
         "advisor_proposals": [],
         "exec_sha256": {},
     }
-    doc = _bind(engagement, recorded)
+    doc = _bind(engagement, recorded, rule_set.id)
     if dry_run:
         return doc
     # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
@@ -406,7 +435,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         recorded["advisor"] = record
         recorded["advisor_proposals"] = proposals
         while True:
-            doc = _bind(engagement, recorded)
+            doc = _bind(engagement, recorded, rule_set.id)
             refused: list[dict[str, Any]] = []
             gate_preflight = preflight(doc, verified, prover, refused)
             if not refused:
@@ -653,6 +682,10 @@ def check(doc: Any, pub: Path) -> list[str]:
         ranks = [c["rank"] for c in again["candidates"] if c["origin"] == "advisor"]
         if ranks:
             problems.append(f"the plan names no advisor, but holds advisor candidates at ranks {', '.join(str(r) for r in ranks)}")
+    rec = recorded.get("advisor")
+    if again["rules"] != ADVISOR_RULES and (again["advisor"] != ADVISOR or (isinstance(rec, dict) and rec.get("status") != "not_called")):
+        # No advisor round runs under another set, and replaying one would read web-1's rules.
+        return [*problems, f"the plan records an advisor round, and {advisor_refused(again['rules'])}"]
     if "advisor" in recorded:
         problems += _advisor_replay(recorded)
     elif recorded["advisor_proposals"]:
@@ -726,6 +759,28 @@ def _advisor_replay(recorded: dict[str, Any]) -> list[str]:
 
 
 
+# A plan made before a job named its catalog profile (graph._done_job) records the same jobs with no profile. The
+# check still refuses it, and says why, so the operator plans again rather than suspect a forged list. Only a recorded
+# list equal to the chain's once the chain's own profiles alone are left out gets these words; a recorded job that names a
+# profile, another one included, is read as it stands and so reads as differing.
+EARLIER_DONE = ("the recorded jobs done name no catalog profile where the audit chain gives one: the plan was made by "
+                "an earlier Knight; plan again")
+EARLIER_FAILED = ("the recorded failed jobs name no catalog profile where the audit chain gives one: the plan was made "
+                  "by an earlier Knight; plan again")
+
+
+def _job_hashes(jobs: Any, drop_profile: bool) -> list[str] | None:
+    """The hash of each job, its profile left out when `drop_profile`, in sorted order; None for a list that is not jobs."""
+    if not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs):
+        return None
+    return sorted(_hash({k: v for k, v in j.items() if not (drop_profile and k == "profile")}) for j in jobs)
+
+
+def _earlier(chain: list[dict[str, Any]], recorded: Any) -> bool:
+    """Whether recorded jobs, read as they stand, are the chain's jobs with the chain's profiles left out."""
+    return _job_hashes(chain, True) == _job_hashes(recorded, False)
+
+
 def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Rebuild the plan's graph and jobs done from the local audit chain at its recorded head.
 
@@ -770,9 +825,9 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     if {"nodes": g["nodes"], "edges": g["edges"]} != recorded["graph"]:
         problems.append("the recorded graph differs from the graph the audit chain gives at the plan's head")
     if g["done"] != recorded["done"]:
-        problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
+        problems.append(EARLIER_DONE if _earlier(g["done"], recorded["done"]) else "the recorded jobs done differ from those the audit chain gives at the plan's head")
     if g["failed"] != recorded["failed"]:
-        problems.append("the recorded failed jobs differ from those the audit chain gives at the plan's head")
+        problems.append(EARLIER_FAILED if _earlier(g["failed"], recorded["failed"]) else "the recorded failed jobs differ from those the audit chain gives at the plan's head")
     try:
         # The whole chain and the head: moved checks the head against the chain before it counts.
         behind = len(decision.moved(entries, head))
@@ -782,10 +837,10 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         if not problems:
             problems.append(str(exc))
     newer = entries[head["seq"] + 1 :]
-    return {"problems": problems + _advisor_chain(entries, recorded), "behind": behind, "newer": _newer(newer)}
+    return {"problems": problems + _advisor_chain(entries, recorded, doc.get("rules", ADVISOR_RULES)), "behind": behind, "newer": _newer(newer)}
 
 
-def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> list[str]:
+def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any], rules: Any = ADVISOR_RULES) -> list[str]:
     """The plan's advisor call and reply must be the ones the audit chain recorded, so a reply cannot be written in afterwards.
 
     The call must also have been asked about this plan's facts: the prompt is
@@ -796,6 +851,9 @@ def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> l
     rec = recorded.get("advisor")
     if not isinstance(rec, dict) or rec.get("status") == "not_called":
         return []
+    if rules != ADVISOR_RULES:
+        # The prompt would be built from web-1's rules, so it is never built for a plan under another set.
+        return [f"the plan records an advisor round, and {advisor_refused(str(rules))}"]
     seq, back = rec.get("call_entry"), rec.get("reply_entry")
     call = entries[seq] if type(seq) is int and 0 <= seq < len(entries) else None
     if call is None or call.get("kind") != "advisor_call" or (call.get("data") or {}).get("model") != rec.get("model") or (call.get("data") or {}).get("provider") != rec.get("provider"):

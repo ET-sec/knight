@@ -4924,6 +4924,26 @@ def test_a_fetch_docker_run_ended_in_its_own_exit_never_keeps_a_fact_whatever_it
     assert entries(osint.QUERY)[-1]["status"] == "failed"
 
 
+@needs_opa
+@pytest.mark.parametrize("code", [125, 126, 127])
+@pytest.mark.parametrize("started", [True, False], ids=["started", "never-started"])
+def test_a_fetcher_docker_exit_with_an_unknown_verdict_follows_whether_its_container_started(signed, box, monkeypatch, started, code):
+    # Failed first for the started half: a fetcher whose container started and exited 125 to
+    # 127 itself, with an unknown verdict (count unreadable) and no reply, fails closed with the verdict's reason like a
+    # tool call, where before it kept _record's "asked nothing" tool failure because the exit was a docker run exit. One
+    # whose create docker could not start (never-started State, a real daemon's "created"/zero StartedAt) keeps that
+    # carve-out, as a record Knight cannot read does. osint.py's guard reads run._docker_own, so only a started exit
+    # leaves the fail-closed path; this pins both halves, a readable never-started State included.
+    assert code in run.DOCKER_EXITS
+    fetcher_state(monkeypatch, box, code, dockerinfo.state(code, started=started), count_unreadable=True)
+    box.outputs = [b""]
+    result = go(box, call(), verified(signed))
+    reason, cls = (run.MEM_NO_COUNT, failure.INFRA_TRANSIENT) if started else (f"the fetcher exited with {code} and asked nothing", failure.TOOL)
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [reason], cls)
+    assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
+    assert entries(osint.QUERY)[-1]["status"] == "failed"
+
+
 # --- No query of a fetch Docker recorded a memory kill in, or whose record cannot be read, reads done ---
 # Before F3.7 _record wrote each HTTP 200 reply's query done before the record was judged, and only one more query
 # named the kill or the unread record. Three paths left that done query as the lookup's only record: the halt or lane

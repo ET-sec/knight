@@ -1102,6 +1102,32 @@ def test_the_widest_websocket_capture_answers_under_the_wire_cap(sandbox):
     assert answer < sandbox.MAX_WIRE // 2, answer
 
 
+def _widest_agent_probe():
+    """Agent probe output whose records are the widest the parser writes: every platform identified, each version at
+    its 32 characters, every body at the length cap. The table bounds the records at six however wide a line is."""
+    lines = []
+    for i in range(len(parse.AGENT_PATHS)):
+        markers = list(range(len(parse.AGENT_PATH_MARKERS[i])))
+        version = "9" * parse.AGENT_VERSION if parse.AGENT_PATH_VERSION[i] else None
+        lines.append({"index": i, "status": 299, "content_type": "other", "challenge": "bearer", "body_sha256": "f" * 64,
+                      "body_length": parse.AGENT_BODY_MAX, "truncated": True, "markers": markers, "version": version})
+    return "".join(json.dumps(line) + "\n" for line in lines).encode()
+
+
+def test_the_widest_agent_probe_output_answers_under_the_wire_cap(sandbox):
+    # Failed before agent_platform_v1 existed.
+    data = _widest_agent_probe()
+    records = parsers.parse("agent_platform_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": records}))
+    # The control: every platform is identified, with its version at its cap where it has a version path.
+    assert [r["platform"] for r in records] == [p.id for p in parse.AGENT_PLATFORMS]
+    assert len(records) == parse.AGENT_PLATFORMS_MAX
+    assert {r["version"] for r in records} == {None, "9" * parse.AGENT_VERSION}
+    assert all(r["body_length"] == parse.AGENT_BODY_MAX for r in records)
+    # The answer is a few kilobytes: far under the wire cap.
+    assert answer < 64 * 1024 < sandbox.MAX_WIRE, answer
+
+
 @darwin
 def test_a_hostile_nmap_report_that_answers_past_the_cap_fails_as_the_sandbox(confined):
     # The residual LIMITATIONS.md names: the host's address and state repeat in every port's record.
@@ -1209,6 +1235,15 @@ def _hostile():
         tool["name"] = tool["description"] = value
         tool["inputSchema"]["properties"] = {value: {"type": "string", "description": value}}
         inspect_docs.append(json.dumps(doc).encode())
+    # The agent probe prints closed words, a hash, counts and a version of digits and dots; a banner value in any of
+    # the three text slots is refused, never kept.
+    agent = [json.loads(line) for line in (FIXTURES / "agent_probe" / "langflow.jsonl").read_text(encoding="utf-8").splitlines()]
+    agent_docs = []
+    for value in fields:
+        for key in ("version", "content_type", "challenge"):
+            rows = json.loads(json.dumps(agent))
+            rows[4][key] = value
+            agent_docs.append("".join(json.dumps(row) + "\n" for row in rows).encode())
 
     # The fuzz parser keeps no text: each value goes where a client that leaked a reply would put it, a check's detail
     # and an authorization server's host class, and the parser refuses every one that is not a word of its closed set.
@@ -1243,6 +1278,7 @@ def _hostile():
         ],
         "sqlmap_json_v1": sqlmap_docs,
         "ffuf_json_v1": ffuf_docs,
+        "agent_platform_v1": agent_docs,
     }
 
 
@@ -1252,12 +1288,30 @@ def _samples():
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "garak_report_v1": "garak/*.jsonl",
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
-             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json"}
+             "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
+             "agent_platform_v1": "agent_probe/*.jsonl"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
+
+
+def test_the_samples_cover_every_parser_and_parse_or_refuse_in_process():
+    # Failed before agent_platform_v1 existed, as _samples named no output of it. Off macOS the
+    # confined comparison below skips, so this holds the sample table to the parsers on every platform.
+    for name, inputs in _samples().items():
+        kept = 0
+        for data in inputs:
+            try:
+                records = parsers.parse(name, data)
+            except parsers.FieldError:
+                raise
+            except parse.ParseError:
+                continue
+            parsers.check_records(name, records)
+            kept += 1
+        assert kept, name
 
 
 @darwin
@@ -1281,10 +1335,11 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
                 assert confined.parse(entry, data) == expected, name
                 beyond_ascii = beyond_ascii or BEYOND_ASCII in json.dumps(expected, ensure_ascii=False)
         # A record the parser kept carries text past ASCII, so the answer's escapes were read back. A garak record
-        # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, and an
-        # inspect record keeps a tool's name only when it is ASCII, and a fuzz record and a call record keep hashes,
-        # counts and closed words alone.
-        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1"), name
+        # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, an
+        # inspect record keeps a tool's name only when it is ASCII, a fuzz record and a call record keep hashes, counts
+        # and closed words alone, and an agent platform record keeps only closed words, a hash, counts and a version of
+        # digits and dots.
+        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

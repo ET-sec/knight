@@ -98,7 +98,8 @@ as a guard's does. What acts on the record is the caller's, which weighs
 the two sources in one place (run.memory_verdict): run.py fails a tool
 call a memory kill either source names, whatever the tool exited, and fails
 closed one that neither source can settle unless docker run's own exit (125
-to 127) says the daemon failed first; it takes no address from a name
+to 127) with a container that never started says the daemon could not start
+it (Row 13); it takes no address from a name
 lookup a kill names or that neither source can settle. osint.py fails a
 lookup a memory kill names or that cannot be settled, and keeps no facts
 from it (LIMITATIONS.md).
@@ -597,6 +598,14 @@ class MemoryRecord:
     # the count under anything but runc cannot be trusted and _run forces it None. None when the inspect did not name it.
     # Not compared, so a record reads equal to one made before OOM-FC whatever runtime the daemon reports.
     ran_runtime: str | None = field(default=None, compare=False)
+    # Whether the tool's container ever ran, from the State's StartedAt
+    # and, when the daemon names none, its Status (see `_started`): True on a real StartedAt the Status does not
+    # contradict (or, with no StartedAt, Status "exited"); False on the zero StartedAt Docker writes, or Status "created"
+    # with no StartedAt; None when a real StartedAt meets a "created" Status, or neither field can be read. The caller
+    # (run._docker_own) classes a docker run exit of 125 to 127 as Docker's own unless the container started; None keeps
+    # today's class, so a tool is never guessed to have run. Not compared, so a record reads equal to one made before this
+    # field whatever the State said.
+    started: bool | None = field(default=None, compare=False)
 
 
 def memory_record(proc: subprocess.CompletedProcess[bytes], code: int) -> MemoryRecord:
@@ -627,7 +636,42 @@ def memory_record(proc: subprocess.CompletedProcess[bytes], code: int) -> Memory
     exit_code = state.get("ExitCode")
     if type(exit_code) is not int or exit_code != code:
         return MemoryRecord(None, f"the State's exit code is not the {code} docker run gave", ran_runtime=ran_runtime)
-    return MemoryRecord(oom, ran_runtime=ran_runtime)
+    return MemoryRecord(oom, ran_runtime=ran_runtime, started=_started(state))
+
+
+# The years Docker writes into a container's State.StartedAt (and FinishedAt) when its process never ran: Go's zero
+# time, year 0001 ("0001-01-01T00:00:00Z" in RFC 3339), or 0000 kept defensively. A real start carries the daemon's own
+# date, so only a time whose year is one of these is the never-ran time, whatever the digits that follow.
+ZERO_YEARS = ("0000", "0001")
+
+
+def _started(state: dict[str, Any]) -> bool | None:
+    """Whether the tool's container ever ran, read from the State docker inspect gave, so the caller can tell a tool
+    that started and exited 125 to 127 by itself (a shell wrapper whose command is missing gives 127) from a create
+    docker could not start. The zero StartedAt Docker
+    writes is a definitive never-ran, so a readable zero time is False whatever the Status says. A real StartedAt is True,
+    unless a "created" Status contradicts it (the tool may or may not have run, so the record never guesses "ran": None).
+    When no StartedAt can be read, the Status alone decides: "exited" True, "created" False, any other Status no verdict
+    (None). None also when neither field can be read. A real daemon never shows a zero time with an "exited" Status, or a
+    real time with "created": moby derives the Status from StartedAt.IsZero(); the disagreement branches are defensive."""
+    at_ran = _started_at(state.get("StartedAt"))
+    if at_ran is False:
+        return False  # the zero StartedAt Docker writes for a process that never ran, authoritative over any Status
+    status = state.get("Status")
+    # Only "exited" and "created" are a Status verdict for an exited tool container; "running", "dead" or anything else
+    # gives none. isinstance keeps an unhashable Status off dict.get, which would raise.
+    status_ran = {"created": False, "exited": True}.get(status) if isinstance(status, str) else None
+    if at_ran is None:
+        return status_ran  # no readable StartedAt: the Status alone decides
+    return None if status_ran is False else True  # a real StartedAt, unless a "created" Status contradicts it
+
+
+def _started_at(at: object) -> bool | None:
+    """Whether a State's StartedAt is a real start time (True), the zero time Docker writes for a process that never ran
+    (False, any year 0000 or 0001), or not a time Knight can read (None, so the Status alone decides)."""
+    if not isinstance(at, str) or len(at) < 5 or at[4] != "-" or not at[:4].isdigit():
+        return None
+    return at[:4] not in ZERO_YEARS
 
 
 # The holder prints its answer as exactly these four lines, in this order, each a key and one decimal count, each
@@ -1087,9 +1131,12 @@ def container_argv(
         return cmd + ["--init=false", "-i", "--entrypoint", WRAPPER, image]
     # The binary is the entrypoint and argv[1:] its arguments: no shell parses them. A tool that takes its key on its
     # standard input (key_feed) runs with it open, and, as the broker does for its key, with no swap beyond its memory
-    # and no core file, so neither host swap nor a core dump writes the key to the host's disk. Every other call's
-    # words are as they were.
-    held = ("--memory-swap", memory, "--ulimit", "core=0", "-i")
+    # and no core file, so neither host swap nor a core dump writes the key to the host's disk. It also passes
+    # --init=false, as the wrapped branch does: a daemon whose daemon.json turns init on would otherwise put an init
+    # at process 1 and make the tool its child, and Knight's token rule reads the exit the container reports, so the
+    # tool is process 1 on every daemon and no init between it and the daemon can pass that exit on differently (a
+    # custom init-path could exit 0 after its child died by a signal). Every other call's words are as they were.
+    held = ("--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i")
     return cmd + [*(held if stdin else ()), "--entrypoint", prof.binary, image, *argv[1:]]
 
 

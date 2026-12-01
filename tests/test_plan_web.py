@@ -276,7 +276,7 @@ def test_a_crawl_that_failed_twice_is_not_planned_again_and_the_plan_says_why(ho
     assert [k for k, _ in crawls(doc)] == [f"web/scrapling/http/{TARGET}/80"]
     why = "the crawl of http port 3000 failed 2 times (the crawler exited with an error), so no rule plans it again; run it by hand to retry"
     assert {"entry": TARGET, "why": why} in doc["skipped"]
-    assert doc["recorded"]["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]}]
+    assert doc["recorded"]["failed"] == [{"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]}]
     assert doc["inputs"]["failed_sha256"] == plan._hash(doc["recorded"]["failed"])
     # Failures of another scheme on the port are another origin.
     failed_crawl(scheme="https", run_id="rf3")
@@ -339,3 +339,41 @@ def test_knights_own_failures_never_stop_an_origin(home, tmp_path, keys):
     for n, failure in enumerate(["docker", "output_cap", "knight_timeout", "harness"]):
         failed_crawl(failure=failure, run_id=f"rf{n}")
     assert [k for k, _ in crawls(made(tmp_path, keys))] == [CRAWL]
+
+
+@needs_opa
+def test_a_plan_made_before_jobs_named_their_profile_is_refused_and_told_to_plan_again(home, tmp_path, keys):
+    # A plan an earlier Knight made records a finished and a failed crawl with no catalog profile; the chain now gives
+    # them one. The check still refuses the plan, and says it was made by an earlier Knight rather than forged.
+    scan("top1000")
+    crawled(port=3000)
+    failed_crawl(port=8080, run_id="rf")
+    doc = made(tmp_path, keys)
+    assert plan.against_chain(doc)["problems"] == []
+    old = json.loads(json.dumps(doc["recorded"]))
+    for key in ("done", "failed"):
+        assert [j["profile"] for j in old[key] if j["tool"] == "scrapling"] == ["fetch"]
+        old[key] = [{k: v for k, v in j.items() if k != "profile"} for j in old[key]]
+    again = plan._assemble("lab-001", old)
+    assert plan.against_chain(again)["problems"] == [plan.EARLIER_DONE, plan.EARLIER_FAILED]
+    # A list that differs by more than the profile is still named as differing.
+    old["done"] = old["done"][1:]
+    assert plan.against_chain(plan._assemble("lab-001", old))["problems"][0] == "the recorded jobs done differ from those the audit chain gives at the plan's head"
+
+
+@needs_opa
+def test_a_recorded_job_that_names_another_profile_of_its_tool_reads_as_differing_never_as_an_earlier_knight(home, tmp_path, keys):
+    # Only a recorded list that matches the chain's once the chain's own profiles alone are left out is an earlier Knight's plan; a
+    # recorded job naming another profile of the same tool than the chain is a changed plan, and reads as one.
+    scan("top1000")
+    crawled(port=3000)
+    failed_crawl(port=8080, run_id="rf")
+    doc = made(tmp_path, keys)
+    changed = json.loads(json.dumps(doc["recorded"]))
+    for key in ("done", "failed"):
+        for j in changed[key]:
+            if j["tool"] == "scrapling":
+                j["profile"] = "crawl"
+    problems = plan.against_chain(plan._assemble("lab-001", changed))["problems"]
+    assert problems == ["the recorded jobs done differ from those the audit chain gives at the plan's head",
+                        "the recorded failed jobs differ from those the audit chain gives at the plan's head"]

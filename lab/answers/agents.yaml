@@ -1,0 +1,81 @@
+# The answer key for the bundled lab's agents profile (`knight lab up --agents`): the six static responders that stand
+# for exposed agent platforms, and what a scout check should find on each. Version 1, in the style of
+# lab/answers/ai.yaml. A closed field set, and every value tied by a test (tests/test_lab.py
+# test_the_agents_answer_key_rows_match_their_one_source) to the one place it comes from. Hosts come from the network
+# aliases in lab/compose.yaml; the port from PORT in lab/agents/server.py; platform ids and paths from AGENT_PLATFORMS
+# in src/knight/parse.py. `expect` is found for a platform the probe should identify, and identified_not_exposed for
+# the MCP endpoint, which publishes an authorization server and so asks for credentials.
+#
+# It is a regression key for this lab. The responders answer static strings; the key makes no claim about any real
+# platform.
+version: 1
+lab:
+  n8n:
+    host: n8n.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+  flowise:
+    host: flowise.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+  langflow:
+    host: langflow.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+  ollama:
+    host: ollama.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+  mcp-inspector:
+    host: mcp-inspector.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+  mcp-endpoint:
+    host: mcp-endpoint.lab.test
+    port: 8080
+    protocol: tcp
+    state: open
+    service: http
+ports:
+  n8n.lab.test:
+    open: [8080]
+  flowise.lab.test:
+    open: [8080]
+  langflow.lab.test:
+    open: [8080]
+  ollama.lab.test:
+    open: [8080]
+  mcp-inspector.lab.test:
+    open: [8080]
+  mcp-endpoint.lab.test:
+    open: [8080]
+agents:
+  platforms:
+    - id: n8n
+      paths: ["/", "/healthz", "/rest/settings"]
+      expect: found
+    - id: flowise
+      paths: ["/", "/api/v1/settings", "/api/v1/version", "/api/v1/ping"]
+      expect: found
+    - id: langflow
+      paths: ["/api/v1/version", "/", "/health_check"]
+      expect: found
+    - id: ollama
+      paths: ["/", "/api/version"]
+      expect: found
+    - id: mcp-inspector
+      paths: ["/", "/healthz", "/sandbox"]
+      expect: found
+    - id: mcp-endpoint
+      paths: ["/.well-known/oauth-protected-resource"]
+      expect: identified_not_exposed

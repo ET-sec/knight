@@ -528,6 +528,16 @@ def _finding_values(found: list[dict[str, Any]]) -> list[Value]:
         # side value too, as free text may quote it (deviation 2).
         if f.get("title") and not _knights_title(f):
             out.append(Value(str(f["title"]), "param"))
+        # A scout finding's version the sanitized tier withholds (not a short version number) is learned as a parameter,
+        # so the same text quoted in free text is scrubbed too, except a dotless one under 8 characters: a single number
+        # below 16777216 reads as an address only in 0.0.0.0/8, which names no host, so learning it would only over-redact
+        # Knight's own equal numbers (a seq, length or time). Every packed real address has 8 digits or more, and every
+        # dotted withheld version stays learned; a dotless short one stays withheld on its own lines by clean. A shown
+        # version is kept, not learned.
+        if f.get("lane") == "scout":
+            for at in ("standards.version", "reproduce.version"):
+                out += [Value(v, "param") for v in _values_at(f, at)
+                        if not _version_shown(v) and ("." in v or len(v) >= 8)]
         for keys, kind in FINDING_SIDE:
             held: Any = f
             for key in keys:
@@ -633,6 +643,18 @@ def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any
     # left out: it is the name a server gave its tool, which an mcp-scan inventory holds as written. Its auth words are
     # left out too: the record does not keep auth (parse.MCP_CALL_UNKEPT), so no record is their source.
     words |= {*parse.MCP_CALL_MODES, *parse.MCP_CALL_OUTCOMES}
+    # agent-probe's closed words, which the scout parser (parse.agent_platform_v1) writes from its frozen table as
+    # mcp-fuzz's are its client's: the content types and challenge schemes it reads as closed words, and the basis
+    # words. Its version slot is left out, since it holds the version a platform reported about itself (as mcp-fuzz's
+    # protocol version is), which the finding shows as it is in the full tier, and in the sanitized tier only when it is
+    # a short version number (_version_shown).
+    words |= {*parse.AGENT_CONTENT_TYPES, *parse.AGENT_CHALLENGES, "derived", "inferred"}
+    # A platform id is Knight's own only where a scout finding names that very id: added for every id whenever any scout
+    # finding stands, the word "ollama" would stay as written in one host's nmap banner because a flowise finding stands
+    # on another host. Only the ids the scout findings themselves name are closed words.
+    ids = {p.id for p in parse.AGENT_PLATFORMS}
+    words |= {f["standards"]["platform"] for f in found
+              if f.get("lane") == "scout" and isinstance(f.get("standards"), dict) and f["standards"].get("platform") in ids}
     # A finding's states, the entry kinds that move it and the verifier's results (fix round, candidate 4): a query
     # value such as "verified" otherwise replaced the word in Knight's and the tester's sentences.
     words |= {*findings.STATUSES, *(row[1] for row in findings.TRANSITIONS), *findings.VERDICTS, *findings.VERDICTS.values()}
@@ -1602,6 +1624,104 @@ def mcp_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
 
 
+# --- the scout row's printers (the scout row of findings.LANES) --------------------------------------------------------
+# A scout finding prints its id, its title (Knight's words around a platform id of parse.AGENT_PLATFORMS), the url of the
+# origin its record names, the platform id, the version the probe read (digits and dots alone) and the auth value, and
+# verify/scout.py's closed drop words. A finding holds no byte a platform wrote but that version, and no printer reads a
+# verdict's reason.
+
+
+def _scout_platform(f: dict[str, Any]) -> list[Part]:
+    std, sev = f["standards"], f["severity"]
+    version = std.get("version")
+    return ["platform ", _v(std.get("platform"), "name"), ", version ", _v(version, VERSION_KIND) if version is not None else "not read",
+            ", auth_required ", _v(sev.get("auth_required"), "name")]
+
+
+def scout_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified scout finding, between its heading and the tester's notes: the origin and
+    platform, its sources, the second probe and the verdict."""
+    loc, by = f["location"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    seen = chain.claim("finding", [s["chain_seq"] for s in f["sources"]], _finding_hashes([f]))
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url"), ", ", *_scout_platform(f),
+              ". Knight keeps no byte the platform wrote but the version, held to digits and dots of at most ",
+              f"{parse.AGENT_VERSION} characters."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"), ", profile ",
+              _v(by.get("profile"), "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    second = chain.claim("call", [rep["chain_seq"]], [_record_sha(chain, rep["chain_seq"]), rep.get("evidence_sha256")])
+    then = rep.get("version")
+    lines.append(_fact(second, "Probed again by lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ", _v(rep["profile"], "name"),
+                       ", run ", _v(rep["run_id"], "id"), f" at audit chain entry {rep['chain_seq']}, evidence ", _v(rep.get("evidence_sha256"), "hash"),
+                       ": the platform was there" if rep.get("present") is True else ": the platform was gone",
+                       ", version ", _v(then, VERSION_KIND) if then is not None else "not read", ", auth_required ", _v(rep.get("auth_required"), "name"), "."))
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], rep["chain_seq"]], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on the second probe at audit chain entry {rep['chain_seq']}."))
+    return lines
+
+
+def scout_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Section 6's lines for the scout findings that are not in section 4, one each: a verifier's drop with which of gone
+    or asking for credentials it rests on, a tester's rejection with the tester's reason, or a candidate with why it is
+    one. No line prints a criteria table, so the hash is None."""
+    lines: list[Line] = []
+    for f in rows:
+        seqs = _finding_seqs([f], renderer)
+        head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ": "]
+        rejected = _rejection(f["id"], chain.entries)
+        ver, rep = f.get("verification"), f.get("reproduce") or {}
+        if f["status"] == "dropped" and ver and ver.get("result") != "rejected":
+            said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
+                                f" at audit chain entry {ver['chain_seq']}, judged on the second probe at audit chain entry {rep.get('chain_seq')}.",
+                                *[_sentence(word) for word in findings.scout_dropped_words(rep)]]
+            seqs.append(ver["chain_seq"])
+            seqs += [rep["chain_seq"]] if type(rep.get("chain_seq")) is int else []
+        elif rejected is not None:
+            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            seqs.append(rejected["seq"])
+        else:
+            why, cited = _scout_why_candidate(f, life.get(f["id"], []), renderer)
+            said = ["Not verified:", *head, why]
+            seqs += cited
+        lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
+    return lines, None
+
+
+def _scout_why_candidate(f: dict[str, Any], named: list[dict[str, Any]], renderer: str) -> tuple[str, list[int]]:
+    """Why a scout candidate is still one, in Knight's words alone: no verdict yet, an inconclusive one, a drop a later
+    probe reopened, or a verdict a probe newer than its second probe overtook. The entries it cites. The scout reader's
+    stale rules are the mcp reader's, so the mcp helpers tell them apart."""
+    verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
+    if not verdicts:
+        return "knight verify has taken no second probe of it, so no verdict was recorded.", []
+    last = verdicts[-1]
+    cited = _verdict_cites(last, renderer)
+    if last["kind"] == "finding_replay_inconclusive":
+        return f"knight verify's verdict at audit chain entry {last['seq']} was inconclusive, so it is still a candidate.", cited
+    again = _mcp_reopened_by(f, last) if renderer not in DROPS_FINAL else None
+    if again is not None:
+        return (f"knight verify dropped it at audit chain entry {last['seq']}, and a later probe at audit chain entry {again} reported it again, "
+                "so it is a candidate once more."), [*cited, again]
+    if not _mcp_named_all(f, last):
+        return (f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since the probes it names are not those that "
+                "reported the finding before its second probe."), cited
+    return (f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since a probe newer than its second probe "
+            "reported the finding."), cited
+
+
+def scout_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Section 10's line for one scout candidate: the origin, the platform, its version and auth value, and its sources."""
+    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", ", *_scout_platform(f),
+                        f", {_plural(len(f['sources']), 'source', 'sources')}."]
+    return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
+
+
 def _rejection(fid: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     named = [e for e in entries if e.get("kind") == REJECTED and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
     return named[-1] if named else None
@@ -1810,8 +1930,10 @@ def _inventory_cap(data: dict[str, Any], body: dict[str, Any]) -> str | None:
     code = data.get("reason_code")
     if code == run.UNROUTED_FIELD:
         return "unrouted"
-    if code in (run.FOREIGN_ADDRESSES, run.FOREIGN_ORIGINS):
+    if code in (run.FOREIGN_ADDRESSES, run.FOREIGN_ORIGINS, run.INVENTORY_FOREIGN_ORIGIN):
         return "origin"
+    if code == run.INVENTORY_SERVER_COUNT:
+        return "server_count"
     if code != run.PARSER_REFUSED:
         return None
     detail = body.get("detail")
@@ -2013,6 +2135,16 @@ REASON = "reason"
 # Plain, naming no value, and true for every entry it stands for: a failed proof of any kind, and a revocation that ran
 # no ownership check (a re-signed scope, Knight's own pinned data changed, a stale proof).
 REASON_WITHHELD = "The reason is left out of this report. The full report has it."
+# A scout finding's version, the one value an agent platform wrote about itself that the parser keeps. The parser admits
+# digits and dots up to 32 characters (parse.AGENT_VERSION_TEXT), among them shapes that read as or pack into an address:
+# a dotted quad such as "10.11.12.13", a spelling with a leading zero in an octet or more than four parts such as
+# "10.9.8.7.1", and a single large number such as "3232235777". The sanitized tier, whose job is to hide addresses and
+# whose lint does not search a version's span for one (rule 7, _kept), prints a version only when it is a short one to
+# three part number, each part with no leading zero and at most four digits (VERSION_SHOWN, _version_shown), and withholds
+# every other version (VERSION_WITHHELD); the full tier keeps every version. LIMITATIONS.md says what still prints.
+VERSION_KIND = "version"
+VERSION_SHOWN = re.compile(r"(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,3})){0,2}")
+VERSION_WITHHELD = "withheld, not a short version number"
 # A finding's title, the name of the ZAP rule that raised it (fix round, deviation 2, the option (ii)): the
 # sanitized tier prints it only when Knight's catalog, the lab answer key's ZAP rules (ZAP_CATALOG), names that rule with
 # that title, and otherwise "ZAP rule <plugin id>", since whether a rule builds its name from what it found is not
@@ -2129,8 +2261,12 @@ LEARNED = (*BY_FIELD, "excerpt")
 OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
 # The value kinds sanitize passes into the sanitized tier unchanged: Knight's hashes, the chain's times, and the names
-# Knight, the catalog or the operator write, such as a lane, tool, profile, ZAP risk, result, basis or failure class.
-KEPT_KINDS = ("hash", "time", "name")
+# Knight, the catalog or the operator write, such as a lane, tool, profile, ZAP risk, result, basis or failure class. A
+# shown scout version is kept too, so it is not learned as a record value and redacted; sanitize withholds every version
+# that is not a short one to three part number (VERSION_KIND, clean, _version_shown), and a withheld one, not being kept,
+# is learned as a parameter in `_finding_values` whatever its shape and scrubbed, which is safe since the sanitized tier
+# never prints it.
+KEPT_KINDS = ("hash", "time", "name", VERSION_KIND)
 # The value kind of an MCP tool's name, which the server writes, and of the SHA-256 the parser keeps of an odd name in
 # its place. The sanitized tier shows each by one handle (`_tool_handle`): the `P-` handle of the name, or of the odd
 # name's hash, keyed to the engagement, never the name or an unkeyed hash of it, which a guessable name such as
@@ -2491,6 +2627,15 @@ def _address(text: str) -> bool:
     return False
 
 
+def _version_shown(text: str) -> bool:
+    """True when the sanitized tier prints a scout version as written: a short one to three part number, each part with
+    no leading zero and at most four digits (VERSION_SHOWN). The parser admits any digits and dots up to 32 characters
+    (parse.AGENT_VERSION_TEXT), so a longer version, one with a leading zero, a five-digit part or a single large number,
+    shapes that can read as or pack into an address, is withheld instead. Used by `clean` and by `_kept_in`, so a withheld
+    version is also kept out of lint's `kept` set."""
+    return bool(VERSION_SHOWN.fullmatch(text))
+
+
 def _shapes(text: str, made: Callable[[str], str]) -> str:
     """Free text with each address and dotted host name left after the token replacement turned into its handle by its
     shape, the way rule 6 finds them in prose; a value no chain entry holds, such as a name a target's page linked to."""
@@ -2536,6 +2681,13 @@ def sanitize(model: Model, engagement: str) -> Model:
         if isinstance(part, Value) and part.kind == "hash" and part.text in public:
             # A SHA-256 of guessable public text prints as its keyed handle.
             return Value(public[part.text], "path")
+        if isinstance(part, Value) and part.kind == VERSION_KIND and part.text:
+            # A platform's version prints as written, like a name, but only when it is a short one to three part number
+            # (_version_shown): the parser admits digits and dots up to 32 characters, and the shapes it also admits read
+            # as or pack into an address, which a kept name's span is not searched for (_leaks), so they would print
+            # whole. Every other version is withheld as the fixed words VERSION_WITHHELD, returned as plain text (not a
+            # Value) so it is no code span rule 7 searches; the full tier keeps every version.
+            return part if _version_shown(part.text) else VERSION_WITHHELD
         if not isinstance(part, Value) or part.kind in KEPT_KINDS or not part.text:
             return part
         if part.kind == TITLE:
@@ -2561,7 +2713,10 @@ def sanitize(model: Model, engagement: str) -> Model:
         if part.kind == "url":
             return Value(handles.url(part.text), part.kind)
         if part.kind == REASON:
-            return Value(REASON_WITHHELD, part.kind)
+            # Returned as plain text, not a Value, so the fixed sentence is no code span rule 7 searches: a learned
+            # parameter named like one of its words (reason, report, full, left) would otherwise match inside the span
+            # and fail lint, as it did for VERSION_WITHHELD before its fix. The full tier prints the reason whole.
+            return REASON_WITHHELD
         return Value(_shapes(scrub(part.text), handles.host), part.kind)
 
     def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
@@ -3256,8 +3411,12 @@ def _kept(model: Model) -> set[str]:
 
 
 def _kept_in(sections: Iterable[Section]) -> set[str]:
+    # A version the sanitized tier withholds (not _version_shown) is not kept, so if its withholding were ever lost rule 7
+    # would still search its span: the one predicate `clean` uses decides what is in `kept` too. A withheld version is
+    # learned as a parameter in `_finding_values`, so it is scrubbed wherever free text quotes it.
     return {p.text for sec in sections if not sec.full_only for line in sec.lines if not line.full_only
-            for p in line.parts if isinstance(p, Value) and p.kind in KEPT_KINDS}
+            for p in line.parts if isinstance(p, Value) and p.kind in KEPT_KINDS
+            and (p.kind != VERSION_KIND or _version_shown(p.text))}
 
 
 # The fixed words of the title Knight writes for an mcp finding, around the tool's place: sanitize prints them as written,

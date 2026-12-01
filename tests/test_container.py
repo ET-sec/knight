@@ -1539,6 +1539,81 @@ def test_a_runsc_shaped_clean_record_reads_as_a_runc_one():
         assert container.memory_record(reply, done.returncode) == container.MemoryRecord(False)
 
 
+@pytest.mark.parametrize(("inner", "want"), [
+    # A real StartedAt and a Status that agrees: the tool ran and exited 127 by itself.
+    ({"Status": "exited", "OOMKilled": False, "ExitCode": 127, "StartedAt": "2026-11-27T10:00:00.1Z"}, True),
+    # A real StartedAt with a Status that gives no verdict (not "created" or "exited"): the StartedAt decides, True.
+    ({"Status": "running", "OOMKilled": False, "ExitCode": 127, "StartedAt": "2026-11-27T10:00:00.1Z"}, True),
+    # The zero StartedAt Docker writes when the container runtime refused the command, and its "created" Status agrees.
+    ({"Status": "created", "OOMKilled": False, "ExitCode": 127, "StartedAt": "0001-01-01T00:00:00Z"}, False),
+    # A zero time Docker did not spell "0001-01-01..." is still never-ran - any year 0000 or 0001.
+    ({"Status": "created", "OOMKilled": False, "ExitCode": 127, "StartedAt": "0001-01-01T00:00:00.000000000Z"}, False),
+    ({"Status": "created", "OOMKilled": False, "ExitCode": 127, "StartedAt": "0000-01-01T00:00:00Z"}, False),
+    # The daemon named no StartedAt: only "exited" reads True, "created" reads False, any other Status is no verdict.
+    ({"Status": "created", "OOMKilled": False, "ExitCode": 127}, False),
+    ({"Status": "exited", "OOMKilled": False, "ExitCode": 127}, True),
+    ({"Status": "running", "OOMKilled": False, "ExitCode": 127}, None),
+    # A real StartedAt with a "created" Status disagree, and the tool may or may not have run, so the
+    # record never guesses "ran": None. A zero StartedAt is a definitive never-ran, so even an "exited" Status
+    # reads False (the zero time is authoritative over the Status), never None.
+    ({"Status": "created", "OOMKilled": False, "ExitCode": 127, "StartedAt": "2026-11-27T10:00:00.1Z"}, None),
+    ({"Status": "exited", "OOMKilled": False, "ExitCode": 127, "StartedAt": "0001-01-01T00:00:00Z"}, False),
+    # An empty (unreadable) StartedAt with a readable Status falls to the Status, "exited" True, "created" False.
+    ({"Status": "exited", "OOMKilled": False, "ExitCode": 127, "StartedAt": ""}, True),
+    ({"Status": "created", "OOMKilled": False, "ExitCode": 127, "StartedAt": ""}, False),
+    # Neither field readable: unknown, so the caller keeps today's class and never guesses the tool ran.
+    ({"OOMKilled": False, "ExitCode": 127}, None),
+    # Row 14: a StartedAt that is not a readable RFC 3339 time (no 4-digit year and dash) is no verdict, never a guessed
+    # "ran" - the fail-open direction `_started_at`'s format guard forbids. With a Status that gives no verdict, each is
+    # None. "2026" (too short) also pins the length guard, where a dropped `< 5` would index out of range.
+    ({"Status": "running", "OOMKilled": False, "ExitCode": 127, "StartedAt": "abcd-01-01T00:00:00Z"}, None),
+    ({"Status": "running", "OOMKilled": False, "ExitCode": 127, "StartedAt": "20261127T100000Z"}, None),
+    ({"Status": "running", "OOMKilled": False, "ExitCode": 127, "StartedAt": "2026"}, None),
+    # An empty StartedAt and an empty Status both read as no verdict, so the record is None.
+    ({"Status": "", "OOMKilled": False, "ExitCode": 127, "StartedAt": ""}, None),
+    # A non-string Status is no verdict: an unhashable one (a list) must not reach `dict.get` and raise; a real StartedAt
+    # then decides. A hashable non-string (5) also reads as no verdict.
+    ({"Status": [], "OOMKilled": False, "ExitCode": 127, "StartedAt": "2026-11-27T10:00:00.1Z"}, True),
+    ({"Status": 5, "StartedAt": 5, "OOMKilled": False, "ExitCode": 127}, None),
+], ids=["ran", "ran-status-running", "never-ran-zero-start", "zero-start-nanos", "zero-start-year-0000", "created-no-start",
+        "exited-no-start", "running-no-start", "ran-but-created-disagrees", "zero-but-exited-false", "empty-start-exited-true",
+        "empty-start-created-false", "no-fields", "garbage-year", "no-dash", "too-short", "empty-both", "unhashable-status",
+        "wrong-types"])
+def test_memory_record_reads_whether_the_container_ever_started(inner, want):
+    # Tightened by Row 14: a docker run exit of 125 to 127 is Docker's own only when
+    # the container never ran. The State carries that - a real StartedAt once the tool ran, the zero time (year 0000 or
+    # 0001) Docker writes when it could not start the process - and the Status agrees or is set aside. True only when the
+    # StartedAt is a real time and the Status does not contradict it; None when they disagree; in the Status-only
+    # fallback only "exited" is True. memory_record reads it; ExitCode matches the 127 docker run gave, so each reaches
+    # memory_record's readable path.
+    reply = subprocess.CompletedProcess([], 0, json.dumps({"state": inner, "runtime": "runc"}).encode(), b"")
+    rec = container.memory_record(reply, 127)
+    assert rec.oom_killed is False and rec.started is want
+
+
+def test_an_unreadable_memory_record_leaves_started_unknown():
+    # When the State cannot be read at all (the inspect failed), started is None, so the caller keeps today's class and
+    # never guesses the tool ran.
+    rec = container.memory_record(subprocess.CompletedProcess([], 1, b"", b""), 127)
+    assert rec.oom_killed is None and rec.started is None
+
+
+def test_dockerinfo_state_started_false_is_a_create_that_never_ran():
+    # The fixture a never-started docker run exit uses: Status "created" and the zero StartedAt, read as started False.
+    reply = subprocess.CompletedProcess([], 0, dockerinfo.state(127, started=False), b"")
+    assert container.memory_record(reply, 127).started is False
+    assert container.memory_record(subprocess.CompletedProcess([], 0, dockerinfo.state(127), b""), 127).started is True
+
+
+def test_the_started_field_is_not_compared_so_a_record_reads_equal_whatever_the_state_said():
+    # `started` is compare=False, so two records that differ only in it are equal, as ran_runtime is.
+    # This keeps a record made against a real daemon equal to one a test builds with the default, as the parity and
+    # OOM-FC tests rely on; a compared `started` would break record equality for every readable State.
+    assert container.MemoryRecord(False, started=True) == container.MemoryRecord(False)
+    assert container.MemoryRecord(False, started=True) == container.MemoryRecord(False, started=False)
+    assert container.MemoryRecord(None, "why") == container.MemoryRecord(None, "why", started=True)
+
+
 def test_the_inspect_template_asks_for_the_runtime_beside_the_state():
     # The one inspect _memory runs must ask Docker for the runtime (`.HostConfig.Runtime`) beside the
     # State, as one JSON object, or the runtime check has nothing to read. The fakes match this argv and hard-code
@@ -3980,14 +4055,15 @@ def test_a_stdin_delivery_writes_the_key_once_and_closes_the_pipe(cli):
     assert cli.names() == ["guard_start", "tool_run", "tool_stdin_eof", "tool_end", "guard_remove"]
     # The frame the broker takes, written once, and the end of the input right after it.
     assert cli.sent("tool_stdin.bin") == FRAME
-    # The tool's command line is an unwrapped call's with no swap, no core file and -i before its entrypoint, every
-    # other word where it was (row 2 L6 of the key route added the swap and core words).
+    # The tool's command line is an unwrapped call's with --init=false (so the tool is process 1), no swap, no core
+    # file and -i before its entrypoint, every other word where it was (a key on standard input is why the swap and
+    # core words are there; the init flag followed).
     plain = dockerargv.args(
         container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
     )
     at = plain.index("--entrypoint")
     memory = plain[plain.index("--memory") + 1]
-    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
+    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
     # Nowhere else: no word, label or environment of any docker command the call ran (the guard's, any inspect, the
     # tool's), nothing the outcome holds, and nothing Docker.run could hand the run loop for its chain entries.
     for event in cli.events():
@@ -4018,8 +4094,24 @@ def test_a_stdin_token_container_runs_with_no_swap_and_no_core_dump(prof):
     memory = plain[plain.index("--memory") + 1]
     assert memory == str(prof.data.get("memory", "512m"))
     at = plain.index("--entrypoint")
-    assert words == [*plain[:at], "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
+    assert words == [*plain[:at], "--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
     assert words.count("--memory-swap") == words.count("--ulimit") == 1
+
+
+@pytest.mark.parametrize("prof", [STDIN_TOOL, AUDIENCE, profile.Profile({**STDIN_TOOL.data, "memory": "256m"})], ids=["default-memory", "audience", "256m"])
+def test_a_stdin_token_container_is_process_1_with_init_off(prof):
+    # The wrapped branch forces --init=false so the wrapper stays process 1 (the test above the
+    # key-route tests pins it); the stdin token path does the same, so the tool it runs is process 1 even on a daemon
+    # whose daemon.json turns init on. Knight's token rule reads the exit the container reports, so the tool must be
+    # process 1 for its exit to reach that rule with no init in between. It failed before the fix: the stdin words
+    # named no init flag, so such a daemon put docker-init at process 1 with the tool as its child. The no-token,
+    # no-wrapper argv gains none of the held block (the init flag included), so this change leaves it as it was.
+    words = stdin_words(prof, stdin=True)
+    assert words.count("--init=false") == 1 and words.index("--init=false") < words.index("knight-nmap:test")
+    assert not any(word == "--init" or word.startswith("--init=") for word in words if word != "--init=false")
+    plain = stdin_words(prof)
+    assert not any(word == "--init" or word.startswith("--init=") for word in plain)
+    assert not any(w in plain for w in ("--init=false", "--memory-swap", "--ulimit", "core=0"))
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["unwrapped", "wrapped"])

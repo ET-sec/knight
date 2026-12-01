@@ -242,6 +242,155 @@ services:
       retries: 3
       start_period: 10s
 
+  # The scout lane's agent platform lab (lab/agents/server.py, M5): six static responders that stand for agent
+  # platforms, n8n, Flowise, Langflow, Ollama, MCP Inspector and one MCP server that publishes an authorization
+  # server, each on its own lab name at port 8080, each answering only GET and only the paths of its own fixed table.
+  # They start only with the `agents` profile: `knight lab up --agents`. One image, built here from lab/agents (base
+  # pinned by digest, the lure's), by the first responder, which the others wait for. Same rules as the lure: internal
+  # network, no published ports, no capabilities, read-only root, a non-root user. Each listens above 1024, so none
+  # needs the lure's port sysctl.
+  n8n:
+    profiles: [agents]
+    build: agents
+    image: knight-lab-agents:local
+    pull_policy: build
+    command: [n8n]
+    networks:
+      lab:
+        aliases: [n8n.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  flowise:
+    profiles: [agents]
+    image: knight-lab-agents:local
+    pull_policy: never
+    command: [flowise]
+    networks:
+      lab:
+        aliases: [flowise.lab.test]
+    depends_on:
+      n8n:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  langflow:
+    profiles: [agents]
+    image: knight-lab-agents:local
+    pull_policy: never
+    command: [langflow]
+    networks:
+      lab:
+        aliases: [langflow.lab.test]
+    depends_on:
+      n8n:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  ollama:
+    profiles: [agents]
+    image: knight-lab-agents:local
+    pull_policy: never
+    command: [ollama]
+    networks:
+      lab:
+        aliases: [ollama.lab.test]
+    depends_on:
+      n8n:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  mcp-inspector:
+    profiles: [agents]
+    image: knight-lab-agents:local
+    pull_policy: never
+    command: [mcp-inspector]
+    networks:
+      lab:
+        aliases: [mcp-inspector.lab.test]
+    depends_on:
+      n8n:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  mcp-endpoint:
+    profiles: [agents]
+    image: knight-lab-agents:local
+    pull_policy: never
+    command: [mcp-endpoint]
+    networks:
+      lab:
+        aliases: [mcp-endpoint.lab.test]
+    depends_on:
+      n8n:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The counting service for the live crash point tests (tests/live/test_crash_points_live.py). It starts
   # only with the `crash` profile, which those tests name and remove again; `knight lab up` never starts
   # it. It listens on counter.lab.test:8080 and prints one FIRE line, with the time and the source

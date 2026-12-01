@@ -170,6 +170,10 @@ def _model(doc: dict[str, Any], config: dict[str, Any], root: Path) -> dict[str,
         out["this_plan"] = {k: rec.get(k) for k in ("status", "stopped_by", "usage", "usd")}
     if config["provider"] == "off":
         return out | {"calls": 0, "input_tokens": 0, "spend": "none: the advisor is off in this configuration"}
+    if doc.get("rules", plan.ADVISOR_RULES) != plan.ADVISOR_RULES:
+        # A later plan under this set asks no advisor (plan.make refuses the round), and the advisor's view reads
+        # web-1's rules, so no prompt is built from this plan.
+        return out | {"calls": 0, "input_tokens": 0, "spend": f"none: the advisor is refused under rule set {doc['rules']}"}
     refused = consult.policy_problem(config, doc["recorded"]["scope"])
     if refused:
         return out | {"calls": 0, "input_tokens": 0, "spend": "none: the scope refuses this provider", "refused": refused}

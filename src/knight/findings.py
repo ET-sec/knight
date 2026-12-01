@@ -90,8 +90,9 @@ candidates come from, its rules beyond the schema, how a verdict is judged
 again, its reproduce block, `reported_after`, the part knight verify judges
 the lane with (`Verifying`), and how report sections 4 and 6 print it.
 `collect`, `problems` and the report read a finding's row and nothing else
-of its lane. The table holds three rows: web, ZAP's alerts and
-their replays, ai, and mcp, mcp-scan's inventories.
+of its lane. The table holds four rows: web, ZAP's alerts and
+their replays, ai, mcp, mcp-scan's inventories, and scout, the agent
+probe's platform records.
 
 The ai row holds the ai branch of finding/2. `candidate_ai` makes a
 candidate from one garak_report_v1 record whose replies held a canary marker,
@@ -131,6 +132,25 @@ signal folds into the finding as one more source (`_mcp_fold`), and the
 fold changes nothing the verdict says. A later inventory that reports a
 dropped finding again reopens it, as a later scan reopens a web drop.
 
+The scout lane has its own branch too. `candidate_scout` makes a candidate
+from one agent_platform_v1 record whose auth_required is no: the platform id,
+the version the probe read and the auth value are its typed fields, at the
+call's origin, method GET, on the platform's first deciding path in
+parse.AGENT_PLATFORMS, and no other field of the record. A platform that asks
+for credentials is a record and no finding, and the MCP endpoint, which the
+table says always asks, never makes one. `collect` builds them from the
+vouched `platforms` field of each agent-probe fingerprint record, on the
+scheme and port that record says the call used. knight verify takes one more
+fingerprint call of the origin and appends a verdict on it (verify/scout.py),
+and the scout row judges that verdict again from the chain
+(`_scout_judged_again`), on the finding as it stood before the second probe,
+as the mcp row does. The second probe is itself a vouched fingerprint record,
+so a platform there whose fingerprint paths still ask for no credentials folds
+into the finding as one more source (`_scout_fold`). A later probe's version replaces
+the one the finding held, so after an upgrade the next second probe compares
+with the version the newest probe read, and a verified finding keeps the
+version its verdict judged.
+
 """
 
 from __future__ import annotations
@@ -147,7 +167,7 @@ from typing import TYPE_CHECKING, Any
 from knight import loot, parse, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
-from knight.verify import ai, mcp, web
+from knight.verify import ai, mcp, scout, web
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -286,7 +306,9 @@ class Verifying:
     why an entry the verdict cites is not one of this finding's calls (or None), `fresh` why the finding as listed at
     the head is not the one judged (or None), and `blocks` the reproduce and verification blocks the verdict would
     give, through the finding's own row. `target`, when set, gives the target a group's calls name, from the
-    engagement and the group's lowest finding; when None they name the group's host."""
+    engagement and the group's lowest finding; when None they name the group's host. `group`, when set, gives the
+    request key a finding is grouped by (scheme, port, method, path and host), so one call can cover findings whose
+    locations differ; when None the key is the location's own."""
 
     lane: str
     calls: int
@@ -301,6 +323,7 @@ class Verifying:
     fresh: Callable[[dict[str, Any], dict[str, Any], int | None], str | None]
     blocks: Callable[[Lane, dict[str, Any], dict[str, Any], int, str, int, list[dict[str, Any]] | None], tuple[dict[str, Any], dict[str, Any]]]
     target: Callable[[str, dict[str, Any]], str] | None = None
+    group: Callable[[dict[str, Any]], tuple[str, int, str, str, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -2509,6 +2532,482 @@ def _mcp_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     return report.mcp_replay_seqs(f, renderer)
 
 
+# --- the scout row ------------------------------------------------------------------------------------------
+# A scout finding is an agent platform of parse.AGENT_PLATFORMS that agent-probe's fingerprint named at an origin and none
+# of whose fingerprint paths answered 401 or 403. knight verify takes one more fingerprint call of the same origin and judges the finding on
+# it (verify/scout.py): the second probe is a new call the gate, guard, argument hash and run credential judge as any
+# call, and never a replay of a finding's input. The finding and its verdict hold the platform id, the version the
+# parser held to digits and dots of at most parse.AGENT_VERSION characters, and the closed auth value. The version is the
+# one field the platform wrote that either keeps.
+
+# The work a scout finding comes from, the parser whose records make it, and the fields of the reproduce block a verdict
+# of verify/scout.py fills. The second probe runs the same tool and profile that found it.
+SCOUT_SOURCE = ("agent-probe", "fingerprint")
+SCOUT_PARSER = "agent_platform_v1"
+SCOUT_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "present", "version", "auth_required", "criteria_sha256")
+# The verdict entry fields a scout verdict carries beside the ones every verdict has, in the order written.
+SCOUT_VERDICT_FIELDS = ("source_entries", "present", "version", "auth_required")
+# The title Knight writes for a scout finding, from the platform id alone. It says only what the probe saw: the
+# platform was identified (a deciding path answered 2xx with its markers) and none of its fingerprint paths answered
+# 401 or 403. It does not say the platform grants access, which a GET of these paths alone does not show (its own
+# sensitive paths may still refuse), that it asked nothing (a path that never answered asked nothing, and a 302 to a
+# login or a 407 is asking), nor that every path answered (only the deciding one must). It holds no word of the
+# record's own probe fields, so a byte the platform wrote never reaches it.
+SCOUT_TITLE = "Agent platform {platform} is reachable and none of its fingerprint paths answered 401 or 403"
+# Why a second probe gives no verdict on a finding, in fixed words: a record that does not say which origin it read, or
+# one that read another origin than the finding's.
+SCOUT_UNREAD_SECOND = "the second probe's record does not say which origin it read, so it cannot judge the finding"
+SCOUT_OTHER_ORIGIN = "the second probe read another origin than the finding's, so it cannot judge the finding"
+
+
+def scout_title(platform: str) -> str:
+    return SCOUT_TITLE.format(platform=platform)
+
+
+def scout_finding_id(engagement: str, target: str, scheme: str, port: int, platform: str) -> str:
+    """The same platform at the same origin in the same engagement gives the same id, whatever run saw it. The lane is in
+    the hash, so no scout id is another lane's."""
+    key = {"engagement": engagement, "lane": "scout", "target": target, "scheme": scheme, "port": port, "platform": platform}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def candidate_scout(engagement: str, call: dict[str, Any], record: Any, source: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any] | None:
+    """One candidate scout finding from one agent_platform_v1 record, or None when the platform asks for credentials.
+
+    `call` is the agent-probe fingerprint call whose run record's platforms hold `record`, `source` the chain entry that
+    vouches for it, and `origin` the scheme and port the run record says the call used. The location is that origin on
+    the call's target, method GET, at the platform's first deciding path in parse.AGENT_PLATFORMS. The finding holds the
+    platform id, the version the probe read and the auth value as typed fields, and the record's own auth basis (always
+    `inferred` for a kept finding, read from no 401 or 403 on the platform's own paths), and no other field of the record: no
+    status, body hash, length, challenge or marker, so `evidence_excerpt` and `attack` are null. A record whose auth
+    value is yes is a record and no finding, and so is one of a platform the table says always asks for credentials.
+    `collect` builds them through the scout row of `LANES` (`_scout_candidates`)."""
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != ("scout", *SCOUT_SOURCE):
+        raise FindingError(f"a scout finding comes from agent-probe's fingerprint in the scout lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    if (not isinstance(record, Mapping) or record.get("platform") not in scout.PLATFORMS or record.get("auth_required") not in scout.AUTH_VALUES
+            or not scout.version_text(record.get("version")) or not isinstance(record.get("basis"), Mapping)
+            or record["basis"].get("auth_required") not in scout.BASIS_VALUES):
+        raise FindingError("the agent probe's record is not a platform record of the parser's shape, so it makes no finding")
+    platform, version = str(record["platform"]), record["version"]
+    if record["auth_required"] != "no" or scout.asks_always(platform):
+        return None
+    # A kept finding reads its no from no 401 or 403 on the platform's own paths, so its auth basis is inferred, never
+    # derived: a derived no record is a contradiction (derived means a 401 or 403 with a challenge was seen on an own
+    # path, which is a yes), so it makes no finding. The schema's scout branch holds the finding's basis to inferred too.
+    if record["basis"]["auth_required"] != "inferred":
+        raise FindingError(f"a scout finding's no is read from no 401 or 403 on the platform's own paths, so its auth basis is inferred, not {record['basis']['auth_required']}")
+    scheme, port = origin.get("scheme"), origin.get("port")
+    if scheme not in ("http", "https") or type(port) is not int or not 1 <= port <= 65535:
+        raise FindingError("a scout finding needs the scheme and port its call used")
+    target = records.canonical_target(call["target"])
+    place = {"scheme": scheme, "host": target, "port": port, "path": scout.primary_path(platform)}
+    return {
+        "schema": SCHEMA_ID,
+        "lane": "scout",
+        "id": scout_finding_id(engagement, target, str(scheme), port, platform),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": scout_title(platform),
+        "target": target,
+        "location": {"url": _url(place), **place, "path_truncated": False, "method": "GET", "param": None},
+        "standards": {"type": scout.TYPE, "platform": platform, "version": version},
+        "severity": {"scale": "auth_required", "auth_required": "no"},
+        "evidence_excerpt": None,
+        "attack": None,
+        # The finding carries the record's own auth basis, which the probe infers from no 401 or 403 on the platform's
+        # own paths (parse.agent_platform_v1): inferred, never derived, since no credential challenge was confirmed.
+        "basis": record["basis"]["auth_required"],
+        "found_by": {"lane": "scout", "tool": SCOUT_SOURCE[0], "profile": SCOUT_SOURCE[1], "parser": SCOUT_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def reproduce_scout(finding: dict[str, Any], verdict: scout.Verdict, entry: dict[str, Any]) -> dict[str, Any]:
+    """The reproduce block a verdict of verify/scout.py gives a scout finding: the second probe's chain entry, run and
+    evidence from `entry`, whether it names the platform, the version it read and the auth value it gave, and the
+    criteria rows' hash. `finding` is the scout finding the verdict judged."""
+    if finding.get("lane") != "scout":
+        raise FindingError(f"a scout verdict fills no reproduce block of a {finding.get('lane')} finding")
+    if verdict.result not in ("reproduced", "not_reproduced"):
+        raise FindingError(f"an {verdict.result} verdict fills no reproduce block")
+    return {"lane": "scout", "tool": SCOUT_SOURCE[0], "profile": SCOUT_SOURCE[1], "run_id": entry["run_id"], "chain_seq": entry["chain_seq"],
+            "evidence_sha256": entry["evidence_sha256"], "present": verdict.present, "version": verdict.version,
+            "auth_required": verdict.auth_required, "criteria_sha256": verdict.criteria_sha256}
+
+
+def _scout_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                      platforms: Any) -> list[dict[str, Any]]:
+    """The scout lane's candidates from one vouched fingerprint record's platforms, one per platform none of whose
+    fingerprint paths answered 401 or 403, in the record's order; each names the record's chain entry as its one source. The origin is the
+    scheme and port the record says the call used (`_origin`), on the call's target."""
+    name = data["record"]
+    call = body["call"]
+    if not isinstance(platforms, list):
+        raise FindingError(f"record {name} holds platforms that are not a list of platform records")
+    if not platforms:
+        return []
+    scheme, port = _origin(body, name)
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": call.get("resolved_address"),
+    }
+    found = (candidate_scout(engagement, call, record, source, {"scheme": scheme, "port": port}) for record in platforms)
+    return [f for f in found if f is not None]
+
+
+def _scout_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
+    """The scout row's fold: a later probe of the same platform at the same origin adds its source, and the version it
+    read, None among them, replaces the one held. So after an upgrade one new first probe gives the finding the version
+    the next second probe compares with. A verified finding keeps the version its verdict judged (_scout_judged_again)."""
+    if later["sources"][0] not in held["sources"]:
+        held["standards"]["version"] = later["standards"]["version"]
+    _add_source(held, later)
+
+
+def _scout_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a knight.finding/2 scout finding keeps that the schema cannot state, read from the document alone.
+
+    The finding was found by agent-probe's fingerprint and read by agent_platform_v1 (problems holds its lane to
+    found_by's), at a location whose url its own fields give, at its platform's first deciding path, and of no platform
+    the table says always asks for credentials. A reproduce block is empty only for a candidate and for a finding the
+    tester rejected. A full one is the second probe's, run by the tool and profile that found the finding: reproduced
+    needs the platform present with auth_required no, and the same version when both calls read one; not_reproduced
+    needs it gone, or present with auth_required yes; and a platform the second probe does not name has no version and
+    no auth value. The verdict, or the tester's rejection, comes after the second probe's entry, a verdict carries its
+    evidence, and the entry comes after each source the finding had at the verdict but the second probe's own."""
+    out: list[str] = []
+    rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    # Compared by equality, as a hostile document may hold a list where a name belongs.
+    if (by.get("tool"), by.get("profile")) not in [SCOUT_SOURCE] or by.get("parser") != SCOUT_PARSER:
+        out.append(f"finding.found_by: {by.get('tool')}/{by.get('profile')} read by {by.get('parser')} is not work a scout finding comes from")
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(f"finding.location.url: {loc.get('url')!r} is not the url its own fields give, {_url(loc)!r}")
+    standards = f.get("standards")
+    standards = standards if isinstance(standards, dict) else {}
+    platform = standards.get("platform")
+    if isinstance(platform, str) and platform in scout.PLATFORMS:
+        if scout.asks_always(platform):
+            out.append(f"finding.standards.platform: {platform} always asks for credentials, so it makes no finding")
+        elif loc.get("path") != scout.primary_path(platform):
+            out.append(f"finding.location.path: {loc.get('path')!r} is not {platform}'s first deciding path, {scout.primary_path(platform)!r}")
+    if not isinstance(rep, dict):
+        return out
+    result = ver.get("result") if isinstance(ver, dict) else None
+    if not rep:
+        if f.get("status") != "candidate" and result != "rejected":
+            out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no second probe")
+        return out
+    missing = [k for k in SCOUT_REPRODUCE_FIELDS if k not in rep]
+    if missing or type(rep["chain_seq"]) is not int or type(rep["present"]) is not bool:
+        # The schema names each missing or mistyped field.
+        return out
+    for key, want in zip(("tool", "profile"), SCOUT_SOURCE, strict=True):
+        if rep[key] != want:
+            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the second probe's {want!r}")
+    present, auth, then = rep["present"], rep["auth_required"], rep["version"]
+    if not present and (then is not None or auth is not None):
+        out.append("finding.reproduce: a platform the second probe does not name has no version and no auth value")
+    if present and auth not in scout.AUTH_VALUES:
+        out.append("finding.reproduce.auth_required: a platform the second probe names has an auth value, yes or no")
+    if result == "reproduced" and not (present and auth == "no"):
+        out.append("finding.verification.result: reproduced needs the platform present with auth_required no")
+    first = standards.get("version")
+    if result == "reproduced" and isinstance(first, str) and isinstance(then, str) and first != then:
+        out.append(f"finding.reproduce.version: {then!r} is not the finding's version, {first!r}, and reproduced needs the same version when both calls read one")
+    if result == "not_reproduced" and present and auth == "no":
+        out.append("finding.verification.result: not_reproduced needs the platform gone, or present with auth_required yes")
+    verdict = result in ("reproduced", "not_reproduced")
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= rep["chain_seq"]):
+        out.append(f"finding.verification.chain_seq: {seq} is not after the second probe's entry, {rep['chain_seq']}")
+    if verdict and isinstance(ver, dict) and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the second probe's {rep['evidence_sha256']}")
+    sources = f.get("sources")
+    if verdict and type(seq) is int:
+        # The second probe, folded in as a source of its own (its chain entry, run and evidence), is no earlier one.
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq
+                   and (s["chain_seq"], s.get("run_id"), s.get("evidence_sha256")) != (rep["chain_seq"], rep["run_id"], rep["evidence_sha256"])] \
+            if isinstance(sources, list) else []
+        if earlier and rep["chain_seq"] <= max(earlier):
+            out.append(f"finding.reproduce.chain_seq: {rep['chain_seq']} is not after {max(earlier)}, the last source the finding had at its verdict")
+    return out
+
+
+def _scout_inconclusive(f: dict[str, Any], why: str) -> scout.Verdict:
+    return scout.Verdict("inconclusive", None, None, None, scout.table().sha256, why)
+
+
+def _scout_second_look(f: dict[str, Any], body: dict[str, Any]) -> scout.Verdict:
+    """The verdict a second fingerprint record gives on `f`, the finding as it stood before the record: verify/scout.py's
+    judge on its platforms, or inconclusive in fixed words when the record does not say which origin it read, or that
+    origin is not the finding's."""
+    call = body.get("call")
+    if not isinstance(call, dict):
+        return _scout_inconclusive(f, SCOUT_UNREAD_SECOND)
+    try:
+        scheme, port = _origin(body, "")
+    except (FindingError, AttributeError, TypeError):
+        return _scout_inconclusive(f, SCOUT_UNREAD_SECOND)
+    try:
+        target = records.canonical_target(str(call.get("target")))
+    except records.RecordError:
+        return _scout_inconclusive(f, SCOUT_OTHER_ORIGIN)
+    standards = f.get("standards") or {}
+    if (target != f.get("target")
+            or scout_finding_id(str(f.get("engagement")), target, scheme, port, str(standards.get("platform"))) != f.get("id")):
+        return _scout_inconclusive(f, SCOUT_OTHER_ORIGIN)
+    return scout.judge(f, body.get("platforms"))
+
+
+def _scout_which(ordinal: int, of: int) -> str:
+    return "the second probe call"
+
+
+def _scout_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+    """The second fingerprint call of the finding's origin: its scheme and port, as any fingerprint call names them. The
+    call's target is the one the finding's newest source call wrote (_mcp_target)."""
+    return {"scheme": key[0], "port": key[1]}
+
+
+def _scout_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
+    """The request key knight verify groups a scout finding by: its origin, with method GET and the path /. One second
+    probe reads the whole fixed list at an origin, and one record names every platform there, so the findings of one
+    origin share that probe whatever their first deciding paths. Two probes of one origin in one run would each be a
+    source of the other's findings, and the reader would hold both verdicts stale."""
+    loc = f["location"]
+    return (loc["scheme"], loc["port"], "GET", "/", loc["host"])
+
+
+def _scout_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> scout.Verdict:
+    return _scout_second_look(f, bodies[-1])
+
+
+def _scout_table_sha256() -> str:
+    return scout.table().sha256
+
+
+def _scout_entry(f: dict[str, Any], verdict: scout.Verdict) -> dict[str, Any]:
+    """A scout verdict's own fields: the finding's source entries when it was judged, so a reader rebuilds the finding as
+    it stood before the second probe, and what the second probe showed."""
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]], "present": verdict.present, "version": verdict.version,
+            "auth_required": verdict.auth_required}
+
+
+def _scout_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("scout", *SCOUT_SOURCE) or not _mcp_same_target(f, data.get("target")):
+        return f"entry {n} is not an agent-probe fingerprint call on finding {f['id']}'s target, so no verdict is written"
+    return None
+
+
+def _scout_fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+    """The finding knight verify judged is the one before the second probe: a probe that reported it between the listing
+    knight verify planned from and the second call leaves the verdict judging an older finding."""
+    had = {s["chain_seq"] for s in f["sources"]}
+    newer = sorted(s["chain_seq"] for s in listed["sources"] if s["chain_seq"] not in had and (ref is None or s["chain_seq"] < ref))
+    if newer:
+        return (f"finding {f['id']} was reported again by audit entry {newer[0]}, before its second probe, so no verdict is written "
+                "on that probe; it stays a candidate for the next knight verify")
+    return None
+
+
+def _scout_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                         held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    verdict = scout.Verdict(data["result"], data["present"], data["version"], data["auth_required"], data["table_sha256"], data["reason"])
+    return row.blocks(f, verdict, data["run_id"], ref, data["evidence_sha256"], time, seq)
+
+
+def _scout_replayable(f: dict[str, Any]) -> str | None:
+    """knight verify takes a second probe of every scout candidate agent-probe's fingerprint found."""
+    by = f.get("found_by") or {}
+    if (by.get("tool"), by.get("profile")) != SCOUT_SOURCE:
+        return f"finding {f['id']} was not found by agent-probe's fingerprint, so no second probe can judge it"
+    return None
+
+
+def _scout_blocks(f: dict[str, Any], verdict: scout.Verdict, run_id: Any, ref: int, evidence: Any, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq` on the second probe at entry `ref` fills in `f`,
+    the finding as it stood before that probe (reproduce_scout)."""
+    reproduce = reproduce_scout(f, verdict, {"run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence})
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _scout_same_origin(f: dict[str, Any], data: dict[str, Any], read: Callable[[dict[str, Any]], dict[str, Any]]) -> bool:
+    """Whether the run record chain entry `data` names is a probe of finding `f`'s origin: the scheme and port its record
+    says the call used are the finding's. A record that cannot be read, or that names no origin it can be judged by,
+    counts as one, so a later probe is never missed."""
+    try:
+        scheme, port = _origin(read(data), str(data.get("record")))
+        loc = f.get("location") or {}
+        return (scheme, port) == (loc.get("scheme"), loc.get("port"))
+    except (records.RecordError, FindingError, KeyError, TypeError, ValueError, AttributeError):
+        return True
+
+
+def _scout_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
+                          read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
+    """The first finished agent-probe fingerprint call after entry `ref` that may be a probe of the finding's origin, or
+    None. Such a call may report the finding again, and a verdict on a probe it is newer than then moves nothing when it
+    is read. The chain entry names no port, so `read` opens the call's run record, and the call counts only when its
+    origin is the finding's (_scout_same_origin). With no reader, any fingerprint call on the target counts."""
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
+            continue
+        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) == ("scout", *SCOUT_SOURCE) and _mcp_same_target(f, d.get("target")):
+            if read is None or _scout_same_origin(f, d, read):
+                return seq
+    return None
+
+
+def _scout_before(reader: records.Reader, f: dict[str, Any], where: str, seqs: list[int],
+                  replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    """`f` as the probes at `seqs` alone build it: the finding before its second probe, by the scout row's own build and
+    fold. FindingError when one of them is not a vouched probe that reported it."""
+    before: dict[str, Any] | None = None
+    for n in seqs:
+        held = replays.get(n)
+        built = [g for g in _scout_candidates(str(f.get("engagement")), reader, {"seq": n}, held[0], held[1], held[1].get("platforms"))
+                 if g["id"] == f["id"]] if held is not None and held[1].get("platforms") is not None else []
+        if not built:
+            raise FindingError(f"{where} names source entry {n}, which is not a probe that reported the finding")
+        if before is None:
+            before = built[0]
+        else:
+            _scout_fold(before, built[0])
+    if before is None:
+        raise FindingError(f"{where} names no source entry")
+    return before
+
+
+def _scout_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+                        by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks a scout verdict entry gives once it holds; FindingError says why it does not.
+
+    The verdict names one second probe call in `replay_entry` and in `replay_entries`, and the finding's source entries
+    when it was judged. An inconclusive verdict whose call never reached the chain names none, and one on a call that did
+    not finish has no record to judge again: both move nothing. Otherwise the finding as its source entries build it is
+    judged again on the second probe's vouched record (verify/scout.py), and every field the verdict states must be what
+    that gives, the table hash among them. A verdict on a probe older than a source the finding had at the verdict, other
+    than the second probe itself, moves nothing, as does one whose source entries miss a source the finding had before
+    the second probe. A reproduced verdict that moves a candidate sets the finding's version back to the one the verdict
+    judged, since a probe after the verdict folded its own in."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    inconclusive = kind == "finding_replay_inconclusive"
+    if ref is None and inconclusive and refs == []:
+        # The second call was refused or halted before it had a chain entry; nothing to judge, and the verdict moves nothing.
+        return None
+    if type(ref) is not int or not 0 <= ref < seq or refs != [ref]:
+        raise FindingError(f"{where} names replay entries {refs!r}, which is not the one second probe entry its replay_entry names")
+    if ref not in replays:
+        call = by_seq.get(ref) or {}
+        cdata = call.get("data") if isinstance(call.get("data"), dict) else {}
+        if (inconclusive and call.get("kind") == "call" and (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) == ("scout", *SCOUT_SOURCE)
+                and cdata.get("status") != "done"):
+            # A second probe that was refused or failed leaves no record, so its verdict can only be inconclusive.
+            return None
+        raise FindingError(f"{where} cites entry {ref}, which is not a done agent-probe fingerprint call the audit chain vouches for")
+    cdata, body = replays[ref]
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != cdata.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its second probe entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int and 0 <= n < ref for n in named) and all(a < b for a, b in zip(named, named[1:], strict=False))):
+        raise FindingError(f"{where} names source entries {named!r}, which are not entries before its second probe in ascending chain order")
+    before = _scout_before(reader, f, where, named, replays)
+    had = sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < ref)
+    if had != named or any(ref < s["chain_seq"] < seq for s in f["sources"]):
+        # A probe the verdict did not judge reported the finding before the verdict: stale, not forged.
+        return None
+    got = _scout_second_look(before, body)
+    stated = [data.get(k) for k in ("result", "reason", *SCOUT_VERDICT_FIELDS[1:], "table_sha256")]
+    if [got.result, got.reason, got.present, got.version, got.auth_required, got.criteria_sha256] != stated:
+        raise FindingError(f"{where} does not hold when its second probe is judged again: by {scout.TABLE_PATH} ({scout.table().sha256[:12]}) "
+                           f"the probe gives {got.result}")
+    if got.result == "inconclusive":
+        return None
+    if got.result == "reproduced" and f["status"] == "candidate":
+        # This verdict moves the candidate to verified (TRANSITIONS), and the finding keeps the version the verdict
+        # judged, so a probe after the verdict that reads another version leaves the verified finding as it was.
+        f["standards"]["version"] = before["standards"]["version"]
+    own = lane_row(f.get("lane"), f"finding {f['id']}")
+    return own.blocks(before, got, cdata["run_id"], ref, reader.evidence_digest(body, cdata["record"]), entry["time"], seq)
+
+
+def _scout_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one scout finding: its id, status and title, the origin's url, the
+    platform, the version the probe read and the auth value, and the verdict or rejection that moved it. No byte a
+    platform wrote is in a finding but that version, held to digits and dots, and nothing else it wrote is printed."""
+    t = terminal
+    loc, std, sev = f["location"], f["standards"], f["severity"]
+    seen = len(f["sources"])
+    version = std.get("version")
+    lines = [f"{f['id']}  {f['status']:<9} {'scout':<28} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  platform {t(str(std.get('platform')))}  version {t(str(version)) if version is not None else 'not read'}"
+             f"  auth_required {t(str(sev.get('auth_required')))}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None:
+        said = f"{'':<28}{t(str(ver['result']))} by {t(str(ver['by']['name']))} in entry {ver['chain_seq']}"
+        if "chain_seq" in rep:
+            said += f", second probe entry {rep['chain_seq']}" + "".join(f"; {w}" for w in scout_dropped_words(rep))
+        lines.append(said)
+    return lines
+
+
+def scout_dropped_words(rep: dict[str, Any]) -> list[str]:
+    """Which of the two a drop rests on, in verify/scout.py's fixed words: the platform gone, or present and asking for
+    credentials. Read from the reproduce block's fields alone, never from a verdict's reason."""
+    if not rep or "present" not in rep:
+        return []
+    if rep.get("present") is False:
+        return [scout.GONE]
+    return [scout.ASKS] if rep.get("present") is True and rep.get("auth_required") == "yes" else []
+
+
+def _scout_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Report section 4's lines for one verified scout finding (report.scout_section4)."""
+    from knight import report
+
+    return report.scout_section4(chain, f, life, renderer)
+
+
+def _scout_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Report section 6's lines for the scout findings that are not in section 4 (report.scout_section6)."""
+    from knight import report
+
+    return report.scout_section6(chain, rows, life, renderer)
+
+
+def _scout_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Report section 10's line for one scout candidate (report.scout_section10)."""
+    from knight import report
+
+    return report.scout_section10(chain, f, renderer)
+
+
+def _scout_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
+    """The chain entry of the second probe a scout finding's reproduce block rests on (report.mcp_replay_seqs reads it the
+    same way)."""
+    from knight import report
+
+    return report.mcp_replay_seqs(f, renderer)
+
+
 # The lane table: one row for each lane schemas/finding.schema.json allows a finding's `lane` to name. Code that lists,
 # checks, judges or prints a finding reads its lane's row; a new lane adds a row here and its value to that enum. No two
 # rows share a replay call, and each row's replay call names its own lane, so `_read` files a replay under one row.
@@ -2577,6 +3076,30 @@ LANES: dict[str, Lane] = {
         verify=Verifying(lane="mcp", calls=mcp.INVENTORIES, which=_mcp_which, gave="inventory", inputs=_mcp_inputs, judge=_mcp_judge,
                          inconclusive=_mcp_inconclusive, table_sha256=_mcp_table_sha256, entry=_mcp_entry, cited=_mcp_cited,
                          fresh=_mcp_fresh, blocks=_mcp_verify_blocks, target=_mcp_target),
+    ),
+    "scout": Lane(
+        name="scout",
+        field="platforms",
+        parsers={SCOUT_SOURCE[0]: SCOUT_PARSER},
+        build=_scout_candidates,
+        fold=_scout_fold,
+        problems=_scout_problems,
+        # The second probe is a call of the tool and profile that found the finding, in the scout lane.
+        replay_call=("scout", *SCOUT_SOURCE),
+        judged_again=_scout_judged_again,
+        blocks=_scout_blocks,
+        reported_after=_scout_reported_after,
+        replayable=_scout_replayable,
+        listing=_scout_listing,
+        section4_intro="Only agent platform findings a second probe of the same origin reproduced appear here.",
+        section4=_scout_section4,
+        section6=_scout_section6,
+        section10=_scout_section10,
+        replay_seqs=_scout_replay_seqs,
+        # One second probe of the origin; its target is the one the finding's newest source call wrote, as for mcp.
+        verify=Verifying(lane="scout", calls=scout.PROBES, which=_scout_which, gave="platform record", inputs=_scout_inputs, judge=_scout_judge,
+                         inconclusive=_scout_inconclusive, table_sha256=_scout_table_sha256, entry=_scout_entry, cited=_scout_cited,
+                         fresh=_scout_fresh, blocks=_scout_verify_blocks, target=_mcp_target, group=_scout_group),
     ),
 }
 

@@ -891,6 +891,42 @@ def test_mcp_fuzz_closed_words_are_plain_constants_and_record_words_and_its_vers
         assert version.lower() not in words, version
 
 
+AGENT_WORD_SETS = ("AGENT_CONTENT_TYPES", "AGENT_CHALLENGES")
+
+
+def test_agent_probe_closed_words_are_plain_constants_and_record_words_and_a_version_is_not():
+    # The scout parser's closed words are record words as mcp-fuzz's are, each a plain tuple Knight wrote in parse.py; a
+    # version the record keeps, which a platform writes about itself, is not one, address-shaped or not. The platform
+    # ids are record words only where a scout finding names one, so an nmap banner alone reveals no platform.
+    report = importlib.import_module("knight.report")
+    tree = ast.parse(Path(parse.__file__).read_text())
+    assigned = {t.id: node.value for node in tree.body if isinstance(node, ast.Assign) for t in node.targets if isinstance(t, ast.Name)}
+    words = report._record_words([], [])
+    for name in AGENT_WORD_SETS:
+        node = assigned[name]
+        assert isinstance(node, ast.Tuple), name
+        assert node.elts and all(isinstance(e, ast.Constant) and type(e.value) is str for e in node.elts), name
+        members = getattr(parse, name)
+        assert type(members) is tuple and members == tuple(e.value for e in node.elts), name
+        for w in members:
+            assert w and not set("{}%") & set(w), (name, w)
+            assert w.lower() in words, (name, w)
+    for version in ("3.1.4", "10.9.8.7", "10.11.12.13"):
+        assert version.lower() not in words, version
+    # A platform id is a record word only for a scout finding that names that very id: a flowise
+    # finding on one host must not make "ollama" one of Knight's own words in another host's nmap banner.
+    assert not any(p.id.lower() in words for p in parse.AGENT_PLATFORMS)
+    named, other = parse.AGENT_PLATFORMS[0].id, parse.AGENT_PLATFORMS[1].id
+    assert named != other
+    scout_words = report._record_words([], [{"lane": "scout", "standards": {"platform": named}}])
+    assert named.lower() in scout_words, named
+    assert other.lower() not in scout_words, other
+    # Only a scout finding names a platform: a finding of another lane whose standards carries a platform-shaped value
+    # does not make that id a record word (the scoping is gated on the scout lane, not on the standards shape alone).
+    nonscout_words = report._record_words([], [{"lane": "web", "standards": {"platform": named}}])
+    assert named.lower() not in nonscout_words, named
+
+
 # The canary's mcp-call record put mcp-call's modes, outcomes, tool and auth words in
 # the full model's hidden list as values a target wrote, so the sanitized tier held a word the list keeps ("call",
 # "none"). report._record_words now holds them as it holds mcp-fuzz's: each set a tuple of plain words Knight wrote in
@@ -915,8 +951,11 @@ def test_mcp_call_closed_words_are_plain_constants_and_record_words():
         for w in members:
             assert w and not set("{}%") & set(w), (name, w)
             # The record does not keep auth, so its words are no record's and are not record words.
+            # "none" is also the agent probe's challenge word, which the scout parser keeps, so it is a record word by
+            # that parser (`AGENT_CHALLENGES` in `_record_words`), not by mcp-call.
             if name == "MCP_CALL_AUTHS":
-                assert "auth" in parse.MCP_CALL_UNKEPT and w.lower() not in words, (name, w)
+                assert "auth" in parse.MCP_CALL_UNKEPT
+                assert (w.lower() in words) == (w in parse.AGENT_CHALLENGES), (name, w)
             else:
                 assert w.lower() in words, (name, w)
     for w in parse.MCP_CALL_TOOLS:
@@ -2012,7 +2051,7 @@ def test_a_proof_reason_quoting_txt_answers_and_resolvers_is_withheld_in_the_san
     full, raw, problems = tiers_linted(signed)
     for word in ("zztxtvalueone", "zzownertoken", "zzresolverone", "zzresolvertwo"):
         assert word in full and word not in raw.lower(), word
-    assert report.REASON_WITHHELD in raw
+    assert report.REASON_WITHHELD in text_of(raw.encode("utf-8"))
     assert problems == {"full": [], "sanitized": []}
 
 
@@ -2024,7 +2063,7 @@ def test_a_proof_reason_that_is_another_librarys_message_is_withheld_in_the_sani
     proof(SCAN["target"], verified=False, method="dns", reason="ValueError: zzlibraryword at zzsomewhere.example.org")
     full, raw, problems = tiers_linted(signed)
     assert "zzlibraryword" in full and "zzlibraryword" not in raw and "zzsomewhere" not in raw
-    assert report.REASON_WITHHELD in raw and problems["sanitized"] == []
+    assert report.REASON_WITHHELD in text_of(raw.encode("utf-8")) and problems["sanitized"] == []
 
 
 @needs_opa
@@ -2094,7 +2133,8 @@ def test_a_proof_reason_even_of_knights_own_words_is_withheld_in_the_sanitized_t
     full, raw, problems = tiers_linted(signed)
     assert reason in full
     assert "is an address with no DNS record to check" not in raw
-    assert f"by `attested`\\: not proven\\, `{report.REASON_WITHHELD}`" in raw, [line for line in raw.splitlines() if "not proven" in line]
+    # REASON_WITHHELD now prints as plain text, not a code span, so read it through the reader's text.
+    assert f"by attested: not proven, {report.REASON_WITHHELD}" in text_of(raw.encode("utf-8")), [line for line in raw.splitlines() if "not proven" in line]
     # The fixed sentence is plain, names no value, and is true for every entry it stands for, a revocation with no
     # ownership check among them (a re-signed scope, Knight's own pinned data changed, a stale proof).
     assert report.REASON_WITHHELD == "The reason is left out of this report. The full report has it."
@@ -2119,7 +2159,7 @@ def test_registry_words_in_a_reason_with_no_outside_field_are_withheld_in_the_sa
     full, raw, problems = tiers_linted(signed)
     for name in names:
         assert name in full and name.lower() not in raw.lower(), name
-    assert report.REASON_WITHHELD in raw
+    assert report.REASON_WITHHELD in text_of(raw.encode("utf-8"))
     assert problems == {"full": [], "sanitized": []}
 
 
@@ -3404,10 +3444,15 @@ def test_with_no_finding_left_for_section_6_the_criteria_table_is_still_read(hom
 # tool's name, the description hashes, the parser's signal words and verify/mcp.py's closed change words, never a word the
 # server wrote. Each test below failed before its fix: the table had no mcp row, so collect listed no mcp finding.
 
-def mcp_scan_through_the_run_loop(verified, monkeypatch, run_id="m1", tools=None, output=None, status="done"):
+def mcp_scan_through_the_run_loop(verified, monkeypatch, run_id="m1", tools=None, output=None, status="done", legacy=False):
     """An mcp-scan inspect of ledgerline run by run.execute against the fake backend, on the signed scope with
     ledgerline's entry added: its output `output` when given, else inspect's output of `tools`, the real server's fresh
-    tools/list by default. The run's result, whose status must be `status`."""
+    tools/list by default. The run's result, whose status must be `status`.
+
+    With `legacy`, the record is written directly instead, as the run loop stored an inventory before it held the
+    server's host, port and server count to the call (row 24): an output keyed to another address or holding more than
+    one server would now fail the call at the source, so a chain that carries such a record is one written before that
+    check, which findings and report still read gracefully (not judged)."""
     import fakebackend
     from test_parse import as_server, inspect
     from test_run import INSPECT, MCP_SERVER
@@ -3418,6 +3463,13 @@ def mcp_scan_through_the_run_loop(verified, monkeypatch, run_id="m1", tools=None
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     if output is None:
         output = at_ledgerline(inspect(as_server(mcp_lab.fresh_tools() if tools is None else tools)))
+    if legacy:
+        sealed.key(ENGAGEMENT)
+        inventory = [{"target": "juice-shop.lab.test", **r} for r in parse.agent_scan_inspect_v1(output)]
+        call = {**INSPECT, "run_id": run_id, "mcp_server": "ledgerline", "egress_port": 8080, "resolved_address": "172.18.0.2"}
+        result = run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, output), inventory=inventory)
+        result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 8080, "path": "/mcp", "server": "ledgerline"}})
+        return result
     fake.answers["mcp-scan.inspect"] = lambda r: output
     result = run.execute(dict(INSPECT, run_id=run_id), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
     assert result.status == status, (result.reasons, result.detail)
@@ -3826,6 +3878,9 @@ def test_only_a_refused_inventory_is_said_not_judged(verified, home, monkeypatch
     # is one of structure, its words never matched in part.
     assert report._inventory_cap(dict(entry, reason_code=run.UNROUTED_FIELD), {}) == "unrouted"
     assert report._inventory_cap(dict(entry, reason_code=run.FOREIGN_ADDRESSES), {}) == "origin"
+    # Row 25 item 4: the inventory arm's own codes, the origin check and the server count check.
+    assert report._inventory_cap(dict(entry, reason_code=run.INVENTORY_FOREIGN_ORIGIN), {}) == "origin"
+    assert report._inventory_cap(dict(entry, reason_code=run.INVENTORY_SERVER_COUNT), {}) == "server_count"
     assert report._inventory_cap(entry, {"detail": ["parser refused the output: " + parse.INSPECT_TOO_DEEP + " and more"]}) == "structure"
     assert report._inventory_cap(entry, {"detail": ["parser refused the output: " + parse.INSPECT_TOO_DEEP]}) == "nesting"
     assert report._inventory_cap(entry, {"detail": "not a list"}) == "structure"
@@ -3873,7 +3928,7 @@ def test_section_7_says_an_inspect_record_that_gives_no_finding_was_not_judged_a
         run.write_record(run.Result("done", dict(first.call, run_id="m2"), evidence_sha256=first.evidence_sha256, inventory=first.inventory), {})
         cap = "origin"
     else:
-        mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=two_server_output())
+        mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=two_server_output(), legacy=True)
         cap = "server_count"
     assert findings.collect(ENGAGEMENT) == [f]
     model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
@@ -3915,7 +3970,7 @@ def test_an_inspect_output_keyed_to_another_address_gives_no_finding_and_section
     import test_verify_mcp as mcp_lab
 
     report = importlib.import_module("knight.report")
-    elsewhere = mcp_scan_through_the_run_loop(verified, monkeypatch, output=keyed(inspect(as_server(mcp_lab.fresh_tools())), host, port, path))
+    elsewhere = mcp_scan_through_the_run_loop(verified, monkeypatch, output=keyed(inspect(as_server(mcp_lab.fresh_tools())), host, port, path), legacy=True)
     assert findings.collect(ENGAGEMENT) == []
     assert findings.mcp_unread(sealed.body(elsewhere.record)) == "origin"
     model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
@@ -4080,7 +4135,7 @@ def test_knight_findings_prints_a_fixed_line_for_each_unread_inspect_record_and_
     import test_verify_mcp as mcp_lab
 
     words = server_words()
-    mcp_scan_through_the_run_loop(verified, monkeypatch, output=keyed(inspect(as_server(mcp_lab.fresh_tools())), "198.51.100.7", 8080, "/mcp"))
+    mcp_scan_through_the_run_loop(verified, monkeypatch, output=keyed(inspect(as_server(mcp_lab.fresh_tools())), "198.51.100.7", 8080, "/mcp"), legacy=True)
     error = {"category": "server_startup", "message": words[3], "exception": words[0], "server_output": words[4]}
     mcp_scan_through_the_run_loop(verified, monkeypatch, "m2", output=at_ledgerline(inspect(as_server(signature=None, error=error))))
     calls = {e["data"]["run_id"]: e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") in ("m1", "m2")}
@@ -4705,6 +4760,237 @@ def test_a_public_descriptions_sha256_and_an_inventorys_evidence_sha256_never_re
     assert all(tool_handle(h) in index for h in evidence)
 
 
+def test_a_report_holding_a_scout_finding_lints_clean_in_both_tiers_and_signs(home, keys, signed):
+    """Row 24 item 5: a report that holds a scout finding renders clean through both tiers and the signed path, so the
+    new scout title (is reachable and none of its fingerprint paths answered 401 or 403) and the finding's inferred basis
+    carry no text lint refuses and the signed report accepts them. A verified finding (flowise) and a candidate
+    (langflow)."""
+    import test_findings
+
+    report = importlib.import_module("knight.report")
+    sealed.key(ENGAGEMENT)
+    test_findings.probe("flowise")
+    (flowise,) = findings.collect(ENGAGEMENT)
+    second = test_findings.probe("flowise", "v1")
+    test_findings.scout_verdict("finding_replayed", flowise, second)
+    test_findings.probe("langflow", "s3")
+    found = findings.collect(ENGAGEMENT)
+    assert {g["standards"]["platform"] for g in found} == {"flowise", "langflow"}
+    assert {g["status"] for g in found} == {"verified", "candidate"}
+    # The finding carries the record's own auth basis: inferred, never the old hardcoded derived (row 24 item 1).
+    assert {g["basis"] for g in found} == {"inferred"}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        kept[tier], _entry = report.write(m, tier, raw)
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    # The new scout title and the finding's inferred basis read in the full tier (a scout title is Knight's own words).
+    full_bytes = kept["full"].read_bytes()
+    assert "is reachable and none of its fingerprint paths answered 401 or 403" in text_of(full_bytes)
+    assert "Basis: inferred" in text_of(section(full_bytes, 4).encode())
+    # The signed path accepts the report holding the scout findings.
+    report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+
+
+def test_a_verified_scout_finding_says_the_version_is_the_one_byte_the_platform_wrote_that_knight_keeps(home, signed):
+    # Section 4's Affected line prints the version the probe read from a field the
+    # platform wrote about itself, and the same line said Knight keeps no byte the platform wrote. It now names the
+    # version as the one thing kept, held to digits and dots of at most parse.AGENT_VERSION characters.
+    import test_findings
+
+    test_findings.probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    second = test_findings.probe("flowise", "v1")
+    test_findings.scout_verdict("finding_replayed", f, second)
+    (g,) = findings.collect(ENGAGEMENT)
+    assert (g["status"], g["standards"]["version"]) == ("verified", "3.1.4")
+    four = text_of(section(rendered(signed), 4).encode())
+    assert "version 3.1.4" in four
+    assert ("Knight keeps no byte the platform wrote but the version, held to digits and dots of at most "
+            f"{parse.AGENT_VERSION} characters.") in four
+    assert "Knight keeps no byte the platform wrote." not in four
+
+
+# Address-shaped versions that read outside the private and documentation ranges are built from their parts at run time,
+# so no such dotted-quad literal is written in this file and the gitleaks public-ipv4 rule has nothing to flag:
+# the leading-zero and many-part shapes that pack into or read as a public address.
+def _dotted(*parts: str) -> str:
+    return ".".join(parts)
+
+
+PUBLIC_VERSION = _dotted(*(str(n) for n in (203, 0, 113, 9)))
+# The parser admits any digits and dots up to 32 characters, so beside a dotted quad these all pass it
+# yet read as or pack into an address and must be withheld: a leading zero in a quad, more than four parts, and a single
+# large number that is a packed address.
+WITHHELD_VERSIONS = [
+    "10.9.8.7", PUBLIC_VERSION,
+    _dotted("010", "9", "8", "7"), _dotted("10", "09", "8", "7"), _dotted("012", "011", "010", "07"),
+    _dotted("10", "9", "8", "7", "1"), _dotted("1", "10", "9", "8", "7"), _dotted("10", "9", "8", "7", "3000"),
+    "3232235777", "167772167", "4294967295",
+]
+# Versions the sanitized tier still prints: a short one to three part number, each part no leading zero and at most four
+# digits. 2024.1.15 is a date-like version; none of these is a four-octet address.
+SHOWN_VERSIONS = ["3.1.4", "0.9", "7", "2024.1.15"]
+
+
+@pytest.mark.parametrize("version,shown", [(v, False) for v in WITHHELD_VERSIONS] + [(v, True) for v in SHOWN_VERSIONS])
+def test_the_sanitized_tier_shows_a_scout_version_only_when_it_is_a_short_version_number(home, signed, version, shown):
+    # report._version_shown is an allow rule, so the sanitized
+    # tier prints a version only when it is a short one to three part number and withholds every other digits-and-dots
+    # version the parser admits, since those read as or pack into an address and a kept name's span is not searched for
+    # one (lint rule 7, _kept). The full tier keeps every version; both tiers lint clean (checked below).
+    import test_findings
+    report = importlib.import_module("knight.report")
+    test_findings.probe("flowise", version=version)
+    (f,) = findings.collect(ENGAGEMENT)
+    second = test_findings.probe("flowise", "v1", version=version)
+    test_findings.scout_verdict("finding_replayed", f, second)
+    (g,) = findings.collect(ENGAGEMENT)
+    assert (g["status"], g["standards"]["version"]) == ("verified", version)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    raw_full = report.render(model, "full")
+    full = text_of(raw_full)
+    raw_san = report.render(clean, "sanitized")
+    san = text_of(raw_san)
+    # A version prints only in section 4's two version slots, "version <v>, auth_required ...", on the Affected line and
+    # the Probed again line. Counting the slot, not a bare `version in san`, proves where it prints: a bare check for "7"
+    # would pass on chain numbers and times even if the version were dropped. The full tier keeps the real version in
+    # both slots; the sanitized tier keeps a shown one in both and a withheld one in neither, the fixed words in its place.
+    assert full.count(f"version {version}, auth_required") == 2, "the full tier keeps the version on both section 4 lines"
+    if shown:
+        assert san.count(f"version {version}, auth_required") == 2, "the sanitized tier prints a short version on both lines"
+        assert report.VERSION_WITHHELD not in san, "a shown version is not withheld"
+    else:
+        assert san.count(f"version {version}, auth_required") == 0, "the sanitized tier prints no address-shaped version"
+        assert san.count(f"version {report.VERSION_WITHHELD}, auth_required") == 2, "the sanitized tier withholds it on both lines"
+        assert version not in san, "the whole withheld version is absent from the sanitized tier, not only its slot"
+    for m, tier, raw in ((model, "full", raw_full), (clean, "sanitized", raw_san)):
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
+def test_a_withheld_version_beside_a_parameter_named_like_its_withheld_words_lints_and_signs(home, tmp_path, keys, signed):
+    # `clean` returns VERSION_WITHHELD as plain text, not a Value, so the withheld words are no code
+    # span lint rule 7 searches. Were they a span, a learned token equal to one of their words (here a parameter named
+    # "number", a word of "...version number") would match inside the span and fail lint, so the sanitized tier could not
+    # sign. The report holds a withheld scout version and that parameter together; both tiers lint clean and it signs.
+    import test_findings
+    report = importlib.import_module("knight.report")
+    assert "number" in report.VERSION_WITHHELD.split(), "pick a parameter name that is a word of the withheld text"
+    test_findings.probe("flowise", version="10.9.8.7")
+    (scout_f,) = findings.collect(ENGAGEMENT)
+    test_findings.scout_verdict("finding_replayed", scout_f, test_findings.probe("flowise", "v1", version="10.9.8.7"))
+    scan_instance("z1", uri="http://juice-shop.lab.test:3000/zzversion", param="number")
+    (web_f,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "web"]
+    verdict("finding_replayed", web_f, replay(web_f, "10038-positive.jsonl"))
+    verified_scope = scope.verify(*signed)
+    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
+    assert "number" in {v.text for v in model.hidden}, "the parameter is learned, so the test is not vacuous"
+    assert report.VERSION_WITHHELD in text_of(raws["sanitized"]), "the scout version is withheld, so its words are present"
+    kept = {tier: report.write(model if tier == "full" else clean, tier, raw)[0] for tier, raw in raws.items()}
+    for tier in kept:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+
+
+def test_lint_keeps_a_withheld_version_out_of_its_kept_set():
+    # The one predicate _version_shown decides both what `clean` withholds and what `_kept_in` keeps,
+    # so a version the sanitized tier withholds is never in lint's `kept` set. Were clean ever to stop withholding an
+    # address-shaped version, rule 7 would still search its span rather than skip it as a kept value.
+    report = importlib.import_module("knight.report")
+    shown = report.Value("3.1.4", report.VERSION_KIND)
+    line = report.Line("fact", (shown, report.Value("10.9.8.7", report.VERSION_KIND), report.Value("3232235777", report.VERSION_KIND)))
+    kept = report._kept_in((report.Section(4, "Findings", (line,)),))
+    assert "3.1.4" in kept, "a shown version is a kept value"
+    for withheld in ("10.9.8.7", "3232235777"):
+        assert withheld not in kept, f"a withheld version ({withheld}) is not a kept value, so rule 7 still searches it"
+
+
+def test_finding_values_learns_a_withheld_version_only_when_it_has_a_dot_or_eight_characters():
+    # Narrowing 443 item 3: a withheld version is learned as a parameter only when it holds a dot or has 8 or
+    # more characters, so a tester's note quoting it is scrubbed. A dotless version under 8 characters names no host read
+    # as an address (below 16777216, in 0.0.0.0/8), so it is left unlearned and cannot over-redact Knight's own equal
+    # numbers. A shown version is kept, not learned.
+    report = importlib.import_module("knight.report")
+
+    def scout(version):
+        return {"lane": "scout", "standards": {"platform": "flowise", "version": version}, "reproduce": {"version": version}}
+
+    for learned in ("16777216", "3232235777", "01.5", "10.65535", "10.9.8.7"):
+        assert learned in {v.text for v in report._finding_values([scout(learned)])}, learned
+    for unlearned in ("12345", "05", "3.1.4"):
+        assert unlearned not in {v.text for v in report._finding_values([scout(unlearned)])}, unlearned
+
+
+def test_a_withheld_packed_version_quoted_in_tester_prose_is_scrubbed_in_the_sanitized_tier(home, tmp_path, signed):
+    # End to end: a packed withheld version (3232235777) the record-value number filter drops is
+    # learned through _finding_values, so tester prose that quotes it is scrubbed in the sanitized tier and kept whole in
+    # the full tier; both tiers lint clean.
+    import test_findings
+    report = importlib.import_module("knight.report")
+    packed = "3232235777"
+    test_findings.probe("flowise", version=packed)
+    (f,) = findings.collect(ENGAGEMENT)
+    test_findings.scout_verdict("finding_replayed", f, test_findings.probe("flowise", "v1", version=packed))
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = f"The tester checked version {packed} by hand."
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes_path))
+    clean = report.sanitize(model, ENGAGEMENT)
+    raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
+    full_text, san_text = text_of(raws["full"]), text_of(raws["sanitized"])
+    assert f"The tester checked version {packed} by hand." in full_text, "the full tier renders the prose with the version"
+    assert "The tester checked version " in san_text and "by hand." in san_text, "the sanitized tier renders the prose"
+    assert packed not in san_text, "the sanitized tier scrubs the quoted version out of the rendered prose"
+    for m, tier in ((model, "full"), (clean, "sanitized")):
+        kept, _entry = report.write(m, tier, raws[tier])
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=notes_path) == [], tier
+
+
+@pytest.mark.parametrize("version,learned", [
+    ("12345", False), ("05", False),
+    ("16777216", True), ("3232235777", True), ("01.5", True), ("10.65535", True),
+])
+def test_a_withheld_version_is_learned_only_if_it_holds_a_dot_or_is_eight_characters(home, signed, version, learned):
+    # Every version here is withheld on its own section 4 lines (none is a short version number). It is
+    # learned, and so scrubbed from free text, only when it holds a dot or has 8 or more characters; a dotless version
+    # under 8 characters (12345, 05) is left unlearned, so a section 8 number equal to it is not replaced.
+    import test_findings
+    report = importlib.import_module("knight.report")
+    test_findings.probe("flowise", version=version)
+    (f,) = findings.collect(ENGAGEMENT)
+    test_findings.scout_verdict("finding_replayed", f, test_findings.probe("flowise", "v1", version=version))
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    san = text_of(report.render(clean, "sanitized"))
+    assert san.count(f"version {version}, auth_required") == 0, "the version is withheld on both section 4 lines"
+    assert san.count(f"version {report.VERSION_WITHHELD}, auth_required") == 2, "the fixed words stand in its place"
+    assert (version in {v.text for v in model.hidden}) == learned, "learned exactly per the dot-or-8-characters rule"
+
+
+def test_a_withheld_reason_beside_a_parameter_named_like_its_withheld_words_lints_and_signs(home, keys, signed):
+    # The carried defect: REASON_WITHHELD now prints as plain text, not a code span, so a learned
+    # parameter named like one of its words ("left") does not match inside it and fail lint. A failed attested proof
+    # withholds its reason; a web finding carries the parameter; both tiers lint clean and the report signs. Failing
+    # first: returning a Value for REASON_WITHHELD fails lint.
+    report = importlib.import_module("knight.report")
+    assert "left" in report.REASON_WITHHELD.lower().split(), "pick a parameter name that is a word of the withheld text"
+    scan_instance("z1", uri="http://juice-shop.lab.test:3000/zzleft", param="left")
+    proof(SCAN["target"], verified=False, method="attested", reason="checked by hand")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
+    assert "left" in {v.text for v in model.hidden}, "the parameter is learned, so the test is not vacuous"
+    assert report.REASON_WITHHELD in text_of(raws["sanitized"]), "the proof reason is withheld, so its words are present"
+    kept = {t: report.write(model if t == "full" else clean, t, r)[0] for t, r in raws.items()}
+    for t in kept:
+        assert report.lint(kept[t], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], t
+    report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
 
 
 # --- M5 key route fix round --------------------------------------------------------------------------

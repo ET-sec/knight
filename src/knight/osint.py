@@ -1875,9 +1875,12 @@ def _execute(
     # exit 0 with well-formed replies, so a killed verdict fails the lookup whatever it exited, as the tool's (the class
     # of a 137), and an unknown verdict fails it closed. The replies' queries are already in the chain, failed by the
     # judgment above, with the hashes of what came back; one more query says why, no fact is kept and no redirect is
-    # followed. docker run's own exits (run.DOCKER_EXITS) with an unknown verdict and no reply keep the failure _record
-    # gave them, as run.execute keeps Docker's own error.
-    if judged is not None and (mem_verdict.outcome == "killed" or recorded is not None or code not in run.DOCKER_EXITS):
+    # followed. docker run's own exits (run.DOCKER_EXITS) with an unknown verdict and no reply, when the fetcher's
+    # container never started, keep the failure _record gave them, as run.execute keeps Docker's own error (Row
+    # 13: a fetcher that started and exited 125 to 127 itself fails closed with the verdict's reason, as a
+    # tool call does, read from the State's StartedAt into container.MemoryRecord.started through run._docker_own).
+    if judged is not None and (mem_verdict.outcome == "killed" or recorded is not None
+                               or not run._docker_own(code, memory.started if memory is not None else None)):
         reason, cls, said = judged
         result.reasons, result.failure_class = [reason], cls
         _query(call, call_id=call_id, status="failed", reasons=[said], failure_class=cls, **after)

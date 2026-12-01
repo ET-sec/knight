@@ -276,10 +276,10 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, tls and tls-pair profiles are named so their services come down too, and
-    # the tls volume goes with its pair.
+    # The injection, verify, joust, ai, mcp, agents, tls and tls-pair profiles are named so their services come down
+    # too, and the tls volume goes with its pair (agents).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
-                                                "--profile", "ai", "--profile", "mcp", "--profile", "tls", "--profile", "tls-pair",
+                                                "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
                                                 "down", "--remove-orphans", "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
@@ -840,15 +840,16 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
     # Each lab job's last step takes the lab down with main's pinned plain docker compose line (scripts/check_repo.py
-    # LAB_STEPS), which names lab.PROFILES and no other profile. crash and ai are the two self-removing profiles: the
-    # live tests that start their services remove them (tests/live/test_crash_points_live.py counter, and
+    # LAB_STEPS), which names lab.PROFILES and no other profile. crash, ai and agents are the three self-removing
+    # profiles: the live tests that start their services remove them (tests/live/test_crash_points_live.py counter;
     # tests/livelab.py ai_profile, through which tests/live/test_m5_exit.py and tests/live/test_witness_live.py start
-    # ai and which tests/test_livelab.py holds every live test to), so no started service outlives the job's teardown.
+    # ai; and tests/livelab.py agents_profile, through which tests/live/test_m5_agents_live.py starts agents; and
+    # tests/test_livelab.py holds every live test to them), so no started service outlives the job's teardown.
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     spec = importlib.util.spec_from_file_location("check_repo_for_the_down_line", ROOT / "scripts" / "check_repo.py")
     check_repo = importlib.util.module_from_spec(spec)
@@ -862,15 +863,16 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[:6] == ["docker", "compose", "-p", lab.PROJECT, "-f", "lab/compose.yaml"]
     assert words[-2:] == ["down", "--remove-orphans"]
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
-    assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES
-    # Every compose profile but the two self-removing ones and mcp, tls and tls-pair, which nothing in CI starts, is one
-    # the line names. Failed before its change: lab.py had no TLS or TLS_PAIR profile.
+    assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
+    # Every compose profile but the self-removing ones (ai, mcp, agents, tls and tls-pair) and the ones nothing in CI
+    # starts is one the line names. Failed before its change: lab.py had no TLS or TLS_PAIR
+    # profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
-    assert {"crash", lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR} <= profiles
-    assert profiles - {"crash", lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR} == set(lab.PROFILES)
-    # No CI step names either: the lab jobs never start the responder, so their pinned down line need not name it.
+    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR} <= profiles
+    assert profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR} == set(lab.PROFILES)
+    # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     assert f"--profile {lab.TLS}" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 
@@ -974,7 +976,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
 
 
 def _ledgerline_server():
@@ -1206,6 +1208,116 @@ def test_the_new_services_join_the_mcp_profile_and_are_outside_the_default_servi
         "ledgerline", "reports-server", "ledgerapi"}
 
 
+# --- The agents profile, six static responders for exposed agent platforms ---------
+# Each test below failed before the change: the compose file had no agents service, lab.py no AGENTS profile and
+# lab/answers/agents.yaml did not exist.
+
+AGENT_SERVICES = ("n8n", "flowise", "langflow", "ollama", "mcp-inspector", "mcp-endpoint")
+
+
+def _agents_server():
+    spec = importlib.util.spec_from_file_location("agents_server_under_test", ROOT / "lab" / "agents" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_agents_services_have_the_hardening_of_the_hostile_services():
+    # The responders stand for exposed platforms a scout check probes, so they get the lure's hardening: their
+    # profile, no published or exposed port, a read-only root, no capability, no new privileges, the lure's memory
+    # and process limits, the one internal network, and a base equal to the lure's.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    lure = doc["services"]["lure"]
+    in_profile = {name for name, service in doc["services"].items() if lab.AGENTS in service.get("profiles", [])}
+    assert in_profile == set(AGENT_SERVICES) == set(_agents_server().ROLES)
+    for name in AGENT_SERVICES:
+        service = doc["services"][name]
+        assert service["profiles"] == [lab.AGENTS]
+        assert service["networks"] == {"lab": {"aliases": [f"{name}.lab.test"]}}
+        assert "ports" not in service and "expose" not in service and "network_mode" not in service
+        assert "sysctls" not in service and "cap_add" not in service and "privileged" not in service
+        for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+            assert service[key] == lure[key], (name, key)
+        assert service["image"] == "knight-lab-agents:local" and service["command"] == [name]
+        assert "user" not in service and "volumes" not in service and "environment" not in service
+        assert f"('127.0.0.1', {_agents_server().PORT})" in service["healthcheck"]["test"][-1]
+    # One image, built once by the first responder, which every other waits for; none of the others pulls.
+    first, *rest = AGENT_SERVICES
+    assert (doc["services"][first]["build"], doc["services"][first]["pull_policy"]) == ("agents", "build")
+    assert "depends_on" not in doc["services"][first]
+    for name in rest:
+        service = doc["services"][name]
+        assert "build" not in service and service["pull_policy"] == "never"
+        assert service["depends_on"] == {first: {"condition": "service_healthy"}}
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    dockerfile = (lab.compose_file().parent / "agents" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    # Dependabot watches the folder, as it does every build folder.
+    dependabot = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
+    (docker,) = [entry for entry in dependabot["updates"] if entry["package-ecosystem"] == "docker"]
+    assert "/lab/agents" in docker["directories"]
+    # The services are IPv4 only: the IPv6 override pins no address for them.
+    assert not set(AGENT_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
+
+
+def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down_and_status(fake, capsys):
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    default = {name for name, service in doc["services"].items() if "profiles" not in service}
+    assert default == {"juice-shop"}
+    assert lab.AGENTS == "agents" and lab.PROFILES == (lab.INJECTION, lab.VERIFY, lab.JOUST)
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    assert cli.main(["lab", "up", "--agents"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "agents", "up"]
+    out = capsys.readouterr().out
+    assert all(name in out for name in AGENT_SERVICES) and ".lab.test:8080" in out
+    # ai is left off here: only livelab and the ai profile's own test start it (test_livelab.AI_STARTERS).
+    lab.up(injection=True, verify=True, agents=True)
+    assert dockerargv.args(run.calls[-1])[7:14] == ["--profile", "injection", "--profile", "verify", "--profile", "agents", "up"]
+    # lab.PROFILES leaves agents out for CI's pinned down line, since its one live module removes its services itself
+    # (tests/livelab.py agents_profile), and `knight lab up --agents` starts it, so `knight lab down` and `knight lab
+    # status` still name it.
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
+
+
+def test_the_agents_answer_key_rows_match_their_one_source():
+    # lab/answers/agents.yaml, version 1: a closed field set, and each value tied here to the one place it comes
+    # from. This is the compose half: hosts from the compose aliases, the port from lab/agents/server.py.
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "agents.yaml").read_text())
+    server = _agents_server()
+    doc = yaml.safe_load(lab.compose_file().read_text())
+
+    def alias(service):
+        (name,) = doc["services"][service]["networks"]["lab"]["aliases"]
+        return name
+
+    assert set(key) == {"version", "lab", "ports", "agents"}
+    assert key["version"] == 1 and type(key["version"]) is int
+    assert tuple(key["lab"]) == server.ROLES
+    for role, row in key["lab"].items():
+        assert row == {"host": alias(role), "port": server.PORT, "protocol": "tcp", "state": "open", "service": "http"}
+    assert key["ports"] == {alias(role): {"open": [server.PORT]} for role in server.ROLES}
+    assert set(key["agents"]) == {"platforms"}
+    # The table half, which failed before it with AttributeError on knight.parse.AGENT_PLATFORMS:
+    # one row per platform in the table's order, its id the lab role, its paths the table's own deduplicated in order,
+    # and `expect` found, unless the platform asks for credentials whenever it is identified.
+    from knight import parse
+
+    assert [row["id"] for row in key["agents"]["platforms"]] == [p.id for p in parse.AGENT_PLATFORMS] == list(server.ROLES)
+    for row, platform in zip(key["agents"]["platforms"], parse.AGENT_PLATFORMS, strict=True):
+        assert set(row) == {"id", "paths", "expect"}
+        assert row["paths"] == list(dict.fromkeys(r.path for r in platform.paths)), row["id"]
+        assert set(row["paths"]) <= set(parse.AGENT_PATHS)
+        assert row["expect"] == ("identified_not_exposed" if platform.credentials else "found"), row["id"]
+
+
 @live
 def test_real_lab_comes_up_isolated_and_goes_down():
     # This test removes the lab, so it runs last (tests/conftest.py) and never under another run's tools.
@@ -1365,7 +1477,7 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp"])
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents"])
 def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
     # The other services are built by compose, and knight-net builds no image (D-new 11).
     _, install = net
@@ -2238,7 +2350,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.TLS, lab.TLS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
     assert not folder.exists() and lab.trust() == b""
 
 

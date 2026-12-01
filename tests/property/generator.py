@@ -132,7 +132,15 @@ TOOLS = [
     ("infra", "nuclei", "no-such-profile", None),
     ("infra", "metasploit", None, None),
 ]
-SINGLE_PORT = {("zap", "baseline"), ("scrapling", "fetch")}
+# The tool and profile pairs the catalog marks single_port: a call of one reaches one port of the target, so the
+# generator gives it an egress_port. A hand-kept copy of catalog/tools.yaml's single_port lists, held equal to them by
+# test_the_generators_single_port_copy_is_the_catalogs; a drift stops the suite drawing single-port cases for a profile.
+SINGLE_PORT = {
+    ("zap", "baseline"), ("scrapling", "fetch"), ("garak", "fixed-probes"), ("mcp-scan", "inspect"),
+    ("replay", "request"), ("mcp-fuzz", "definitions"), ("mcp-fuzz", "authorization"), ("mcp-fuzz", "protocol"),
+    ("mcp-fuzz", "audience"), ("mcp-call", "call"), ("mcp-call", "call_token"),
+    ("agent-probe", "fingerprint"),
+}
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.
 TECHNIQUES = [

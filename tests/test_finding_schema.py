@@ -1,18 +1,27 @@
-"""The finding schema's mcp-fuzz branch (M5 PR5 5.6b).
+"""schemas/finding.schema.json's scout lane and mcp-fuzz branch (M5 PR5 5.6b) of knight.finding/2.
 
-The mcp row builds three kinds of candidate from Knight's own MCP client's records: a rug pull, a token audience the
-server does not check and an internal authorization server in its metadata. Each holds hashes, closed words and a
-title Knight wrote, so the schema's branch for them has no field a URL or a token could sit in, and the inventory
-branch holds the inventory type alone. The test below failed before its fix: the schema held no fuzz type, so each
-fuzz candidate was refused."""
+The schema gains the scout lane as a branch of knight.finding/2, with no new finding version: a
+document of lane scout validates, candidate and verified, and one out of shape does not. The test below failed before
+its fix: the lane enum held web, ai and mcp alone.
+
+The mcp row builds three kinds of candidate from Knight's own MCP client's records: a rug pull, a token
+audience the server does not check and an internal authorization server in its metadata. Each holds hashes, closed
+words and a title Knight wrote, so the schema's branch for them has no field a URL or a token could sit in, and the
+inventory branch holds the inventory type alone. The test below failed before its fix: the schema held no fuzz type,
+so each fuzz candidate was refused.
+"""
 
 from __future__ import annotations
 
 import copy
 from pathlib import Path
 
-from knight import findings, parse
+import pytest
+
+from knight import findings, parse, schema
+from knight.verify import scout
 import test_verify_mcp as mcp_lab
+from test_verify_scout import exposed, platforms
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "mcp_fuzz"
@@ -20,6 +29,99 @@ CALL = dict(mcp_lab.CALL, tool="mcp-fuzz", profile="definitions", resolved_addre
 URL = "http://169.254.169.254/latest/meta-data/"
 # A stand-in for a bearer token minted for another server, in no real token's shape.
 TOKEN = "stand-in bearer token for another server"
+
+
+def errors(doc: dict) -> list[str]:
+    """What the finding schema alone says of `doc`."""
+    s = findings.finding_schema()
+    out: list[str] = []
+    schema.validate(doc, s, s, "finding", out)
+    return out
+
+
+def verified() -> dict:
+    """The candidate of test_verify_scout, as a reproduced verdict on a second probe at entry 7, written at entry 8, moves it."""
+    f = exposed("flowise")
+    v = scout.judge(f, platforms("flowise"))
+    entry = {"run_id": "v1", "chain_seq": 7, "evidence_sha256": "c" * 64}
+    return dict(f, status="verified", reproduce=findings.reproduce_scout(f, v, entry),
+                verification={"result": "reproduced", "by": dict(findings.VERIFIER), "time": "2026-11-20T10:00:00Z", "chain_seq": 8,
+                              "evidence_sha256": "c" * 64, "reason": v.reason})
+
+
+def test_a_scout_lane_finding_validates():
+    assert "scout" in findings.finding_schema()["properties"]["lane"]["enum"]
+    f = exposed("flowise")
+    assert f["schema"] == "knight.finding/2" and errors(f) == [] and findings.problems(f) == []
+    done = verified()
+    assert errors(done) == [] and findings.problems(done) == []
+    assert done["reproduce"] == {"lane": "scout", "tool": "agent-probe", "profile": "fingerprint", "run_id": "v1", "chain_seq": 7,
+                                 "evidence_sha256": "c" * 64, "present": True, "version": "3.1.4", "auth_required": "no",
+                                 "criteria_sha256": scout.table().sha256}
+    # The typed fields hold their values and nothing else.
+    for at, value in ((("standards", "platform"), "jupyter"), (("standards", "version"), "v1; rm"), (("severity", "auth_required"), "yes"),
+                      (("standards", "body_sha256"), "0" * 64), (("basis",), "observed"), (("evidence_excerpt",), "text")):
+        bad = copy.deepcopy(f)
+        held = bad
+        for key in at[:-1]:
+            held = held[key]
+        held[at[-1]] = value
+        assert errors(bad), at
+    # A verdict's reproduce block names the second probe's fields; one that misses them, or a result the block does not
+    # bear out, is refused.
+    short = copy.deepcopy(done)
+    del short["reproduce"]["auth_required"]
+    assert errors(short)
+    asks = copy.deepcopy(done)
+    asks["reproduce"]["auth_required"] = "yes"
+    assert errors(asks) == [] and "finding.verification.result: reproduced needs the platform present with auth_required no" in findings.problems(asks)
+
+
+# Each rule findings._scout_problems keeps that the schema cannot state, one mutation of a verified
+# finding apiece, and the fixed words it gives. Before this test only the reproduced rule was reached, so taking any
+# other branch out left the suite green.
+def _set(doc: dict, at: tuple[str, ...], value: object) -> None:
+    held = doc
+    for key in at[:-1]:
+        held = held[key]
+    held[at[-1]] = value
+
+
+def _later_source(doc: dict) -> None:
+    doc["sources"].append(dict(doc["sources"][0], run_id="s2", chain_seq=9))
+    doc["verification"]["chain_seq"] = 10
+
+
+SCOUT_RULES = {
+    "found by another tool": (lambda d: _set(d, ("found_by", "tool"), "zap"),
+                              "finding.found_by: zap/fingerprint read by agent_platform_v1 is not work a scout finding comes from"),
+    "a url its fields do not give": (lambda d: _set(d, ("location", "url"), "http://juice-shop.lab.test:3001/"),
+                                     "finding.location.url: 'http://juice-shop.lab.test:3001/' is not the url its own fields give, 'http://juice-shop.lab.test:3000/'"),
+    "a platform that always asks": (lambda d: _set(d, ("standards", "platform"), "mcp-endpoint"),
+                                    "finding.standards.platform: mcp-endpoint always asks for credentials, so it makes no finding"),
+    "another path": (lambda d: _set(d, ("location", "path"), "/x"), "finding.location.path: '/x' is not flowise's first deciding path, '/'"),
+    "verified with no second probe": (lambda d: _set(d, ("reproduce",), {}),
+                                      "finding.reproduce: empty, and only a candidate or a finding the tester rejected has no second probe"),
+    "another version reproduced": (lambda d: _set(d, ("reproduce", "version"), "9.9.9"),
+                                   "finding.reproduce.version: '9.9.9' is not the finding's version, '3.1.4', and reproduced needs the same version when both calls read one"),
+    "not reproduced while it answers": (lambda d: (_set(d, ("verification", "result"), "not_reproduced"), _set(d, ("status",), "dropped")),
+                                        "finding.verification.result: not_reproduced needs the platform gone, or present with auth_required yes"),
+    "a verdict at the second probe's entry": (lambda d: _set(d, ("verification", "chain_seq"), 7),
+                                              "finding.verification.chain_seq: 7 is not after the second probe's entry, 7"),
+    "other evidence": (lambda d: _set(d, ("verification", "evidence_sha256"), "d" * 64),
+                       f"finding.verification.evidence_sha256: {'d' * 64} is not the second probe's {'c' * 64}"),
+    "a source after the second probe": (_later_source,
+                                        "finding.reproduce.chain_seq: 7 is not after 9, the last source the finding had at its verdict"),
+}
+
+
+@pytest.mark.parametrize("case", list(SCOUT_RULES))
+def test_each_scout_rule_the_schema_cannot_state_names_the_one_thing_wrong(case: str) -> None:
+    change, want = SCOUT_RULES[case]
+    assert findings.problems(verified()) == []
+    doc = verified()
+    change(doc)
+    assert want in findings.problems(doc), findings.problems(doc)
 
 
 def built(name: str) -> dict:

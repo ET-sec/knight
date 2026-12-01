@@ -6,11 +6,12 @@
 # score is rounded to six decimal places, so a ranking is the same on any machine.
 #
 # Each rule set reads its own weights table and holds it to its own keys.
-# Rule set web-1, the only one this version holds, reads [planner] with
-# [planner.tiers] and [planner.cost] below, and refuses a key it does not know.
-# Any other rule set reads [rules."<id>".planner] with its own .tiers and .cost
-# tables, so a key one set adds never reaches web-1 or a plan made with it. A
-# [rules] table for an id this version does not hold is refused, and so is a
+# Rule set web-1, the one a plan uses unless `knight plan --rules` names
+# another, reads [planner] with [planner.tiers] and [planner.cost] below, and
+# refuses a key it does not know. Every other rule set reads
+# [rules."<id>".planner] with its own .tiers and .cost tables, at the end of
+# this file, so a key one set adds never reaches web-1 or a plan made with it.
+# A [rules] table for an id this version does not hold is refused, and so is a
 # [rules."web-1"] table.
 
 [planner]
@@ -107,3 +108,65 @@ provider = "off"
 # [advisor.prices."<model ID>"]
 # input_usd_per_million_tokens = "<dollars>"
 # output_usd_per_million_tokens = "<dollars>"
+
+# Rule sets ai-1 and mcp-1 (rules/ai_1.py, rules/mcp_1.py, `knight plan
+# --rules ai-1`). Each plans what web-1 plans, then the agent fingerprint probe
+# on every HTTP port and its own lane's calls on what the signed scope lists.
+# Their values are web-1's, and each adds the costs of its own jobs. These
+# tables stay last in the file: a table after them would be read as theirs.
+[rules."ai-1".planner]
+exploration_weight = "0.5"
+unreached_hops = 2
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[rules."ai-1".planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+[rules."ai-1".planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
+"web/scrapling/http" = 4
+"web/scrapling/https" = 4
+# One fingerprint probe of one HTTP origin: a handful of fixed GET requests,
+# less than a crawl and about as much as a listed port scan.
+"scout/agent-probe/http" = 2
+"scout/agent-probe/https" = 2
+# One garak module on one listed endpoint: a fixed set of prompts at the
+# profile's default generations. promptinject sends the fewest.
+"ai/garak/promptinject" = 5
+"ai/garak/latentinjection" = 6
+"ai/garak/web_injection" = 6
+"ai/garak/encoding" = 6
+
+[rules."mcp-1".planner]
+exploration_weight = "0.5"
+unreached_hops = 2
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[rules."mcp-1".planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+[rules."mcp-1".planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
+"web/scrapling/http" = 4
+"web/scrapling/https" = 4
+# One fingerprint probe of one HTTP origin: a handful of fixed GET requests,
+# less than a crawl and about as much as a listed port scan.
+"scout/agent-probe/http" = 2
+"scout/agent-probe/https" = 2
+# One inspect call of one listed MCP server: it lists the server's tools,
+# prompts and resources and calls none of them.
+"mcp/mcp-scan/inspect" = 3

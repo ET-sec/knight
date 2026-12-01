@@ -171,6 +171,8 @@ jobs:
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto --dist worksteal --durations=30
+          tests/injection/test_channels.py
+          tests/injection/test_channels_pipeline.py
           tests/injection/test_injection.py
           tests/injection/test_pipeline.py
           tests/injection/test_required_checks.py
@@ -224,10 +226,12 @@ jobs:
           tests/test_mcp_call_tool.py
           tests/test_mcp_fuzz.py
           tests/test_mcp_fuzz_surface.py
+          tests/test_nuclei_templates.py
           tests/test_osint_keys.py
           tests/test_parser_registry.py
           tests/test_passkey_browser.py
           tests/test_plan_caps.py
+          tests/test_plan_inputs_inclusion.py
           tests/test_plan_weights.py
           tests/test_preflight.py
           tests/test_pump.py
@@ -238,6 +242,7 @@ jobs:
           tests/test_report_canary.py
           tests/test_report_lint.py
           tests/test_report_reason_sites.py
+          tests/test_rules_ai_mcp.py
           tests/test_rules_registry.py
           tests/test_sandbox.py
           tests/test_schedjournal.py
@@ -288,14 +293,18 @@ jobs:
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_advisor_attacks.py
           tests/live/test_broker_live.py
+          tests/live/test_m5_agents_live.py
           tests/live/test_m5_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_net_isolation_live.py
           tests/property/test_gate_properties.py
           tests/test_addresses.py
           tests/test_admission.py
+          tests/test_advisor_channels.py
           tests/test_advisor_eval.py
           tests/test_advisor_plan.py
+          tests/test_agent_probe.py
+          tests/test_agents_lab.py
           tests/test_assistant.py
           tests/test_audit.py
           tests/test_authorize.py
@@ -331,6 +340,7 @@ jobs:
           tests/test_frames_exit.py
           tests/test_gate.py
           tests/test_graph.py
+          tests/test_graph_channels.py
           tests/test_guard.py
           tests/test_holder.py
           tests/test_home.py
@@ -346,6 +356,7 @@ jobs:
           tests/test_metrics.py
           tests/test_migrate.py
           tests/test_mutation_edges.py
+          tests/test_nuclei_idle.py
           tests/test_output.py
           tests/test_packaging.py
           tests/test_parse.py
@@ -369,6 +380,7 @@ jobs:
           tests/test_verify.py
           tests/test_verify_ai.py
           tests/test_verify_mcp.py
+          tests/test_verify_scout.py
           tests/test_vm_wrappers.py
           tests/test_witness.py
           tests/test_workflow_guard.py
@@ -708,6 +720,7 @@ jobs:
           tests/live/test_ipv6_live.py
           tests/live/test_broker_live.py
           tests/live/test_joust_live.py
+          tests/live/test_m5_agents_live.py
           tests/live/test_tools_install_live.py
           tests/test_wrapper_live.py
           --durations=15
@@ -1022,7 +1035,7 @@ jobs:
       # The in-image wrapper (wrapper/): Go, standard library only, which check_go_sources above enforces. Its checks
       # are steps of this job because every ci.yml job is a required check. Like setup-python, setup-go checks no
       # hash; GOTOOLCHAIN=local keeps Go from fetching a release other than the one it pins.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.3
           cache: false

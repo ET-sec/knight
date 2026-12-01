@@ -23,7 +23,7 @@ import sealed
 import yaml
 
 from knight import audit, authenticator, cli, decision, findings, loot, parse, records, run, sarif, scope, verifier
-from knight.verify import ai, mcp, web
+from knight.verify import ai, mcp, scout, web
 import test_verify_ai as ai_lab
 import test_verify_mcp as mcp_lab
 from softauth import SoftAuthenticator
@@ -757,10 +757,10 @@ def test_a_finding_2_without_a_lane_or_with_another_lane_fails():
         doc = finding_2(kind)
         del doc["lane"]
         assert "finding: missing required field 'lane'" in findings.problems(doc), kind
-    # web, ai and mcp are the lanes until the reverse engineering branch adds its own.
+    # web, ai, mcp and scout are the lanes until the reverse engineering branch adds its own.
     doc = finding_2()
     doc["lane"] = "re"
-    assert "finding.lane: 're' is not one of ['web', 'ai', 'mcp']" in findings.problems(doc)
+    assert "finding.lane: 're' is not one of ['web', 'ai', 'mcp', 'scout']" in findings.problems(doc)
 
 
 def test_a_finding_1_document_that_carries_lane_or_replays_fails():
@@ -1679,7 +1679,7 @@ LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_c
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
     allowed = findings.finding_schema()["properties"]["lane"]["enum"]
-    assert allowed == ["web", "ai", "mcp"]
+    assert allowed == ["web", "ai", "mcp", "scout"]
     assert list(findings.LANES) == allowed
     for lane, row in findings.LANES.items():
         assert row.name == lane
@@ -3066,6 +3066,233 @@ def test_a_later_inspect_record_that_cannot_be_read_or_names_no_origin_holds_bac
     assert row.reported_after(f, second["seq"], entries, unreadable) == later["seq"]
 
 
+# --- An agent platform none of whose fingerprint paths answered 401 or 403 is a scout candidate -----------
+# A platforms record of agent_platform_v1 whose auth_required is no becomes a candidate of lane scout: the platform id,
+# the version the probe read and the auth value are its typed fields, at the call's origin and the platform's first
+# deciding path. A platform that asks for credentials is a record and no finding. Each test below failed before its fix:
+# the table had no scout row, so a record holding platforms gave no finding.
+
+AGENT_PROBE_FIXTURES = ROOT / "tests" / "fixtures" / "agent_probe"
+SCOUT = {"engagement": ENGAGEMENT, "run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+         "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+
+
+def probe_raw(raw, run_id="s1", port=3000, version=None):
+    """A finished agent-probe fingerprint of Juice Shop's origin (or of `port` on its host) holding the platforms `raw`
+    probe output gives: its record written with the origin the run loop gives it, and its call entry appended. With
+    `version`, each platform record says it read that version, as a probe of an upgraded platform would."""
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    platforms = [{"target": SCOUT["target"], **r, **({"version": version} if version is not None else {})} for r in parse.agent_platform_v1(raw)]
+    call = dict(SCOUT, run_id=run_id, resolved_address=APPROVED, inputs={"scheme": "http", "port": port})
+    run.write_record(run.Result("done", call, evidence_sha256=ev, platforms=platforms), {"origin": {"scheme": "http", "port": port}})
+    return last_call()
+
+
+def probe(fixture, run_id="s1", port=3000, version=None):
+    """probe_raw from a named fixture of tests/fixtures/agent_probe/."""
+    return probe_raw((AGENT_PROBE_FIXTURES / f"{fixture}.jsonl").read_bytes(), run_id, port, version)
+
+
+def test_a_platform_answering_401_or_403_on_its_own_paths_makes_no_without_credentials_finding(home):
+    """Row 24 item 1 (failing-first): a platform answering 401 or 403 on its own fingerprint paths (a login that
+    returns a JSON error body with no challenge header) is asking for credentials, so it is never a scout finding. n8n
+    is identified at / (200), with /healthz 401 and /rest/settings 403, both with no challenge: auth_required yes, no
+    finding. On the base this produced a "without credentials" finding, since the parser read "no challenge" as "no
+    credentials". Compare test_an_exposed_platform_record... where a platform answering every path 200 is still a
+    finding, with the basis shown as inferred."""
+    lines = [json.loads(line) for line in (AGENT_PROBE_FIXTURES / "n8n.jsonl").read_text().splitlines()]
+    # /healthz (index 1) answers 401 and /rest/settings (index 2) answers 403, each a JSON error body, no challenge.
+    for line, status in ((lines[1], 401), (lines[2], 403)):
+        line.update(status=status, content_type="json", challenge="none", markers=[], version=None)
+    raw = ("".join(json.dumps(line) + "\n" for line in lines)).encode()
+    (record,) = [r for r in parse.agent_platform_v1(raw) if r["platform"] == "n8n"]
+    assert record["auth_required"] == "yes"
+    probe_raw(raw)
+    assert [f for f in findings.collect(ENGAGEMENT) if f["standards"]["platform"] == "n8n"] == []
+
+
+def test_an_exposed_platform_record_becomes_a_candidate_with_platform_version_and_auth_value_only(home):
+    first = probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    # The finding carries the record's own auth basis: inferred, since the probe saw no credential challenge; never the
+    # old hardcoded "derived", which overclaimed that Knight had confirmed the platform answers without credentials.
+    assert (f["lane"], f["status"], f["basis"]) == ("scout", "candidate", "inferred")
+    assert f["standards"] == {"type": "scout.exposed_agent_platform", "platform": "flowise", "version": "3.1.4"}
+    assert f["severity"] == {"scale": "auth_required", "auth_required": "no"}
+    assert f["location"] == {"url": "http://juice-shop.lab.test:3000/", "scheme": "http", "host": "juice-shop.lab.test", "port": 3000,
+                             "path": "/", "path_truncated": False, "method": "GET", "param": None}
+    assert f["found_by"] == {"lane": "scout", "tool": "agent-probe", "profile": "fingerprint", "parser": "agent_platform_v1"}
+    assert f["sources"] == [{"run_id": "s1", "chain_seq": first["seq"], "record": first["data"]["record"], "record_sha256": first["data"]["record_sha256"],
+                             "evidence_sha256": first["data"]["evidence_sha256"], "resolved_address": APPROVED}]
+    assert (f["evidence_excerpt"], f["attack"], f["reproduce"], f["verification"]) == (None, None, {}, None)
+    assert f["title"] == "Agent platform flowise is reachable and none of its fingerprint paths answered 401 or 403"
+    assert f["id"] == findings.scout_finding_id(ENGAGEMENT, "juice-shop.lab.test", "http", 3000, "flowise")
+    assert findings.problems(f) == []
+    # No byte the platform wrote: the body hash, length, status and the other probe fields stay in the record.
+    for word in ("body_sha256", "body_length", "content_type", "challenge", "paths_answered", "token_marker", "020f67e3"):
+        assert word not in json.dumps(f), word
+    # The location's path is the platform's first deciding path in parse.AGENT_PLATFORMS.
+    probe("langflow", "s2")
+    (lf,) = [g for g in findings.collect(ENGAGEMENT) if g["standards"]["platform"] == "langflow"]
+    assert lf["location"]["path"] == "/api/v1/version" and lf["standards"]["version"] == "1.13.2"
+    # The same platform at the same origin in a later probe is the same finding, with one more source.
+    probe("flowise", "s3")
+    (again,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert len(again["sources"]) == 2
+
+
+def test_a_platform_that_asks_for_credentials_is_not_a_candidate(home):
+    probe("mcp-endpoint")
+    assert findings.collect(ENGAGEMENT) == []
+    (record,) = parse.agent_platform_v1((AGENT_PROBE_FIXTURES / "mcp-endpoint.jsonl").read_bytes())
+    assert record["auth_required"] == "yes"
+    source = {"run_id": "s1", "chain_seq": 0, "record": "s1.json", "record_sha256": "a" * 64, "evidence_sha256": "b" * 64, "resolved_address": APPROVED}
+    origin = {"scheme": "http", "port": 3000}
+    assert findings.candidate_scout(ENGAGEMENT, SCOUT, dict(record, target=SCOUT["target"]), source, origin) is None
+    # Any platform whose record says auth_required yes is a record alone, and so is the MCP endpoint whatever it says.
+    (flowise,) = parse.agent_platform_v1((AGENT_PROBE_FIXTURES / "flowise.jsonl").read_bytes())
+    assert findings.candidate_scout(ENGAGEMENT, SCOUT, dict(flowise, auth_required="yes"), source, origin) is None
+    assert findings.candidate_scout(ENGAGEMENT, SCOUT, dict(record, auth_required="no"), source, origin) is None
+    # A record from another lane's call, or one out of shape, is refused by name.
+    with pytest.raises(findings.FindingError, match="agent-probe's fingerprint in the scout lane"):
+        findings.candidate_scout(ENGAGEMENT, dict(SCOUT, lane="web"), flowise, source, origin)
+    with pytest.raises(findings.FindingError, match="not a platform record"):
+        findings.candidate_scout(ENGAGEMENT, SCOUT, dict(flowise, auth_required="maybe"), source, origin)
+    # Row 24 item 5: a record whose basis is not a mapping, or whose auth basis is not a basis word, makes no finding.
+    (ok,) = parse.agent_platform_v1((AGENT_PROBE_FIXTURES / "flowise.jsonl").read_bytes())
+    with pytest.raises(findings.FindingError, match="not a platform record"):
+        findings.candidate_scout(ENGAGEMENT, SCOUT, dict(ok, target=SCOUT["target"], basis="derived"), source, origin)
+    with pytest.raises(findings.FindingError, match="not a platform record"):
+        findings.candidate_scout(ENGAGEMENT, SCOUT, dict(ok, target=SCOUT["target"], basis={**ok["basis"], "auth_required": "observed"}), source, origin)
+    # Row 25 item 3: a no record whose auth basis is derived is a contradiction (derived is a 401 or 403 seen, a yes),
+    # so it makes no finding; only an inferred no is kept.
+    with pytest.raises(findings.FindingError, match="its auth basis is inferred, not derived"):
+        findings.candidate_scout(ENGAGEMENT, SCOUT, dict(ok, target=SCOUT["target"], auth_required="no", basis={**ok["basis"], "auth_required": "derived"}), source, origin)
+
+
+def test_a_scout_finding_carries_only_inferred_and_any_other_basis_breaks_the_schema(home):
+    """Row 25 item 3: the finding schema's scout branch accepts only inferred (web and ai are const derived, mcp is
+    const observed), since a kept scout finding's auth basis is always inferred, so a scout finding with basis derived
+    or observed breaks the schema. Pins the scout if/then const block; loosening it would let a derived basis validate."""
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["basis"] == "inferred" and findings.problems(f) == []
+    assert findings.problems(dict(f, basis="derived")), "a scout finding with basis derived must break the schema"
+    assert findings.problems(dict(f, basis="observed")), "a scout finding with basis observed must break the schema"
+    # The scout branch requires a lane, so it does not reach a lane-less web or ai finding, whose basis is derived: this
+    # pins that guard, the one the const-inferred branch lost when it first bound every lane-less finding.
+    assert findings.problems(finding_1("verified")) == [], "a lane-less web or ai finding must still validate with basis derived"
+
+
+# --- The scout row's re-judge, its stale rule and its origin guards ------------------------
+# The reader judges each scout verdict again from the chain (findings._scout_judged_again), and the tests above reach
+# none of its refusals. Each case below fails against a copy of findings.py with the guard it names taken out: the
+# origin comparison in _scout_second_look, the stale rule's source checks, or _scout_same_origin.
+
+def scout_verdict_data(f, second, **change):
+    """The verdict entry knight verify appends for `f`, as it stood before the second probe, judged on the fingerprint
+    call at `second`: the fields verifier._append writes for a scout finding."""
+    d = second["data"]
+    got = findings._scout_second_look(f, records.open(ENGAGEMENT).read_record(d))
+    data = {"finding": f["id"], "replay_entry": second["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+            "evidence_sha256": d["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]], "present": got.present,
+            "version": got.version, "auth_required": got.auth_required, "result": got.result, "reason": got.reason,
+            "table_sha256": scout.table().sha256, "by": dict(VERIFIER), "replay_entries": [second["seq"]]}
+    return {**data, **change}
+
+
+def scout_verdict(kind, f, second, **change):
+    return audit.append(ENGAGEMENT, kind, scout_verdict_data(f, second, **change))
+
+
+# What a verdict that the second probe bore out would state of the Flowise fixture's finding.
+SCOUT_HELD = {"result": "reproduced", "reason": scout.REPRODUCED, "present": True, "version": "3.1.4", "auth_required": "no"}
+
+
+def test_a_scout_verdict_the_second_probe_bears_out_moves_the_finding(home):
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    second = probe("flowise", "v1")
+    assert scout_verdict_data(f, second)["result"] == "reproduced"
+    scout_verdict("finding_replayed", f, second)
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+
+
+@pytest.mark.parametrize(("fixture", "port"), [("n8n", 3000), ("flowise", 8080)], ids=["a probe that does not name it", "a probe of port 8080"])
+def test_a_forged_scout_verdict_stops_the_listing_when_its_second_probe_is_judged_again(home, fixture, port):
+    # A finding_replayed verdict stating what a held verdict states, on a second probe that names another platform, or
+    # that read the finding's platform on another port of its target: judged again, neither bears it out.
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    second = probe(fixture, "v1", port=port)
+    v = scout_verdict("finding_replayed", f, second, **SCOUT_HELD)
+    with pytest.raises(findings.FindingError, match="judged again") as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value).startswith(f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']},"), caught.value
+    # Judged again, the probe on another port gives no verdict on the finding at all.
+    if port != 3000:
+        assert findings._scout_second_look(f, records.open(ENGAGEMENT).read_record(second["data"])).reason == findings.SCOUT_OTHER_ORIGIN
+
+
+def test_a_scout_verdict_that_misses_a_source_or_predates_one_moves_nothing(home):
+    # A verdict judged on the finding before a later probe reported it again is stale, not forged: the finding stays a
+    # candidate, both when the later probe came before the second one (source entries that miss it) and when it came
+    # between the second probe and the verdict.
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    probe("flowise", "s2")
+    second = probe("flowise", "v1")
+    scout_verdict("finding_replayed", f, second)
+    assert by_id(f["id"])["status"] == "candidate"
+    (g,) = findings.collect(ENGAGEMENT)
+    third = probe("flowise", "v2")
+    probe("flowise", "s3")
+    scout_verdict("finding_replayed", g, third)
+    got = by_id(f["id"])
+    assert (got["status"], got["reproduce"], got["verification"]) == ("candidate", {}, None)
+
+
+def test_a_later_fingerprint_probe_on_another_port_holds_back_no_scout_verdict_and_one_on_the_same_port_does(home):
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    second = probe("flowise", "v1")
+    row, read = findings.LANES["scout"], records.open(ENGAGEMENT).read_record
+    elsewhere = probe("flowise", "s2", port=8080)
+    assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), read) is None
+    # With no reader the port cannot be read, so any fingerprint call on the target counts.
+    assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), None) == elsewhere["seq"]
+    same = probe("flowise", "s3")
+    assert row.reported_after(f, second["seq"], audit.entries(ENGAGEMENT), read) == same["seq"]
+
+
+# --- An upgrade between the first probe and the second -----------------------------------
+# A scout finding holds the version its newest source read (findings._scout_fold), and the re-judge folds a verdict's
+# source entries the same way (_scout_before), so after an upgrade one new first probe lets the next second probe
+# verify the finding. This test failed before its fix: the fold kept the first probe's version, so every second probe
+# after an upgrade read another version and was inconclusive, and the finding stayed a candidate for good.
+
+def test_after_an_upgrade_one_new_first_probe_lets_the_next_second_probe_verify_the_finding(home):
+    probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["standards"]["version"] == "3.1.4"
+    probe("flowise", "s2", version="3.2.0")
+    (g,) = findings.collect(ENGAGEMENT)
+    assert (g["id"], g["standards"]["version"], len(g["sources"])) == (f["id"], "3.2.0", 2)
+    second = probe("flowise", "v1", version="3.2.0")
+    data = scout_verdict_data(g, second)
+    assert (data["result"], data["version"]) == ("reproduced", "3.2.0")
+    scout_verdict("finding_replayed", g, second)
+    got = by_id(f["id"])
+    assert (got["status"], got["standards"]["version"], got["reproduce"]["version"]) == ("verified", "3.2.0", "3.2.0")
+    assert findings.problems(got) == []
+    # A probe after the verdict that reads another version is one more source, and the verified finding keeps the
+    # version its verdict judged, so the listing still reads.
+    probe("flowise", "s3", version="3.3.0")
+    got = by_id(f["id"])
+    assert (got["status"], got["standards"]["version"], got["reproduce"]["version"], len(got["sources"])) == ("verified", "3.2.0", "3.2.0", 4)
+    assert findings.problems(got) == []
 # The read-time scrub a web record's build runs can pass the secret cap (loot.TooManySecrets) on a
 # record written before the scrub became a fixed point. That one record is listed not judged, not raised, so it never
 # fails the whole engagement's read. Before the fix the broad LootError arm failed the whole read on it.
@@ -3088,6 +3315,28 @@ def test_a_web_record_that_trips_the_secret_cap_at_read_is_listed_not_judged(hom
     capped: list[str] = []
     assert findings.collect(ENGAGEMENT, capped=capped) == rows
     assert capped == [cap_name], capped
+
+
+# Row 22. A loot.ScrubFault at the read-time scrub is the detector's own deterministic fault, not a target flood the cap
+# refuses, so it must fail the read closed (a FindingError), never be swallowed as a not-judged record the way the cap is.
+# ScrubFault is a loot.LootError subclass, so the base-class arm in _read catches it and raises FindingError; the
+# `except loot.TooManySecrets` arm in _web_candidates does not (ScrubFault is no TooManySecrets), so it is not listed
+# capped. This pins that split: were the cap arm broadened to LootError, a ScrubFault would wrongly drop a record silently.
+def test_a_scrub_detector_fault_at_read_fails_the_read_closed_not_listed_capped(home, monkeypatch):
+    scan(run_id="z1")
+    scan(run_id="zfault")
+    real = loot.scrub
+
+    def fault_scrub(engagement, run_id, tool, rows, fields):
+        if run_id == "zfault":
+            raise loot.ScrubFault("a scanned value holds a whole placeholder")
+        return real(engagement, run_id, tool, rows, fields)
+
+    monkeypatch.setattr(loot, "scrub", fault_scrub)
+    capped: list[str] = []
+    with pytest.raises(findings.FindingError, match="a scanned value holds a whole placeholder"):
+        findings.collect(ENGAGEMENT, capped=capped)
+    assert capped == [], capped  # the fault failed the read closed; no record was listed not judged
 
 
 # Row 7 mutation (cli.py:2957). knight findings prints one not-judged line per web record whose read-time scrub trips the

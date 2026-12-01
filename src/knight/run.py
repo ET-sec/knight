@@ -423,6 +423,10 @@ LANE_RAISED = "lane_raised"
 # harness's, with this fixed reason and code and nothing from the output (execute, the branch chain after the parse).
 UNROUTED_FIELD = "unrouted_field"
 UNROUTED_REASON = "the parser's record field has no route in Knight; nothing from it is used"
+# The scrub's own detector met input it cannot handle (loot.ScrubFault): Knight's code, not the store and not the
+# target, and deterministic, so the call fails fatal and the words are fixed, quoting nothing the tool wrote (execute,
+# the loot.ScrubFault arm before the general loot.LootError arm).
+SCRUB_FAULT_REASON = "the output's scrub hit a fault in Knight's own detector; nothing from it is used"
 # A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
 # a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
@@ -430,6 +434,16 @@ UNASKED_PROBES_REASON = "the probe report names a module other than the one this
 # printed a record for a call this one never asked for, so it is the tool's word alone. The words are fixed, so no word
 # the output gave reaches the chain (execute).
 UNASKED_CALL_REASON = "the call record names a profile or tool other than the ones this call asked for; nothing from it is used"
+# An inventory (mcp-scan inspect) whose server is not the one the gate approved for this call: the server's host, port
+# and path, keyed into the tool's own output, name another address, port or path than the call reached, or the output
+# holds more than one server. graph._server raises on such a record on every build and findings reads it not judged; the
+# run loop fails the call here so no such record is ever filed as done. The words are fixed, so no word the output gave
+# reaches the chain (execute).
+INVENTORY_NOT_THE_CALLS_SERVER = "the inspect inventory names another server, host, port or path than the one the gate approved for this call; nothing from it is used"
+# The reason code the inventory arm sets so the report names which check refused the record (report._inventory_cap):
+# the origin check (the one server's host, port or path is not the call's) or the server count (zero or more than one).
+INVENTORY_FOREIGN_ORIGIN = "inventory_origin"
+INVENTORY_SERVER_COUNT = "inventory_server_count"
 # A call record of the call's own profile and tool whose outcome says no tools/call was sent (no tool list was read,
 # or the client refused the call on it), or that its reply was not read (parse.MCP_CALL_ANSWERED): the client exits 0
 # on every outcome, so the call is failed here, never done. The record is kept, as it holds closed words and hashes.
@@ -476,13 +490,14 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # as UNROUTED_FIELD too. A new parser's field moves into ROUTED_FIELDS in the commit that adds its branch. injections
 # hold the injection points sqlmap found (parse.sqlmap_json_v1), and paths the paths ffuf found (parse.ffuf_json_v1),
 # fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls holds what Knight's own
-# MCP call client got back from one tools/call (parse.mcp_call_v1).
-ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls")
+# MCP call client got back from one tools/call (parse.mcp_call_v1). platforms hold the agent platforms the agent probe
+# identified (parse.agent_platform_v1).
+ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms")
 REFUSED_FIELDS = ("exchanges", "frames")
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
-_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "assets")
+_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -550,8 +565,9 @@ class MemoryVerdict:
     - "killed": a memory kill. The call fails whatever the tool exited and nothing it wrote is parsed, as a tool's own
       exit does (the class of a 137); `reason` is the fixed phrase, failure class TOOL.
     - "unknown": neither source could settle it. The call fails closed, class INFRA_TRANSIENT, with `reason` the fixed
-      phrase; no reader reads it done. The caller keeps the `code in DOCKER_EXITS` guard: a 125 to 127 is the
-      daemon's own exit and is failed as Docker's, as today, not forced closed here.
+      phrase; no reader reads it done. The caller keeps the `_docker_own` guard: a 125 to 127
+      whose container never started is the daemon's own exit and is failed as Docker's, not forced closed here; one the
+      tool started and exited itself is the tool's exit and fails closed like any other code.
 
     A disagreement, Docker recording a kill the parent did not count (docker True, count False), is a fault in the new
     source to be seen; it is sealed in the record through the reason phrase itself (`MEM_DISAGREE`, which names it), so
@@ -642,6 +658,9 @@ class Result:
     # What Knight's own MCP call client got back from one tools/call, by count, hash and closed word (parse.mcp_call_v1):
     # kept apart from `assets` likewise. Named tool_calls, as `call` is the call this result answers.
     tool_calls: list[dict[str, Any]] | None = None
+    # The agent platforms the agent probe identified (parse.agent_platform_v1): kept apart from `assets` too, and they
+    # hold no text of any reply.
+    platforms: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -933,8 +952,18 @@ def _verdict_facts(verdict: MemoryVerdict | None) -> list[str]:
     return [verdict.reason] if verdict is not None and verdict.outcome != "clean" and verdict.reason is not None else []
 
 
+def _docker_own(code: int | None, started: bool | None) -> bool:
+    """Whether a `docker run` exit is Docker's own failure (the daemon could not create or start the container), not the
+    tool's. True for a DOCKER_EXITS code only when the container's State shows it never ran (started
+    False) or could not be read (started None, today's class kept, so a tool is never guessed to have run). A container
+    that started and then exited 125 to 127 by itself (a shell wrapper whose command is missing gives 127) is the tool's
+    own exit, counted like any other non-zero tool exit."""
+    return code in DOCKER_EXITS and started is not True
+
+
 def _exit_reason(
     code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int],
+    started: bool | None = None,
 ) -> tuple[str, str]:
     """Why a call whose tool exited non-zero failed, and the failure the record gives it.
 
@@ -942,19 +971,22 @@ def _exit_reason(
     parent cgroup count and names a killed call's reason, and the caller uses that whatever the tool exited. This names
     only the exit: a framed call's stream that verified to an end whose status is the exit names the kill the wrapper
     sent, if any (WRAPPER_KILLS); a 137 with no kill is a kill the wrapper did not send. An unwrapped call has no frame
-    to ask.
+    to ask. `started` is the container's State (container.MemoryRecord.started): a docker run exit of 125 to 127 is
+    Docker's own only when the container never started (Row 13).
     """
-    hint, failed = _exit_hint(code, capture, cut_caps, cut_by, declared)
+    hint, failed = _exit_hint(code, capture, cut_caps, cut_by, declared, started)
     return f"tool exited with {code}{hint}", failed
 
 
-def _exit_hint(code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int]) -> tuple[str, str]:
+def _exit_hint(code: int, capture: FramedCapture | None, cut_caps: dict[str, int], cut_by: str | None, declared: dict[str, int], started: bool | None = None) -> tuple[str, str]:
     """What a non-zero exit's reason adds after the code, and the failure the record gives it.
 
     A framed call's stream that verified to an end whose status is the exit names the kill the wrapper sent, if any
-    (WRAPPER_KILLS); a 137 with no kill is a kill the wrapper did not send. An unwrapped call has no frame to ask.
+    (WRAPPER_KILLS); a 137 with no kill is a kill the wrapper did not send. An unwrapped call has no frame to ask. A
+    docker run exit of 125 to 127 is Docker's own (`docker`) only when the container never started (`started` False or
+    unreadable); one the tool ran and exited itself is `tool_exit`, counted.
     """
-    failed = "docker" if code in DOCKER_EXITS else "tool_exit"
+    failed = "docker" if _docker_own(code, started) else "tool_exit"
     end = capture.end if capture is not None and capture.error is None and capture.fault is None else None
     if end is not None and end.status == code and end.kill:
         said, failed = WRAPPER_KILLS[end.kill]
@@ -1124,6 +1156,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"fuzz": result.fuzz} if result.fuzz is not None else {}),
         # Only an MCP call adds its call record, likewise.
         **({"tool_calls": result.tool_calls} if result.tool_calls is not None else {}),
+        # Only an agent platform probe adds its platforms, likewise.
+        **({"platforms": result.platforms} if result.platforms is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1309,6 +1343,19 @@ def same_address(a: Any, b: Any) -> bool:
     except ValueError:
         return False
     return (carried_ipv4(x) or x) == (carried_ipv4(y) or y)
+
+
+def _server_host_matches(host: Any, address: Any) -> bool:
+    """Whether the inspect server's host, the tool's own word keyed into its output, is the call's approved address,
+    compared as plain IP addresses the way `findings._mcp_keyed_to_origin` does: version sensitive, so an IPv4-mapped
+    IPv6 form (`::ffff:10.0.0.5`) is not the IPv4 it carries. Equal plain addresses have equal `naming._ip` too, so a
+    host this accepts `graph._server` accepts; a 6to4, NAT64, IPv4-mapped or IPv4-compatible form that `same_address`
+    would fold is refused here, so it is never filed done to wedge a graph build or read not judged by findings. A
+    non-string, a non-IP or an IPv6 zone (free text in the address) is no match."""
+    try:
+        return ipaddress.ip_address(str(host)) == ipaddress.ip_address(str(address))
+    except ValueError:
+        return False
 
 
 def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]:
@@ -3513,6 +3560,11 @@ def _execute(
         # output: it adds its own words, and the call keeps the reason its memory verdict, its exit or its cap gives it,
         # weighed as the untailed path below weighs them. The watch is zeroed once searched.
         mem_record = outcome.memory
+        # Whether the tool itself started and so owns a docker run exit of 125 to 127. A token call
+        # always runs unwrapped (capture is None), so the tool is the container's process 1 here; the `capture is None`
+        # guard keeps that invariant explicit and matches the untailed path, which uses it to leave a framed wrapper's own
+        # 125 classed as Docker's. A readable record that could not say, or none at all, keeps today's class.
+        mem_started = mem_record.started if mem_record is not None and capture is None else None
         mem_verdict = memory_verdict(
             mem_record.oom_killed if mem_record is not None else None,
             mem_record.counted if mem_record is not None else None,
@@ -3567,10 +3619,11 @@ def _execute(
             #  - a memory kill fails the call as the tool's exit with the verdict's fixed reason, whatever the tool
             #    exited, counted the same way the path below counts it, failure tool_exit (rule 2);
             #  - else an unknown verdict nothing else settles fails closed as Docker's, class INFRA_TRANSIENT, with the
-            #    verdict's fixed reason (never counted against the target), unless the exit is a docker run exit (classed
-            #    by that exit just below) or the wrapper's own kill carries the reason with a Docker record read;
-            #  - else a non-zero exit fails as that exit gives it (the tool's, or Docker's own for a docker run exit,
-            #    class INFRA_TRANSIENT);
+            #    verdict's fixed reason (never counted against the target), unless the exit is a docker run exit whose
+            #    container never started (_docker_own, Row 13; classed by that exit just below) or the wrapper's own kill
+            #    carries the reason with a Docker record read;
+            #  - else a non-zero exit fails as that exit gives it (the tool's, or Docker's own for a docker run exit whose
+            #    container never started, class INFRA_TRANSIENT);
             #  - else, after a clean exit, the stderr the cap cut, output_cap.
             # An unknown verdict's unreadable-source words are sealed in the record either way (result.detail), as the
             # path below seals them; they are Knight's own words, never the tool's output. The verdict was weighed once
@@ -3587,14 +3640,14 @@ def _execute(
             if mem_verdict.outcome == "killed":
                 reason, extra["failure"] = mem_verdict.reason, "tool_exit"
                 result.reasons = [reason, *tail_words]
-            elif unknown_closes and proc.returncode not in DOCKER_EXITS:
+            elif unknown_closes and not _docker_own(proc.returncode, mem_started):
                 extra["failure"] = "docker"
                 result.reasons = [mem_verdict.reason, *tail_words]
                 result.failure_class = failure.INFRA_TRANSIENT
             elif proc.returncode != 0:
-                reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared)
+                reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
                 result.reasons = [reason, *tail_words]
-                result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL
+                result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) else failure.TOOL
             else:
                 extra["failure"] = "output_cap"
             if detail is not None:
@@ -3606,6 +3659,13 @@ def _execute(
     # cap can still intercept it), not masked as the proxy's failure, since a kill is the truer cause. The proxy's facts
     # (extra["proxy"], sealed above) stay in the record beside it.
     memory = outcome.memory
+    # Whether the tool itself started and so owns a docker run exit of 125 to 127: only on an
+    # unwrapped call (capture is None) is the tool the container's process 1, so only there does a started State mean the
+    # tool ran. On a framed call the in-image wrapper is process 1 and exits 125 itself for a Knight-side refusal
+    # (wrapper/main.go: not process 1, a control header that never arrived, a stdout it could not finish) with no end
+    # frame, and its container started all the same; classing that as the tool's exit would count a harness fault against
+    # the target, so a framed docker exit keeps today's `docker` class (mem_started None). None keeps today's class too.
+    mem_started = memory.started if memory is not None and capture is None else None
     # OOM-FC: Docker's record (State.OOMKilled) and the call's own parent cgroup count, weighed in one
     # place (memory_verdict). "killed" fails the call whatever the tool exited, as a recorded kill did before OOM-FC;
     # "unknown" fails it closed; "clean" lets the exit decide done or failed.
@@ -3655,7 +3715,7 @@ def _execute(
     wrapper_killed = (proc is not None and capture is not None and capture.error is None and capture.fault is None
                       and capture.end is not None and bool(capture.end.kill) and capture.end.status == proc.returncode)
     unknown_closes = verdict.outcome == "unknown" and not (wrapper_killed and memory is not None and memory.oom_killed is not None)
-    if unknown_closes and (proc is None or proc.returncode not in DOCKER_EXITS):
+    if unknown_closes and (proc is None or not _docker_own(proc.returncode, mem_started)):
         # Neither source could say whether a process the tool ran was killed for memory while the tool went on: the call
         # fails closed as Docker's, and nothing the tool wrote is parsed. An unwrapped call's stdout is stored as its
         # evidence and any stderr beside it, as on the failed path below. A framed call's members are never linked, so
@@ -3671,9 +3731,11 @@ def _execute(
         extra["failure"] = "docker"
         result.record = write_record(result, extra)
         return result
-    # docker run's own exits (DOCKER_EXITS) with an unknown verdict: the daemon refused the create, so no container
-    # exists, or failed the start and wrote a State of its own. The call is classed by that exit below, as Docker's,
-    # with docker's stderr kept and nothing parsed, and why the record could not be read goes beside it.
+    # docker run's own exits (DOCKER_EXITS) with an unknown verdict, when the container never started (_docker_own, Row
+    # 13): the daemon refused the create, so no container exists, or failed the start and wrote a State of its own. The
+    # call is classed by that exit below, as Docker's, with docker's stderr kept and nothing parsed, and why the record
+    # could not be read goes beside it. A container that started and exited 125 to 127 itself is not carved out here: it
+    # fails closed as the unknown verdict above, like any other started tool whose memory record could not be read.
     # A "killed" verdict (either source counted a kill) fails the call whatever the tool exited, and below nothing of
     # its stream is linked and nothing it wrote is parsed, as a recorded kill did before OOM-FC.
     # A tool that declares `output` writes its members in frames: the capture read and verified each as it arrived and
@@ -3726,10 +3788,12 @@ def _execute(
             # A memory kill is the tool's exit, as today's 137 is: the verdict's fixed reason, whatever the tool exited.
             reason, extra["failure"] = verdict.reason, "tool_exit"
         else:
-            reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared)
+            reason, extra["failure"] = _exit_reason(proc.returncode, capture, cut_caps, cut_by, declared, mem_started)
         result.reasons = [reason]
-        # docker run's own exits are the daemon failing, never the tool; a memory kill is the tool's.
-        result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS and not mem_killed else failure.TOOL
+        # docker run's own exits are the daemon failing, never the tool, but only when its container never started:
+        # a tool that started and exited 125 to 127 by itself is the tool's exit. A memory kill is
+        # the tool's whatever the code.
+        result.failure_class = failure.INFRA_TRANSIENT if _docker_own(proc.returncode, mem_started) and not mem_killed else failure.TOOL
         if detail is not None:
             result.detail = detail
     elif prof.data.get("parser"):
@@ -3798,6 +3862,22 @@ def _execute(
             result.reasons = ["the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used"]
             extra["failure"] = "secrets_capped"
             result.failure_class = failure.TARGET_CAUSED
+        except loot.ScrubFault:
+            # The scrub's own detector met input it cannot handle (a scanned value holding a whole placeholder): Knight's
+            # own code, not the store and not the target, and the same output faults the same way every time. It fails
+            # fatal rather than transient so the class and the fixed reason name the fault for what it is in the record
+            # and the chain, where the store's infra_transient would have blamed the store; the reason quotes nothing the
+            # tool wrote, so no secret the output carried reaches the chain, and nothing parsed is kept. The class does
+            # not decide whether the call is proposed again: a failed call is counted by its failure word
+            # (graph.COUNTED_FAILURES, rules/caps.py), the word stays `harness`, which neither lists, so this call is not
+            # counted, not capped, and proposed again, as before. Nothing reaches this today from a real tool (`_worth`
+            # rejects a placeholder and detectors split at the boundary); the class and words are right for when a future
+            # detector does. This arm stands before the general loot.LootError arm, which a ScrubFault would otherwise
+            # match as a store failure.
+            result.status = "failed"
+            result.reasons = [SCRUB_FAULT_REASON]
+            extra["failure"] = "harness"
+            result.failure_class = failure.INFRA_FATAL
         except loot.LootError as exc:
             # Without the store the secret would stay in the record, so the call fails and nothing parsed is kept.
             result.status = "failed"
@@ -3942,11 +4022,38 @@ def _execute(
                 else:
                     result.probes = named
             elif entry.record_field == "inventory" and not foreign:
-                # An inventory record names no address either, so the foreign check below holds for these too.
+                # An inventory record names no `address` key, so the foreign check above does not hold it; the server's
+                # host is the tool's own word, keyed into the output, so it is held to the call here instead.
                 # The server it was read from, in the sealed record alone: the slots run.mcp_slots filled for this call
                 # and the id the harness set on it, never a word of the output.
                 extra["origin"] = {"scheme": mcp.get("mcp.scheme"), "port": egress_port, "path": mcp.get("mcp.path"), "server": call.get("mcp_server")}
-                result.inventory = named
+                # The inventory must be the one server the gate approved, by the address, port and path the harness
+                # reached: the server's host, port and path are the tool's own word, keyed into its output, so a record
+                # that names another host (compared as a plain IP the way findings does, so an IPv6 form that
+                # `same_address` would fold to the approved IPv4 cannot slip past here and be filed done, wedging graph
+                # or reading not judged), another port or path, or more than one server, speaks for a place this call
+                # never reached. It fails here at the source, so no such record is ever filed as done; findings reads
+                # one not judged, and graph._server keeps its own fuller shape check for a record the chain carries (row 24).
+                servers = [r for r in records if r.get("record") == "server"]
+                one = servers[0] if len(servers) == 1 else None
+                # Two checks, each its own failed exit and reason code, so report._inventory_cap names which refused the
+                # record: the server count (zero or more than one server), then the origin (the one server's host, port
+                # or path is not the one the call reached).
+                if one is None:
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
+                    result.reason_code = INVENTORY_SERVER_COUNT
+                elif (not _server_host_matches(one.get("host"), address)
+                        or one.get("port") != egress_port or one.get("path") != mcp.get("mcp.path")):
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
+                    result.reason_code = INVENTORY_FOREIGN_ORIGIN
+                else:
+                    result.inventory = named
             elif entry.record_field == "fuzz" and not foreign:
                 # The server record names the address the client reached, which the foreign check below holds to the
                 # one the gate approved; no other fuzz record names one. The server the records were read from goes in
@@ -3993,6 +4100,12 @@ def _execute(
                         extra["failure"] = "tool_exit"
                         result.failure_class = failure.TOOL
                         result.reasons = [unmade]
+            elif entry.record_field == "platforms" and not foreign:
+                # A platform record names no address either. The probe reads one origin, so the record keeps the
+                # scheme and port the call gave, as the alerts arm does, and only in the run record: the chain's call
+                # entry never reads `origin`.
+                extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
+                result.platforms = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
@@ -4002,7 +4115,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
-                # Only the assets field reaches here: _BRANCHED admits eight fields and the arms above take the other seven.
+                # Only the assets field reaches here: _BRANCHED admits eleven fields and the arms above take the other ten.
                 result.assets = named
     result.record = write_record(result, extra)
     return result

@@ -298,6 +298,97 @@ def test_ai_profile_removes_the_ai_services_when_the_body_fails_and_when_the_lab
         pass
 
 
+# --- the agents profile removes its own services ------------------------------------
+# The same rule for the agents profile: main's pinned down line leaves agents out, so the one live module that starts
+# it (tests/live/test_m5_agents_live.py) does it through livelab.agents_profile, which removes the six responders in a
+# finally.
+AGENTS_STARTERS = {
+    "livelab.py::agents_profile",
+    "test_lab.py::test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down_and_status",
+}
+# Every live test that needs the agents profile's services. Each takes its module's agents_run fixture.
+AGENTS_LIVE_TESTS = {
+    f"live/test_m5_agents_live.py::{name}" for name in (
+        "test_each_exposed_platform_in_the_answer_key_is_found_and_verified_with_evidence",
+        "test_the_platform_that_asks_for_credentials_is_identified_and_gives_no_finding",
+        "test_an_out_of_scope_host_is_refused_and_the_sink_records_no_hit",
+        "test_the_responders_logs_show_only_get_and_each_table_row_once_per_probe",
+        "test_an_absent_platform_gives_no_record",
+    )
+}
+
+
+def _starts_agents(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the agents profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "agents" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_agents_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_agents(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        if any(_starts_agents(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    assert found == AGENTS_STARTERS
+
+
+def test_every_live_test_that_needs_the_agents_profile_takes_an_agents_run_that_removes_it():
+    taking, fixtures = set(), {}
+    for path, node, tree in _live_functions():
+        rel = path.relative_to(TESTS).as_posix()
+        if "agents_run" in {a.arg for a in node.args.args}:
+            taking.add(f"{rel}::{node.name}")
+            (fixture,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "agents_run"]
+            fixtures[rel] = fixture
+    assert taking == AGENTS_LIVE_TESTS
+    for rel, fixture in fixtures.items():
+        assert any("fixture" in ast.unparse(d) for d in fixture.decorator_list), rel
+        assert any(isinstance(n, ast.Call) and ast.unparse(n.func) == "livelab.agents_profile" for n in ast.walk(fixture)), rel
+
+
+def test_agents_profile_removes_the_agents_services_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    services = ["n8n", "flowise", "langflow", "ollama", "mcp-inspector", "mcp-endpoint"]
+    assert livelab.profile_services(lab.AGENTS) == services
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.AGENTS,
+               "rm", "--stop", "--force", *services)
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.agents_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "agents": True}), removed], profiles
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.agents_profile():
+        pass
+    assert asked == [("up", {"agents": True}), removed]
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="the agents services were not removed: no such service"), livelab.agents_profile():
+        pass
+
+
 # --- the mcp profile removes its own services -----------------------
 # main's pinned down line leaves mcp out as it leaves ai out, so a live test that starts the mcp profile removes its
 # services itself, through livelab.mcp_profile, by the ai profile's rules above. Each test below failed before

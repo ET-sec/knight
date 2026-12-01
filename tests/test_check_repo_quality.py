@@ -770,3 +770,277 @@ def test_the_linear_comment_and_parenthesis_scans_find_what_the_old_ones_found()
         line = text.replace("\n", " ")
         assert mod._uncommented(line) == _old_uncommented(line), repr(line)
         assert mod.explained(text) == _old_explained(mod, text), repr(text)
+
+
+# --- a long function may not grow (held by machine) ---------------------------------------
+
+
+def body(lines: int, name: str = "f", indent: str = "") -> str:
+    """A function `lines` lines long, def line included."""
+    return f"{indent}def {name}():\n" + f"{indent}    x = 1\n" * (lines - 1)
+
+
+def test_each_function_is_named_by_its_class_and_enclosing_function_and_measured_from_its_def_line():
+    mod = load()
+    text = (
+        "import functools\n\n\n"
+        "@functools.cache\n" + body(5, "top")
+        + "\n\nclass Store:\n" + body(4, "read", "    ")
+        + "\n    async def fetch(self):\n" + "        def inner():\n" + "            return 1\n" + "        return inner\n"
+        + "\n\nif True:\n" + body(3, "guarded", "    ")
+        # The long one first, so a measure that kept the last definition would give 2, not 7.
+        + "\n\n" + body(7, "twice") + "\n\n" + body(2, "twice")
+    )
+    assert mod.function_lengths(text) == {"top": 5, "Store.read": 4, "Store.fetch": 4, "Store.fetch.inner": 2, "guarded": 3, "twice": 7}
+
+
+FILE = "scripts/long-functions.txt"
+
+
+def listed(rows: dict[tuple[str, str], int], now: dict[str, dict[str, int]]) -> list[str]:
+    return load().long_function_problems(rows, now)
+
+
+RUN = ("src/knight/run.py", "_execute")
+
+
+@pytest.mark.parametrize(("recorded", "now"), [(200, 211), (151, 162), (1160, 1634)])
+def test_a_listed_function_more_than_10_lines_over_its_recorded_length_fails(recorded, now):
+    (problem,) = listed({RUN: recorded}, {RUN[0]: {RUN[1]: now}})
+    assert problem.startswith(f"src/knight/run.py: _execute is {now} lines, {recorded} recorded in {FILE}")
+    # The +10 is against the recorded number, so the message says it is 10 per function between landings.
+    assert "named function" in problem and "between landings" in problem
+
+
+@pytest.mark.parametrize(("recorded", "now"), [(200, 210), (200, 200), (200, 151), (1160, 1170), (151, 161)])
+def test_a_listed_function_that_shrinks_stays_or_grows_by_10_or_fewer_passes(recorded, now):
+    assert listed({RUN: recorded}, {RUN[0]: {RUN[1]: now}}) == []
+
+
+@pytest.mark.parametrize("now", [20, 140, 150])
+def test_a_function_of_150_lines_or_fewer_needs_no_row_and_may_grow(now):
+    assert listed({}, {RUN[0]: {RUN[1]: now}}) == []
+
+
+def test_a_function_over_150_lines_that_is_not_listed_fails_and_one_of_150_passes():
+    (problem,) = listed({}, {RUN[0]: {RUN[1]: 151}})
+    assert problem.startswith(f"src/knight/run.py: _execute is 151 lines and is not listed in {FILE}")
+    assert "when changes are merged" in problem
+    assert listed({}, {"src/knight/new.py": {"build": 150}}) == []
+
+
+@pytest.mark.parametrize(("now", "why"), [({}, "no longer exists"), ({RUN[0]: {}}, "no longer exists"), ({RUN[0]: {RUN[1]: 150}}, "now 150 lines")])
+def test_a_stale_row_fails_and_says_to_remove_it(now, why):
+    # A listed function that is gone, or is now 150 lines or fewer, is a stale row.
+    (problem,) = listed({RUN: 200}, now)
+    assert problem.startswith(f"{FILE}: src/knight/run.py _execute ") and why in problem
+    assert "remove the row" in problem and "needs no re-record" in problem
+
+
+def test_a_removed_row_passes():
+    # The function left the tree or came down to 150 lines, and its row went with it.
+    assert listed({}, {RUN[0]: {}}) == []
+    assert listed({}, {RUN[0]: {RUN[1]: 150}}) == []
+
+
+def test_a_long_function_renamed_or_moved_to_another_file_is_not_listed_and_its_old_row_is_stale():
+    # Matched by file and dotted name: a rename or a move is an unlisted long function, and its old row is stale.
+    renamed = listed({RUN: 200}, {RUN[0]: {"_run_call": 200}})
+    assert [p.split(" is ")[0] for p in renamed] == [f"{FILE}: src/knight/run.py _execute", "src/knight/run.py: _run_call"]
+    assert "renamed or moved" in renamed[1]
+    moved = listed({RUN: 200}, {RUN[0]: {}, "src/knight/runner.py": {"_execute": 200}})
+    assert [p.split(" is ")[0] for p in moved] == [f"{FILE}: src/knight/run.py _execute", "src/knight/runner.py: _execute"]
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        ("src/knight/run.py _execute\n", "is not a path, a function name and a whole number of lines"),
+        ("src/knight/run.py _execute 1634 x\n", "is not a path, a function name and a whole number of lines"),
+        ("src/knight/run.py _execute -3\n", "is not a path, a function name and a whole number of lines"),
+        ("lib/run.py _execute 200\n", "names a file outside src/knight/"),
+        ("src/knight/run.py _execute 200\nsrc/knight/run.py _execute 201\n", "lists src/knight/run.py _execute twice"),
+    ],
+)
+def test_a_baseline_row_that_cannot_be_read_is_an_error(text, problem):
+    rows, problems = load().read_long_functions(load().LONG_FUNCTIONS_HEAD + "\n" + text)
+    assert any(problem in p for p in problems), problems
+
+
+def test_the_baseline_file_says_on_its_first_line_when_it_is_re_recorded():
+    mod = load()
+    first = (REPO / FILE).read_text(encoding="utf-8").split("\n", 1)[0]
+    assert first == mod.LONG_FUNCTIONS_HEAD
+    assert "only when changes are merged, never inside a feature's own pull request" in first and "--record-long-functions" in first
+    # The rows are still read, so a re-record over such a file still prints what it raised.
+    for text in ("src/knight/run.py _execute 200\n", "# an old head\nsrc/knight/run.py _execute 200\n"):
+        assert mod.read_long_functions(text) == ({RUN: 200}, [f"{FILE}: its first line is not the line that says when it is re-recorded"])
+
+
+def test_the_re_record_names_each_function_it_added_and_each_number_it_raised():
+    mod = load()
+    old = {RUN: 1624, ("src/knight/osint.py", "_execute"): 559, ("src/knight/gone.py", "f"): 300}
+    now = {RUN[0]: {RUN[1]: 1634, "short": 12, "edge": 150}, "src/knight/osint.py": {"_execute": 540}, "src/knight/audit.py": {"_stopped": 158}}
+    rows, lines = mod.rerecord(old, now)
+    assert rows == {RUN: 1634, ("src/knight/osint.py", "_execute"): 540, ("src/knight/audit.py", "_stopped"): 158}
+    assert lines == [
+        "added src/knight/audit.py _stopped 158",
+        "lowered src/knight/osint.py _execute 559 -> 540",
+        "raised src/knight/run.py _execute 1624 -> 1634",
+        "removed src/knight/gone.py f",
+    ]
+    # The text it writes reads back as the same rows, with the first line that says when it is re-recorded.
+    text = mod.long_functions_text(rows)
+    assert text.startswith(mod.LONG_FUNCTIONS_HEAD + "\n") and mod.read_long_functions(text) == (rows, [])
+
+
+def test_the_re_record_command_prints_its_changes_and_writes_the_file(monkeypatch, tmp_path, capsys):
+    mod = load()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "src" / "knight").mkdir(parents=True)
+    (tmp_path / "src" / "knight" / "run.py").write_text(body(160, "_execute"), encoding="utf-8")
+    (tmp_path / FILE).write_text(mod.long_functions_text({RUN: 155}), encoding="utf-8")
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+    monkeypatch.setattr(mod.facts.Tree, "names", lambda self: ("scripts/long-functions.txt", "src/knight/run.py"))
+    mod.record_long_functions()
+    assert capsys.readouterr().out.splitlines() == ["raised src/knight/run.py _execute 155 -> 160", f"wrote {FILE}: 1 function over 150 lines"]
+    assert mod.read_long_functions((tmp_path / FILE).read_text(encoding="utf-8")) == ({RUN: 160}, [])
+    errors: list[str] = []
+    mod.check_long_functions(errors)
+    assert errors == []
+
+
+KNOWN_LONG = [("src/knight/run.py", "_execute"), ("src/knight/osint.py", "_execute"), ("src/knight/dispatch.py", "execute_many"),
+              ("src/knight/container.py", "Docker._run"), ("src/knight/pump.py", "Pump.run_submission")]
+
+
+def test_the_baseline_as_committed_passes_on_the_tree_as_it_stands_and_lists_the_five_known_long_functions():
+    mod = load()
+    errors: list[str] = []
+    started = time.monotonic()
+    mod.check_long_functions(errors)
+    assert errors == []
+    # The whole tree, measured and compared, well inside the 5 seconds the check may cost.
+    assert time.monotonic() - started < 5
+    rows, problems = mod.read_long_functions((REPO / FILE).read_text(encoding="utf-8"))
+    assert problems == []
+    for row in KNOWN_LONG:
+        assert rows[row] > 150, row
+
+
+def shaped(monkeypatch, root: Path, files: dict[str, str], baseline: str | None):
+    """check_repo loaded with ROOT at a planted tree whose tracked names are `files` and the baseline."""
+    mod = load()
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    (root / "scripts").mkdir(exist_ok=True)
+    if baseline is not None:
+        (root / FILE).write_text(baseline, encoding="utf-8")
+    monkeypatch.setattr(mod, "ROOT", root)
+    monkeypatch.setattr(mod.facts.Tree, "names", lambda self: tuple(sorted([FILE, *files])))
+    return mod
+
+
+def long_errors(mod) -> list[str]:
+    errors: list[str] = []
+    mod.check_long_functions(errors)
+    return errors
+
+
+def test_a_baseline_row_that_cannot_be_read_fails_the_check(monkeypatch, tmp_path):
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(160, "_execute")}, None)
+    (tmp_path / FILE).write_text(mod.long_functions_text({RUN: 160}) + "lib/x.py f 3\n", encoding="utf-8")
+    assert long_errors(mod) == [f"{FILE}:3: names a file outside src/knight/: lib/x.py"]
+
+
+def test_a_missing_baseline_an_unparsable_file_and_a_tracked_file_gone_from_the_tree(monkeypatch, tmp_path):
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(20, "_execute")}, None)
+    assert long_errors(mod) == [f"{FILE} is missing; it lists every function in src/knight over 150 lines"]
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/bad.py": "def (\n"}, mod.long_functions_text({}))
+    (problem,) = long_errors(mod)
+    assert problem.startswith("long functions: src/knight/bad.py cannot be read or parsed: SyntaxError: ")
+    # A file git still tracks that the working tree no longer holds is measured as gone, never read.
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(20, "_execute")}, mod.long_functions_text({}))
+    monkeypatch.setattr(mod.facts.Tree, "names", lambda self: (FILE, "src/knight/gone.py", "src/knight/run.py"))
+    assert long_errors(mod) == []
+
+
+def test_check_repo_runs_the_long_function_check(monkeypatch, tmp_path, capsys):
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(160, "_execute")}, None)
+    (tmp_path / FILE).write_text(mod.long_functions_text({}), encoding="utf-8")
+    # Every other check stands down, so the one error printed and counted is this check's.
+    for name in [n for n in vars(mod) if n.startswith("check_") and n != "check_long_functions"]:
+        monkeypatch.setattr(mod, name, lambda *args, **kwargs: None)
+    assert mod.run(argparse.Namespace(record_renders=False, strict_freshness=False)) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("error: src/knight/run.py: _execute is 160 lines and is not listed in") and out[-1] == "1 errors, 0 warnings"
+
+
+def test_the_record_long_functions_flag_writes_the_file_from_the_command_line(monkeypatch, tmp_path, capsys):
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(160, "_execute")}, None)
+    (tmp_path / FILE).write_text(mod.long_functions_text({}), encoding="utf-8")
+    for name in ("check_src_layout", "check_shadowing"):
+        monkeypatch.setattr(mod, name, lambda *args, **kwargs: None)
+    # Every check would fail the run, so a flag that ran them in place of the re-record exits 1.
+    for name in [n for n in vars(mod) if n.startswith("check_") and n not in ("check_src_layout", "check_shadowing")]:
+        monkeypatch.setattr(mod, name, lambda errors, *args, **kwargs: errors.append("a check ran"))
+    monkeypatch.setattr(sys, "argv", ["check_repo.py", "--record-long-functions"])
+    assert mod.main() == 0
+    assert capsys.readouterr().out.splitlines() == ["added src/knight/run.py _execute 160", f"wrote {FILE}: 1 function over 150 lines"]
+    assert mod.read_long_functions((tmp_path / FILE).read_text(encoding="utf-8")) == ({RUN: 160}, [])
+
+
+def test_a_re_record_over_a_file_whose_first_line_changed_prints_the_raise(monkeypatch, tmp_path, capsys):
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(170, "_execute")}, "# an old head\nsrc/knight/run.py _execute 160\n")
+    assert mod.record_long_functions() == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"note: {FILE}: its first line is not the line that says when it is re-recorded",
+        "raised src/knight/run.py _execute 160 -> 170",
+        f"wrote {FILE}: 1 function over 150 lines",
+    ]
+
+
+def test_a_re_record_writes_nothing_while_a_source_file_cannot_be_parsed(monkeypatch, tmp_path, capsys):
+    mod = shaped(monkeypatch, tmp_path, {"src/knight/run.py": body(170, "_execute"), "src/knight/bad.py": "def (\n"}, None)
+    old = mod.long_functions_text({RUN: 160})
+    (tmp_path / FILE).write_text(old, encoding="utf-8")
+    assert mod.record_long_functions() == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("error: long functions: src/knight/bad.py cannot be read or parsed: SyntaxError") and out[-1] == f"{FILE} not written"
+    assert (tmp_path / FILE).read_text(encoding="utf-8") == old
+
+
+def test_a_module_python_reads_is_measured_whatever_its_encoding_mark(monkeypatch, tmp_path):
+    # A byte order mark and a coding line are read as Python reads a module, never refused as text it cannot parse.
+    long = body(160, "_execute")
+    files = {"src/knight/bom.py": b"\xef\xbb\xbf" + long.encode(), "src/knight/latin.py": b"# -*- coding: latin-1 -*-\n# caf\xe9\n" + long.encode()}
+    mod = shaped(monkeypatch, tmp_path, {}, None)
+    for name, raw in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(raw)
+    (tmp_path / FILE).write_text(mod.long_functions_text({}), encoding="utf-8")
+    monkeypatch.setattr(mod.facts.Tree, "names", lambda self: (FILE, *sorted(files)))
+    assert [e.split(" is ")[0] for e in long_errors(mod)] == ["src/knight/bom.py: _execute", "src/knight/latin.py: _execute"]
+
+
+@pytest.mark.parametrize("name", ["src/knight/helper.pyw", "src/Knight/big.py"])
+def test_every_source_the_package_imports_is_measured_whatever_its_case_or_suffix(monkeypatch, tmp_path, name):
+    mod = shaped(monkeypatch, tmp_path, {name: body(160, "build")}, None)
+    (tmp_path / FILE).write_text(mod.long_functions_text({}), encoding="utf-8")
+    (problem,) = long_errors(mod)
+    assert problem.startswith(f"{name}: build is 160 lines and is not listed in {FILE}")
+    # Its row reads back, so a re-record can list it.
+    assert mod.read_long_functions(mod.long_functions_text({(name, "build"): 160})) == ({(name, "build"): 160}, [])
+
+
+def test_a_function_in_a_file_whose_name_holds_a_space_reads_back_from_its_row():
+    mod = load()
+    rows = {("src/knight/a b.py", "build"): 160}
+    assert mod.read_long_functions(mod.long_functions_text(rows)) == (rows, [])
+
+
+def test_a_deep_expression_is_measured_without_reaching_the_recursion_limit():
+    mod = load()
+    deep = "def f():\n    return " + " + ".join(["x"] * 3000) + "\n"
+    assert mod.function_lengths(deep) == {"f": 2}

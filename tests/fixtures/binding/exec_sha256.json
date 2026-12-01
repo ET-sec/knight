@@ -12,6 +12,7 @@
   "osint/mail_posture": "0002f1b5a445dfd9e0028c03f8542eaf4fb7e32d55415229ba72bcefb0119ae2",
   "osint/rdap": "3c9c264522c6f376368cbf1d7d0a787aed193005da3e1f92bdb0ff57fde73523",
   "osint/shodan": "928bb6e33a0bb23eddbbc317c63af38da341427201fbf3f408deb27c599a2c75",
+  "scout/agent-probe/fingerprint": "c79972264580b93c3fe27d17fca83238a87b52bdbdc446a3c4fe2f1bf0753408",
   "scout/naabu": "aab6a17b6a50f7b86eeaf17350fcb4e795fc3f18465787d8eb509ef81d7948d2",
   "scout/nmap": "817537eae8c8e8b403c20ed9339aaab027bca3827eb0c0f9852b46a74c1ac22b",
   "web/replay/request": "b3a3a9a1eff142370ed97e43f8e7da77890dd19b70354f5394a6cd97cc880f7b",

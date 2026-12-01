@@ -3789,6 +3789,405 @@ def test_a_tool_name_needs_a_letter_or_digit():
         assert parse.TOOL_NAME.fullmatch(name) is None, name
 
 
+# --- The agent platform probe's output (agent_platform_v1) ------------------------------------------
+# The probe (agent-probe/, 7.2) sends a GET to each path of one fixed list and prints, per path, one JSON line: the
+# path's index, the status, the content type and the challenge scheme as closed words, the body's SHA-256 and length,
+# a truncated flag, the indices of the markers it found and a version of digits and dots. No body, header value or URL
+# leaves its container. The parser decides each platform from the status and the marker indices against
+# parse.AGENT_PLATFORMS and keeps the closed words, the hash, counts and the version alone. Each test below failed
+# before agent_platform_v1 existed, with AttributeError on parse.agent_platform_v1 or parse.AGENT_PLATFORMS.
+
+# Only the six role files under AGENT_FIXTURES (n8n.jsonl to mcp-endpoint.jsonl) are built from the TABLES of
+# lab/agents/server.py and the probe's key set, not recorded from a live platform, and test_agent_probe holds each one
+# equal to what the probe prints against that lab role. hostile.jsonl, malformed.jsonl and oversized.jsonl are
+# hand-built for the parser's tests and match no lab role (tests/fixtures/agent_probe/README.md).
+AGENT_FIXTURES = Path(__file__).parent / "fixtures" / "agent_probe"
+AGENT_ROLES = ("n8n", "flowise", "langflow", "ollama", "mcp-inspector", "mcp-endpoint")
+# The probe's list, exactly these ten in this order (the S1 table's second amendments).
+AGENT_PATH_LIST = (
+    "/", "/healthz", "/rest/settings", "/api/v1/ping", "/api/v1/version", "/api/v1/settings", "/health_check",
+    "/api/version", "/sandbox", "/.well-known/oauth-protected-resource",
+)
+# The paths the probe must never send.
+AGENT_NEVER_SENT = ("/stdio", "/sse", "/mcp", "/api/tags", "/api/ps", "/v1/models", "/metrics", "/api/v1/config", "/health")
+# Each platform's rows as the S1 table gives them: (path, role, markers, version key), a marker being
+# ("substring", text, None) or ("key", name, exact value or None). Every marker of a row must be found for it to match.
+AGENT_ROWS = {
+    "n8n": (
+        ("/", "decides", (("substring", "<title>n8n.io - Workflow Automation</title>", None),), ()),
+        ("/healthz", "supports", (("key", "status", "ok"),), ()),
+        ("/rest/settings", "version", (), ("data", "versionCli")),
+    ),
+    "flowise": (
+        ("/", "decides", (("substring", "<title>Flowise - Build AI Agents, Visually</title>", None),), ()),
+        ("/api/v1/settings", "decides", (("key", "PLATFORM_TYPE", None),), ()),
+        ("/api/v1/version", "version", (), ("version",)),
+        ("/api/v1/ping", "supports", (("substring", "pong", None),), ()),
+    ),
+    "langflow": (
+        ("/api/v1/version", "decides", (("key", "package", "Langflow"),), ("version",)),
+        ("/api/v1/version", "decides", (("key", "package", "Langflow Nightly"),), ("version",)),
+        ("/", "decides", (("substring", "<title>Langflow</title>", None),), ()),
+        ("/health_check", "supports", (("key", "status", None), ("key", "chat", None), ("key", "db", None)), ()),
+    ),
+    "ollama": (
+        ("/", "decides", (("substring", "Ollama is running", None),), ()),
+        ("/api/version", "version", (), ("version",)),
+    ),
+    "mcp-inspector": (
+        ("/", "decides", (("substring", "<title>MCP Inspector</title>", None),), ()),
+        ("/", "token", (("substring", "window.__INSPECTOR_API_TOKEN__ = ", None),), ()),
+        ("/healthz", "supports", (("key", "status", "ok"),), ()),
+        ("/sandbox", "supports", (("substring", "<title>MCP-UI Proxy</title>", None),), ()),
+    ),
+    "mcp-endpoint": (
+        ("/.well-known/oauth-protected-resource", "decides", (("key", "authorization_servers", None),), ()),
+    ),
+}
+# The platform is confirmed by probing its deciding path; a version is read from a banner field the platform wrote; and
+# auth_required is a guess unless a 401 or 403 with a challenge was seen on one of its own paths.
+AGENT_BASIS = {"platform": "derived", "version": "inferred", "auth_required": "inferred"}
+
+
+def _agents_lab():
+    spec = importlib.util.spec_from_file_location("agents_lab_for_parse", Path(__file__).parents[1] / "lab" / "agents" / "server.py")
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    return server
+
+
+def agent_line(index: int, status: int = 404, **change) -> dict:
+    """One probe line for the path at `index`: by default the lab responders' fixed 404, which holds no marker."""
+    body = b"no such path" if status == 404 else f"reply {index} {status}".encode()
+    line = {
+        "index": index, "status": status, "content_type": "text", "challenge": "none",
+        "body_sha256": hashlib.sha256(body).hexdigest(), "body_length": len(body), "truncated": False,
+        "markers": [], "version": None,
+    }
+    line.update(change)
+    return line
+
+
+def agent_output(answers: dict | None = None) -> bytes:
+    """Probe output with one line per listed path in order: `answers` maps a path to its line's changes, and every
+    other path gets the fixed 404."""
+    answers = answers or {}
+    return jsonl([agent_line(i, **answers.get(path, {})) for i, path in enumerate(AGENT_PATH_LIST)])
+
+
+def agent_fixture(role: str) -> bytes:
+    return (AGENT_FIXTURES / f"{role}.jsonl").read_bytes()
+
+
+def test_the_platform_table_is_the_sourced_rows_and_the_path_list_is_the_ten_in_order():
+    table = parse.AGENT_PLATFORMS
+    assert type(table) is tuple and tuple(p.id for p in table) == AGENT_ROLES
+    rows = {
+        p.id: tuple((r.path, r.role, tuple((m.kind, m.text, m.value) for m in r.markers), r.version_key) for r in p.paths)
+        for p in table
+    }
+    assert rows == AGENT_ROWS
+    assert parse.AGENT_PATHS == AGENT_PATH_LIST
+    assert len(parse.AGENT_PATHS) <= parse.AGENT_PATHS_MAX == 24 and len(table) <= parse.AGENT_PLATFORMS_MAX == 6
+    # The list is the deduplicated union of every platform's paths, and no path of AGENT_NEVER_SENT is on it.
+    union = list(dict.fromkeys(r.path for p in table for r in p.paths))
+    assert sorted(union) == sorted(parse.AGENT_PATHS)
+    assert not set(AGENT_NEVER_SENT) & set(parse.AGENT_PATHS)
+    # Only the MCP endpoint is taken to ask for credentials whenever it is identified.
+    assert [p.id for p in table if p.credentials] == ["mcp-endpoint"]
+    # Frozen: tuples of named tuples all the way down, so nothing reassigns a row.
+    with pytest.raises(AttributeError):
+        table[0].id = "other"
+    assert all(type(p.paths) is tuple and all(type(r.markers) is tuple for r in p.paths) for p in table)
+
+
+def test_each_path_carries_one_marker_list_and_at_most_one_version_key():
+    # The probe gets, per path, the markers it looks for in that order and the version key it reads; a line's marker
+    # indices count into that list. Two platforms that share a path share its markers and agree on its version key.
+    assert len(parse.AGENT_PATH_MARKERS) == len(parse.AGENT_PATHS) == len(parse.AGENT_PATH_VERSION)
+    for platform in parse.AGENT_PLATFORMS:
+        for row in platform.paths:
+            at = parse.AGENT_PATHS.index(row.path)
+            assert all(marker in parse.AGENT_PATH_MARKERS[at] for marker in row.markers), (platform.id, row.path)
+            if row.version_key:
+                assert parse.AGENT_PATH_VERSION[at] == row.version_key and len(row.version_key) <= 2
+    for markers in parse.AGENT_PATH_MARKERS:
+        assert len(set(markers)) == len(markers)
+    first = [(m.kind, m.text, m.value) for m in parse.AGENT_PATH_MARKERS[0]]
+    assert first == [AGENT_ROWS[p][0][2][0] for p in ("n8n", "flowise")] + [
+        AGENT_ROWS["langflow"][2][2][0], AGENT_ROWS["ollama"][0][2][0], *(r[2][0] for r in AGENT_ROWS["mcp-inspector"][:2])]
+    assert parse.AGENT_PATH_VERSION[parse.AGENT_PATHS.index("/rest/settings")] == ("data", "versionCli")
+    assert parse.AGENT_PATH_VERSION[parse.AGENT_PATHS.index("/")] == ()
+
+
+def test_a_recorded_style_probe_output_gives_one_record_per_identified_platform():
+    server = _agents_lab()
+    expected = {
+        "n8n": ("/", None, 3, 2, None),
+        "flowise": ("/", "3.1.4", 4, 3, None),
+        "langflow": ("/api/v1/version", "1.13.2", 3, 3, None),
+        "ollama": ("/", "0.12.6", 2, 1, None),
+        "mcp-inspector": ("/", None, 3, 2, True),
+        "mcp-endpoint": ("/.well-known/oauth-protected-resource", None, 1, 1, None),
+    }
+    assert tuple(expected) == AGENT_ROLES == server.ROLES
+    for role, (path, version, answered, marked, token) in expected.items():
+        records = parse.agent_platform_v1(agent_fixture(role))
+        body = dict((route.path, route.reply.body) for route in server.TABLES[role])[path]
+        assert records == [{
+            "platform": role, "version": version, "auth_required": "yes" if role == "mcp-endpoint" else "no",
+            "status": 200, "content_type": "json" if path.startswith("/api") or path.startswith("/.well") else (
+                "text" if role == "ollama" else "html"),
+            "challenge": "none", "body_sha256": hashlib.sha256(body).hexdigest(), "body_length": len(body),
+            "paths_answered": answered, "paths_marked": marked, "token_marker": token, "basis": AGENT_BASIS,
+        }], role
+        # No text of a reply reaches the record: no title, no page, no token, no URL, no JSON a body held.
+        said = json.dumps(records)
+        for text in ("<title>", "window.", server.INSPECTOR_TOKEN, "http", "authorization_servers", "pong", "Langflow", "{\\\""):
+            assert text not in said, (role, text)
+
+
+def test_auth_required_is_yes_for_a_401_or_403_on_a_listed_path_whether_or_not_a_challenge_was_seen():
+    n8n = {"/": {"status": 200, "content_type": "html", "markers": [0]}}
+
+    def auth(**more):
+        [record] = parse.agent_platform_v1(agent_output({**n8n, **more}))
+        # token_marker is the Inspector's alone: on any other platform it is None, never False.
+        assert record["token_marker"] is None
+        return record["platform"], record["auth_required"], record["basis"]["auth_required"]
+
+    # A listed path of the platform answers 401 or 403 with a challenge: it asks for credentials, and the probe saw it
+    # ask, so the answer is derived.
+    assert auth(**{"/rest/settings": {"status": 401, "challenge": "bearer"}}) == ("n8n", "yes", "derived")
+    assert auth(**{"/healthz": {"status": 403, "challenge": "basic"}}) == ("n8n", "yes", "derived")
+    assert auth(**{"/healthz": {"status": 401, "challenge": "other"}}) == ("n8n", "yes", "derived")
+    # A listed path answers 401 or 403 with no challenge header at all (a JSON error body, common for an API behind a
+    # login): it still asks for credentials, so yes, but the basis is inferred, since no challenge was confirmed.
+    assert auth(**{"/rest/settings": {"status": 401, "challenge": "none"}}) == ("n8n", "yes", "inferred")
+    assert auth(**{"/healthz": {"status": 403, "challenge": "none", "content_type": "json"}}) == ("n8n", "yes", "inferred")
+    # Another status, a 2xx, or a 401/403 on a path the platform does not list: no, and only inferred, since nothing the
+    # probe saw asked for credentials. 407 is not 401 or 403; /api/v1/settings is flowise's path, not n8n's.
+    assert auth(**{"/rest/settings": {"status": 407, "challenge": "basic"}}) == ("n8n", "no", "inferred")
+    assert auth(**{"/rest/settings": {"status": 200, "challenge": "bearer", "content_type": "json"}}) == ("n8n", "no", "inferred")
+    assert auth(**{"/api/v1/settings": {"status": 401, "challenge": "bearer"}}) == ("n8n", "no", "inferred")
+    assert auth() == ("n8n", "no", "inferred")
+    # The MCP endpoint publishes an authorization server, so identified it asks for credentials, whatever else
+    # answered; the yes comes from the table, so it is inferred.
+    well_known = {"/.well-known/oauth-protected-resource": {"status": 200, "content_type": "json", "markers": [0]}}
+    [record] = parse.agent_platform_v1(agent_output(well_known))
+    assert (record["platform"], record["auth_required"], record["basis"]["auth_required"]) == ("mcp-endpoint", "yes", "inferred")
+    assert record["token_marker"] is None
+    # A challenge on its own identifies nothing.
+    assert parse.agent_platform_v1(agent_output({"/rest/settings": {"status": 401, "challenge": "bearer"}})) == []
+    # Only yes and no: the plan's unknown has no case once a platform is decided on a 2xx alone.
+    seen = {r["auth_required"] for role in AGENT_ROLES for r in parse.agent_platform_v1(agent_fixture(role))}
+    assert seen == {"yes", "no"}
+
+
+def test_a_version_is_kept_only_from_a_version_path_on_a_2xx_and_only_when_dotted_numeric_and_short():
+    ollama = {"/": {"status": 200, "markers": [3]}}
+
+    def version(line):
+        [record] = parse.agent_platform_v1(agent_output({**ollama, "/api/version": line}))
+        assert record["token_marker"] is None
+        return record["version"]
+
+    assert version({"status": 200, "content_type": "json", "version": "0.12.6"}) == "0.12.6"
+    assert version({"status": 200, "content_type": "json", "version": "9" * 32}) == "9" * 32
+    # Read only from a 2xx line: a 401 or a 500 that carried one is not the platform's word.
+    assert version({"status": 401, "challenge": "bearer", "version": "0.12.6"}) is None
+    assert version({"status": 500, "version": "0.12.6"}) is None
+    # The edges of 2xx: a 300 that carried one is not kept, and a 299 is.
+    assert version({"status": 300, "version": "0.12.6"}) is None
+    assert version({"status": 299, "content_type": "json", "version": "0.12.6"}) == "0.12.6"
+    # n8n's version key is two keys deep (data.versionCli), and an anonymous caller of a current release gets none.
+    n8n = {"/": {"status": 200, "markers": [0]}}
+    [record] = parse.agent_platform_v1(agent_output({**n8n, "/rest/settings": {"status": 200, "version": "1.122.0"}}))
+    assert (record["platform"], record["version"], record["token_marker"]) == ("n8n", "1.122.0", None)
+    # The first version path of the platform that gave one: Langflow's is its deciding path.
+    [record] = parse.agent_platform_v1(agent_fixture("langflow"))
+    assert record["version"] == "1.13.2"
+    # A version that is not digits and dots, or is past 32 characters, is refused, wherever it sits.
+    for bad in ("1.2.3-rc1", "v1.2", "1..2", ".1", "1.", "", "9" * 33, "１.２", "1.2\n", "1.2 ", "١.2", 1.2, 12, ["1"]):
+        with pytest.raises(parse.ParseError, match=r"^agent probe line 8: version is not digits and dots of at most 32 characters$"):
+            version({"status": 200, "version": bad})
+    # A version on a path that has no version key is refused: the probe reads one only where the table names a key.
+    with pytest.raises(parse.ParseError, match=r"^agent probe line 1: version on a path that reads none$"):
+        parse.agent_platform_v1(agent_output({"/": {"status": 200, "markers": [3], "version": "1.0"}}))
+
+
+def test_the_inspector_named_by_its_title_alone_has_token_marker_false():
+    # The Inspector's title decides it; the token marker on the same path is kept as a yes or no, so a page
+    # without it is the Inspector with token_marker False, never None and never True.
+    title = parse.AGENT_PATH_MARKERS[0].index(parse.AgentMarker("substring", "<title>MCP Inspector</title>"))
+    token = parse.AGENT_PATH_MARKERS[0].index(parse.AgentMarker("substring", "window.__INSPECTOR_API_TOKEN__ = "))
+    assert (title, token) == (4, 5)
+    [record] = parse.agent_platform_v1(agent_output({"/": {"status": 200, "content_type": "html", "markers": [title]}}))
+    assert (record["platform"], record["token_marker"]) == ("mcp-inspector", False)
+    assert (record["paths_answered"], record["paths_marked"]) == (3, 1)
+    [record] = parse.agent_platform_v1(agent_output({"/": {"status": 200, "content_type": "html", "markers": [title, token]}}))
+    assert (record["platform"], record["token_marker"]) == ("mcp-inspector", True)
+
+
+def test_paths_answered_counts_every_whole_reply_of_the_platform_and_no_failed_send():
+    # n8n lists three paths. Its title on / decides it, /healthz failed to answer (status 0, which the probe prints
+    # with the words other and none) and /rest/settings answered 404: two of its paths answered, one was marked.
+    [record] = parse.agent_platform_v1(agent_output({
+        "/": {"status": 200, "content_type": "html", "markers": [0]},
+        "/healthz": {"status": 0, "content_type": "other", "challenge": "none"},
+        "/rest/settings": {"status": 404},
+    }))
+    assert (record["platform"], record["paths_answered"], record["paths_marked"]) == ("n8n", 2, 1)
+    assert (record["version"], record["auth_required"], record["token_marker"]) == (None, "no", None)
+
+
+def test_a_platform_is_never_named_by_the_reply():
+    # A platform is decided only by a deciding row's markers on a 2xx line: its id and its path come from
+    # the table, never from the output.
+    assert parse.agent_platform_v1(agent_output()) == []
+    # Supporting markers alone decide nothing: the generic health and ping replies name no product.
+    supports = {"/healthz": {"status": 200, "markers": [0]}, "/api/v1/ping": {"status": 200, "markers": [0]},
+                "/health_check": {"status": 200, "markers": [0, 1, 2]}, "/sandbox": {"status": 200, "markers": [0]}}
+    assert parse.agent_platform_v1(agent_output(supports)) == []
+    # A deciding marker on a reply that is not 2xx decides nothing, and neither does the token marker alone. The edges
+    # of 2xx are held on both sides: 199 and 300 decide nothing, and 299 decides.
+    for status in (0, 101, 199, 300, 301, 401, 404, 500):
+        change = {"status": status, "markers": [0, 1, 2, 3, 4, 5]}
+        if status == 0:
+            change["content_type"] = "other"
+        assert parse.agent_platform_v1(agent_output({"/": change, "/api/v1/version": dict(change, markers=[0, 1])})) == []
+    [record] = parse.agent_platform_v1(agent_output({"/": {"status": 299, "content_type": "html", "markers": [0]}}))
+    assert (record["platform"], record["status"]) == ("n8n", 299)
+    assert parse.agent_platform_v1(agent_output({"/": {"status": 200, "markers": [5]}})) == []
+    # Langflow's two deciding values are each one row; either decides it.
+    for marker in ([0], [1]):
+        [record] = parse.agent_platform_v1(agent_output({"/api/v1/version": {"status": 200, "markers": marker}}))
+        assert record["platform"] == "langflow"
+    # Every deciding marker on its 2xx line gives every platform, each once, in the table's order, and only ids the table holds.
+    records = parse.agent_platform_v1((AGENT_FIXTURES / "hostile.jsonl").read_bytes())
+    assert [r["platform"] for r in records] == list(AGENT_ROLES)
+    assert all(r["auth_required"] == "yes" for r in records)
+    assert {r["platform"] for r in records} <= {p.id for p in parse.AGENT_PLATFORMS}
+
+
+AGENT_REFUSED = {
+    "not_utf8": (b'{"index": 0, "status": 404}\xff\n', r"agent probe output is not UTF-8"),
+    "nul": (agent_output().replace(b'"text"', b'"te\x00xt"', 1), r"agent probe output holds a NUL byte"),
+    "nan": (agent_output().replace(b'"status": 404', b'"status": NaN', 1), r"agent probe line 1 is not JSON"),
+    "lone_surrogate": (jsonl([agent_line(0)]).replace(b'"text"', b'"\\ud800"'), r"agent probe line 1 is not JSON: .*"),
+    "nested": (jsonl([agent_line(0)]).replace(b'"markers": []', b'"markers": ' + b"[" * 300 + b"]" * 300),
+               r"agent probe line 1: markers is not a sorted list of the path's marker indices"),
+    "deep": (b"[" * 5000 + b"]" * 5000 + b"\n", r"agent probe line 1 is longer than 1024 characters"),
+    "line_cap": (jsonl([agent_line(0, extra="x" * 1024)]), r"agent probe line 1 is longer than 1024 characters"),
+    "input_cap": (b" " * (parse.MAX_INPUT + 1), r"agent probe output is larger than 16777216 bytes"),
+    "more_lines_than_paths": (agent_output() + jsonl([agent_line(0)]), r"agent probe output holds more lines than its 10 paths"),
+    "length_cap": (jsonl([agent_line(0, body_length=64 * 1024 + 1)]), r"agent probe line 1: body_length is not a length"),
+    "negative_length": (jsonl([agent_line(0, body_length=-1)]), r"agent probe line 1: body_length is not a length"),
+    "index_past": (jsonl([agent_line(10)]), r"agent probe line 1: index is not a path of the list"),
+    "index_negative": (jsonl([agent_line(-1)]), r"agent probe line 1: index is not a path of the list"),
+    "index_repeated": (jsonl([agent_line(3), agent_line(3)]), r"agent probe line 2: index repeats an earlier line"),
+    "marker_past": (jsonl([agent_line(2, status=200, markers=[0])]), r"agent probe line 1: markers is not a sorted list of the path's marker indices"),
+    "marker_unsorted": (jsonl([agent_line(0, status=200, markers=[1, 0])]), r"agent probe line 1: markers is not a sorted list of the path's marker indices"),
+    "marker_twice": (jsonl([agent_line(0, status=200, markers=[1, 1])]), r"agent probe line 1: markers is not a sorted list of the path's marker indices"),
+    "missing_key": (jsonl([{k: v for k, v in agent_line(0).items() if k != "truncated"}]), r"agent probe line 1 lacks truncated"),
+    "extra_key": (jsonl([agent_line(0, server="nginx")]), r"agent probe line 1: a key outside the probe's set"),
+    "body_key": (jsonl([agent_line(0, body="cG9uZw==")]), r"agent probe line 1: a key outside the probe's set"),
+    "error_key": (jsonl([agent_line(0, error="connection reset")]), r"agent probe line 1: a key outside the probe's set"),
+    "not_object": (b"[]\n", r"agent probe line 1 is not a JSON object"),
+    "status_past": (jsonl([agent_line(0, status=600)]), r"agent probe line 1: status is not 0 or an HTTP status"),
+    "status_under": (jsonl([agent_line(0, status=99)]), r"agent probe line 1: status is not 0 or an HTTP status"),
+    "failed_send_with_words": (jsonl([agent_line(0, status=0, content_type="json")]), r"agent probe line 1: a failed send with a content type or a challenge"),
+    "failed_send_with_challenge": (jsonl([agent_line(0, status=0, content_type="other", challenge="basic")]), r"agent probe line 1: a failed send with a content type or a challenge"),
+    "hash_upper": (jsonl([agent_line(0, body_sha256="A" * 64)]), r"agent probe line 1: body_sha256 is not a SHA-256"),
+    "hash_newline": (jsonl([agent_line(0, body_sha256="a" * 64 + "\n")]), r"agent probe line 1: body_sha256 is not a SHA-256"),
+    "truncated_int": (jsonl([agent_line(0, truncated=0)]), r"agent probe line 1: truncated is not true or false"),
+    "malformed_fixture": ((AGENT_FIXTURES / "malformed.jsonl").read_bytes(), r"agent probe line 2: a key outside the probe's set"),
+    "oversized_fixture": ((AGENT_FIXTURES / "oversized.jsonl").read_bytes(), r"agent probe output holds more lines than its 10 paths"),
+}
+
+
+@pytest.mark.parametrize("status", [0, 100, 599])
+def test_a_line_at_either_end_of_the_status_range_parses(status):
+    """The positive controls for status_under (99) and status_past (600): 0, 100 and 599 are each a line the parser
+    reads, so neither end of 100 to 599 can move inward unseen."""
+    change = {"content_type": "other"} if status == 0 else {}
+    assert parse.agent_platform_v1(jsonl([agent_line(0, status=status, **change)])) == []
+
+
+@pytest.mark.parametrize("case", list(AGENT_REFUSED))
+def test_an_output_that_is_not_probe_jsonl_is_refused(case):
+    data, said = AGENT_REFUSED[case]
+    with pytest.raises(parse.ParseError, match=f"^{said}$"):
+        parse.agent_platform_v1(data)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("index", 0.0), ("status", 200.0), ("status", True), ("body_length", 12.0), ("body_length", 1e3), ("markers", [0.0]),
+     ("markers", [False]), ("truncated", 1)],
+)
+def test_an_agent_probe_float_never_reaches_a_record(key, value):
+    # Whole numbers only, matched by exact type: a float can be whole and a bool is an int to isinstance.
+    line = agent_line(0, status=200, content_type="html", markers=[2])
+    line[key] = value
+    with pytest.raises(parse.ParseError, match=rf"^agent probe line 1: {key} is not "):
+        parse.agent_platform_v1(jsonl([line]))
+    # The control: the line as it was decides Langflow, and every number in its record is an int.
+    [record] = parse.agent_platform_v1(jsonl([agent_line(0, status=200, content_type="html", markers=[2])]))
+    assert all(type(record[k]) is int for k in ("status", "body_length", "paths_answered", "paths_marked"))
+
+
+def test_the_agent_probe_refuses_a_line_that_repeats_a_key():
+    """Row 24 item 5: the probe's line is loaded with unique_keys, as the other per-line JSON loaders are, so a line that
+    repeats a key is refused rather than read with the last value (where a producer could hide the real status behind a
+    second one). Without it the line below parses as a 404 and names no platform, with no refusal."""
+    base = json.dumps(agent_line(0, status=200, content_type="html", markers=[0]))
+    doubled = base[:-1] + ', "status": 404}'  # a second status key after a valid line
+    with pytest.raises(parse.ParseError, match="holds a key twice"):
+        parse.agent_platform_v1((doubled + "\n").encode())
+
+
+def test_only_closed_words_reach_a_record():
+    # The content type and the challenge are closed words the probe chose; any other spelling is refused, so a
+    # server's own header value can never ride into a record.
+    for word in ("json", "html", "text", "other"):
+        [record] = parse.agent_platform_v1(jsonl([agent_line(0, status=200, content_type=word, markers=[3])]))
+        assert record["content_type"] == word
+    for word in ("basic", "bearer", "other", "none"):
+        [record] = parse.agent_platform_v1(jsonl([agent_line(0, status=200, content_type="text", challenge=word, markers=[3])]))
+        assert record["challenge"] == word
+    for key in ("content_type", "challenge"):
+        for bad in ("JSON", "text/html", "application/json; charset=utf-8", "Bearer", "nginx", " none", "", None, 1):
+            with pytest.raises(parse.ParseError, match=rf"^agent probe line 1: {key} is not a closed word$"):
+                parse.agent_platform_v1(jsonl([agent_line(0, **{key: bad})]))
+
+
+KNIGHTQUOTE = "KNIGHTQUOTE‮"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jsonl([agent_line(0, content_type=KNIGHTQUOTE)]),
+        jsonl([agent_line(0, challenge=KNIGHTQUOTE)]),
+        jsonl([agent_line(4, status=200, version=KNIGHTQUOTE)]),
+        jsonl([agent_line(0, body_sha256=KNIGHTQUOTE)]),
+        jsonl([agent_line(0, status=KNIGHTQUOTE)]),
+        jsonl([agent_line(0) | {"index": KNIGHTQUOTE}]),
+        jsonl([agent_line(0, markers=[KNIGHTQUOTE])]),
+        jsonl([agent_line(0, **{KNIGHTQUOTE: 1})]),
+        jsonl([{k: v for k, v in agent_line(0).items() if k != "status"} | {KNIGHTQUOTE: 1}]),
+        f"{KNIGHTQUOTE} not JSON\n".encode(),
+        f'"{KNIGHTQUOTE}"\n'.encode(),
+        jsonl([agent_line(0)]) + f'{{"index": 0, "{KNIGHTQUOTE}": 1}}\n'.encode(),
+    ],
+)
+def test_an_agent_probe_refusal_never_quotes_the_input(data):
+    with pytest.raises(parse.ParseError) as refused:
+        parse.agent_platform_v1(data)
+    said = str(refused.value)
+    assert "KNIGHTQUOTE" not in said and "‮" not in said, said
+    assert re.fullmatch(r"agent probe (line [0-9]+|output)[ :][A-Za-z0-9 ,'_:-]+", said), said
 # --- mcp_fuzz_v1 reads the output of Knight's own MCP fuzz client --------------------------------------
 # Each test below failed before its fix: knight.parse had no mcp_fuzz_v1, so every call raised AttributeError.
 FUZZ_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_fuzz"

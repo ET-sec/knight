@@ -1267,6 +1267,93 @@ def test_validate_takes_an_atlas_list_up_to_its_cap():
     assert profile.Profile(_in_lane("mcp", atlas=full)).atlas == tuple(full)
 
 
+# The agent fingerprint probe (agent-probe/probe.py): a call sets the scheme and the port, and nothing else. The path
+# list, each path's markers and its version key are fixed arguments of the profile, so they sit in the bytes
+# exec_sha256 hashes and in the argv args_sha256 hashes, and no call can add a path, a method, a header or a body.
+PROBE_HEAD = ["agent-probe", "--address", "{resolved_ip}", "--target", "{target}", "--scheme", "{mode}", "--port", "{inputs.port}",
+              "--rate", "{limits.requests_per_second_per_target}"]
+# Paths the probe never sends; /health is among them, since two platforms answer it differently.
+NEVER_SENT = ("/stdio", "/sse", "/mcp", "/api/tags", "/api/ps", "/v1/models", "/metrics", "/api/v1/config", "/health")
+
+
+def test_the_probe_profile_has_no_input_that_names_a_path_a_method_or_a_header():
+    prof = profile.load("scout", "agent-probe", catalog_profile="fingerprint")
+    data = prof.data
+    assert data["inputs"] == {"scheme": {"type": "enum", "values": ["http", "https"], "default": "http"}, "port": {"type": "port"}}
+    assert data["mode_input"] == "scheme" and data["egress_port"] == "port" and prof.egress_port_input == "port"
+    assert prof.tool_class == "recon" and prof.image == "build:agent-probe" and data["catalog_profile"] == "fingerprint"
+    assert data["parser"] == "agent_platform_v1" and data["evidence"] == ["stdout_jsonl"]
+    # At least one request per listed path, in each mode.
+    from knight import parse
+
+    assert data["estimate"] == {"requests_at_least": {"http": len(parse.AGENT_PATHS), "https": len(parse.AGENT_PATHS)}}
+    # The only slots: the approved address, the call's target, its port and the scope's per-target rate.
+    for mode, argv in data["argv_by_profile"].items():
+        slots = {a for a in argv if profile.SLOT.match(a)}
+        assert slots == {"{resolved_ip}", "{target}", "{inputs.port}", "{limits.requests_per_second_per_target}"}, mode
+    for name in ("path", "paths", "method", "header", "headers", "body", "url", "marker", "version_key"):
+        with pytest.raises(profile.ProfileError, match=f"unknown input '{name}'"):
+            prof.values({"scheme": "http", "port": 80, name: "/x"})
+    for bad in ({"scheme": "ftp", "port": 80}, {"scheme": "http", "port": 0}, {"scheme": "http", "port": "80"}, {"scheme": "http"}):
+        with pytest.raises(profile.ProfileError):
+            prof.values(bad)
+    # A slot value that reads as a flag never fills: a target of --path would be refused before the tool runs.
+    with pytest.raises(profile.ProfileError, match="would read as a flag"):
+        prof.argv({"scheme": "http", "port": 80}, {"target": "--path", "limits.requests_per_second_per_target": "50"})
+
+
+def _probe_groups(argv: list[str]) -> list[tuple[str, list[tuple[str, ...]], str | None]]:
+    """The argv after the fixed head, read back as (path, markers, version key) per path, in order."""
+    groups: list[tuple[str, list[tuple[str, ...]], str | None]] = []
+    rest = list(argv)
+    while rest:
+        flag = rest.pop(0)
+        if flag == "--path":
+            groups.append((rest.pop(0), [], None))
+        elif flag in ("--substring", "--key"):
+            groups[-1][1].append((flag, rest.pop(0)))
+        elif flag == "--key-value":
+            groups[-1][1].append((flag, rest.pop(0), rest.pop(0)))
+        elif flag == "--version-key":
+            assert groups[-1][2] is None
+            groups[-1] = (groups[-1][0], groups[-1][1], rest.pop(0))
+        else:
+            raise AssertionError(f"unexpected argument {flag!r}")
+    return groups
+
+
+def test_the_probe_profile_path_list_equals_the_table():
+    from knight import parse
+
+    prof = profile.load("scout", "agent-probe", catalog_profile="fingerprint")
+    want = []
+    for index, path in enumerate(parse.AGENT_PATHS):
+        markers = []
+        for m in parse.AGENT_PATH_MARKERS[index]:
+            if m.kind == "substring":
+                markers.append(("--substring", m.text))
+            elif m.value is None:
+                markers.append(("--key", m.text))
+            else:
+                markers.append(("--key-value", m.text, m.value))
+        version = parse.AGENT_PATH_VERSION[index]
+        want.append((path, markers, ".".join(version) if version else None))
+    assert set(prof.data["argv_by_profile"]) == {"http", "https"}
+    for mode, argv in prof.data["argv_by_profile"].items():
+        head = [a.replace("{mode}", mode) for a in PROBE_HEAD]
+        assert argv[:len(head)] == head, mode
+        # Each path of the table once, in the table's order, with its markers in the order the parser counts them
+        # and its version key, and nothing else.
+        assert _probe_groups(argv[len(head):]) == want, mode
+    paths = [p for p, _, _ in want]
+    assert paths == list(parse.AGENT_PATHS) and len(paths) == len(set(paths)) <= parse.AGENT_PATHS_MAX
+    assert paths == ["/", "/healthz", "/rest/settings", "/api/v1/ping", "/api/v1/version", "/api/v1/settings", "/health_check",
+                     "/api/version", "/sandbox", "/.well-known/oauth-protected-resource"]
+    for path in NEVER_SENT:
+        assert path not in paths and all(path not in argv for argv in prof.data["argv_by_profile"].values()), path
+    # The Inspector's API sits under /api/ and takes a token; no path is sent there for it.
+    inspector = next(p for p in parse.AGENT_PLATFORMS if p.id == "mcp-inspector")
+    assert not any(row.path.startswith("/api/") for row in inspector.paths)
 # M5 PR5 5.7: the three mcp-fuzz profiles take typed inputs only, a port, the one mode word and for the definitions
 # run a bounded relist count, so no text from a model or a server reaches the command line; and each names ATLAS ids
 # under `atlas` and no ATT&CK list, since an `attack` list reaches call entries, Joust verdicts and the Navigator layer

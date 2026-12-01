@@ -100,8 +100,9 @@ def test_the_plan_docs_say_what_the_plan_code_does():
 
 
 def test_the_rule_set_docs_say_what_the_registry_does():
-    """The docs describe the rule set registry, what a knight-plan/2 plan records and the failure cap, and
-    claim nothing pull request 2 builds."""
+    """The docs describe the rule set registry, what a knight-plan/2 plan records and the failure cap. `knight plan
+    --rules` is built, and it is named in how-knight-decides.md; the architecture
+    page does not name it."""
     decides = (ROOT / "docs" / "how-knight-decides.md").read_text()
     arch = (ROOT / "docs" / "architecture.md").read_text()
     for part in ("`knight-plan/2`", "`rule_modules`", "`rules_sha256`", "a change belongs in a new rule set",
@@ -111,8 +112,13 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
-    for text in (decides, arch):
-        assert "knight plan --rules" not in text and "`--rules`" not in text
+    assert "`knight plan --rules <id>`" in decides
+    assert "always plans with it" not in decides and "this version holds one set" not in decides
+    assert "knight plan --rules" not in arch and "`--rules`" not in arch
+    # The advisor refusal under ai-1 and mcp-1 is on the path that makes a plan; the dry run asks no advisor under any set.
+    assert "`knight plan` refuses to make a plan while `[advisor]`" in decides
+    assert "`knight plan --dry-run` asks no advisor under any set" in decides
+    assert "`knight plan` refuses while `[advisor]`" not in decides
 
 
 def test_the_wrapper_docs_say_what_slice_3_6_built():
@@ -482,6 +488,36 @@ def _safety_rate(data: dict, entry: dict) -> str:
     from knight import profile
 
     argv = [arg for template in data["argv_by_profile"].values() for arg in template]
+    if data["build"] == "agent-probe":
+        # Read before the per-target branch, since the probe takes the scope's rate too. probe.py main sends the GETs of
+        # its list in turn: one fetch per path in one loop, each started at least 1 / --rate seconds after the one
+        # before it started, and fetch returns at the reply or at the request's cut.
+        probe = (ROOT / "agent-probe" / "probe.py").read_text()
+        assert argv.count("--rate") == len(data["argv_by_profile"]), "the probe profile no longer passes --rate in each mode"
+        for template in data["argv_by_profile"].values():
+            assert template[template.index("--rate") + 1] == "{limits.requests_per_second_per_target}", \
+                "the probe profile no longer fills --rate from the scope's per-target rate"
+        deadline = re.search(r"\nDEADLINE_SECONDS = ([0-9]+)", probe)
+        assert deadline, "agent-probe/probe.py no longer sets DEADLINE_SECONDS where this test reads it"
+        for line in ("gap = 1 / a.rate", "wait = last + gap - time.monotonic()", "now = last = time.monotonic()",
+                     "for index, group in enumerate(a.groups):",
+                     "fetch(a, index, group, min(now + DEADLINE_SECONDS, end), context)"):
+            assert line in probe, f"agent-probe/probe.py no longer holds {line!r} where this test reads the pace"
+        # One connection and one send per fetch, and fetch called from the loop alone.
+        for word, count in (("fetch(", 2), ("create_connection(", 1), ("sendall(", 1)):
+            assert probe.count(word) == count, f"agent-probe/probe.py names {word} {probe.count(word)} times"
+        # Nothing starts beside the sends. The one thread is each fetch's own deadline timer, whose watchdog only shuts
+        # that fetch's sockets down and sends nothing.
+        for word in ("asyncio", "gather(", "create_task(", "start_soon(", "TaskGroup(", "Thread(", "ThreadPool",
+                     "ProcessPool", "concurrent", "multiprocessing", "subprocess", "selectors", "os.fork"):
+            assert word not in probe, f"agent-probe/probe.py names {word}; say in docs/SAFETY.md what it sends at once"
+        assert re.findall(r"threading\.\w+", probe) == ["threading.Event", "threading.Timer"], \
+            "agent-probe/probe.py uses threading beyond its one deadline timer"
+        watchdog = probe.split("    def watchdog() -> None:\n", 1)[1].split("\n\n", 1)[0]
+        assert "sock.shutdown(socket.SHUT_RDWR)" in watchdog and not re.search(r"send|connect|request\(", watchdog), \
+            "the probe's deadline watchdog does more than shut its sockets down"
+        return (f"1 GET at a time, each after the last reply or its {deadline.group(1)} second cut, and at most "
+                f"{profile.DEFAULT_RATE} a second per target")
     if "{limits.requests_per_second_per_target}" in argv:
         text = f"{profile.DEFAULT_RATE} a second per target"
         caps = {"crawler": (ROOT / "crawler" / "crawl.py", r"a\.rate = min\(a\.rate, ([0-9.]+)\)"),

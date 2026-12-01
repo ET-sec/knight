@@ -1261,3 +1261,32 @@ def test_the_property_suite_reads_the_tracked_gate() -> None:
                    if p.is_file() and p.name.endswith(rule_or_data)}
         assert on_disk == tracked, f"{folder}/ holds rule or data files git does not track: {sorted(on_disk - tracked)}"
     assert (ROOT / "policy" / "gate.rego") == GATE
+
+
+def test_the_generators_single_port_copy_is_the_catalogs() -> None:
+    """generator.SINGLE_PORT is a hand-kept copy of the tool and profile pairs the catalog marks single_port, and the
+    generator gives each such call an egress_port. A drift of the copy would stop the suite drawing single-port cases for
+    a profile, with nothing else to catch it. This holds the copy equal to the catalog's single_port lists and fails when
+    either side drops a pair."""
+    want = {(name, profile) for name, tool in TOOLS.items() for profile in (tool.get("single_port") or [])}
+    assert generator.SINGLE_PORT == want
+    # The copy catches a dropped pair: the set with one pair removed no longer equals the catalog's.
+    assert (generator.SINGLE_PORT - {next(iter(generator.SINGLE_PORT))}) != want
+
+
+def test_the_generators_technique_copy_is_the_catalogs() -> None:
+    """generator.TECHNIQUES is a hand-kept copy of the lane and class pairs the catalog allows, and no other test holds
+    it to the catalog. The gate reads a call's class the way call_class does: a tool with a `profiles` map takes each
+    profile's class, a tool without one takes its own class, each paired with every lane the tool lists. A silent drift
+    of the copy would seed the property suite with cases that never reach a real lane and class, or that miss one, the
+    way the single_port copy once drifted with nothing to catch it. This holds the copy equal to the catalog and fails
+    when either side drops an entry."""
+    want: set[str] = set()
+    for tool in TOOLS.values():
+        classes = set((tool.get("profiles") or {}).values()) if tool.get("profiles") else (
+            {tool["class"]} if tool.get("class") else set())
+        want |= {f"{lane}/{cls}" for lane in tool.get("lanes", []) for cls in classes}
+    assert len(generator.TECHNIQUES) == len(set(generator.TECHNIQUES)) == len(want)
+    assert set(generator.TECHNIQUES) == want
+    # The copy catches a dropped entry: the same set with one technique removed no longer equals the catalog's.
+    assert set(generator.TECHNIQUES[:-1]) != want

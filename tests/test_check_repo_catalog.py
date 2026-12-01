@@ -39,6 +39,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "agent-scan").mkdir()
     (tmp_path / "mcpfuzz").mkdir()
     (tmp_path / "mcp-call").mkdir()
+    (tmp_path / "agent-probe").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -495,6 +496,24 @@ def test_an_in_house_tool_builds_from_its_code_folder(check):
         tools["scrapling"]["code"] = "osint/"
 
     assert "catalog: scrapling code osint/ must be an existing folder holding an in_house tool's code" in check(third_party_code)
+
+
+def test_the_agent_probe_is_current_in_house_with_its_folder_and_needs_its_profile(check):
+    # Entered as proposed and promoted to current later, with its live test.
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["agent-probe"]
+    assert (entry["status"], entry["origin"], entry["code"], entry["lanes"], entry["class"]) == ("current", "in_house", "agent-probe/", ["scout"], "recon")
+    assert entry["profiles"] == {"fingerprint": "recon"} and entry["single_port"] == ["fingerprint"]
+    assert entry["upstream"] == "https://github.com/ET-sec/knight" and "GET only" in entry["notes"]
+    # The in-house entry with its folder passes.
+    assert check() == []
+    # Without its folder it fails.
+    (check.root / "agent-probe").rmdir()
+    assert "catalog: agent-probe code agent-probe/ must be an existing folder holding an in_house tool's code" in check()
+    (check.root / "agent-probe").mkdir()
+    # A copy with the profile file removed fails, since the gate would allow a call Knight has no profile to run.
+    (check.root / "profiles" / "scout" / "agent-probe.fingerprint.yaml").unlink()
+    errors = check()
+    assert any("catalog: agent-probe has no profile file in lane scout" in e for e in errors), errors
 
 
 def test_an_osint_source_needs_its_osint_map(check):

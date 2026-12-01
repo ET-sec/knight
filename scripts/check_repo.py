@@ -6294,6 +6294,182 @@ def check_python_cleanup(errors: list[str], tree: facts.Tree | None = None, guar
             errors.append(f"{rel}:{start}: the last stage {base} and does not run PIP_GUARD (scripts/check_repo.py), "
                           "joined by &&, after its last RUN, ADD or COPY --from, so pip or ensurepip left in it builds green")
 
+# A hard rule on the length of functions, held by machine against a committed baseline:
+# LONG_FUNCTIONS lists every function in src/knight over LONG_FUNCTION lines with its length. A listed function
+# may be at most GROWTH_ALLOWED lines over its recorded length, a function over LONG_FUNCTION lines must be listed,
+# and a row whose function is gone or now LONG_FUNCTION lines or fewer is stale. A function is its module's dotted
+# name (Class.method, outer.inner) in one file, so one renamed or moved to another file is unlisted and its old row is
+# stale. Only `--record-long-functions` writes the file, when changes are merged, never in a feature's own pull
+# request.
+LONG_FUNCTION = 150
+GROWTH_ALLOWED = 10
+LONG_FUNCTIONS = "scripts/long-functions.txt"
+LONG_FUNCTIONS_HEAD = ("# Re-recorded with `python scripts/check_repo.py --record-long-functions` only when changes are "
+                       "merged, never inside a feature's own pull request; each row is a file, a function and its length in lines.")
+# The path takes the rest of the row before the last two fields, so a file name with a space still reads back.
+LONG_ROW = re.compile(r"(\S.*) (\S+) ([1-9][0-9]*)")
+
+
+def function_lengths(source: str | bytes, filename: str = "<unknown>") -> dict[str, int]:
+    """Each function's length in lines, from its def line to its last line (decorators left out), by its dotted name.
+
+    A name the module defines twice, such as a property's getter and setter, counts at its longest. Bytes are parsed
+    as Python reads a module, a byte order mark or a coding line included. The walk keeps its own stack, so a deep
+    expression never reaches the interpreter's recursion limit.
+    """
+    out: dict[str, int] = {}
+    stack: list[tuple[ast.AST, str]] = [(ast.parse(source, filename=filename), "")]
+    while stack:
+        node, prefix = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = prefix + child.name
+                out[name] = max(out.get(name, 0), (child.end_lineno or child.lineno) - child.lineno + 1)
+                stack.append((child, name + "."))
+            elif isinstance(child, ast.ClassDef):
+                stack.append((child, prefix + child.name + "."))
+            else:
+                stack.append((child, prefix))
+    return out
+
+
+def read_long_functions(text: str) -> tuple[dict[tuple[str, str], int], list[str]]:
+    """The baseline's rows, (file, function) to length, and what in the text cannot be read."""
+    lines = text.split("\n")
+    problems = []
+    if lines[0] != LONG_FUNCTIONS_HEAD:
+        # The rows are still read, so a re-record over a file whose first line changed prints what it raised.
+        problems.append(f"{LONG_FUNCTIONS}: its first line is not the line that says when it is re-recorded")
+    rows: dict[tuple[str, str], int] = {}
+    # A first line that is some other comment is passed over; one that is a row is read as a row.
+    start = 1 if lines[0].startswith("#") else 0
+    for n, line in enumerate(lines[start:], start=start + 1):
+        if not line or line.startswith("#"):
+            continue
+        m = LONG_ROW.fullmatch(line)
+        if m is None:
+            problems.append(f"{LONG_FUNCTIONS}:{n}: {line[:120]!r} is not a path, a function name and a whole number of lines")
+            continue
+        key = (m.group(1), m.group(2))
+        if not _measured(key[0]):
+            problems.append(f"{LONG_FUNCTIONS}:{n}: names a file outside src/knight/: {key[0]}")
+        elif key in rows:
+            problems.append(f"{LONG_FUNCTIONS}:{n}: lists {key[0]} {key[1]} twice")
+        else:
+            rows[key] = int(m.group(3))
+    return rows, problems
+
+
+def long_function_problems(rows: dict[tuple[str, str], int], now: dict[str, dict[str, int]]) -> list[str]:
+    """What breaks the rule: `rows` is the baseline, `now` each file's function_lengths as the tree stands."""
+    problems = []
+    for (path, name), recorded in sorted(rows.items()):
+        lines = now.get(path, {}).get(name)
+        if lines is None or lines <= LONG_FUNCTION:
+            why = "no longer exists" if lines is None else f"is now {lines} lines, {LONG_FUNCTION} or fewer"
+            problems.append(f"{LONG_FUNCTIONS}: {path} {name} is listed but {why}: remove the row (a removal is always "
+                            "allowed and needs no re-record)")
+        elif lines - recorded > GROWTH_ALLOWED:
+            problems.append(f"{path}: {name} is {lines} lines, {recorded} recorded in {LONG_FUNCTIONS}: a listed function "
+                            f"may be at most {GROWTH_ALLOWED} lines over its recorded length, and that is counted from the "
+                            f"recorded number, so it is {GROWTH_ALLOWED} lines per function between landings, not per "
+                            f"change; move the new logic into a named function with typed inputs and one typed result, "
+                            f"called from {name}")
+    for path in sorted(now):
+        for name, lines in sorted(now[path].items()):
+            if lines > LONG_FUNCTION and (path, name) not in rows:
+                problems.append(f"{path}: {name} is {lines} lines and is not listed in {LONG_FUNCTIONS}: a function over "
+                                f"{LONG_FUNCTION} lines is listed only by --record-long-functions when changes are "
+                                "merged, so split it into named functions that each do one thing; a function renamed "
+                                "or moved to another file is not listed either, so a long one keeps its name and file")
+    return problems
+
+
+def rerecord(rows: dict[tuple[str, str], int], now: dict[str, dict[str, int]]) -> tuple[dict[tuple[str, str], int], list[str]]:
+    """The baseline as the tree stands, and one line for each row added, lowered, raised or removed, in that order."""
+    new = {(path, name): lines for path, found in now.items() for name, lines in found.items() if lines > LONG_FUNCTION}
+    changes = (
+        [f"added {p} {n} {new[p, n]}" for p, n in sorted(new.keys() - rows.keys())]
+        + [f"lowered {p} {n} {rows[p, n]} -> {new[p, n]}" for p, n in sorted(new.keys() & rows.keys()) if new[p, n] < rows[p, n]]
+        + [f"raised {p} {n} {rows[p, n]} -> {new[p, n]}" for p, n in sorted(new.keys() & rows.keys()) if new[p, n] > rows[p, n]]
+        + [f"removed {p} {n}" for p, n in sorted(rows.keys() - new.keys())]
+    )
+    return new, changes
+
+
+def long_functions_text(rows: dict[tuple[str, str], int]) -> str:
+    return LONG_FUNCTIONS_HEAD + "\n" + "".join(f"{p} {n} {lines}\n" for (p, n), lines in sorted(rows.items()))
+
+
+def _measured(name: str) -> bool:
+    """A file the check measures: a Python source under src/knight/, in any case, as check_src_layout reads the tree."""
+    return name.casefold().startswith("src/knight/") and name.casefold().endswith(SOURCE_SUFFIXES)
+
+
+def _function_lengths_now(tree: facts.Tree) -> tuple[dict[str, dict[str, int]], list[str]]:
+    """function_lengths of every tracked source under src/knight/ that the working tree holds, and each file that
+    cannot be read or parsed, by name."""
+    now: dict[str, dict[str, int]] = {}
+    problems = []
+    for name in tree.names():
+        if not _measured(name) or not tree.path(name).is_file():
+            continue
+        try:
+            now[name] = function_lengths(tree.path(name).read_bytes(), name)
+        except (OSError, SyntaxError, ValueError, RecursionError) as exc:
+            problems.append(f"long functions: {name} cannot be read or parsed: {type(exc).__name__}: {exc}")
+    return now, problems
+
+
+def check_long_functions(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """No function in src/knight grows past its row in LONG_FUNCTIONS, or past LONG_FUNCTION lines unlisted."""
+    source = tree or facts.Tree(ROOT)
+    try:
+        rows, problems = read_long_functions(source.read(LONG_FUNCTIONS))
+    except FileNotFoundError:
+        errors.append(f"{LONG_FUNCTIONS} is missing; it lists every function in src/knight over {LONG_FUNCTION} lines")
+        return
+    except (OSError, ValueError) as exc:
+        errors.append(f"{LONG_FUNCTIONS} cannot be read as text: {type(exc).__name__}: {exc}")
+        return
+    now, unread = _function_lengths_now(source)
+    if unread:
+        # A file that is not measured could hide a long function, so nothing else is said until it reads.
+        errors.extend(problems + unread)
+        return
+    errors.extend(problems + long_function_problems(rows, now))
+
+
+def record_long_functions() -> int:
+    """Write LONG_FUNCTIONS as the tree stands, printing each function added and each number raised or lowered.
+
+    What the old file holds that cannot be read is printed first, and its readable rows are still compared, so a raise
+    is never printed as an addition. A source file that cannot be read or parsed writes nothing: exit 1.
+    """
+    source = facts.Tree(ROOT)
+    path = ROOT / LONG_FUNCTIONS
+    rows: dict[tuple[str, str], int] = {}
+    if path.is_file():
+        try:
+            rows, problems = read_long_functions(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            problems = [f"{LONG_FUNCTIONS} cannot be read as text: {type(exc).__name__}: {exc}"]
+        for line in problems:
+            print("note:", line)
+    now, unread = _function_lengths_now(source)
+    if unread:
+        for line in unread:
+            print("error:", line)
+        print(f"{LONG_FUNCTIONS} not written")
+        return 1
+    new, changes = rerecord(rows, now)
+    for line in changes:
+        print(line)
+    path.write_text(long_functions_text(new), encoding="utf-8")
+    print(f"wrote {LONG_FUNCTIONS}: {len(new)} function{'' if len(new) == 1 else 's'} over {LONG_FUNCTION} lines")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -6302,6 +6478,8 @@ def main() -> int:
         help="fail on tools and bundled authorization data past their review date, and on example scopes and the injection suite's scope whose window has ended",
     )
     ap.add_argument("--record-renders", action="store_true", help="record diagram source hashes after npm run diagrams")
+    ap.add_argument("--record-long-functions", action="store_true",
+                    help=f"write {LONG_FUNCTIONS} as the tree stands, only when changes are merged")
     args = ap.parse_args()
     try:
         return run(args)
@@ -6337,6 +6515,10 @@ def run(args: argparse.Namespace) -> int:
     if args.record_renders:
         record_renders()
         return 0
+    # Read with a default: a caller that builds the arguments by hand, as the checker's own tests do, names only the
+    # flags it uses.
+    if getattr(args, "record_long_functions", False):
+        return record_long_functions()
     check_writing(errors)
     check_links(errors)
     check_facts(errors)
@@ -6388,6 +6570,7 @@ def run(args: argparse.Namespace) -> int:
     check_python_cleanup(errors)
     check_sensors(errors)
     check_data_map(errors)
+    check_long_functions(errors)
     for w in warnings:
         print("warning:", w)
     for e in errors:

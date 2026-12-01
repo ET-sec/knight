@@ -11,7 +11,7 @@ Acronyms used in this file: continuous integration (CI), Open Policy Agent (OPA)
 | GitHub Actions in `.github/workflows/` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
 | Python packages in `scripts/requirements.txt`, `crawler/requirements.txt`, `garak/requirements.txt`, `agent-scan/requirements.txt` and `requirements-dev.txt` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
 | Node packages in `package.json` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
-| Base images in the Dockerfiles of `crawler/`, `guard/`, `lab/counter/`, `lab/lure/`, `osint/` and `zap/` | Dependabot (`docker`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
+| Base images in the Dockerfiles of every folder `.github/dependabot.yml` lists for the `docker` ecosystem | Dependabot (`docker`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
 | Juice Shop in `lab/compose.yaml` | Dependabot (`docker-compose`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
 | Every pin above, plus the upstream images in `profiles/*/*.yaml`, the release binaries the workflows download (OPA, gitleaks, Grype, gVisor's runsc; through the workflows' OPA version, also the OPA release `knight opa install` installs, which `src/knight/opa.py` pins by SHA-256), the Alpine packages the Dockerfiles install by exact revision, and the image each build folder builds | The tool freshness workflow | Daily |
 

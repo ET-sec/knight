@@ -19,7 +19,7 @@ import dockerargv
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import binding, cli, container, daemons, images, parse, profile, run, tools
+from knight import advisor, binding, cli, container, daemons, gate, images, parse, profile, run, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
@@ -237,6 +237,41 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert classes and {name for name, c in classes.items() if c in {"exploit", "capture"}} == {"mcp/mcp-call/call", "mcp/mcp-call/call_token"}
 
 
+# Knight's agent fingerprint probe entered the catalog as proposed, and became current with
+# the live test that needs the gate to allow it. Failed before the
+# promotion: the gate refused every call to it for its status alone, and the advisor's menu left it out.
+PROBE_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+              "target": "juice-shop.lab.test", "egress_port": 8080}
+
+
+@needs_opa
+def test_tools_list_and_the_advisor_menu_offer_the_agent_probe_as_its_fingerprint_profile(verified, capsys):  # noqa: F811 - fixtures
+    assert tools.catalog()["agent-probe"]["status"] == "current"
+    assert gate.ask(PROBE_CALL, verified[0]).allow
+    # The call still names its one port, or the gate refuses it (catalog single_port).
+    assert not gate.ask({k: v for k, v in PROBE_CALL.items() if k != "egress_port"}, verified[0]).allow
+    # The status alone allowed it: the same call against the same catalog with the entry put back to proposed is refused.
+    text = (ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8")
+    entry = "    agent-probe:\n      lanes: [scout]\n      class: recon\n      status: current\n"
+    assert text.count(entry) == 1
+    demoted = text.replace(entry, entry.replace("status: current", "status: proposed")).encode()
+    decision = gate.ask(PROBE_CALL, verified[0], catalog=demoted)
+    assert not decision.allow and 'tool "agent-probe" has status "proposed", which the gate refuses' in decision.reasons
+    # The menu the advisor proposes from offers it with its port and its one mode word, the scheme.
+    (item,) = [m for m in advisor.menu() if m["tool"] == "agent-probe"]
+    assert (item["lane"], item["profile"], item["class"]) == ("scout", "fingerprint", "recon")
+    assert set(item["inputs"]) == {"port", "scheme"} and item["inputs"]["scheme"]["values"] == ["http", "https"]
+    # knight tools list names it with its status, its origin and the profile it runs as.
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("agent-probe "))
+    assert "runs as: scout/agent-probe/fingerprint" in lines[at + 1]
+    assert cli.main(["tools", "list", "--json"]) == 0
+    row = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}["agent-probe"]
+    assert (row["status"], row["origin"], row["runnable"], row["builds"]) == ("current", "in_house", ["scout/agent-probe/fingerprint"], ["agent-probe"])
+    assert row["grandfathered"] is None
+
+
 def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeypatch):
     # Milestones chosen here, so a catalog change to a real milestone never decides this test.
     real = tools.catalog
@@ -257,6 +292,35 @@ def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeyp
     assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
+# nuclei stays idle. Its image folder is pinned and only the daily tool freshness job builds
+# it; the catalog keeps it grandfathered until M6, so knight run refuses a call to it before the gate is asked, no
+# profile runs it, the advisor's menu leaves it out and knight tools build builds nothing for it. Passes before and
+# after the folder arrives, and for the grandfather list: a loadable profile is handed in, so the profile is not what
+# refuses it.
+def test_nuclei_is_still_refused_by_knight_run_and_left_out_of_the_menu(verified, home, docker, monkeypatch, capsys):  # noqa: F811 - fixtures
+    assert tools.catalog()["nuclei"]["grandfathered"] == "M6" and "nuclei" in tools.grandfathered()
+    nmap = profile.load("scout", "nmap")
+    with monkeypatch.context() as patched:
+        patched.setattr(run.profile, "load", lambda *a, **k: nmap)
+        patched.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("nuclei reached the gate"))
+        for name in ("detect", "default-logins", "kev-verify"):
+            call = dict(SCAN, lane="infra", tool="nuclei", profile=name)
+            result = run.execute(call, verified[0], verified[2], dry_run=True)
+            assert result.status == "refused" and result.record is None
+            assert result.reasons == ["'nuclei' is on the catalog's grandfather list, which knight run refuses until "
+                                      "the milestone that builds its lane takes it off"]
+    assert docker.calls == []
+    assert not any(m["tool"] == "nuclei" for m in advisor.menu())
+    assert "nuclei" not in tools.folders()
+    assert cli.main(["tools", "list", "--json"]) == 0
+    row = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}["nuclei"]
+    assert (row["grandfathered"], row["runnable"], row["builds"], row["wrapper"]) == ("M6", [], [], None)
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("nuclei "))
+    assert lines[at + 1].split() == ["runs", "as:", "grandfathered", "until", "M6;", "knight", "run", "refuses", "it"]
+
+
 def test_the_holder_image_is_in_the_harness_image_scan_coverage():
     # The holder image (container.Docker.holder_image, folder HOLDER_FOLDER) is a
     # harness image, so it joins HARNESS_IMAGES and tools.folders, which knight tools build and scan and doctor's scan
@@ -270,9 +334,9 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    # The three osint sources share one folder, built once; the holder, the mcpfuzz folder and the egress proxy are
-    # harness images too; the third-party folders are left to knight tools install.
-    assert built == ["broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
+    # The three osint sources share one folder, built once; the holder, the mcpfuzz folder, the egress proxy and the
+    # agent probe are harness images too; the third-party folders are left to knight tools install.
+    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
     assert "osint: knight-osint:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
@@ -285,7 +349,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
+    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):
@@ -443,7 +507,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the eleven Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the sixteen Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -460,10 +524,10 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The eleven Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The sixteen Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
-# The images whose cleanup compiles the standard library first (the lab's four do not).
-COMPILED = {"agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
+# The images whose cleanup compiles the standard library first (the lab's six do not).
+COMPILED = {"agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
 
 
 def probed(tag: str) -> dict:
@@ -474,19 +538,20 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the eleven Python images, built as it is built for real: the crawler, garak and Snyk Agent Scan
-    as the debut install's images (images.ensure), Knight's own four by images.ready, and the lab's four by the lab's
-    compose file, as the lab job builds them (Q-B), under compose's own tags."""
+    """The tag of one of the sixteen Python images, built as it is built for real: the crawler, garak and Snyk Agent
+    Scan as the debut install's images (images.ensure), Knight's own seven by images.ready, and the lab's six by the
+    lab's compose file, as the lab job builds them (Q-B), under compose's own tags."""
     if name in ("agent-scan", "crawler", "garak"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("broker", "egress", "mcp-call", "mcpfuzz", "osint", "replay"):
+    if name in ("agent-probe", "broker", "egress", "mcp-call", "mcpfuzz", "osint", "replay"):
         return images.ready(name, daemon=daemons.lanes())
     from knight import lab
     service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),
                     "lab/assistant": ("canary", "knight-lab-assistant:local"),
                     "lab/ledgerapi": ("ledgerapi", "knight-lab-ledgerapi:local"),
-                    "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp"))
+                    "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local"),
+                    "lab/agents": ("n8n", "knight-lab-agents:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 

@@ -168,8 +168,8 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(doc, dict) or list(doc) != ["verification"]:
         return [f"{TABLE_PATH}: the file holds one top-level key, verification"]
     body = doc["verification"]
-    if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp"} or type(body["version"]) is not int or body["version"] < 1:
-        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai and mcp (verify/ai.py and verify/mcp.py check them)"]
+    if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "scout"} or type(body["version"]) is not int or body["version"] < 1:
+        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp and scout (verify/ai.py, verify/mcp.py and verify/scout.py check them)"]
     web = body["web"]
     if not isinstance(web, dict) or set(web) != {"zap_baseline"} or not isinstance(web["zap_baseline"], dict) or not web["zap_baseline"]:
         return [f"{TABLE_PATH}: verification.web holds zap_baseline, the rows for ZAP's baseline"]
@@ -181,8 +181,8 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
 
 def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
     """The web part of the table under `root`, its version and web rows, and the finding schema's criteria kinds it was
-    checked against; VerifyError says what is wrong. The ai and mcp rows (verify/ai.py and verify/mcp.py) are left out, so
-    the web part's hash is the one every web verdict carried before they came."""
+    checked against; VerifyError says what is wrong. The ai, mcp and scout rows (verify/ai.py, verify/mcp.py and
+    verify/scout.py) are left out, so the web part's hash is the one every web verdict carried before they came."""
     try:
         doc = yaml.safe_load((root / TABLE_PATH).read_text(encoding="utf-8"))
         schema = json.loads((root / FINDING_SCHEMA).read_text(encoding="utf-8"))

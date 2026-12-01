@@ -27,7 +27,7 @@ merged_slices: [
   "3.7a pull request 1", "3.7a pull request 2", "3.10 pull request 1",
   "3A pull request 1", "3A pull request 2", "3A pull request 3", "3B pull request 1",
   "4.0 pull request 1", "6.1 pull request 1", "6.2 pull request 1", "6.3 pull request 1", "6.4 pull request 1",
-  "M3b pull request 1a", "M5 pull request 1b", "M5 pull request 5", "M5 pull request 6",
+  "M3b pull request 1a", "M5 pull request 1b", "M5 pull request 5", "M5 pull request 6", "M5 pull request 8",
 ]
 facts:
   # Approvals and run credentials
@@ -452,6 +452,14 @@ facts:
     source: {python: replay/replay.py, name: DEADLINE_SECONDS}
     untagged:
       - 'send is cut at (\d+) seconds'
+  # Agent fingerprint probe (scout lane)
+  agent_version_cap:
+    # The longest version the probe prints and the parser keeps, in characters.
+    source: {python: src/knight/parse.py, name: AGENT_VERSION}
+    copies:
+      - {python: agent-probe/probe.py, name: MAX_VERSION}
+    untagged:
+      - 'digits and dots of at most (\d+) characters'
   scrapling_version:
     format: version
     source: {file: crawler/requirements.in, regex: '^scrapling\[fetchers\]==(\S+)$'}
