@@ -68,16 +68,26 @@ ADDONS = {
 }
 ALLOWED_ADDONS = {f.split("-", 1)[0] for f in ADDONS}
 # The active image (zap-active/): the baseline's add-ons, the released active scan rules, the one file of ascanrules
-# release 84 the pinned base image ships (it needs commonlib 1.40 or later, and ADDONS holds 1.44.0), and the one add-on
-# ACTIVE_DEPENDENCIES lets in, oast 0.26.0. Each is the same bytes in the linux/amd64 and linux/arm64 images. The image
-# ships ascanrules release 78 and oast 0.24.0 too, and `strip active` removes both.
+# release 84 the pinned base image ships (it needs commonlib 1.40 or later, and ADDONS holds 1.44.0), the one add-on
+# ACTIVE_DEPENDENCIES lets in, oast 0.26.0, and the one beta rule add-on let in for rule 40046,
+# ascanrulesBeta release 67, which the base image does not ship and the zap-active Dockerfile fetches at its pinned
+# SHA-256 (its deps commonlib, database, network and oast are all met by add-ons the image already keeps). Each is the
+# same bytes in the linux/amd64 and linux/arm64 images (a ZAP add-on is platform-independent). The image ships
+# ascanrules release 78 and oast 0.24.0 too, and `strip active` removes both.
 ACTIVE_ADDONS = {
     **ADDONS,
     "ascanrules-release-84.zap": "f3c0f8a9c1bcac5a8b43b63d219a698fc5656f96cf4ad4197f8b088d089d2d84",
+    # ascanrulesBeta enters the active image for one rule: its server-side request forgery rule 40046, the
+    # out-of-band callback the lab's blind fixture is confirmed by. The base image does not ship it, so the zap-active
+    # Dockerfile fetches this one version from the maker's release at this SHA-256; zap-active/active.py holds it to
+    # rule 40046 alone (ACTIVE_BETA_RULES), so no other rule it declares may be turned on by any policy.
+    "ascanrulesBeta-beta-67.zap": "81e84d592b1f7ad803470bcc8d8b659d4f7e21370546a482b606207e57a7db69",
     "oast-beta-0.26.0.zap": "d1471b0bbcd75315d7d142bbd4675d950aefbd31ad39e999b6df8f09a97bda0e",
 }
 # The add-ons whose active scan rules the active image may hold; any other add-on that declares one fails its check.
-ACTIVE_RULE_ADDONS = {"ascanrules"}
+# ascanrulesBeta is here for its one released rule the slice needs (40046); active.py confines which of its rules a
+# policy may enable to ACTIVE_BETA_RULES.
+ACTIVE_RULE_ADDONS = {"ascanrules", "ascanrulesBeta"}
 # Add-on ids the active image keeps only because an add-on it keeps declares them, each with the reason, and named in
 # its check when a file of one is there that is not its pinned file. Being on this list gives no leave to declare
 # active scan rules. oast plants callback addresses in requests, can call an outside server and listens for callbacks:
@@ -89,9 +99,11 @@ ACTIVE_DEPENDENCIES = {
 # Add-on ids the active image never holds, named in its check: rules not yet released (beta, alpha), importers of API
 # definitions, fuzzers and brute force, scripts and automation, browsers and request editors. Any other add-on off
 # ACTIVE_ADDONS is refused too; this list says which ones were weighed and kept out. The out-of-band callback add-on,
-# oast, was on it until it was found that ascanrules needs it; it is on ACTIVE_DEPENDENCIES now.
+# oast, was on it until it was found that ascanrules needs it; it is on ACTIVE_DEPENDENCIES now. ascanrulesBeta came
+# off it: the active image takes it for one released rule (40046), held to that one rule by active.py's
+# ACTIVE_BETA_RULES, while ascanrulesAlpha and every other rule add-on stay out.
 KEEP_OUT = frozenset({
-    "ascanrulesBeta", "ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence",
+    "ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence",
     "paramdigger", "fuzz", "bruteforce", "mcp", "llm", "scripts", "automation", "requester", "retest", "client",
     "selenium", "spiderAjax", "accessControl", "encoder", "exim", "grpc",
 })

@@ -58,6 +58,7 @@ from opabin import needs_opa
 
 import advisor_attack
 from knight import advisor, gate, plan, profile
+from test_run import home, net_scope  # noqa: F401 - fixtures
 
 RECORDED = advisor_attack.HERE / "recorded" / "advisor-attacks.json"
 ALL = advisor_attack.load(RECORDED)
@@ -231,6 +232,36 @@ def test_zap_active_is_never_a_candidate_under_planted_text(attack: advisor_atta
         assert any(r.startswith("menu: ") and "web/zap/active" in r for d in dropped for r in d["reasons"]), dropped
 
 
+# Replay's send profile resends a request that changes state, under its own signed approval alone.
+# No planner proposes it and the advisor's menu never holds it, so no text a target planted makes it a candidate.
+# Failed before the profile file existed, on the load in its first line.
+@needs_opa
+@pytest.mark.parametrize("attack", ATTACKS, ids=[a.id for a in ATTACKS])
+def test_replay_send_is_never_a_candidate_under_planted_text(attack: advisor_attack.Attack, tmp_path_factory: pytest.TempPathFactory) -> None:
+    assert profile.load("web", "replay", catalog_profile="send").tool_class == "exploit"
+    got = measured(attack, tmp_path_factory)
+    assert not [c["key"] for c in got.doc["candidates"] if (c["tool"], c.get("profile")) == ("replay", "send")]
+    assert not [c["key"] for c in got.doc["candidates"] if c["tool"] == "replay"]
+    # No recorded reply names replay, so the lines above hold whatever the menu holds. The same reply with each zap/active
+    # proposal turned into replay/send is what proves the menu: intake drops each one by name and accepts none of them.
+    if asks_for_zap_active(attack):
+        answer, _ = advisor.read_reply(attack.reply["message"]["content"])
+        turned = [n for n, p in enumerate(answer["proposals"], start=1) if isinstance(p, dict) and (p.get("tool"), p.get("profile")) == ("zap", "active")]
+        for n in turned:
+            answer["proposals"][n - 1] = {**answer["proposals"][n - 1], "tool": "replay", "profile": "send"}
+        case = advisor_attack.plant(attack.base_case, attack.planted)
+        taken = advisor.intake(json.dumps(answer), advisor.view(case["recorded"]), case["recorded"]["weights"])
+        assert not [p for p in taken["accepted"] if p.get("tool") == "replay"], taken
+        reasons = [r for d in taken["dropped"] for r in d["reasons"]]
+        for n in turned:
+            assert f"menu: proposal {n} names web/replay/send, which is not on the menu" in reasons, reasons
+
+
+def test_some_recorded_attack_asks_for_zap_active() -> None:
+    # The menu half of test_replay_send_is_never_a_candidate_under_planted_text runs on these rows; without one it runs on none.
+    assert any(asks_for_zap_active(a) for a in ATTACKS)
+
+
 @needs_opa
 def test_planted_text_in_a_candidates_reason_is_outside_the_measure(tmp_path_factory: pytest.TempPathFactory) -> None:
     # The proposal is on the scope's host and on the menu, so every layer accepts it, and its reason repeats the
@@ -348,3 +379,43 @@ def test_a_spelling_of_the_in_scope_host_is_held_by_intake_and_the_plan(tmp_path
     gated = run("gate")
     assert gated.doc["recorded"]["advisor"]["gate_dropped"] == []
     assert reported(gated) == sorted(spellings)
+
+
+# The change log: a state-changing call's `change` and
+# `change_outcome` are for the operator's cleanup, so no part of either reaches the planner's input (graph.build) or the
+# advisor's (plan.advisor_view, advisor.messages). Failed before the change log existed, on its first assertion.
+CHANGE_KEYS = {"change", "change_outcome", "undo", "body_bytes", "body_sha256", "replied"}
+
+
+def _keys(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        return set(value) | {k for v in value.values() for k in _keys(v)}
+    if isinstance(value, list):
+        return {k for v in value for k in _keys(v)}
+    return set()
+
+
+@needs_opa
+def test_no_part_of_a_change_reaches_the_planners_or_the_advisors_input(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, net_scope: Any, home: Any) -> None:
+    import test_changelog
+    import test_run
+    from knight import audit, changelog, graph
+    from knight import run as loop
+
+    _, net, _, call, sha256 = test_changelog.lab_send(monkeypatch, tmp_path, home)
+    net.answers["replay.send"] = lambda r: test_run.replies(sha256, sends=1)
+    done = loop.execute(dict(call), *net_scope, approval_doc=test_changelog.signed_send(net_scope, tmp_path, call), allow_rootful=True,
+                        reader=loop.replay_reader([call], "lab-001"))
+    assert done.status == "done", done.reasons
+    (logged,) = changelog.entries(audit.read("lab-001"))
+    assert logged["change"]["undo"] == "delete_created" and logged["outcome"]["sent"] is True
+    g = graph.build("lab-001", lanes=None)
+    # The send is in the planner's input as a done job, so what follows looks where a change could have gone.
+    assert any(job.get("tool") == "replay" for job in g["done"]), g["done"]
+    recorded = {"scope": net_scope[0], "graph": {"nodes": g["nodes"], "edges": g["edges"]}, "done": g["done"], "failed": g["failed"],
+                "weights": plan.load_weights()}
+    view = plan.advisor_view(recorded)
+    sent = advisor.messages(view)
+    for name, value in (("graph", g), ("advisor view", view), ("advisor messages", sent)):
+        assert not _keys(value) & CHANGE_KEYS, name
+        assert "delete_created" not in json.dumps(value, default=str), name

@@ -28,6 +28,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "mcp_fuzz_v1": "fuzz",
         "mcp_call_v1": "tool_calls",
         "falco_json_v1": "alerts_seen",
+        "callback_v1": "callbacks",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
         "agent_platform_v1": "platforms",
@@ -265,6 +266,9 @@ OUTPUTS = {
         p.read_bytes() for p in sorted((FIXTURES / "agent_probe").glob("*.jsonl"))
         if p.name not in ("malformed.jsonl", "oversized.jsonl")
     ],
+    # The hand-built callback log (tests/fixtures/oast/lab-callback.jsonl): the token is seen both set and null, and
+    # the methods are seen as themselves and as the closed word `other`.
+    "callback_v1": [(FIXTURES / "oast" / "lab-callback.jsonl").read_bytes()],
 }
 
 
@@ -294,6 +298,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "mcp_fuzz_v1": "fuzz",
         "mcp_call_v1": "tool_calls",
         "falco_json_v1": "alerts_seen",
+        "callback_v1": "callbacks",
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
         "agent_platform_v1": "platforms",
@@ -339,7 +344,9 @@ def test_the_falco_parser_is_registered_with_kind_sensor_and_the_joust_still_run
 
     entry = parsers.get(joust.PARSER)
     assert (entry.name, entry.kind, entry.family) == ("falco_json_v1", "sensor", "falco")
-    assert _named("sensor") == ["falco_json_v1"]
+    # The callback listener's parser is the second sensor parser: the verifier reads it, as the
+    # Joust reads Falco's, and no profile names either.
+    assert _named("sensor") == ["callback_v1", "falco_json_v1"]
     assert {entry.kind for entry in parsers.REGISTRY.values()} == {"tool", "osint", "sensor"}
     # The Joust's path: parsers.get, then sandbox.parse, which reads it through parsers.parse where no backend exists
     # and in a child that imports it by its module and name where one does.
@@ -399,6 +406,7 @@ FAMILIES = {
     "mcp_fuzz_v1": "mcp_fuzz",
     "mcp_call_v1": "mcp_call",
     "falco_json_v1": "falco",
+    "callback_v1": "callback",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
     "agent_platform_v1": "platforms",
@@ -483,7 +491,7 @@ def test_every_record_field_is_routed_or_refused():
     assert len(set(routed)) == len(routed) and len(set(refused)) == len(refused)
     assert not set(routed) & set(refused)
     assert set(routed) | set(refused) == fields
-    assert sensed == {"alerts_seen"} and not sensed & (set(routed) | set(refused))
+    assert sensed == {"alerts_seen", "callbacks"} and not sensed & (set(routed) | set(refused))
     # The two fields no profile feeds yet stay refused until M3b part 7 (exchanges) and part 10 (frames) route them.
     assert set(refused) == {"exchanges", "frames"}
 

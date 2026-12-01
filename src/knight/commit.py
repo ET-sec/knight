@@ -332,6 +332,7 @@ def entry_data(
     anchor_admin: bool = False,
     anchor_sha256: str | None = None,
     source: dict[str, str | None] | None = None,
+    change: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
@@ -344,6 +345,8 @@ def entry_data(
     `anchor_sha256` then names the exact anchor the waiver came from. `source`, when the backend handed one, is
     recorded as `{address, reason}`: the address the call's guard gives the tool as its daemon reports it, or null and
     the fixed words that say why there is none (container.Commit); a call handed none keeps the entry's older shape.
+    `change` is the change log object of a call that can change data on its target (changelog.change), written only
+    when given, so every other entry keeps its bytes.
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -366,4 +369,6 @@ def entry_data(
         data["anchor_sha256"] = anchor_sha256
     if source is not None:
         data["source"] = {"address": source.get("address"), "reason": source.get("reason")}
+    if change is not None:
+        data["change"] = change
     return data

@@ -67,12 +67,16 @@ authority (container.trust_file).
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import io
+import ipaddress
 import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -92,6 +96,10 @@ VERIFY = "verify"
 AI = "ai"
 MCP = "mcp"
 AGENTS = "agents"
+# The oast profile: Knight's own callback listener and a blind fixture that calls back to it,
+# both on the one lab network (Path A, lab/oast/README.md). Out of PROFILES, as ai and mcp are: no CI step starts it,
+# and the pinned down line does not name it. down and status name it beside, so `knight lab up --oast` has a teardown.
+OAST = "oast"
 JOUST = "joust"
 # The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
 # test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash, ai
@@ -189,11 +197,12 @@ def _refuse_rootless() -> None:
 
 
 def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
-       joust: bool = False, tls: bool = False) -> str | None:
+       oast: bool = False, joust: bool = False, tls: bool = False) -> str | None:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
-    server ledgerline, with `agents`, the six static agent platform responders, with `tls`, the egress proxy's TLS
-    responder under a fresh lab pair, and with `joust`, Falco, after the lanes daemon says it runs rootful.
+    server ledgerline, with `agents`, the six static agent platform responders, with `oast`, Knight's callback
+    listener and the blind fixture that calls back to it, with `tls`, the egress proxy's TLS responder under a fresh
+    lab pair, and with `joust`, Falco, after the lanes daemon says it runs rootful.
 
     Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
     comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
@@ -206,7 +215,7 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     """
     if joust:
         _refuse_rootless()
-    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents))
+    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast))
     why = _up_lab(tuple(name for name, on in asked if on))
     if tls:
         _start_tls(ipv6=why is None)
@@ -381,7 +390,7 @@ def down() -> None:
     """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
     folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
     folder = tls_folder()
@@ -396,7 +405,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}
@@ -420,6 +429,27 @@ NET_SERVICE = "juice-shop"
 # The name compose gives the service's container, so knight lab status and down on the CI stand-in, whose daemon is
 # the lanes daemon too, see the same lab, and up_net there finds the container compose started.
 NET_CONTAINER = f"{PROJECT}-{NET_SERVICE}-1"
+# The oast profile's listener (lab/compose.yaml): the compose service, the image the build tags, and the fixed port it
+# binds. oast_listener_endpoint reads the started listener from the daemon by the first two and reports the third.
+OAST_SERVICE = "oast-listener"
+OAST_IMAGE = "knight-lab-oast:local"
+OAST_LISTENER_PORT = 8888
+# What names one start of the listener: the container's full id as the daemon prints it, and the time the daemon says
+# it last started, in the daemon's own spelling. The two together are compared between a call's start and the verifier's
+# read, so a container made again (a new id) and one restarted in place (a new start time) both read as another listener.
+OAST_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+OAST_STARTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
+# The listener's interaction log (oast/listener.py LOG_NAME, under its evidence folder): a file it appends to, never
+# the container's log stream, which Knight does not read (Semgrep rule knight.no-container-logs).
+OAST_LOG_FILE = "/tmp/oast/interactions.jsonl"
+# The limit on the one docker cp that reads that file. docker cp writes it to standard output as a tar archive of one
+# member, so the stream's cap is the log's own (parse.CALLBACK_MAX_INPUT) and the archive's framing: a header, an
+# extended header Docker may add, the padding and the two closing blocks. Docker's own standard error is read to a
+# small bound, and any text there gives no log.
+OAST_LOG_SECONDS = 30
+OAST_LOG_STDERR_MAX = 4096
+OAST_TAR_FRAMING = 8192
+OAST_LOG_TAR_MAX = parse.CALLBACK_MAX_INPUT + OAST_TAR_FRAMING
 # The limit on one docker command up_net sends, a container start included; the health wait has its own bound.
 NET_DOCKER_SECONDS = 120
 # The most of each stream of one docker reply on knight-net that Knight reads, and the most of the daemon's words a
@@ -688,6 +718,210 @@ def up_net(daemon: daemons.Daemon, root: Path | None = None) -> str | None:
         raise LabError(f"{NET_CONTAINER} on {daemon.name} is {state} with image {image}, not running {spec.image}; run knight lab down --net first")
     _wait_healthy(daemon, env, spec)
     return why
+
+
+@dataclass(frozen=True)
+class OastEndpoint:
+    """Knight's callback listener as the daemon reports it: its IPv4 address on knight-lab, its port, and knight-lab's
+    subnet as a Classless Inter-Domain Routing (CIDR) range. The gate reads the address and port as input.oast_listener and input.oast_port, the subnet as
+    input.oast_network, and the run's tool arguments carry the address in the --oast-listener slot."""
+
+    address: str
+    port: int
+    network: str
+    # The one start of the listener this was read from: the container's full id and the daemon's record of when it last
+    # started. A read of another id, or of the same id started again, is another listener.
+    container: str
+    started_at: str
+
+
+@dataclass(frozen=True)
+class OastSnapshot:
+    """What the harness read of the listener's log just before an out-of-band call: the index of the last
+    interaction it held, -1 when it held none, and the byte length and the SHA-256 of the bytes read. The log is a file
+    in the listener's own writable layer, so the run record keeps these and the verifier counts the listener observed
+    only when its own read begins with the bytes the harness read."""
+
+    last_index: int
+    log_bytes: int
+    log_sha256: str
+
+
+def oast_listener_endpoint(daemon: daemons.Daemon) -> OastEndpoint | None:
+    """Knight's callback listener on `daemon`, read from the started container, or None when it is not up as exactly one
+    well-formed match.
+
+    The container must carry the oast profile's compose project and service labels and be the only such container, run
+    the image the build tagged, be running, and hold an IPv4 address inside knight-lab's subnet as the daemon reports
+    it. Zero or two matches, a wrong image, a stopped container, an address outside the range, an id or a start time
+    that is not in the daemon's shape, or any read that does not parse give None, and the caller refuses the OAST scan
+    rather than scan with no listener. Reads only (docker ps, container inspect, network inspect); it starts,
+    stops and changes nothing.
+    """
+    env = daemon.env()
+    # The one container carrying the oast listener's compose project and service labels, matched exactly.
+    try:
+        ps = _docker(daemon, env, "ps", "--all", "--no-trunc",
+                     "--filter", f"label=com.docker.compose.project={PROJECT}",
+                     "--filter", f"label=com.docker.compose.service={OAST_SERVICE}",
+                     "--format", "{{.ID}}", timeout=daemons.INSPECT_SECONDS)
+    except LabError:
+        return None
+    ids = ps.stdout.split()
+    if ps.returncode != 0 or len(ids) != 1 or not OAST_CONTAINER_ID.fullmatch(ids[0]):
+        return None
+    # Its running state, its health, its image, when it last started and its address on knight-lab, in one inspect.
+    # `{{json}}` is compact, so the networks object holds no space and the split keeps it whole. The listener must be
+    # healthy, not only running: its compose health check connects to its port, which it binds only once it has opened
+    # its log file, so a scan never starts in the moment the file does not exist yet.
+    try:
+        got = _docker(daemon, env, "container", "inspect", "--format",
+                      "{{.State.Running}} {{.State.Health.Status}} {{.Config.Image}} {{.State.StartedAt}} {{json .NetworkSettings.Networks}}",
+                      ids[0], timeout=daemons.INSPECT_SECONDS)
+    except LabError:
+        return None
+    parts = got.stdout.split(" ", 4)
+    if got.returncode != 0 or len(parts) != 5:
+        return None
+    running, health, image, started_at, nets_json = parts[0], parts[1], parts[2], parts[3], parts[4].strip()
+    if running != "true" or health != "healthy" or image != OAST_IMAGE or not OAST_STARTED_AT.fullmatch(started_at):
+        return None
+    try:
+        nets = json.loads(nets_json)
+        ip = ipaddress.ip_address(nets[NETWORK]["IPAddress"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+    subnet = _lab_subnet(daemon, env)
+    if ip.version != 4 or subnet is None or ip not in subnet:
+        return None
+    return OastEndpoint(str(ip), OAST_LISTENER_PORT, str(subnet), ids[0], started_at)
+
+
+def oast_listener_log(daemon: daemons.Daemon, endpoint: OastEndpoint) -> bytes | None:
+    """The whole interaction log of the listener of `endpoint`, as it stands now, or None when it cannot be read whole.
+
+    The log is the file the listener appends to (OAST_LOG_FILE), copied out of the container id by `docker cp` to
+    standard output, a tar archive read in memory to its cap and never written to disk (the container's
+    log stream is never read). The archive must be the one Docker writes for one file: exactly one member, a plain
+    regular file of that name, not sparse, no larger than the parser's own size cap, followed by the closing zero
+    blocks and nothing else. A stream past its cap, an archive of any other shape, a link in the
+    file's place, any text on docker's standard error, a docker cp that fails or does not finish, give None: the caller
+    never seals or judges part of a log. A copy that raced an append can end inside a line, so a log whose only fault
+    is an unterminated last line is read once more, and the second read is the answer. Reads only;
+    it starts, stops and changes nothing.
+    """
+    log = _copy_listener_log(daemon, endpoint)
+    if log and not log.endswith(b"\n"):
+        log = _copy_listener_log(daemon, endpoint)
+    return log
+
+
+def _copy_listener_log(daemon: daemons.Daemon, endpoint: OastEndpoint) -> bytes | None:
+    """One docker cp of the listener's log file, read as oast_listener_log says, or None."""
+    env = daemon.env()
+    try:
+        argv = daemon.argv("cp", f"{endpoint.container}:{OAST_LOG_FILE}", "-")
+        proc = daemons.bounded(argv, OAST_LOG_SECONDS, (OAST_LOG_TAR_MAX + 1, OAST_LOG_STDERR_MAX + 1), lambda p: p.kill(), env)
+    except (daemons.DaemonError, subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0 or len(proc.stdout) > OAST_LOG_TAR_MAX or proc.stderr:
+        return None
+    stream = bytes(proc.stdout)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as tar:
+            members = tar.getmembers()
+            if len(members) != 1:
+                return None
+            (member,) = members
+            if (member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.sparse is not None
+                    or member.name != os.path.basename(OAST_LOG_FILE) or member.size > parse.CALLBACK_MAX_INPUT):
+                return None
+            handle = tar.extractfile(member)
+            if handle is None:
+                return None
+            data = handle.read(parse.CALLBACK_MAX_INPUT + 1)
+    # RecursionError: tarfile reads each GNU long-name or pax header by recursion. OverflowError: a size at
+    # or past 2**63 makes it seek past what a C size holds. Only a hostile daemon writes either.
+    except (tarfile.TarError, OSError, EOFError, ValueError, RecursionError, OverflowError):
+        return None
+    if len(data) != member.size:
+        return None
+    # After the member's data, padded to a whole block, only the closing zero blocks: no second archive, no garbage.
+    rest = stream[member.offset_data + member.size + (-member.size % tarfile.BLOCKSIZE):]
+    if len(rest) < 2 * tarfile.BLOCKSIZE or rest.strip(b"\0"):
+        return None
+    return data
+
+
+def oast_interactions(log: bytes) -> list[dict[str, Any]] | None:
+    """Every interaction a listener's log holds, in its own order, or None when the log is not one the parser reads.
+
+    The log goes through the registry's callback_v1 entry, so each record holds its closed fields alone and no text a
+    caller wrote. A line the parser refuses, or an index out of order (a container started
+    again in place writes index 0 again after its earlier lines), gives None, never the lines before it.
+    """
+    try:
+        return parse.parse("callback_v1", log)
+    except parse.ParseError:
+        return None
+
+
+def oast_listener_interactions(daemon: daemons.Daemon, endpoint: OastEndpoint) -> list[dict[str, Any]] | None:
+    """Every interaction the listener of `endpoint` has recorded since it started, in its own order, or None when its
+    log cannot be read whole as that listener's (oast_listener_log, oast_interactions)."""
+    log = oast_listener_log(daemon, endpoint)
+    return None if log is None else oast_interactions(log)
+
+
+def oast_listener_last_index(daemon: daemons.Daemon, endpoint: OastEndpoint) -> int | None:
+    """The index of the last interaction the listener of `endpoint` holds now, -1 when it holds none, or None when its
+    log cannot be read (oast_listener_interactions). The harness reads it just before an OAST call begins and records it
+    beside the listener's fields, so only an interaction above it can confirm that call's finding."""
+    held = oast_listener_interactions(daemon, endpoint)
+    return None if held is None else len(held) - 1
+
+
+def oast_listener_snapshot(daemon: daemons.Daemon, endpoint: OastEndpoint) -> OastSnapshot | None:
+    """The snapshot the harness takes of the listener of `endpoint` just before an out-of-band call: the last index of
+    its log and the byte length and SHA-256 of the bytes it read, from one read of the log, or None when
+    the log cannot be read whole or the parser refuses it (oast_listener_log, oast_interactions)."""
+    log = oast_listener_log(daemon, endpoint)
+    held = None if log is None else oast_interactions(log)
+    if log is None or held is None:
+        return None
+    return OastSnapshot(len(held) - 1, len(log), hashlib.sha256(log).hexdigest())
+
+
+def oast_listener_end(daemon: daemons.Daemon, endpoint: OastEndpoint) -> dict[str, Any] | None:
+    """The byte length and the SHA-256 of the listener's log as the harness reads it once more when an out-of-band call
+    ends, or None when that read fails.
+
+    The bytes are kept whether or not the parser reads them: the verifier's own read must begin with them, and a log the
+    parser refuses is refused at that read in any case. The call has already run, so a failed read is recorded as null
+    and changes nothing else about it: any error out of the read is a failed read, never an error out of the call."""
+    try:
+        log = oast_listener_log(daemon, endpoint)
+    except Exception:  # noqa: BLE001 - a failed end read is recorded as null, never an error out of a call that ran
+        return None
+    return None if log is None else {"log_bytes": len(log), "log_sha256": hashlib.sha256(log).hexdigest()}
+
+
+def _lab_subnet(daemon: daemons.Daemon, env: dict[str, str]) -> ipaddress.IPv4Network | None:
+    """knight-lab's IPv4 subnet as the daemon reports it (its address-management config), or None when it cannot be read."""
+    try:
+        proc = _docker(daemon, env, "network", "inspect", "--format", "{{json .IPAM.Config}}", NETWORK, timeout=daemons.INSPECT_SECONDS)
+    except LabError:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        for entry in json.loads(proc.stdout) or []:
+            net = ipaddress.ip_network(entry["Subnet"], strict=False)
+            if net.version == 4:
+                return net
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+    return None
 
 
 def down_net(daemon: daemons.Daemon) -> None:

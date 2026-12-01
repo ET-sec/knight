@@ -5497,3 +5497,206 @@ def test_a_run_without_the_proxy_adds_nothing_to_section_9(verified, home, monke
     full, _clean = mcp_both_tiers(verified)
     assert [r[0] for r in fact_lines(full, 9)] == [
         "Risk classes of the profiles run, from the tool catalog: recon.", "Tool nmap, profile (empty): risk class recon, 1 run."]
+
+
+# --- A blind probe and its callback in the report ---------------------------
+# A probe an out-of-band scan sent is a finding only once Knight's callback listener records a request carrying its
+# token. Confirmed, it is in section 4 in both tiers, with callback lines in place of the replay lines. Not confirmed,
+# it is in no section of either tier and section 6 counts it under a line true of it. The chain is written by the run loop's record
+# writer and by knight verify itself, with the listener's two reads answered in the test (tests/test_verifier.py).
+def probe_report(tmp_path, signed, sent, log=b"", verify=True, up=True, monkeypatch=None, reject=None, keys=None):
+    """An out-of-band scan that sent `sent` (path, parameter, token), then knight verify against a listener whose log is
+    `log`; both tiers rendered, written and linted. The full and the sanitized text, lint's problems, and the findings."""
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    verified_scope = scope.verify(path, pub)
+    test_verifier.oast_scan(sent=sent)
+    if verify:
+        test_verifier.listening(monkeypatch, log, up=up)
+        test_verifier.verifier.verify(ENGAGEMENT, "v1", verified_scope, pub)
+    if reject is not None:
+        (f,) = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == reject]
+        findings.reject(ENGAGEMENT, f["id"], "checked by hand", "operator-1", keys[0], pub, verified_scope=verified_scope)
+    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
+    kept = {tier: report.write(model if tier == "full" else clean, tier, raw)[0] for tier, raw in raws.items()}
+    problems = [p for tier in kept for p in report.lint(kept[tier], ENGAGEMENT, scope=path, pub=pub, notes=NOTES)]
+    return unescaped(raws["full"]), unescaped(raws["sanitized"]), problems, findings.collect(ENGAGEMENT)
+
+
+def unescaped(raw: bytes) -> str:
+    """A rendered tier as its words read: the Markdown escapes and the code marks around each value taken off, so a
+    test names a line as a reader sees it. Taking them off adds no text, so a value that is absent stays absent."""
+    return re.sub(r"\\(.)", r"\1", raw.decode("utf-8")).replace("`", "")
+
+
+def probe_section(text, number):
+    """The lines of one numbered section of a rendered report, as probe_report hands it back (unescaped)."""
+    lines = text.split("\n")
+    starts = [i for i, line in enumerate(lines) if re.match(r"## [0-9]+\. ", line)]
+    at = next(i for i in starts if lines[i].startswith(f"## {number}. "))
+    end = next((i for i in starts if i > at), len(lines))
+    return "\n".join(lines[at:end])
+
+
+CB = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # gitleaks:allow (a stand-in callback token that opens nothing)
+CB_OTHER = "deadbeef-dead-beef-dead-beefdeadbeef"  # gitleaks:allow
+
+
+def test_a_confirmed_probe_is_in_section_4_of_the_full_tier_with_its_callback_lines(home, tmp_path, signed, monkeypatch):
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    full, _clean, problems, found = probe_report(tmp_path, signed, (("/zzcbpath", "zzcbparam", CB),), test_verifier.listener_log(None, CB), monkeypatch=monkeypatch)
+    (f,) = found
+    assert f["status"] == "verified" and problems == []
+    four = probe_section(full, 4)
+    assert f["id"] in four and "Blind server-side request forgery probe" in four
+    # Where it was seen, by the rules of any web finding: the path and the parameter's name, as the target wrote them.
+    assert "http://juice-shop.lab.test:3000/zzcbpath" in four and "parameter zzcbparam" in four
+    # The two severity words are Knight's own for a probe, and the line says so: ZAP reported no alert.
+    assert "Risk high, confidence low, in Knight's own fixed words for a probe of this rule: ZAP reported no alert for it." in four
+    assert "as ZAP reported them" not in four and "Reproduced by lane" not in four and "Criteria the replies were judged by" not in four
+    read = f["reproduce"]["chain_seq"]
+    assert f"read Knight's callback listener at audit chain entry {read}, and interaction 1 of its log carries a token the scan" in four
+    assert f["reproduce"]["evidence_sha256"] in four and f["reproduce"]["callback"]["interaction_sha256"] in four
+    # The interaction's hash is the listener's own figure for bytes Knight does not keep, and the line
+    # says so; the log, which Knight seals, is named as the evidence. Before, the hash stood bare beside the log's.
+    digest, log = f["reproduce"]["callback"]["interaction_sha256"], f["reproduce"]["evidence_sha256"]
+    assert f"The listener gives SHA-256 {digest} for that request's bytes: its own figure, for bytes Knight does not keep." in four
+    assert f"The listener's whole log, which Knight does keep, is evidence {log}." in four
+    assert f"of its log, SHA-256 {digest}" not in four
+    assert f"Verified: result reproduced by knight verify at audit chain entry {f['verification']['chain_seq']}" in four
+    assert f"judged on the read of the listener at audit chain entry {read}: a request carrying this call's token reached Knight's listener" in four
+    assert report.CALLBACK_LIMIT in four
+    # It is a finding, so the summary counts it, and section 6 holds no probe count.
+    assert "Verified findings: 1." in full and "Blind probes" not in full
+    # The listener's address is nowhere in the report.
+    assert test_verifier.CB_ADDRESS not in full
+
+
+def test_a_confirmed_probes_path_and_parameter_are_handles_in_the_sanitized_tier(home, tmp_path, signed, monkeypatch):
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    full, clean, problems, found = probe_report(tmp_path, signed, (("/zzcbpath", "zzcbparam", CB),), test_verifier.listener_log(None, CB), monkeypatch=monkeypatch)
+    (f,) = found
+    assert problems == []
+    four = probe_section(clean, 4)
+    # The same rules as any web finding's target text. The path, the parameter's name and the
+    # host are handles, and neither the raw id, the token nor the listener's address is there.
+    for raw in ("zzcbpath", "zzcbparam", "juice-shop.lab.test", f["id"], CB, test_verifier.CB_ADDRESS):
+        assert raw not in clean, raw
+    assert re.search(r"parameter P-[0-9a-f]+", four) and re.search(r"H-[0-9a-f]+", four)
+    # The finding itself, its severity line, its verdict and what a callback shows are there, in the same words. Its
+    # title is printed by the rule for any web finding's title: the rule's number, since the lab's answer key, the one
+    # list of titles this tier prints whole, does not name it.
+    assert f"Finding {report.keyed_id(ENGAGEMENT, f['id'])}: ZAP rule 40046" in four
+    assert "Risk high, confidence low, in Knight's own fixed words" in four
+    assert "Verified: result reproduced by knight verify" in four and report.CALLBACK_LIMIT in four
+    # The line that names the interaction and the sealed log is the full tier's alone, as the replay line is.
+    assert "Confirmed by a callback" in probe_section(full, 4) and "Confirmed by a callback" not in clean
+
+
+# Each state a probe no callback confirmed can be in: how probe_report brings it about, the statuses of its two probes,
+# and how many of them section 6 counts under each of its three lines (report.PROBE_LINES).
+UNCONFIRMED = {
+    "no verdict yet": ({"verify": False}, ["candidate", "candidate"], {"pending": 2}),
+    "dropped by knight verify": ({"log": "other"}, ["dropped", "dropped"], {"dropped": 2}),
+    "inconclusive, the listener not up": ({"up": False}, ["candidate", "candidate"], {"pending": 2}),
+    "rejected by the tester before any callback": ({"verify": False, "reject": "/zzprobepath"}, ["candidate", "dropped"], {"pending": 1, "rejected": 1}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNCONFIRMED))
+def test_a_probe_that_drew_no_callback_is_in_no_section_of_either_tier_and_a_line_true_of_it_counts_it(home, tmp_path, keys, signed, monkeypatch, case):
+    import test_verifier
+
+    report = importlib.import_module("knight.report")
+    kw, statuses, counted = UNCONFIRMED[case]
+    kw = dict(kw)
+    log = test_verifier.listener_log(CB_OTHER) if kw.pop("log", None) else b""
+    full, clean, problems, found = probe_report(tmp_path, signed, (("/zzprobepath", "zzprobeparam", CB), ("/zzsecond", "zzother", CB_OTHER.replace("d", "c"))),
+                                               log, monkeypatch=monkeypatch, keys=keys, **kw)
+    assert problems == []
+    assert sorted(f["status"] for f in found) == statuses
+    # Never shown as a finding, in either tier. No section names one: not its id, its title, its
+    # path or its parameter.
+    for text in (full, clean):
+        for raw in ("zzprobepath", "zzprobeparam", "zzsecond", "zzother", "Blind server-side request forgery probe", *(f["id"] for f in found)):
+            assert raw not in text, (case, raw)
+        assert "Verified findings: 0." in text and "Candidate findings no second tool has reproduced: 0." in text
+        six = probe_section(text, 6)
+        # How it does appear, in both tiers: each probe is counted under the one line whose words are
+        # true of it, and a state no probe is in prints no line.
+        for state, (words, said) in report.PROBE_LINES.items():
+            if state in counted:
+                assert f"{words}: {counted[state]}. {said}" in six, (case, state, six)
+            else:
+                assert words not in six, (case, state, six)
+        assert "Not verified:" not in six and "Dropped:" not in six
+        # That the listener recorded no callback is said only of a probe a read of the listener dropped. Before, every
+        # one of these states was counted under "whose callback Knight's listener did not record, not a finding", so a
+        # report rendered before knight verify said so of a callback that may sit in the listener's log unread.
+        assert "whose callback Knight's listener did not record" not in text and "Blind probes no callback confirmed" not in text
+        assert ("found no interaction carrying the request's token" in six) == ("dropped" in counted), (case, six)
+        assert ("Whether its callback arrived is not known" in six) == ("pending" in counted), (case, six)
+        # "Every finding was verified" is never printed above a probe that is not yet judged.
+        assert ("Every finding was verified" in six) == ("pending" not in counted), (case, six)
+    # The sanitized tier prints a finding by its keyed id and its rule's number, so those are what must be absent
+    # there: the raw words above could never be in it.
+    for f in found:
+        assert report.keyed_id(ENGAGEMENT, f["id"]) not in clean, (case, f["id"])
+    assert "ZAP rule 40046" not in clean, case
+
+
+def test_the_three_probe_lines_say_what_is_true_of_each_state_and_an_unknown_state_is_not_rendered():
+    report = importlib.import_module("knight.report")
+    probe = {"id": "F-x", "lane": "web", "status": "candidate"}
+    assert report._probe_state(probe) == "pending"
+    assert report._probe_state({**probe, "verification": None}) == "pending"
+    assert report._probe_state({**probe, "status": "dropped", "verification": {"result": "not_reproduced"}}) == "dropped"
+    assert report._probe_state({**probe, "status": "dropped", "verification": {"result": "rejected"}}) == "rejected"
+    # A state none of the three lines is true of refuses the report, never a count under words that may be false.
+    for odd in ({**probe, "status": "dropped"}, {**probe, "status": "dropped", "verification": {"result": "reproduced"}},
+                {**probe, "status": "verified", "verification": {"result": "reproduced"}}, {**probe, "status": "verified"}, {**probe, "status": None}):
+        with pytest.raises(report.ReportError, match="a state section 6 has no words for"):
+            report._probe_state(odd)
+    assert list(report.PROBE_LINES) == ["dropped", "rejected", "pending"]
+    dropped, rejected, pending = (said for _words, said in report.PROBE_LINES.values())
+    # Only the dropped line says a read found no callback; only the dropped and rejected lines say "not a finding".
+    assert "found no interaction" in dropped and "found no interaction" not in rejected + pending
+    assert "not a finding" in dropped and "not a finding" in rejected and "not a finding" not in pending
+    assert "is not known" in pending and "is not known" not in dropped + rejected
+    for said in (dropped, rejected, pending):
+        assert said.endswith("none is listed in this report.")
+
+
+def test_a_report_with_no_probe_holds_no_probe_line_and_a_mixed_one_lists_only_the_confirmed(home, tmp_path, signed, monkeypatch):
+    import test_verifier
+
+    full, clean, problems, found = probe_report(tmp_path, signed, (("/zzhit", "a", CB), ("/zzmiss", "b", CB_OTHER)), test_verifier.listener_log(CB), monkeypatch=monkeypatch)
+    assert problems == [] and sorted(f["status"] for f in found) == ["dropped", "verified"]
+    for text in (full, clean):
+        assert "Verified findings: 1." in text and "Blind probes a read of Knight's callback listener dropped: 1." in probe_section(text, 6)
+        assert "Blind probes not yet judged" not in text and "Blind probes the tester rejected" not in text
+    assert "zzhit" in probe_section(full, 4) and "zzmiss" not in full and "zzmiss" not in clean
+    # A chain with no probe renders no such line: the golden reports, which hold none, pin that byte for byte.
+    for name in ("golden-lab-5-full.md", "golden-lab-5-sanitized.md", "golden-lab-full.md"):
+        assert "Blind probes" not in (ROOT / "tests" / "fixtures" / "report" / name).read_text(encoding="utf-8"), name
+
+
+def test_a_confirmed_probe_the_tester_rejected_is_listed_in_section_6_as_any_rejected_finding_is(home, tmp_path, keys, signed, monkeypatch):
+    import test_verifier
+
+    full, clean, problems, found = probe_report(tmp_path, signed, (("/zzcbpath", "zzcbparam", CB),), test_verifier.listener_log(CB), monkeypatch=monkeypatch,
+                                               reject="/zzcbpath", keys=keys)
+    (f,) = found
+    assert problems == [] and f["status"] == "dropped" and f["verification"]["result"] == "rejected"
+    # It drew a callback, so it is a finding the tester dropped, not a probe to count.
+    six = probe_section(full, 6)
+    assert "Dropped:" in six and f["id"] in six and "rejected" in six and "Blind probes" not in full
+    assert "zzcbpath" not in clean and "zzcbparam" not in clean

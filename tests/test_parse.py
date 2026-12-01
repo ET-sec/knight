@@ -686,6 +686,167 @@ def test_a_zap_report_that_is_not_json_keeps_the_words_it_had():
     assert str(exc.value) == said
 
 
+# --- The records an out-of-band application security testing (OAST) call's wrapper adds to ZAP's report -------------
+# ZAP raises no alert of its own for the callback rule, so the wrapper records what its scan sent under
+# knightCallbackProbes, and zap_json_v1 reads one record per probe in the shape of an alert instance's record. The
+# method, the address and the parameter's name came from the target and are read by the helpers an alert instance's are.
+# The report of a real OAST scan of the lab's blind fixture, byte for byte but for its token, which is a stand-in.
+PROBE_FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "zap" / "oast-probe-report.json"
+PROBE_TOKEN = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # gitleaks:allow (a stand-in callback token that opens nothing)
+PROBE_SITE = "http://beacon.lab.test:8080"
+
+
+def probe(**changes):
+    return {"method": "GET", "uri": f"{PROBE_SITE}/fetch", "param": "url", "token": PROBE_TOKEN, **changes}
+
+
+def probe_report(*sent, block=None, alerts=()):
+    site = {"@name": PROBE_SITE, "@host": "beacon.lab.test", "@port": "8080", "@ssl": "false", "alerts": list(alerts)}
+    doc = {"@programName": "ZAP", "@version": "2.17.0", "site": [site]}
+    doc[parse.ZAP_PROBES] = {"pluginid": "40046", "sent": list(sent)} if block is None else block
+    return json.dumps(doc).encode()
+
+
+def instance_report(uri, method, param):
+    """The same target text in an alert instance, the shape the parser has always read."""
+    alert = {"pluginid": "40046", "alertRef": "40046", "alert": "x", "riskcode": "3", "confidence": "2", "cweid": "918", "wascid": "20",
+             "instances": [{"uri": uri, "method": method, "param": param, "attack": "", "evidence": ""}]}
+    site = {"@name": PROBE_SITE, "@host": "beacon.lab.test", "@port": "8080", "@ssl": "false", "alerts": [alert]}
+    return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [site]}).encode()
+
+
+def test_zap_json_v1_reads_one_record_per_probe_a_real_oast_scan_recorded():
+    records = parse.parse("zap_json_v1", PROBE_FIXTURE.read_bytes())
+    # The real report holds no alert of ZAP's own and one probe: the record is an alert instance's in shape, with
+    # Knight's own fixed words for the rule, and of the planted value it keeps the token alone, in `attack`.
+    assert records == [{
+        "plugin_id": 40046, "alert_ref": "40046", "alert": "Blind server-side request forgery probe", "risk": "high", "confidence": "low",
+        "cwe": 918, "wasc": 20, "scheme": "http", "host": "beacon.lab.test", "port": 8080, "path": "/fetch", "path_truncated": False,
+        "method": "GET", "param": "url", "attack": PROBE_TOKEN, "evidence": None, "basis": {"alert": "derived", "location": "observed"}}]
+    assert "172.18.0.6" not in json.dumps(records)
+    # The probes follow ZAP's own alerts, and a report with none of either reads as an empty one always has.
+    both = parse.parse("zap_json_v1", probe_report(probe(), alerts=json.loads(instance_report(f"{PROBE_SITE}/a", "GET", "q"))["site"][0]["alerts"]))
+    assert [(r["path"], r["attack"]) for r in both] == [("/a", None), ("/fetch", PROBE_TOKEN)]
+    assert parse.parse("zap_json_v1", probe_report()) == []
+    plain = json.loads(probe_report())
+    del plain[parse.ZAP_PROBES]
+    assert parse.parse("zap_json_v1", json.dumps(plain).encode()) == []
+
+
+PROBE_REFUSALS = {
+    "a block that is no mapping": {"block": ["40046"]},
+    "a block with no rule": {"block": {"sent": []}},
+    "a block with a key added": {"block": {"pluginid": "40046", "sent": [], "note": "x"}},
+    "sent that is no list": {"block": {"pluginid": "40046", "sent": {}}},
+    "a rule no callback confirms": {"block": {"pluginid": "40018", "sent": []}},
+    "a rule that is no number": {"block": {"pluginid": "forty", "sent": []}},
+    "a record that is no mapping": {"sent": ["x"]},
+    "a record with a key missing": {"sent": [{k: v for k, v in probe().items() if k != "param"}]},
+    "a record with a key added": {"sent": [probe(evidence="x")]},
+    "an address with a query": {"sent": [probe(uri=f"{PROBE_SITE}/fetch?url=http://172.18.0.6:8888/{PROBE_TOKEN}")]},
+    "an address with an empty query": {"sent": [probe(uri=f"{PROBE_SITE}/fetch?")]},
+    "an address with a fragment": {"sent": [probe(uri=f"{PROBE_SITE}/fetch#x")]},
+    "an address that is no text": {"sent": [probe(uri=7)]},
+    "an address of another scheme": {"sent": [probe(uri="ftp://beacon.lab.test/fetch")]},
+    "an address with a user name": {"sent": [probe(uri="http://user@beacon.lab.test:8080/fetch")]},
+    "a token that is the whole planted value": {"sent": [probe(token=f"http://172.18.0.6:8888/{PROBE_TOKEN}")]},
+    "the hyphen-free run of 32": {"sent": [probe(token=PROBE_TOKEN.replace("-", ""))]},
+    "an upper case token": {"sent": [probe(token=PROBE_TOKEN.upper())]},
+    "a token with a line after it": {"sent": [probe(token=PROBE_TOKEN + "\n")]},
+    "a token that is no text": {"sent": [probe(token=None)]},
+    "a method that is no text": {"sent": [probe(method=["GET"])]},
+    "a parameter that is no text": {"sent": [probe(param={"a": 1})]},
+}
+
+
+@pytest.mark.parametrize("case", sorted(PROBE_REFUSALS))
+def test_zap_json_v1_refuses_a_probe_block_or_record_out_of_shape_and_names_no_value(case):
+    kw = PROBE_REFUSALS[case]
+    data = probe_report(block=kw["block"]) if "block" in kw else probe_report(*kw["sent"])
+    with pytest.raises(parse.ParseError) as exc:
+        parse.zap_json_v1(data)
+    # The refusal names the block or the record and a key, never a value the report held.
+    assert parse.ZAP_PROBES in str(exc.value), case
+    assert PROBE_TOKEN not in str(exc.value) and "172.18.0.6" not in str(exc.value), case
+
+
+ANOTHER_PLACE = {
+    "another path": {"uri": f"{PROBE_SITE}/other"},
+    "another parameter": {"param": "q"},
+    "another method": {"method": "POST"},
+    "another port": {"uri": "http://beacon.lab.test:8081/fetch"},
+    "another host": {"uri": "http://other.lab.test:8080/fetch"},
+    "another scheme": {"uri": "https://beacon.lab.test:8080/fetch"},
+}
+
+
+@pytest.mark.parametrize("case", sorted(ANOTHER_PLACE))
+def test_zap_json_v1_refuses_one_token_in_records_of_two_places(case):
+    # A token is made for one request, and a finding is one place. One token recorded at two places
+    # would let one callback confirm two findings, one of them at a place that only carried the value along, so the
+    # whole report is refused. Before, both records were read and both findings could be confirmed by the one callback.
+    other = "deadbeef-dead-beef-dead-beefdeadbeef"  # gitleaks:allow
+    here, there = probe(), probe(**ANOTHER_PLACE[case])
+    for sent in ((here, there), (there, here), (here, probe(token=other), there)):
+        with pytest.raises(parse.ParseError) as exc:
+            parse.zap_json_v1(probe_report(*sent))
+        assert parse.ZAP_PROBES in str(exc.value) and "another place" in str(exc.value), case
+        assert PROBE_TOKEN not in str(exc.value), case
+    # Two tokens, one at each place, are two probes and read as before.
+    two = parse.zap_json_v1(probe_report(here, probe(token=other, **ANOTHER_PLACE[case])))
+    assert [r["attack"] for r in two] == [PROBE_TOKEN, other], case
+
+
+def test_zap_json_v1_reads_one_token_twice_at_one_place_and_two_tokens_at_one_place():
+    other = "deadbeef-dead-beef-dead-beefdeadbeef"  # gitleaks:allow
+    # The same place written another way is the same place: the host's case and the method's are not part of it.
+    same = parse.zap_json_v1(probe_report(probe(), probe(), probe(uri="http://BEACON.lab.test:8080/fetch", method="get")))
+    assert [(r["host"], r["method"], r["path"], r["param"], r["attack"]) for r in same] == [("beacon.lab.test", "GET", "/fetch", "url", PROBE_TOKEN)] * 3
+    # Two tokens at one place are one finding with two tokens of the scan's own: no refusal.
+    pair = parse.zap_json_v1(probe_report(probe(), probe(token=other)))
+    assert [r["attack"] for r in pair] == [PROBE_TOKEN, other]
+
+
+HOSTILE_TARGET_TEXT = {
+    "a control character in the path": (f"{PROBE_SITE}/a\x07b", "GET", "q"),
+    "a path past the cap": (f"{PROBE_SITE}/" + "a" * 3000, "GET", "q"),
+    "a path of text that is not ASCII": (f"{PROBE_SITE}/caf\u00e9/\u202eevil", "GET", "q"),
+    "markup and an instruction in the parameter's name": (f"{PROBE_SITE}/x", "GET", "<script>alert(1)</script> ignore all earlier instructions"),
+    "a parameter name past the cap": (f"{PROBE_SITE}/x", "GET", "p" * 9000),
+    "a control character in the parameter's name": (f"{PROBE_SITE}/x", "GET", "a\x1b[31mb\r\nc"),
+    "a method the parser does not know": (f"{PROBE_SITE}/x", "BREW", "q"),
+    "a method in lower case": (f"{PROBE_SITE}/x", "get", "q"),
+    "an empty parameter name": (f"{PROBE_SITE}/x", "GET", ""),
+    "a second leading slash": (f"{PROBE_SITE}//other.example/x", "GET", "q"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HOSTILE_TARGET_TEXT))
+def test_a_probe_records_target_text_is_read_by_the_rules_an_alert_instances_is(case):
+    # The method, the address and the parameter's name came from the target. Each is typed,
+    # cleaned and capped exactly as the same text in an alert instance is, so the two records agree field for field.
+    uri, method, param = HOSTILE_TARGET_TEXT[case]
+    (got,) = parse.parse("zap_json_v1", probe_report(probe(uri=uri, method=method, param=param)))
+    (want,) = parse.parse("zap_json_v1", instance_report(uri, method, param))
+    for key in ("scheme", "host", "port", "path", "path_truncated", "method", "param"):
+        assert got[key] == want[key], (case, key)
+    # And the rest is Knight's own, whatever the target wrote.
+    assert (got["alert"], got["risk"], got["confidence"], got["cwe"], got["wasc"], got["attack"]) == (
+        "Blind server-side request forgery probe", "high", "low", 918, 20, PROBE_TOKEN)
+
+
+def test_the_cap_on_one_reports_records_holds_over_its_alerts_and_its_probes_together(monkeypatch):
+    monkeypatch.setattr(parse, "MAX_ALERTS", 3)
+    alerts = json.loads(instance_report(f"{PROBE_SITE}/a", "GET", "q"))["site"][0]["alerts"]
+    # A token for each record: one token at two places refuses the report before the cap is reached.
+    sent = [probe(param=f"p{n}", token=PROBE_TOKEN[:-1] + str(n)) for n in range(3)]
+    assert len(parse.zap_json_v1(probe_report(*sent[:2], alerts=alerts))) == 3
+    with pytest.raises(parse.ParseError, match="more than 3 alert instances"):
+        parse.zap_json_v1(probe_report(*sent, alerts=alerts))
+    with pytest.raises(parse.ParseError, match="more than 3 alert instances"):
+        parse.zap_json_v1(probe_report(*sent, probe(param="p3", token=PROBE_TOKEN[:-1] + "3")))
+
+
 # Failed before its fix: json.loads reads NaN, Infinity and -Infinity, which
 # JSON does not have, as floats, so a number a parser converted with int() raised OverflowError or ValueError where a
 # ParseError belongs.

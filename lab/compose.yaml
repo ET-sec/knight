@@ -503,6 +503,61 @@ services:
       retries: 3
       start_period: 10s
 
+  # The oast profile's two services (lab/oast/README.md): Knight's own out-of-band application
+  # security testing (OAST) callback listener and a blind fixture that calls back to it. They start only with the
+  # `oast` profile: `knight lab up --oast`. Both share the one internal lab network, knight-lab. One image,
+  # built here from lab/oast (base pinned by digest, the lure's), by the listener, which starts first. The listener is
+  # the exact oast/listener.py, copied into the folder, on knight-oast.lab.test:8888; it writes its callback evidence
+  # to its own writable layer, so it alone of the lab services runs without a read-only root, dropping every
+  # capability and keeping no-new-privileges like the rest. The blind fixture, beacon.lab.test:8080, has a read-only
+  # root; it calls back to the listener only when its weakness path is reached (lab/oast/server.py). Both listen above
+  # 1024, so neither needs the lure's port sysctl.
+  oast-listener:
+    profiles: [oast]
+    build: oast
+    image: knight-lab-oast:local
+    pull_policy: build
+    command: [listener]
+    networks:
+      lab:
+        aliases: [knight-oast.lab.test]
+    read_only: false
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8888), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  beacon:
+    profiles: [oast]
+    image: knight-lab-oast:local
+    pull_policy: never
+    command: [beacon]
+    networks:
+      lab:
+        aliases: [beacon.lab.test]
+    depends_on:
+      oast-listener:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The Joust's sensor: Falco, watching the kernel the lab shares through its eBPF probe. It starts only
   # with the `joust` profile, which lab.up(joust=True) names for the live Joust test alone; `knight lab up` never
   # starts it, and lab.up refuses the profile on a rootless daemon. Its settings are the load test's run 3 set and

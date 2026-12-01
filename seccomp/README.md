@@ -32,7 +32,7 @@ The list started from twelve names. No rule of the default allows seven of them 
 
 ## replay
 
-Knight's replay tool (`replay/`, profiles `profiles/web/replay.request.yaml` and `profiles/web/replay.active.yaml`, each setting `seccomp: replay`) runs under `replay.json`, cut by the same five names as `zap-active.json`. The replay profile is verify class, but the gate classes a replay of exploit work as exploit class work (`call_class`), and every replay, a replay of exploit work included, runs under this Knight profile and none under Docker's default. The replay profile takes a `finding` input, so `check_seccomp` holds `replay.remove` to the same three names as an exploit class profile's list. A standard library HTTP client has no use for any of the five.
+Knight's replay tool (`replay/`, profiles `profiles/web/replay.request.yaml`, `profiles/web/replay.active.yaml` and `profiles/web/replay.send.yaml`, each setting `seccomp: replay`) runs under `replay.json`, cut by the same five names as `zap-active.json`. The request and active profiles are verify class, and the send profile, which resends a request that changes state, is exploit class by catalog; the gate also classes a replay of exploit work as exploit class work (`call_class`), and every replay, a replay of exploit work included, runs under this Knight profile and none under Docker's default. Each replay profile takes a `finding` input, so `check_seccomp` holds `replay.remove` to the same three names as an exploit class profile's list. A standard library HTTP client has no use for any of the five.
 
 ## mcp-call
 

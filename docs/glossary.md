@@ -7,6 +7,8 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Knight | The red team agent in this repo |
 | WHOIS | The protocol's own name for the registry lookup that names who holds a domain or an address block |
 | RDAP | Registration Data Access Protocol, the JSON successor to WHOIS that `rdap` queries |
+| OAST | Out-of-band application security testing: confirming a blind weakness by a callback the target makes to a listener Knight runs on the lab, rather than by a reply in the same request |
+| BOAST | The name of one public out-of-band callback server the `oast` add-on can point at; Knight's `zap-active` build refuses it, along with any other off-lab callback host, so a scan never reaches an outside server |
 | MITRE | The name of the not-for-profit that publishes ATT&CK and ATLAS |
 | HPKE | Hybrid Public Key Encryption (RFC 9180), the scheme an engagement's evidence is sealed under |
 | RFC | Request for Comments, the Internet Engineering Task Force's numbered standards series |

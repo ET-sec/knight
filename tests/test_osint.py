@@ -4440,7 +4440,9 @@ def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(sig
     # A fetcher's call has an id, so its guard carries the call's labels and an --until.
     (kw,) = started
     assert re.fullmatch(r"[0-9a-f]{32}", kw["call_id"]) and kw["attempt"] == 1 and kw["deadline"] < kw["until"]
-    assert {k: v for k, v in kw.items() if k not in ("call_id", "deadline", "until")} == {"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "attempt": 1, "step": None}
+    # Every guard start takes three more keywords; a fetcher's guard opens no callback leg and is no OAST call's.
+    assert {k: v for k, v in kw.items() if k not in ("call_id", "deadline", "until")} == {"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "attempt": 1, "step": None,
+                                                                                        "callback": None, "callback_port": None, "oast": False}
 
 
 # --- The osint guard opens only TCP 443 -----------------------------------------

@@ -581,7 +581,7 @@ def test_an_osint_source_needs_its_osint_map(check):
 
 
 def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
-    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "profiles/ai"))
+    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
     path = check.root / "catalog" / "verification.yaml"
     real = yaml.safe_load(path.read_text())
 
@@ -608,7 +608,7 @@ def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
 
 
 def test_the_ai_rows_match_the_garak_profiles_probes_and_the_canary_oracle(tmp_path, monkeypatch):
-    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "profiles/ai"))
+    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
     path = check.root / "catalog" / "verification.yaml"
     real = yaml.safe_load(path.read_text())
 

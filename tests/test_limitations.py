@@ -2459,15 +2459,19 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
 
     gap, effect, closed = _row_with(_gap_rows(), "ZAP's `active` profile runs one rule family")
     for phrase in ("`web/zap/active`", "exploit class", "its own signed approval", "`autonomy.allow_never_auto`",
-                   "runs only on knight-net", "`lab-1`", "40018", "query string of GET requests", "POST form",
+                   "runs only on knight-net", "`lab-1`", "40018", "`lab-oast-1`", "40046", "server-side request forgery",
+                   "ranks beta", "only when a callback to Knight's listener confirms it", "never on the alert alone",
+                   "query string of GET requests", "POST form",
                    "`seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
                    "prediction", "`ci_stand_in`", "test evidence"):
         assert phrase in effect, phrase
-    for phrase in ("active image first runs green against the lab on GitHub", "two-account replayer", "OAST"):
+    for phrase in ("active image first runs green against the lab on GitHub", "two-account replayer"):
         assert phrase in closed, phrase
+    # The callback server is built, so the cell no longer lists it as to come.
+    assert "callback server" not in closed and "OAST" not in closed
     prof = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
     assert prof["class"] == "exploit" and prof["seccomp"] == "zap-active"
-    assert prof["inputs"]["policy"]["values"] == ["lab-1"]
+    assert prof["inputs"]["policy"]["values"] == ["lab-1", "lab-oast-1"]
     table = yaml.safe_load((ROOT / "catalog" / "verification.yaml").read_text())["verification"]["web"]["zap_active"]
     assert list(table) == [40018] and table[40018]["only_with_status_evidence"] == "500"
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()
@@ -2486,10 +2490,174 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
     assert merged.index("M3b pull request 1b") == merged.index("M3b pull request 1a") + 1
 
 
+def test_limitations_says_what_a_callback_proves_and_what_it_does_not() -> None:
+    """One row says a callback proves only that a request carrying the call's token reached
+    Knight's listener after the call began, that the listener records no source address or time in this slice, that any
+    host that can reach it and holds the token could send the request, and that the token is known only to what
+    received the planted address; and it names the two follow-ups of decision 0023. The verifier says the same words."""
+    gap, effect, closed = _row_with(_gap_rows(), "A callback proves a request with the call's token reached Knight's listener")
+    for phrase in ("a request carrying this call's token reached Knight's listener after the call began", "It names no sender",
+                   "records no source address and no time in this slice", "any host that can reach it and holds the token could send the request",
+                   "the token is known only to what received the planted address", "can therefore call it on purpose",
+                   "never one Knight made and recorded before the tool ran", "reads `inconclusive`",
+                   "such as one carried by a redirect the target served only to scan requests", "the close is the follow-up token Knight makes and records before the tool runs"):
+        assert phrase in effect, phrase
+    for phrase in ("peer address and the arrival time", "separate callback network", "a token Knight makes and records before the tool runs",
+                   "[decision 0023](docs/decisions/0023-network-modes.md)", "Neither is scheduled"):
+        assert phrase in closed, phrase
+    web_py = (ROOT / "src" / "knight" / "verify" / "web.py").read_text(encoding="utf-8")
+    assert "a request carrying this call's token reached Knight's listener after the call began, recorded at audit chain entry" in web_py
+
+
+def test_limitations_says_a_line_written_after_the_end_read_can_be_rewritten_by_a_taken_over_listener() -> None:
+    """The listener's log is a file in its own writable layer. The harness keeps the length and the
+    SHA-256 of what it read at an out-of-band call's snapshot and its end, and knight verify reads the listener observed
+    only when its own read begins with the later of them. The row says what stays open: a line written after the end
+    read and before knight verify can be rewritten by a listener taken over in between, and the result is a missed
+    callback. The code holds what the row names."""
+    gap, effect, closed = _row_with(_gap_rows(), "can stop Knight's callback listener from being read")
+    assert "Three limits follow" in effect and "Two limits follow" not in effect
+    for phrase in ("so a listener taken over by a target can rewrite a line it wrote earlier",
+                   "the byte length and the SHA-256 of the log as the harness read it just before the call and again once its tool returned",
+                   "counts the listener observed only when its own read begins, byte for byte, with the later of the two",
+                   "and otherwise reads the finding `inconclusive`",
+                   "A line written after the call's end read and before `knight verify` can be rewritten by a listener taken over in between; "
+                   "the result is a missed callback",
+                   # The residual is every line no successful end read covered.
+                   "A listener taken over during the call can rewrite or drop a line before the end read, which then keeps the altered bytes",
+                   "Each of these is a missed callback that reads `not_reproduced`, never a finding confirmed that is not real",
+                   # No negative is sealed over lines the harness did not keep.
+                   "When the end read fails its field is null and only the snapshot's bytes are kept, and a taken-over listener can make that "
+                   "read fail on purpose",
+                   "a token above the snapshot still confirms the finding, and a window with no token of the call reads `inconclusive`, "
+                   "never `not_reproduced`",
+                   "the other ways a missed callback does not read `inconclusive` are the rewrites below"):
+        assert phrase in effect, phrase
+    # A listener taken over before a call, and its reach across calls and engagements.
+    for phrase in ("A listener taken over before a call can drop every later callback of every later scan, across engagements",
+                   "while every mark and the verifier's prefix agree",
+                   "until its container is made again with `knight lab down` and `knight lab up --oast`"):
+        assert phrase in effect, phrase
+    assert "for up to 10 seconds at a time" not in effect
+    assert "the one case where a missed callback" not in effect and "one of two cases" not in effect
+    assert "every line written after the snapshot can then be rewritten unseen" not in effect
+    from knight import lab
+    from knight.verify import web
+
+    assert callable(lab.oast_listener_snapshot) and callable(lab.oast_listener_end) and callable(web.callback_kept)
+    assert "does not begin with the bytes the harness read" in web.CALLBACK_REWRITTEN
+    assert "never kept" in web.CALLBACK_END_UNREAD
+
+
+def test_limitations_says_a_lab_host_can_flood_or_stall_the_callback_listener() -> None:
+    """One row says what a hostile host on the lab network can still do to
+    Knight's callback listener (fill its log past what the harness reads, or hold its threads so a callback is dropped
+    and read as a true negative), that none confirms a finding that is not real, and what a later slice needs. The
+    code holds the numbers the row names."""
+    gap, effect, closed = _row_with(_gap_rows(), "can stop Knight's callback listener from being read")
+    for phrase in ("any host on the lab network can reach it, a scanned target included", "none confirms a finding that is not real",
+                   "4 MiB (`CALLBACK_MAX_INPUT`)", "writes a line for every request with no budget of its own", "unreadable for as long as the container lives",
+                   "every later out-of-band scan is refused", "reads every pending callback finding `inconclusive`", "up to 64 KiB", "up to 16 MiB in all (`RAW_TOTAL_MAX`)",
+                   "past that it still writes every line, with its hash, and keeps no more raw bytes",
+                   "at most 32 handlers at once (`MAX_HANDLERS`)", "10 seconds in all (`REQUEST_SECONDS`)",
+                   "close new ones unread for as long as it keeps reopening them",
+                   "`not_reproduced`: a false negative", "the other ways a missed callback does not read `inconclusive` are the rewrites below",
+                   "a caller that resets its connection, or two callbacks at once, no longer leave the log unreadable"):
+        assert phrase in effect, phrase
+    for phrase in ("a byte budget in the listener", "a listener not observed", "Not scheduled"):
+        assert phrase in closed, phrase
+    assert "no total cap" not in effect and "a deadline on a whole request" not in closed
+    from knight import parse
+
+    assert parse.CALLBACK_MAX_INPUT == 4 * 1024 * 1024
+    listener = (ROOT / "oast" / "listener.py").read_text(encoding="utf-8")
+    assert "MAX_REQUEST = 64 * 1024" in listener and "TIMEOUT_SECONDS = 5" in listener
+    assert "RAW_TOTAL_MAX = 16 * 1024 * 1024" in listener and "MAX_HANDLERS = 32" in listener and "REQUEST_SECONDS = 10" in listener
+    compose = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))["services"]["oast-listener"]
+    assert compose["pids_limit"] == 64 and compose["read_only"] is False
+    lab_py = (ROOT / "src" / "knight" / "lab.py").read_text(encoding="utf-8")
+    # The log is a file read out of a docker cp archive, and the log, not the archive, is held to the cap.
+    assert "member.size > parse.CALLBACK_MAX_INPUT" in lab_py and "len(proc.stdout) > OAST_LOG_TAR_MAX or proc.stderr" in lab_py
+
+
+def test_limitations_says_what_the_security_fix_round_left_open_in_the_callback_path() -> None:
+    """Three rows are new, each for something the round did not build (the signing code still lists a
+    probe no callback confirmed, two fixed sentences of the report are not yet true of a callback finding, and one read
+    seals the whole shared listener log), and three earlier rows say what the round changed. The code holds what the
+    rows name."""
+    rows = _gap_rows()
+    gap, effect, closed = _row_with(rows, "The signed statement and the signing screen still list a blind probe no callback confirmed")
+    for phrase in ("never a finding", "lists it in no section of either tier and counts it in section 6", "`metrics.score` counts it under no status",
+                   "`knight report sign` was not changed", "was not changed for it", "its `candidates` and `dropped` lists from every record `findings.collect` gives",
+                   "holds such a probe's keyed id among the candidates", "the signing screen prints its raw id", "Lint compares the `verified` list alone",
+                   "Nothing is confirmed that is not real"):
+        assert phrase in effect, phrase
+    assert "filters the two lists by the report's own rule (`report._unconfirmed_probe`)" in closed and "Not scheduled" in closed
+    gap, effect, closed = _row_with(rows, "Two fixed sentences of the report are not yet true of a finding a callback confirmed")
+    for phrase in ("\"Only findings a second tool reproduced appear here.\"", "\"Candidate findings no second tool has reproduced\"",
+                   "no second tool reproduced it: one read of Knight's callback listener confirmed it", "The finding's own lines state the real proof in both tiers",
+                   "\"Out of band callbacks, the two account replayer and the browser crawl come later in milestone M3b.\"",
+                   "now understates what is built", "moves every golden report", "An earlier decision, B5 names two"):
+        assert phrase in effect, phrase
+    assert "before a report that holds a callback finding is signed for a reader outside the lab" in closed and "Not scheduled" in closed
+    gap, effect, closed = _row_with(rows, "One read of the callback listener seals the whole shared log")
+    for phrase in ("The lab has one callback listener, and every engagement that scans on its daemon shares it", "seals it whole as evidence of the engagement it runs for",
+                   "`callback_read` chain entry (`verifier._read_listener`)", "holds the tokens of other engagements' scans",
+                   "a count that is not its own", "A log line holds no address, path, header or body",
+                   "confirms a finding only of the scan whose own vouched record holds it",
+                   "shows that other scans ran and how many requests reached the listener",
+                   "a second engagement scanning the same listener is not caught by the first's refusal or check"):
+        assert phrase in effect, phrase
+    assert "A listener for each engagement" in closed and "Neither is designed or scheduled" in closed
+    # The earlier rows, as the round left them.
+    gap, effect, closed = _row_with(rows, "The callback listener shares the lab network")
+    # The one sentence for what is left.
+    for phrase in ("refused, in words of its own, when the scope's addresses, ranges or resolved record cover the listener",
+                   "a scope that lists the lab network whole runs no callback call",
+                   "A name the scope lists with no resolved record the gate cannot place",
+                   "gives a finding inconclusive when a call of the engagement reached the listener's address after the scan",
+                   "a second engagement scanning the same listener is not protected by the first's refusal"):
+        assert phrase in effect, phrase
+    gap, effect, closed = _row_with(rows, "A callback proves a request with the call's token reached Knight's listener")
+    assert "holds every token it sent at a place" in effect and "carries any of those tokens above the snapshot" in effect and "the one token" not in effect
+    gap, effect, closed = _row_with(rows, "can stop Knight's callback listener from being read")
+    # Knight reads the listener's log as a file it copies out, never the container's log stream, and that file
+    # stays across a start as the container log did.
+    assert "Docker keeps a container's log across a start" not in effect
+    for phrase in ("A listener started again in place does not clear it",
+                   "Knight reads the listener's log as a file it copies out of the container with `docker cp` under the parser's own cap, never the container's log stream",
+                   "the file stays in the container's writable layer across a start",
+                   "removed with `knight lab down` and made again with `knight lab up --oast`, which is what the refusal says",
+                   "up to 100 header lines of up to 64 KiB each before that 64 KiB cap applies", "under a 128 MB memory limit and with no restart",
+                   "read from the code, not shown by a test"):
+        assert phrase in effect, phrase
+    assert ("It reads the log file the listener appends to, copied out of its container with `docker cp` under the parser's own "
+            "cap, never the container's log stream") in (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    # What the rows name, in the code.
+    import http.client
+    import inspect
+
+    from knight import findings, metrics, report, run, verifier
+
+    assert (http.client._MAXHEADERS, http.client._MAXLINE) == (100, 65536)
+    compose = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))["services"]["oast-listener"]
+    assert compose["mem_limit"] == "128m" and compose["restart"] == "no"
+    assert "knight lab down" in run.OAST_NO_SNAPSHOT and "knight lab up --oast" in run.OAST_NO_SNAPSHOT
+    sign = inspect.getsource(report.sign)
+    assert "_unconfirmed_probe" not in sign and "candidates" in sign and "dropped" in sign
+    assert "report._unconfirmed_probe(f)" in inspect.getsource(metrics.score)
+    assert "run.store_evidence(engagement, log)" in inspect.getsource(verifier._read_listener)
+    assert 'section4_intro="Only findings a second tool reproduced appear here."' in inspect.getsource(findings)
+    source = inspect.getsource(report)
+    assert 'f"Candidate findings no second tool has reproduced: {len(candidates)}."' in source
+    assert '"replayer and the browser crawl come later in milestone M3b."' in source and "Out of band callbacks, the two account" in source
+
+
 def test_limitations_says_oast_is_in_the_active_image_held_inert() -> None:
     """The active image keeps the pinned oast add-on because ascanrules declares it, and the
-    baseline does not. One row says so, names what holds it inert on every run, and leaves turning any of its services
-    on to the out-of-band application security testing (OAST) server pull request under a decision of its own."""
+    baseline does not. One row says so, names what holds it inert on every run that is not an out-of-band application
+    security testing (OAST) call, says what an OAST call turns on and toward what (the OAST server
+    pull request), and leaves turning any other of its services on to a decision of its own."""
     gap, effect, closed = _row_with(_gap_rows(), "`oast` add-on")
     for phrase in ("`oast-beta-0.26.0.zap`", "SHA-256", "`ascanrules`", ">= 0.7.0", "dependency", "`ACTIVE_DEPENDENCIES`",
                    "baseline image does not keep it", "no active scan rule", "`zap-active/active.py`", "loopback",
@@ -2500,8 +2668,20 @@ def test_limitations_says_oast_is_in_the_active_image_held_inert() -> None:
                    "after the scan, before the report, it reads the TCP socket tables again"):
         assert phrase in effect, phrase
     assert "anything in the container listens" not in effect
-    for phrase in ("OAST server pull request", "its own decision"):
+    # The row no longer says "on every run" alone, since an OAST call is the one
+    # exception, and it says who proves the listener.
+    assert "holds it inert on every run and fails" not in effect and "out-of-band application security testing (OAST) call" in gap
+    for phrase in ("holds it inert on every run that is not an OAST call", "An OAST call (M3b pull request 4, `--oast-listener`) is the one exception",
+                   "turns on ZAP's own callback service", "ZAP still listens on loopback alone",
+                   "a listener address that is not loopback, the listener's name or a private address, the lab's or any other",
+                   "The same checks still run for an OAST call, turned toward that listener",
+                   "a counter above zero on any other service withholds the report",
+                   "the gate proves the address is Knight's recorded listener"):
+        assert phrase in effect, phrase
+    for phrase in ("turning one on needs a decision of its own", "by a decision of its own", "Built for the lab alone", "any server off the lab, stays off"):
         assert phrase in closed, phrase
+    wrapper = (ROOT / "zap-active" / "active.py").read_text(encoding="utf-8")
+    assert 'OAST_SERVICE = "Callback"' in wrapper and '"oast.callback.localaddr=127.0.0.1"' in wrapper
 
 
 def test_limitations_says_a_zap_call_whose_scanner_did_not_stop_cleanly_reads_done() -> None:
@@ -3313,9 +3493,10 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     families = {entry.family for entry in parsers.REGISTRY.values()}
     assert parsers.REGISTRY["garak_report_v1"].family == "garak"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    # Twenty-three since M5 part 7 (7.3) added `platforms` (0016 note 7.6), the six-tool-parsers slice, M5 PR5 and PR6
-    # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, and M5 part 8 (8.3) added `channels`.
-    assert len(corpus) == 23 and "garak" in corpus and families <= set(corpus), corpus
+    # Twenty-four since M5 part 7 (7.3) added `platforms` (0016 note 7.6), the six-tool-parsers slice, M5 PR5 and PR6
+    # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull
+    # request 4 added `callback`.
+    assert len(corpus) == 24 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -3803,8 +3984,8 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # Fourteen when this note was written; later notes add `falco` (2026-11-11), `garak` (2026-11-12) and
     # `tool_descriptions` (2026-11-13), then `exploits` and `content_discovery` (2026-11-17) on the six-tool-parsers
     # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
-    # (8.3), so twenty three merged.
-    assert len(corpus) == 23, corpus
+    # (8.3), and M3b pull request 4 `callback`, so twenty four merged.
+    assert len(corpus) == 24, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -3949,9 +4130,10 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     families = {entry.family for entry in parsers.REGISTRY.values()}
     assert parsers.REGISTRY["agent_scan_inspect_v1"].family == "tool_descriptions"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    # Twenty-three since M5 part 7 (7.3) added `platforms`, the tool-parser slices added `exploits`,
-    # `content_discovery`, `mcp_fuzz` and `mcp_call`, and M5 part 8 (8.3) added `channels`.
-    assert len(corpus) == 23 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # Twenty-four since M5 part 7 (7.3) added `platforms`, the tool-parser slices added `exploits`,
+    # `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull request 4 added
+    # `callback`.
+    assert len(corpus) == 24 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4179,8 +4361,8 @@ def test_decisions_0016_notes_the_falco_family() -> None:
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
-    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms` and `channels`, so twenty three now.
-    assert len(corpus) == 23 and "falco" in corpus, corpus
+    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels` and `callback`, so twenty four now.
+    assert len(corpus) == 24 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4214,7 +4396,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 23 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 24 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -4727,7 +4909,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 23 and "platforms" in corpus, corpus
+    assert len(corpus) == 24 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4911,7 +5093,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 23 and "channels" in corpus, corpus
+    assert len(corpus) == 24 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -4954,6 +5136,40 @@ def test_decisions_0016_notes_the_channels_family() -> None:
         "stays proposed",
     ):
         assert phrase in note, f"the ADR 0016 note of 2026-11-23 does not say {phrase!r}"
+
+
+def test_decisions_0016_notes_the_callback_family() -> None:
+    """Decision 0016 carries a dated note of M3b pull request 4: the suite loads twenty-four families on this tree,
+    counted as the corpus files, every one of which a suite module loads; callback_v1 is a sensor parser the verifier
+    reads, and the listener's reduction keeps no caller text. The record stays proposed."""
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 24 and "callback" in corpus, corpus
+    suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
+    assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-28:") and "pull request 4" in line]
+    for phrase in (
+        "twenty-fourth family",
+        "`callback`",
+        "`tests/injection/corpus/callback.yaml`",
+        "the suite loads twenty-four families",
+        "counted as the files under `tests/injection/corpus/`",
+        "where point 2 lists three, read twenty-four",
+        "`callback_v1`",
+        "`oast/listener.py`",
+        "the verifier reads as the Joust reads Falco's",
+        "no profile names it",
+        "listener reduces every interaction to a fixed line",
+        "kept only as a canonical UUID (a universally unique identifier, 8-4-4-4-12 lowercase hexadecimal characters joined by four hyphens) or null",
+        "which a run of 32 hexadecimal characters with no hyphen is not",
+        "Knight seals the listener's log, not those bytes",
+        "`test_callback_values_reach_no_record_as_text`",
+        "`test_callback_lines_that_break_their_shape_are_refused_or_kept_as_the_corpus_says`",
+        "stays proposed",
+    ):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-28 does not say {phrase!r}"
 
 
 def test_decision_0045_is_the_rule_sets_page() -> None:
@@ -5730,7 +5946,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 23 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 24 and "mcp_call" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -6029,3 +6245,100 @@ def test_facts_lists_m5_pull_request_6_as_merged() -> None:
     """Plan 6.5: this branch adds its own merged_slices entry in the M form check_repo takes."""
     merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
     assert "M5 pull request 6" in merged
+
+
+def test_limitations_says_replay_send_refuses_an_https_origin_and_what_would_lift_it() -> None:
+    """The send profile is not proxied, so it has no trust source and Knight
+    refuses an https origin for it. The row says so plainly, names the refusal and its test, and says what would lift
+    it. Failed before the row was written."""
+    from knight import run
+
+    gap, effect, closed = _row_with(_gap_rows(), "A state-changing request to an https origin is not sent")
+    assert gap == "A state-changing request to an https origin is not sent"
+    for phrase in ("`replay.send`", "does not run through the egress proxy", "refuses an https origin", "before the call connects", "`NO_HTTPS_SEND`",
+                   "no approval can be signed", "`tests/test_replay.py` `test_replay_send_refuses_an_https_origin_before_it_connects`"):
+        assert phrase in effect, phrase
+    assert "trust source for `replay.send`" in closed and "`--trust`" in closed
+    # The words the row names are the refusal's own, and the test it names exists.
+    assert run.NO_HTTPS_SEND.startswith("replay.send has no trust source for an https certificate, so Knight refuses an https origin for it before the call connects")
+    assert "\ndef test_replay_send_refuses_an_https_origin_before_it_connects(" in (ROOT / "tests" / "test_replay.py").read_text(encoding="utf-8")
+
+
+def test_limitations_says_what_the_change_log_holds_and_what_it_does_not_do() -> None:
+    """The docs commit: the change log records what a call may have changed and a word for undoing it;
+    it reads no prior value, undoes nothing, sends no session, and a null outcome is treated as a change. Failed before
+    the row was written."""
+    gap, effect, closed = _row_with(_gap_rows(), "The change log says what a call may have changed, not what it changed")
+    assert gap == "The change log says what a call may have changed, not what it changed"
+    for phrase in ("`change`", "`change_outcome`", "`src/knight/changelog.py`", "reads no prior value", "undoes nothing itself",
+                   "sends no session, cookie or authorization header", "a null is to be treated as a change", "are treated as changes too",
+                   "does not render the change log yet",
+                   "`tests/test_changelog.py`"):
+        assert phrase in effect, phrase
+    assert "Section 9 of the report rendering the change log" in closed
+    assert (ROOT / "tests" / "test_changelog.py").is_file()
+
+
+def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_exception() -> None:
+    """The join of M3b parts 2 and 4: the send profile's body, chosen and signed by the operator, is the first named
+    exception to the fact the callback confirmation rests on, and the verifier's own-call check does not see a send.
+    Failed before the row named it. The active scan's seeds are the second."""
+    gap, effect, closed = _row_with(_gap_rows(), "The verifier's check for a call of Knight's own at the listener")
+    # A send is not held off the listener by the gate, whose listener rule binds only an
+    # OAST call; a send that targets the listener resolves to its address, and the check counts it. Only outside
+    # the three unseen kinds, only over a verdict that would be reproduced, and a
+    # body sent straight to the listener records no token.
+    for phrase in ("`replay.send`", "The fact has two named exceptions", "pinned body", "a send resolves to the target it names",
+                   "the gate's listener rule binds only an OAST call",
+                   "the check counts it, unless it is one of the two kinds above, and turns a verdict that would be "
+                   "`reproduced` into inconclusive",
+                   "A body sent straight to the listener records no token, since the listener reads a token from the "
+                   "request's target alone"):
+        assert phrase in effect, phrase
+    assert "the check counts it and gives the finding inconclusive" not in effect
+    assert "never the listener" not in effect
+    assert "So an unseen call cannot plant the token" not in effect
+    # The active scan's seeds are the second named exception,
+    # and the row says what the check sees of a seeded scan, what it does not, and whose decision the refusal is.
+    for phrase in ("The second is the seeds of `zap.active`", "signs the exact call, since the profile is exploit class",
+                   "a seeded scan of a target that fetches what a query names could carry a scan's token to the listener, "
+                   "and the address check does not see it",
+                   "it resolves to the listener's address, so the check counts it, unless it is one of the two kinds above",
+                   "does not refuse a seed that holds one; whether it should is the owner's decision",
+                   "Outside those two exceptions an unseen call cannot plant the token"):
+        assert phrase in effect, phrase
+    assert "Outside that exception" not in effect and "one named exception" not in effect
+    assert "its two exceptions aside" in closed and "would close the first exception" in closed
+    # The row says what the round closes and what stays open, and the closing column names the
+    # owner's decision. Failed before the row said it.
+    for phrase in ("by the address its start entry records, which the run loop writes before the tool starts",
+                   "a call that committed after the scan's own start entry is seen by its start, even while it still runs "
+                   "when the verify runs or once it ended abandoned with no resolved address",
+                   # A call that committed before the scan's start entry and has not
+                   # closed with an address is still not seen, and the row says so.
+                   "one that committed at or below the scan's start entry, reached the listener after the scan began and "
+                   "has not closed with a resolved address",
+                   "an IPv4-mapped spelling of either address is read as its IPv4 address",
+                   "Two kinds of call still pass it unseen",
+                   "A call of another engagement on the shared listener is in another chain",
+                   "a seeded scan's start entry names its seeds, sorted, in its change",
+                   "holds a token of that finding, compared without case, so an upper case spelling is caught too",
+                   "for a fixed reason that quotes no seed",
+                   "a target that rebuilds a token from a seed that does not hold it whole, such as one written without "
+                   "its hyphens or split across two values the target joins",
+                   "a real callback that names the wrong parameter, when a seed names the host the target fetches"):
+        assert phrase in effect, phrase
+    assert "three kinds" not in effect and "three kinds" not in gap
+    for phrase in ("which closes the running and the abandoned kinds for a call that committed after the scan's start entry",
+                   "closing a call that committed before the scan's start entry and has not closed with an address needs the "
+                   "check to count every call still open at that entry, which is not yet ruled",
+                   "Closing the gap needs the scan to record the chain head",
+                   "The second is closed for a seed that holds a token whole",
+                   "refusing a seed that holds a token's shape at all is the owner's decision"):
+        assert phrase in closed, phrase
+    # The two rows that said a call of Knight's own cannot plant a token name the same two exceptions.
+    _, shares, _ = _row_with(_gap_rows(), "The callback listener shares the lab network")
+    assert "save the two exceptions of a send's pinned body and an active scan's seeds" in shares
+    _, proves, _ = _row_with(_gap_rows(), "A callback proves a request with the call's token reached Knight's listener")
+    assert "and to the operator, who can read it in the scan's record and place it in a send's pinned body or in an active scan's seed" in proves
+    assert "a send of the engagement after the scan" in closed

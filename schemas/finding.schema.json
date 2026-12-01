@@ -277,6 +277,13 @@
             "enum": [
               "web"
             ]
+          },
+          "reproduce": {
+            "properties": {
+              "callback": {
+                "type": "null"
+              }
+            }
           }
         }
       },
@@ -290,6 +297,38 @@
               "profile",
               "request",
               "criteria",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          },
+          "lane": {
+            "enum": [
+              "web"
+            ]
+          },
+          "reproduce": {
+            "type": "object",
+            "required": [
+              "callback"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "callback",
               "run_id",
               "chain_seq",
               "evidence_sha256"
@@ -435,6 +474,13 @@
                 ]
               }
             }
+          },
+          "reproduce": {
+            "properties": {
+              "callback": {
+                "type": "null"
+              }
+            }
           }
         }
       },
@@ -443,6 +489,52 @@
           "reproduce": {
             "required": [
               "replays"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "knight.finding/2"
+          },
+          "lane": {
+            "enum": [
+              "web"
+            ]
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          },
+          "reproduce": {
+            "type": "object",
+            "required": [
+              "callback"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "callback",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256"
             ]
           }
         }
@@ -1501,7 +1593,7 @@
       }
     },
     "reproduce_web": {
-      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it.",
+      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -1561,6 +1653,41 @@
                 "minimum": 1,
                 "maximum": 3
               }
+            }
+          }
+        },
+        "callback": {
+          "description": "Set only in a block a callback verdict filled, for a blind rule no reply can confirm: the scan's own call entry, which holds the token it sent and the snapshot of the listener's log taken just before it began; the callback_read entry of the read of the listener's log; and the index and the SHA-256 of the interaction that carried the token, both null when none did. It names no address.",
+          "type": "object",
+          "required": [
+            "source_entry",
+            "read_entry",
+            "interaction_index",
+            "interaction_sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source_entry": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "read_entry": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "interaction_index": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "interaction_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
             }
           }
         }

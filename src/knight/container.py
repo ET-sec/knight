@@ -382,6 +382,14 @@ class Isolation:
     # names one; Docker.run copies those bytes before the commit (_seccomp_copy) and container_argv runs the container
     # under the copy or not at all. Last; every spec is built by keyword, so the two added fields keep every call reading as before.
     seccomp_sha256: str | None = None
+    # Knight's OAST callback listener, the second guard address opened only for an OAST call: `callback` is
+    # the listener's recorded address and `callback_port` its port, and `oast` says the call's profile the catalog lists
+    # under oast, which guard.start requires before it opens any second address. None/None/False for every other call, so
+    # its guard.start arguments and the guard's docker command are byte for byte as before. Last, so every spec built by
+    # position reads as before.
+    callback: str | None = None
+    callback_port: int | None = None
+    oast: bool = False
 
 
 # Why a gVisor tool never runs behind a guard (decision 0020, as amended): the reason is structural, so no fix to the
@@ -1934,7 +1942,8 @@ class Docker:
             guard.start(
                 isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
                 port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
-                call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step, **owner,
+                call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step,
+                callback=isolation.callback, callback_port=isolation.callback_port, oast=isolation.oast, **owner,
             )
         why: str | None = None
         closed = window_cut = False

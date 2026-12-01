@@ -149,14 +149,15 @@ SOURCE_UNREAD = "the guard's own address could not be read"
 DROP_SECONDS = 5.0
 DROP_WORKERS = 16
 # How long one `guard.sh counts` may take inside a running guard, and the start of every reason counts gives for a
-# count it could not read. The line is `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n>` and a newline, each <n> a whole
-# number in ASCII digits with no leading zero and at most 20 digits, which holds every 64-bit counter. Its longest form
-# is COUNTS_MAX characters; a longer answer is refused after the read, before it is parsed.
+# count it could not read. The line is `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n> cb4=<n> cb6=<n>` and a newline,
+# each <n> a whole number in ASCII digits with no leading zero and at most 20 digits, which holds every 64-bit counter.
+# cb4 and cb6 are the callback leg's counts, read apart from the target leg. Its longest form is COUNTS_MAX characters;
+# a longer answer is refused after the read, before it is parsed.
 COUNTS_SECONDS = 5
 COUNTS_UNREAD = "cannot read the connection counts of egress guard"
 _WHOLE = "(0|[1-9][0-9]{0,19})"
-COUNTS_LINE = re.compile(f"counts v4={_WHOLE} v6={_WHOLE} dropped4={_WHOLE} dropped6={_WHOLE}\n")
-COUNTS_MAX = len("counts v4= v6= dropped4= dropped6=\n") + 4 * 20
+COUNTS_LINE = re.compile(f"counts v4={_WHOLE} v6={_WHOLE} dropped4={_WHOLE} dropped6={_WHOLE} cb4={_WHOLE} cb6={_WHOLE}\n")
+COUNTS_MAX = len("counts v4= v6= dropped4= dropped6= cb4= cb6=\n") + 6 * 20
 # A name Docker gives a container: docker exec reads a word that starts with a dash as one of its own options.
 CONTAINER_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 
@@ -391,6 +392,9 @@ def start(
     until: datetime | None = None,
     step: Callable[[float], float] | None = None,
     owner: int | None = None,
+    callback: str | None = None,
+    callback_port: int | None = None,
+    oast: bool = False,
 ) -> str:
     """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place.
 
@@ -406,8 +410,11 @@ def start(
 
     `address` is exactly one address literal (one_literal), checked before any docker command, and only its canonical
     text reaches the guard: anything else, a range, a list, a name or a multicast address among them, is a GuardError
-    that names its form. A future call that needs a second address, such as an out-of-band listener beside the target
-    or a recording proxy, gets it as its own named argument, checked by the same rule; it is never a list in `address`.
+    that names its form. With `callback`, the guard opens one second address, Knight's out-of-band application security
+    testing (OAST) listener, on TCP `callback_port` alone (guard.sh --callback): the OAST leg. `callback` is held to
+    the same one_literal rule as `address`, in the same family, and `oast` must be set, which the caller sets only for
+    a call whose profile the catalog lists under oast; a callback on a call that is not one is a GuardError. It is its
+    own named argument, checked by the same rule; it is never a list in `address`.
     """
     limit = step or _own
     address = one_literal(address)
@@ -426,6 +433,20 @@ def start(
         # User 0 is root, which a tool in the namespace may run as, so it is never the one user let out (guard.sh).
         if type(owner) is not int or not 1 <= owner <= MAX_OWNER:
             raise GuardError(f"guard owner {owner!r} is not a whole number from 1 to {MAX_OWNER}")
+    if callback is not None:
+        # Knight's listener is a second guard address only for a call the catalog lists under oast; the caller, which
+        # reads the catalog, sets oast. The reason is fixed words, naming no target or operator.
+        if not oast:
+            raise GuardError("a callback opens Knight's out-of-band listener only for a call whose profile the catalog lists under oast")
+        if resolve:
+            raise GuardError("a resolve guard opens Docker's resolver alone and takes no callback")
+        callback = one_literal(callback)
+        if type(callback_port) is not int or not 1 <= callback_port <= 65535:
+            raise GuardError(f"callback port {callback_port!r} is not a whole number from 1 to 65535")
+        if ipaddress.ip_address(callback).version != ipaddress.ip_address(address).version:
+            raise GuardError("a guard opens its callback address in the family of its target")
+    elif callback_port is not None:
+        raise GuardError("a callback port is opened only with the callback address it opens")
     env = daemon.env()
     tag = image or ensure_image(daemon=daemon)
     if network == EGRESS_NETWORK and not network_ready:
@@ -446,6 +467,7 @@ def start(
         "--memory", "32m", "--pids-limit", "16",
         tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
         *(["--owner", str(owner)] if owner is not None else []),
+        *(["--callback", callback, "--callback-port", str(callback_port)] if callback is not None else []),
         *(["--until", str(int(until.timestamp()))] if until is not None else []),
     )
     seconds = limit(START_SECONDS)
@@ -543,15 +565,19 @@ def source_address(name: str, network: str, toward: str, *, daemon: daemons.Daem
 class Counts:
     """What `guard.sh counts` read in one guard, each a whole number.
 
-    v4 and v6 are the connections the guard let out in each family, the packet counters of its counting pair's first rule
+    v4 and v6 are the target connections the guard let out in each family, the packet counters of its counting pair's first rule
     and of its reopen rule added, 0 in the family it opens no address in. A resolve guard opens no address and holds no counting rule, so
     guard.sh counts reads 0 in both families for its rule set alone; any other guard with no counting rule is unread. dropped4 and dropped6 are the packets each family's `OUTPUT` `DROP` policy took.
+    cb4 and cb6 are the callback connections the guard let out to Knight's listener in each family, counted the same way on
+    the callback leg's own connmark bit, 0 where the guard opens no callback.
     """
 
     v4: int
     v6: int
     dropped4: int
     dropped6: int
+    cb4: int
+    cb6: int
 
 
 def counts(name: str, *, daemon: daemons.Daemon, seconds: float = COUNTS_SECONDS) -> Counts:
@@ -577,9 +603,9 @@ def counts(name: str, *, daemon: daemons.Daemon, seconds: float = COUNTS_SECONDS
         raise GuardError(f"{what}: {parse.clean(lines[-1] if lines else '') or f'docker exec exited with {proc.returncode}'}")
     found = COUNTS_LINE.fullmatch(proc.stdout) if len(proc.stdout) <= COUNTS_MAX else None
     if found is None:
-        raise GuardError(f"{what}: guard.sh counts printed no line of the form `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n>`")
-    v4, v6, dropped4, dropped6 = (int(n) for n in found.groups())
-    return Counts(v4=v4, v6=v6, dropped4=dropped4, dropped6=dropped6)
+        raise GuardError(f"{what}: guard.sh counts printed no line of the form `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n> cb4=<n> cb6=<n>`")
+    v4, v6, dropped4, dropped6, cb4, cb6 = (int(n) for n in found.groups())
+    return Counts(v4=v4, v6=v6, dropped4=dropped4, dropped6=dropped6, cb4=cb4, cb6=cb6)
 
 
 def _internal(network: str, *, daemon: daemons.Daemon, seconds: float = START_SECONDS) -> None:

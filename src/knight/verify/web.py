@@ -87,11 +87,27 @@ ACTIVE = ("zap", "active")
 # required; the active one may be absent, as it was before ZAP's active scan.
 SOURCES = {BASELINE: "zap_baseline", ACTIVE: "zap_active"}
 METHODS = ("GET", "HEAD")
+# The methods that change state on the target. The judge never replays one (replayable); only the signed send profile
+# of the replay tool resends one, once (replay/replay.py STATE_METHODS, which tests/test_replay.py holds equal).
+STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 SCHEMES = ("http", "https")
 ROW_KEYS = {"alert_refs", "criteria", "markers"}
 ROW_OPTIONAL = {"schemes", "only_without_evidence", "only_with_marker_evidence", "only_with_status_evidence", "control"}
 # The keys that narrow a row to the alerts whose evidence it judges; a row has at most one of them.
 EVIDENCE_KEYS = ("only_with_marker_evidence", "only_with_status_evidence", "only_without_evidence")
+# The out-of-band application security testing (OAST) callback section of verification.web: the blind active-scan rules a
+# callback confirms (judge_callback), keyed by ZAP plugin id, each row holding alert_refs alone. A blind alert carries no
+# reply a replay reads, so it is confirmed only by an interaction the listener recorded carrying the call's own token.
+CALLBACK_SECTION = "callback"
+CALLBACK_SOURCE = ACTIVE  # the work whose findings a callback confirms: ZAP's active scan, which plants the callback URL
+CALLBACK_ROW_KEYS = {"alert_refs"}
+# The call token's shape, a mirror of parse.CALLBACK_TOKEN, held here so the judge never imports the listener's parser to
+# match a token; tests/test_verify.py holds the two to the same pattern. A canonical UUID, 8-4-4-4-12 lowercase
+# hexadecimal characters joined by four hyphens, the one shape ZAP's callback service plants.
+CALLBACK_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# The fixed stand-in call token the callback fixtures carry, so callback_fixture_problems judges each row's positive and
+# negative fixture without a live call; a UUID of lowercase hexadecimal characters that opens nothing.
+FIXTURE_TOKEN = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # gitleaks:allow
 # The answer a control send must get to count, as a row that reads the body states it: a status in the 2xx class, the
 # whole class or a narrower one, and a body that is not empty.
 CONTROL_KEYS = {"status_is", "body"}
@@ -118,6 +134,7 @@ class Table(NamedTuple):
     rows: dict[tuple[str, str], dict[int, dict[str, Any]]]  # by source (SOURCES), then by ZAP plugin id
     headers: frozenset[str]  # the header names whose values a replay record keeps (parse.replay_v1), from every section
     markers: tuple[str, ...]  # the fixed body strings a replay record looks for, from every section
+    callbacks: dict[int, dict[str, Any]]  # the blind rules a callback confirms (CALLBACK_SECTION), by ZAP plugin id
 
 
 class Verdict(NamedTuple):
@@ -126,6 +143,20 @@ class Verdict(NamedTuple):
     result: str
     criteria: list[dict[str, Any]]
     met: list[bool | None]
+    reason: str
+
+
+class CallbackVerdict(NamedTuple):
+    """What the listener's interactions showed on a blind finding: the result, the audit chain entry of the interaction
+    that confirmed it (`chain_seq`), that interaction's index in its record and the SHA-256 of its raw bytes, the
+    criteria rows' hash, and why. `chain_seq`, `interaction_index` and `interaction_sha256` are None when nothing
+    confirmed it."""
+
+    result: str
+    chain_seq: int | None
+    interaction_index: int | None
+    interaction_sha256: str | None
+    criteria_sha256: str
     reason: str
 
 
@@ -226,6 +257,20 @@ def _control_problems(at: str, row: Mapping[str, Any]) -> list[str]:
     return []
 
 
+def _callback_row_problems(plugin: Any, row: Any) -> list[str]:
+    """A callback row names the blind rule a callback confirms and holds alert_refs alone; it keeps no replay criteria."""
+    at = f"{TABLE_PATH}: web.{CALLBACK_SECTION}.{plugin}"
+    if type(plugin) is not int or plugin <= 0:
+        return [f"{at}: a ZAP plugin id is a positive integer"]
+    if not isinstance(row, dict) or set(row) != CALLBACK_ROW_KEYS:
+        return [f"{at}: a callback row holds alert_refs alone"]
+    refs = row["alert_refs"]
+    ref = re.compile(rf"^{plugin}(-[0-9]+)?$")
+    if not isinstance(refs, list) or not refs or not all(isinstance(r, str) and ref.fullmatch(r) for r in refs):
+        return [f"{at}: alert_refs lists the rule's alert references, each {plugin} or {plugin}-<n>"]
+    return []
+
+
 def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     """What is wrong with a parsed table, as one line each; empty when it may be used."""
     if not isinstance(doc, dict) or list(doc) != ["verification"]:
@@ -234,15 +279,15 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "scout"} or type(body["version"]) is not int or body["version"] < 1:
         return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp and scout (verify/ai.py, verify/mcp.py and verify/scout.py check them)"]
     web = body["web"]
-    sections = set(SOURCES.values())
+    sections = set(SOURCES.values()) | {CALLBACK_SECTION}
     if (not isinstance(web, dict) or SOURCES[BASELINE] not in web or not set(web) <= sections
             or not all(isinstance(rows, dict) and rows for rows in web.values())):
         return [f"{TABLE_PATH}: verification.web holds zap_baseline, the rows for ZAP's baseline, and may hold zap_active, "
-                "the rows for ZAP's active scan"]
+                "the rows for ZAP's active scan, and callback, the blind rules an OAST callback confirms"]
     problems = []
     for section, rows in web.items():
         for plugin, row in rows.items():
-            problems += _row_problems(section, plugin, row, kinds)
+            problems += _callback_row_problems(plugin, row) if section == CALLBACK_SECTION else _row_problems(section, plugin, row, kinds)
     return problems
 
 
@@ -332,7 +377,8 @@ def table() -> Table:
     every = [row for section in rows.values() for row in section.values()]
     headers = frozenset(c["name"] for row in every for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
     markers = tuple(sorted({m for row in every for m in row["markers"]}))
-    return Table(doc, kinds, table_sha256(doc), doc["verification"]["version"], rows, headers, markers)
+    callbacks = dict(web.get(CALLBACK_SECTION) or {})
+    return Table(doc, kinds, table_sha256(doc), doc["verification"]["version"], rows, headers, markers, callbacks)
 
 
 def _row(finding: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -630,4 +676,296 @@ def fixture_problems(folder: Path) -> list[str]:
                 if got.result != want:
                     problems.append(f"{name}: row {plugin} judged it {got.result} {way}, not {want} ({got.reason})")
                     break
+    return problems
+
+
+# --- The callback confirmation path (web.callback rows and parse.callback_v1) ---------------------------------------------
+# A blind active-scan alert carries no reply a replay could read; the active image plants a URL pointing at Knight's own
+# callback listener (oast/listener.py), and the lab application reaching that listener is the only proof. The listener
+# records each interaction with the call's token (parse.callback_v1), and this path confirms a finding only by an
+# interaction whose token equals the call's own token, citing the audit chain entry the interaction was recorded in. An
+# interaction whose token matches no live call is recorded and never confirms (Architecture Decision Record (ADR) 0023,
+# hazard C). The judge is pure: no network, no clock, no model; the finding's call token and the listener's interactions
+# are its inputs.
+
+
+def callback_rule(finding: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The callback row for the finding's rule, or None when it is not a blind rule a callback confirms."""
+    by, plugin = finding["found_by"], finding["standards"].get("zap_plugin_id")
+    if (by.get("tool"), by.get("profile")) != CALLBACK_SOURCE:
+        return None
+    return table().callbacks.get(plugin) if type(plugin) is int else None
+
+
+def callback_confirmable(finding: Mapping[str, Any]) -> str | None:
+    """Why a callback cannot confirm this finding, or None when it can."""
+    by, std = finding["found_by"], finding["standards"]
+    if (by.get("tool"), by.get("profile")) != CALLBACK_SOURCE:
+        return f"found by {by.get('tool')}/{by.get('profile')}, and {TABLE_PATH} confirms a callback only for a blind alert from ZAP's active scan"
+    plugin, ref = std.get("zap_plugin_id"), std.get("zap_alert_ref")
+    row = callback_rule(finding)
+    if row is None:
+        return f"ZAP rule {plugin} has no blind callback row in {TABLE_PATH} version {table().version}, so no callback can confirm it"
+    if ref not in row["alert_refs"]:
+        return f"alert {ref} is a variant of ZAP rule {plugin} that {TABLE_PATH} does not confirm by a callback"
+    return None
+
+
+def judge_callback(finding: Mapping[str, Any], token: Any, interactions: Any, *, observed: bool) -> CallbackVerdict:
+    """The verdict the listener's interactions give on a blind finding, matched against the call's own token.
+
+    `token` is the call's token, or every token the call's own record holds at the finding's place (callback_tokens):
+    a scan can send more than one request at one place, each with a token of its own, and every one of them is this
+    scan's own, so a callback carrying any of them confirms the finding and none of them is foreign.
+    `interactions` are the listener's records (parse.callback_v1) inside the call's window, each carrying the audit
+    chain entry the read of the listener's log was recorded in as `chain_seq`. A `reproduced` verdict cites that entry
+    and the first interaction, in the log's own order, whose token equals one of the call's. The verdict
+    says only what is known, that a request carrying this call's token reached Knight's listener after the call began,
+    and names no sender: the listener records no source address, so any host that can reach it and holds the token
+    could have sent the request. The caller hands in only the interactions above the
+    listener's last index as the harness read it just before the call began (callback_window), so "after the call
+    began" is the caller's window, never a clock.
+
+    `observed` says the log read is the log of the one start of the listener the call opened, and never went backwards
+    (callback_window). It has no default, so no caller judges without saying it. Not observed, the verdict is
+    `inconclusive` whatever the interactions hold: a listener that was made again or started again, or
+    whose log lost lines, gives neither a true negative nor a window a callback can be placed in. Observed, no match is
+    `not_reproduced`, a true negative. It is `inconclusive` too when no callback can confirm the finding, the call
+    carries no token, any token it carries is not well formed, or the interactions are not a list of records.
+    """
+    criteria = table().sha256
+
+    def cannot(reason: str) -> CallbackVerdict:
+        return CallbackVerdict("inconclusive", None, None, None, criteria, reason)
+
+    why = callback_confirmable(finding)
+    if why is not None:
+        return cannot(why)
+    tokens = [token] if isinstance(token, str) else list(token) if isinstance(token, (tuple, list, set, frozenset)) else []
+    if not tokens or not all(isinstance(t, str) and CALLBACK_TOKEN.fullmatch(t) for t in tokens):
+        return cannot("the call carries no token of a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, so no callback can be matched to it")
+    if isinstance(interactions, (str, bytes, Mapping)) or not isinstance(interactions, Sequence) or not all(isinstance(r, Mapping) for r in interactions):
+        return cannot("the listener's interactions are not a list of records")
+    if observed is not True:
+        return cannot("Knight's callback listener was not read as the one start of the listener this call opened, with a log that never went "
+                      "backwards, so a missing callback is not a true negative and a callback in another log is not judged")
+    hit = next((r for r in interactions if r.get("token") in tokens), None)
+    if hit is not None:
+        seq = hit.get("chain_seq")
+        if type(seq) is not int or seq < 0:
+            return cannot("a callback carried this call's token, but its audit chain entry is not recorded, so the finding cannot be confirmed from it")
+        return CallbackVerdict("reproduced", seq, hit.get("index"), hit.get("interaction_sha256"), criteria,
+                               f"a request carrying this call's token reached Knight's listener after the call began, recorded at audit chain entry {seq}")
+    kept = len(interactions)
+    return CallbackVerdict("not_reproduced", None, None, None, criteria,
+                           f"the listener recorded {kept} interaction{'' if kept == 1 else 's'} after the call began and none carried this call's token, "
+                           "so no callback confirms the finding")
+
+
+# The keys of the block an OAST call's run record keeps of its listener (run.py, extra["oast_listener"]) that name the one
+# start of the listener and the last index of its log just before the call began: the snapshot a callback is placed by.
+SNAPSHOT_CONTAINER = re.compile(r"[0-9a-f]{64}")
+# The fields of a finding's place a probe record must share with it to be a probe of that finding: the fields of the
+# finding's id but the target, which the record's own call vouches for. The host is one of them, so this compare and
+# the parser's ZAP_PROBE_PLACE (parse.py) count the same records as one place; the wrapper
+# only ever writes the call's own origin, so in practice every record shares the host.
+PROBE_PLACE = ("scheme", "host", "port", "method", "path", "param")
+
+
+def callback_snapshot(block: Any) -> tuple[str, str, int] | None:
+    """The container id, the start time and the last index a scan's run record kept of its listener, or None when
+    `block` is not that record: a scan that was no OAST call keeps none, and one written before the snapshot keeps no
+    index. -1 is the index of a listener that held nothing yet."""
+    if not isinstance(block, Mapping):
+        return None
+    container, started, last = block.get("container"), block.get("started_at"), block.get("last_index")
+    if not isinstance(container, str) or not SNAPSHOT_CONTAINER.fullmatch(container) or not isinstance(started, str) or not started:
+        return None
+    if type(last) is not int or last < -1:
+        return None
+    return container, started, last
+
+
+# The listener's log is a file in its own writable layer, so a listener taken over by a target can rewrite a
+# line it wrote earlier. The run loop keeps the byte length and the SHA-256 of what it read of the log, at the snapshot
+# before the call and once more when the call ends (run.py, extra["oast_listener"], its `end` field), and the listener is
+# observed only when the verifier's own read begins, byte for byte, with the latest of those.
+KEPT_SHA256 = re.compile(r"[0-9a-f]{64}")
+CALLBACK_NOT_KEPT = ("the scan's record keeps no length and SHA-256 of the listener's log as the harness read it, so the log read now cannot be "
+                     "shown to begin with what the harness read, and a missing callback is not a true negative")
+# With no end read kept (its field null, or absent), only the snapshot's bytes were kept, and a taken-over
+# listener can make the end read fail on purpose and then rewrite any line after the snapshot. A token in the window
+# still confirms, but no token gives no true negative: the harness seals no negative over lines it did not keep.
+CALLBACK_END_UNREAD = ("the harness's read of the listener's log when the scan's tool returned did not succeed, so the lines written during the scan "
+                       "were never kept, and a missing callback is not a true negative")
+CALLBACK_REWRITTEN = ("the listener's log as read now does not begin with the bytes the harness read of it for the scan, so a line it held may "
+                      "have been rewritten, and a missing callback is not a true negative")
+
+
+def _kept_mark(mark: Any) -> tuple[int, str] | None:
+    """The byte length and the SHA-256 one harness read of the log recorded, or None when `mark` is not that record."""
+    if not isinstance(mark, Mapping):
+        return None
+    size, digest = mark.get("log_bytes"), mark.get("log_sha256")
+    if type(size) is not int or size < 0 or not isinstance(digest, str) or not KEPT_SHA256.fullmatch(digest):
+        return None
+    return size, digest
+
+
+def callback_marks(block: Any) -> tuple[tuple[int, str], ...] | None:
+    """Every mark a scan's listener block kept of the harness's reads of the listener's log, in the order read: the
+    snapshot's, then the end read's when the call recorded one.
+
+    An end read that failed, or none, is recorded as null or left out, and the snapshot's mark alone is kept. None when
+    the block keeps no mark in its one shape: a record written by an older Knight keeps none, and a snapshot or an end
+    field that is neither null nor a mark is not one the harness wrote. None is never observed."""
+    if not isinstance(block, Mapping):
+        return None
+    snapshot, end = _kept_mark(block), block.get("end")
+    if snapshot is None:
+        return None
+    if end is None:
+        return (snapshot,)
+    kept_end = _kept_mark(end)
+    return None if kept_end is None else (snapshot, kept_end)
+
+
+def callback_kept(block: Any) -> tuple[int, str] | None:
+    """The byte length and the SHA-256 of the latest read of the listener's log a scan's listener block kept: the end
+    read's when the call recorded one, else the snapshot's, or None as callback_marks gives it."""
+    marks = callback_marks(block)
+    return None if marks is None else marks[-1]
+
+
+def callback_log_begins(marks: Sequence[tuple[int, str]], log: bytes) -> bool:
+    """Whether `log` begins, byte for byte, with the bytes of every read the harness kept the length and SHA-256 of,
+    each read no shorter than the one before it: lines appended after them still count, and a line the harness read
+    that was rewritten or lost, or two reads of the harness's own that disagree, do not."""
+    sizes = [size for size, _ in marks]
+    return sizes == sorted(sizes) and all(len(log) >= size and hashlib.sha256(log[:size]).hexdigest() == digest for size, digest in marks)
+
+
+def callback_tokens(finding: Mapping[str, Any], alerts: Any) -> tuple[str, ...]:
+    """Every token the scan's own record says it sent at the finding's place, in sorted order; none when it holds
+    none.
+
+    `alerts` are the alert records of the scan's vouched run record (parse.zap_json_v1), where a probe record holds, in
+    `attack`, the token alone. A record counts when it is of the finding's rule and at the finding's own scheme, port,
+    method, path and parameter, and its `attack` is a token in its one shape, by a full match. A finding is one place,
+    and a scan may send two requests there (one page linked with two sets of parameters is two nodes to the scanner),
+    so the place may hold two tokens. Each is this scan's own, from this scan's own vouched record, so a callback
+    carrying any of them confirms the finding, and nothing foreign is accepted. With none, the caller's verdict is
+    inconclusive: a token is never taken from a reply, from an alert's free text, or from anything but what the scan
+    recorded it sent.
+    """
+    if isinstance(alerts, (str, bytes, Mapping)) or not isinstance(alerts, Sequence):
+        return ()
+    loc, std = finding.get("location"), finding.get("standards")
+    if not isinstance(loc, Mapping) or not isinstance(std, Mapping):
+        return ()
+    tokens = set()
+    for record in alerts:
+        if not isinstance(record, Mapping) or record.get("plugin_id") != std.get("zap_plugin_id") or record.get("alert_ref") != std.get("zap_alert_ref"):
+            continue
+        if any(record.get(key) != loc.get(key) for key in PROBE_PLACE):
+            continue
+        attack = record.get("attack")
+        if isinstance(attack, str) and CALLBACK_TOKEN.fullmatch(attack):
+            tokens.add(attack)
+    return tuple(sorted(tokens))
+
+
+def callback_window(snapshot: tuple[str, str, int] | None, read: Any, interactions: Any) -> tuple[bool, list[Mapping[str, Any]]]:
+    """Whether the listener was observed for a call, and the interactions inside the call's window.
+
+    `snapshot` is what the call's run record kept just before it began (callback_snapshot), `read` the record of the
+    verifier's read of the listener (the `callback_read` chain entry's data: the container id and the start time read
+    then), and `interactions` every record of the log read then. The listener is observed only when the read names the
+    same container and the same start time as the snapshot, so a listener made again or started again in between is
+    not, and the log holds at least as many records as the snapshot counted, so an index that went backwards is not.
+    Observed, the window is every interaction whose index is above the snapshot's last index; the upper bound is
+    whatever the log held at the read, so a late callback counts. Not observed, the window is empty.
+    """
+    if snapshot is None or not isinstance(read, Mapping) or isinstance(interactions, (str, bytes, Mapping)) or not isinstance(interactions, Sequence):
+        return False, []
+    container, started, last = snapshot
+    if (read.get("container"), read.get("started_at")) != (container, started):
+        return False, []
+    if not all(isinstance(r, Mapping) and type(r.get("index")) is int for r in interactions) or len(interactions) - 1 < last:
+        return False, []
+    return True, [r for r in interactions if r["index"] > last]
+
+
+def judge_callback_read(finding: Mapping[str, Any], alerts: Any, listener: Any, read: Any, interactions: Any, read_seq: int | None, *,
+                        log: bytes | None) -> CallbackVerdict:
+    """The verdict on a blind finding from the scan's own vouched record and one read of the listener's log.
+
+    `alerts` and `listener` are the scan record's alert records and its listener block: the first gives every token
+    the scan sent at the finding's place (callback_tokens), the second the snapshot the window starts above
+    (callback_snapshot), and the length and SHA-256 of each read of the log the harness made for the scan
+    (callback_marks). `read` is the record of the read of the listener's log, `log` the bytes of that log and
+    `interactions` its records, or all None when the listener could not be read; `read_seq` is the audit chain entry of
+    the read, which a confirming interaction is cited by. `log` has no default, so no caller judges without it. The
+    listener is observed only when the log begins with the bytes of every read the harness kept, each no shorter than
+    the one before: a record that kept none
+    gives CALLBACK_NOT_KEPT, and a log that does not begin with them CALLBACK_REWRITTEN, both inconclusive. With no end
+    read kept, a token in the window still confirms, and no token gives CALLBACK_END_UNREAD, inconclusive, never
+    not_reproduced. knight verify judges with this when it writes a verdict, and findings.collect judges with it again,
+    from the same vouched record and the same sealed log, every time the chain is read.
+    """
+    criteria = table().sha256
+
+    def cannot(reason: str) -> CallbackVerdict:
+        return CallbackVerdict("inconclusive", None, None, None, criteria, reason)
+
+    why = callback_confirmable(finding)
+    if why is not None:
+        return cannot(why)
+    snapshot = callback_snapshot(listener)
+    if snapshot is None:
+        return cannot("the scan that reported it recorded no callback listener with a snapshot of its log, so no callback can be placed after that scan began")
+    tokens = callback_tokens(finding, alerts)
+    if not tokens:
+        return cannot("the scan's own record holds no token it sent at this place, so no callback can be matched to it")
+    if read is None or interactions is None or log is None:
+        return cannot("Knight's callback listener could not be read as one well-formed listener with a whole log, so a missing callback is not a "
+                      "true negative")
+    marks = callback_marks(listener)
+    if marks is None:
+        return cannot(CALLBACK_NOT_KEPT)
+    observed, window = callback_window(snapshot, read, interactions)
+    if observed and not callback_log_begins(marks, log):
+        return cannot(CALLBACK_REWRITTEN)
+    verdict = judge_callback(finding, tokens, [{**r, "chain_seq": read_seq} for r in window], observed=observed)
+    if verdict.result == "not_reproduced" and listener.get("end") is None:
+        return cannot(CALLBACK_END_UNREAD)
+    return verdict
+
+
+def callback_fixture_problems(folder: Path) -> list[str]:
+    """Each callback row judged on its fixtures in `folder`: <plugin id>-positive.jsonl, a listener log that carries the
+    call's token, must confirm, and -negative.jsonl, one that carries only other tokens or null, must not.
+
+    The repository checker runs this, so a judge that confirms every callback, or one that confirms none, fails the
+    build. The fixtures are listener output, read through the registry's callback_v1 entry, and judged against the fixed
+    FIXTURE_TOKEN, each record tagged with its own index as the chain entry a harness would record it in.
+    """
+    from knight import parse
+
+    problems = []
+    for plugin, row in sorted(table().callbacks.items()):
+        finding = {
+            "found_by": {"lane": "web", "tool": CALLBACK_SOURCE[0], "profile": CALLBACK_SOURCE[1]},
+            "standards": {"zap_plugin_id": plugin, "zap_alert_ref": row["alert_refs"][0]},
+        }
+        for kind, want in (("positive", "reproduced"), ("negative", "not_reproduced")):
+            name = f"{plugin}-{kind}.jsonl"
+            try:
+                records = parse.parse("callback_v1", (folder / name).read_bytes())
+            except (OSError, parse.ParseError) as exc:
+                problems.append(f"{name}: cannot read the callback fixture for row {plugin}: {exc}")
+                continue
+            got = judge_callback(finding, FIXTURE_TOKEN, [{**r, "chain_seq": r["index"]} for r in records], observed=True)
+            if got.result != want:
+                problems.append(f"{name}: callback row {plugin} judged it {got.result}, not {want} ({got.reason})")
     return problems

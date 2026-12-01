@@ -20,8 +20,13 @@ priority of a Joust count of 0.
 Findings are counted as `report.sign` counts the lists it signs: verified is
 a finding with status verified that no `finding_rejected` entry names;
 dropped is one with status dropped, or verified and named by a rejection;
-candidates are the rest. The key lists the rules of Zed Attack Proxy (ZAP)
-baseline alone, so only a finding whose `found_by` names ZAP's baseline
+candidates are the rest. One kind of record is left out of all three, where
+`report.sign` still lists it: a blind probe no callback confirmed, which is a
+request an out-of-band scan sent and never a finding, whatever its status (the
+report's own rule, `report._unconfirmed_probe`: not yet judged, left
+inconclusive, dropped by a read of the listener, or rejected by the tester).
+A probe a callback confirmed is a finding and is counted as one. The key lists
+the rules of Zed Attack Proxy (ZAP) baseline alone, so only a finding whose `found_by` names ZAP's baseline
 (`SCORED`) is judged against it; a finding other work reported, ZAP's active
 scan among them, is counted by status and is neither a false positive nor
 coverage. A false positive is a verified or candidate baseline finding whose
@@ -276,6 +281,13 @@ def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], k
     wrong: list[str] = []
     raised: set[int] = set()
     for f in found:
+        # A blind probe no callback confirmed is a request a scan sent, never a finding: it is counted
+        # under no status, as the report lists it in no section. One a callback confirmed is counted as any finding is.
+        try:
+            if report._unconfirmed_probe(f):
+                continue
+        except (report.ReportError, KeyError, TypeError, AttributeError) as exc:
+            raise MetricsError("a finding cannot be read as a blind probe or as none, so it is not counted") from exc
         status, fid = f.get("status"), str(f["id"])
         rule = f["standards"]["zap_plugin_id"]
         by = f.get("found_by") or {}

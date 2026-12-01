@@ -34,7 +34,9 @@ ORIGIN = {"scheme": "http", "port": 3000}
 # part moved nothing. Confirmed by computing web.table().sha256 on 79d67fdc in a throwaway worktree.
 # Recorded again when row 40018 changed: it judges the alert whose evidence is the status line of a 500 reply
 # (only_with_status_evidence) in place of the one whose evidence holds its marker; the web table hashes 8cf88b10....
-WEB_TABLE_SHA256 = "8cf88b10283ccdc4d2819806e25a38adc586bbcde88c295b6ff53acccfe71550"
+# It moved once more when the callback section came in, and for nothing else.
+# Recorded again from the tree with the callback section beside row 40018.
+WEB_TABLE_SHA256 = "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
 
 
 def platforms(fixture: str) -> list[dict]:

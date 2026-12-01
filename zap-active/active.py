@@ -44,9 +44,23 @@ Dockerfile, no network, and fails unless ZAP lists every rule id of every
 policy in POLICIES among the active rules it loaded. It removes its folder,
 ZAP's home and log among them, before it ends.
 
+For an OAST call, and only then, ZAP raises no alert of its own for the
+callback rule: its callback handler listens on loopback, and the address the
+rule plants is Knight's listener, so the callback never reaches ZAP. What the
+scan sent is therefore read back from ZAP's own message history after the
+scan, through the loopback API, with no new request to the target
+(callback_probes). One record is kept for each query value the active scan
+itself changed to the whole of http://<listener>:<port>/<token>, the
+listener and port this call's own and the token in its one shape: the
+method, the URL without its query, the parameter's name and the token. A
+value the target's own pages already carried is not one the scan changed, so
+a link the target planted makes no record. The read is capped by count and
+by size, and a cap passed fails the call with no report.
+
 Output: ZAP's traditional JSON report on stdout and nothing else, holding
 only the alerts of the policy's rules: the passive alerts are the baseline's
-to report. A one-line JSON summary (the policy, its rules, spider and active
+to report. An OAST call's report also holds, under knightCallbackProbes, the
+records of what it sent. A one-line JSON summary (the policy, its rules, spider and active
 scan progress, URLs seen, seeds named, passive scan backlog, and how many
 alerts of other rules were left out) goes to stderr, which Knight stores as evidence
 too. ZAP's own log goes to a file in /tmp and only its last lines reach
@@ -85,9 +99,18 @@ PASSIVE_SECONDS = 300  # the passive scanner's backlog after the scans stop
 MAX_REPORT = 16 * 1024 * 1024
 SKIP_RULES = (10116,)  # passive rules that describe ZAP itself
 HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
-# Each policy names the active rule ids it turns on, from the pinned ascanrules release; no others run.
+# Each policy names the active rule ids it turns on, from the pinned ascanrules release; no others run. scan() enables
+# exactly POLICIES[a.policy], so a call runs one family and no other; no call runs both.
 # lab-1: SQL injection (rule 40018), the one rule family the first lab target is scanned with.
-POLICIES = {"lab-1": ("40018",)}
+# lab-oast-1: server-side request forgery (rule 40046), the callback call's rule, which plants Knight's listener
+# address in the target's requests so an out-of-band callback confirms the finding. Its own policy; only an OAST call
+# (one that names Knight's listener) runs it, and it runs 40046 alone.
+POLICIES = {"lab-1": ("40018",), "lab-oast-1": ("40046",)}
+OAST_POLICY = "lab-oast-1"  # the one policy an OAST call runs, and the one no plain active scan may use
+# The active image carries ascanrulesBeta for one released rule: server-side request forgery, 40046. A
+# policy may turn on a beta-quality rule only if it is in this set; the load check refuses the build when a policy names
+# any other beta rule the add-on loads (beta_rule_problems), so the add-on that entered for one rule turns on no other.
+ACTIVE_BETA_RULES = frozenset({"40046"})
 POLICY_NAME = "knight"  # the scan policy Knight makes in ZAP for this run
 # A seed: a path on the scanned origin with its query, one the call names (the seeds input of
 # profiles/web/zap.active.yaml, checked first by src/knight/profile.py SEED, the same rule). It spells no scheme, host
@@ -107,6 +130,37 @@ LISTEN = "0A"  # a socket's state in those tables: 0A is LISTEN
 PROC_FIELD = re.compile(r"([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4})")
 OAST_COUNTERS = "stats.oast"  # the prefix of oast's counters: payloadsGenerated and interactions, per service
 COUNT = re.compile(r"[0-9]{1,18}")
+# The out-of-band application security testing (OAST) call. When --oast-listener names Knight's
+# callback listener on the lab network, the start line points oast at it and the inert checks invert toward it; without
+# it the run is a normal active scan and oast stays fully inert. The listener shares the lab network knight-lab, so
+# there is no separate callback network; the per-call guard and the gate keep a call to its target and this listener.
+OAST_LISTENER_HOST = "knight-oast.lab.test"  # Knight's callback listener, a name on the lab network knight-lab
+OAST_SERVICE = "Callback"  # ZAP's oast self-hosted callback service, turned on and pointed at the listener for an OAST call
+OAST_CALLBACK_COUNTER = "stats.oast.callback."  # the counters of that service, the only oast counters an OAST call may raise
+# The private ranges a lab listener address may sit in; the gate proves the exact listener identity per call, and this
+# is the build's coarse keep-out, so a documentation or public address never passes as a lab listener.
+OAST_LAB_RANGES = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"),
+                   ipaddress.ip_network("192.168.0.0/16"), ipaddress.ip_network("fc00::/7"))
+# Public out-of-band servers the build check must refuse: BOAST and interactsh instances, a delegated host, and public
+# addresses, none of them Knight's listener. The audit fails the build if any of these ever passes oast_address_ok.
+OAST_PUBLIC_SERVERS = ("oast.pro", "oast.fun", "oast.site", "interact.sh", "boast.me", "192.0.2.1", "203.0.113.9")
+# What an OAST call records of what it sent (callback_probes): the key its records sit under in the report, beside
+# ZAP's own keys and never among ZAP's alerts, and the token's one shape, a lowercase UUID of 8-4-4-4-12 hexadecimal
+# characters joined by hyphens, the shape ZAP's callback service plants.
+PROBES_KEY = "knightCallbackProbes"
+PROBE_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# Every run of text in a token's shape, the ones that overlap an earlier one too, so the set of them is exactly the
+# tokens a search of the text would find (callback_probes, the baseline).
+HELD_TOKEN = re.compile(f"(?=({PROBE_TOKEN.pattern}))")
+# The caps on the read of ZAP's message history, each failing the call closed when passed: the most messages the
+# history may hold, the most the active scan may have sent, the messages asked for in one answer, and the most request
+# and reply text read over all answers. Each answer is held to MAX_REPORT besides, as every answer is (Zap.call).
+HISTORY_MAX_MESSAGES = 20000
+HISTORY_MAX_SENT = 10000
+HISTORY_PAGE = 100
+HISTORY_MAX_BYTES = 256 * 1024 * 1024
+# The most query fields read from one request line; a request with more is not read past them, so it makes no record.
+HISTORY_MAX_FIELDS = 256
 SELF_CHECK = "--self-check"  # the build's load check (zap-active/Dockerfile), asked for alone
 NO_PERF_DATA = "-XX:-UsePerfData"
 # The wrapper's own words, on stderr and in the summary, for a scan whose ZAP did not stop on its shutdown call.
@@ -147,6 +201,47 @@ def knight_host(host: str) -> str:
     return host
 
 
+def oast_address_ok(addr: str) -> bool:
+    """Whether `addr` is an oast callback or remote address a Knight run may name: a loopback address (inert), Knight's
+    listener name, or a lab-network address. A public BOAST or interactsh server, a delegated instance, or any other
+    public or documentation address is not. The per-call gate proves the exact listener identity before any packet
+    leaves; this is the active image's coarse keep-out, so no image is tagged whose wrapper could point oast off the lab.
+    """
+    if addr == OAST_LISTENER_HOST:
+        return True
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return True
+    return any(ip.version == net.version and ip in net for net in OAST_LAB_RANGES)
+
+
+def oast_build_check() -> list[str]:
+    """The active image's oast keep-out, checked at build time by self_check: every address the wrapper would point
+    oast at must be loopback (inert) or Knight's listener, and no public BOAST or interactsh server may pass. A
+    problem here fails the build, so no image is tagged whose wrapper would name a public OAST server (binding 3)."""
+    problems = []
+    for allowed in ("127.0.0.1", "::1", OAST_LISTENER_HOST):
+        if not oast_address_ok(allowed):
+            problems.append(f"the oast build check refuses {allowed}, which is loopback or Knight's listener")
+    for public in OAST_PUBLIC_SERVERS:
+        if oast_address_ok(public):
+            problems.append(f"the oast build check allows the public OAST server {public}")
+    return problems
+
+
+def oast_target(a: argparse.Namespace) -> tuple[str, int | None] | None:
+    """The OAST listener for this call, or None when the call is a normal active scan with oast held inert. When
+    --oast-listener is given, its address and port (when ZAP needs it) point oast at Knight's listener."""
+    if a.oast_listener is None:
+        return None
+    return (a.oast_listener, a.oast_port)
+
+
 def args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="zap-active")
     p.add_argument("--address", required=True)
@@ -160,6 +255,11 @@ def args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--scan-minutes", type=int, required=True, help="the active scan's limit")
     p.add_argument("--policy", choices=sorted(POLICIES), required=True)
     p.add_argument("--seeds", default="", help="paths with their query on this origin, comma separated, opened before the spider")
+    # An OAST call: --oast-listener carries Knight's callback listener address (the gate passes the
+    # recorded listener address), and --oast-port its port when ZAP needs it. The real harness wiring is a later
+    # commit; its presence alone flips oast from inert to pointed at the listener.
+    p.add_argument("--oast-listener", default=None, help="Knight's OAST callback listener address; its presence makes this an OAST call")
+    p.add_argument("--oast-port", type=int, default=None, help="the port Knight's OAST callback listener binds")
     return p.parse_args(argv)
 
 
@@ -201,6 +301,15 @@ def check(a: argparse.Namespace) -> None:
     if a.policy not in POLICIES:
         raise ScanError(f"--policy must be one of {', '.join(sorted(POLICIES))}")
     seed_urls(a, seeds(a))
+    if a.oast_listener is not None and not oast_address_ok(a.oast_listener):
+        raise ScanError(f"--oast-listener {a.oast_listener!r:.80} is not loopback or Knight's listener; a public OAST server is refused")
+    # The call's own typed inputs choose the policy, and the two must agree: an OAST call (one that names
+    # Knight's listener) runs the callback policy, a plain active scan runs anything but it. A callback call with a
+    # plain policy, or a plain call with the callback policy, is refused here, before any scan starts, per policy.
+    if a.oast_listener is not None and a.policy != OAST_POLICY:
+        raise ScanError(f"an OAST call runs the callback policy {OAST_POLICY}, not {a.policy}")
+    if a.oast_listener is None and a.policy == OAST_POLICY:
+        raise ScanError(f"the callback policy {OAST_POLICY} runs only for an OAST call (one that names Knight's listener); a plain active scan may not use it")
 
 
 def bare_host(a: argparse.Namespace) -> str:
@@ -348,6 +457,28 @@ def rules_loaded(zap: Zap) -> list[str]:
     return sorted({rule for rules in POLICIES.values() for rule in rules})
 
 
+def beta_rules_held_to_one(zap: Zap) -> None:
+    """The beta rule add-on entered the active image for one rule, and this holds it there at build time.
+
+    ZAP tags each loaded active scan rule with its quality (release, beta, alpha). Of the beta-quality rules ZAP loaded,
+    only those in ACTIVE_BETA_RULES may be named by a policy, so a policy that names any other rule the beta add-on
+    loads fails the build here, before any image is tagged. ACTIVE_BETA_RULES must itself be loaded and beta, so a typo
+    or a rule that is no longer beta is caught too. A scanners answer ZAP will not give the right shape refuses.
+    """
+    answer = zap.view("ascan", "scanners")
+    listed = answer.get("scanners") if isinstance(answer, dict) else None
+    if not isinstance(listed, list) or not all(isinstance(s, dict) and isinstance(s.get("id"), (str, int)) for s in listed):
+        raise ScanError("ZAP's answer to ascan/view/scanners is not a list of active rules with ids")
+    beta_loaded = {str(s["id"]) for s in listed if str(s.get("quality")).lower() == "beta"}
+    not_beta = sorted(r for r in ACTIVE_BETA_RULES if r not in beta_loaded)
+    if not_beta:
+        raise ScanError(f"ACTIVE_BETA_RULES names {', '.join(not_beta)}, which ZAP did not load as a beta rule; the beta rule add-on cannot be held to a rule it does not carry")
+    used = {rule for rules in POLICIES.values() for rule in rules}
+    stray = sorted((used & beta_loaded) - ACTIVE_BETA_RULES)
+    if stray:
+        raise ScanError(f"a policy names beta rule(s) {', '.join(stray)}, which ACTIVE_BETA_RULES does not admit; the beta add-on entered for {', '.join(sorted(ACTIVE_BETA_RULES))} alone")
+
+
 def proc_address(field: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]:
     """A local address of /proc/net/tcp or tcp6 and its port: hexadecimal words, each in the host's byte order."""
     m = PROC_FIELD.fullmatch(field)
@@ -365,9 +496,26 @@ def loopback(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return addr.is_loopback
 
 
-def stray_listeners(tables: tuple[str, ...], outcome: str = "nothing was scanned") -> list[str]:
-    """Each TCP listener in this container on an address that is not loopback; a table that cannot be read refuses,
-    and its message ends with `outcome`, what the refusal leaves undone."""
+def _is_allowed_listener(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, allow: str | None) -> bool:
+    """Whether a non-loopback listener on `addr` is Knight's OAST listener at `allow` (an address), which an OAST call
+    lets through where a normal run lets through nothing but loopback."""
+    if allow is None:
+        return False
+    try:
+        allowed = ipaddress.ip_address(allow)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(allowed, ipaddress.IPv6Address) and allowed.ipv4_mapped is not None:
+        allowed = allowed.ipv4_mapped
+    return addr == allowed
+
+
+def stray_listeners(tables: tuple[str, ...], outcome: str = "nothing was scanned", allow: str | None = None) -> list[str]:
+    """Each TCP listener in this container on an address that is not loopback and, for an OAST call, not Knight's
+    listener at `allow`; a table that cannot be read refuses, and its message ends with `outcome`, what the refusal
+    leaves undone."""
     stray = []
     for path in tables:
         try:
@@ -387,36 +535,45 @@ def stray_listeners(tables: tuple[str, ...], outcome: str = "nothing was scanned
                 addr, port = proc_address(fields[1])
             except ValueError:
                 raise ScanError(f"cannot read the socket table {path}: a listener's address reads {fields[1][:60]!r}; {outcome}") from None
-            if not loopback(addr):
+            if not loopback(addr) and not _is_allowed_listener(addr, allow):
                 stray.append(f"{addr} port {port}")
     return stray
 
 
-def held_inert(zap: Zap) -> None:
+def held_inert(zap: Zap, oast: tuple[str, int | None] | None = None) -> None:
     """Before the first request to the target: oast listens on loopback alone and scan rules have no oast service.
 
     ZAP was started with the callback listener on 127.0.0.1 and no service; this reads back what came of it, and that
     ZAP keeps its counters in memory, so an empty answer from the read of them after the scan (no_payload) means no
-    counter moved, not that counting was off.
+    counter moved, not that counting was off. For an OAST call these checks invert toward Knight's listener: the only
+    non-loopback listener allowed is Knight's listener, and scan rules must name Knight's self-hosted callback service
+    rather than none.
     """
-    stray = stray_listeners(PROC_NET)
+    listener = oast[0] if oast is not None else None
+    stray = stray_listeners(PROC_NET, allow=listener)
     if stray:
         raise ScanError(f"something in the container listens on {', '.join(stray[:5])}, an address that is not loopback; nothing was scanned")
     answer = zap.view("oast", "getActiveScanService")
     service = answer.get("getActiveScanService") if isinstance(answer, dict) else answer
-    if not isinstance(answer, dict) or service != "":
-        raise ScanError(f"oast's service for scan rules reads {service!r:.60}, where it must be empty; nothing was scanned")
+    if oast is None:
+        if not isinstance(answer, dict) or service != "":
+            raise ScanError(f"oast's service for scan rules reads {service!r:.60}, where it must be empty; nothing was scanned")
+    elif not isinstance(answer, dict) or service != OAST_SERVICE:
+        raise ScanError(f"oast's service for scan rules reads {service!r:.60}, where it must be Knight's {OAST_SERVICE} service; nothing was scanned")
     answer = zap.view("stats", "optionInMemoryEnabled")
     memory = answer.get("InMemoryEnabled") if isinstance(answer, dict) else answer
     if not isinstance(answer, dict) or memory != "true":
         raise ScanError(f"ZAP's in-memory statistics are off ({memory!r:.60}), so oast's counters could not be read back; nothing was scanned")
 
 
-def no_payload(zap: Zap) -> None:
+def no_payload(zap: Zap, oast: tuple[str, int | None] | None = None) -> None:
     """After the scan, before the report: nothing in the container listens on an address that is not loopback, read
     again since a listener could open while the rules ran, and oast issued no payload and saw no interaction, by its
-    own counters."""
-    stray = stray_listeners(PROC_NET, "the report is withheld")
+    own counters. For an OAST call these invert toward Knight's listener: the only non-loopback listener allowed is
+    Knight's listener, and a counter above zero is allowed only for Knight's callback service; a counter above zero on
+    any other service means a scan rule reached an oast server that is not Knight's listener."""
+    listener = oast[0] if oast is not None else None
+    stray = stray_listeners(PROC_NET, "the report is withheld", allow=listener)
     if stray:
         raise ScanError(f"after the scan, something in the container listens on {', '.join(stray[:5])}, an address that is not loopback; the report is withheld")
     counters = zap.view("stats", "stats", keyPrefix=OAST_COUNTERS)
@@ -426,7 +583,10 @@ def no_payload(zap: Zap) -> None:
         if not isinstance(value, str) or not COUNT.fullmatch(value):
             raise ScanError(f"oast's counter {str(name)[:80]} reads {value!r:.60}, not a count; the report is withheld")
         if int(value) > 0:
-            raise ScanError(f"oast counted {str(name)[:80]} at {value}: a scan rule used an oast service; the report is withheld")
+            if oast is None:
+                raise ScanError(f"oast counted {str(name)[:80]} at {value}: a scan rule used an oast service; the report is withheld")
+            if not str(name).startswith(OAST_CALLBACK_COUNTER):
+                raise ScanError(f"oast counted {str(name)[:80]} at {value}: a scan rule reached an oast server that is not Knight's listener; the report is withheld")
 
 
 def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
@@ -516,8 +676,144 @@ def policy_alerts(doc: object, rules: tuple[str, ...]) -> int:
     return left
 
 
-def zap_command(work: str, home: str, hosts: str, port: int, key: str) -> list[str]:
-    """ZAP's start line, the same for a scan and for the build's load check."""
+def _sent_request(header: object, a: argparse.Namespace) -> tuple[str, str, list[tuple[str, str]]] | None:
+    """The method, the URL without its query, and the query's fields of one request ZAP sent to this call's origin, read
+    from its request line; None for a request line that is not one, or one to another origin."""
+    if not isinstance(header, str):
+        return None
+    first = header.split("\r\n", 1)[0].split(" ")
+    if len(first) != 3:
+        return None
+    method, url = first[0], first[1]
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+        fields = urllib.parse.parse_qsl(parts.query, keep_blank_values=True, max_num_fields=HISTORY_MAX_FIELDS)
+    except ValueError:
+        return None
+    if parts.scheme != a.scheme or (parts.hostname or "") != bare_host(a) or (port or (443 if a.scheme == "https" else 80)) != a.port:
+        return None
+    return method, f"{origin(a)}{parts.path or '/'}", fields
+
+
+def held_tokens(header: object) -> set[str] | None:
+    """Every token-shaped run in the request line of one request ZAP sent, as the line stands and with its percent
+    escapes undone once; None when there is no request line to read.
+
+    The line is searched as raw text and never parsed, so no path, field count, field order or encoding the target or
+    the scanner chose decides what is found: a token is held when a search of the line would find it. The escapes are
+    undone once as well because that is the one decoding a value goes through before it is matched (_sent_request)."""
+    if not isinstance(header, str):
+        return None
+    line = header.split("\r\n", 1)[0]
+    if not line.strip():
+        return None
+    return {m.group(1) for text in (line, urllib.parse.unquote(line)) for m in HELD_TOKEN.finditer(text)}
+
+
+def callback_probes(a: argparse.Namespace, zap: Zap, oast: tuple[str, int | None]) -> list[dict[str, str]]:
+    """What this OAST call's active scan sent that planted Knight's listener, read from ZAP's own message history after
+    the scan: one record for each query value the scan itself set to the whole of http://<listener>:<port>/<token>.
+
+    Nothing is sent to the target: every read is a view of ZAP's loopback API. The active scan's own messages are the
+    ones ZAP lists for its one scan (ascan messagesIds). Every other message, the spider's among them, is the baseline
+    the scan built its requests from, and the baseline is the planted value itself: a token found
+    anywhere in the request line of a request that is not the scan's own (held_tokens) is one the scan did not make,
+    whatever path or parameter it sat at there. A link the target planted that names the listener and a token of the
+    target's choosing was fetched by the spider first, so that token makes no record on any path, under any name, in
+    any encoding. A token of the scan's own is new with each request, so no request before it holds one. A request that
+    is not the scan's own and whose request line cannot be read fails the call closed: what it held cannot be told
+    from what the scan sent. A record is made only when the value is exactly the address form, with this call's own
+    listener and port and a token in its one shape. The rest of a record came from the target (the method, the URL
+    without its query, the parameter's name), and is data for Knight's parser to type and cap. A history with more
+    messages than HISTORY_MAX_MESSAGES, a scan with more than HISTORY_MAX_SENT, more than HISTORY_MAX_BYTES of request
+    and reply text, an answer past MAX_REPORT, or an answer that is not in ZAP's shape raises ScanError, so the report
+    is withheld and the call fails closed.
+    """
+    listener, port = oast
+    scans = zap.view("ascan", "scans")
+    listed = scans.get("scans") if isinstance(scans, dict) else None
+    if not isinstance(listed, list) or len(listed) != 1 or not isinstance(listed[0], dict) or not str(listed[0].get("id", "")).isdigit():
+        raise ScanError("ZAP does not list exactly one active scan, so what this scan sent cannot be read; the report is withheld")
+    answer = zap.view("ascan", "messagesIds", scanId=str(listed[0]["id"]))
+    ids = answer.get("messagesIds") if isinstance(answer, dict) else None
+    if not isinstance(ids, list) or not all(isinstance(i, str) and i.isdigit() for i in ids):
+        raise ScanError("ZAP's list of the active scan's messages is not a list of message ids; the report is withheld")
+    if len(ids) > HISTORY_MAX_SENT:
+        raise ScanError(f"the active scan sent more than {HISTORY_MAX_SENT} messages, past the cap on reading them back; the report is withheld")
+    sent_ids = set(ids)
+    counted = zap.view("core", "numberOfMessages", baseurl=origin(a))
+    total = counted.get("numberOfMessages") if isinstance(counted, dict) else None
+    if not isinstance(total, str) or not total.isdigit():
+        raise ScanError("ZAP's count of its messages is not a count; the report is withheld")
+    if int(total) > HISTORY_MAX_MESSAGES:
+        raise ScanError(f"ZAP's history holds more than {HISTORY_MAX_MESSAGES} messages, past the cap on reading it back; the report is withheld")
+    baseline: set[str] = set()
+    sent: list[tuple[str, str, list[tuple[str, str]]]] = []
+    read = 0
+    # ZAP counts messages from 1. The loop ends at the count read above, so a history that grew meanwhile is not chased.
+    for start in range(1, int(total) + 1, HISTORY_PAGE):
+        page = zap.view("core", "messages", baseurl=origin(a), start=start, count=HISTORY_PAGE, timeout=120)
+        messages = page.get("messages") if isinstance(page, dict) else None
+        if not isinstance(messages, list) or len(messages) > HISTORY_PAGE:
+            raise ScanError("ZAP's message history is not a list of at most the messages asked for; the report is withheld")
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get("id"), str):
+                raise ScanError("ZAP's message history holds a message that is not a mapping with an id; the report is withheld")
+            read += sum(len(v) for v in message.values() if isinstance(v, str))
+            if read > HISTORY_MAX_BYTES:
+                raise ScanError(f"ZAP's message history is larger than {HISTORY_MAX_BYTES} bytes, past the cap on reading it back; the report is withheld")
+            if message["id"] in sent_ids:
+                request = _sent_request(message.get("requestHeader"), a)
+                if request is not None:
+                    sent.append(request)
+                continue
+            held = held_tokens(message.get("requestHeader"))
+            if held is None:
+                raise ScanError("ZAP's message history holds a request that is not the scan's own and has no request line to read, so what the target "
+                                "planted cannot be told from what the scan sent; the report is withheld")
+            baseline |= held
+        if len(messages) < HISTORY_PAGE:
+            break
+    # The one form a planted value takes. With no port named, no value is this call's own form, so no record is made.
+    try:
+        host = f"[{listener}]" if ipaddress.ip_address(listener).version == 6 else listener
+    except ValueError:
+        host = listener
+    prefix = f"http://{host}:{port}/"
+    probes: set[tuple[str, str, str, str]] = set()
+    if port is not None:
+        for method, url, fields in sent:
+            for name, value in fields:
+                token = value[len(prefix):] if value.startswith(prefix) else ""
+                if PROBE_TOKEN.fullmatch(token) and token not in baseline:
+                    probes.add((method, url, name, token))
+    return [{"method": method, "uri": url, "param": name, "token": token} for method, url, name, token in sorted(probes)]
+
+
+def oast_config(oast: tuple[str, int | None] | None) -> list[str]:
+    """oast's settings on ZAP's start line. Inert when `oast` is None, as every non-OAST run keeps it: oast, which
+    ascanrules needs to load, keeps its callback listener on loopback and no service for scan rules. For an OAST call
+    it points the callback at Knight's listener and turns on Knight's self-hosted callback service, while ZAP binds its
+    own callback handler on loopback and Knight's listener on the lab network receives the callbacks (one
+    network, no callback network of its own). A listener that is not loopback or Knight's listener is refused here, so
+    the active image never builds a start line that names a public OAST server (binding 3)."""
+    if oast is None:
+        return ["-config", "oast.callback.localaddr=127.0.0.1", "-config", "oast.callback.remoteaddr=127.0.0.1",
+                "-config", "oast.activeScanService=None"]
+    listener, port = oast
+    if not oast_address_ok(listener):
+        raise ScanError(f"the OAST callback address {listener!r:.80} is not loopback or Knight's listener; a public OAST server is refused")
+    out = ["-config", "oast.callback.localaddr=127.0.0.1", "-config", f"oast.callback.remoteaddr={listener}",
+           "-config", f"oast.activeScanService={OAST_SERVICE}"]
+    if port is not None:
+        out += ["-config", f"oast.callback.port={port}"]
+    return out
+
+
+def zap_command(work: str, home: str, hosts: str, port: int, key: str, oast: tuple[str, int | None] | None = None) -> list[str]:
+    """ZAP's start line, the same for a scan and for the build's load check; oast is held inert unless `oast` names
+    Knight's listener for an OAST call."""
     return [
         JAVA, HEAP, f"-Djdk.net.hosts.file={hosts}", f"-Duser.home={home}", f"-Djava.io.tmpdir={work}",
         "-jar", ZAP_JAR, "-daemon", "-host", "127.0.0.1", "-port", str(port), "-dir", home, "-silent", "-nostdout",
@@ -525,18 +821,22 @@ def zap_command(work: str, home: str, hosts: str, port: int, key: str) -> list[s
         "-config", "api.addrs.addr.name=127.0.0.1", "-config", "api.addrs.addr.regex=false",
         "-config", f"connection.defaultUserAgent={USER_AGENT}",
         "-config", "database.recoverylog=false",
-        # oast, which ascanrules needs to load: its callback listener on loopback and no service for scan rules.
-        "-config", "oast.callback.localaddr=127.0.0.1", "-config", "oast.callback.remoteaddr=127.0.0.1",
-        "-config", "oast.activeScanService=None",
-    ]
+    ] + oast_config(oast)
 
 
 def self_check() -> int:
     """The image build's load check: ZAP started as a scan starts it, with no target, must list every policy's rules.
 
     The Dockerfile runs it with no network, after harden.py's checks of the files. Its folder, which holds ZAP's
-    home, log and the hosts file, is removed before it returns, and a folder it cannot remove fails it too.
+    home, log and the hosts file, is removed before it returns, and a folder it cannot remove fails it too. It first
+    runs the oast keep-out audit (oast_build_check), so an image whose wrapper would point oast at a public OAST
+    server is never tagged (binding 3), before it starts ZAP.
     """
+    problems = oast_build_check()
+    if problems:
+        for problem in problems:
+            print(f"zap active: the oast build check failed: {problem}", file=sys.stderr)
+        return 1
     work = tempfile.mkdtemp(prefix="zap-check-", dir="/tmp")
     try:
         rc = _load_check(work)
@@ -566,6 +866,7 @@ def _load_check(work: str) -> int:
         try:
             wait_up(zap, proc)
             rules = rules_loaded(zap)
+            beta_rules_held_to_one(zap)
             print(f"zap active: ZAP has loaded every rule of every policy: {', '.join(rules)}", file=sys.stderr)
             return 0
         except (ScanError, OSError, ValueError) as exc:
@@ -595,25 +896,32 @@ def main(argv: list[str] | None = None) -> int:
     except ScanError as exc:
         print(exc, file=sys.stderr)
         return 2
+    oast = oast_target(a)
     work = tempfile.mkdtemp(prefix="zap-", dir="/tmp")
     home = os.path.join(work, "home")
     log_path = os.path.join(work, "zap.out")
     key = secrets.token_hex(24)
     port = free_port()
     hosts = hosts_file(a, work)
-    cmd = zap_command(work, home, hosts, port, key)
+    cmd = zap_command(work, home, hosts, port, key, oast)
     zap = Zap(port, key)
     clean = True
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             wait_up(zap, proc)
-            held_inert(zap)
+            held_inert(zap, oast)
             summary = scan(a, zap)
-            no_payload(zap)
+            no_payload(zap, oast)
             report = zap.call("other", "core", "jsonreport", timeout=120)
             doc = json.loads(report)
             summary["other_rule_alerts_left_out"] = policy_alerts(doc, POLICIES[a.policy])
+            if oast is not None:
+                # What the scan sent, read from ZAP's own history: the callback rule raises no alert ZAP could report.
+                (rule,) = POLICIES[a.policy]
+                probes = callback_probes(a, zap, oast)
+                doc[PROBES_KEY] = {"pluginid": rule, "sent": probes}
+                summary["callback_probes"] = len(probes)
             sys.stdout.buffer.write(json.dumps(doc, ensure_ascii=False).encode())
             sys.stdout.flush()
         # http.client.HTTPException: an answer cut short (IncompleteRead) or a malformed status or header line, which

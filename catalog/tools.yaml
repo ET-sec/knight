@@ -147,6 +147,7 @@ catalog:
       profile_never_auto:
         active: [data_change]
       single_port: [baseline, active]
+      oast: [active]
       last_reviewed: 2026-10-16
       notes: Knight runs ZAP 2.17.0 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's
     playwright:
@@ -347,9 +348,12 @@ catalog:
       profiles:
         request: verify
         active: verify
-      single_port: [request, active]
+        send: exploit
+      profile_never_auto:
+        send: [data_change]
+      single_port: [request, active, send]
       last_reviewed: 2026-10-29
-      notes: Knight's own standard library replay tool (replay/replay.py), which resends one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge
+      notes: Knight's own standard library replay tool (replay/replay.py), whose request and active profiles resend one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge. The request and active profiles send no body. The send profile is the signed profile for a request that changes state on the target (exploit class, never-auto data_change), which resends one POST, PUT, PATCH or DELETE request once, with a body of at most 8192 bytes pinned by its hash, and runs only on its own signed approval, on knight-net
     schemathesis:
       lanes: [web]
       class: scan

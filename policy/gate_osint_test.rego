@@ -763,3 +763,31 @@ test_shodan_is_refused_at_another_endpoint if {
 	"destination \"www.shodan.io\" is not an endpoint the catalog lists for source \"shodan\"" in D_with(i, shodan_listed)
 	not A_with(object.union(shodan, {"destination": "api.platform.censys.io"}), shodan_listed)
 }
+
+# --- a main-path-only harness field never rides the osint path --------
+# callback_address, callback_port, oast_listener, oast_port, oast_network and metadata_reach are read
+# only by the main allow path (checks_but_approval). `deny` never grants, so without a positive osint
+# check one of them could ride an osint call to a decision the osint path does not run. osint_checks now
+# refuses an osint call that carries any of them, and callback_ok, not listener_is_target and
+# metadata_reach_ok join it for parity with the main path.
+osint_harness_fields := [
+	{"callback_address": "10.20.0.9"},
+	{"callback_port": 8888},
+	{"oast_listener": "10.20.0.9"},
+	{"oast_port": 8888},
+	{"oast_network": "10.20.0.0/24"},
+	{"metadata_reach": "169.254.169.254"},
+]
+
+test_a_main_path_only_harness_field_refuses_an_osint_call if {
+	every f in osint_harness_fields {
+		not A(object.union(ct, f))
+	}
+}
+
+test_an_osint_call_carrying_a_callback_is_refused if {
+	i := object.union(ct, {"callback_address": "10.20.0.9"})
+	not A(i)
+}
+
+test_a_clean_osint_call_is_still_allowed_after_the_harness_guard if A(ct)

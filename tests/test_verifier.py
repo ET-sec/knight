@@ -8,6 +8,7 @@ reaches Docker, the network or a model.
 
 import base64
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import os
@@ -2206,3 +2207,765 @@ def test_an_inconclusive_verdict_on_a_call_failed_for_its_token_in_its_output_na
     assert v["data"]["replay_entry"] == second["seq"]
     (after,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
     assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+# --- The callback route --------------------------------------------
+# A blind finding has no reply a replay could read. An out-of-band application security testing (OAST) scan's own record
+# holds the token it sent at each place and a snapshot of Knight's callback listener just before it began; knight verify
+# reads the listener's log once, seals it, records the read in the chain, and confirms a finding only by an interaction
+# that carries that token above the snapshot. Nothing is sent to the target and no call is made. The scan here is written
+# through the run loop's own record writer, and the listener is the two reads lab.py makes of it, answered in the test.
+CB_CONTAINER = "0a57" * 16  # the listener container's id, in the daemon's shape
+CB_STARTED = "2026-11-29T10:27:01.123456789Z"  # when the daemon says it last started
+CB_ADDRESS = "172.18.0.9"
+CB_TOKEN = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # gitleaks:allow (a stand-in callback token that opens nothing)
+CB_OTHER = "deadbeef-dead-beef-dead-beefdeadbeef"  # gitleaks:allow (another stand-in, another call's token)
+CB_SCAN = {"engagement": ENGAGEMENT, "lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test",
+           "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 1, "policy": "lab-oast-1", "oast": 1}}
+
+
+def listener_log(*tokens):
+    """A listener's log as oast/listener.py writes it: one line per interaction, in order, each with the token it carried."""
+    lines = [json.dumps({"v": 1, "index": n, "proto": "http", "method": "GET", "token": token, "interaction_sha256": f"{n:064x}", "bytes": 103},
+                        separators=(",", ":")) for n, token in enumerate(tokens)]
+    return ("\n".join(lines) + "\n").encode() if lines else b""
+
+
+def _last_seq():
+    """The seq of the last entry in this engagement's chain, or -1 when it holds none."""
+    es = audit.entries(ENGAGEMENT)
+    return es[-1]["seq"] if es else -1
+
+
+def oast_scan(run_id="o1", sent=(("/fetch", "url", CB_TOKEN),), last_index=-1, container=CB_CONTAINER, started=CB_STARTED, listener=True, start_entry=None,
+              kept=b"", end=b""):
+    """A finished OAST active scan as the run loop records it: the wrapper's records of what it sent, read by the
+    parser, and the listener block the run loop keeps (its address, port and network, the one start it was read from,
+    and the last index of its log just before the call began). Its chain entry carries `start_entry`, the seq of the
+    scan's own call_started written just after the snapshot read; None leaves it unset (the verifier then bounds its
+    reached-listener check by the scan's final entry instead). `kept` is the log the snapshot read, whose length and SHA-256
+    the block keeps (None keeps neither, as an older record does), and `end` the log the end
+    read returned, kept the same way, or None for an end read that failed (null)."""
+    import sealed
+
+    doc = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": []}],
+           parse.ZAP_PROBES: {"pluginid": "40046", "sent": [{"method": "GET", "uri": f"http://juice-shop.lab.test:3000{path}", "param": param, "token": token}
+                                                            for path, param, token in sent]}}
+    raw = json.dumps(doc).encode()
+    sealed.key(ENGAGEMENT)
+    alerts = [{"target": CB_SCAN["target"], **a} for a in parse.parse("zap_json_v1", raw)]
+    res = run.Result("done", {**CB_SCAN, "run_id": run_id, "resolved_address": "172.18.0.2"}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts)
+    extra = {"origin": {"scheme": "http", "port": 3000}, "start_entry": start_entry}
+    if listener:
+        extra["oast_listener"] = {"address": CB_ADDRESS, "port": 8888, "network": "172.18.0.0/16", "container": container, "started_at": started,
+                                  "last_index": last_index}
+        if kept is not None:
+            extra["oast_listener"].update(log_bytes=len(kept), log_sha256=hashlib.sha256(kept).hexdigest(),
+                                          end=None if end is None else {"log_bytes": len(end), "log_sha256": hashlib.sha256(end).hexdigest()})
+    run.write_record(res, extra)
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
+
+
+def listening(monkeypatch, log=b"", container=CB_CONTAINER, started=CB_STARTED, up=True):
+    """Answer the reads knight verify makes of the listener: the endpoint (None when it is not up) and its whole log."""
+    from knight import daemons, lab
+
+    endpoint = lab.OastEndpoint(CB_ADDRESS, 8888, "172.18.0.0/16", container, started) if up else None
+    reads = []
+    monkeypatch.setattr(verifier.daemons, "for_call", lambda lane, scope: daemons.Daemon("lanes", "unix:///run/knight-test/docker.sock"))
+    monkeypatch.setattr(verifier.lab, "oast_listener_endpoint", lambda daemon: endpoint)
+    monkeypatch.setattr(verifier.lab, "oast_listener_log", lambda daemon, at: (reads.append(at), log)[1])
+    return reads
+
+
+def callback_entries():
+    entries = audit.entries(ENGAGEMENT)
+    return [e for e in entries if e["kind"] == findings.CALLBACK_READ], [e for e in entries if e["kind"] in VERDICT_KINDS]
+
+
+def cb_verify(verified, run_id="v1", **kw):
+    return verifier.verify(ENGAGEMENT, run_id, verified[0], verified[2], **kw)
+
+
+def plain_call(run_id, resolved, target="some-host.lab.test", committed=True):
+    """A call of this engagement that is not a callback scan, resolved to `resolved`: its chain entry. It keeps no
+    listener block and reports no probe, so it is no finding's source; only its resolved address matters here. When
+    `committed` it carries a start_entry (an int), as a call that ran does; a refused call never committed, so it
+    carries none (committed=False) and is a call the gate refused before it ran."""
+    import sealed
+
+    sealed.key(ENGAGEMENT)
+    status = "done" if committed else "refused"
+    res = run.Result(status, {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "zap", "profile": "baseline",
+                              "target": target, "resolved_address": resolved, "inputs": {"scheme": "http", "port": 3000}},
+                     evidence_sha256=run.store_evidence(ENGAGEMENT, b"{}"), alerts=[])
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}, "start_entry": _last_seq() if committed else None})
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
+
+
+@pytest.mark.parametrize("target", ["172.18.0.9", "knight-oast.lab.test"])
+def test_a_call_that_reached_the_listener_after_the_scan_makes_the_verdict_inconclusive(verified, home, monkeypatch, target):
+    # A callback in the window could be a call of this engagement that reached the listener's
+    # own address, not the target, since the listener records no sender. One did, after the scan began (by a literal
+    # address, and by a name the gate never saw because the scope lists no resolved record for it), so the verdict is
+    # inconclusive whatever the log held, and it cites no read. Without the cure the token in the window reads reproduced.
+    oast_scan()
+    plain_call("p1", CB_ADDRESS, target=target)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "reached Knight's callback listener's address" in o.reason, o
+    (_read,), (verdict,) = callback_entries()
+    assert verdict["kind"] == "finding_replay_inconclusive"
+    assert verdict["data"]["callback"]["read_entry"] is None and verdict["data"]["callback"]["interaction_index"] is None
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+def test_a_call_that_reached_the_listener_before_the_scan_is_not_counted(verified, home, monkeypatch):
+    # A call that reached the listener before the scan began sat at or below the snapshot, outside the window, so it
+    # does not taint the confirmation. With no such call after the scan the verdict is as before.
+    plain_call("p0", CB_ADDRESS)
+    oast_scan()
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "verified" and findings.problems(after) == []
+
+
+def test_a_call_at_or_below_the_scans_start_entry_is_not_counted(verified, home, monkeypatch):
+    # The start-entry bound itself, not the final-entry fallback: a committed call reached the listener and its own
+    # outcome entry sits at or below the scan's start entry, so it is wholly before the scan and does not taint the
+    # confirmation. This exercises the `seq <= bound` boundary on the int-start-entry branch,
+    # which the concurrent case above and the fallback cases below do not: a mutant that counts a call at the bound, or
+    # one that drops the bound, confirms a tainted window here and is caught.
+    plain_call("p0", CB_ADDRESS)
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "verified" and findings.problems(after) == []
+
+
+def test_a_call_concurrent_with_the_scan_taints_the_confirmation(verified, home, monkeypatch):
+    # In its concurrent form, the hole a parallel run once left (knight run --calls, or a
+    # verify racing a run). A call of this engagement reached the listener while the scan ran and its entry landed before
+    # the scan's own final entry, so its seq is below `source` but above the scan's start entry. Bounding by the start
+    # entry catches it and the verdict is inconclusive; on the old bound, the scan's final entry, it was missed and the
+    # token in the window read reproduced.
+    start = _last_seq()
+    plain_call("p1", CB_ADDRESS)
+    oast_scan(start_entry=start)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "reached Knight's callback listener's address" in o.reason, o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+def test_a_call_the_gate_refused_is_not_counted_against_the_confirmation(verified, home, monkeypatch):
+    # A call the gate refused set its resolved address before the gate but never committed and never ran, so
+    # it planted nothing at the listener. It carries no start entry of its own, so it is not counted and a true callback
+    # is not lost to it. The old check counted it by its resolved address alone and read the finding inconclusive.
+    oast_scan()
+    plain_call("r1", CB_ADDRESS, committed=False)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "verified" and findings.problems(after) == []
+
+
+def test_a_true_negative_is_not_overridden_by_a_call_to_the_listener(verified, home, monkeypatch):
+    # A call to the listener can only add interactions, never remove the scan's own token from the window,
+    # so a not_reproduced verdict stays a negative and is not thrown away as inconclusive. The log holds another call's
+    # token above the snapshot and none of the scan's, so the finding is a true negative; the old override fired for any
+    # verdict that was not already inconclusive, so it discarded this one.
+    oast_scan()
+    plain_call("p1", CB_ADDRESS)
+    listening(monkeypatch, listener_log(CB_OTHER))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "not_reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "dropped" and findings.problems(after) == []
+
+
+def test_the_chain_is_read_again_after_the_listeners_log(verified, home, monkeypatch):
+    # A call that reached the listener and appended its entry between the chain read and the log read must
+    # not be missed. The chain is read again after the log, so this call is seen and the verdict is inconclusive; on the
+    # old single read, taken before the log, the call was not in it and the token in the window read reproduced.
+    from knight import daemons, lab
+
+    oast_scan()
+    endpoint = lab.OastEndpoint(CB_ADDRESS, 8888, "172.18.0.0/16", CB_CONTAINER, CB_STARTED)
+    monkeypatch.setattr(verifier.daemons, "for_call", lambda lane, scope: daemons.Daemon("lanes", "unix:///run/knight-test/docker.sock"))
+    monkeypatch.setattr(verifier.lab, "oast_listener_endpoint", lambda daemon: endpoint)
+
+    def read_log(daemon, at):
+        plain_call("mid", CB_ADDRESS)  # a call reaches the listener between the chain read and the log read
+        return listener_log(CB_TOKEN)
+
+    monkeypatch.setattr(verifier.lab, "oast_listener_log", read_log)
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "reached Knight's callback listener's address" in o.reason, o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+# --- Where the active scan's seeds meet the callback listener ----------------
+# A seed is a path and query the caller writes, so a later call can carry an earlier scan's token. The verifier counts a
+# call still in flight or abandoned by its start entry's address (item 1), unmaps an IPv4-mapped spelling before the
+# compare (item 4), and does not confirm a finding whose token a seed of a later call holds (item 3).
+
+
+def in_flight(address, seeds=None, target="some-host.lab.test"):
+    """A call of this engagement that committed and never closed: its call_started entry alone, as a call still in
+    flight or one a crash abandoned leaves the chain. `seeds`, when given, are in its change object as the run loop
+    writes a seeded active scan's (changelog.change)."""
+    data = {"call_id": "c-" + "1" * 24, "run_id": "f1", "lane": "web", "tool": "zap", "plan": None,
+            "daemon": {"lane": "lanes", "host": "unix:///run/knight-test/docker.sock"}, "target": target, "address": address}
+    if seeds is not None:
+        data["change"] = {"effect": "data_change", "kind": "scan", "lane": "web", "tool": "zap", "profile": "active", "target": target,
+                          "scheme": "http", "port": 3000, "finding": None, "source": None, "method": None, "path": None, "content_type": None,
+                          "body_sha256": None, "body_bytes": None, "request_sha256": None, "undo": "see_evidence", "seeds": sorted(seeds)}
+    return audit.append(ENGAGEMENT, "call_started", data)
+
+
+def test_a_call_in_flight_at_the_listener_after_the_scan_makes_the_verdict_inconclusive(verified, home, monkeypatch):
+    # A call that committed after the scan began and has not closed (in flight, or abandoned by a
+    # crash) has only its call_started entry, which holds the address its guard opened. Its closing entry is not there
+    # to read, so before the cure it was not counted and the token in the window read reproduced.
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    in_flight(CB_ADDRESS)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "reached Knight's callback listener's address" in o.reason, o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+def test_a_call_in_flight_elsewhere_or_started_before_the_scan_is_not_counted(verified, home, monkeypatch):
+    # The same start entry at another address, or at the listener's but at or below the scan's own start entry, is not
+    # a call that reached the listener after the scan began, so a true callback is still confirmed.
+    in_flight(CB_ADDRESS)
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    in_flight("172.18.0.2")
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+
+
+@pytest.mark.parametrize(("listener", "reached"), [("172.18.0.9", "::ffff:172.18.0.9"), ("::ffff:172.18.0.9", "172.18.0.9"),
+                                                   ("172.18.0.9", "::FFFF:ac12:9")])
+def test_the_listener_compare_reads_an_ipv4_mapped_spelling_as_its_ipv4_address(listener, reached):
+    # Ipaddress holds ::ffff:172.18.0.9 unequal to 172.18.0.9, so a call recorded in the mapped
+    # spelling passed the check. Both sides are unmapped before the compare, as active.py's _is_allowed_listener does,
+    # for a closing entry's resolved address and a start entry's address alike.
+    closing = {"kind": "call", "seq": 5, "data": {"start_entry": 4, "resolved_address": reached}}
+    started = {"kind": "call_started", "seq": 5, "data": {"address": reached}}
+    assert verifier._reached_listener([closing], 3, listener)
+    assert verifier._reached_listener([started], 3, listener)
+    assert not verifier._reached_listener([closing, started], 5, listener)
+    assert not verifier._reached_listener([{**closing, "data": {**closing["data"], "resolved_address": "::ffff:172.18.0.8"}}], 3, listener)
+
+
+@pytest.mark.parametrize("seed", [f"/x?a={CB_TOKEN}", f"/go?path={CB_TOKEN.upper()}", f"/api/{CB_TOKEN}?expand=items"])
+def test_a_seed_of_a_later_call_that_holds_the_findings_token_makes_the_verdict_inconclusive(verified, home, monkeypatch, seed):
+    # A later seeded scan of a target that fetches what a query names can carry an earlier scan's
+    # token to the listener while it resolves to that target, so the address check never sees it. When a token of the
+    # finding is in a seed of any call that started after the scan, compared without case, the verdict is not
+    # reproduced but inconclusive, for one fixed reason that quotes no seed.
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    in_flight("172.18.0.2", seeds=["/rest/products/search?q=apple", seed], target="relay.lab.test")
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and o.reason == verifier.SEEDED_TOKEN, o
+    assert seed not in o.reason and CB_TOKEN not in o.reason
+    (_read,), (verdict,) = callback_entries()
+    assert verdict["kind"] == "finding_replay_inconclusive" and seed not in json.dumps(verdict)
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+def test_a_seed_with_another_token_or_one_started_before_the_scan_does_not_hold_the_confirmation(verified, home, monkeypatch):
+    # A seed that holds another token, and a seed holding the finding's own token in a call that started at or below the
+    # scan's start entry, are not a later call carrying it: the true callback is confirmed.
+    in_flight("172.18.0.2", seeds=[f"/x?a={CB_TOKEN}"], target="relay.lab.test")
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    in_flight("172.18.0.2", seeds=[f"/x?a={CB_OTHER}"], target="relay.lab.test")
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+
+
+def test_a_call_that_committed_while_the_scan_ran_is_counted_by_its_start_and_its_seeds(verified, home, monkeypatch):
+    # A call that committed while the scan ran has its start entry between the
+    # scan's own start entry and its closing entry. The bound is the scan's start entry, not its final one, so the call
+    # is counted, whether it is still in flight at the listener's address or carries the finding's token in a seed.
+    start = _last_seq()
+    in_flight(CB_ADDRESS)
+    oast_scan(start_entry=start)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "reached Knight's callback listener's address" in o.reason, o
+
+
+def test_a_seeded_call_that_committed_while_the_scan_ran_holds_off_the_confirmation(verified, home, monkeypatch):
+    start = _last_seq()
+    in_flight("172.18.0.2", seeds=[f"/x?a={CB_TOKEN}"], target="relay.lab.test")
+    oast_scan(start_entry=start)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and o.reason == verifier.SEEDED_TOKEN, o
+
+
+def test_a_seed_holding_any_token_of_the_finding_not_only_its_first_holds_off_the_confirmation(verified, home, monkeypatch):
+    # A finding the scan probed twice at its place has two tokens. A seed that holds
+    # the second in sorted order, and not the first, still holds off the confirmation the first token's callback gives.
+    start = _last_seq()
+    oast_scan(sent=(("/fetch", "url", CB_TOKEN), ("/fetch", "url", CB_OTHER)), start_entry=start)
+    in_flight("172.18.0.2", seeds=[f"/x?a={max(CB_TOKEN, CB_OTHER)}"], target="relay.lab.test")
+    listening(monkeypatch, listener_log(min(CB_TOKEN, CB_OTHER)))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and o.reason == verifier.SEEDED_TOKEN, o
+
+
+def test_a_seeded_token_holds_off_only_a_verdict_that_would_be_reproduced(verified, home, monkeypatch):
+    # As with a call that reached the listener: a seed can only add interactions, so a true negative stays.
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    in_flight("172.18.0.2", seeds=[f"/x?a={CB_TOKEN}"], target="relay.lab.test")
+    listening(monkeypatch, listener_log(CB_OTHER))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "not_reproduced", o
+
+
+def test_a_probe_is_confirmed_only_by_an_interaction_carrying_its_token_above_the_snapshot(verified, home, monkeypatch):
+    import sealed
+
+    scan = oast_scan(last_index=1)
+    (f,) = findings.collect(ENGAGEMENT)
+    # A probe gets no replay call and is no skip: verify judges it on one read of the listener.
+    assert verifier.plan(ENGAGEMENT) == ([], []) and [c["id"] for c in verifier.callbacks(ENGAGEMENT)] == [f["id"]]
+    # The log holds the call's token at index 1, at the snapshot and so before the call began, and again at index 3.
+    log = listener_log(CB_OTHER, CB_TOKEN, None, CB_TOKEN)
+    reads = listening(monkeypatch, log)
+    report = cb_verify(verified)
+    assert len(reads) == 1 and report.results == [] and report.groups == []
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "reproduced"), o
+    (read,), (verdict,) = callback_entries()
+    # The read entry names the listener by its container's id and its start time alone, never an address, with the
+    # count of interactions and the hash of the whole log, which is sealed as evidence.
+    assert read["data"] == {"run_id": "v1", "container": CB_CONTAINER, "started_at": CB_STARTED, "interactions": 4,
+                            "evidence_sha256": hashlib.sha256(log).hexdigest()}
+    assert sealed.evidence_bytes(ENGAGEMENT, read["data"]["evidence_sha256"]) == log
+    assert CB_ADDRESS not in json.dumps(read) and CB_ADDRESS not in json.dumps(verdict)
+    assert scan["seq"] < read["seq"] < verdict["seq"]
+    # The verdict cites the scan and the read, and the interaction above the snapshot, never the one at it.
+    assert verdict["kind"] == "finding_replayed" and verdict["data"]["replay_entry"] is None
+    assert verdict["data"]["callback"] == {"source_entry": scan["seq"], "read_entry": read["seq"], "interaction_index": 3, "interaction_sha256": f"{3:064x}"}
+    assert verdict["data"]["reason"] == f"a request carrying this call's token reached Knight's listener after the call began, recorded at audit chain entry {read['seq']}"
+    assert verdict["data"]["evidence_sha256"] == read["data"]["evidence_sha256"] and verdict["data"]["table_sha256"] == web.table().sha256
+    # The finding is verified, by the read: its block holds the callback block and no replay field, and fits its schema.
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "verified" and findings.problems(after) == []
+    assert after["reproduce"] == {"callback": verdict["data"]["callback"], "run_id": "v1", "chain_seq": read["seq"], "evidence_sha256": read["data"]["evidence_sha256"]}
+    assert after["verification"]["result"] == "reproduced" and after["verification"]["chain_seq"] == verdict["seq"]
+
+
+def test_the_listeners_log_is_sealed_whole_before_the_read_entry_and_the_read_entry_before_the_verdict(verified, home, monkeypatch):
+    oast_scan()
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    order = []
+    stored, appended = run.store_evidence, audit.append
+    monkeypatch.setattr(verifier.run, "store_evidence", lambda engagement, data: (order.append(("sealed", data)), stored(engagement, data))[1])
+    monkeypatch.setattr(verifier.audit, "append", lambda engagement, kind, data, **kw: (order.append(("append", kind)), appended(engagement, kind, data, **kw))[1])
+    cb_verify(verified)
+    assert order == [("sealed", listener_log(CB_TOKEN)), ("append", findings.CALLBACK_READ), ("append", "finding_replayed")]
+
+
+def test_a_probe_no_interaction_confirms_is_dropped_and_a_token_at_or_below_the_snapshot_never_counts(verified, home, monkeypatch):
+    oast_scan(last_index=1)
+    # The call's token sits only at index 0 and 1, both at or below the snapshot: lines the listener held before the call
+    # began. Above it there is a stray callback and one with no token.
+    listening(monkeypatch, listener_log(CB_TOKEN, CB_TOKEN, CB_OTHER, None))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "not_reproduced" and "recorded 2 interactions after the call began and none carried this call's token" in o.reason, o
+    (read,), (verdict,) = callback_entries()
+    assert verdict["kind"] == "finding_dropped"
+    assert verdict["data"]["callback"] == {"source_entry": verdict["data"]["callback"]["source_entry"], "read_entry": read["seq"],
+                                           "interaction_index": None, "interaction_sha256": None}
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "dropped" and findings.problems(after) == []
+
+
+def test_a_callback_that_came_after_the_scan_ended_is_found_at_verify(verified, home, monkeypatch):
+    # The window's upper bound is whatever the listener holds when the verifier reads: the scan's record
+    # was written with nothing in the log, and the callback is there by the time verify reads.
+    oast_scan(last_index=-1)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+
+
+UNOBSERVED = {
+    "the listener is not up": {"up": False},
+    "the listener was made again": {"container": "beef" * 16},
+    "the listener was started again in place": {"started": "2026-11-29T11:00:00Z"},
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNOBSERVED))
+def test_a_listener_that_is_not_the_one_the_scan_opened_reads_inconclusive_whatever_its_log_holds(verified, home, monkeypatch, case):
+    # Observed only as the same container, started once. Otherwise the verdict is
+    # inconclusive, even with the call's own token in the log, and the finding stays a candidate.
+    oast_scan()
+    listening(monkeypatch, listener_log(CB_TOKEN), **UNOBSERVED[case])
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive", (case, o)
+    reads, (verdict,) = callback_entries()
+    # A listener that is up is read, sealed and recorded even so; one that is not up leaves no read entry.
+    assert len(reads) == (0 if case == "the listener is not up" else 1)
+    assert verdict["kind"] == "finding_replay_inconclusive"
+    # An inconclusive verdict cites no read and no interaction: it rests on nothing the log held.
+    assert verdict["data"]["callback"]["read_entry"] is None and verdict["data"]["callback"]["interaction_index"] is None
+    assert verdict["data"]["evidence_sha256"] is None
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and after["reproduce"] == {} and findings.problems(after) == []
+
+
+def test_a_log_whose_index_went_backwards_or_that_cannot_be_read_reads_inconclusive(verified, home, monkeypatch):
+    oast_scan(last_index=4)
+    # The snapshot counted five interactions and the log now holds two: the index went backwards.
+    listening(monkeypatch, listener_log(None, CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "never went backwards" in o.reason, o
+    # A log the lab could not read whole, and one the parser refuses, give no read entry and an inconclusive verdict.
+    for n, log in enumerate((None, b"not a listener line\n"), 2):
+        listening(monkeypatch, log)
+        (o,) = cb_verify(verified, run_id=f"v{n}").outcomes
+        assert o.result == "inconclusive" and "could not be read" in o.reason, (log, o)
+    reads, verdicts_ = callback_entries()
+    assert len(reads) == 1 and [v["kind"] for v in verdicts_] == ["finding_replay_inconclusive"] * 3
+
+
+def test_a_scan_record_without_a_snapshot_reads_inconclusive(verified, home, monkeypatch):
+    # A scan that kept no listener block is inconclusive, whatever the log holds: no callback can be placed after it. (A
+    # scan's record always holds a token at its finding's place, since the place is part of the finding id, so the
+    # no-token-at-the-place branch is reached only in web.judge_callback_read's unit tests, not end to end.)
+    oast_scan(run_id="o2", sent=(("/proxy", "to", CB_TOKEN),), listener=False)
+    listening(monkeypatch, listener_log(CB_TOKEN, CB_OTHER))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "inconclusive" and "no callback listener with a snapshot" in o.reason, o
+    assert {f["status"] for f in findings.collect(ENGAGEMENT)} == {"candidate"}
+
+
+CB_THIRD = "0badc0de-0bad-c0de-0bad-c0de0badc0de"  # gitleaks:allow (a third stand-in, another scan's token)
+TWO_AT_ONE_PLACE = {
+    # the listener's log after the scan began, and the interaction the verdict must cite (None: no callback)
+    "both call back": ((CB_THIRD, CB_OTHER, CB_TOKEN), 1),
+    "both call back, the other first": ((CB_THIRD, CB_TOKEN, CB_OTHER), 1),
+    "one of the two calls back": ((CB_THIRD, None, CB_OTHER), 2),
+    "the other of the two calls back": ((CB_THIRD, None, CB_TOKEN), 2),
+    "none calls back": ((CB_THIRD, None, None), None),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TWO_AT_ONE_PLACE))
+def test_two_tokens_at_one_place_are_one_finding_any_of_its_tokens_confirms(verified, home, monkeypatch, case):
+    # Which changes a finding is confirmed when any token the scan's own
+    # vouched record holds at that place appears in the window, and the verdict cites that interaction. Both tokens are
+    # this scan's own, so nothing foreign is accepted. Before, two tokens at one place read inconclusive whatever the
+    # log held, for good.
+    oast_scan(sent=(("/fetch", "url", CB_TOKEN), ("/fetch", "url", CB_OTHER)))
+    (f,) = findings.collect(ENGAGEMENT)
+    tokens, cited = TWO_AT_ONE_PLACE[case]
+    log = listener_log(*tokens)
+    listening(monkeypatch, log)
+    (o,) = cb_verify(verified).outcomes
+    (read,), (verdict,) = callback_entries()
+    (after,) = findings.collect(ENGAGEMENT)
+    if cited is None:
+        assert o.result == "not_reproduced" and after["status"] == "dropped", (o, after["status"])
+        assert verdict["data"]["callback"]["interaction_index"] is None and verdict["data"]["callback"]["read_entry"] == read["seq"]
+        return
+    assert o.result == "reproduced", o
+    assert verdict["data"]["callback"] == {"source_entry": after["sources"][-1]["chain_seq"], "read_entry": read["seq"],
+                                           "interaction_index": cited, "interaction_sha256": f"{cited:064x}"}
+    # The finding is verified, its blocks fit the schema, and every later read of the chain judges it the same again.
+    assert after["status"] == "verified" and findings.problems(after) == []
+    assert after["reproduce"]["callback"]["interaction_index"] == cited
+    assert findings.collect(ENGAGEMENT) == [after]
+
+
+def test_an_interaction_carrying_an_earlier_scans_token_never_confirms_the_later_scan(verified, home, monkeypatch):
+    # Across calls. Two scans probed one parameter; the finding is judged against the last one,
+    # whose token is its own. The earlier scan's token, in the log above the later scan's snapshot, confirms nothing.
+    oast_scan(run_id="o1", sent=(("/fetch", "url", CB_TOKEN),), last_index=-1)
+    later = oast_scan(run_id="o2", sent=(("/fetch", "url", CB_OTHER),), last_index=0)
+    listening(monkeypatch, listener_log(None, CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "not_reproduced", o
+    _reads, (verdict,) = callback_entries()
+    assert verdict["data"]["callback"]["source_entry"] == later["seq"]
+
+
+def test_a_dry_run_names_a_probe_as_judged_by_the_listener_and_reads_and_writes_nothing(verified, home, monkeypatch):
+    oast_scan()
+    reads = listening(monkeypatch, listener_log(CB_TOKEN))
+    before = len(audit.entries(ENGAGEMENT))
+    report = cb_verify(verified, dry_run=True)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert report.skipped == [(report.callbacks[0], verifier.CALLBACK_DRY)] and report.callbacks[0]["id"] == f["id"]
+    assert reads == [] and len(audit.entries(ENGAGEMENT)) == before and report.outcomes == []
+
+
+def confirmed(verified, monkeypatch):
+    """One probe confirmed by its callback: the read entry and the verdict entry."""
+    oast_scan()
+    listening(monkeypatch, listener_log(None, CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (read,), (verdict,) = callback_entries()
+    return read, verdict
+
+
+def test_a_callback_verdict_is_judged_again_at_every_read_and_a_deleted_log_refuses_it(verified, home, monkeypatch):
+    import sealed
+
+    read, _verdict = confirmed(verified, monkeypatch)
+    assert findings.collect(ENGAGEMENT)[0]["status"] == "verified"
+    # The sealed log is the verdict's evidence. Without it the verdict does not hold again, and
+    # the listing refuses it exactly as it refuses a replay verdict whose record is gone.
+    sealed.evidence_file(ENGAGEMENT, read["data"]["evidence_sha256"]).unlink()
+    with pytest.raises(findings.FindingError, match="cites the listener's log .* which is missing"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_callback_verdict_whose_sealed_log_was_edited_is_refused(verified, home, monkeypatch):
+    import sealed
+
+    read, _verdict = confirmed(verified, monkeypatch)
+    path = sealed.evidence_file(ENGAGEMENT, read["data"]["evidence_sha256"])
+    # A log sealed for this engagement that holds other lines: the hash the read entry names no longer matches.
+    path.write_bytes(sealed.blob(ENGAGEMENT, records.EVIDENCE, listener_log(CB_TOKEN, CB_TOKEN)))
+    with pytest.raises(findings.FindingError, match="no longer matches its hash"):
+        findings.collect(ENGAGEMENT)
+    # And one whose bytes were changed in place does not open at all.
+    blob = bytearray(path.read_bytes())
+    blob[-1] ^= 1
+    path.write_bytes(bytes(blob))
+    with pytest.raises(findings.FindingError, match="no longer matches its hash"):
+        findings.collect(ENGAGEMENT)
+
+
+def forged(read, source, kind="finding_replayed", **changes):
+    """A verdict entry appended past knight verify, citing a real scan and a real read."""
+    cb = {"source_entry": source, "read_entry": read["seq"], "interaction_index": 0, "interaction_sha256": f"{0:064x}", **changes.pop("callback", {})}
+    data = {"finding": changes.pop("finding"), "replay_entry": None, "run_id": read["data"]["run_id"], "record": None, "record_sha256": None,
+            "evidence_sha256": read["data"]["evidence_sha256"], "callback": cb, "result": findings.VERDICTS[kind],
+            "reason": f"a request carrying this call's token reached Knight's listener after the call began, recorded at audit chain entry {read['seq']}",
+            "table_sha256": web.table().sha256, "by": dict(findings.VERIFIER), **changes}
+    return audit.append(ENGAGEMENT, kind, data)
+
+
+def test_a_callback_verdict_citing_a_scan_that_never_reported_its_finding_stops_the_listing(verified, home, monkeypatch):
+    # A verdict names the scan its token and snapshot came from. One written past knight verify that names a scan
+    # which never reported its finding, here another finding's scan beside a real read, is refused at the next read.
+    scan = oast_scan(sent=(("/fetch", "url", CB_TOKEN), ("/proxy", "to", CB_OTHER)))
+    listening(monkeypatch, listener_log(CB_OTHER))
+    cb_verify(verified)
+    by_path = {f["location"]["path"]: f for f in findings.collect(ENGAGEMENT)}
+    assert (by_path["/fetch"]["status"], by_path["/proxy"]["status"]) == ("dropped", "verified")
+    (read,), _ = callback_entries()
+    oast_scan(run_id="o2", sent=(("/third", "x", CB_TOKEN),))
+    (third,) = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/third"]
+    forged(read, scan["seq"], finding=third["id"])
+    with pytest.raises(findings.FindingError, match="which is not a scan that reported the finding before it"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_callback_verdict_whose_read_entry_miscounts_its_sealed_log_is_refused(verified, home, monkeypatch):
+    # A read entry says how many interactions the log it sealed holds. One written past knight verify with the real
+    # log's hash and another count is not a read of that log, so a verdict that cites it is refused at the next read
+    # (this check of the listing had no test).
+    scan = oast_scan()
+    listening(monkeypatch, listener_log(CB_OTHER, CB_TOKEN))
+    monkeypatch.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+    cb_verify(verified)
+    (read,), verdicts_ = callback_entries()
+    assert verdicts_ == [] and read["data"]["interactions"] == 2
+    (f,) = findings.collect(ENGAGEMENT)
+    miscounted = audit.append(ENGAGEMENT, findings.CALLBACK_READ, {**read["data"], "interactions": 3})
+    forged(miscounted, scan["seq"], finding=f["id"])
+    with pytest.raises(findings.FindingError, match=f"cites a listener's log of 2 interactions, and its read entry {miscounted['seq']} counted 3"):
+        findings.collect(ENGAGEMENT)
+
+
+@pytest.mark.parametrize("case", ["no token in the log", "another interaction named", "a read that is no read", "a replay named too", "a block with a key added"])
+def test_a_forged_callback_verdict_is_refused_at_read(verified, home, monkeypatch, case):
+    scan = oast_scan()
+    listening(monkeypatch, listener_log(CB_OTHER, CB_TOKEN) if case != "no token in the log" else listener_log(CB_OTHER))
+    # knight verify is kept from writing its own verdict, so the forged one is the first for the finding.
+    monkeypatch.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+    cb_verify(verified)
+    (read,), verdicts_ = callback_entries()
+    assert verdicts_ == []
+    (f,) = findings.collect(ENGAGEMENT)
+    forge = {
+        "no token in the log": ({}, "does not hold when its callback is judged again"),
+        "another interaction named": ({}, "does not hold when its callback is judged again"),
+        "a read that is no read": ({"callback": {"read_entry": scan["seq"]}}, "which is not a read of the listener between its scan and it"),
+        "a replay named too": ({"replay_entries": [scan["seq"]]}, "holds a callback block and names a replay"),
+        "a block with a key added": ({"callback": {"token": CB_TOKEN}}, "holds a callback block that does not hold exactly"),
+    }[case]
+    forged(read, scan["seq"], finding=f["id"], **forge[0])
+    with pytest.raises(findings.FindingError, match=forge[1]):
+        findings.collect(ENGAGEMENT)
+
+
+# --- The harness keeps what it has read of the listener's log ----------------------------------------
+
+
+def test_a_rewritten_callback_line_reads_inconclusive_and_the_listing_holds_it(verified, home, monkeypatch):
+    # The scan's snapshot read one line, and its end read the target's callback after it. A listener taken over
+    # rewrites that line before knight verify reads the log: the verdict is inconclusive in fixed words, never a true
+    # negative, and the finding stays a candidate.
+    oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=listener_log(CB_OTHER, CB_TOKEN))
+    listening(monkeypatch, listener_log(CB_OTHER, None))
+    (o,) = cb_verify(verified).outcomes
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_REWRITTEN), o
+    (read,), (verdict,) = callback_entries()
+    assert verdict["kind"] == "finding_replay_inconclusive" and verdict["data"]["callback"]["read_entry"] is None
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+def test_a_log_that_begins_with_what_the_harness_kept_is_judged_and_judged_again_from_the_sealed_bytes(verified, home, monkeypatch):
+    # The log read at verify begins with the end read's bytes and holds a callback appended after it: confirmed, and
+    # findings.collect judges it again from the same sealed bytes to the same verdict.
+    oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=listener_log(CB_OTHER, None))
+    listening(monkeypatch, listener_log(CB_OTHER, None, CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "verified" and findings.problems(after) == []
+
+
+def test_a_true_negative_forged_on_a_rewritten_log_is_refused_at_read(verified, home, monkeypatch):
+    # knight verify is kept from writing its own verdict; a not_reproduced verdict written past it, citing a read whose
+    # sealed log does not begin with what the scan's end read kept, does not hold when findings.collect judges it again
+    # from the sealed bytes: it comes out inconclusive.
+    scan = oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=listener_log(CB_OTHER, CB_TOKEN))
+    listening(monkeypatch, listener_log(CB_OTHER, None))
+    monkeypatch.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+    cb_verify(verified)
+    (read,), verdicts_ = callback_entries()
+    assert verdicts_ == []
+    (f,) = findings.collect(ENGAGEMENT)
+    forged(read, scan["seq"], kind="finding_dropped", finding=f["id"], callback={"interaction_index": None, "interaction_sha256": None},
+           reason="the listener recorded 1 interaction after the call began and none carried this call's token, so no callback confirms the finding")
+    with pytest.raises(findings.FindingError, match="does not hold when its callback is judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_scan_record_that_kept_no_mark_of_its_reads_reads_inconclusive(verified, home, monkeypatch):
+    # A run record written by an older Knight keeps no length and no SHA-256 of the log: never observed by default,
+    # even with the call's token above the snapshot.
+    oast_scan(kept=None)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_NOT_KEPT), o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+# --- The harness seals no negative over lines it did not keep -------------------------------------------
+
+
+def test_a_scan_whose_end_read_failed_is_confirmed_by_its_token_and_never_dropped(verified, home, monkeypatch):
+    # The end read failed (null), so only the snapshot's bytes were kept. A token above the snapshot still confirms.
+    oast_scan(run_id="o1", last_index=0, kept=listener_log(CB_OTHER), end=None)
+    listening(monkeypatch, listener_log(CB_OTHER, None, CB_TOKEN))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "verified" and findings.problems(after) == []
+
+
+def test_a_scan_whose_end_read_failed_and_whose_window_holds_no_token_reads_inconclusive(verified, home, monkeypatch):
+    oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=None)
+    listening(monkeypatch, listener_log(CB_OTHER, None))
+    (o,) = cb_verify(verified).outcomes
+    assert (o.result, o.reason) == ("inconclusive", web.CALLBACK_END_UNREAD), o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and findings.problems(after) == []
+
+
+def test_a_true_negative_forged_over_a_failed_end_read_is_refused_at_read(verified, home, monkeypatch):
+    # findings.collect judges the same way: a not_reproduced verdict written past knight verify for a scan whose end read
+    # failed comes out inconclusive when judged again, so it does not hold.
+    scan = oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=None)
+    listening(monkeypatch, listener_log(CB_OTHER, None))
+    monkeypatch.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+    cb_verify(verified)
+    (read,), verdicts_ = callback_entries()
+    assert verdicts_ == []
+    (f,) = findings.collect(ENGAGEMENT)
+    forged(read, scan["seq"], kind="finding_dropped", finding=f["id"], callback={"interaction_index": None, "interaction_sha256": None},
+           reason="the listener recorded 1 interaction after the call began and none carried this call's token, so no callback confirms the finding")
+    with pytest.raises(findings.FindingError, match="does not hold when its callback is judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_scan_whose_end_read_was_kept_and_whose_window_holds_no_token_is_dropped_as_before(verified, home, monkeypatch):
+    oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=listener_log(CB_OTHER, None))
+    listening(monkeypatch, listener_log(CB_OTHER, None))
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "not_reproduced", o
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "dropped" and findings.problems(after) == []
+
+
+# --- L-B an old verdict, and L-E one read compared, parsed and sealed ------------------------------------
+
+
+def test_a_callback_verdict_sealed_on_a_record_that_kept_no_mark_is_stale_and_moves_nothing(verified, home, monkeypatch):
+    # A verdict an older knight verify wrote, on a scan record that keeps no length and hash of its reads, does
+    # not come out the same when judged again (that record is never observed now). It is stale, not forged: it moves
+    # nothing and findings.collect lists the engagement, never refusing it.
+    scan = oast_scan(kept=None)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    monkeypatch.setattr(verifier, "_append_callback", lambda *a, **kw: verifier.Outcome(a[1]["id"], "unrecorded", "held back by the test"))
+    cb_verify(verified)
+    (read,), verdicts_ = callback_entries()
+    assert verdicts_ == []
+    (f,) = findings.collect(ENGAGEMENT)
+    forged(read, scan["seq"], finding=f["id"])  # the reproduced verdict the old judge gave, word for word
+    (after,) = findings.collect(ENGAGEMENT)
+    assert after["status"] == "candidate" and after["reproduce"] == {} and findings.problems(after) == []
+
+
+def test_the_verifier_judges_the_one_read_it_parsed_and_sealed(verified, home, monkeypatch):
+    # One read of the listener's log is compared with the marks, parsed and sealed: the same bytes, never a second read.
+    # Here every read after the first returns a log whose callback line was rewritten.
+    import sealed
+
+    oast_scan(last_index=0, kept=listener_log(CB_OTHER), end=listener_log(CB_OTHER, None))
+    first, later = listener_log(CB_OTHER, None, CB_TOKEN), listener_log(CB_OTHER, None, None)
+    reads = listening(monkeypatch, first)
+    monkeypatch.setattr(verifier.lab, "oast_listener_log", lambda daemon, at: (reads.append(at), first if len(reads) == 1 else later)[1])
+    judged, real = [], web.judge_callback_read
+    monkeypatch.setattr(verifier.web, "judge_callback_read", lambda *a, **kw: (judged.append(kw.get("log")), real(*a, **kw))[1])
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (read,), (verdict,) = callback_entries()
+    assert len(reads) == 1 and judged == [first], (len(reads), judged)
+    assert sealed.evidence_bytes(ENGAGEMENT, read["data"]["evidence_sha256"]) == first

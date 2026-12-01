@@ -159,6 +159,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,6 +189,23 @@ MOVED_FIELDS = ("found_by", "title", "severity", "evidence_excerpt", "attack")
 REPLAY_METHODS = ("GET", "HEAD")
 # The replay tool's fixed header list, in the order it writes them (replay/replay.py).
 REPLAY_USER_AGENT = "knight-replay (authorized security test)"
+# A request body the replay tool may be handed, for the signed send profile alone: the content types it writes and the
+# most bytes of one body. Copies of replay/replay.py CONTENT_TYPES and BODY_MAX, since the tool runs in its own image
+# and is never imported here; tests/test_replay.py holds the two to the same values.
+REPLAY_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
+REPLAY_BODY_MAX = 8192
+# What the tool's body argument begins with, before the base64 (replay/replay.py BODY_PREFIX): the harness fills no slot
+# with an empty value (profile.fill), so a request with no body hands the tool this prefix alone.
+REPLAY_BODY_PREFIX = "b64:"
+# The three state-changing methods that may carry a body; a DELETE carries none (replay/replay.py BODY_METHODS).
+REPLAY_BODY_METHODS = web.STATE_METHODS[:3]
+# Why a finding whose recorded path holds a callback token's one shape (web.CALLBACK_TOKEN), as written or with its
+# percent escapes undone once, is replayed by no profile: Knight's listener reads a token from a request's target, so a
+# replay of that path, aimed at a name that points at the listener, could carry a scan's token there.
+TOKEN_IN_PATH = ("has a path that holds the shape of a callback token, so a replay of it could carry a scan's token to "
+                 "Knight's listener, and it is not replayed")
+# The four methods the send profile resends, and no other profile does (run.replay_request).
+REPLAY_STATE_METHODS = web.STATE_METHODS
 # The moves a chain entry makes: (from state, entry kind, to state, who writes it), one row each. The verifier owns
 # these rows; the tester of record's rows join the same table.
 TRANSITIONS: tuple[tuple[str, str, str, str], ...] = (
@@ -203,6 +221,19 @@ NAME_MAX = 128
 # The verifier's three verdict kinds and the result each states. The inconclusive kind has no row above: it moves nothing.
 VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced", "finding_replay_inconclusive": "inconclusive"}
 VERIFIER = {"kind": "verifier", "name": "knight verify"}
+# The chain entry knight verify writes for one read of Knight's callback listener (verifier.py): the run that read it,
+# the one start of the listener it read (the container's id and when the daemon says it last started, never an
+# address), how many interactions its log held, and the SHA-256 of that whole log, sealed as evidence before any verdict
+# that cites the entry is written.
+CALLBACK_READ = "callback_read"
+CALLBACK_READ_FIELDS = ("run_id", "container", "started_at", "interactions", "evidence_sha256")
+# The `callback` block of a verdict a callback gave, and of the reproduce block that verdict fills: the scan's own call
+# entry (the source of the token it sent and of the snapshot of the listener's log), the entry of the read of the
+# listener, and the index and the SHA-256 of the interaction that confirmed it, both null when none did.
+CALLBACK_FIELDS = ("source_entry", "read_entry", "interaction_index", "interaction_sha256")
+# A reproduce block a callback verdict fills holds that block and three fields more, the read's own: the run that read
+# the listener, the read's chain entry and the hash of the log it sealed. It holds no replay field.
+CALLBACK_REPRODUCE_FIELDS = ("callback", "run_id", "chain_seq", "evidence_sha256")
 # The lane, tool and profile of a replay call, as a reproduce block names them. replay.request is proxied
 # and is the default. A finding from ZAP's active scan (exploit class) replays through its own non-proxied
 # profile, replay.active, on knight-net alone (gate.rego replay_active_net): a scan sends many
@@ -750,6 +781,8 @@ def _web_finding_2_problems(f: dict[str, Any]) -> list[str]:
         if f.get("status") != "candidate" and result != "rejected":
             out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no replay")
         return out
+    if "callback" in rep:
+        return out + _callback_problems(f)
     missing = [k for k in (*REPRODUCE_FIELDS, "replays") if k not in rep]
     if missing:
         out.append(f"finding.reproduce: a web reproduce block needs replays and every replay field; missing {', '.join(missing)}")
@@ -830,11 +863,68 @@ def _web_finding_2_problems(f: dict[str, Any]) -> list[str]:
     return out
 
 
+def _callback_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a reproduce block a callback verdict filled keeps that the schema cannot state, read from the document
+    alone.
+
+    The block holds the callback block and the read's three fields and no replay field. It is of a rule a callback
+    confirms, found by the work a callback confirms. The scan it names is one of the finding's sources and the newest
+    the finding had at the verdict, the read comes after that scan, the block's own chain entry is the read's, and the
+    verdict or the tester's rejection comes after the read. A reproduced verdict names the interaction that confirmed
+    it by index and hash, and a not reproduced one names none.
+    """
+    out: list[str] = []
+    rep, ver = f["reproduce"], f.get("verification")
+    extra = sorted(k for k in rep if k not in CALLBACK_REPRODUCE_FIELDS)
+    if extra:
+        out.append(f"finding.reproduce: a block a callback filled holds no replay field; it holds {', '.join(extra)}")
+    cb = rep["callback"]
+    if not isinstance(cb, dict) or sorted(cb) != sorted(CALLBACK_FIELDS):
+        out.append(f"finding.reproduce.callback: does not hold exactly {', '.join(CALLBACK_FIELDS)}")
+        return out
+    if web.callback_confirmable(f) is not None:
+        out.append(f"finding.reproduce.callback: {web.callback_confirmable(f)}")
+    source, read = cb["source_entry"], cb["read_entry"]
+    if type(source) is not int or type(read) is not int or isinstance(source, bool) or isinstance(read, bool):
+        # The schema names what is wrong with each.
+        return out
+    if read <= source:
+        out.append(f"finding.reproduce.callback.read_entry: {read} is not after the scan's entry {source}")
+    if rep.get("chain_seq") != read:
+        out.append(f"finding.reproduce.chain_seq: {rep.get('chain_seq')} is not the read of the listener, entry {read}")
+    result = ver.get("result") if isinstance(ver, dict) else None
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    verdict = result in ("reproduced", "not_reproduced")
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= read):
+        out.append(f"finding.verification.chain_seq: {seq} is not after the read of the listener, entry {read}")
+    sources = f.get("sources")
+    seqs = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int] if isinstance(sources, list) else []
+    if source not in seqs:
+        out.append(f"finding.reproduce.callback.source_entry: {source} is not a scan that reported the finding")
+    elif verdict and type(seq) is int and source != max(n for n in seqs if n < seq or n == source):
+        out.append(f"finding.reproduce.callback.source_entry: {source} is not the last scan that reported the finding before its verdict")
+    index, digest = cb["interaction_index"], cb["interaction_sha256"]
+    if result == "reproduced" and (type(index) is not int or not isinstance(digest, str)):
+        out.append("finding.reproduce.callback: a reproduced verdict names the interaction that confirmed it, by index and hash")
+    if result == "not_reproduced" and (index is not None or digest is not None):
+        out.append("finding.reproduce.callback: a not reproduced verdict names no interaction")
+    return out
+
+
 def _verdict_problems(rep: Any, ver: Any) -> list[str]:
     """A verifier's verdict rests on its replay: the full reproduce block, the same evidence, and a verdict entry after the replay's."""
     if not isinstance(ver, dict) or ver.get("result") not in ("reproduced", "not_reproduced"):
         return []
     rep = rep if isinstance(rep, dict) else {}
+    if "callback" in rep:
+        # A verdict a callback gave rests on a read of the listener, not a replay: the block's own rules are
+        # _callback_problems', and here it only has to hold the read's fields and agree with the verdict on the evidence.
+        missing = [k for k in CALLBACK_REPRODUCE_FIELDS if k not in rep]
+        if missing:
+            return [f"finding.reproduce: a {ver['result']} verdict a callback gave needs the read of the listener that gave it; missing {', '.join(missing)}"]
+        if ver.get("evidence_sha256") != rep["evidence_sha256"]:
+            return [f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the listener's log {rep['evidence_sha256']}"]
+        return []
     missing = [k for k in REPRODUCE_FIELDS if k not in rep]
     if missing:
         return [f"finding.reproduce: a {ver['result']} verdict by the verifier needs the replay that gave it; missing {', '.join(missing)}"]
@@ -1884,6 +1974,9 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         raise FindingError(f"{where} was not written by knight verify")
     if data.get("result") != VERDICTS[kind]:
         raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    if "callback" in data:
+        # A verdict a callback gave cites no replay: it is judged again from the scan's own record and the sealed log.
+        return _callback_judged_again(reader, f, entry, by_seq)
     loc, by = f["location"], f["found_by"]
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
@@ -1978,6 +2071,110 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
     return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None, f["found_by"])
+
+
+def callback_read_problem(data: Any) -> str | None:
+    """Why `data` is not the data of a `callback_read` entry, or None: exactly its five fields, the container's id and
+    the start time as text, a count of interactions, and the SHA-256 of the sealed log. It names no address."""
+    if not isinstance(data, dict) or sorted(data) != sorted(CALLBACK_READ_FIELDS):
+        return f"does not hold exactly {', '.join(CALLBACK_READ_FIELDS)}"
+    if not isinstance(data["run_id"], str) or not isinstance(data["container"], str) or not isinstance(data["started_at"], str):
+        return "names a run, a container or a start time that is not text"
+    if type(data["interactions"]) is not int or data["interactions"] < 0:
+        return "holds a count of interactions that is not a count"
+    if not isinstance(data["evidence_sha256"], str) or not records.SHA256.fullmatch(data["evidence_sha256"]):
+        return "names no SHA-256 of the listener's log"
+    return None
+
+
+def callback_log(reader: records.Reader, digest: str, where: str) -> bytes:
+    """The listener's whole log a `callback_read` entry sealed under `digest`, opened and checked against that hash;
+    FindingError when it is missing, was changed, or was not sealed for this engagement."""
+    _, name_key = reader._keys()
+    try:
+        blob = records.evidence_path(reader.engagement, name_key, digest).read_bytes()
+    except OSError as exc:
+        raise FindingError(f"{where} cites the listener's log {digest}, which is missing") from exc
+    try:
+        return reader._open(blob, records.EVIDENCE, digest)
+    except records.evidence.EvidenceError as exc:
+        raise FindingError(f"{where} cites the listener's log {digest}, which no longer matches its hash or was not sealed for this engagement ({exc})") from exc
+
+
+def callback_blocks(cb: dict[str, Any], run_id: Any, read: int, evidence: Any, result: str, reason: str, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a callback verdict at entry `seq` fills in a finding: the callback block,
+    and the run, the chain entry and the sealed log of the read of the listener it was judged on."""
+    reproduce = {"callback": {k: cb[k] for k in CALLBACK_FIELDS}, "run_id": run_id, "chain_seq": read, "evidence_sha256": evidence}
+    verification = {"result": result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": reason}
+    return reproduce, verification
+
+
+def _callback_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The blocks a verdict a callback gave fills once it holds; FindingError says why it does not.
+
+    The verdict names the scan's own call entry and the read of the listener. It is judged again as knight verify
+    judged it (web.judge_callback_read): the token and the snapshot from the scan's record, which the chain vouches for
+    and which is opened and checked against its hash here, and the interactions from the listener's log the read
+    sealed, opened and checked against its hash here too. A log that is missing or was changed, a read entry that is
+    not one, or a verdict that does not come out the same again is refused, as a replay verdict is.
+
+    None for an inconclusive verdict, which moves nothing: one that names no read, since the listener could not be read,
+    is not judged again, and one that names a read is, and must come out inconclusive again. None too for a verdict on
+    a scan that is not the last that reported the finding before it: a later scan reported the finding in between, so
+    the verdict speaks for an earlier state and is stale, not forged.
+    """
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    inconclusive = kind == "finding_replay_inconclusive"
+    cb = data.get("callback")
+    if not isinstance(cb, dict) or sorted(cb) != sorted(CALLBACK_FIELDS):
+        raise FindingError(f"{where} holds a callback block that does not hold exactly {', '.join(CALLBACK_FIELDS)}")
+    if data.get("replay_entry") is not None or "replay_entries" in data:
+        raise FindingError(f"{where} holds a callback block and names a replay; a verdict rests on one or the other")
+    source, read = cb["source_entry"], cb["read_entry"]
+    earlier = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq]
+    if type(source) is not int or source not in earlier:
+        raise FindingError(f"{where} names source entry {source!r}, which is not a scan that reported the finding before it")
+    scan = by_seq.get(source)
+    sdata = scan.get("data") if isinstance(scan, dict) else None
+    if not isinstance(scan, dict) or scan.get("kind") != "call" or not isinstance(sdata, dict) or sdata.get("status") != "done":
+        raise FindingError(f"{where} names source entry {source}, which is not a done call the audit chain vouches for")
+    if read is None:
+        if not inconclusive or cb["interaction_index"] is not None or cb["interaction_sha256"] is not None:
+            raise FindingError(f"{where} names no read of the listener, and only an inconclusive verdict that names no interaction may")
+        return None
+    held = by_seq.get(read) if type(read) is int and source < read < seq else None
+    if held is None or held.get("kind") != CALLBACK_READ:
+        raise FindingError(f"{where} names read entry {read!r}, which is not a read of the listener between its scan and it")
+    rdata = held.get("data")
+    wrong = callback_read_problem(rdata)
+    if wrong is not None:
+        raise FindingError(f"{where} names read entry {read}, which {wrong}")
+    if data.get("evidence_sha256") != rdata["evidence_sha256"] or data.get("run_id") != rdata["run_id"]:
+        raise FindingError(f"{where} names a run or a log that is not its read entry {read}'s")
+    log = callback_log(reader, rdata["evidence_sha256"], where)
+    try:
+        interactions = parse.parse("callback_v1", log)
+    except parse.ParseError as exc:
+        raise FindingError(f"{where} cites a listener's log the callback parser refuses: {exc}") from exc
+    if len(interactions) != rdata["interactions"]:
+        raise FindingError(f"{where} cites a listener's log of {len(interactions)} interactions, and its read entry {read} counted {rdata['interactions']}")
+    body = reader.read_record(sdata)
+    if web.callback_marks(body.get("oast_listener")) is None:
+        # A verdict on a scan record that keeps no mark of the harness's reads was written by an older Knight, which
+        # made such a record never observed: judged again it comes out inconclusive. It is stale, not forged, and moves
+        # nothing, so an old sealed verdict never makes the listing refuse the engagement.
+        return None
+    got = web.judge_callback_read(f, body.get("alerts"), body.get("oast_listener"), rdata, interactions, read, log=log)
+    if [got.result, got.reason, got.interaction_index, got.interaction_sha256] != [data.get("result"), data.get("reason"), cb["interaction_index"], cb["interaction_sha256"]]:
+        raise FindingError(f"{where} does not hold when its callback is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the scan's record "
+                           f"and the listener's log give {got.result}")
+    if inconclusive:
+        return None
+    if source != max(earlier):
+        # A later scan reported the finding between this verdict's scan and the verdict: stale, and it moves nothing.
+        return None
+    return callback_blocks(cb, rdata["run_id"], read, rdata["evidence_sha256"], got.result, got.reason, entry["time"], seq)
 
 
 def blocks(request: dict[str, Any], criteria: list[dict[str, Any]], run_id: Any, ref: int, evidence: Any, result: str, reason: str,
@@ -2094,21 +2291,35 @@ def host_header(host: str, scheme: str, port: int) -> str:
     return name if port == (443 if scheme == "https" else 80) else f"{name}:{port}"
 
 
-def request_bytes(method: str, path: str, host: str) -> tuple[bytes, str]:
+def request_bytes(method: str, path: str, host: str, content_type: str | None = None, body: bytes = b"") -> tuple[bytes, str]:
     """The exact bytes the replay tool writes for one send of this request, and their SHA-256.
 
     The request line, then Host, User-Agent, Accept and Connection in that
-    order, as replay/replay.py writes them through http.client; no cookie and
-    no body. The harness binds the hash into the call's `replay_of` before the
+    order, as replay/replay.py writes them through http.client, and no
+    cookie. A request with a body, which only the send profile hands over,
+    carries Content-Type and Content-Length after those four and then the
+    body; with an empty body or none, the bytes are the ones a request with
+    no body always had, whatever content type is named. A body is refused in
+    fixed words with a method off REPLAY_BODY_METHODS, with a content type off
+    REPLAY_CONTENT_TYPES, or past REPLAY_BODY_MAX bytes, as the tool refuses
+    it. The harness binds the hash into the call's `replay_of` before the
     run, and a send whose printed hash differs fails the call.
     """
-    lines = [f"{method} {path} HTTP/1.1", f"Host: {host}", f"User-Agent: {REPLAY_USER_AGENT}", "Accept: */*", "Connection: close", "", ""]
-    data = "\r\n".join(lines).encode("ascii")
+    lines = [f"{method} {path} HTTP/1.1", f"Host: {host}", f"User-Agent: {REPLAY_USER_AGENT}", "Accept: */*", "Connection: close"]
+    if body:
+        if method not in REPLAY_BODY_METHODS:
+            raise FindingError("a request body is sent only with POST, PUT or PATCH")
+        if content_type not in REPLAY_CONTENT_TYPES:
+            raise FindingError("a request body is sent with one of Knight's content types, and this one names none of them")
+        if len(body) > REPLAY_BODY_MAX:
+            raise FindingError(f"a request body is at most {REPLAY_BODY_MAX} bytes, and this one is longer")
+        lines += [f"Content-Type: {content_type}", f"Content-Length: {len(body)}"]
+    data = "\r\n".join([*lines, "", ""]).encode("ascii") + body
     return data, hashlib.sha256(data).hexdigest()
 
 
 def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
-            reader: records.Reader | None = None, lane: str = REPLAY_CALL[0]) -> dict[str, Any]:
+            reader: records.Reader | None = None, lane: str = REPLAY_CALL[0], methods: tuple[str, ...] = REPLAY_METHODS) -> dict[str, Any]:
     """The request a replay call resends for a candidate finding the audit chain vouches for; FindingError says why there is none.
 
     `target` is the call's target as the gate judges it and `approved` the
@@ -2117,7 +2328,10 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     that value of the call's, never from the finding's text. `reader` reads the findings, as for `collect`.
     `lane` is the lane of the replay call served, web's unless named: a
     finding of another lane is refused by name before its location or
-    found_by is read.
+    found_by is read. `methods` are the methods the caller resends: GET and
+    HEAD unless named, and the four that change state (web.STATE_METHODS) for
+    the send profile alone (run.replay_request); a finding seen with any
+    other is refused.
     """
     found = {f["id"]: f for f in collect(engagement, reader=reader)}
     f = found.get(finding_id)
@@ -2130,8 +2344,10 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     by, loc = f["found_by"], f["location"]
     if (by["tool"], by["profile"]) not in REPLAY_SOURCES:
         raise FindingError(f"finding {finding_id} was found by {by['tool']}/{by['profile']}; only a finding from ZAP's baseline or active scan is replayed")
-    if loc["method"] not in REPLAY_METHODS:
-        raise FindingError(f"finding {finding_id} was seen with method {loc['method']}; only GET and HEAD are replayed")
+    if loc["method"] not in methods:
+        only = ", ".join(methods[:-1]) + " and " + methods[-1]
+        whose = "" if methods == REPLAY_METHODS else " by this profile"
+        raise FindingError(f"finding {finding_id} was seen with method {loc['method']}; only {only} are replayed{whose}")
     if (loc["scheme"], loc["port"]) != (scheme, port):
         raise FindingError(f"finding {finding_id} was seen on {loc['scheme']} port {loc['port']}, not on the {scheme} port {port} this call names")
     try:
@@ -2152,6 +2368,8 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     # loot.scrub writes {loot:<kind>} into a path or parameter that held a secret, and {loot:<kind>:<handle>} elsewhere.
     if any(isinstance(v, str) and loot.HANDLE_TEXT.search(v) for v in (loc["path"], loc["param"])):
         raise FindingError(f"finding {finding_id} holds a secret in its path or parameter, and Knight will not resend a secret")
+    if any(web.CALLBACK_TOKEN.search(p) for p in (loc["path"], urllib.parse.unquote(loc["path"]))):
+        raise FindingError(f"finding {finding_id} {TOKEN_IN_PATH}")
     header = host_header(host, scheme, port)
     try:
         control = web.control_for(f)

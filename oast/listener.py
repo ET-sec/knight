@@ -1,0 +1,275 @@
+#!/usr/local/bin/python
+"""Knight's own callback listener: the out-of-band application security testing
+(OAST) server for the lab.
+
+It runs on the lab network inside knight-net and waits for the lab
+application to call back when a blind weakness is reached. It never reaches out:
+it only accepts connections and records what arrived. For every request it keeps
+a fixed, closed record and nothing the caller wrote: the interaction's index,
+the protocol word (http), the method word from a closed set (anything else is
+"other"), the call token the request carried in its path if one is there (a UUID
+of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, else null), the SHA-256 of the raw
+request bytes, and the request's length. The raw bytes are written under their
+own hash inside this container and nowhere else. The lines are appended to a
+file beside them (LOG_NAME), never written to standard output; Knight copies that
+file out, seals it as evidence and never copies the raw bytes out, so the hash in a line is the
+listener's own figure for bytes Knight does not keep. The record holds no
+header, path tail or body the caller controls.
+
+Standard library only, so nothing is installed. The image is pinned by digest
+and built locally, the same base the agent probe, the replay tool and the
+crawler use. It is never a scan target and holds no operator secret: an
+interaction whose token matches no live call is still recorded, and only the
+verifier, reading these lines, decides which interaction confirms a finding.
+"""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import re
+import socket
+import threading
+import time
+
+# The protocol this listener speaks today. A closed set, so a record never holds a word the caller chose.
+PROTOS = ("http",)
+# The HTTP methods kept as themselves; any other method a caller sends is recorded as the closed word "other", so no
+# method text the caller invented reaches a record.
+METHODS = ("GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "other")
+# A call token: a canonical UUID, eight, four, four, four and twelve lowercase hexadecimal characters joined by four
+# hyphens, the one shape ZAP's callback service plants in each OAST call and the lab fixture echoes in
+# the path of its callback. The first such UUID in the path is the token; a request with none is
+# recorded with a null token and confirms nothing. Upper case, a missing or extra hyphen, or any other length is not a
+# token: the hyphen-free run of 32 is refused too.
+UUID = rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+TOKEN = re.compile(rb"(?<![0-9a-f-])(" + UUID + rb")(?![0-9a-f-])")
+# The most of one request this listener reads before it stops reading. A caller controls the length, so the record
+# keeps it bounded; the raw bytes past it are not read.
+MAX_REQUEST = 64 * 1024
+# The port the listener binds on the lab network. The compose service and the guard both name it; nothing here
+# reads it from the caller.
+PORT = 8888
+# The interaction log's file name, under the evidence folder beside the raw bytes. The listener appends a line to it
+# per interaction and writes nothing to standard output: Knight never reads a container's log stream (Semgrep rule
+# knight.no-container-logs), and copies this file out with docker cp under its own caps
+# (lab.oast_listener_log).
+LOG_NAME = "interactions.jsonl"
+# How long one connection may sit idle before the listener drops it. A caller that declares a body and never sends
+# it would otherwise hold a thread for good, and the container has a process limit.
+TIMEOUT_SECONDS = 5
+# The total time one request may take, however it trickles: the idle limit above is on each read alone. A reaper
+# thread shuts a connection's socket once it passes this.
+REQUEST_SECONDS = 10
+REAPER_SECONDS = 0.2
+# The most handler threads at once, well under the container's process limit (pids_limit 64 in lab/compose.yaml), so
+# the health check can always start. A connection past it is closed unread and writes no line.
+MAX_HANDLERS = 32
+# The most raw bytes the store keeps in all. Past it every interaction still gets its line, with the SHA-256 of its
+# bytes, and its raw bytes are not kept: Knight seals the lines and never copies the store out.
+RAW_TOTAL_MAX = 16 * 1024 * 1024
+# The exit status of a listener whose log line could not be written whole.
+LOG_WRITE_FAILED = 70
+
+
+class _AppendLog:
+    """The interaction log: one os.write of a whole line on an O_APPEND descriptor, with no Python buffer, so a line is
+    written whole or the process ends. A failed or short write ends the process at once (LOG_WRITE_FAILED): the
+    container stops, the harness's read finds no listener, and no line is ever written twice under one index."""
+
+    def __init__(self, path: str) -> None:
+        self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+
+    def write(self, text: str) -> None:
+        data = text.encode("utf-8")
+        try:
+            written = os.write(self.fd, data)
+        except OSError:
+            written = -1
+        if written != len(data):
+            os._exit(LOG_WRITE_FAILED)
+
+    def flush(self) -> None:
+        return
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+def method_word(raw_method: str) -> str:
+    """The closed method word for `raw_method`: the method itself when it is one METHODS names, else "other"."""
+    return raw_method if raw_method in METHODS else "other"
+
+
+def token_of(target: bytes) -> str | None:
+    """The call token in a request target (its path and query), or None: the first UUID (eight, four, four, four and
+    twelve lowercase hexadecimal characters joined by hyphens) that is not part of a longer hexadecimal-and-hyphen run."""
+    match = TOKEN.search(target)
+    return match.group(1).decode("ascii") if match else None
+
+
+def record(index: int, raw_method: str, target: bytes, raw: bytes) -> dict[str, object]:
+    """The fixed record for one interaction: its index, the protocol and method words, the call token or null, the
+    SHA-256 of the raw request bytes, and the request's length. No value the caller wrote reaches it but the token,
+    which is kept only in its hexadecimal shape."""
+    return {
+        "v": 1,
+        "index": index,
+        "proto": "http",
+        "method": method_word(raw_method),
+        "token": token_of(target),
+        "interaction_sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    """One interaction per request. It answers a fixed 200 with no body and writes one record line, so a caller learns
+    nothing from the reply and the record holds nothing the caller wrote but the token's hexadecimal shape."""
+
+    protocol_version = "HTTP/1.1"
+    # socketserver sets this on the connection's socket, and the base handler ends a request that times out.
+    timeout = TIMEOUT_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        self.server.watch(self.connection)  # type: ignore[attr-defined]
+
+    def finish(self) -> None:
+        self.server.unwatch(self.connection)  # type: ignore[attr-defined]
+        super().finish()
+
+    # A caller cannot steer the server log, since the base handler's log goes nowhere.
+    def log_message(self, *args: object) -> None:  # noqa: D401 - silence the base handler's stderr log
+        return
+
+    def _seen(self) -> None:
+        raw = self._raw()
+        # The record is made first, with no index: the server gives the index as it writes the line.
+        line = record(0, self.command, self.path.encode("latin-1", "replace"), raw)
+        self.server.write(line, raw)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_OPTIONS = do_PATCH = _seen
+
+    def _raw(self) -> bytes:
+        """The request line, headers and body as bytes, up to MAX_REQUEST; the body is read by its declared length,
+        capped, so a caller cannot make the listener read without bound."""
+        head = f"{self.command} {self.path} {self.request_version}\r\n".encode("latin-1", "replace")
+        head += bytes(self.headers).encode("latin-1", "replace") if isinstance(self.headers, str) else self.headers.as_bytes()
+        length = 0
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        body = self.rfile.read(max(0, min(length, MAX_REQUEST - len(head)))) if length > 0 else b""
+        return (head + body)[:MAX_REQUEST]
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    """The listening server, keeping one monotonic index and writing each record as a JSON line to the interaction log
+    and the raw bytes under their hash. One hold of the lock gives the index and writes the line, so concurrent
+    callbacks never share an index, never interleave a line, and are never written out of the order of their indexes:
+    the harness refuses a log whose line holds an index that is not its position, and a log is never rewritten."""
+
+    daemon_threads = True
+    _raw_total = 0
+
+    def __init__(self, address: tuple[str, int], evidence: str) -> None:
+        self._lock = threading.Lock()
+        self._index = 0
+        self._raw_dir = os.path.join(evidence, "raw")
+        os.makedirs(self._raw_dir, exist_ok=True)
+        # Opened to append, so a log is never rewritten: a listener started again in place writes index 0 after its
+        # earlier lines, and the harness refuses that log as out of order. Opened before the port is bound, so the
+        # compose health check, which connects to the port, never passes while the file does not exist.
+        self._log = _AppendLog(os.path.join(evidence, LOG_NAME))
+        # What the raw store already holds, so a listener started again in place keeps to the one total.
+        self._raw_total = sum(os.path.getsize(os.path.join(self._raw_dir, name)) for name in os.listdir(self._raw_dir)
+                              if not name.endswith(".partial"))
+        self._handlers = threading.BoundedSemaphore(MAX_HANDLERS)
+        self._deadlines: dict[socket.socket, float] = {}
+        self._deadlines_lock = threading.Lock()
+        super().__init__(address, _Handler)
+        threading.Thread(target=self._reap, daemon=True).start()
+
+    def process_request(self, request: object, client_address: object) -> None:
+        """Hand the connection to a handler thread while fewer than MAX_HANDLERS run; past that, close it unread."""
+        if not self._handlers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._handlers.release()
+            raise
+
+    def process_request_thread(self, request: object, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handlers.release()
+
+    def watch(self, sock: socket.socket) -> None:
+        """Give one request its total deadline, REQUEST_SECONDS from now."""
+        with self._deadlines_lock:
+            self._deadlines[sock] = time.monotonic() + REQUEST_SECONDS
+
+    def unwatch(self, sock: socket.socket) -> None:
+        with self._deadlines_lock:
+            self._deadlines.pop(sock, None)
+
+    def _reap(self) -> None:
+        """Shut the socket of every request past its total deadline, so its handler's read ends and its thread is freed."""
+        while True:
+            time.sleep(REAPER_SECONDS)
+            now = time.monotonic()
+            with self._deadlines_lock:
+                late = [sock for sock, deadline in self._deadlines.items() if deadline <= now]
+            for sock in late:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        """Nothing is written for a connection that failed: the base server would print a traceback to stderr. So a
+        caller that resets its connection leaves no line and no gap in the log, and the log stays readable."""
+        return
+
+    def write(self, line: dict[str, object], raw: bytes) -> None:
+        """Give `line` the next index and write it, with the raw bytes under their hash, all under one hold of the lock.
+        The index moves on only once the line is written: raw bytes that cannot be stored write no line and use no
+        index, and a line that cannot be written whole ends the process (_AppendLog). The one temporary name is safe
+        under the one lock; a failed write leaves it behind and the next write replaces it. Past RAW_TOTAL_MAX the raw
+        bytes are not kept and the line is still written."""
+        with self._lock:
+            path = os.path.join(self._raw_dir, str(line["interaction_sha256"]))
+            # The raw bytes are kept under their own hash; a repeat of the same interaction finds the same file, so a
+            # flood of identical callbacks does not grow the store without bound. They are written to a temporary name
+            # and renamed, so the hash name is only ever given to the whole bytes: a write that fails part way leaves
+            # no short file there for a later identical request to find and log a line against.
+            if not os.path.exists(path) and self._raw_total + len(raw) <= RAW_TOTAL_MAX:
+                partial = path + ".partial"
+                with open(partial, "wb") as handle:
+                    handle.write(raw)
+                os.replace(partial, path)
+                self._raw_total += len(raw)
+            line["index"] = self._index
+            self._log.write(json.dumps(line, separators=(",", ":"), sort_keys=False) + "\n")
+            self._log.flush()
+            self._index += 1
+
+
+def main() -> int:
+    evidence = os.environ.get("KNIGHT_OAST_EVIDENCE", "/tmp/oast")
+    server = _Server(("", PORT), evidence)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -354,6 +354,47 @@ def test_a_callers_mcp_server_is_dropped_from_the_sealed_document_and_the_dedup_
     assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
 
 
+def test_a_callers_callback_fields_are_what_the_harness_sets():
+    # Commit 3 of the out-of-band application security testing (OAST) slice: the callback fields callback_address and
+    # callback_port, and the listener record oast_listener, oast_port and oast_network, are the harness's to set from the
+    # started listener (run._execute), never a caller's, so run._execute drops a caller's value and the queue drops the
+    # same fields. This keeps the listener record harness-only, as resolved_address is, so no operator or outside caller
+    # can name the address the gate proves the callback against. Failed before the slice: none was in run.HARNESS_ONLY.
+    dropped = _execute_drops()
+    for field in ("callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach"):
+        assert field in run.HARNESS_ONLY and field in admission.HARNESS_FIELDS and field in dropped
+    assert sorted((*admission.HARNESS_FIELDS, "approval")) == sorted(dropped)
+
+
+def test_a_callers_callback_address_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
+    # A call arriving from the rule set, queue or advisor carrying a callback address does not carry it into the gate's
+    # input: the harness sets it from the recorded listener (run._execute), so the sealed document holds neither the
+    # address nor the port, and two calls that differ only in them are one call.
+    base = kf.calls(1)[0]
+    batch = [{**base, "callback_address": "10.20.0.9", "callback_port": 8888},
+             {**base, "callback_address": "10.20.0.8", "callback_port": 9999}]
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    rows = stored()
+    assert [opened(r) for r in rows] == [base, base]
+    assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
+
+
+def test_a_callers_metadata_reach_is_dropped_from_the_sealed_document_and_the_dedup_key(service, signed):
+    # Commit 6 of the out-of-band application security testing slice (GA-132): metadata_reach names the cloud metadata
+    # address a finding's evidence shows a request reached, which the gate reads to carry never-auto credential_use. It
+    # is the harness's to set from the evidence, never a caller's, so run._execute drops a caller's value and the queue
+    # drops the same field: the sealed document holds no reach, and two calls that differ only in it are one call.
+    base = kf.calls(1)[0]
+    batch = [{**base, "metadata_reach": "169.254.169.254"},
+             {**base, "metadata_reach": "100.100.100.200"}]
+    found = admission.submit(request(signed, batch), CLIENT, service)
+    assert found["refused"] == [] and len(found["admitted"]) == 2
+    rows = stored()
+    assert [opened(r) for r in rows] == [base, base]
+    assert rows[0].dedup_key is not None and rows[0].dedup_key == rows[1].dedup_key
+
+
 def test_a_callers_daemon_is_not_stored(service, signed):
     # The daemon is the harness's to name, as cli.py `_check` and run.py hold, so the queue keeps no caller's claim
     # about where a call runs.

@@ -3,8 +3,9 @@
 # one port. Field reference: docs/tools/web.md.
 #
 # Built by Knight from zap-active/ (ZAP's image at the digest zap/ pins, cut
-# down as zap/'s is, keeping only the released active scan rules on top). The
-# wrapper, zap-active/active.py, is the entrypoint: no shell runs. As the
+# down as zap/'s is, keeping the released active scan rules and one beta rule,
+# 40046, on top). The wrapper, zap-active/active.py, is the entrypoint: no
+# shell runs. As the
 # baseline does, it hands Java a hosts file that maps the in-scope name to
 # {resolved_ip}, the address the gate approved, and the egress guard drops
 # anything to another address. Every active rule is off but those of the
@@ -49,15 +50,26 @@ inputs:
   spider_minutes: {type: int, min: 1, max: 5, default: 2}
   max_depth: {type: int, min: 1, max: 10, default: 5}
   scan_minutes: {type: int, min: 1, max: 10, default: 5}
-  policy: {type: enum, values: [lab-1], default: lab-1}
+  # lab-1 (default) is the plain active scan's SQL injection policy; lab-oast-1 is the callback call's server-side
+  # request forgery policy, which zap-active/active.py runs only for an OAST call (oast 1). The two must agree: a
+  # callback call with lab-1, or a plain call with lab-oast-1, is refused before any scan starts.
+  policy: {type: enum, values: [lab-1, lab-oast-1], default: lab-1}
   seeds: {type: seed_list, max_items: 5, default: []}
+  # An out-of-band application security testing (OAST) call: 1 makes this an OAST scan, 0 (the default) a plain active
+  # scan with oast held inert. The request is a typed input, so it is inside args_sha256 and `knight approve` shows it;
+  # an approval for the OAST form (oast 1) does not cover the plain form (oast 0). The listener address and port the
+  # flags carry are harness-only slots, filled at run time from the started listener and held outside args_sha256.
+  oast: {type: int, min: 0, max: 1, default: 0}
 argv_by_profile:
   http: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --spider-minutes, "{inputs.spider_minutes}", --max-depth, "{inputs.max_depth}", --rate, "{limits.requests_per_second_per_target}", --scan-minutes, "{inputs.scan_minutes}", --policy, "{inputs.policy}"]
   https: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --spider-minutes, "{inputs.spider_minutes}", --max-depth, "{inputs.max_depth}", --rate, "{limits.requests_per_second_per_target}", --scan-minutes, "{inputs.scan_minutes}", --policy, "{inputs.policy}"]
 # Added at the end of the command line only when the call names a seed (profile.validate checks them as it checks the
 # templates), so a call with no seeds keeps its argv and argument hash.
+# When the oast input is 1, the active scan points oast at Knight's recorded listener: active.py reads --oast-listener
+# and flips oast from inert to that listener. The two slots are filled at run time and stay literal in args_sha256.
 argv_when_set:
   seeds: [--seeds, "{inputs.seeds}"]
+  oast: [--oast-listener, "{oast_listener}", --oast-port, "{oast_port}"]
 forbidden_flags: []
 capabilities: []
 # ZAP takes up to four minutes to start on one CPU, the spider up to five

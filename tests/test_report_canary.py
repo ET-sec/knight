@@ -277,6 +277,7 @@ LISTED = {
     "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
     "falco_json_v1": "a sensor parser: knight joust ingest reads it, and no run record the report reads holds its output",
+    "callback_v1": "a sensor parser: the web verifier reads its interactions to confirm a blind finding, and no run record the report reads holds its output",
     "crtsh_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "rdap_json_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
@@ -452,7 +453,15 @@ def test_collect_lists_no_finding_of_lane_ai(made):
     assert listed == [], (
         f"findings.collect now lists ai findings {listed}: drop garak_scan's hand-built ai finding from Canary.found in "
         "tests/canary.py build, so the real one is judged and the hand-built one cannot hide a field the real one lacks")
-    assert [f for f in made.found if f.get("lane") == "ai"] == [made.found[-1]] and made.found[:-1] == made.collected
+    assert [f for f in made.found if f.get("lane") == "ai"] == [made.found[-1]] and made.found[:-2] == made.collected
+
+
+def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
+    # The canary's callback-confirmed probe is built by hand too (canary.probe_found): its chain holds no out-of-band
+    # scan. Once it does, the hand-built one must go, so the schema test below judges the finding collect really makes.
+    listed = [f["id"] for f in made.collected if "callback" in (f.get("reproduce") or {})]
+    assert listed == [], f"findings.collect now lists callback-confirmed findings {listed}: drop canary.probe_found from Canary.found in tests/canary.py build"
+    assert "callback" in made.found[-2]["reproduce"] and findings.problems(made.found[-2]) == []
 
 
 def test_every_string_property_of_the_finding_schema_is_filled(made):

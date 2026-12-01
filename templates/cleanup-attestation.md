@@ -4,7 +4,7 @@
 
 Acronyms: Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS).
 
-Knight is designed to write every change it makes to a target to its change log as it happens (planned). At the end of the engagement each change is reverted and the reversal is checked. This attestation lists both. Knight is designed to generate the change table from its own log once that log exists; until then, fill it in by hand from the tester's notes.
+Knight writes each call that can change data on a target to its change log as the call starts: a `change` object in the call's commit entry in the audit chain, written before the tool starts, naming the target and, for a replay, the method, the path and the request's hash, with a word for how to undo it (`delete_created`, `restore_prior`, `restore_from_backup` or `see_evidence`). The call's closing entry says whether the request went out (`change_outcome`); a null there, or no outcome at all, means Knight cannot tell, so treat the target as changed. Knight undoes nothing itself. At the end of the engagement each change is reverted and the reversal is checked. This attestation lists both. Generating the change table from the log is planned; until then, fill it in by hand from the log's `change` entries and the tester's notes.
 
 Drafted with reference to the cleanup and post-test items in NIST SP 800-115, PTES and the PCI DSS penetration testing guidance.
 

@@ -1258,6 +1258,11 @@ def _hostile():
     call = json.loads((FIXTURES / "mcp_call" / "call-ok.json").read_text())
     call_docs = [json.dumps({**call, "outcome": value}).encode() + b"\n" for value in fields]
     call_docs += [json.dumps({**call, "tool": value}).encode() + b"\n" for value in fields]
+    # The callback listener's log: a request the target sends chooses the method and the token the
+    # listener writes, so each value stands in both, on a line that is otherwise the positive fixture's second.
+    heard = json.loads((FIXTURES / "verify" / "40046-positive.jsonl").read_text(encoding="utf-8").splitlines()[1])
+    callback_docs = [json.dumps({**heard, "index": 0, "method": value}).encode() + b"\n" for value in fields]
+    callback_docs += [json.dumps({**heard, "index": 0, "token": value}).encode() + b"\n" for value in fields]
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1279,6 +1284,7 @@ def _hostile():
         "sqlmap_json_v1": sqlmap_docs,
         "ffuf_json_v1": ffuf_docs,
         "agent_platform_v1": agent_docs,
+        "callback_v1": callback_docs,
     }
 
 
@@ -1289,7 +1295,7 @@ def _samples():
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
              "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
-             "agent_platform_v1": "agent_probe/*.jsonl"}
+             "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}

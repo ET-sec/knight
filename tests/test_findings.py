@@ -64,6 +64,123 @@ def last_call():
     return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
 
 
+PROBE_TOKEN = "d8f3f63c-b203-4f4d-8deb-d958cb8d2ae3"  # gitleaks:allow (a stand-in callback token that opens nothing)
+ACTIVE_SCAN = {**SCAN, "profile": "active", "inputs": {**SCAN["inputs"], "scan_minutes": 1, "policy": "lab-oast-1", "oast": 1}}
+
+
+def probe_scan(*sent, run_id="o1"):
+    """A finished OAST active scan whose report holds the wrapper's records of what it sent and no alert of ZAP's own:
+    its record written and its call entry appended, as the run loop does."""
+    doc = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": []}],
+           parse.ZAP_PROBES: {"pluginid": "40046", "sent": [{"method": "GET", "uri": f"http://juice-shop.lab.test:3000{path}", "param": param, "token": token}
+                                                            for path, param, token in sent]}}
+    raw = json.dumps(doc).encode()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": ACTIVE_SCAN["target"], **a} for a in parse.parse("zap_json_v1", raw)]
+    res = run.Result("done", {**ACTIVE_SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    return last_call()
+
+
+def test_each_probe_an_oast_scan_recorded_is_one_candidate_in_knights_own_words(home):
+    # One candidate per record, through the same candidate builder every web alert takes.
+    entry = probe_scan(("/fetch", "url", PROBE_TOKEN), ("/proxy", "to", "0badc0de-0bad-c0de-0bad-c0de0badc0de"))  # gitleaks:allow
+    found = {f["location"]["path"]: f for f in findings.collect(ENGAGEMENT)}
+    assert sorted(found) == ["/fetch", "/proxy"]
+    f = found["/fetch"]
+    assert (f["status"], f["title"], f["lane"]) == ("candidate", "Blind server-side request forgery probe", "web")
+    assert f["found_by"] == {"lane": "web", "tool": "zap", "profile": "active", "parser": "zap_json_v1"}
+    assert f["location"] == {"url": "http://juice-shop.lab.test:3000/fetch", "scheme": "http", "host": "juice-shop.lab.test", "port": 3000,
+                             "path": "/fetch", "path_truncated": False, "method": "GET", "param": "url"}
+    assert f["standards"] == {"cwe": 918, "owasp_top10_2021": findings.owasp_top10_2021(918), "wasc": 20, "zap_plugin_id": 40046, "zap_alert_ref": "40046"}
+    assert f["severity"] == {"scale": "zap", "risk": "high", "confidence": "low"}
+    # Of the planted value the finding keeps the token alone; it is a candidate with no verdict and an empty block.
+    assert (f["attack"], f["evidence_excerpt"], f["reproduce"], f["verification"]) == (PROBE_TOKEN, None, {}, None)
+    assert [s["chain_seq"] for s in f["sources"]] == [entry["seq"]]
+    assert all(findings.problems(x) == [] for x in found.values())
+    # The rule has a callback row and no replay row: only a callback confirms it.
+    assert web.callback_confirmable(f) is None and web.replayable(f) is not None
+
+
+def test_a_second_scan_of_the_same_parameter_adds_its_source_to_the_one_finding(home):
+    # A probe's id is its place and its rule, never its token, so two scans that probe one parameter are one finding
+    # with two sources. Each scan's own token stays in its own vouched record, where the verifier reads it.
+    first = probe_scan(("/fetch", "url", PROBE_TOKEN), run_id="o1")
+    second = probe_scan(("/fetch", "url", "0badc0de-0bad-c0de-0bad-c0de0badc0de"), run_id="o2")  # gitleaks:allow
+    (f,) = findings.collect(ENGAGEMENT)
+    assert [s["chain_seq"] for s in f["sources"]] == [first["seq"], second["seq"]]
+    assert findings.problems(f) == []
+
+
+def callback_verified():
+    """A probe as a callback verdict leaves it: verified, with the callback reproduce block, built as collect builds it."""
+    scan_entry = probe_scan(("/fetch", "url", PROBE_TOKEN))
+    (f,) = findings.collect(ENGAGEMENT)
+    source = scan_entry["seq"]
+    cb = {"source_entry": source, "read_entry": source + 1, "interaction_index": 0, "interaction_sha256": "a" * 64}
+    reproduce, verification = findings.callback_blocks(cb, "v1", source + 1, "e" * 64, "reproduced", "a request carrying this call's token reached Knight's listener",
+                                                       "2026-11-29T11:00:00Z", source + 2)
+    return {**f, "status": "verified", "reproduce": reproduce, "verification": verification}
+
+
+def test_a_callback_reproduce_block_fits_the_schema_and_each_of_its_rules_is_held(home):
+    f = callback_verified()
+    assert findings.problems(f) == []
+    rep, ver, cb = f["reproduce"], f["verification"], f["reproduce"]["callback"]
+    source, read = cb["source_entry"], cb["read_entry"]
+    # A dropped probe names no interaction, and fits too.
+    dropped = {**f, "status": "dropped", "reproduce": {**rep, "callback": {**cb, "interaction_index": None, "interaction_sha256": None}},
+               "verification": {**ver, "result": "not_reproduced"}}
+    assert findings.problems(dropped) == []
+    broken = {
+        "a replay field beside the callback block": ({**rep, "replays": [{"chain_seq": read, "run_id": "v1", "evidence_sha256": "e" * 64, "sends": 3}]}, ver, "holds no replay field"),
+        "the read's run left out": ({k: v for k, v in rep.items() if k != "run_id"}, ver, "run_id"),
+        "the read's evidence left out": ({k: v for k, v in rep.items() if k != "evidence_sha256"}, ver, "evidence_sha256"),
+        "a key added to the callback block": ({**rep, "callback": {**cb, "token": PROBE_TOKEN}}, ver, "token"),
+        "a key missing from the callback block": ({**rep, "callback": {k: v for k, v in cb.items() if k != "read_entry"}}, ver, "read_entry"),
+        "a read that is not after the scan": ({**rep, "chain_seq": source, "callback": {**cb, "read_entry": source}}, ver, "is not after the scan's entry"),
+        "a block whose entry is not the read": ({**rep, "chain_seq": read + 5}, ver, "is not the read of the listener"),
+        "a verdict that is not after the read": (rep, {**ver, "chain_seq": read}, "is not after the read of the listener"),
+        "a scan that never reported the finding": ({**rep, "callback": {**cb, "source_entry": source - 1 if source else 99, "read_entry": read}}, ver, "is not a scan that reported the finding"),
+        "a reproduced verdict that names no interaction": ({**rep, "callback": {**cb, "interaction_index": None, "interaction_sha256": None}}, ver, "names the interaction that confirmed it"),
+        "evidence the verdict does not share": (rep, {**ver, "evidence_sha256": "f" * 64}, "is not the listener's log"),
+        "an address in the callback block": ({**rep, "callback": {**cb, "interaction_sha256": "172.18.0.9"}}, ver, "does not match"),
+    }
+    for name, (reproduce, verification, why) in broken.items():
+        wrong = findings.problems({**f, "reproduce": reproduce, "verification": verification})
+        assert wrong and any(why in w for w in wrong), (name, wrong)
+    wrong = findings.problems({**dropped, "reproduce": rep})
+    assert any("a not reproduced verdict names no interaction" in w for w in wrong), wrong
+    # Only a rule the table's callback section names, found by the work a callback confirms, may carry the block.
+    for change in ({"found_by": {**f["found_by"], "profile": "baseline"}}, {"standards": {**f["standards"], "zap_plugin_id": 10038, "zap_alert_ref": "10038-1"}}):
+        wrong = findings.problems({**f, **change})
+        assert any("finding.reproduce.callback" in w for w in wrong), (change, wrong)
+    # A verified web finding with neither the replay fields nor a callback block is still refused, as before.
+    assert findings.problems({**f, "reproduce": {"run_id": "v1", "chain_seq": read, "evidence_sha256": "e" * 64}})
+    # And a replayed finding gains nothing: a null callback is no callback block.
+    assert findings.problems({**f, "reproduce": {**rep, "callback": None}})
+
+
+def test_the_newest_scan_before_the_verdict_is_the_one_a_callback_block_names(home):
+    first = probe_scan(("/fetch", "url", PROBE_TOKEN), run_id="o1")
+    second = probe_scan(("/fetch", "url", "0badc0de-0bad-c0de-0bad-c0de0badc0de"), run_id="o2")  # gitleaks:allow
+    (f,) = findings.collect(ENGAGEMENT)
+    read, seq = second["seq"] + 1, second["seq"] + 2
+
+    def verified_on(source):
+        cb = {"source_entry": source, "read_entry": read, "interaction_index": 0, "interaction_sha256": "a" * 64}
+        reproduce, verification = findings.callback_blocks(cb, "v1", read, "e" * 64, "reproduced", "a request carrying this call's token reached Knight's listener",
+                                                           "2026-11-29T11:00:00Z", seq)
+        return {**f, "status": "verified", "reproduce": reproduce, "verification": verification}
+
+    # Two scans reported the finding before the verdict: a block that names the later one fits, and one that names the
+    # earlier one does not, since its token and its snapshot are not the last scan's.
+    assert findings.problems(verified_on(second["seq"])) == []
+    wrong = findings.problems(verified_on(first["seq"]))
+    assert any("is not the last scan that reported the finding before its verdict" in w for w in wrong), wrong
+
+
 def csp_at_root():
     """The candidate for ZAP rule 10038 (no Content-Security-Policy header) at /."""
     (f,) = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
@@ -636,6 +753,35 @@ def test_request_resends_only_zap_baseline_work_and_takes_the_host_from_the_call
     with pytest.raises(findings.FindingError) as got:
         findings.request(ENGAGEMENT, f["id"], SCAN["target"], APPROVED, "http", 3000)
     assert str(got.value) == f"finding {f['id']} was found by zap/full; only a finding from ZAP's baseline or active scan is replayed"
+
+
+# A caller may name the methods it resends, and only the send profile's caller names the four
+# that change state. Left unnamed they are GET and HEAD, in the words a refusal always had. Failed before
+# findings.request took `methods`.
+def test_request_resends_only_the_methods_its_caller_names(home):
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    posted = raw.replace(b'"method": "GET"', b'"method": "POST"')
+    assert posted.count(b'"method": "POST"') == raw.count(b'"method": "GET"') == 15
+    sealed.key(ENGAGEMENT)
+    for run_id, report in (("z1", raw), ("z2", posted)):
+        alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(report)]
+        result = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=run.store_evidence(ENGAGEMENT, report), alerts=alerts)
+        run.write_record(result, {"origin": {"scheme": "http", "port": 3000}})
+    seen = {f["location"]["method"]: f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038}
+    assert set(seen) == {"GET", "POST"}
+    ask = (SCAN["target"], APPROVED, "http", 3000)
+    # Unnamed, and named as the default: the GET finding is resent and the POST finding refused in the old words.
+    for named in ({}, {"methods": findings.REPLAY_METHODS}):
+        assert findings.request(ENGAGEMENT, seen["GET"]["id"], *ask, **named)["method"] == "GET"
+        with pytest.raises(findings.FindingError) as got:
+            findings.request(ENGAGEMENT, seen["POST"]["id"], *ask, **named)
+        assert str(got.value) == f"finding {seen['POST']['id']} was seen with method POST; only GET and HEAD are replayed"
+    # Named as the four state-changing methods: the POST finding is resent and the GET finding refused.
+    sent = findings.request(ENGAGEMENT, seen["POST"]["id"], *ask, methods=web.STATE_METHODS)
+    assert (sent["method"], sent["path"], sent["host_header"]) == ("POST", "/", "juice-shop.lab.test:3000")
+    with pytest.raises(findings.FindingError) as got:
+        findings.request(ENGAGEMENT, seen["GET"]["id"], *ask, methods=web.STATE_METHODS)
+    assert str(got.value) == f"finding {seen['GET']['id']} was seen with method GET; only POST, PUT, PATCH and DELETE are replayed by this profile"
 
 
 def test_request_for_a_finding_on_the_approved_address_sends_that_address_as_host(home):

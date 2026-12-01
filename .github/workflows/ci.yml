@@ -186,6 +186,7 @@ jobs:
           tests/live/test_isolation_live.py
           tests/live/test_joust_live.py
           tests/live/test_memory_record_live.py
+          tests/live/test_oast_live.py
           tests/live/test_witness_live.py
           tests/live/test_zap_oast_live.py
           tests/property/test_decide_properties.py
@@ -226,6 +227,7 @@ jobs:
           tests/test_loot.py
           tests/test_m1_exit.py
           tests/test_m3b_exit.py
+          tests/test_m3b_state_change.py
           tests/test_mcp_call_profiles.py
           tests/test_mcp_call_tool.py
           tests/test_mcp_fuzz.py
@@ -299,6 +301,7 @@ jobs:
           tests/live/test_m5_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_net_isolation_live.py
+          tests/test_changelog.py
           tests/property/test_gate_properties.py
           tests/test_addresses.py
           tests/test_admission.py
@@ -339,6 +342,8 @@ jobs:
           tests/test_frames.py
           tests/test_frames_exit.py
           tests/test_gate.py
+          tests/test_gate_metadata.py
+          tests/test_gate_oast.py
           tests/test_graph.py
           tests/test_graph_channels.py
           tests/test_guard.py
@@ -357,6 +362,7 @@ jobs:
           tests/test_migrate.py
           tests/test_mutation_edges.py
           tests/test_nuclei_idle.py
+          tests/test_oast.py
           tests/test_output.py
           tests/test_packaging.py
           tests/test_parse.py
@@ -1236,8 +1242,9 @@ jobs:
           KNIGHT_JOUST_TESTS: "1"
           KNIGHT_SHARD_COUNT: "1"
         run: >-
-          python -m pytest -q -rs tests/test_m3b_exit.py
+          python -m pytest -q -rs tests/test_m3b_exit.py tests/test_m3b_state_change.py
           tests/live/test_zap_oast_live.py
+          tests/live/test_oast_live.py
           --durations=15
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.

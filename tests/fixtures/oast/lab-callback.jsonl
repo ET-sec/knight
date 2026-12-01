@@ -1,0 +1,4 @@
+{"v":1,"index":0,"proto":"http","method":"GET","token":"cafecafe-cafe-cafe-cafe-cafecafecafe","interaction_sha256":"1111111111111111111111111111111111111111111111111111111111111111","bytes":80}
+{"v":1,"index":1,"proto":"http","method":"POST","token":null,"interaction_sha256":"2222222222222222222222222222222222222222222222222222222222222222","bytes":40}
+{"v":1,"index":2,"proto":"http","method":"other","token":null,"interaction_sha256":"3333333333333333333333333333333333333333333333333333333333333333","bytes":20}
+{"v":1,"index":3,"proto":"http","method":"HEAD","token":"ffffffff-ffff-ffff-ffff-ffffffffffff","interaction_sha256":"4444444444444444444444444444444444444444444444444444444444444444","bytes":10}

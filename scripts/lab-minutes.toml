@@ -97,3 +97,8 @@ install_seconds = 284
 # Replaced with the measured number after lab-3's first run.
 "tests/test_m3b_exit.py" = 360.0
 "tests/live/test_zap_oast_live.py" = 300.0  # projected: ZAP's start on one CPU, a scan stopped at 3 minutes, the capture flush
+# A PROJECTION, not a CI measurement: four refusals, three before any tool and the spent approval used
+# again after the send, and one send of one request on the stand-in, each with a seeded record and no scan. Replaced
+# with the measured number after its first lab-3 run.
+"tests/test_m3b_state_change.py" = 90.0
+"tests/live/test_oast_live.py" = 660.0  # projected: two callback scans on one CPU (a 1 minute spider and a 2 minute scan each, one joined by the test and one through knight run), two refused calls, the capture flush

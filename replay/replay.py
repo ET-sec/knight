@@ -1,9 +1,10 @@
 #!/usr/local/bin/python
 """Knight's replay tool, run inside the hardened replay image.
 
-One run resends one request a scanner observed, a GET or a HEAD, to the one
-address and port the gate approved, --sends times (the profile's sends input,
-3 by default), --gap seconds apart, and prints what came back. One request may
+One run resends one request a scanner observed, a GET or a HEAD (or, for the
+send profile alone, one of STATE_METHODS below), to the one address and port
+the gate approved, --sends times (the profile's sends input, 3 by default),
+--gap seconds apart, and prints what came back. One request may
 also be replayed as several runs of one send each: --ordinal says which of
 them this run is, and a run whose ordinal is above 1 waits --gap seconds
 before its first send, so the sends stay spaced as one run spaces them. With
@@ -15,12 +16,28 @@ nothing here judges anything.
 
 What it sends is fixed and fully known, so the harness can hash it before the
 run: the request line, then exactly these headers in this order and nothing
-else, no cookie and no body:
+else, no cookie, and no body unless the run is handed one (below):
 
     Host: <--host-header>
     User-Agent: knight-replay (authorized security test)
     Accept: */*
     Connection: close
+
+A request with one of the four STATE_METHODS changes state on the target, so a
+run sends it once: --sends 1, --ordinal 1 and no control, or the run is
+refused. Only the signed send profile names one, and it alone passes --state
+(STATE_FLAG), without which a state method is refused. Three of the four
+(BODY_METHODS) may carry a body, handed over as --body-b64 with its hash in
+--body-sha256 and its type in --content-type, the three flags together or not
+at all. The value of --body-b64 is `b64:` and then the standard base64 of the
+body, so a request with no body is `b64:` alone and no argument is ever empty.
+A body is at most BODY_MAX bytes. The encoded length is checked first;
+then the text is decoded and must be the one standard base64 spelling of its
+bytes; then the bytes are held to the cap and to the hash, all before any
+connection. With a body the request carries two more headers after the four
+above, Content-Type (one of CONTENT_TYPES) and Content-Length, and then the
+body; with an empty body or none it carries neither. A GET or a HEAD takes no
+body flag, and no refusal repeats what a body flag held.
 
 The Host header comes from --host-header, which the harness builds from the
 approved target name or address, never from the scanner's report. The tool
@@ -77,12 +94,25 @@ from datetime import UTC, datetime
 
 USER_AGENT = "knight-replay (authorized security test)"
 MAX_BODY = 1024 * 1024  # bytes kept from one reply; a longer reply is cut there and marked body_truncated
-DEADLINE_SECONDS = 20  # one send, however slowly the target answers; the profile gives the container 120
+DEADLINE_SECONDS = 20  # one send, however slowly the target answers; the request and active profiles give the container 120, send 60
 SOCKET_SECONDS = 10  # one socket operation
 MAX_SENDS = 3  # also the highest --ordinal, since one request is at most this many one-send runs
 MAX_CONTROLS = 1  # control sends one run may add after its sends
 MAX_GAP = 10
 MAX_PATH = 1024  # the longest path and query the ZAP parser keeps
+# The methods that change state on the target. One run sends such a request once: one send, ordinal 1, no control.
+STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+BODY_METHODS = STATE_METHODS[:3]  # the three of them that may carry a body
+# The flag only the send profile's templates pass; a state-changing method is refused without it, and any other with it.
+STATE_FLAG = "--state"
+CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
+BODY_MAX = 8192  # bytes of one request body
+BODY_B64_MAX = 4 * ((BODY_MAX + 2) // 3)  # the length of the base64 of a body at the cap, checked before any decoding
+# What --body-b64 begins with, before the base64. The harness never hands a tool an empty argument (profile.fill), so a
+# request with no body is this prefix alone.
+BODY_PREFIX = "b64:"
+BODY_FORM = "--body-b64 must be b64: and then the body in standard base64, in its one spelling"
+SHA256 = re.compile(r"[0-9a-f]{64}")
 EGRESS_HEADER = "x-knight-egress"  # the header the egress proxy puts on a refusal it answers itself (egress/serve.py)
 # Origin form: one leading slash and no second, printable ASCII only, no backslash (some servers read it as a slash)
 # and no # (a fragment never goes on the wire).
@@ -196,7 +226,12 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None, control:
         conn.putheader("User-Agent", USER_AGENT)
         conn.putheader("Accept", "*/*")
         conn.putheader("Connection", "close")
-        conn.endheaders()
+        # The two body headers, and the body after the blank line, only when there is a body. The body goes out through
+        # the same Pinned.send as the headers, so the bytes hashed below hold it.
+        if a.body:
+            conn.putheader("Content-Type", a.content_type)
+            conn.putheader("Content-Length", str(len(a.body)))
+        conn.endheaders(a.body or None)
         out["request_sha256"] = hashlib.sha256(origin_form(bytes(conn.written), a, control)).hexdigest()
         resp = conn.getresponse()
         out["status"] = resp.status
@@ -251,6 +286,46 @@ def gate_spelling(target: str) -> str:
     return (getattr(ip, "ipv4_mapped", None) or ip).compressed
 
 
+def body(ap: argparse.ArgumentParser, a: argparse.Namespace) -> bytes:
+    """The request body the three body flags name, checked before any connection; b"" for a request with none.
+
+    The flags come together or not at all. The encoded length is checked before anything is decoded, the text must be
+    the one standard base64 spelling of its bytes, and the bytes must be at most BODY_MAX long and have the pinned hash.
+    A GET or a HEAD takes no body flag, and a DELETE takes them only with an empty body. Every refusal is in fixed
+    words: none repeats a flag's value.
+    """
+    given = [value is not None for value in (a.body_b64, a.body_sha256, a.content_type)]
+    if not any(given):
+        return b""
+    if not all(given):
+        ap.error("--body-b64, --body-sha256 and --content-type are given together or not at all")
+    if a.method not in STATE_METHODS:
+        ap.error("--method GET or HEAD takes no body flag")
+    if a.content_type not in CONTENT_TYPES:
+        ap.error("--content-type must be one of " + ", ".join(CONTENT_TYPES))
+    if SHA256.fullmatch(a.body_sha256) is None:
+        ap.error("--body-sha256 must be 64 lower-case hex digits")
+    if not a.body_b64.startswith(BODY_PREFIX):
+        ap.error(BODY_FORM)
+    text = a.body_b64[len(BODY_PREFIX):]
+    if len(text) > BODY_B64_MAX:
+        ap.error(f"--body-b64 is longer than a body of {BODY_MAX} bytes encodes to")
+    try:
+        data = base64.b64decode(text, validate=True)
+    except ValueError:
+        data = None
+    # A decoder may take more than one text for the same bytes; only the text the encoder writes for them is taken.
+    if data is None or base64.b64encode(data).decode("ascii") != text:
+        ap.error(BODY_FORM)
+    if len(data) > BODY_MAX:
+        ap.error(f"--body-b64 decodes to more than {BODY_MAX} bytes")
+    if hashlib.sha256(data).hexdigest() != a.body_sha256:
+        ap.error("--body-b64 does not hash to --body-sha256")
+    if data and a.method not in BODY_METHODS:
+        ap.error("--method DELETE takes no body")
+    return data
+
+
 def arguments(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="replay.py")
     ap.add_argument("--address", required=True)
@@ -258,7 +333,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--target", required=True)
     ap.add_argument("--scheme", required=True, choices=("http", "https"))
     ap.add_argument("--port", required=True, type=int)
-    ap.add_argument("--method", required=True, choices=("GET", "HEAD"))
+    ap.add_argument("--method", required=True, choices=("GET", "HEAD", *STATE_METHODS))
     ap.add_argument("--path", required=True)
     ap.add_argument("--sends", required=True, type=int)
     ap.add_argument("--gap", required=True, type=float)
@@ -267,7 +342,18 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--control-path")
     ap.add_argument("--proxy", help="Knight's egress proxy, http://127.0.0.1:<port>; the tool then dials it alone")
     ap.add_argument("--trust", help="the certificate bundle https checks the certificate and the name against")
+    # The three body flags take any text and are checked by hand below, so a refusal never repeats what one held.
+    ap.add_argument("--body-b64", help="b64: and then the request body in standard base64; b64: alone for a request with no body")
+    ap.add_argument("--body-sha256", help="the SHA-256 the decoded body must have, 64 lower-case hex digits")
+    ap.add_argument("--content-type", help="the body's Content-Type, one of " + ", ".join(CONTENT_TYPES))
+    ap.add_argument(STATE_FLAG, action="store_true", help="given by the send profile alone, with a state-changing method and no other")
     a = ap.parse_args(argv)
+    # The image holds the verify profiles to GET and HEAD itself: their templates never pass STATE_FLAG.
+    if (a.method in STATE_METHODS) != a.state:
+        ap.error(f"a state-changing method is sent with {STATE_FLAG}, which only the send profile passes, and {STATE_FLAG} with no other method")
+    a.body = body(ap, a)
+    if a.method in STATE_METHODS and (a.sends, a.ordinal, a.controls) != (1, 1, 0):
+        ap.error("a state-changing method is sent once: --sends 1, --ordinal 1 and no control")
     a.proxy_port = None
     if a.proxy is not None:
         found = PROXY.fullmatch(a.proxy)

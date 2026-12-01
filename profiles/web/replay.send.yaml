@@ -1,0 +1,99 @@
+# Replay profile for a request that changes state on the target (exploit
+# class, never-auto data_change): resend one POST, PUT, PATCH or DELETE
+# request a scanner observed, once, to one port of the target, and print what
+# came back. Field reference: docs/tools/web.md.
+#
+# Every call needs its own signed approval. The catalog classes this profile
+# exploit and gives it the never-auto effect data_change, so the gate's rule
+# for exploit class web work that changes data applies (gate.rego,
+# d9_signed_only): no standing approval, autonomy level or allow_never_auto
+# entry runs it. The gate also runs it only on knight-net, as it runs all
+# exploit class web work (gate.rego, web_exploit).
+#
+# One send, and nothing else: sends and ordinal are fixed at 1 and there is
+# no control send, since a second request would be a second change. The
+# profile names replay_methods state, so the harness takes the request only
+# from a finding seen with one of the four methods above (findings.request)
+# and refuses a GET or a HEAD finding, which the request and active profiles
+# replay. knight verify never calls this profile. Its templates alone pass
+# --state, without which the replay tool refuses a state-changing method, so
+# the image itself holds the request and active profiles to GET and HEAD.
+#
+# The body is a pinned input member. The call's body input is the SHA-256 of a
+# file the operator put at inputs/<that hash> under the Knight home, at most
+# 8192 bytes. The harness reads the file, checks it against the pin and the
+# cap as the request is built, and hands the tool the bytes through
+# {replay.body_encoded}, a slot only it fills, as `b64:` and then their base64
+# (so the argument is never empty), with the pin beside them. So the
+# argument hash an approval signs binds every byte of the body, and the tool
+# checks the bytes against the pin again before it connects. A request with no
+# body, and every DELETE, pins the empty file. A body goes out with exactly two
+# more headers, Content-Type (the content_type input, one of three) and
+# Content-Length; no cookie and no authorization header is ever sent.
+#
+# This profile does NOT use the per-call egress proxy, as replay.active does
+# not: it runs only on knight-net, where a proxied call does not run
+# (LIMITATIONS.md), and knight-net's per-engagement isolation and the gate's
+# daemon refusals confine the call instead. With no
+# proxy there is no trust source for an https certificate, so Knight refuses an
+# https origin for this profile before the call connects (run.replay_request).
+# The https argv below never runs until the profile has a trust source
+# (LIMITATIONS.md).
+#
+# Built by Knight from replay/ (replay.py, standard library only, base image
+# by digest, pip, ensurepip and every shell removed). The tool dials the
+# address the gate approved ({resolved_ip}) on the one port the call names
+# directly. The Host header is the call's target, with :port when the port is
+# not the scheme's, built by the harness and never taken from the finding's
+# text. The tool follows no redirect and retries nothing. The send is cut at
+# 20 seconds and keeps at most 1 MiB of the reply.
+#
+# The call's chain entry carries replay_of: the finding, the tool and profile
+# that found it, and the SHA-256 of the request built for it, body included.
+# A send whose own printed request hash differs fails the call.
+#
+# Runs under seccomp/replay.json, Docker's default seccomp profile less the
+# calls one process uses to trace or read another. The file's SHA-256 is bound
+# into exec_sha256.
+id: replay.send
+tool: replay
+lane: web
+catalog_profile: send
+class: exploit
+build: replay
+binary: /opt/knight/replay.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1190]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: replay
+# The methods a call to this profile resends: the four that change state. A profile that names none resends GET and HEAD.
+replay_methods: state
+inputs:
+  finding: {type: finding}
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+  # The body's Content-Type header, written only when the body is not empty.
+  content_type: {type: enum, values: [application/json, application/x-www-form-urlencoded, text/plain], default: application/json}
+  # The SHA-256 of the request body, a file at inputs/<this hash> under the Knight home; the empty file for no body.
+  body: {type: sha256, max_bytes: 8192}
+  # One send, as ordinal 1: a state-changing request is never sent twice by one call.
+  sends: {type: int, min: 1, max: 1, default: 1}
+  ordinal: {type: int, min: 1, max: 1, default: 1}
+argv_by_profile:
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
+forbidden_flags: []
+capabilities: []
+# One send of at most 20 seconds fits well inside this.
+timeout_seconds: 60
+memory: 128m
+pids: 16
+parser: replay_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): the call's sends input, which is always 1.
+estimate:
+  requests_at_most: sends

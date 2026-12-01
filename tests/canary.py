@@ -48,7 +48,7 @@ from typing import Any
 import sealed
 import yaml
 
-from knight import audit, findings, parsers, records, run, scope
+from knight import audit, findings, parse, parsers, records, run, scope
 from knight import canary as knight_canary
 from knight.verify import ai
 
@@ -555,6 +555,24 @@ def garak_output(ledger: Ledger) -> bytes:
     return jsonl(rows)
 
 
+def probe_found() -> dict[str, Any]:
+    """A blind probe as a callback verdict leaves it: verified, its reproduce block the callback block and the read's
+    three fields (findings.callback_blocks). The canary's chain holds no out-of-band scan, so `collect` lists none, and
+    the finding is built the one way Knight builds one: the parser's record of a probe, findings.candidate, and the
+    blocks a callback verdict fills. It fills the schema's callback fields for the schema test. The report never reads it."""
+    doc = {"@programName": "ZAP", "site": [], parse.ZAP_PROBES: {"pluginid": "40046", "sent": [
+        {"method": "GET", "uri": f"http://{TARGET}:3000/fetch", "param": "url", "token": "cafecafe-cafe-cafe-cafe-cafecafecafe"}]}}  # gitleaks:allow
+    (alert,) = parse.parse("zap_json_v1", json.dumps(doc).encode())
+    call = {"lane": "web", "tool": "zap", "profile": "active", "target": TARGET}
+    source = {"run_id": "o1", "chain_seq": 0, "record": "20260101T000000000000Z-zap-done.json", "record_sha256": "0" * 64, "evidence_sha256": "0" * 64,
+              "resolved_address": None}
+    found = findings.candidate(ENGAGEMENT, call, alert, source)
+    cb = {"source_entry": 0, "read_entry": 1, "interaction_index": 0, "interaction_sha256": "c" * 64}
+    reproduce, verification = findings.callback_blocks(cb, "v1", 1, "e" * 64, "reproduced", "a request carrying this call's token reached Knight's listener",
+                                                       "2026-01-01T00:00:00Z", 2)
+    return {**found, "status": "verified", "reproduce": reproduce, "verification": verification}
+
+
 def garak_scan(ledger: Ledger) -> dict[str, Any]:
     """A garak fixed-probes run whose reply raised the canary marker, kept as a run record, and the ten fresh sessions
     verify/ai.py judges its finding over, each kept as a run record of its own; the ai finding, verified on them.
@@ -651,7 +669,8 @@ class Canary:
     table: int
     # What the writers and the signer wrote that is not the full tier: file name to bytes, and the new chain entries.
     written: dict[str, bytes] = dataclasses.field(default_factory=dict)
-    # What findings.collect gave at the end of the build, before garak_scan's hand-built ai finding joined `found`.
+    # What findings.collect gave at the end of the build, before the two hand-built findings joined `found`: probe_found's
+    # callback-confirmed probe and garak_scan's ai finding.
     collected: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
@@ -895,7 +914,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     bodies = [body for name, got in seen if name == "records.Reader.vouched_records" for _e, _d, body in got]
     collected = findings.collect(ENGAGEMENT)
     return Canary(ledger, full, sanitized, walked, read, lint, report.render(dataclasses.replace(model, hidden=()), "full"),
-                  [*collected, ai_found], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
+                  [*collected, probe_found(), ai_found], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
                   tuple(v.text for v in model.hidden), len(report._token_table(model, report._Handles(ENGAGEMENT))[0]), written,
                   collected)
 

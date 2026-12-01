@@ -10,14 +10,15 @@ the full hash goes in the image label `knight.src`.
 | Part | Origin |
 |------|--------|
 | ZAP 2.17.0 | Third party: [zaproxy/zaproxy](https://github.com/zaproxy/zaproxy), Apache-2.0; the same base image as `../zap/`, whose `tool.lock` locks it |
-| `active.py` | In house: the entrypoint. It scopes ZAP to one origin as `../zap/baseline.py` does, sets the rate limit, opens each path with its query the call names as a seed (`--seeds`, on this origin alone), runs the spider (never a POST form) and the passive scanner, then turns every active rule off, turns on only the rules of one named policy (`lab-1`: Structured Query Language (SQL) injection, rule 40018), reads them back, runs the active scanner on the query strings of GET requests alone, and writes ZAP's report holding only the alerts of the policy's rules. Run as `active.py --self-check`, the build's last step, it starts ZAP offline and fails the build unless ZAP has loaded every rule id of every policy |
-| `harden.py` | In house, held in `../zap/` and staged here at build time: run as `strip active` and `check active`. The active mode keeps the baseline's add-on files plus `ascanrules` release 84 and the one add-on it declares that the baseline lacks, `oast`, as `oast-beta-0.26.0.zap`, each pinned by its Secure Hash Algorithm 256 (SHA-256) digest, lets only `ascanrules` declare active scan rules, names any add-on on its keep-out list, and names a file of `oast` that is not the pinned one |
+| `active.py` | In house: the entrypoint. It scopes ZAP to one origin as `../zap/baseline.py` does, sets the rate limit, opens each path with its query the call names as a seed (`--seeds`, on this origin alone), runs the spider (never a POST form) and the passive scanner, then turns every active rule off, turns on only the rules of one named policy (`lab-1`: Structured Query Language (SQL) injection, rule 40018, or for an OAST call `lab-oast-1`: server-side request forgery, rule 40046, and never both), reads them back, runs the active scanner on the query strings of GET requests alone, and writes ZAP's report holding only the alerts of the policy's rules. Run as `active.py --self-check`, the build's last step, it starts ZAP offline and fails the build unless ZAP has loaded every rule id of every policy |
+| `harden.py` | In house, held in `../zap/` and staged here at build time: run as `strip active` and `check active`. The active mode keeps the baseline's add-on files plus `ascanrules` release 84, the one beta rule add-on `ascanrulesBeta` release 67, kept for rule 40046 alone, which this folder's Dockerfile fetches from the maker's release and checks against its pinned digest, and the one add-on they declare that the baseline lacks, `oast`, as `oast-beta-0.26.0.zap`, each pinned by its Secure Hash Algorithm 256 (SHA-256) digest, lets only `ascanrules` and `ascanrulesBeta` declare active scan rules, names any add-on on its keep-out list, and names a file of `oast` that is not the pinned one |
 
 `oast` is the out-of-band application security testing (OAST) callback
 add-on. It is in this image as a dependency alone (`ACTIVE_DEPENDENCIES`
 in `../zap/harden.py`), since ZAP loads no rule of `ascanrules` without
 it, and `../zap/`'s baseline image does not keep it. `active.py` holds it
-inert on every run and fails the call with no report when a check fails:
+inert on every run that is not an OAST call and fails the call with no
+report when a check fails:
 ZAP starts with the callback listener on the loopback address and no
 service for scan rules; before the first request to the target the
 wrapper reads the kernel's TCP socket tables and refuses if any TCP socket
@@ -29,8 +30,58 @@ counter moved, not that counting was off;
 after the scan, before the report, it reads the TCP socket tables again
 and refuses on such a listener, since one could open while the rules
 ran, and reads oast's counters of payloads issued and callbacks received
-and refuses if any is above zero. Turning any oast service on belongs to the OAST server
-pull request, which needs its own decision.
+and refuses if any is above zero. For an OAST call (`--oast-listener`),
+the one run that points oast at Knight's callback
+listener on the lab network, these settings and checks invert toward that
+listener: the start line points the callback at the listener and turns on
+Knight's self-hosted callback service, and the checks refuse any
+active-scan service that is not Knight's, any non-loopback listener that
+is not Knight's listener, and any counter above zero on a service other
+than Knight's callback. The listener shares the lab network, `knight-lab`,
+so there is no callback network of its own. The per-call guard keeps the
+scan to its approved target alone: the scan never dials the listener, it
+only plants the listener's address, and the callback comes from the
+target. The gate proves the planted address is Knight's recorded
+listener. The build's own check (`oast_build_check` in `active.py`, run
+by `--self-check`) refuses any public OAST server it lists, a BOAST or
+interactsh instance or a delegated host among them, and at run time the
+wrapper refuses a listener address that is not loopback, the listener's
+name or a private address, the lab's or any other, so the wrapper never
+points oast at a public address. Whether a private address is the lab
+listener is for the gate alone. The
+run loop wires it for an OAST call: it reads Knight's started callback
+listener on the lab network and passes its recorded address to the
+wrapper as `--oast-listener`, held outside the approval's argument hash
+as the resolved address is, so a call carries the listener only when the
+catalog lists its profile under oast and its typed `oast` input is set,
+and a call with the listener not up is refused rather than scanned.
+
+ZAP raises no alert of its own for the callback rule on such a call: its
+callback handler listens on loopback, and the address the rule plants is
+Knight's listener, so the callback never reaches ZAP. For an OAST call
+only, the wrapper therefore reads what the scan sent from ZAP's own
+message history after the scan, through the loopback API, sending the
+target nothing more (`callback_probes` in `active.py`). It keeps one
+record for each query value the active scan itself changed to the whole
+of `http://<listener>:<port>/<token>`, the listener and port the call's
+own and the token a lowercase UUID in its one shape: the method, the URL
+without its query, the parameter's name and the token, under
+`knightCallbackProbes` in the report, beside ZAP's own keys and never
+among ZAP's alerts. The listener's address is in no record. A token
+found in the request line of any request in the history that is not the
+active scan's own is one the scan did not make, wherever it sat there:
+the line is searched as raw text, and with its percent escapes undone
+once, and never parsed. So a link the target planted makes no record,
+on the path and parameter it was served at or on any other, and neither
+does a value that differs from the whole form in any way. A request that
+is not the scan's own and has no request line to read fails the call
+with no report, since what it held cannot be told from what the scan
+sent. The read is capped by count and by size, and a cap passed, or an
+answer that is not in ZAP's shape, fails the call with no report. A
+record says only
+that the scan sent the address; Knight counts it as a finding only when
+its listener later records a request carrying that token. A plain active
+scan makes none of these reads, and its report is as it was.
 
 An Internet Protocol version 6 (IPv6) call waits until Knight's ZAP image takes IPv6. Through
 Knight, every family 6 ZAP call the gate allows is recorded untested as

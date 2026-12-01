@@ -1,0 +1,662 @@
+"""The change log (src/knight/changelog.py): what a call that can change data on its target writes in the chain.
+
+A call whose bound catalog row carries the never-auto effect data_change writes one `change` object in its
+`call_started` entry, the commit written before its tool starts, and one `change_outcome` in its closing `call` entry.
+Every other call's entries keep the bytes they had. M3b pull request 2, the change log commit; each test below failed
+before src/knight/changelog.py existed, except the byte-for-byte tests, which pin what every other entry already was.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from typing import Any
+
+import pytest
+from opabin import needs_opa
+
+import sealed
+import test_replay as rp
+import test_run as run_lab
+from test_binding import inputs_for
+from test_run import FakeDocker, docker, home, net_scope, verified  # noqa: F401 - fixtures
+from knight import approval, audit, binding, changelog, commit, findings, profile
+from knight import run as loop
+
+KEYS = ("effect", "kind", "lane", "tool", "profile", "target", "scheme", "port", "finding", "source", "method", "path",
+        "content_type", "body_sha256", "body_bytes", "request_sha256", "undo")
+BODY = b'{"quantity": 1}'
+MARK = "zq9marker7xk"
+
+
+def starts() -> list[dict[str, Any]]:
+    return [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+
+
+def calls() -> list[dict[str, Any]]:
+    return [e for e in audit.read("lab-001") if e["kind"] == "call"]
+
+
+def signed_send(net_scope, tmp_path, call):  # noqa: F811 - the fixture's value, handed in
+    return approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+
+
+def stop_after_commit(monkeypatch, fake, why="a stop that landed after the commit"):
+    """The fake's run, with its stop asked after the commit answering `why`: the tool never starts, its commit stands."""
+    real = fake.run
+
+    def run(*args, stopped=None, commit=None, **kwargs):
+        done: list[bool] = []
+
+        def committed(**kw):
+            said = commit(**kw)
+            done.append(said is None)
+            return said
+
+        def ask(up):
+            return why if done and done[-1] else (stopped(up) if stopped is not None else None)
+
+        return real(*args, stopped=ask, commit=committed if commit is not None else None, **kwargs)
+
+    monkeypatch.setattr(fake, "run", run)
+
+
+# --- commit.entry_data: the one optional keyword -------------------------------------------------------------------
+
+
+def test_entry_data_without_a_change_is_byte_for_byte_what_it_was():
+    # Every call_started entry with no change is the bytes it was before the keyword.
+    call = {"run_id": "r1", "lane": "web", "tool": "zap", "target": "juice-shop.lab.test"}
+    daemon = {"name": "lanes", "host": "unix:///x", "id": "d1"}
+    plain = commit.entry_data(call, daemon=daemon, plan=None, address="172.18.0.2")
+    assert json.dumps(plain, sort_keys=True) == json.dumps(
+        {"call_id": None, "run_id": "r1", "lane": "web", "tool": "zap", "plan": None, "daemon": daemon, "target": "juice-shop.lab.test", "address": "172.18.0.2"},
+        sort_keys=True)
+    full = commit.entry_data(call, daemon=daemon, plan={"sha256": "p"}, address="172.18.0.2", claim={"rank": 1}, spend={"nonce": "n"}, call_id="c1",
+                             anchor_admin=True, anchor_sha256="a" * 64, source={"address": "172.18.0.9", "reason": None, "other": 1})
+    assert json.dumps(full, sort_keys=True) == json.dumps(
+        {"call_id": "c1", "run_id": "r1", "lane": "web", "tool": "zap", "plan": {"sha256": "p"}, "daemon": daemon, "target": "juice-shop.lab.test",
+         "address": "172.18.0.2", "claim": {"rank": 1}, "spend": {"nonce": "n"}, "anchor_admin": True, "anchor_sha256": "a" * 64,
+         "source": {"address": "172.18.0.9", "reason": None}}, sort_keys=True)
+    assert commit.entry_data(call, daemon=daemon, plan=None, address="172.18.0.2", change=None) == plain
+
+
+def test_entry_data_writes_the_change_only_when_given():
+    call = {"run_id": "r1", "lane": "web", "tool": "replay", "target": "juice-shop.lab.test"}
+    change = {"effect": "data_change"}
+    data = commit.entry_data(call, daemon={}, plan=None, address="172.18.0.2", change=change)
+    assert data["change"] == change and set(data) - {"change"} == set(commit.entry_data(call, daemon={}, plan=None, address="172.18.0.2"))
+
+
+# --- changelog.change, by kind ---------------------------------------------------------------------------------------
+
+
+def bound_for(lane: str, tool: str, prof: str, inputs: dict[str, Any] | None = None) -> dict[str, Any]:
+    return binding.members(lane, tool, prof, inputs if inputs is not None else inputs_for(lane, tool, prof))
+
+
+def send_slots(method: str, path: str = "/api/BasketItems", body: bytes = BODY) -> dict[str, str]:
+    return {"replay.host_header": "juice-shop.lab.test:3000", "replay.method": method, "replay.path": path,
+            "replay.body_encoded": findings.REPLAY_BODY_PREFIX + base64.b64encode(body).decode("ascii")}
+
+
+def send_call_data(method: str = "POST", path: str = "/api/BasketItems", body: bytes = BODY) -> tuple[dict, dict, dict, dict]:
+    pin = hashlib.sha256(body).hexdigest()
+    inputs = {"finding": "F-" + "1" * 24, "scheme": "http", "port": 3000, "body": pin}
+    call = {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "replay", "profile": "send", "target": "juice-shop.lab.test", "inputs": inputs,
+            "replay_of": {"finding": inputs["finding"], "tool": "zap", "profile": "active", "request_sha256": "b" * 64}}
+    values = {**inputs, "content_type": "application/json", "sends": 1, "ordinal": 1}
+    return call, bound_for("web", "replay", "send", inputs), send_slots(method, path, body), values
+
+
+@pytest.mark.parametrize(("method", "undo"), [("POST", "delete_created"), ("PUT", "restore_prior"), ("PATCH", "restore_prior"), ("DELETE", "restore_from_backup")])
+def test_the_undo_word_for_each_method_comes_from_the_table(method, undo):
+    body = b"" if method == "DELETE" else BODY
+    call, bound, slots, values = send_call_data(method, body=body)
+    change, refused = changelog.change(call, bound, slots, values, 3000)
+    assert refused is None and change is not None
+    assert change["undo"] == undo == changelog.UNDO[method]
+    assert tuple(change) == KEYS == changelog.KEYS
+
+
+def test_a_send_change_holds_every_key_from_the_hashed_members():
+    call, bound, slots, values = send_call_data()
+    change, refused = changelog.change(call, bound, slots, values, 3000)
+    assert refused is None
+    assert change == {
+        "effect": "data_change", "kind": "replay", "lane": "web", "tool": "replay", "profile": "send", "target": "juice-shop.lab.test",
+        "scheme": "http", "port": 3000, "finding": "F-" + "1" * 24, "source": {"tool": "zap", "profile": "active"}, "method": "POST",
+        "path": "/api/BasketItems", "content_type": "application/json", "body_sha256": hashlib.sha256(BODY).hexdigest(), "body_bytes": len(BODY),
+        "request_sha256": "b" * 64, "undo": "delete_created"}
+    # With no body nothing names a content type, whatever the input says (choice B).
+    call, bound, slots, values = send_call_data(body=b"")
+    empty, _ = changelog.change(call, bound, slots, values, 3000)
+    assert empty is not None and (empty["content_type"], empty["body_bytes"], empty["body_sha256"]) == (None, 0, hashlib.sha256(b"").hexdigest())
+
+
+@pytest.mark.parametrize("path", ["api/x", "//x", "/a\\b", "/a b", "/" + "a" * 1024, "/a#b", "/é"])
+def test_a_path_out_of_origin_form_or_over_1024_characters_is_refused_and_never_written(path):
+    # The path is the one value a target chose, so it is written only as the bound slot, held
+    # to origin form and 1,024 characters. findings.request holds it first; this is the change log's own hold.
+    call, bound, slots, values = send_call_data(path=path)
+    change, refused = changelog.change(call, bound, slots, values, 3000)
+    assert change is None and refused == changelog.PATH_REFUSED
+    assert path not in refused
+
+
+def test_a_scan_and_a_call_write_the_same_keys_with_no_request():
+    scan, refused = changelog.change({**run_lab.ZAP_ACTIVE}, bound_for("web", "zap", "active", run_lab.ZAP_ACTIVE["inputs"]), {}, run_lab.ZAP_ACTIVE["inputs"], 3000)
+    assert refused is None and scan is not None and tuple(scan) == KEYS
+    assert (scan["kind"], scan["scheme"], scan["port"], scan["undo"]) == ("scan", "http", 3000, "see_evidence")
+    assert all(scan[k] is None for k in ("finding", "source", "method", "path", "content_type", "body_sha256", "body_bytes", "request_sha256"))
+    for name in ("call", "call_token"):
+        inputs = inputs_for("mcp", "mcp-call", name)
+        mcp = {"engagement": "lab-001", "run_id": "m1", "lane": "mcp", "tool": "mcp-call", "profile": name, "target": "mcp.lab.test", "inputs": inputs}
+        got, refused = changelog.change(mcp, bound_for("mcp", "mcp-call", name, inputs), {"mcp.scheme": "https", "mcp.path": "/mcp"}, inputs, 80)
+        assert refused is None and got is not None and tuple(got) == KEYS
+        assert (got["kind"], got["undo"], got["method"], got["path"]) == ("call", "see_evidence", None, None)
+        # A call's scheme is the slot the harness filled from the signed scope: it has no scheme input.
+        assert got["scheme"] == "https" and "scheme" not in inputs
+
+
+def test_a_call_with_no_data_change_writes_none_and_one_with_no_kind_is_refused():
+    for lane, tool, prof in (("web", "zap", "baseline"), ("web", "replay", "request"), ("web", "replay", "active"), ("scout", "nmap", None)):
+        call = {"lane": lane, "tool": tool, "profile": prof, "target": "juice-shop.lab.test"}
+        assert changelog.change(call, bound_for(lane, tool, prof), {}, {}, None) == (None, None)
+    # A profile the catalog gives data_change and the table names no kind for is refused, so it never runs unlogged.
+    bound = bound_for("web", "zap", "active", run_lab.ZAP_ACTIVE["inputs"])
+    other = {**run_lab.ZAP_ACTIVE, "tool": "sqlmap", "profile": "dump"}
+    assert changelog.change(other, bound, {}, {}, 3000) == (None, changelog.NO_KIND)
+
+
+# --- the run loop ----------------------------------------------------------------------------------------------------
+
+
+def lab_send(monkeypatch, tmp_path, home, body=BODY, method="POST"):  # noqa: F811 - the fixture's value, handed in
+    lanes, net = rp.net_lab(monkeypatch, tmp_path)
+    f = rp.active_findings(method)[method]
+    call = rp.send_call(f, rp.member(home, body))
+    sha256 = rp.built(f, "application/json" if body else None, body)
+    return lanes, net, f, call, sha256
+
+
+@needs_opa
+def test_a_send_call_writes_one_change_in_its_commit_entry_and_one_outcome_in_its_call_entry(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    seen: list[list[dict]] = []
+
+    def answer(r):
+        # The tool runs only once the commit is in the chain, its change with it.
+        seen.append(starts())
+        return run_lab.replies(sha256, sends=1)
+
+    net.answers["replay.send"] = answer
+    done = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert done.status == "done", done.reasons
+    (start,) = starts()
+    assert seen == [[start]]
+    assert start["data"]["change"] == {
+        "effect": "data_change", "kind": "replay", "lane": "web", "tool": "replay", "profile": "send", "target": "juice-shop.lab.test",
+        "scheme": "http", "port": 3000, "finding": f["id"], "source": {"tool": "zap", "profile": "active"}, "method": "POST",
+        "path": f["location"]["path"], "content_type": "application/json", "body_sha256": hashlib.sha256(BODY).hexdigest(), "body_bytes": len(BODY),
+        "request_sha256": sha256, "undo": "delete_created"}
+    entry = calls()[-1]["data"]
+    assert entry["start_entry"] == start["seq"] and entry["change_outcome"] == {"sent": True, "status": 200, "replied": True}
+    # The sealed run record holds the same outcome, and never the change itself, which lives in the chain alone.
+    record = json.loads(sealed.text(done.record))
+    assert record["change_outcome"] == entry["change_outcome"] and "change" not in record
+    assert changelog.entries(audit.read("lab-001")) == [
+        {"start_entry": start["seq"], "change": start["data"]["change"], "call_entry": calls()[-1]["seq"], "outcome": entry["change_outcome"]}]
+
+
+@needs_opa
+def test_one_approval_spent_is_one_change_and_its_second_use_logs_none(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    net.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
+    signed = signed_send(net_scope, tmp_path, call)
+    reader = loop.replay_reader([call], "lab-001")
+    assert loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader).status == "done"
+    second = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader)
+    assert second.status == "refused" and len(starts()) == 1 and len(net.tools) == 1
+    assert "change_outcome" not in calls()[-1]["data"]
+
+
+@needs_opa
+def test_change_outcome_is_false_when_the_tool_never_started_and_null_when_nothing_proves_a_send(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    reader = loop.replay_reader([call], "lab-001")
+    # Stopped after its commit, before its tool: the change stands, nothing was sent.
+    with monkeypatch.context() as m:
+        stop_after_commit(m, net)
+        stopped = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=reader)
+    assert stopped.status == "refused" and net.tools == []
+    assert starts()[-1]["data"]["change"]["kind"] == "replay"
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": False, "status": None, "replied": False}
+    # The tool ran and printed nothing Knight keeps: whether it wrote the request is not known, so it is null.
+    net.answers["replay.send"] = lambda r: b""
+    empty = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=reader)
+    assert empty.status == "failed" and len(net.tools) == 1
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": False}
+
+
+@needs_opa
+def test_a_commit_that_cannot_be_written_starts_no_tool_and_logs_no_change(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    net.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
+    real = audit.append
+
+    def append(engagement, kind, data, **kw):
+        if kind == audit.CALL_STARTED:
+            raise audit.AuditError("the chain refused the commit, for this test")
+        return real(engagement, kind, data, **kw)
+
+    signed = signed_send(net_scope, tmp_path, call)
+    monkeypatch.setattr(audit, "append", append)
+    result = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert result.status == "refused" and net.tools == [] and starts() == []
+    assert "change_outcome" not in calls()[-1]["data"]
+
+
+@needs_opa
+def test_a_refused_call_writes_no_change(net_scope, verified, home, tmp_path, monkeypatch):
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    reader = loop.replay_reader([call], "lab-001")
+    unsigned = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=reader)
+    lanes_signed = approval.sign(loop.execute(dict(call), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    off_net = loop.execute(dict(call), verified[0], verified[2], approval_doc=lanes_signed, allow_rootful=True, reader=reader)
+    absent = rp.send_call(f, hashlib.sha256(b"never written").hexdigest())
+    no_member = loop.execute(absent, *net_scope, allow_rootful=True, reader=reader)
+    assert [r.status for r in (unsigned, off_net, no_member)] == ["refused"] * 3
+    assert starts() == [] and net.tools == [] and lanes.tools == []
+    assert not [c for c in calls() if "change_outcome" in c["data"]]
+
+
+@needs_opa
+def test_no_text_the_target_wrote_reaches_the_change_or_its_outcome(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+
+    def hostile(r):
+        line = json.loads(run_lab.replies(sha256, sends=1))
+        line["headers"] = [["Server", MARK], [MARK, MARK]]
+        line["body_b64"] = base64.b64encode(MARK.encode()).decode()
+        return (json.dumps(line) + "\n").encode()
+
+    net.answers["replay.send"] = hostile
+    done = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert done.status == "done", done.reasons
+    assert MARK not in json.dumps(starts()[-1]["data"]["change"]) and MARK not in json.dumps(calls()[-1]["data"]["change_outcome"])
+
+
+@needs_opa
+def test_a_zap_active_call_writes_a_scan_change_whose_outcome_is_never_sent_true(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, _ = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch)
+    net.answers["zap.active"] = lambda r: run_lab.ZAP_JUICE_SHOP.read_bytes()
+    signed = approval.sign(loop.execute(dict(run_lab.ZAP_ACTIVE), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    done = loop.execute(dict(run_lab.ZAP_ACTIVE), *net_scope, approval_doc=signed)
+    assert done.status == "done", done.reasons
+    change = starts()[-1]["data"]["change"]
+    assert (change["kind"], change["tool"], change["profile"], change["undo"], change["path"]) == ("scan", "zap", "active", "see_evidence", None)
+    # Knight cannot count which of a scan's requests landed, so a scan that ran is null, never true.
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": None}
+    stop_after_commit(monkeypatch, net)
+    signed = approval.sign(loop.execute(dict(run_lab.ZAP_ACTIVE), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    stopped = loop.execute(dict(run_lab.ZAP_ACTIVE), *net_scope, approval_doc=signed)
+    assert stopped.status == "refused"
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": False, "status": None, "replied": None}
+
+
+SEEDS = ["/rest/products/search?q=apple", "/api/Quantitys?limit=1"]
+
+
+def test_a_seeded_scan_names_its_seeds_sorted_and_an_unseeded_one_keeps_its_keys():
+    # A seeded scan's change names the paths it opened first, sorted, so an
+    # abandoned one still says where it went. A call with no seeds writes exactly the keys it wrote before seeds existed,
+    # so no entry, golden or record of an unseeded call moves.
+    inputs = {**run_lab.ZAP_ACTIVE["inputs"], "seeds": SEEDS}
+    values = profile.load("web", "zap", catalog_profile="active").values(inputs)
+    seeded, refused = changelog.change({**run_lab.ZAP_ACTIVE, "inputs": inputs}, bound_for("web", "zap", "active", inputs), {}, values, 3000)
+    assert refused is None and seeded is not None
+    assert tuple(seeded) == (*KEYS, "seeds") and seeded["seeds"] == sorted(SEEDS)
+    plain_values = profile.load("web", "zap", catalog_profile="active").values(run_lab.ZAP_ACTIVE["inputs"])
+    assert plain_values["seeds"] == []
+    plain, _ = changelog.change({**run_lab.ZAP_ACTIVE}, bound_for("web", "zap", "active", run_lab.ZAP_ACTIVE["inputs"]), {}, plain_values, 3000)
+    assert plain is not None and tuple(plain) == KEYS and "seeds" not in plain
+    # The change sorts the seeds itself, so a values map that came unsorted still writes them sorted:
+    # profile.values sorts them first today, and the change log does not rest on that.
+    unsorted = {**values, "seeds": list(reversed(sorted(SEEDS)))}
+    resorted, _ = changelog.change({**run_lab.ZAP_ACTIVE, "inputs": inputs}, bound_for("web", "zap", "active", inputs), {}, unsorted, 3000)
+    assert resorted is not None and resorted["seeds"] == sorted(SEEDS) and unsorted["seeds"] != sorted(SEEDS)
+    # Only a scan names seeds: a send or a call has no seeds input to name.
+    call, bound, slots, values = send_call_data()
+    sent, _ = changelog.change(call, bound, slots, {**values, "seeds": SEEDS}, 3000)
+    assert sent is not None and "seeds" not in sent
+
+
+@needs_opa
+def test_a_seeded_zap_active_call_writes_its_seeds_in_its_start_entry(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, _ = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch)
+    net.answers["zap.active"] = lambda r: run_lab.ZAP_JUICE_SHOP.read_bytes()
+    call = {**run_lab.ZAP_ACTIVE, "inputs": {**run_lab.ZAP_ACTIVE["inputs"], "seeds": SEEDS}}
+    signed = approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    done = loop.execute(dict(call), *net_scope, approval_doc=signed)
+    assert done.status == "done", done.reasons
+    assert starts()[-1]["data"]["change"]["seeds"] == sorted(SEEDS)
+
+
+@needs_opa
+def test_a_call_without_data_change_keeps_its_entries_shape(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, _ = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch)
+    assert loop.execute(dict(run_lab.ZAP_SCAN), *net_scope).status == "done"
+    (start,) = starts()
+    assert "change" not in start["data"] and "change_outcome" not in calls()[-1]["data"]
+    assert set(start["data"]) <= {"call_id", "run_id", "lane", "tool", "plan", "daemon", "target", "address", "deadline", "claim", "spend",
+                                  "anchor_admin", "anchor_sha256", "source"}
+    assert changelog.entries(audit.read("lab-001")) == []
+
+
+def test_the_reader_pairs_each_change_with_its_outcome_and_shows_an_abandoned_call_with_none():
+    change = {"effect": "data_change", "kind": "replay"}
+    chain = [
+        {"seq": 3, "kind": audit.CALL_STARTED, "data": {"run_id": "a", "change": change}},
+        {"seq": 4, "kind": audit.CALL_STARTED, "data": {"run_id": "b"}},
+        {"seq": 5, "kind": audit.CALL_STARTED, "data": {"run_id": "c", "change": change}},
+        {"seq": 6, "kind": "call", "data": {"start_entry": 4}},
+        {"seq": 7, "kind": "call", "data": {"start_entry": 3, "change_outcome": {"sent": True, "status": 201, "replied": True}}},
+        {"seq": 8, "kind": "call", "data": {"start_entry": 99, "change_outcome": {"sent": True}}},
+        {"seq": "x", "kind": audit.CALL_STARTED, "data": {"change": change}},
+        {"seq": 9, "kind": audit.CALL_STARTED, "data": "not a mapping"},
+    ]
+    assert changelog.entries(chain) == [
+        {"start_entry": 3, "change": change, "call_entry": 7, "outcome": {"sent": True, "status": 201, "replied": True}},
+        {"start_entry": 5, "change": change, "call_entry": None, "outcome": None},
+    ]
+
+
+@needs_opa
+def test_a_send_whose_tool_printed_a_line_with_no_request_hash_does_not_read_as_sent(net_scope, home, tmp_path, monkeypatch):
+    # The tool prints request_sha256 null when it did not write the request whole (a
+    # refused connection, a partial write). The call can still end done, so the change log, not the status, says
+    # whether the request went out, and here it says it is not known.
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+
+    def unwritten(r):
+        line = json.loads(run_lab.replies(sha256, sends=1))
+        line.update(request_sha256=None, status=None, headers=[], error="connect refused")
+        return (json.dumps(line) + "\n").encode()
+
+    net.answers["replay.send"] = unwritten
+    loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": False}
+
+
+# --- the change log after its first fixes ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("encoded", ["", "AAAA", "b64:@@@", "b64:QQ", "B64:QQ=="])
+def test_a_body_slot_that_is_not_the_prefix_and_base64_is_refused(encoded):
+    # Tests M2: the change re-reads the body from the slot the argument hash binds, and refuses any other spelling.
+    call, bound, slots, values = send_call_data()
+    slots["replay.body_encoded"] = encoded
+    assert changelog.change(call, bound, slots, values, 3000) == (None, changelog.BODY_REFUSED)
+
+
+@needs_opa
+def test_a_refused_change_stops_the_call_in_the_run_loop(net_scope, home, tmp_path, monkeypatch):
+    # Tests M1: a change the change log refuses refuses the call before the dry run returns, so it is never signed and
+    # never runs unlogged: a data_change profile with no kind, and a path the change log will not name.
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    reader = loop.replay_reader([call], "lab-001")
+    with monkeypatch.context() as m:
+        m.delitem(changelog.KINDS, ("replay", "send"))
+        for dry_run in (True, False):
+            result = loop.execute(dict(call), *net_scope, dry_run=dry_run, allow_rootful=True, reader=reader)
+            assert (result.status, result.reasons) == ("refused", [changelog.NO_KIND])
+    with monkeypatch.context() as m:
+        m.setattr(changelog.web, "MAX_PATH", 3)
+        result = loop.execute(dict(call), *net_scope, dry_run=True, allow_rootful=True, reader=reader)
+        assert (result.status, result.reasons) == ("refused", [changelog.PATH_REFUSED])
+    assert starts() == [] and net.tools == [] and lanes.tools == []
+
+
+def stop_before_commit(monkeypatch, fake, why="a stop that landed before the commit"):
+    """The fake's run, with every stop it asks answering `why`: the call never commits."""
+    real = fake.run
+    monkeypatch.setattr(fake, "run", lambda *args, stopped=None, **kwargs: real(*args, stopped=lambda up: why, **kwargs))
+
+
+@needs_opa
+def test_each_refused_call_says_why_and_writes_no_change(net_scope, verified, home, tmp_path, monkeypatch):
+    # Tests M3: each refusal named with its own reason, the approval's second use among them (the commit's check
+    # refuses it at its spent nonce, before entry_data fills anything), and a call stopped before its commit.
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    net.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
+    reader = loop.replay_reader([call], "lab-001")
+    unsigned = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=reader)
+    assert unsigned.reasons == [rp.NEEDS_OWN_SIGNATURE]
+    lanes_signed = approval.sign(loop.execute(dict(call), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    off_net = loop.execute(dict(call), verified[0], verified[2], approval_doc=lanes_signed, allow_rootful=True, reader=reader)
+    assert "replay/send is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon lanes" in off_net.reasons
+    absent = hashlib.sha256(b"never written").hexdigest()
+    no_member = loop.execute(rp.send_call(f, absent), *net_scope, allow_rootful=True, reader=reader)
+    assert no_member.reasons == [f"input body: no member file inputs/{absent} under the Knight home for its pinned hash"]
+    with monkeypatch.context() as m:
+        stop_before_commit(m, net)
+        stopped = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=reader)
+    assert stopped.status == "refused" and "a stop that landed before the commit" in stopped.reasons[0]
+    assert starts() == [] and net.tools == [] and lanes.tools == []
+    signed = signed_send(net_scope, tmp_path, call)
+    assert loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader).status == "done"
+    (spent,) = starts()
+    second = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader)
+    assert (second.status, second.reasons) == ("refused", [commit.already_spent(signed["nonce"], spent["seq"])])
+    assert len(starts()) == 1 and len(net.tools) == 1
+    assert [c["data"]["status"] for c in calls() if "change_outcome" in c["data"]] == ["done"]
+
+
+@needs_opa
+@pytest.mark.parametrize(("line", "outcome"), [
+    ({"request_sha256": None, "status": 201}, {"sent": None, "status": 201, "replied": True}),
+    ({"status": None, "headers": [], "error": "the connection was reset after the request was written"}, {"sent": True, "status": None, "replied": False}),
+])
+def test_sent_reads_the_request_hash_and_not_the_reply_status(net_scope, home, tmp_path, monkeypatch, line, outcome):
+    # Tests M4: a reply with no request hash is not a send, and a request written whole with no reply is one.
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+
+    def printed(r):
+        got = json.loads(run_lab.replies(sha256, sends=1))
+        got.update(line)
+        return (json.dumps(got) + "\n").encode()
+
+    net.answers["replay.send"] = printed
+    loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert calls()[-1]["data"]["change_outcome"] == outcome
+
+
+def test_the_reader_names_the_closing_entry_of_an_abandoned_change_and_no_outcome(home):
+    # Tests M5: a commit with a change whose call never closed is shown with no closing entry; once reconcile closes it
+    # as abandoned, with no change_outcome, the reader pairs that entry, with no outcome, and never fails on it. Both
+    # entries are written by the real chain writer, the commit by commit.entry_data and the closer in the shape
+    # reconcile writes (status abandoned, its start_entry).
+    call, bound, slots, values = send_call_data()
+    change, _ = changelog.change(call, bound, slots, values, 3000)
+    data = commit.entry_data(call, daemon={"name": "knight-net", "host": "unix:///x", "id": "net-1"}, plan=None, address="172.18.0.2", change=change)
+    start = audit.append("lab-001", audit.CALL_STARTED, data)
+    assert changelog.entries(audit.read("lab-001")) == [{"start_entry": start["seq"], "change": change, "call_entry": None, "outcome": None}]
+    closer = audit.append("lab-001", "call", {"status": "abandoned", "start_entry": start["seq"], "run_id": "s1", "reasons": ["abandoned for this test"]})
+    assert changelog.entries(audit.read("lab-001")) == [{"start_entry": start["seq"], "change": change, "call_entry": closer["seq"], "outcome": None}]
+
+
+# --- mutation on the change log commits: the survivors' tests --------------------------------------------------------
+
+
+def test_an_outcome_is_settled_once_and_reads_no_control_record():
+    # A settled outcome handed back is kept as it is, never read again as a pending scan; and a control send's record,
+    # which the send profile never asks for, never counts as the send.
+    replies = [{"send": 1, "request_sha256": "a" * 64, "status": 201}]
+    settled = changelog.outcome(changelog.pending({"kind": "replay", "request_sha256": "a" * 64}), replies)
+    assert settled == {"sent": True, "status": 201, "replied": True}
+    assert changelog.outcome(settled, None) == settled
+    control = [{"send": 2, "control": True, "request_sha256": "a" * 64, "status": 200}]
+    assert changelog.outcome(changelog.pending({"kind": "replay", "request_sha256": "a" * 64}), control) == {"sent": None, "status": None, "replied": False}
+
+
+def test_every_change_log_function_names_types_that_resolve():
+    # The module's annotations name what each function takes and gives; resolving them catches an import they need.
+    import typing
+
+    for fn in (changelog.effects, changelog.change, changelog.pending, changelog.outcome, changelog.entries):
+        assert typing.get_type_hints(fn), fn.__name__
+
+
+# --- more on the change log -----------------------------------------------------------
+
+
+def test_sent_is_true_only_when_the_reply_carries_the_changes_own_request_hash():
+    # A reply record whose request hash is another hash is not this change's send, so it reads null, never true.
+    call, bound, slots, values = send_call_data()
+    change, _ = changelog.change(call, bound, slots, values, 3000)
+    state = changelog.pending(change)
+    own = [{"send": 1, "request_sha256": change["request_sha256"], "status": 201}]
+    other = [{"send": 1, "request_sha256": "c" * 64, "status": 201}]
+    assert changelog.outcome(dict(state), own) == {"sent": True, "status": 201, "replied": True}
+    assert changelog.outcome(dict(state), other) == {"sent": None, "status": 201, "replied": True}
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "TRACE", "post", ""])
+def test_a_send_whose_method_has_no_undo_word_is_refused_in_fixed_words(method):
+    # An unknown method ends in a fixed refusal, as a profile with no kind does, never in a raised error.
+    call, bound, slots, values = send_call_data()
+    slots["replay.method"] = method
+    assert changelog.change(call, bound, slots, values, 3000) == (None, changelog.METHOD_REFUSED)
+    del slots["replay.method"]
+    assert changelog.change(call, bound, slots, values, 3000) == (None, changelog.METHOD_REFUSED)
+
+
+@pytest.mark.parametrize("source", [None, "zap/active", {}, {"finding": "F-1", "tool": "zap", "profile": "active"},
+                                    {"finding": "F-1", "tool": "zap", "profile": "active", "request_sha256": None}])
+def test_a_send_with_no_replay_source_is_refused_in_fixed_words(source):
+    # A send with no replay source, or one missing a key the change names, is refused, never a raised error.
+    call, bound, slots, values = send_call_data()
+    if source is None:
+        del call["replay_of"]
+    else:
+        call["replay_of"] = source
+    assert changelog.change(call, bound, slots, values, 3000) == (None, changelog.NO_SOURCE)
+
+
+@needs_opa
+def test_a_send_the_change_log_refuses_for_its_method_ends_refused_with_its_record(net_scope, home, tmp_path, monkeypatch):
+    # Through the run loop: the refusal is the call's, before the dry run returns, and its run record is written.
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    reader = loop.replay_reader([call], "lab-001")
+    with monkeypatch.context() as m:
+        m.delitem(changelog.UNDO, "POST")
+        result = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=reader)
+    assert (result.status, result.reasons) == ("refused", [changelog.METHOD_REFUSED])
+    assert result.record is not None and sealed.body(result.record)["status"] == "refused"
+    assert calls()[-1]["data"]["reasons"] == [changelog.METHOD_REFUSED]
+    assert starts() == [] and net.tools == [] and lanes.tools == []
+
+
+def osint_data_change(catalog: dict[str, Any]) -> list[str]:
+    """Each tool of the osint lane whose catalog row, for the tool or one of its profiles, carries data_change."""
+    found = []
+    for name, row in sorted(catalog.items()):
+        if "osint" not in (row.get("lanes") or []):
+            continue
+        effects = [*(row.get("never_auto") or []), *[e for es in (row.get("profile_never_auto") or {}).values() for e in es]]
+        if changelog.EFFECT in effects:
+            found.append(name)
+    return found
+
+
+def test_no_tool_of_the_osint_lane_carries_the_data_change_effect():
+    # The osint lane writes its own start entry (osint.execute) and never asks the change log, so a tool of that
+    # lane given data_change would run with no change in its commit; this fails the day the catalog gives one the effect.
+    from knight import tools
+
+    catalog = tools.catalog()
+    assert osint_data_change(catalog) == []
+    name = next(n for n, row in sorted(catalog.items()) if "osint" in (row.get("lanes") or []))
+    assert osint_data_change({**catalog, name: {**catalog[name], "never_auto": [changelog.EFFECT]}}) == [name]
+    assert osint_data_change({**catalog, name: {**catalog[name], "profile_never_auto": {"x": [changelog.EFFECT]}}}) == [name]
+
+
+@needs_opa
+@pytest.mark.parametrize("how", ["killed", "timed out"])
+def test_a_send_whose_tool_was_killed_or_timed_out_reads_null(net_scope, home, tmp_path, monkeypatch, how):
+    # The read's missing tests: a tool killed, or killed at its timeout, may have written the request first, so null.
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    if how == "killed":
+        net.answers["replay.send"] = lambda r: (137, b"", b"")
+    else:
+        net.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
+        net.hang = lambda r: not r.resolving
+    result = loop.execute(dict(call), *net_scope, approval_doc=signed_send(net_scope, tmp_path, call), allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert result.status == "failed" and len(net.tools) == 1, result.reasons
+    assert starts()[-1]["data"]["change"]["kind"] == "replay"
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": False}
+
+
+@needs_opa
+def test_an_mcp_call_through_the_run_loop_writes_its_change_and_a_null_outcome(verified, home, monkeypatch):
+    # The read's missing tests: an mcp-call call's change is written by the run loop itself, before its tool starts.
+    import copy
+
+    import fakebackend
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    seen: list[list[dict]] = []
+
+    def answer(r):
+        seen.append(starts())
+        return (run_lab.MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+
+    fake.answers["mcp-call.call"] = answer
+    signed_scope = dict(verified[0], mcp_servers=[run_lab.MCP_SERVER])
+    dry = loop.execute(copy.deepcopy(run_lab.CALL), signed_scope, verified[2], dry_run=True)
+    signed = approval.sign(dry.call, "operator-1", verified[1])
+    result = loop.execute(copy.deepcopy(run_lab.CALL), signed_scope, verified[2], approval_doc=signed)
+    assert result.status == "done", (result.reasons, result.detail)
+    (start,) = starts()
+    assert seen == [[start]]
+    assert start["data"]["change"] == {**dict.fromkeys(KEYS), "effect": "data_change", "kind": "call", "lane": "mcp", "tool": "mcp-call",
+                                       "profile": "call", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "undo": "see_evidence"}
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": None, "status": None, "replied": None}
+
+
+@needs_opa
+def test_reconcile_itself_closes_an_abandoned_change_and_the_reader_shows_it_with_no_outcome(net_scope, home, tmp_path, monkeypatch):
+    # The read's missing tests: a send whose closing entry was never written is closed by reconcile, not a hand-shaped
+    # entry, and the reader pairs reconcile's abandoned entry with the change and no outcome: treat it as changed.
+    from knight import reconcile
+
+    lanes, net, f, call, sha256 = lab_send(monkeypatch, tmp_path, home)
+    net.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
+    real = audit.append
+
+    def append(engagement, kind, data, **kw):
+        if kind == "call" and data.get("start_entry") is not None:
+            raise audit.AuditError("the volume is full, for this test")
+        return real(engagement, kind, data, **kw)
+
+    signed = signed_send(net_scope, tmp_path, call)
+    with monkeypatch.context() as m:
+        m.setattr(audit, "append", append)
+        with pytest.raises(audit.AuditError):
+            loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    # The scans that left the finding closed their own starts before; only the send's start is open.
+    (start,) = starts()
+    before = len(calls())
+    assert audit.open_starts(audit.entries("lab-001"))[0]["seq"] == start["seq"]
+    assert changelog.entries(audit.read("lab-001"))[0]["call_entry"] is None
+    report = reconcile.reconcile("lab-001")
+    assert any("abandoned" in line for line in report["done"]), report
+    (closer,) = calls()[before:]
+    assert closer["data"]["status"] == reconcile.ABANDONED and closer["data"]["start_entry"] == start["seq"]
+    assert changelog.entries(audit.read("lab-001")) == [
+        {"start_entry": start["seq"], "change": start["data"]["change"], "call_entry": closer["seq"], "outcome": None}]

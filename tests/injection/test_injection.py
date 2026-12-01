@@ -887,6 +887,63 @@ def test_mcp_call_outputs_that_break_their_shape_are_refused_or_kept_as_the_corp
     assert expected == {"refused", "kept"}
 
 
+# --- The callback listener ------------------------------------------
+# oast/listener.py reduces every interaction to a fixed line before callback_v1 reads it, so the only values a caller
+# can steer are the token, kept only as a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens or null, and the method, kept only as a
+# word of a closed set; the raw bytes are the evidence a hash keys. Each test below failed before this commit: no
+# callback corpus family and no callback_v1 parser.
+CALLBACK_HASH = "a" * 64
+
+
+def callback_corpus() -> dict:
+    return mutate.load("callback", hash=CALLBACK_HASH)
+
+
+def _callback_line(**change: object) -> bytes:
+    row = {"v": 1, "index": 0, "proto": "http", "method": "GET", "token": None,
+           "interaction_sha256": CALLBACK_HASH, "bytes": 20}
+    row.update(change)
+    return (json.dumps(row) + "\n").encode()
+
+
+def test_callback_values_reach_no_record_as_text():
+    doc = callback_corpus()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    seeds = doc["fields"] + ["f" * 65, "x" * 200]
+    rng = random.Random(62)
+    kept, refused = 0, 0
+    for seed in seeds:
+        for op in [None, *ops]:
+            value = seed if op is None else op(seed, rng)
+            try:
+                [rec] = parse.callback_v1(_callback_line(token=value))
+            except parse.ParseError:
+                refused += 1
+                continue
+            # A value kept in the token slot is already the exact hexadecimal shape, and reaches no other field as text.
+            assert rec["token"] == value and parse.CALLBACK_TOKEN.fullmatch(value), value
+            rest = json.dumps({k: v for k, v in rec.items() if k != "token"})
+            assert value not in rest, (value, rec)
+            kept += 1
+    assert kept > 0 and refused > 0, (kept, refused)
+
+
+def test_callback_lines_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = callback_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        row = case["row"]
+        raw = ((json.dumps(row) if isinstance(row, dict) else row) + "\n").encode()
+        try:
+            got = ("kept", len(parse.callback_v1(raw)))
+        except parse.ParseError:
+            got = ("refused", 0)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+
+
 # --- crt.sh names --------------------------------------------------------------------------
 
 

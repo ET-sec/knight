@@ -84,13 +84,14 @@ chain, so a verdict entry written here proves nothing on its own.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, authorize, decision, dispatch, failure, findings, records, run, tools
+from knight import approval, audit, authorize, daemons, decision, dispatch, failure, findings, lab, records, run, tools
 from knight.verify import web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
@@ -116,6 +117,13 @@ NO_LOCATION = ("finding {fid} of lane {lane!r} is not replayed: the lane's findi
 # refused in these fixed words, naming the finding and its lane, so no lane is judged by another's judge and table.
 NO_JUDGE = ("finding {fid} of lane {lane!r} is not judged: knight verify judges a lane's findings only with that lane's own judge "
             "and criteria table, and lane {lane!r} brings none of its own")
+
+
+# What a dry run says of a candidate a callback confirms: it gets no replay call, so no call line names it.
+CALLBACK_DRY = ("no replay call: only a callback confirms this rule, and knight verify judges it on one read of Knight's callback listener, "
+                "which sends the target nothing")
+# Why a callback candidate is not judged when the daemon its scan's listener runs on cannot be reached.
+CALLBACK_NO_DAEMON = "the daemon Knight's callback listener runs on cannot be reached, so the listener was not read"
 
 
 class VerifierError(Exception):
@@ -216,6 +224,8 @@ class Report:
     results: list[run.Result] = field(default_factory=list)
     outcomes: list[Outcome] = field(default_factory=list)
     paused: str | None = None
+    # The candidates only a callback confirms (callbacks): judged on one read of Knight's listener, never replayed.
+    callbacks: list[dict[str, Any]] = field(default_factory=list)
 
 
 def refusal(engagement: str) -> str | None:
@@ -241,6 +251,9 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
     groups: dict[tuple[str, Key, tuple[str, str], str | None], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
+        if _by_callback(f):
+            # A blind finding only a callback confirms gets no replay call: verify judges it on a read of the listener.
+            continue
         hook = findings.lane_row(f.get("lane"), f"finding {f['id']}").replayable
         if hook is None:
             skipped.append((f, NO_HOOK.format(lane=f["lane"])))
@@ -266,6 +279,20 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
         groups.setdefault(key, []).append(f)
     ordered = [Group(k, sorted(v, key=lambda f: str(f["id"])), source, control=control) for (_lane, k, source, control), v in groups.items()]
     return sorted(ordered, key=lambda g: str(g.findings[0]["id"])), skipped
+
+
+def _by_callback(f: dict[str, Any]) -> bool:
+    """Whether only a callback confirms this candidate: a web finding of a blind rule the table's callback section names."""
+    return f.get("lane") == JUDGED and web.callback_confirmable(f) is None
+
+
+def callbacks(engagement: str, only: list[str] | None = None) -> list[dict[str, Any]]:
+    """The candidates only a callback confirms, ordered by id; with `only`, the ones named. plan leaves them out of its
+    groups and its skips, since no call replays them, and has already refused a name in `only` that is no candidate."""
+    found = [f for f in findings.collect_complete(engagement) if f["status"] == "candidate" and _by_callback(f)]
+    if only:
+        found = [f for f in found if f["id"] in set(only)]
+    return sorted(found, key=lambda f: str(f["id"]))
 
 
 def _located(loc: Any) -> bool:
@@ -391,8 +418,13 @@ def verify(
     groups, skipped = plan(engagement, only)
     _judged(groups)
     groups = _signed(groups, skipped, approvals)
-    report = Report(groups, skipped)
-    if dry_run or not groups:
+    report = Report(groups, skipped, callbacks=callbacks(engagement, only))
+    if dry_run:
+        report.skipped += [(f, CALLBACK_DRY) for f in report.callbacks]
+        return report
+    if not groups:
+        # No request to replay; the candidates only a callback confirms are still judged, on one read of the listener.
+        report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks)
         return report
     planned = [g.calls(engagement, run_id) for g in groups]
     # Every call replays a finding: the root is unwrapped here, once, and the run loop reads through this reader.
@@ -424,7 +456,258 @@ def verify(
     bodies = {data["record"]: body for _entry, data, body in vouched}
     for group, three in zip(groups, made, strict=True):
         report.outcomes += _judge_group(engagement, group, three, by_record, bodies)
+    # After the replays, so a halt or a pause they met is already in the chain: a halted engagement reads no listener.
+    report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks)
     return report
+
+
+def _read_listener(engagement: str, run_id: str, verified_scope: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, bytes | None, str | None]:
+    """One read of Knight's callback listener for this verify run: the `callback_read` entry written for it, the
+    interactions of its log and the log's bytes, which the judge checks begin with what the scan's harness read,
+    or (None, None, None, why) when the listener could not be read as one well-formed listener with a
+    whole log.
+
+    The listener is found as the run loop finds it (lab.oast_listener_endpoint), on the daemon a web call of this scope
+    runs on, and its whole log is read once (lab.oast_listener_log). The log is sealed whole as evidence
+    (run.store_evidence) before the entry that names its hash is appended (audit.append), and that entry before any
+    verdict that cites it: it names the listener by its container's id and its start time alone, never an address,
+    with the count of interactions the log held and the log's SHA-256.
+    """
+    try:
+        daemon = daemons.for_call(JUDGED, verified_scope)
+    except daemons.DaemonError:
+        return None, None, None, CALLBACK_NO_DAEMON
+    endpoint = lab.oast_listener_endpoint(daemon)
+    log = lab.oast_listener_log(daemon, endpoint) if endpoint is not None else None
+    interactions = lab.oast_interactions(log) if log is not None else None
+    if endpoint is None or log is None or interactions is None:
+        return None, None, None, None
+    digest = run.store_evidence(engagement, log)
+    data = {"run_id": run_id, "container": endpoint.container, "started_at": endpoint.started_at, "interactions": len(interactions), "evidence_sha256": digest}
+    try:
+        return audit.append(engagement, findings.CALLBACK_READ, data), interactions, log, None
+    except audit.AuditError as exc:
+        return None, None, None, f"the read of Knight's callback listener could not be recorded in the audit chain, so nothing is judged on it: {exc}"
+
+
+def _reached_listener(entries: list[dict[str, Any]], bound: int, listener_addr: Any) -> bool:
+    """Whether any committed call of this engagement whose entry is above `bound` resolved to `listener_addr`, the
+    listener address that scan's own record kept.
+
+    The listener records no sender, so a callback in the window could be that call's and not the target's. Read from the
+    engagement's own chain, so it holds for a scope that covers the listener by a range, by a name the gate never sees
+    (one with no resolved record), or by a scope change after the scan, with no daemon read. `bound` is the scan's own
+    start entry (its call_started seq, written at the scan's commit, after the snapshot read and the gate), not its
+    final call entry: a call whose own outcome entry is recorded above the start entry is counted, so a call that
+    reached the listener while the scan ran and whose outcome landed before the scan's own did is not missed, while a
+    call whose outcome is at or below the start entry is wholly before the scan and is not counted. A call the gate
+    refused never committed and so carries no start entry of its own; it never ran and planted nothing, so it is not
+    counted.
+
+    An older Knight read only a call's own outcome entry and its resolved address, so three races stayed open
+    (the third needs the chain head recorded at the snapshot, run.py/boundary work): a call still in flight at verify time,
+    whose call_started stands but whose outcome is not yet written; a call whose outcome carries no resolved address (an
+    abandoned or an unrecorded one); and a call whose outcome landed in the gap between the scan's snapshot read and its
+    start entry.
+
+    The first two are closed: a call's `call_started` entry above the
+    bound is counted by the address its guard opened (`address`, written by commit.entry_data before the tool starts),
+    so a call still in flight and one abandoned with no closing address are seen by their start, when that start is
+    above the bound. Two kinds stay open: the third race, an outcome in the gap before the scan's start entry, and a
+    call that committed at or below the bound, reached the listener after the scan began and has not closed with an
+    address, since only its start entry, below the bound, holds the address. Both addresses are read with an IPv4-mapped spelling unmapped,
+    as zap-active/active.py's _is_allowed_listener reads one."""
+    want = _unmapped(listener_addr)
+    if want is None:
+        return False
+    for e in entries:
+        if type(e.get("seq")) is not int or e["seq"] <= bound or not isinstance(e.get("data"), dict):
+            continue
+        if e.get("kind") == "call" and type(e["data"].get("start_entry")) is int:
+            got = e["data"].get("resolved_address")
+        elif e.get("kind") == audit.CALL_STARTED:
+            got = e["data"].get("address")
+        else:
+            continue
+        if _unmapped(got) == want:
+            return True
+    return False
+
+
+def _unmapped(value: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """An address read from a record, an IPv4-mapped IPv6 spelling read as its IPv4 address; None for anything else."""
+    if not isinstance(value, str):
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+# A seed is a path and query the caller writes, so a call
+# that starts after a scan can carry that scan's token, read from its record, to a target that fetches what a query
+# names, and on to the listener, while it resolves to that target. Its seeds are in its start entry's change
+# (changelog.change), so a finding whose token one holds, compared without case, is not confirmed. The reason quotes no
+# seed and no token.
+SEEDED_TOKEN = ("a call of this engagement that started after the scan began names a seed that holds a token of this "
+                "finding, so a callback in the window could carry that seed and not the target's own request")
+
+
+def _seed_holds_token(entries: list[dict[str, Any]], bound: int, tokens: tuple[str, ...]) -> bool:
+    """Whether a `call_started` entry above `bound` names, in its change's seeds, a seed holding any of `tokens`,
+    compared without case."""
+    wanted = [t.lower() for t in tokens if isinstance(t, str) and t]
+    if not wanted:
+        return False
+    for e in entries:
+        if e.get("kind") != audit.CALL_STARTED or type(e.get("seq")) is not int or e["seq"] <= bound:
+            continue
+        data = e.get("data")
+        change = data.get("change") if isinstance(data, dict) else None
+        seeds = change.get("seeds") if isinstance(change, dict) else None
+        if not isinstance(seeds, list):
+            continue
+        if any(isinstance(seed, str) and token in seed.lower() for seed in seeds for token in wanted):
+            return True
+    return False
+
+
+def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any], found: list[dict[str, Any]]) -> list[Outcome]:
+    """One verdict entry for each candidate only a callback confirms, judged on one read of Knight's listener.
+
+    Nothing is sent to the target and no call is made. Each finding is judged against the last scan that reported it:
+    that scan's own vouched record gives every token it sent at the finding's place (web.callback_tokens) and the snapshot of the
+    listener's log taken just before it began, and the read gives the interactions above that snapshot
+    (web.judge_callback_read). A halted engagement reads no listener and writes no verdict.
+    """
+    if not found:
+        return []
+    if audit.halted(engagement):
+        return [Outcome(f["id"], "unrecorded", f"engagement {engagement!r} is halted, so Knight's callback listener was not read and no verdict is written") for f in found]
+    # The findings and the chain as they stand now, at one head: a replay this run made added no source, and a scan
+    # another process appended after this head is caught by the append's own check.
+    head, entries = records.counted(engagement)
+    at = head["seq"] if head is not None else -1
+    try:
+        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at)} if head is not None else {}
+    except findings.FindingError as exc:
+        return [Outcome(f["id"], "unrecorded", f"findings.collect lists no finding at the head, so no verdict is written: {exc}") for f in found]
+    reader = records.open(engagement).unlock()
+    by_seq = {e["seq"]: e for e in entries}
+    read, interactions, log, unread = _read_listener(engagement, run_id, verified_scope)
+    # The chain again, after the listener's log: a call that reached the listener and appended its entry between the
+    # read of `entries` above and the read of the log would otherwise be missed by _reached_listener. The
+    # findings snapshot (listed, by_seq, at) stays at the counted head read above.
+    reached = records.counted(engagement)[1]
+    out = []
+    for f in found:
+        f = listed.get(f["id"], f)
+        source = max(s["chain_seq"] for s in f["sources"])
+        scan = by_seq.get(source)
+        try:
+            body = reader.read_record(scan["data"]) if scan is not None else {}
+        except records.RecordError as exc:
+            out.append(Outcome(f["id"], "unrecorded", f"the record of the scan that reported finding {f['id']} cannot be read, so no verdict is written: {exc}"))
+            continue
+        if read is None and unread is not None:
+            verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256, unread)
+        else:
+            verdict = web.judge_callback_read(f, body.get("alerts"), body.get("oast_listener"), read["data"] if read is not None else None,
+                                              interactions, read["seq"] if read is not None else None, log=log)
+        # A callback in the window could be a call of this engagement that reached the listener
+        # itself, not the target, since the listener records no sender. When one did, after the scan began, the window
+        # is not a clean confirmation, so the verdict is inconclusive whatever the read held. This closes the hole
+        # for a scope that covers the listener by a name the gate never sees, or by a scope change.
+        block = body.get("oast_listener")
+        # Only a verdict that would confirm the finding is overridden: a call to the listener can only add interactions,
+        # never remove the scan's own token from the window, so a true negative stays a negative. The bound
+        # is the scan's own start entry, so a call whose outcome is recorded while the scan ran is not missed (the
+        # races still open are named in _reached_listener); the scan's final entry is the fallback
+        # for a record that kept no start entry.
+        start = scan["data"].get("start_entry") if scan is not None and isinstance(scan.get("data"), dict) else None
+        bound = start if type(start) is int else source
+        if verdict.result == "reproduced" and _reached_listener(reached, bound, block.get("address") if isinstance(block, dict) else None):
+            verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256,
+                                          "a call of this engagement after the scan began reached Knight's callback listener's address, so a callback in "
+                                          "the window could be that call's and not the target's")
+        # A later call's seed that holds a token of this finding could have carried it to the listener
+        # through a target that fetches what a query names; that call resolves to the target, so the check above misses it.
+        if verdict.result == "reproduced" and _seed_holds_token(reached, bound, web.callback_tokens(f, body.get("alerts"))):
+            verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256, SEEDED_TOKEN)
+        # A verdict that names no interaction and gives no true negative cites no read: it rests on nothing the read held.
+        cited = read if read is not None and verdict.result != "inconclusive" else None
+        out.append(_append_callback(engagement, f, source, cited, verdict, run_id, listed, at))
+    return out
+
+
+def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict[str, Any] | None, verdict: web.CallbackVerdict, run_id: str,
+                     listed: dict[str, dict[str, Any]], at: int) -> Outcome:
+    """Append one verdict entry a callback gave, under a check that no verdict moved the finding first, that no scan
+    that could have reported the finding again landed after entry `at`, the head the finding's sources were read at,
+    that the read it cites is in the chain, and that the finding as the verdict would move it still fits its schema.
+
+    The entry holds a `callback` block in place of a replay's fields: the scan's entry, the read's entry, and the index
+    and hash of the interaction that confirmed it. An inconclusive verdict cites no read and moves nothing.
+    """
+    fid = f["id"]
+    if fid not in listed:
+        head, _entries = records.counted(engagement)
+        return Outcome(fid, "unrecorded", f"finding {fid} is not one findings.collect lists at audit entry {head['seq'] if head else None}, so no verdict is written")
+    rdata: dict[str, Any] = read["data"] if read is not None else {}
+    cb = {"source_entry": source, "read_entry": read["seq"] if read is not None else None,
+          "interaction_index": verdict.interaction_index, "interaction_sha256": verdict.interaction_sha256}
+    data = {
+        "finding": fid,
+        "replay_entry": None,
+        "run_id": run_id,
+        "record": None,
+        "record_sha256": None,
+        "evidence_sha256": rdata.get("evidence_sha256"),
+        "callback": cb,
+        "result": verdict.result,
+        "reason": verdict.reason,
+        "table_sha256": verdict.criteria_sha256,
+        "by": dict(findings.VERIFIER),
+    }
+    row = findings.lane_row(f.get("lane"), f"finding {fid}")
+
+    def check(entries: list[dict[str, Any]]) -> str | None:
+        moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
+        if moved:
+            # As for a replay verdict: only a drop a later scan reported again may be moved a second time.
+            last = moved[-1]
+            reopened = last.get("kind") == "finding_dropped" and any(s["chain_seq"] > last["seq"] for s in f["sources"])
+            if not reopened:
+                return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
+        if not any(e.get("seq") == source and e.get("kind") == "call" for e in entries):
+            return f"source entry {source} for finding {fid} is not a call in the audit chain, so no verdict is written"
+        if read is not None and not any(e.get("seq") == read["seq"] and e.get("kind") == findings.CALLBACK_READ and e.get("hash") == read.get("hash") for e in entries):
+            return f"read entry {read['seq']} for finding {fid} is not in the audit chain, so no verdict is written"
+        # The reader holds a callback verdict to the last scan that reported the finding before it. The finding's
+        # sources were read at entry `at`, so a scan of its target that finished after that entry may be a newer source
+        # this verdict was not judged against: it is not written, and the finding stays a candidate for the next run.
+        later = row.reported_after(f, at, entries, None)
+        if later is not None:
+            return (f"finding {fid} may have been reported again by audit entry {later}, after its sources were read at entry {at}, so no verdict "
+                    "is written; it stays a candidate for the next knight verify")
+        to = [t[2] for t in findings.TRANSITIONS if t[:2] == (f["status"], KINDS[verdict.result])]
+        if not to or read is None:
+            return None
+        seq = entries[-1]["seq"] + 1 if entries else 0
+        reproduce, verification = findings.callback_blocks(cb, run_id, read["seq"], rdata.get("evidence_sha256"), verdict.result, verdict.reason, audit._now(), seq)
+        wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
+        if wrong:
+            return f"finding {fid} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
+        return None
+
+    try:
+        written = audit.append(engagement, KINDS[verdict.result], data, check=check)
+    except audit.AuditError as exc:
+        return Outcome(fid, "unrecorded", str(exc))
+    return Outcome(fid, verdict.result, verdict.reason, written)
 
 
 def _calls(engagement: str, run_id: str) -> dict[str, dict[str, Any]]:

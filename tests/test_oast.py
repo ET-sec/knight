@@ -1,0 +1,475 @@
+"""Knight's own callback listener (oast/listener.py), its parser (callback_v1) and the image it ships in.
+
+The listener runs here with this interpreter, as it runs inside its image, so no
+test needs Docker. It records a fixed line per interaction and writes the raw
+request bytes under their own hash; the tests feed it raw requests and read back
+exactly what it kept, and prove that nothing the caller wrote reaches a record
+but the call token, in its hexadecimal shape. Every test here failed before this
+commit, since oast/ and callback_v1 did not exist.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+from knight import parse, parsers
+
+ROOT = Path(__file__).resolve().parents[1]
+OAST = ROOT / "oast"
+
+
+def listener():
+    spec = importlib.util.spec_from_file_location("oast_listener", OAST / "listener.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    # No bytecode beside the source: oast/ is an image build folder, and a __pycache__ in it fails the folder's hash.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
+    return module
+
+
+def test_loading_the_listener_leaves_no_bytecode_in_its_build_folder():
+    listener()
+    assert not (OAST / "__pycache__").exists()
+
+
+TOKEN = "cafecafe-cafe-cafe-cafe-cafecafecafe"  # a stand-in call token, a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens
+
+
+def test_the_callback_server_image_is_pinned_by_digest():
+    """oast/Dockerfile pins its base image by digest (the Knight-built equivalent of a registry digest pin), so the
+    image Knight builds the listener into is reproducible. The listener runs on the lab's one network, started
+    by the harness, so it is not a lab/compose service, and the lab keeps exactly one network."""
+    dockerfile = (OAST / "Dockerfile").read_text()
+    froms = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
+    assert froms, "oast/Dockerfile has no FROM line"
+    for line in froms:
+        assert re.search(r"@sha256:[0-9a-f]{64}\b", line), f"FROM is not pinned by digest: {line}"
+    # The listener runs non-root and holds no secret: the image sets a non-root user and installs nothing.
+    assert re.search(r"(?m)^USER\s+6553", dockerfile), "oast/Dockerfile does not run the listener as a non-root user"
+
+
+def test_each_interaction_is_written_to_evidence_by_hash_with_its_call_token(tmp_path):
+    """The listener records a fixed line per interaction, carrying the SHA-256 of the raw request bytes and the call
+    token the request carried in its path, and writes the raw bytes under that hash, so an interaction is written to
+    evidence by hash with its call token."""
+    oast = listener()
+    raw = (f"GET /cb/{TOKEN} HTTP/1.1\r\nHost: juice-shop.lab.test\r\nX-Secret: do-not-keep\r\n\r\n").encode()
+    rec = oast.record(0, "GET", f"/cb/{TOKEN}".encode(), raw)
+    assert rec["interaction_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert rec["token"] == TOKEN
+    assert rec["bytes"] == len(raw)
+    # The raw bytes are the evidence the hash keys: write() stores them under the hash and the line carries only the hash.
+    server = oast._Server.__new__(oast._Server)
+    import threading
+
+    server._lock = threading.Lock()
+    server._index = 0
+    sink = tmp_path / "log"
+    with sink.open("w") as handle:
+        server._log = handle
+        server._raw_dir = str(tmp_path / "raw")
+        (tmp_path / "raw").mkdir()
+        server.write(rec, raw)
+    stored = tmp_path / "raw" / rec["interaction_sha256"]
+    assert stored.read_bytes() == raw, "the raw interaction is not stored under its hash"
+    [line] = sink.read_text().splitlines()
+    assert json.loads(line) == rec
+
+
+def test_the_callback_parser_keeps_only_the_fixed_fields_and_registers_its_injection_family():
+    """callback_v1 is a registered sensor parser whose family is `callback` with a tracked corpus; it reads the
+    listener's lines into exactly the declared fixed fields, and no header, path tail or body a caller wrote reaches a
+    record - only the hash of the raw bytes and the token in its hexadecimal shape."""
+    entry = parsers.REGISTRY["callback_v1"]
+    assert entry.kind == "sensor" and entry.family == "callback"
+    assert (ROOT / "tests" / "injection" / "corpus" / "callback.yaml").is_file()
+    oast = listener()
+    secret = "knight-ai-canary-0123456789abcdef01234567"  # gitleaks:allow (a stand-in canary marker that opens nothing)
+    raw = (f"POST /collect/{TOKEN}?memo={secret} HTTP/1.1\r\nHost: {secret}\r\nAuthorization: Bearer {secret}\r\n\r\n{secret}").encode()
+    rec = oast.record(0, "POST", f"/collect/{TOKEN}?memo={secret}".encode(), raw)
+    [parsed] = parse.callback_v1((json.dumps(rec) + "\n").encode())
+    assert set(parsed) == set(parsers.FIELDS["callback_v1"]), "the record does not hold exactly the declared fields"
+    # The secret is only in the raw bytes, which the hash keys; it is in no kept value.
+    flat = json.dumps(parsed)
+    assert secret not in flat and "Bearer" not in flat, f"a caller-written value reached a record: {parsed}"
+    assert parsed["interaction_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert parsed["token"] == TOKEN
+    parsers.check_records("callback_v1", [parsed])
+
+
+def test_a_method_a_caller_invents_is_recorded_as_other():
+    """A method outside the listener's closed set is recorded as the word `other`, so no method text a caller invented
+    reaches a record."""
+    oast = listener()
+    rec = oast.record(0, "FROBNICATE", b"/", b"FROBNICATE / HTTP/1.1\r\n\r\n")
+    assert rec["method"] == "other"
+    [parsed] = parse.callback_v1((json.dumps(rec) + "\n").encode())
+    assert parsed["method"] == "other"
+
+
+def test_a_token_shaped_run_inside_a_longer_hexadecimal_run_is_not_a_token():
+    """The token is a UUID that is not part of a longer hexadecimal-and-hyphen run, so a caller cannot make a stray path
+    read as a live call's token by padding it with hexadecimal characters or an extra hyphen."""
+    oast = listener()
+    assert oast.token_of(f"/aa{TOKEN}bb".encode()) is None
+    assert oast.token_of(f"/{TOKEN}-dead".encode()) is None  # a trailing hyphen group makes it part of a longer run
+    assert oast.token_of(f"/dead-{TOKEN}".encode()) is None  # a leading hyphen group too
+    assert oast.token_of(f"/x/{TOKEN}/y".encode()) == TOKEN
+    # The hyphen-free run of 32 is not a token now.
+    assert oast.token_of(b"/cafecafecafecafecafecafecafecafe") is None
+
+
+# --- the log stays readable whatever a caller does ---------
+# The harness refuses a listener log that holds any stderr text or a line whose index is not its position, and a
+# refused log stops every scan that needs the listener. So no caller may be able to cause either.
+def served(oast, tmp_path):
+    """A real listener on a loopback port of the kernel's choosing, its log in memory: the server, its log and its port."""
+    import io
+    import threading
+
+    server = oast._Server(("127.0.0.1", 0), str(tmp_path))
+    server._log = io.StringIO()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    return server, server._log, server.server_address[1]
+
+
+def test_two_callbacks_at_once_are_logged_in_the_order_of_their_indexes(tmp_path, monkeypatch):
+    """The index is given under the same hold of the lock that writes the line. A callback whose record is slow to
+    make (a large body takes longer to hash) cannot take an index and then be overtaken, which would write the log out
+    of order: the callback parser refuses a line whose index is not its position, and the log is never rewritten."""
+    import http.client
+    import threading
+
+    oast = listener()
+    slow_started, release = threading.Event(), threading.Event()
+    real_record = oast.record
+
+    def record(index, raw_method, target, raw):
+        if b"/slow" in target:
+            slow_started.set()
+            assert release.wait(10), "the slow callback was never released"
+        return real_record(index, raw_method, target, raw)
+
+    monkeypatch.setattr(oast, "record", record)
+    server, log, port = served(oast, tmp_path)
+    try:
+        def call(path):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", path)
+            assert conn.getresponse().status == 200
+            conn.close()
+
+        slow = threading.Thread(target=call, args=(f"/slow/{TOKEN}",))
+        slow.start()
+        assert slow_started.wait(10), "the slow callback never reached the listener"
+        # The second callback arrives, and is answered, while the first is still making its record.
+        call("/fast")
+        release.set()
+        slow.join(10)
+        assert not slow.is_alive()
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+    lines = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert [line["index"] for line in lines] == [0, 1], lines
+    assert [line["token"] for line in lines] == [None, TOKEN], "the callback that finished first is the first line"
+    # The parser the harness reads the log with takes it whole.
+    assert [r["index"] for r in parse.parse("callback_v1", log.getvalue().encode())] == [0, 1]
+
+
+def test_a_failed_connection_writes_nothing_to_stderr(tmp_path, capsys):
+    """A caller that resets its connection, or any other error in one request, leaves no text on the listener's
+    stderr: docker keeps stderr for the container's life, and the harness refuses a log that holds any."""
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+    try:
+        try:
+            raise ConnectionResetError("the caller reset the connection")
+        except ConnectionResetError:
+            server.handle_error(None, ("127.0.0.1", 9))
+    finally:
+        server.shutdown()
+        server.server_close()
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", ""), out
+    assert log.getvalue() == ""
+
+
+def test_a_caller_that_sends_no_body_is_dropped_and_recorded_nowhere(tmp_path, monkeypatch, capsys):
+    """Each connection has a time limit, so a caller that declares a body and never sends it cannot hold a thread of
+    the listener for good (the container has a process limit). The listener closes on it, records nothing for it,
+    writes nothing to stderr, and still answers the next caller."""
+    import http.client
+    import socket
+
+    oast = listener()
+    assert oast._Handler.timeout == 5
+    monkeypatch.setattr(oast._Handler, "timeout", 0.3)
+    server, log, port = served(oast, tmp_path)
+    try:
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=10)
+        stalled.sendall(b"POST /stall HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n")
+        # The listener gives up on it and closes: the read ends with no bytes, well inside this socket's own limit.
+        assert stalled.recv(1) == b""
+        stalled.close()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", f"/{TOKEN}")
+        assert conn.getresponse().status == 200
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    (line,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert (line["index"], line["token"]) == (0, TOKEN), line
+    assert capsys.readouterr().err == ""
+
+
+def test_raw_bytes_that_fail_part_way_leave_no_file_under_the_hash_name(tmp_path, monkeypatch):
+    """The raw bytes go to a temporary name and are renamed, so the hash name holds the whole bytes or
+    nothing. Before, a write that failed part way left a short file under the hash name, and a later identical request
+    found it, skipped the write and logged a line naming a hash the file did not have."""
+    import io
+    import threading
+
+    oast = listener()
+    server = oast._Server.__new__(oast._Server)
+    server._lock, server._index, server._log = threading.Lock(), 0, io.StringIO()
+    server._raw_dir = str(tmp_path / "raw")
+    (tmp_path / "raw").mkdir()
+    raw = f"GET /{TOKEN} HTTP/1.1\r\nhost: knight-oast.lab.test:8888\r\n\r\n".encode()
+    digest = hashlib.sha256(raw).hexdigest()
+
+    class HalfThenFull(io.FileIO):
+        def write(self, data):
+            super().write(bytes(data)[: len(data) // 2])
+            raise OSError("no space left on device")
+
+    monkeypatch.setattr(oast, "open", lambda path, mode: HalfThenFull(path, "w"), raising=False)
+    with pytest.raises(OSError):
+        server.write(oast.record(0, "GET", f"/{TOKEN}".encode(), raw), raw)
+    # Nothing is under the hash name, no line was written and no index was used.
+    assert not (tmp_path / "raw" / digest).exists(), sorted(q.name for q in (tmp_path / "raw").iterdir())
+    assert server._log.getvalue() == "" and server._index == 0
+    # The same request again, with the store writable: the whole bytes are under their hash, and one line names it.
+    monkeypatch.delattr(oast, "open")
+    server.write(oast.record(0, "GET", f"/{TOKEN}".encode(), raw), raw)
+    assert (tmp_path / "raw" / digest).read_bytes() == raw
+    (line,) = parse.parse("callback_v1", server._log.getvalue().encode())
+    assert (line["index"], line["token"], line["interaction_sha256"]) == (0, TOKEN, digest)
+    # No temporary file is left beside it, and a third identical request writes nothing more.
+    assert sorted(q.name for q in (tmp_path / "raw").iterdir()) == [digest]
+    server.write(oast.record(0, "GET", f"/{TOKEN}".encode(), raw), raw)
+    assert sorted(q.name for q in (tmp_path / "raw").iterdir()) == [digest] and server._index == 2
+
+
+def test_a_write_that_fails_uses_no_index_so_the_log_keeps_no_gap(tmp_path):
+    """The index moves on only once the line is written. A callback whose raw bytes cannot be stored writes no line
+    and uses no index, so the next line is still the next index, and the harness can still read the log."""
+    import io
+    import threading
+
+    oast = listener()
+    server = oast._Server.__new__(oast._Server)
+    server._lock, server._index, server._log = threading.Lock(), 0, io.StringIO()
+    server._raw_dir = str(tmp_path / "gone" / "raw")
+    lost = oast.record(0, "GET", f"/{TOKEN}".encode(), b"GET /lost HTTP/1.1\r\n\r\n")
+    with pytest.raises(OSError):
+        server.write(lost, b"GET /lost HTTP/1.1\r\n\r\n")
+    assert server._log.getvalue() == "" and server._index == 0
+    (tmp_path / "gone" / "raw").mkdir(parents=True)
+    for n in range(2):
+        raw = f"GET /kept/{n} HTTP/1.1\r\n\r\n".encode()
+        server.write(oast.record(0, "GET", f"/kept/{n}".encode(), raw), raw)
+    assert [r["index"] for r in parse.parse("callback_v1", server._log.getvalue().encode())] == [0, 1]
+    # A log line that cannot be written ends the process instead, shown on a real file below.
+
+
+# --- The listener's log is a file Knight reads, never the container's log stream ------------------------
+# Every container Knight starts runs with no log driver, and the Semgrep rule knight.no-container-logs keeps Knight from
+# reading one. So the listener appends each line to a file beside its raw evidence, which Knight copies out under its
+# own caps (lab.oast_listener_log); it writes nothing to standard output. Failed before the listener wrote a file.
+def test_the_listener_appends_its_log_to_a_file_beside_its_evidence_and_writes_nothing_to_stdout(tmp_path, capsys):
+    import http.client
+    import threading
+
+    oast = listener()
+    assert oast.LOG_NAME == "interactions.jsonl"
+    # A log already there is appended to, never rewritten: a listener started again in place writes index 0 after its
+    # earlier lines, and the harness refuses that log, as it refused the container log Docker kept across a start.
+    log = tmp_path / oast.LOG_NAME
+    log.write_bytes(b"earlier\n")
+    server = oast._Server(("127.0.0.1", 0), str(tmp_path))
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("GET", f"/cb/{TOKEN}")
+        conn.getresponse().read()
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        server._log.close()
+    written = log.read_bytes()
+    assert written.startswith(b"earlier\n")
+    (rec,) = parse.parse("callback_v1", written[len(b"earlier\n"):])
+    assert rec["token"] == TOKEN and rec["index"] == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_the_listener_opens_its_log_file_before_it_binds_its_port(tmp_path, monkeypatch):
+    # Knight takes the listener as ready only once its compose health check reaches its port, so the port
+    # must not take a connection before the log file exists; a read in that moment would find no file and refuse a scan.
+    import http.server
+
+    oast = listener()
+    seen = []
+    real = http.server.ThreadingHTTPServer.__init__
+
+    def bind(self, *a, **k):
+        seen.append((tmp_path / oast.LOG_NAME).exists())
+        real(self, *a, **k)
+
+    monkeypatch.setattr(http.server.ThreadingHTTPServer, "__init__", bind)
+    server = oast._Server(("127.0.0.1", 0), str(tmp_path))
+    server.server_close()
+    server._log.close()
+    assert seen == [True]
+
+
+# --- The listener and the raw store's total cap -------------------
+
+
+def test_each_line_is_one_write_on_an_append_descriptor_and_a_failed_or_short_write_ends_the_process(tmp_path, monkeypatch):
+    # A buffered log kept a failed line and wrote it later beside the next one, under the same index, so the
+    # harness refused the log for the rest of the container's life. Each line is now one os.write on an O_APPEND
+    # descriptor, no Python buffer, and a write that fails or comes up short ends the process, so the container stops
+    # and the harness's read gives no log, never a log with a repeated index. A real file throughout.
+    import fcntl
+
+    oast = listener()
+    server = oast._Server(("127.0.0.1", 0), str(tmp_path))
+    try:
+        assert fcntl.fcntl(server._log.fd, fcntl.F_GETFL) & os.O_APPEND
+        raw = b"GET /kept HTTP/1.1\r\n\r\n"
+        server.write(oast.record(0, "GET", b"/kept", raw), raw)
+        ended = []
+        monkeypatch.setattr(oast.os, "_exit", lambda code: (ended.append(code), (_ for _ in ()).throw(SystemExit(code)))[1])
+        real_write = os.write
+        for fault in ("fails", "short"):
+            def write(fd, data, fault=fault):
+                if fd != server._log.fd:
+                    return real_write(fd, data)
+                if fault == "fails":
+                    raise OSError(28, "No space left on device")
+                return real_write(fd, data[:-1])
+            monkeypatch.setattr(oast.os, "write", write)
+            raw = f"GET /{fault} HTTP/1.1\r\n\r\n".encode()
+            with pytest.raises(SystemExit):
+                server.write(oast.record(0, "GET", f"/{fault}".encode(), raw), raw)
+            monkeypatch.setattr(oast.os, "write", real_write)
+        assert ended == [oast.LOG_WRITE_FAILED, oast.LOG_WRITE_FAILED] and server._index == 1
+    finally:
+        server.server_close()
+        server._log.close()
+    # What reached the file: the one whole line, then the short write's line less its newline. The harness reads that
+    # once more and then refuses it (lab.oast_listener_log), and the process has ended, so nothing follows it.
+    written = (tmp_path / oast.LOG_NAME).read_bytes()
+    assert [r["index"] for r in parse.parse("callback_v1", written.split(b"\n", 1)[0] + b"\n")] == [0]
+    assert not written.endswith(b"\n")
+
+
+def test_the_listener_caps_its_handler_threads_and_closes_a_connection_past_the_cap(tmp_path):
+    # One thread per connection with no cap let a caller hold the container's whole process limit (pids_limit 64),
+    # so the health check could not start. Handlers are capped well under it; a connection past the cap is closed
+    # unread and writes no line.
+    import socket
+
+    oast = listener()
+    assert oast.MAX_HANDLERS == 32
+    server, log, port = served(oast, tmp_path)
+    try:
+        for _ in range(oast.MAX_HANDLERS):
+            assert server._handlers.acquire(blocking=False)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            # Closed unread: the client sees an end of stream, or a reset when the server closes with the request still
+            # unread in its buffer (L-E). Either is closed; a reply or a line in the log is not.
+            try:
+                got = conn.recv(1024)
+            except ConnectionResetError:
+                got = b""
+            assert got == b""
+        assert log.getvalue() == ""
+    finally:
+        for _ in range(oast.MAX_HANDLERS):
+            server._handlers.release()
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_request_that_trickles_past_its_total_deadline_is_closed(tmp_path, monkeypatch):
+    # The five second limit is on each read, so a caller sending one byte every few seconds held a thread for good.
+    # Each request now has a total deadline too, past which its connection is shut, and it writes no line.
+    import socket
+    import time
+
+    oast = listener()
+    assert oast.REQUEST_SECONDS == 10
+    monkeypatch.setattr(oast, "REQUEST_SECONDS", 1.0)
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            started = time.monotonic()
+            closed = False
+            for byte in b"GET /slow HTTP/1.1\r\n":
+                try:
+                    conn.sendall(bytes([byte]))
+                except OSError:
+                    closed = True
+                    break
+                time.sleep(0.2)
+                if time.monotonic() - started > 3:
+                    break
+            if not closed:
+                conn.settimeout(3)
+                closed = conn.recv(1024) == b""
+        assert closed and time.monotonic() - started < 4.5
+        assert log.getvalue() == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_raw_store_has_a_total_cap_past_which_lines_are_still_written_and_raw_bytes_are_not_kept(tmp_path, monkeypatch):
+    # The raw store kept up to 64 KiB of each distinct request with no total. Past RAW_TOTAL_MAX the listener still
+    # writes every line, with its hash, and keeps no more raw bytes: the line is the record, and the raw bytes were
+    # never copied out (Knight seals the lines, not the store).
+    import io
+    import threading
+
+    oast = listener()
+    assert oast.RAW_TOTAL_MAX == 16 * 1024 * 1024
+    monkeypatch.setattr(oast, "RAW_TOTAL_MAX", 60)
+    server = oast._Server.__new__(oast._Server)
+    server._lock, server._index, server._log = threading.Lock(), 0, io.StringIO()
+    server._raw_dir = str(tmp_path / "raw")
+    (tmp_path / "raw").mkdir()
+    raws = [f"GET /n/{n} HTTP/1.1\r\n\r\n".encode() for n in range(3)]
+    for raw in raws:
+        server.write(oast.record(0, "GET", raw.split()[1], raw), raw)
+    kept = sorted(p.name for p in (tmp_path / "raw").iterdir())
+    assert kept == sorted(hashlib.sha256(r).hexdigest() for r in raws[:2])
+    assert [r["index"] for r in parse.parse("callback_v1", server._log.getvalue().encode())] == [0, 1, 2]

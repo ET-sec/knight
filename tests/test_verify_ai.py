@@ -210,7 +210,9 @@ def test_the_web_lane_still_uses_three_sends():
 
 def test_the_ai_rows_keep_the_web_tables_hash_and_check_the_profiles_probes():
     # The web table's hash covers its own part alone, so the ai rows moved no verdict's table hash.
-    assert web.table().sha256 == "8cf88b10283ccdc4d2819806e25a38adc586bbcde88c295b6ff53acccfe71550"
+    # It moved when the callback section came in, and for nothing else.
+    # Recorded again when the table got the callback section beside the only_with_status_evidence row 40018.
+    assert web.table().sha256 == "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
     assert set(web.table().doc["verification"]) == {"version", "web"}
     doc = ai.load(ROOT)
     assert ai.table_problems(doc) == []

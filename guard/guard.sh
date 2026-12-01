@@ -1,5 +1,5 @@
 #!/bin/sh
-# guard.sh ADDRESS [PORT [--owner UID]] [--until EPOCH]: allow loopback and
+# guard.sh ADDRESS [PORT [--owner UID]] [--callback ADDR --callback-port PORT] [--until EPOCH]: allow loopback and
 # traffic to and from ADDRESS, or only TCP to and from PORT on ADDRESS when
 # PORT is given; drop the rest. With --owner, only the sockets of user UID may
 # open a connection to ADDRESS: a brokered call's guard, where the tool and the
@@ -8,9 +8,13 @@
 # hands down; a prefix, a list, a range, a name, a zone id, a multicast
 # address, an IPv6 address that carries another host's IPv4 address, a 6to4
 # relay anycast address, 0.0.0.0, :: and 255.255.255.255 are refused before
-# any rule. A call that ever needs a second address (an out-of-band
-# listener, a recording proxy) gets its own named argument, checked by the
-# same rule, never a list in ADDRESS.
+# any rule. With --callback the guard opens one second address, Knight's
+# out-of-band application security testing (OAST) listener, on TCP
+# --callback-port alone: a call that names OAST reaches its target and that
+# listener and nothing else. ADDR is checked by the same address rule as
+# ADDRESS, in the same family as ADDRESS, and its leg is as narrow as the
+# target's; it is its own named argument, never a list in ADDRESS. A resolve
+# guard takes no callback.
 # guard.sh resolve 127.0.0.11 [--until EPOCH]: a name lookup's guard on the
 # internal lab network; allow loopback, where Docker's resolver listens, and
 # nothing else.
@@ -59,8 +63,11 @@
 # a first SYN sent again is still NEW and passes it uncounted. A family's
 # connection count is the pair's counter plus the reopen rule's. It can read
 # high only for a SYN sent again after its SYN/ACK reached conntrack, never
-# low. The pair uses bit 0x1 of the connection mark, and no other rule in the
-# guard's namespace reads or sets a mark. All three rules fall through, so no
+# low. The target leg's pair uses bit 0x1 of the connection mark. When the
+# guard opens a callback, that leg sets its own pair and reopen rule by the same
+# match on bit 0x2, right before the callback accept, so the two legs are
+# counted apart; no other rule in the guard's namespace reads or sets a mark.
+# All three rules of each pair fall through, so no
 # verdict changes, and a packet the accept would not let out is never counted.
 # No other rule counts the TCP SYN flag, and none counts conntrack's NEW
 # state: both read 2 for one connection whose first packet was sent again. A
@@ -68,23 +75,25 @@
 # protocol, and each TCP connection opened again; a UDP or other flow that
 # reuses a 5-tuple while its entry is alive is that same entry, counted once.
 # A resolve guard opens no address and sets none of these rules.
-# Before the ready file the guard checks its three counting rules with -C. A
-# rule refused when set, or missing at the check, prints the line
+# Before the ready file the guard checks each leg's three counting rules with
+# -C. A rule refused when set, or missing at the check, prints the line
 # `guard_uncounted: <family> refused` or `guard_uncounted: <family> missing`
 # (family ipv4 or ipv6) to stderr and exits 4, so the guard never reports
 # ready and no call runs uncounted.
 # guard.sh counts: read only; it lists each family's OUTPUT chain with exact
 # counters and sets, checks and zeroes nothing. It prints one line,
-# `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n>`: each family's connection
-# count, the packet counters of its pair's first rule and of its reopen rule
-# added, 0 for the family the guard opens no address in, and the packets each
-# family's OUTPUT DROP policy took. Each is a whole number. A resolve guard
+# `counts v4=<n> v6=<n> dropped4=<n> dropped6=<n> cb4=<n> cb6=<n>`: each
+# family's target connection count, the packet counters of its pair's first rule
+# and of its reopen rule added, 0 for the family the guard opens no address in;
+# the packets each family's OUTPUT DROP policy took; and each family's callback
+# connection count the same way, 0 where the guard opens no callback. Each is a
+# whole number. A resolve guard
 # holds no pair by design, so when each family's OUTPUT chain holds only drops
-# to every address and one loopback accept, its rule set, both counts read 0.
-# When it cannot read one, or any other guard holds no pair, or the guard
-# holds a pair in each family, more than one in a family, or a pair without
-# exactly one reopen rule beside it, it prints nothing on stdout, one line
-# starting `guard_counts_unread:` on stderr, and exits 1.
+# to every address and one loopback accept, its rule set, every count reads 0.
+# When it cannot read one, or any other guard holds no target pair, or the guard
+# holds a target pair in each family, more than one target or callback pair in a
+# family, or a pair without exactly one reopen rule beside it, it prints nothing
+# on stdout, one line starting `guard_counts_unread:` on stderr, and exits 1.
 set -eu
 READY="${KNIGHT_GUARD_READY:-/run/knight-ready}"
 if [ "${1:-}" = "ready" ]; then
@@ -108,7 +117,7 @@ if [ "${1:-}" = "counts" ]; then
   for family in ipv4 ipv6; do
     if [ "$family" = ipv4 ]; then t=iptables; else t=ip6tables; fi
     listing=$($t -L OUTPUT -n -v -x) || unread "$family listing failed"
-    policy="" conns=0 seen=0 again=0 reopened=0 loops=0 others=0
+    policy="" conns=0 seen=0 again=0 reopened=0 cconns=0 cseen=0 cagain=0 creopened=0 loops=0 others=0 leg=""
     IFS='
 '
     for line in $listing; do
@@ -123,18 +132,33 @@ if [ "${1:-}" = "counts" ]; then
           fi
           policy="$5"
           ;;
+        # The target leg's counting rule marks the connection on bit 0x1; the callback leg's on bit 0x2.
         *" connmark match 0x0/0x1")
           seen=$((seen + 1))
           if [ "$seen" -gt 1 ]; then unread "$family counted twice"; fi
           if ! counter "$1"; then unread "$family counter unread"; fi
-          conns="$1"
+          conns="$1" leg=target
           ;;
-        # The reopen rule: --syn lists as flags:0x17/0x02, its state last.
+        *" connmark match 0x0/0x2")
+          cseen=$((cseen + 1))
+          if [ "$cseen" -gt 1 ]; then unread "$family callback counted twice"; fi
+          if ! counter "$1"; then unread "$family callback counter unread"; fi
+          cconns="$1" leg=callback
+          ;;
+        # The reopen rule: --syn lists as flags:0x17/0x02, its state last. It carries no mark, so the walk reads the
+        # leg off the counting rule the pair put just before it, the one the reopen stands with.
         *" flags:0x17/0x02 "*"ctstate ESTABLISHED")
-          again=$((again + 1))
-          if [ "$again" -gt 1 ]; then unread "$family reopen counted twice"; fi
-          if ! counter "$1"; then unread "$family reopen counter unread"; fi
-          reopened="$1"
+          if [ "$leg" = callback ]; then
+            cagain=$((cagain + 1))
+            if [ "$cagain" -gt 1 ]; then unread "$family callback reopen counted twice"; fi
+            if ! counter "$1"; then unread "$family callback reopen counter unread"; fi
+            creopened="$1"
+          else
+            again=$((again + 1))
+            if [ "$again" -gt 1 ]; then unread "$family reopen counted twice"; fi
+            if ! counter "$1"; then unread "$family reopen counter unread"; fi
+            reopened="$1"
+          fi
           ;;
         "pkts bytes target "*) ;;
         *)
@@ -151,19 +175,21 @@ if [ "${1:-}" = "counts" ]; then
     IFS="$ifs"
     if [ -z "$policy" ]; then unread "$family policy unread"; fi
     if [ "$seen" != "$again" ]; then unread "$family counting rules unpaired"; fi
+    if [ "$cseen" != "$cagain" ]; then unread "$family callback counting rules unpaired"; fi
     conns=$((conns + reopened))
+    cconns=$((cconns + creopened))
     rules=$((rules + seen))
     if [ "$seen:$loops:$others" = 0:1:0 ]; then bare=$((bare + 1)); fi
-    if [ "$family" = ipv4 ]; then v4="$conns" dropped4="$policy"; else v6="$conns" dropped6="$policy"; fi
+    if [ "$family" = ipv4 ]; then v4="$conns" cb4="$cconns" dropped4="$policy"; else v6="$conns" cb6="$cconns" dropped6="$policy"; fi
   done
   if [ "$rules" = 0 ] && [ "$bare" = 2 ]; then
-    # A resolve guard's rule set in both families: it opens no address, so it let no connection out.
-    echo "counts v4=0 v6=0 dropped4=$dropped4 dropped6=$dropped6"
+    # A resolve guard's rule set in both families: it opens no address, so it let no connection out and holds no callback.
+    echo "counts v4=0 v6=0 dropped4=$dropped4 dropped6=$dropped6 cb4=0 cb6=0"
     exit 0
   fi
   if [ "$rules" = 0 ]; then unread "no counting rule"; fi
   if [ "$rules" != 1 ]; then unread "counting rules in both families"; fi
-  echo "counts v4=$v4 v6=$v6 dropped4=$dropped4 dropped6=$dropped6"
+  echo "counts v4=$v4 v6=$v6 dropped4=$dropped4 dropped6=$dropped6 cb4=$cb4 cb6=$cb6"
   exit 0
 fi
 drop_all() {
@@ -183,7 +209,7 @@ fi
 addr="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
 port=""
-if [ "$#" -gt 0 ] && [ "$1" != "--until" ] && [ "$1" != "--owner" ]; then
+if [ "$#" -gt 0 ] && [ "$1" != "--until" ] && [ "$1" != "--owner" ] && [ "$1" != "--callback" ]; then
   port="$1"
   shift
 fi
@@ -203,6 +229,21 @@ if [ "$#" -gt 0 ] && [ "$1" = "--owner" ]; then
   fi
   shift 2
 fi
+callback=""
+callback_port=""
+if [ "$#" -gt 0 ] && [ "$1" = "--callback" ]; then
+  # Knight's callback listener, the one second address a guard opens: the
+  # out-of-band listener leg. Its own argument, checked by the address rule, with
+  # its own port, never a list in ADDRESS.
+  if [ "$#" -lt 2 ]; then echo "--callback takes the one address of Knight's listener" >&2; exit 2; fi
+  callback="$2"
+  shift 2
+  if [ "$#" -gt 0 ] && [ "$1" = "--callback-port" ]; then
+    if [ "$#" -lt 2 ]; then echo "--callback-port takes the one port of Knight's listener" >&2; exit 2; fi
+    callback_port="$2"
+    shift 2
+  fi
+fi
 until=""
 if [ "$#" -gt 0 ]; then
   # Only --until and one whole number may follow, checked before any rule, so
@@ -221,6 +262,7 @@ if [ "$mode" = resolve ]; then
   # resolver exits before it is ready and its lookup never starts.
   if [ -n "$port" ]; then echo "a resolve guard takes no port" >&2; exit 2; fi
   if [ -n "$owner" ]; then echo "a resolve guard takes no owner" >&2; exit 2; fi
+  if [ -n "$callback" ]; then echo "a resolve guard opens Docker's resolver alone and takes no callback" >&2; exit 2; fi
   if [ "$addr" != 127.0.0.11 ]; then echo "a resolve guard opens only Docker's resolver 127.0.0.11, not $addr" >&2; exit 2; fi
 elif [ -z "$addr" ]; then
   echo "a guard needs the one address it opens" >&2; exit 2
@@ -228,16 +270,27 @@ fi
 if [ -n "$owner" ] && [ -z "$port" ]; then
   echo "a guard lets one user alone out only to one port; --owner needs the port" >&2; exit 2
 fi
+if [ -n "$callback" ] && [ -z "$callback_port" ]; then
+  echo "a callback opens one port on Knight's listener; --callback needs --callback-port" >&2; exit 2
+fi
+if [ -z "$callback" ] && [ -n "$callback_port" ]; then
+  echo "a callback port is opened only with the callback address it opens; --callback-port needs --callback" >&2; exit 2
+fi
 # The port is plain decimal digits as guard.start writes them (str of an int): iptables reads a leading zero as
 # octal, so 010 would open port 8, and a long digit run would overflow the shell's test before the range is judged.
-case "$port" in
-  "") ;;
-  *[!0-9]*) echo "port must be a number" >&2; exit 2 ;;
-  0) echo "port out of range" >&2; exit 2 ;;
-  0?*) echo "a port is written without a leading zero, since iptables reads a leading zero as octal" >&2; exit 2 ;;
-  ??????*) echo "port out of range" >&2; exit 2 ;;
-  *) if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then echo "port out of range" >&2; exit 2; fi ;;
-esac
+# The target port and the callback port, Knight's listener's, are judged by the one rule.
+port_in_range() {
+  case "$1" in
+    "") ;;
+    *[!0-9]*) echo "port must be a number" >&2; exit 2 ;;
+    0) echo "port out of range" >&2; exit 2 ;;
+    0?*) echo "a port is written without a leading zero, since iptables reads a leading zero as octal" >&2; exit 2 ;;
+    ??????*) echo "port out of range" >&2; exit 2 ;;
+    *) if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then echo "port out of range" >&2; exit 2; fi ;;
+  esac
+}
+port_in_range "$port"
+port_in_range "$callback_port"
 # The address is exactly one address literal, parsed here and never left to
 # iptables, which would open a prefix, a list, or a name it resolves itself
 # (fail-open audit S8). guard.start hands down only ipaddress's canonical
@@ -250,50 +303,6 @@ esac
 set -f
 refuse() { printf '%s\n' "$1" >&2; exit 2; }
 literal="a guard opens one address literal, a dotted quad of four decimal parts from 0 to 255 with no leading zero or lowercase IPv6 as Python prints it, and its address is neither"
-family=""
-# An IPv4 address written inside an IPv6 one is refused before any rule, so
-# ip6tables never opens a spelling the gate judged as the other family's.
-case "$addr" in
-  *%*) refuse "a guard opens no zone id: a zone names an interface of the host, which means nothing in the guard's own namespace" ;;
-  *:*.*) refuse "a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside $addr" ;;
-  *[!0-9.]*) ;;
-  *) family=4 ;;
-esac
-case "$addr" in
-  *[!0-9a-f:]*) ;;
-  *:*) family=6 ;;
-esac
-if [ -z "$family" ]; then refuse "$literal"; fi
-# Each IPv4 part is checked as text, one to three digits with no leading
-# zero, before it is read as a number: shell arithmetic reads 010 as octal.
-if [ "$family" = 4 ]; then
-  rest="$addr."
-  n=0
-  while [ -n "$rest" ]; do
-    part="${rest%%.*}"
-    rest="${rest#*.}"
-    n=$((n + 1))
-    case "$part" in
-      [0-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
-      *) refuse "$literal" ;;
-    esac
-    if [ "$n" -gt 4 ] || [ "$part" -gt 255 ]; then refuse "$literal"; fi
-  done
-  if [ "$n" -ne 4 ]; then refuse "$literal"; fi
-  case "$addr" in
-    0.0.0.0) refuse "a guard opens one address, and 0.0.0.0 is the unspecified address, which stands for every address" ;;
-    255.255.255.255) refuse "a guard opens one host, and 255.255.255.255 is the limited broadcast address, which reaches every host on the link" ;;
-  esac
-  part="${addr%%.*}"
-  if [ "$part" -ge 224 ] && [ "$part" -le 239 ]; then
-    refuse "a guard opens one host, and $addr is a multicast address, which reaches many"
-  fi
-  # The IPv4 side of 6to4, 192.88.99.0/24, as the gate's never-connect list has
-  # it: each part is canonical by now, so the text names the /24 exactly.
-  case "$addr" in
-    192.88.99.*) refuse "a guard opens no 6to4 relay anycast address (192.88.99.0/24), as $addr is: its traffic goes through a relay to an IPv6 host the rule does not name" ;;
-  esac
-fi
 # Python prints each IPv6 group in one to four lowercase hexadecimal digits
 # with no leading zero, and writes :: for the longest run of two or more zero
 # groups, the first of two as long; any other spelling is refused. groups
@@ -311,47 +320,109 @@ groups() {
     esac
   done
 }
-if [ "$family" = 6 ]; then
-  case "$addr" in
-    ::) refuse "a guard opens one address, and :: is the unspecified address, which stands for every address" ;;
-    *:::* | *::*::* | :[!:]* | *[!:]: | :) refuse "$literal" ;;
-    *::*) gap=yes head="${addr%%::*}" tail="${addr#*::}" ;;
-    *) gap=no head="$addr" tail="" ;;
+# check_literal LITERAL FAMILYVAR: prove LITERAL is exactly one canonical address
+# and set FAMILYVAR to 4 or 6, or refuse before any rule. The target address and
+# the callback address, Knight's listener's, are held to this one rule alike.
+check_literal() {
+  a="$1"
+  fam=""
+  # An IPv4 address written inside an IPv6 one is refused before any rule, so
+  # ip6tables never opens a spelling the gate judged as the other family's.
+  case "$a" in
+    *%*) refuse "a guard opens no zone id: a zone names an interface of the host, which means nothing in the guard's own namespace" ;;
+    *:*.*) refuse "a guard opens an IPv6 address only in hexadecimal groups, not the IPv4 spelling inside $a" ;;
+    *[!0-9.]*) ;;
+    *) fam=4 ;;
   esac
-  pattern=""
-  groups "$head"
-  before="$pattern"
-  pattern=""
-  groups "$tail"
-  after="$pattern"
-  if [ "$gap" = no ]; then
-    if [ "${#before}" -ne 8 ]; then refuse "$literal"; fi
-    case "$before" in *zz*) refuse "$literal" ;; esac
-  else
-    run=$((8 - ${#before} - ${#after}))
-    if [ "$run" -lt 2 ]; then refuse "$literal"; fi
-    zeros=""
-    while [ "${#zeros}" -lt "$run" ]; do zeros="${zeros}z"; done
-    # The :: takes its whole run, no earlier run is as long, no later one longer.
-    case "$before:$after" in *z:* | *:z* | *"$zeros"*:* | *:*"${zeros}z"*) refuse "$literal" ;; esac
+  case "$a" in
+    *[!0-9a-f:]*) ;;
+    *:*) fam=6 ;;
+  esac
+  if [ -z "$fam" ]; then refuse "$literal"; fi
+  # Each IPv4 part is checked as text, one to three digits with no leading
+  # zero, before it is read as a number: shell arithmetic reads 010 as octal.
+  if [ "$fam" = 4 ]; then
+    rest="$a."
+    n=0
+    while [ -n "$rest" ]; do
+      part="${rest%%.*}"
+      rest="${rest#*.}"
+      n=$((n + 1))
+      case "$part" in
+        [0-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+        *) refuse "$literal" ;;
+      esac
+      if [ "$n" -gt 4 ] || [ "$part" -gt 255 ]; then refuse "$literal"; fi
+    done
+    if [ "$n" -ne 4 ]; then refuse "$literal"; fi
+    case "$a" in
+      0.0.0.0) refuse "a guard opens one address, and 0.0.0.0 is the unspecified address, which stands for every address" ;;
+      255.255.255.255) refuse "a guard opens one host, and 255.255.255.255 is the limited broadcast address, which reaches every host on the link" ;;
+    esac
+    part="${a%%.*}"
+    if [ "$part" -ge 224 ] && [ "$part" -le 239 ]; then
+      refuse "a guard opens one host, and $a is a multicast address, which reaches many"
+    fi
+    # The IPv4 side of 6to4, 192.88.99.0/24, as the gate's never-connect list has
+    # it: each part is canonical by now, so the text names the /24 exactly.
+    case "$a" in
+      192.88.99.*) refuse "a guard opens no 6to4 relay anycast address (192.88.99.0/24), as $a is: its traffic goes through a relay to an IPv6 host the rule does not name" ;;
+    esac
   fi
-  case "$addr" in
-    ::ffff:*:*:*) ;;
-    ::ffff:*:*) refuse "a guard opens no IPv4 address carried inside an IPv6 one, as $addr is" ;;
-  esac
-  # A translator on the path takes an address in these prefixes on to the IPv4
-  # host it carries, so each is refused, as the gate's translated rule does:
-  # NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16, Teredo 2001::/32 and
-  # IPv4-compatible ::/96. The text is canonical by now, so a /96 holds :: and
-  # at most two groups after it, Teredo's zero second group is 0 or the start
-  # of the ::, and ::1, loopback, is left out of ::/96 as the gate leaves it.
-  case "$addr" in
-    64:ff9b::*:*:* | ::*:*:* | ::1) ;;
-    64:ff9b::* | 64:ff9b:1:* | 2002:* | 2001::* | 2001:0:* | ::*) refuse "a guard opens no IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), as $addr does" ;;
-  esac
-  case "$addr" in
-    ff[0-9a-f][0-9a-f]:*) refuse "a guard opens one host, and $addr is a multicast address, which reaches many" ;;
-  esac
+  if [ "$fam" = 6 ]; then
+    case "$a" in
+      ::) refuse "a guard opens one address, and :: is the unspecified address, which stands for every address" ;;
+      *:::* | *::*::* | :[!:]* | *[!:]: | :) refuse "$literal" ;;
+      *::*) gap=yes head="${a%%::*}" tail="${a#*::}" ;;
+      *) gap=no head="$a" tail="" ;;
+    esac
+    pattern=""
+    groups "$head"
+    before="$pattern"
+    pattern=""
+    groups "$tail"
+    after="$pattern"
+    if [ "$gap" = no ]; then
+      if [ "${#before}" -ne 8 ]; then refuse "$literal"; fi
+      case "$before" in *zz*) refuse "$literal" ;; esac
+    else
+      run=$((8 - ${#before} - ${#after}))
+      if [ "$run" -lt 2 ]; then refuse "$literal"; fi
+      zeros=""
+      while [ "${#zeros}" -lt "$run" ]; do zeros="${zeros}z"; done
+      # The :: takes its whole run, no earlier run is as long, no later one longer.
+      case "$before:$after" in *z:* | *:z* | *"$zeros"*:* | *:*"${zeros}z"*) refuse "$literal" ;; esac
+    fi
+    case "$a" in
+      ::ffff:*:*:*) ;;
+      ::ffff:*:*) refuse "a guard opens no IPv4 address carried inside an IPv6 one, as $a is" ;;
+    esac
+    # A translator on the path takes an address in these prefixes on to the IPv4
+    # host it carries, so each is refused, as the gate's translated rule does:
+    # NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16, Teredo 2001::/32 and
+    # IPv4-compatible ::/96. The text is canonical by now, so a /96 holds :: and
+    # at most two groups after it, Teredo's zero second group is 0 or the start
+    # of the ::, and ::1, loopback, is left out of ::/96 as the gate leaves it.
+    case "$a" in
+      64:ff9b::*:*:* | ::*:*:* | ::1) ;;
+      64:ff9b::* | 64:ff9b:1:* | 2002:* | 2001::* | 2001:0:* | ::*) refuse "a guard opens no IPv6 address that carries another host's IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), as $a does" ;;
+    esac
+    case "$a" in
+      ff[0-9a-f][0-9a-f]:*) refuse "a guard opens one host, and $a is a multicast address, which reaches many" ;;
+    esac
+  fi
+  eval "$2=\$fam"
+}
+family=""
+callback_family=""
+check_literal "$addr" family
+if [ -n "$callback" ]; then
+  check_literal "$callback" callback_family
+  # The callback is in the family of the target, so $t and the ICMP error names
+  # the target leg sets serve the callback leg too, and one route check suffices.
+  if [ "$callback_family" != "$family" ]; then
+    refuse "a guard opens its callback address in the family of its target, and $callback is not $addr's family"
+  fi
 fi
 set +f
 for t in iptables ip6tables; do
@@ -365,29 +436,33 @@ done
 # guard does not open.
 ip6tables -A OUTPUT -m rt -j DROP
 iptables -A OUTPUT -m u32 --u32 "0>>24&0x0F=6:15" -j DROP
-if [ "$mode" = address ]; then
-  case "$addr" in
-    *:*)
-      # The route must leave from an address outside fe80::/10: right after
-      # the container joins, its link-local address may still be tentative,
-      # while Docker's unique local address carries no wait. Nothing waits.
-      if ! route=$(ip -6 route get "$addr"); then
-        echo "no IPv6 route to $addr on this network" >&2; exit 3
-      fi
-      src=""
-      prev=""
-      set -f
-      for word in $route; do
-        if [ "$prev" = src ]; then src="$word"; break; fi
-        prev="$word"
-      done
-      set +f
-      case "$src" in
-        "") echo "no IPv6 route to $addr on this network: it names no source address" >&2; exit 3 ;;
-        [fF][eE][89aAbB][0-9a-fA-F]:*) echo "no IPv6 route to $addr on this network: its source $src is link-local" >&2; exit 3 ;;
-      esac
-      ;;
+# route6 ADDR: ADDR, an IPv6 address the guard opens, must have a route that
+# leaves from a source outside fe80::/10, or the guard exits 3 before the ready
+# file. Right after the container joins, its link-local address may still be
+# tentative, while Docker's unique local address carries no wait. Nothing waits.
+# The target and the callback, when each is IPv6, are checked the one way.
+route6() {
+  if ! route=$(ip -6 route get "$1"); then
+    echo "no IPv6 route to $1 on this network" >&2; exit 3
+  fi
+  src=""
+  prev=""
+  set -f
+  for word in $route; do
+    if [ "$prev" = src ]; then src="$word"; break; fi
+    prev="$word"
+  done
+  set +f
+  case "$src" in
+    "") echo "no IPv6 route to $1 on this network: it names no source address" >&2; exit 3 ;;
+    [fF][eE][89aAbB][0-9a-fA-F]:*) echo "no IPv6 route to $1 on this network: its source $src is link-local" >&2; exit 3 ;;
   esac
+}
+if [ "$mode" = address ]; then
+  case "$addr" in *:*) route6 "$addr" ;; esac
+  if [ -n "$callback" ]; then
+    case "$callback" in *:*) route6 "$callback" ;; esac
+  fi
 fi
 # Docker answers DNS on 127.0.0.11 inside this namespace and, on a network
 # with outside access, forwards it out from its own namespace, which would
@@ -404,17 +479,19 @@ for t in iptables ip6tables; do
   $t -A OUTPUT -o lo -j ACCEPT
   $t -A INPUT -i lo -j ACCEPT
 done
-# count -A|-C MATCH...: set, or check, the connmark-once pair and the reopen
-# rule for MATCH in family $t, the words of the accept they stand before; or
-# say which family would run uncounted and exit 4, before the ready file. The
-# reopen rule is TCP's alone, so a MATCH with no protocol gains -p tcp.
+# count BIT -A|-C MATCH...: set, or check, the connmark-once pair and the reopen
+# rule for MATCH in family $t, the words of the accept they stand before, on
+# connmark bit BIT (0x1 for the target leg, 0x2 for the callback leg, so the two
+# legs are counted apart); or say which family would run uncounted and exit 4,
+# before the ready file. The reopen rule is TCP's alone, so a MATCH with no
+# protocol gains -p tcp.
 count() {
-  action="$1"; shift
+  bit="$1" action="$2"; shift 2
   if [ "$action" = -A ]; then why=refused; else why=missing; fi
   case " $* " in *" -p tcp "*) tcp="" ;; *) tcp="-p tcp" ;; esac
   # $tcp unquoted: no word when empty, two when set.
-  if ! $t "$action" OUTPUT "$@" -m connmark --mark 0x0/0x1 ||
-    ! $t "$action" OUTPUT "$@" -m connmark --mark 0x0/0x1 -j CONNMARK --set-xmark 0x1/0x1 ||
+  if ! $t "$action" OUTPUT "$@" -m connmark --mark "0x0/$bit" ||
+    ! $t "$action" OUTPUT "$@" -m connmark --mark "0x0/$bit" -j CONNMARK --set-xmark "$bit/$bit" ||
     ! $t "$action" OUTPUT "$@" $tcp --syn -m conntrack --ctstate ESTABLISHED; then
     echo "guard_uncounted: $family $why" >&2; exit 4
   fi
@@ -447,17 +524,17 @@ if [ "$mode" = address ]; then
     # The positional words hold each accept's match from here on, for its
     # counting rules now and for the check before the ready file.
     set -- -d "$addr" -p tcp --dport "$port" -m owner --uid-owner "$owner"
-    count -A "$@"
+    count 0x1 -A "$@"
     $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -m owner --uid-owner "$owner" -j ACCEPT
     $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   elif [ -n "$port" ]; then
     set -- -d "$addr" -p tcp --dport "$port"
-    count -A "$@"
+    count 0x1 -A "$@"
     $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
     $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   else
     set -- -d "$addr"
-    count -A "$@"
+    count 0x1 -A "$@"
     $t -A OUTPUT -d "$addr" -j ACCEPT
     $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED -j ACCEPT
   fi
@@ -468,10 +545,30 @@ if [ "$mode" = address ]; then
   # cannot pass the packet, so it names no source, and RELATED keeps it to an
   # error about a flow the guard tracks. Every other error stays on -s.
   $t -A INPUT -p "$proto" "$flag" "$mtu" -m conntrack --ctstate RELATED -j ACCEPT
-fi
-if [ "$mode" = address ]; then
-  # Every counting rule is in place, or the guard never says ready.
-  count -C "$@"
+  # Every target counting rule is in place, or the guard never says ready. The
+  # target's match is still in the positional words, so -C checks the same rule.
+  count 0x1 -C "$@"
+  if [ -n "$callback" ]; then
+    # Knight's callback listener: a second guard address, opened as narrowly as
+    # the target, one TCP port outbound, with the broker's owner match too when
+    # the call is brokered, and its answers in ESTABLISHED alone. Its
+    # connmark-once pair uses bit 0x2, so a counts read tells the callback leg
+    # from the target leg on 0x1. It is in the family of the target, checked
+    # above, so $t, $proto, $flag, $mtu and $errors already name that family.
+    if [ -n "$owner" ]; then
+      set -- -d "$callback" -p tcp --dport "$callback_port" -m owner --uid-owner "$owner"
+    else
+      set -- -d "$callback" -p tcp --dport "$callback_port"
+    fi
+    count 0x2 -A "$@"
+    $t -A OUTPUT "$@" -j ACCEPT
+    $t -A INPUT -s "$callback" -p tcp --sport "$callback_port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
+    for kind in $errors; do
+      $t -A INPUT -s "$callback" -p "$proto" "$flag" "$kind" -m conntrack --ctstate RELATED -j ACCEPT
+    done
+    # The path MTU rule above names no source, so it serves the callback leg too.
+    count 0x2 -C "$@"
+  fi
 fi
 # After the last rule in every mode, so the probe says ready only once the firewall is whole.
 : > "$READY"

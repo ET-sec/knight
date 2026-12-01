@@ -30,10 +30,11 @@ from opabin import needs_opa
 import sealed
 import test_egress_proxy as egress_proxy
 from test_egress_proxy import serve, start  # noqa: F401 - fixtures
-from knight import findings, profile, records
+from knight import approval, findings, parse, profile, records
 from knight.verify import web
 from knight import run as loop  # run() below starts the tool as a process
-from test_run import FakeDocker, docker, home, only_docker, verified, zap_findings  # noqa: F401 - fixtures
+import test_run as run_lab
+from test_run import FakeDocker, docker, home, net_scope, only_docker, verified, zap_findings  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "replay" / "replay.py"
@@ -68,6 +69,9 @@ class Target:
                 while (line := self.rfile.readline(65537)) not in (b"", b"\r\n", b"\n"):
                     raw += line
                 raw += line
+                # A request with a body: the bytes its Content-Length names are part of what went on the wire.
+                length = next((int(x.split(b":", 1)[1]) for x in raw.split(b"\r\n") if x.lower().startswith(b"content-length:")), 0)
+                raw += self.rfile.read(length) if length else b""
                 outer.requests.append(raw)
                 path = raw.split(b" ")[1].decode() if raw.count(b" ") >= 2 else ""
                 try:
@@ -113,6 +117,9 @@ def args(port: int, path: str = "/", method: str = "GET", host: str | None = Non
          ordinal: int | str | None = None) -> list[str]:
     argv = ["--address", "127.0.0.1", "--host-header", host or f"juice-shop.lab.test:{port}", "--target", target, "--scheme", "http",
             "--port", str(port), "--method", method, "--path", path, "--sends", str(sends), "--gap", "0"]
+    # The send profile alone passes --state, and with it only a state-changing method (replay.py STATE_FLAG).
+    if method in ("POST", "PUT", "PATCH", "DELETE"):
+        argv.append("--state")
     return argv if ordinal is None else [*argv, "--ordinal", str(ordinal)]
 
 
@@ -166,7 +173,7 @@ def test_a_path_that_could_name_another_host_is_refused(target, path):
 
 
 @pytest.mark.parametrize("change", [
-    {"--method": "POST"}, {"--method": "get"}, {"--scheme": "ftp"}, {"--address": "juice-shop.lab.test"},
+    {"--method": "OPTIONS"}, {"--method": "get"}, {"--scheme": "ftp"}, {"--address": "juice-shop.lab.test"},
     {"--host-header": "Juice-Shop"}, {"--host-header": "evil.test/x"}, {"--host-header": "a.test:1:2"},
     {"--host-header": "a.test:81"}, {"--sends": "4"}, {"--sends": "0"}, {"--gap": "-1"}, {"--port": "0"},
 ])
@@ -690,3 +697,744 @@ def test_a_control_send_is_held_to_the_control_request_hash():
     assert loop.replayed_otherwise(sends, "aa", "aa") == [2]
     assert loop.replayed_otherwise(sends, "aa") == [2]
     assert loop.replayed_otherwise([{"send": 1, "request_sha256": "cc"}, sends[1]], "aa", "cc") == [1]
+
+
+# The tool resends a state-changing request (web.STATE_METHODS) once, with the body it is handed in
+# its arguments, checked against the hash pinned beside it. The harness builds the same bytes (findings.request_bytes)
+# and binds their hash before the run. Each test below failed before the tool took the four methods and the body flags,
+# but the one whose comment says otherwise.
+TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
+BODIES = {
+    "none": None,
+    "empty": b"",
+    "json": b'{"quantity": 1}',
+    "at the cap": bytes(range(256)) * 32,
+    "not text": "café ☃".encode() + b"\x00\xff\r\n\r\nGET / HTTP/1.1\r\n",
+}
+
+
+def body_args(port: int, method: str, body: bytes | None, kind: str = "application/json", path: str = "/a?b=1", **kw) -> list[str]:
+    argv = args(port, path, method, sends=1, **kw)
+    if body is None:
+        return argv
+    return [*argv, "--body-b64", "b64:" + base64.b64encode(body).decode("ascii"), "--body-sha256", hashlib.sha256(body).hexdigest(), "--content-type", kind]
+
+
+def refused_unsent(proc: subprocess.CompletedProcess, t: Target) -> str:
+    """The tool's one line of refusal, once the run is seen to have exited 2 with nothing printed and no connection
+    made. The usage text before that line names every flag, so a test reads the flag a refusal names from this line."""
+    assert proc.returncode == 2 and proc.stdout == b"" and b"usage: replay.py" in proc.stderr, proc.stderr
+    assert t.connections == 0
+    return proc.stderr.decode().splitlines()[-1]
+
+
+def test_the_tools_body_bounds_are_the_harnesss():
+    r = replay_module()
+    assert r.STATE_METHODS == web.STATE_METHODS == ("POST", "PUT", "PATCH", "DELETE")
+    assert r.BODY_METHODS == findings.REPLAY_BODY_METHODS == ("POST", "PUT", "PATCH")
+    assert r.CONTENT_TYPES == findings.REPLAY_CONTENT_TYPES == TYPES
+    assert r.BODY_MAX == findings.REPLAY_BODY_MAX == 8192 == len(BODIES["at the cap"])
+    assert r.BODY_B64_MAX == 4 * ((r.BODY_MAX + 2) // 3) == len(base64.b64encode(BODIES["at the cap"]))
+    assert r.BODY_PREFIX == findings.REPLAY_BODY_PREFIX == "b64:"
+    # profile.validate holds a state profile to the same cap and types, by its own copies (profile.py imports no findings).
+    assert profile.STATE_BODY_MAX == r.BODY_MAX and profile.STATE_CONTENT_TYPES == r.CONTENT_TYPES and profile.STATE_FLAG == r.STATE_FLAG == "--state"
+
+
+@pytest.mark.parametrize(("method", "name"), [(m, n) for m in ("POST", "PUT", "PATCH", "DELETE") for n in BODIES
+                                               if m != "DELETE" or not BODIES[n]])
+def test_the_tool_and_the_harness_build_the_same_request_bytes_for_every_method_and_body(target, method, name):
+    body = BODIES[name]
+    # Each of the three types is sent by some body, so every type is held to the harness's bytes on the wire.
+    kind = TYPES[list(BODIES).index(name) % len(TYPES)]
+    t = target({"/a?b=1": OK})
+    proc = run(body_args(t.port, method, body, kind))
+    assert proc.returncode == 0, proc.stderr
+    host = f"juice-shop.lab.test:{t.port}"
+    head = f"{method} /a?b=1 HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n".encode()
+    # The two body headers are written only when there is a body, after the four every request carries.
+    named = f"Content-Type: {kind}\r\nContent-Length: {len(body)}\r\n".encode() if body else b""
+    want = head + named + b"\r\n" + (body or b"")
+    assert t.requests == [want] and t.connections == 1
+    assert findings.request_bytes(method, "/a?b=1", host, kind, body or b"") == (want, hashlib.sha256(want).hexdigest())
+    (line,) = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert line["send"] == 1 and line["request_sha256"] == hashlib.sha256(want).hexdigest()
+    assert line["status"] == 200 and "error" not in line
+
+
+# The hashes of the two requests below, taken from their bytes before this change. Passes before and after.
+SENT_BEFORE = {
+    "GET": "40b7de10ebd8a8b7326e72bd39431f336f71837e68ac38a898297ae7d8199757",
+    "HEAD": "734697dbfafd104cfac7c11b31e1720acdc0afee3bb3883cb0674b24638a7713",
+}
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_get_or_head_call_sends_the_bytes_it_sent_before(target, method):
+    t = target({"/a?b=1": OK})
+    proc = run(args(t.port, "/a?b=1", method, host="juice-shop.lab.test", sends=1))
+    assert proc.returncode == 0, proc.stderr
+    want = f"{method} /a?b=1 HTTP/1.1\r\nHost: juice-shop.lab.test\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n".encode()
+    assert t.requests == [want]
+    (line,) = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert line["request_sha256"] == SENT_BEFORE[method] == hashlib.sha256(want).hexdigest()
+    assert findings.request_bytes(method, "/a?b=1", "juice-shop.lab.test") == (want, SENT_BEFORE[method])
+
+
+@pytest.mark.parametrize(("method", "body"), [("GET", b"x"), ("HEAD", b"x"), ("GET", b""), ("HEAD", b""), ("DELETE", b"x")])
+def test_a_body_with_get_head_or_delete_is_refused_before_any_connection(target, method, body):
+    t = target({"/": OK})
+    said = refused_unsent(run(body_args(t.port, method, body, path="/")), t)
+    assert said == ("replay.py: error: --method DELETE takes no body" if method == "DELETE" else "replay.py: error: --method GET or HEAD takes no body flag")
+
+
+def test_a_body_over_the_cap_is_refused_before_it_is_decoded(target, monkeypatch, capsys):
+    r = replay_module()
+    t = target({"/": OK})
+    decoded: list[int] = []
+
+    def decode(text, **kw):
+        decoded.append(len(text))
+        return base64.b64decode(text, **kw)
+
+    monkeypatch.setattr(r, "base64", types.SimpleNamespace(b64decode=decode, b64encode=base64.b64encode))
+    # Four more characters than the cap's own encoding: refused on its length, never decoded.
+    over = b"x" * (r.BODY_MAX + 2)
+    assert len(base64.b64encode(over)) == r.BODY_B64_MAX + 4
+    with pytest.raises(SystemExit) as stop:
+        r.main(body_args(t.port, "POST", over, path="/"))
+    assert stop.value.code == 2 and decoded == [] and t.connections == 0
+    assert capsys.readouterr().err.splitlines()[-1] == f"replay.py: error: --body-b64 is longer than a body of {r.BODY_MAX} bytes encodes to"
+    # One byte over the cap encodes to the cap's own length, so it is decoded and then refused on its decoded length.
+    one_over = b"x" * (r.BODY_MAX + 1)
+    assert len(base64.b64encode(one_over)) == r.BODY_B64_MAX
+    with pytest.raises(SystemExit) as stop:
+        r.main(body_args(t.port, "POST", one_over, path="/"))
+    assert stop.value.code == 2 and decoded == [r.BODY_B64_MAX] and t.connections == 0
+    assert capsys.readouterr().err.splitlines()[-1] == f"replay.py: error: --body-b64 decodes to more than {r.BODY_MAX} bytes"
+
+
+def test_a_body_whose_hash_differs_from_its_pin_is_refused(target):
+    t = target({"/": OK})
+    argv = body_args(t.port, "POST", b'{"quantity": 1}', path="/")
+    argv[argv.index("--body-sha256") + 1] = hashlib.sha256(b'{"quantity": 2}').hexdigest()
+    assert refused_unsent(run(argv), t) == "replay.py: error: --body-b64 does not hash to --body-sha256"
+
+
+@pytest.mark.parametrize("text", ["b64:!!!!", "b64:QQ=", "b64:QQ", "b64:QQ==\n", "b64:Q Q==", "b64:QR==", "b64:QQ==QQ==", "b64:e30", "b64:QQ-_",
+                                  "QQ==", "B64:QQ==", " b64:QQ==", "b64QQ==", "b64:b64:QQ==", "x"])
+def test_invalid_base64_is_refused(target, text):
+    t = target({"/": OK})
+    argv = body_args(t.port, "POST", b"A", path="/")
+    argv[argv.index("--body-b64") + 1] = text
+    # Refused on its form, in the words for that, whatever a lenient decoder would have made of it.
+    assert refused_unsent(run(argv), t) == "replay.py: error: --body-b64 must be b64: and then the body in standard base64, in its one spelling"
+
+
+@pytest.mark.parametrize("change", [
+    {"--body-sha256": "A" * 64}, {"--body-sha256": "abc"}, {"--body-sha256": ""},
+    {"--content-type": "text/html"}, {"--content-type": "text/plain\r\nX-Added: 1"}, {"--content-type": "TEXT/PLAIN"},
+    {"--content-type": ""},
+])
+def test_a_body_pin_or_a_content_type_out_of_form_is_refused(target, change):
+    t = target({"/": OK})
+    argv = body_args(t.port, "POST", b"A", "text/plain", path="/")
+    for flag, value in change.items():
+        argv[argv.index(flag) + 1] = value
+    (flag,) = change
+    assert refused_unsent(run(argv), t).startswith(f"replay.py: error: {flag} must be ")
+
+
+@pytest.mark.parametrize("dropped", ["--body-b64", "--body-sha256", "--content-type"])
+def test_the_three_body_flags_come_together_or_not_at_all(target, dropped):
+    t = target({"/": OK})
+    argv = body_args(t.port, "POST", b"A", path="/")
+    del argv[argv.index(dropped):argv.index(dropped) + 2]
+    together = "replay.py: error: --body-b64, --body-sha256 and --content-type are given together or not at all"
+    assert refused_unsent(run(argv), t) == together
+    # That one flag alone is refused too.
+    only = body_args(t.port, "POST", b"A", path="/")
+    kept = only[only.index(dropped):only.index(dropped) + 2]
+    assert refused_unsent(run([*args(t.port, "/", "POST", sends=1), *kept]), t) == together
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("extra", [{"--sends": "2"}, {"--sends": "3"}, {"--ordinal": "2"}, {"--controls": "1"}])
+def test_a_state_method_with_sends_above_one_or_ordinal_above_one_is_refused(target, method, extra):
+    t = target({"/": OK})
+    argv = [*args(t.port, "/", method, sends=1), "--ordinal", "1", "--controls", "0"]
+    for flag, value in extra.items():
+        argv[argv.index(flag) + 1] = value
+    if "--controls" in extra:
+        argv += ["--control-path", "/"]
+    assert refused_unsent(run(argv), t) == "replay.py: error: a state-changing method is sent once: --sends 1, --ordinal 1 and no control"
+    # The same request as one send, ordinal 1, with no control, goes out once.
+    proc = run(args(t.port, "/", method, sends=1))
+    assert proc.returncode == 0 and t.connections == 1 and len(proc.stdout.splitlines()) == 1
+
+
+MARK = "zq9marker7xk"
+
+
+@pytest.mark.parametrize("change", [
+    {"--body-b64": MARK + "!"}, {"--body-b64": MARK}, {"--body-b64": "b64:" + MARK}, {"--body-b64": "b64:" + MARK + "!"}, {"--body-sha256": MARK},
+    {"--body-sha256": (MARK * 6)[:64]},
+    {"--content-type": "text/" + MARK}, {"--content-type": MARK},
+])
+def test_no_refusal_quotes_a_flag_value(target, change):
+    t = target({"/": OK})
+    argv = body_args(t.port, "POST", (MARK * 3).encode(), "text/plain", path="/")
+    for flag, value in change.items():
+        argv[argv.index(flag) + 1] = value
+    given = [argv[argv.index(flag) + 1] for flag in ("--body-b64", "--body-sha256", "--content-type")]
+    proc = run(argv)
+    refused_unsent(proc, t)
+    said = proc.stderr.decode()
+    assert MARK not in said and not [value for value in given if value != "text/plain" and value in said]
+    # A body over the cap and a body with a method that takes none are refused in the same fixed words.
+    for bad in (body_args(t.port, "POST", (MARK * 700).encode(), path="/"), body_args(t.port, "GET", MARK.encode(), path="/")):
+        proc = run(bad)
+        refused_unsent(proc, t)
+        assert MARK not in proc.stderr.decode() and bad[bad.index("--body-b64") + 1] not in proc.stderr.decode()
+
+
+# The send profile, the one profile that resends a state-changing request. It is exploit class with
+# the never-auto effect data_change, so it runs only on its own signed approval, on knight-net; it is not proxied, as
+# the active profile beside it is not; and its body is a pinned input member the harness reads, checks and hands the
+# tool in its arguments, so the argument hash an approval signs binds every byte of it. Each test below failed before
+# the profile file existed.
+EMPTY_PIN = hashlib.sha256(b"").hexdigest()
+NEEDS_OWN_SIGNATURE = "a replay of zap/active is exploit class work and needs its own signed approval: knight approve --call for this replay; a standing approval never covers it"
+NO_HTTPS_SEND = ("replay.send has no trust source for an https certificate, so Knight refuses an https origin for it before the call connects; "
+                 "a state-changing request to an https origin is not sent until replay.send has a trust source")
+
+
+def test_the_send_profile_fills_typed_inputs_and_is_built_from_replay():
+    prof = profile.load("web", "replay", catalog_profile="send")
+    assert prof.tool_class == "exploit" and prof.image == "build:replay" and prof.egress_port_input == "port"
+    assert prof.seccomp == "replay" and prof.proxy is None and prof.replay_methods == "state"
+    assert prof.data["parser"] == "replay_v1" and prof.data["estimate"] == {"requests_at_most": "sends"}
+    assert tuple(prof.data["inputs"]["content_type"]["values"]) == findings.REPLAY_CONTENT_TYPES
+    assert prof.data["inputs"]["body"] == {"type": "sha256", "max_bytes": findings.REPLAY_BODY_MAX}
+    pin = hashlib.sha256(b"{}").hexdigest()
+    for scheme in ("http", "https"):
+        argv = prof.argv({"finding": FINDING, "scheme": scheme, "port": 8443, "body": pin}, {"target": "juice-shop.lab.test"})
+        assert argv[:2] == ["replay", "--address"]
+        assert [argv[argv.index(f) + 1] for f in ("--scheme", "--port", "--sends", "--ordinal", "--gap")] == [scheme, "8443", "1", "1", "0"]
+        # The method, the path, the Host header and the body are slots only the harness fills.
+        assert [argv[argv.index(f) + 1] for f in ("--host-header", "--method", "--path", "--body-b64")] == [
+            "{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.body_encoded}"]
+        assert [argv[argv.index(f) + 1] for f in ("--body-sha256", "--content-type")] == [pin, "application/json"]
+        # Not proxied, and no control send.
+        assert not {"--proxy", "--trust", "--controls", "--control-path"} & set(argv)
+    # The two profiles beside it resend GET and HEAD, as a profile that names no replay_methods does.
+    for name in ("request", "active"):
+        other = profile.load("web", "replay", catalog_profile=name)
+        assert other.replay_methods == "read" and "replay_methods" not in other.data and "--body-b64" not in other.argv(
+            {"finding": FINDING, "scheme": "http", "port": 3000}, {"target": "juice-shop.lab.test"})
+
+
+@pytest.mark.parametrize(("bad", "message"), [
+    ({"sends": 2}, "sends 2 is not a whole number from 1 to 1"), ({"sends": 0}, "sends 0 is not a whole number from 1 to 1"),
+    ({"ordinal": 2}, "ordinal 2 is not a whole number from 1 to 1"), ({"content_type": "text/html"}, "content_type 'text/html' is not one of"),
+    ({"body": "A" * 64}, "is not a SHA-256"), ({"body": None}, "is not a SHA-256"), ({"controls": 1}, "unknown input 'controls'"),
+])
+def test_send_inputs_are_bounded(bad, message):
+    prof = profile.load("web", "replay", catalog_profile="send")
+    base = {"finding": FINDING, "scheme": "http", "port": 3000, "body": EMPTY_PIN}
+    assert prof.values(base)["content_type"] == "application/json"
+    with pytest.raises(profile.ProfileError, match=message):
+        prof.values({**base, **bad})
+
+
+def _reclass(data: dict) -> None:
+    data["class"] = "verify"
+
+
+def _read_with_the_body_slot(data: dict) -> None:
+    del data["replay_methods"]
+
+
+def _two_sends(data: dict) -> None:
+    data["inputs"]["sends"]["max"] = 2
+
+
+def _no_ordinal(data: dict) -> None:
+    del data["inputs"]["ordinal"]
+    data["argv_by_profile"] = {mode: [a for a in argv if a not in ("--ordinal", "{inputs.ordinal}")] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _a_control(data: dict) -> None:
+    data["inputs"]["controls"] = {"type": "int", "min": 0, "max": 1, "default": 0}
+
+
+def _no_body_input(data: dict) -> None:
+    del data["inputs"]["body"]
+    data["argv_by_profile"] = {mode: [a for a in argv if a not in ("--body-sha256", "{inputs.body}")] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _two_body_inputs(data: dict) -> None:
+    data["inputs"]["other"] = {"type": "sha256", "max_bytes": 16}
+    data["argv_by_profile"] = {mode: [*argv, "{inputs.other}"] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _proxied(data: dict) -> None:
+    data["proxy"] = copy.deepcopy(profile.load("web", "replay", catalog_profile="request").data["proxy"])
+
+
+def _misnamed(data: dict) -> None:
+    data["replay_methods"] = "write"
+
+
+
+def _no_body_slot(data: dict) -> None:
+    data["argv_by_profile"] = {mode: [a for a in argv if a not in ("--body-b64", "{replay.body_encoded}")] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _no_body_slot_in_https(data: dict) -> None:
+    argv = data["argv_by_profile"]["https"]
+    data["argv_by_profile"]["https"] = [a for a in argv if a not in ("--body-b64", "{replay.body_encoded}")]
+
+
+def _zero_sends(data: dict) -> None:
+    data["inputs"]["sends"]["min"] = 0
+
+
+def _zero_ordinal(data: dict) -> None:
+    data["inputs"]["ordinal"]["min"] = 0
+
+
+def _no_finding(data: dict) -> None:
+    del data["inputs"]["finding"]
+    slots = {"{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.body_encoded}"}
+    data["argv_by_profile"] = {mode: [a for a in argv if a not in slots] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _when_set(data: dict) -> None:
+    # An int input under another name than controls, whose flag list would ask for a control send.
+    data["inputs"]["ctl"] = {"type": "int", "min": 0, "max": 1, "default": 0}
+    data["argv_when_set"] = {"ctl": ["--controls", "1", "--control-path", "{replay.body_encoded}"]}
+
+
+def _control_flag(data: dict) -> None:
+    data["argv_by_profile"]["http"] = [*data["argv_by_profile"]["http"], "--controls", "1"]
+
+
+def _control_slot(data: dict) -> None:
+    data["argv_by_profile"]["https"] = [*data["argv_by_profile"]["https"], "--control-path", "{replay.control_path}"]
+
+
+def _literal_sends(data: dict) -> None:
+    argv = data["argv_by_profile"]["http"]
+    data["argv_by_profile"]["http"] = [*argv[:argv.index("--sends") + 1], "3", *argv[argv.index("--sends") + 2:]]
+
+
+def _literal_ordinal(data: dict) -> None:
+    argv = data["argv_by_profile"]["https"]
+    data["argv_by_profile"]["https"] = [*argv[:argv.index("--ordinal") + 1], "2", *argv[argv.index("--ordinal") + 2:]]
+
+
+def _no_content_type_flag(data: dict) -> None:
+    data["argv_by_profile"] = {mode: [a for a in argv if a not in ("--content-type", "{inputs.content_type}")] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _big_body(data: dict) -> None:
+    data["inputs"]["body"]["max_bytes"] = 8193
+
+
+def _fourth_type(data: dict) -> None:
+    data["inputs"]["content_type"]["values"] = [*data["inputs"]["content_type"]["values"], "text/html"]
+
+
+def _no_content_type(data: dict) -> None:
+    del data["inputs"]["content_type"]
+    data["argv_by_profile"] = {mode: [a for a in argv if a not in ("--content-type", "{inputs.content_type}")] for mode, argv in data["argv_by_profile"].items()}
+
+
+def _content_type_not_enum(data: dict) -> None:
+    data["inputs"]["content_type"] = {"type": "int", "min": 0, "max": 1, "default": 0}
+
+@pytest.mark.parametrize(("change", "message"), [
+    (_reclass, "replay_methods state is for an exploit class profile that takes a finding"),
+    (_read_with_the_body_slot, "the slot {replay.body_encoded} is filled only for a profile whose replay_methods is state"),
+    (_two_sends, "a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input"),
+    (_no_ordinal, "a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input"),
+    (_a_control, "a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input"),
+    (_no_body_input, "a profile whose replay_methods is state names exactly one sha256 input, its request body"),
+    (_two_body_inputs, "a profile whose replay_methods is state names exactly one sha256 input, its request body"),
+    (_proxied, "a profile whose replay_methods is state names no proxy map: it runs on knight-net alone, where a proxied call does not run"),
+    (_misnamed, "replay_methods 'write' must be read or state"),
+    (_no_body_slot, "a profile whose replay_methods is state passes {replay.body_encoded} in every argument template, so the tool sends the body the hashes bind"),
+    (_no_body_slot_in_https, "a profile whose replay_methods is state passes {replay.body_encoded} in every argument template, so the tool sends the body the hashes bind"),
+    (_zero_sends, "a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input"),
+    (_zero_ordinal, "a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input"),
+    (_no_finding, "replay_methods state is for an exploit class profile that takes a finding"),
+    (_when_set, "a profile whose replay_methods is state passes no argv_when_set, no --controls or --control-path and no {replay.control_path}, so nothing in it asks for a second request"),
+    (_control_flag, "a profile whose replay_methods is state passes no argv_when_set, no --controls or --control-path and no {replay.control_path}, so nothing in it asks for a second request"),
+    (_control_slot, "a profile whose replay_methods is state passes no argv_when_set, no --controls or --control-path and no {replay.control_path}, so nothing in it asks for a second request"),
+    (_literal_sends, "a profile whose replay_methods is state passes --sends {inputs.sends}, --ordinal {inputs.ordinal}, --body-sha256 {inputs.body} and --content-type {inputs.content_type} in every argument template"),
+    (_literal_ordinal, "a profile whose replay_methods is state passes --sends {inputs.sends}, --ordinal {inputs.ordinal}, --body-sha256 {inputs.body} and --content-type {inputs.content_type} in every argument template"),
+    (_no_content_type_flag, "a profile whose replay_methods is state passes --sends {inputs.sends}, --ordinal {inputs.ordinal}, --body-sha256 {inputs.body} and --content-type {inputs.content_type} in every argument template"),
+    (_big_body, "a profile whose replay_methods is state has a content_type enum input of application/json, application/x-www-form-urlencoded or text/plain, and a body input of at most 8192 bytes"),
+    (_fourth_type, "a profile whose replay_methods is state has a content_type enum input of application/json, application/x-www-form-urlencoded or text/plain, and a body input of at most 8192 bytes"),
+    (_no_content_type, "a profile whose replay_methods is state has a content_type enum input of application/json, application/x-www-form-urlencoded or text/plain, and a body input of at most 8192 bytes"),
+    (_content_type_not_enum, "a profile whose replay_methods is state has a content_type enum input of application/json, application/x-www-form-urlencoded or text/plain, and a body input of at most 8192 bytes"),
+])
+def test_replay_methods_state_is_refused_on_a_non_exploit_profile(change, message):
+    data = copy.deepcopy(profile.load("web", "replay", catalog_profile="send").data)
+    profile.validate(copy.deepcopy(data), "web", "replay")
+    change(data)
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(data, "web", "replay")
+    assert str(refused.value) == message
+    # The request profile, verify class, may not name state either, with or without the body slot.
+    if change is _reclass:
+        request = copy.deepcopy(profile.load("web", "replay", catalog_profile="request").data)
+        request["replay_methods"] = "state"
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.validate(request, "web", "replay")
+        assert str(refused.value) == message
+
+
+def net_lab(monkeypatch, tmp_path):
+    """The lanes daemon's fake and knight-net's as the CI runner stands in for it, with knight-net's rows passing."""
+    lanes, net, _ = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch, macos=False)
+    run_lab._ci_marker(monkeypatch, tmp_path, "root")
+    return lanes, net
+
+
+def active_findings(*methods: str, scheme: str = "http", uri: str | None = None) -> dict[str, dict]:
+    """The candidates finished ZAP active scans left for one request seen with each of `methods`, written as the run
+    loop writes a finished scan, by method; `uri`, when given, is the URL the alert names in place of the report's."""
+    from test_verifier import ACTIVE_REPORT, ACTIVE_REPORT_HTTPS
+
+    port = 443 if scheme == "https" else 3000
+    sealed.key("lab-001")
+    for method in methods:
+        report = copy.deepcopy(ACTIVE_REPORT_HTTPS if scheme == "https" else ACTIVE_REPORT)
+        report["site"][0]["alerts"][0]["instances"][0]["method"] = method
+        if uri is not None:
+            report["site"][0]["alerts"][0]["instances"][0]["uri"] = uri
+        raw = json.dumps(report).encode()
+        alerts = [{"target": "juice-shop.lab.test", **a} for a in parse.zap_json_v1(raw)]
+        scanned = {**run_lab.ZAP_ACTIVE, "run_id": f"za-{method.lower()}", "resolved_address": "172.18.0.2",
+                   "inputs": {**run_lab.ZAP_ACTIVE["inputs"], "scheme": scheme, "port": port}}
+        loop.write_record(loop.Result("done", scanned, evidence_sha256=loop.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": scheme, "port": port}})
+    found = {f["location"]["method"]: f for f in findings.collect("lab-001") if f["found_by"]["profile"] == "active"}
+    assert set(found) == set(methods)
+    return found
+
+
+def member(home: Path, body: bytes, name: str | None = None) -> str:
+    """Write `body` as an input member under the Knight home and return its pin: its own hash, or `name` for a member
+    that does not hash to the name it is kept under."""
+    pin = name or hashlib.sha256(body).hexdigest()
+    (home / "inputs").mkdir(parents=True, exist_ok=True)
+    (home / "inputs" / pin).write_bytes(body)
+    return pin
+
+
+def send_call(finding: dict, pin: str, **inputs) -> dict:
+    loc = finding["location"]
+    return {**run_lab.REPLAY, "profile": "send", "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], "body": pin, **inputs}}
+
+
+def built(finding: dict, kind: str | None = None, body: bytes = b"") -> str:
+    """The hash of the request the harness builds for the finding with this body."""
+    loc = finding["location"]
+    return findings.request_bytes(loc["method"], loc["path"], findings.host_header(loc["host"], loc["scheme"], loc["port"]), kind, body)[1]
+
+
+@needs_opa
+def test_a_send_call_fills_the_body_slot_from_its_pinned_member_and_the_args_hash_covers_the_body(net_scope, home, tmp_path, monkeypatch):
+    net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    dries = []
+    for body, kind in ((b'{"quantity": 1}', "application/json"), (b'{"quantity": 2}', "application/json"), (b'{"quantity": 1}', "text/plain")):
+        dry = loop.execute(send_call(f, member(home, body), content_type=kind), *net_scope, dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+        said = {flag: dry.argv[dry.argv.index(flag) + 1] for flag in ("--method", "--path", "--body-b64", "--body-sha256", "--content-type", "--sends", "--ordinal")}
+        assert said == {"--method": "POST", "--path": f["location"]["path"], "--body-b64": "b64:" + base64.b64encode(body).decode("ascii"),
+                        "--body-sha256": hashlib.sha256(body).hexdigest(), "--content-type": kind, "--sends": "1", "--ordinal": "1"}
+        # The call's chain entry will name the request with its body: the hash the tool's own send must print.
+        assert dry.call["replay_of"] == {"finding": f["id"], "tool": "zap", "profile": "active", "request_sha256": built(f, kind, body)}
+        dries.append(dry.call)
+    # Another body, or the same body under another content type, is another call to sign; what runs it is the same.
+    assert len({call["args_sha256"] for call in dries}) == 3 and len({call["replay_of"]["request_sha256"] for call in dries}) == 3
+    assert len({call["exec_sha256"] for call in dries}) == 1
+
+
+@needs_opa
+def test_a_send_call_with_no_member_a_wrong_hash_or_an_oversized_member_is_refused_before_the_gate(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    absent = hashlib.sha256(b"never written").hexdigest()
+    wrong = member(home, b"other bytes", name=hashlib.sha256(b"the bytes its name pins").hexdigest())
+    over = member(home, b"x" * (findings.REPLAY_BODY_MAX + 1))
+    for pin, why in (
+        (absent, f"input body: no member file inputs/{absent} under the Knight home for its pinned hash"),
+        (wrong, f"input body: the member inputs/{wrong} does not hash to its pinned value"),
+        (over, f"input body: the member inputs/{over} is 8193 bytes, larger than its 8192 byte cap"),
+    ):
+        call = send_call(f, pin)
+        # Refused as the request is built, so a dry run, which is what an approval is signed from, is refused too.
+        dry = loop.execute(dict(call), *net_scope, dry_run=True)
+        assert (dry.status, dry.reasons) == ("refused", [why])
+        result = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+        # The one reason, with no word from the gate beside it: the call never reached it.
+        assert (result.status, result.reasons, result.failure_class) == ("refused", [why], "policy")
+    assert net.tools == [] and lanes.tools == []
+    # A member at the cap is taken.
+    at_cap = b"x" * findings.REPLAY_BODY_MAX
+    assert loop.execute(send_call(f, member(home, at_cap)), *net_scope, dry_run=True).status == "dry_run"
+
+
+@needs_opa
+def test_a_send_call_on_a_get_finding_is_refused_and_a_request_call_on_a_post_finding_is_refused(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    found = active_findings("GET", "POST")
+    pin = member(home, b'{"quantity": 1}')
+    on_get = loop.execute(send_call(found["GET"], pin), *net_scope, dry_run=True)
+    assert (on_get.status, on_get.reasons) == (
+        "refused", [f"finding {found['GET']['id']} was seen with method GET; only POST, PUT, PATCH and DELETE are replayed by this profile"])
+    # The two profiles that resend GET and HEAD refuse the POST finding in the words they always had.
+    for name in ("active", "request"):
+        call = {**run_lab.REPLAY, "profile": name, "inputs": {"finding": found["POST"]["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1}}
+        on_post = loop.execute(call, *net_scope, dry_run=True)
+        assert (on_post.status, on_post.reasons) == ("refused", [f"finding {found['POST']['id']} was seen with method POST; only GET and HEAD are replayed"])
+    assert net.tools == [] and lanes.tools == []
+
+
+@needs_opa
+def test_send_is_refused_unsigned_and_off_knight_net_and_runs_signed_on_it(net_scope, verified, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    body = b'{"quantity": 1}'
+    call = send_call(f, member(home, body))
+    sha256 = built(f, "application/json", body)
+    for fake in (lanes, net):
+        fake.answers["replay.send"] = lambda r: run_lab.replies(sha256, sends=1)
+    reader = loop.replay_reader([call], "lab-001")
+    # With no approval the gate refuses it, in the replay's own words for exploit work, and no tool starts.
+    unsigned = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=reader)
+    assert (unsigned.status, unsigned.reasons) == ("refused", [NEEDS_OWN_SIGNATURE])
+    # Signed under a scope whose web daemon is the lanes daemon: refused by the daemon rule, whatever the signature.
+    lanes_signed = approval.sign(loop.execute(dict(call), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    off_net = loop.execute(dict(call), verified[0], verified[2], approval_doc=lanes_signed, allow_rootful=True, reader=reader)
+    assert off_net.status == "refused"
+    assert "replay/send is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon lanes" in off_net.reasons
+    assert net.tools == [] and lanes.tools == []
+    # Signed under the scope that names knight-net: the tool runs once, there, with the body in its arguments.
+    signed = approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    done = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader)
+    assert done.status == "done", done.reasons
+    assert [r.profile_id for r in net.tools] == ["replay.send"] and lanes.tools == []
+    argv = net.tools[0].argv
+    assert [argv[argv.index(flag) + 1] for flag in ("--method", "--body-b64", "--body-sha256", "--sends")] == [
+        "POST", "b64:" + base64.b64encode(body).decode("ascii"), hashlib.sha256(body).hexdigest(), "1"]
+    assert "--proxy" not in argv and "--trust" not in argv
+    entry = run_lab._calls()[-1]
+    assert entry["status"] == "done" and entry["profile"] == "send" and entry["approval_basis"] == "signed" and entry["isolation_basis"] == "ci_stand_in"
+    assert entry["replay_of"] == {"finding": f["id"], "tool": "zap", "profile": "active", "request_sha256": sha256}
+
+
+@needs_opa
+def test_a_send_whose_tool_wrote_another_request_fails_the_call(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    body = b'{"quantity": 1}'
+    call = send_call(f, member(home, body))
+    # The tool prints the hash of the same request with no body: not the request the harness built and the approval signed.
+    net.answers["replay.send"] = lambda r: run_lab.replies(built(f), sends=1)
+    signed = approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    result = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert result.status == "failed" and [r.profile_id for r in net.tools] == ["replay.send"]
+    assert result.reasons == ["the replay tool wrote a request other than the one built for this call (send 1); nothing from it is used"]
+    assert built(f) != built(f, "application/json", body)
+
+
+@needs_opa
+def test_an_empty_pin_is_accepted_for_a_delete_and_a_bodiless_post(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    found = active_findings("POST", "DELETE")
+    assert member(home, b"") == EMPTY_PIN
+    for method in ("POST", "DELETE"):
+        call = send_call(found[method], EMPTY_PIN)
+        dry = loop.execute(dict(call), *net_scope, dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+        # An empty body: the slot is the prefix alone, never an empty argument, and the request has no body and no body header.
+        assert dry.argv[dry.argv.index("--body-b64") + 1] == "b64:" and dry.argv[dry.argv.index("--body-sha256") + 1] == EMPTY_PIN
+        assert dry.call["replay_of"]["request_sha256"] == built(found[method])
+        net.answers["replay.send"] = lambda r, method=method: run_lab.replies(built(found[method]), sends=1)
+        signed = approval.sign(dry.call, "operator-1", tmp_path / "net.key")
+        done = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+        assert done.status == "done", done.reasons
+        assert net.tools[-1].argv[net.tools[-1].argv.index("--method") + 1] == method
+    # A DELETE carries no body: a member that is not empty is refused as the request is built.
+    refused = loop.execute(send_call(found["DELETE"], member(home, b'{"quantity": 1}')), *net_scope, dry_run=True)
+    assert (refused.status, refused.reasons) == ("refused", ["a request body is sent only with POST, PUT or PATCH"])
+    assert [r.profile_id for r in net.tools] == ["replay.send", "replay.send"] and lanes.tools == []
+
+
+@needs_opa
+def test_replay_send_refuses_an_https_origin_before_it_connects(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST", scheme="https")["POST"]
+    assert f["location"]["scheme"] == "https"
+    call = send_call(f, member(home, b'{"quantity": 1}'))
+    # Refused before the request is built, so the dry run an approval is signed from is refused too.
+    dry = loop.execute(dict(call), *net_scope, dry_run=True)
+    assert (dry.status, dry.reasons) == ("refused", [NO_HTTPS_SEND])
+    result = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert (result.status, result.reasons) == ("refused", [NO_HTTPS_SEND])
+    assert net.tools == [] and lanes.tools == []
+    # Before the finding is read and before the body is: a finding the chain never vouched for, with a pin that names no
+    # member, gets the same reason and no other.
+    unknown = {**call, "inputs": {**call["inputs"], "finding": "F-" + "0" * 24, "body": hashlib.sha256(b"never written").hexdigest()}}
+    assert loop.execute(unknown, *net_scope, dry_run=True).reasons == [NO_HTTPS_SEND]
+
+
+@needs_opa
+def test_replay_send_resends_only_a_finding_from_zaps_active_scan(net_scope, home, tmp_path, monkeypatch):
+    # Decision 4 of the plan: the send profile resends a finding ZAP's active scan left, and no other. A baseline
+    # finding seen with POST is refused as the request is built, before the gate and before the body is read, so its
+    # dry run is refused too. Failed before replay_request held the source.
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    sealed.key("lab-001")
+    raw = run_lab.zap_report(("POST", "/api/BasketItems"))
+    alerts = [{"target": "juice-shop.lab.test", **a} for a in parse.zap_json_v1(raw)]
+    scanned = {**run_lab.ZAP_SCAN, "run_id": "zb-post", "resolved_address": "172.18.0.2"}
+    loop.write_record(loop.Result("done", scanned, evidence_sha256=loop.store_evidence("lab-001", raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    (baseline,) = [f for f in findings.collect("lab-001") if f["found_by"]["profile"] == "baseline"]
+    assert baseline["location"]["method"] == "POST"
+    why = f"finding {baseline['id']} was found by zap/baseline; only a finding from ZAP's active scan is resent by this profile"
+    call = send_call(baseline, member(home, b'{"quantity": 1}'))
+    dry = loop.execute(dict(call), *net_scope, dry_run=True)
+    assert (dry.status, dry.reasons) == ("refused", [why])
+    result = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+    assert (result.status, result.reasons, result.failure_class) == ("refused", [why], "policy")
+    assert net.tools == [] and lanes.tools == []
+    # Before the body is read: with a pin that names no member, the reason is still the source's.
+    absent = send_call(baseline, hashlib.sha256(b"never written").hexdigest())
+    assert loop.execute(absent, *net_scope, dry_run=True).reasons == [why]
+
+
+@needs_opa
+def test_a_state_profile_whose_bound_catalog_row_lacks_data_change_is_refused(net_scope, home, tmp_path, monkeypatch):
+    # The profile file says state and the gate's signed-only rule reads the catalog's
+    # data_change. A catalog row that lost the effect is refused at run time, before the dry run returns, so no
+    # approval is signed for it and nothing runs. Failed before run._execute held the two together.
+    from knight import binding
+
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    call = send_call(f, member(home, b'{"quantity": 1}'))
+    real = binding.members
+
+    def lost(*args, **kwargs):
+        bound = real(*args, **kwargs)
+        bound["catalog"] = {**bound["catalog"], "profile_never_auto": [e for e in bound["catalog"]["profile_never_auto"] if e != "data_change"]}
+        return bound
+
+    monkeypatch.setattr(binding, "members", lost)
+    for dry_run in (True, False):
+        result = loop.execute(dict(call), *net_scope, dry_run=dry_run, allow_rootful=True, reader=loop.replay_reader([call], "lab-001"))
+        assert (result.status, result.reasons) == ("refused", [loop.STATE_WITHOUT_DATA_CHANGE])
+    assert net.tools == [] and lanes.tools == []
+    assert loop.STATE_WITHOUT_DATA_CHANGE == ("replay.send changes data on its target, and the catalog row bound for this call names no data_change "
+                                              "effect, so the gate's signed-only rule would not hold it; the call is refused")
+
+
+@pytest.mark.parametrize(("method", "state"), [(m, False) for m in ("POST", "PUT", "PATCH", "DELETE")] + [(m, True) for m in ("GET", "HEAD")])
+def test_the_tool_sends_a_state_method_only_with_the_send_profiles_state_flag(target, method, state):
+    # The image itself refused POST before this slice, and with the four methods among its
+    # choices only the harness held the verify profiles to GET and HEAD. Now a state-changing method needs --state,
+    # which only the send profile's templates pass, and --state takes no other method. Failed before replay.py read it.
+    t = target({"/": OK})
+    argv = [a for a in args(t.port, "/", method, sends=1) if a != "--state"] + (["--state"] if state else [])
+    said = "replay.py: error: a state-changing method is sent with --state, which only the send profile passes, and --state with no other method"
+    assert refused_unsent(run(argv), t) == said
+
+
+def test_only_the_send_profiles_templates_pass_the_state_flag():
+    for name in ("request", "active", "send"):
+        prof = profile.load("web", "replay", catalog_profile=name)
+        for mode, argv in prof.data["argv_by_profile"].items():
+            assert (argv.count("--state") == 1) == (name == "send"), (name, mode)
+
+
+def _no_state_flag(data: dict) -> None:
+    data["argv_by_profile"]["https"] = [a for a in data["argv_by_profile"]["https"] if a != "--state"]
+
+
+def test_a_state_profile_passes_the_state_flag_and_no_other_profile_does():
+    send = copy.deepcopy(profile.load("web", "replay", catalog_profile="send").data)
+    _no_state_flag(send)
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(send, "web", "replay")
+    assert str(refused.value) == "a profile whose replay_methods is state passes --state in every argument template, and no other profile passes it"
+    request = copy.deepcopy(profile.load("web", "replay", catalog_profile="request").data)
+    request["argv_by_profile"]["http"] = [*request["argv_by_profile"]["http"], "--state"]
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(request, "web", "replay")
+    assert str(refused.value) == "a profile whose replay_methods is state passes --state in every argument template, and no other profile passes it"
+
+
+SPELLED = ("a replay profile passes --state, --sends, --ordinal, --controls, --control-path, --body-b64, --body-sha256 and --content-type "
+           "whole and as words of their own, never abbreviated or joined to a value with =")
+STATE_ONLY = "a profile whose replay_methods is state passes --state in every argument template, and no other profile passes it"
+NO_SECOND = ("a profile whose replay_methods is state passes no argv_when_set, no --controls or --control-path and no {replay.control_path}, "
+             "so nothing in it asks for a second request")
+PAIRS = ("a profile whose replay_methods is state passes --sends {inputs.sends}, --ordinal {inputs.ordinal}, --body-sha256 {inputs.body} and "
+         "--content-type {inputs.content_type} in every argument template")
+
+
+@pytest.mark.parametrize(("name", "change", "message"), [
+    ("send", lambda d: d.update(family_args={"6": ["--controls", "1"]}), NO_SECOND),
+    ("send", lambda d: d.update(family_args={"6": ["--sends", "3"]}), PAIRS),
+    ("send", lambda d: d["argv_by_profile"]["http"].append("--sends=2"), SPELLED),
+    ("send", lambda d: d["argv_by_profile"]["https"].extend(["--sen", "3"]), SPELLED),
+    ("send", lambda d: d["argv_by_profile"]["http"].extend(["--sends", "3"]), PAIRS),
+    ("send", lambda d: d["argv_by_profile"]["http"].append("--state"), STATE_ONLY),
+    ("request", lambda d: d.update(family_args={"6": ["--state"]}), STATE_ONLY),
+    ("request", lambda d: d["argv_by_profile"]["http"].append("--stat"), SPELLED),
+    ("request", lambda d: d["argv_when_set"]["controls"].append("--state"), STATE_ONLY),
+    ("active", lambda d: d["argv_by_profile"]["http"].append("--controls=1"), SPELLED),
+])
+def test_the_replay_flags_are_held_in_every_list_and_every_spelling(name, change, message):
+    # The flags that say how many requests go out and with which method are held in family_args too, spelled whole,
+    # and given once. Each failed before profile.validate read them so.
+    data = copy.deepcopy(profile.load("web", "replay", catalog_profile=name).data)
+    profile.validate(copy.deepcopy(data), "web", "replay")
+    change(data)
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(data, "web", "replay")
+    assert str(refused.value) == message
+
+
+# --- A callback token in a request's target ---------------------------------------------------------------------
+# A callback token reaches Knight's listener in a request's target. A finding's recorded path is the scanner's text and
+# keeps its query, so a path holding a token's one shape (web.CALLBACK_TOKEN, a lowercase UUID), as written or with its
+# percent escapes undone once, is refused by findings.request, the one place all three replay profiles pass through,
+# before any call is signed: a replay of it, aimed at a name that points at the listener, could carry a scan's token
+# there. Each case failed before the refusal.
+PLANTED = {"plain": "http%3A%2F%2F172.18.0.9%3A8888%2Fcafecafe-cafe-cafe-cafe-cafecafecafe",  # gitleaks:allow
+           "escaped": "cafecafe%2Dcafe%2Dcafe%2Dcafe%2Dcafecafecafe"}  # gitleaks:allow
+
+
+@needs_opa
+@pytest.mark.parametrize("form", sorted(PLANTED))
+@pytest.mark.parametrize("profile", ["request", "active", "send"])
+def test_a_finding_whose_path_holds_a_callback_tokens_shape_is_replayed_by_no_profile(net_scope, home, tmp_path, monkeypatch, profile, form):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    method = "POST" if profile == "send" else "GET"
+    f = active_findings(method, uri=f"http://juice-shop.lab.test:3000/rest/products/search?q={PLANTED[form]}")[method]
+    if profile == "send":
+        call = send_call(f, member(home, b'{"quantity": 1}'))
+    else:
+        call = {**run_lab.REPLAY, "profile": profile, "inputs": {"finding": f["id"], "scheme": "http", "port": 3000, "sends": 1, "ordinal": 1}}
+    result = loop.execute(call, *net_scope, dry_run=True)
+    assert (result.status, result.reasons) == ("refused", [
+        f"finding {f['id']} has a path that holds the shape of a callback token, so a replay of it could carry a scan's token "
+        "to Knight's listener, and it is not replayed"])
+    assert net.tools == [] and lanes.tools == []

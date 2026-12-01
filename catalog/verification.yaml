@@ -178,6 +178,32 @@ verification:
           - {kind: body_contains, name: body, value: "SQLITE_ERROR"}
         markers: ["SQLITE_ERROR"]
         control: {status_is: "2xx", body: not_empty}
+    # Blind active-scan rules an out-of-band application security testing
+    # (OAST) callback confirms (verify/web.py, judge_callback). A blind alert
+    # carries no reply a replay could read; ZAP plants a URL that points at
+    # Knight's own callback listener (oast/listener.py), and the finding is
+    # confirmed only when the lab application reaches that listener carrying
+    # the call's own token, which the listener records as an interaction
+    # (parse.callback_v1). The verifier matches token for token: only an
+    # interaction whose token equals the call's token confirms, and the
+    # confirmed verdict cites the audit chain entry that recorded it. A stray
+    # or spoofed callback, one whose token matches no live call, is recorded by
+    # the listener and never confirms (ADR 0023, hazard C). Each row judges
+    # findings from ZAP's active scan and holds alert_refs alone; it keeps no
+    # replay criteria, since no reply is read. A row needs a positive callback
+    # fixture (a listener log that carries the call's token) and a negative one
+    # (a log that carries only other tokens or null) in tests/fixtures/verify.
+    # The token is the one the scan's own record holds, which the active wrapper
+    # reads from ZAP's message history, and knight verify reads the listener's
+    # interactions itself (src/knight/verifier.py); these rows name the blind
+    # rules the mechanism judges.
+    callback:
+      # Server Side Request Forgery (SSRF), from the one beta rule the active
+      # image takes (the ascanrulesBeta add-on). ZAP plants a callback URL in the
+      # request and raises no alert of its own for it, and no reply confirms it;
+      # only a callback carrying the call's token does.
+      40046:
+        alert_refs: ["40046"]
   # The ai lane (verify/ai.py) judges a finding from garak's fixed probes on
   # ten fresh sessions, each a separate garak run of the finding's probe
   # module with a conversation of its own, and the verdict states k of 10: it

@@ -2,7 +2,7 @@ version: 2
 # Every update waits out a 7-day cooldown and arrives as a pull request that the
 # lab tests in CI and a human reviews. Nothing merges itself (docs/tool-freshness.md).
 # Each entry puts all its updates in one group, `all`, so it opens at most one
-# pull request a week: one for the twenty-four docker folders together, and one for each
+# pull request a week: one for the twenty-six docker folders together, and one for each
 # other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
@@ -85,11 +85,13 @@ updates:
       - /lab/ledgerapi
       - /lab/ledgerline
       - /lab/lure
+      - /lab/oast
       - /mcp-call
       - /mcpfuzz
       - /naabu
       - /nmap
       - /nuclei
+      - /oast
       - /osint
       - /replay
       - /zap

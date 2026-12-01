@@ -483,8 +483,82 @@ def _zap_location(
     }
 
 
+# What an out-of-band application security testing (OAST) call's wrapper adds to ZAP's report (zap-active/active.py,
+# callback_probes): under this key, beside ZAP's own keys and never among its alerts, the rule the call ran and one
+# record for each query value its scan changed to the whole of Knight's listener address with a token. ZAP raises no
+# alert of its own for such a rule, since the callback reaches Knight's listener and not ZAP, so these records are the
+# scan's only word on what it sent.
+ZAP_PROBES = "knightCallbackProbes"
+ZAP_PROBES_KEYS = {"pluginid", "sent"}
+ZAP_PROBE_KEYS = {"method", "uri", "param", "token"}
+# The fields of a probe record that say where it was sent. Two records that differ in any of them are two places.
+ZAP_PROBE_PLACE = ("scheme", "host", "port", "method", "path", "param")
+# The blind rules a probe record may name, by ZAP plugin id, each with what Knight says of a probe of that rule in its
+# own fixed words: the title, the risk the rule gives the weakness, the lowest confidence that is not a false positive,
+# since the scanner itself saw nothing, and the rule's weakness ids. A record of any other rule refuses the report.
+ZAP_PROBE_RULES: dict[int, dict[str, Any]] = {
+    # Server-side request forgery, Common Weakness Enumeration (CWE) 918, Web Application Security Consortium (WASC) 20.
+    40046: {"alert": "Blind server-side request forgery probe", "risk": "high", "confidence": "low", "cwe": 918, "wasc": 20},
+}
+
+
+def _zap_probes(block: Any, held: int) -> list[dict[str, Any]]:
+    """One record per probe an OAST call's wrapper recorded, in the shape of an alert instance's record.
+
+    The method, the address and the parameter's name came from the target, so each is read by the helper an alert
+    instance's is read by: typed, cleaned and capped, and never more than data. The address is the page's own with no
+    query and no fragment, since a query is where the planted value sat, and the planted value names Knight's listener,
+    which no record holds. The token is the one thing kept of the planted value, alone in `attack`, and only in its one
+    shape (CALLBACK_TOKEN). The title, the risk, the confidence and the weakness ids are Knight's own, from
+    ZAP_PROBE_RULES, never the report's. A block or a record with a key missing or added, a rule no callback confirms,
+    an address with a query, or a token out of shape refuses the whole report. So does one token in records of two
+    places: a token is made for one request, a finding is one place, and one callback carrying that
+    token would otherwise confirm two findings, one of them at a place that only carried the value along. `held` is how
+    many records the report's alerts already gave, so the cap on one report's records holds over both.
+    """
+    where = f"ZAP report {ZAP_PROBES}"
+    if not isinstance(block, dict) or set(block) != ZAP_PROBES_KEYS or not isinstance(block["sent"], list):
+        raise ParseError(f"{where} is not a mapping of pluginid and a list of sent records")
+    plugin = _code(block["pluginid"], 0, 2**31 - 1, "pluginid", where)
+    rule = ZAP_PROBE_RULES.get(plugin)
+    if rule is None:
+        raise ParseError(f"{where} names a rule no callback confirms")
+    records: list[dict[str, Any]] = []
+    # The place each token was first recorded at: the fields a finding's id is made of, as the record holds them.
+    placed: dict[str, tuple[Any, ...]] = {}
+    for i, sent in enumerate(block["sent"]):
+        at = f"{where} record {i}"
+        if not isinstance(sent, dict) or set(sent) != ZAP_PROBE_KEYS:
+            raise ParseError(f"{at} does not hold exactly method, uri, param and token")
+        uri, token = sent["uri"], sent["token"]
+        if isinstance(uri, str) and ("?" in uri or "#" in uri):
+            raise ParseError(f"{at}: uri holds a query or a fragment")
+        if type(token) is not str or not CALLBACK_TOKEN.fullmatch(token):
+            raise ParseError(f"{at}: token is not a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens")
+        method = _zap_text(sent["method"], "method", at)
+        records.append({
+            "plugin_id": plugin,
+            "alert_ref": str(plugin),
+            **rule,
+            **_zap_location(uri, at),
+            "method": method.upper() if method and method.upper() in HTTP_METHODS else "OTHER",
+            "param": _zap_text(sent["param"], "param", at),
+            "attack": token,
+            "evidence": None,
+            # What was sent is the scan's own record of it; that it is a weakness is not yet anyone's verdict.
+            "basis": {"alert": "derived", "location": "observed"},
+        })
+        place = tuple(records[-1][key] for key in ZAP_PROBE_PLACE)
+        if placed.setdefault(token, place) != place:
+            raise ParseError(f"{at}: its token is in a record of another place too, so one callback would confirm two findings")
+        if held + len(records) > MAX_ALERTS:
+            raise ParseError(f"ZAP report holds more than {MAX_ALERTS} alert instances")
+    return records
+
+
 def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per alert instance from ZAP's traditional JSON report.
+    """One record per alert instance from ZAP's traditional JSON report, and one per probe an OAST call's wrapper
+    recorded beside them (_zap_probes).
 
     The report repeats what the target sent (evidence, parameters, URLs), so
     every field is taken by name, typed, cleaned and capped. ZAP's own HTML
@@ -550,6 +624,8 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
                 })
                 if len(records) > MAX_ALERTS:
                     raise ParseError(f"ZAP report holds more than {MAX_ALERTS} alert instances")
+    if ZAP_PROBES in doc:
+        records += _zap_probes(doc[ZAP_PROBES], len(records))
     return records
 
 
@@ -2704,6 +2780,82 @@ def mcp_call_v1(data: bytes) -> list[dict[str, Any]]:
     return [record]
 
 
+# --- The callback listener (oast/) and its parser -------------------------------------------------------------------
+# oast/listener.py records one line per interaction: the index, the protocol and method words, the call token the
+# request carried or null, the SHA-256 of the raw request bytes, and the request's length. callback_v1 reads those
+# lines back. Every value is closed or a hash, so no header, path tail or body the caller controls reaches a record;
+# the one text kept, the token, is held only in its hexadecimal shape.
+CALLBACK = "callback output"
+CALLBACK_PROTOS = ("http",)
+# The method words the listener writes: the methods it keeps as themselves, and "other" for any method a caller invents.
+CALLBACK_METHODS = ("GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "other")
+# The token's shape: a canonical UUID, 8-4-4-4-12 lowercase hexadecimal characters joined by four hyphens, the one
+# shape ZAP's callback service plants and oast/listener.py writes; the hyphen-free run of 32 is refused.
+CALLBACK_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CALLBACK_TOKEN_CHARS = 36  # the UUID is 36 characters: 32 hexadecimal and four hyphens
+# The interaction log's cap, as the listener keeps a line per callback; a single interaction's length is capped at
+# CALLBACK_MAX_BYTES (oast/listener.py MAX_REQUEST), which the record's `bytes` is held to.
+CALLBACK_MAX_INPUT = 4 * 1024 * 1024
+CALLBACK_MAX_BYTES = 64 * 1024
+CALLBACK_KEYS_IN = ("v", "index", "proto", "method", "token", "interaction_sha256", "bytes")
+
+
+def _callback_record(line: Any, n: int, cap: int) -> dict[str, Any]:
+    at = f"{CALLBACK} line {n}"
+    if type(line) is not dict:
+        raise ParseError(f"{at} is not an object")
+    if tuple(line) != CALLBACK_KEYS_IN:
+        raise ParseError(f"{at} does not hold exactly the listener's keys, in its order")
+    if type(line["v"]) is not int or line["v"] != 1:
+        raise ParseError(f"{at}: v is not 1")
+    index = _fuzz_int(line["index"], 0, cap, False, f"{at}: index")
+    if index != n - 1:
+        raise ParseError(f"{at}: index is not the line's position")
+    token = line["token"]
+    if token is not None and (type(token) is not str or not CALLBACK_TOKEN.fullmatch(token)):
+        raise ParseError(f"{at}: token is not a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, or null")
+    return {
+        "index": index,
+        "proto": _fuzz_word(line["proto"], CALLBACK_PROTOS, False, f"{at}: proto"),
+        "method": _fuzz_word(line["method"], CALLBACK_METHODS, False, f"{at}: method"),
+        "token": token,
+        "interaction_sha256": _fuzz_hash(line["interaction_sha256"], False, f"{at}: interaction_sha256"),
+        "bytes": _fuzz_int(line["bytes"], 0, CALLBACK_MAX_BYTES, False, f"{at}: bytes"),
+        "basis": {"proto": "observed"},
+    }
+
+
+def callback_v1(data: bytes) -> list[dict[str, Any]]:
+    """The callback listener's interaction log, one JSON object per line: the index, the protocol word, the method
+    word, the call token the request carried or null, the SHA-256 of the raw request bytes, and the request's length,
+    under the keys oast/listener.py writes, in its order.
+
+    Every line must be an object holding exactly those keys in order, each of its type and set: a word outside its
+    closed set, a token that is not a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens or null, a hash that is not 64
+    lowercase hexadecimal characters, a length out of range or written as a float, a version other than 1, an index out
+    of order, a key repeated or added, or a blank line refuses the whole output. No value the caller wrote reaches a
+    record but the token, kept only in its hexadecimal shape. A refusal names the line and a key, never a value.
+    """
+    if len(data) > CALLBACK_MAX_INPUT:
+        raise ParseError(f"{CALLBACK} is larger than {CALLBACK_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{CALLBACK} starts with a byte order mark")
+    lines = utf8(data, CALLBACK).split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    # Imported here because knight.parsers imports this module to build its table.
+    from knight import parsers
+
+    if len(lines) > parsers.MAX_RECORDS:
+        raise ParseError(f"{CALLBACK} holds more than {parsers.MAX_RECORDS} lines")
+    records = []
+    for n, raw in enumerate(lines, 1):
+        if not raw.strip():
+            raise ParseError(f"{CALLBACK} line {n} is blank")
+        records.append(_callback_record(loads(raw, f"{CALLBACK} line {n}", unique_keys=True), n, parsers.MAX_RECORDS))
+    return records
+
+
 # --- The agent platform probe (agent-probe/) and its parser -----------------------------------------------------------
 # AGENT_PLATFORMS is the frozen table the probe's fixed argv and the parser both read: per platform, the paths it is
 # known by, each with its role, its markers and its version key, from Knight's own table of platforms.
@@ -3000,6 +3152,7 @@ PARSERS = {
     "mcp_fuzz_v1": mcp_fuzz_v1,
     "mcp_call_v1": mcp_call_v1,
     "agent_platform_v1": agent_platform_v1,
+    "callback_v1": callback_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -3007,9 +3160,10 @@ PARSERS = {
 # it loaded a page, frames hold the messages of a WebSocket capture and the alerts raised on them, and inventory holds
 # the MCP servers agent-scan read and their tools, by hash and signal, fuzz holds what Knight's own MCP fuzz client
 # sent and saw, by hash and closed word, and tool_calls holds what Knight's own MCP call client got back from one
-# tools/call, by count, hash and closed word. No profile names falco_json_v1, so its records, the alerts a sensor saw,
-# reach no run record field; the Joust reads them. injections hold the injection points sqlmap found, and paths the
-# paths ffuf found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
+# tools/call, by count, hash and closed word. No profile names falco_json_v1 or callback_v1, so their records, the
+# alerts a sensor saw and the callbacks the listener recorded, reach no run record field; the Joust reads the alerts
+# and the verifier reads the callbacks. injections hold the injection points sqlmap found, and paths the paths ffuf
+# found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -3026,6 +3180,7 @@ RECORD_FIELD = {
     "mcp_fuzz_v1": "fuzz",
     "mcp_call_v1": "tool_calls",
     "agent_platform_v1": "platforms",
+    "callback_v1": "callbacks",
 }
 
 

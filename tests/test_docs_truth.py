@@ -231,6 +231,49 @@ def test_decision_0020_carries_the_knight_net_amendment_and_its_recreate_rule():
         assert phrase in note, f"decision 0007's note does not say {phrase!r}"
 
 
+def test_adr_0023_names_the_oast_listener_as_a_second_guard_address_never_a_target():
+    """Decision 0023 gains an out-of-band application security testing (OAST) ingress note - a
+    Knight-run callback listener on the lab network inside knight-net, a second guard address the gate opens alongside
+    the one approved target and proves is Knight's own by its recorded address, never itself a scan target, never carrying
+    a finding; in this milestone the listener shares the lab network and a network of its own is a later slice."""
+    text = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
+    note = next((line for line in text.splitlines() if line.startswith("- Note, 2026-11-28:")), None)
+    assert note is not None, "ADR 0023 has no 2026-11-28 OAST note"
+    for phrase in ("out-of-band application security testing (OAST)", "callback listener", "the lab network inside `knight-net`",
+                   "second guard address", "the one approved target", "by its recorded address", "never a scan target",
+                   "never carries a finding", "the token of the call that reached it",
+                   "In this milestone the listener shares the lab network (`knight-lab`)",
+                   "a callback network of the listener's own is a later slice"):
+        assert phrase in note, f"the OAST note does not say {phrase!r}"
+
+
+def test_adr_0023_says_no_public_oast_ingress_in_this_version():
+    """Owner decision D5: decision 0023's OAST note says there is no public OAST ingress in this
+    version - a blind class against a signed scope off the lab is not tested, which the report's untested rows do not
+    yet say, and the image's checks and the gate between them refuse any callback address that is not the pinned
+    lab-network listener, the gate alone proving it is Knight's recorded listener."""
+    text = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
+    note = next((line for line in text.splitlines() if line.startswith("- Note, 2026-11-28:")), None)
+    assert note is not None, "ADR 0023 has no 2026-11-28 OAST note"
+    for phrase in ("no public OAST ingress in this version", "owner decision D5", "untested rows",
+                   "refuse any callback address that is not the pinned lab-network listener",
+                   "do not yet say so with that reason", "the gate alone proves the address is Knight's recorded listener",
+                   "no interactsh server reachable off the lab", "pull request 13"):
+        assert phrase in note, f"the OAST note does not say {phrase!r}"
+
+
+def test_adr_0023_keeps_the_oast_listener_in_two_homes_held_identical():
+    """Decision 0023 records that the callback listener stays in two homes - the canonical root `oast/`
+    module tested in isolation, and the deployed `lab/oast/` copy held byte-for-byte identical by an identity test - with no
+    consolidation in this slice, so the duplication reads as intended, not drift."""
+    text = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
+    note = next((line for line in text.splitlines() if line.startswith("- Note, 2026-11-28:") and "two homes" in line), None)
+    assert note is not None, "ADR 0023 has no 2026-11-28 two-homes note"
+    for phrase in ("two homes", "`oast/`", "`tests/test_oast.py`", "`lab/oast/`", "byte-for-byte", "identity test",
+                   "no consolidation in this slice", "pull request 13"):
+        assert phrase in note, f"the two-homes note does not say {phrase!r}"
+
+
 def test_runtime_md_names_why_guarded_calls_stay_refused_under_runsc():
     """The measured row keeps what was measured and says in one sentence why
     the refusal is structural."""
@@ -538,6 +581,9 @@ def _safety_rate(data: dict, entry: dict) -> str:
         return text
     if "--gap" in argv:
         gap = argv[argv.index("--gap") + 1]
+        # A profile that sends once (replay.send, profile.validate) has no gap to state.
+        if data["inputs"]["sends"]["max"] == 1:
+            return "1 send"
         unit = "second" if gap == "1" else "seconds"
         return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
     if data["build"] == "agent-scan":
@@ -629,16 +675,17 @@ def test_web_md_claims_no_egress_proxy():
     assert "refused until M3b" not in replay
 
 
-def test_web_md_and_the_active_readme_say_oast_is_a_dependency_held_inert():
-    """docs/tools/web.md and zap-active/README.md say the active image keeps the pinned oast
-    add-on as a dependency of ascanrules, what holds it inert, and that turning a service on is the out-of-band
-    application security testing (OAST) server pull request's; neither still lists oast on the keep-out list."""
+def test_web_md_and_the_active_readme_say_oast_is_a_dependency_inert_until_an_oast_call():
+    """docs/tools/web.md and zap-active/README.md say the active image keeps
+    the pinned oast add-on as a dependency of ascanrules, what holds it inert on a normal run, and that an out-of-band
+    application security testing (OAST) call with `--oast-listener` points it at Knight's lab listener while the
+    build check refuses any public OAST server; neither still lists oast on the keep-out list."""
     web = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
     active = web.split("**What runs on knight-net: the `active` profile.**", 1)[1].split("### Playwright", 1)[0]
     readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
     for name, text in (("web.md", active), ("README.md", readme)):
         for phrase in ("`oast`", "`oast-beta-0.26.0.zap`", "dependency", "loopback", "no service", "counters", "(OAST)",
-                       "server pull request", "its own decision"):
+                       "`--oast-listener`", "public OAST server", "a BOAST or interactsh instance", "Path A"):
             assert phrase in text, (name, phrase)
         assert "the out-of-band callback add-on (`oast`)" not in text, name
         # The listener check reads the two TCP tables alone, so the docs claim no more than TCP.
@@ -649,6 +696,294 @@ def test_web_md_and_the_active_readme_say_oast_is_a_dependency_held_inert():
         assert "keeps its statistics in memory" in text and "means no counter moved" in text, name
         # After the scan, before the report, the TCP tables are read again.
         assert "after the scan, before the report, it reads the TCP socket tables again" in text, name
+
+
+def test_the_decision_records_and_web_md_describe_the_callback_route_as_built():
+    """Decision 0023 gains a dated note on the route and its two follow-ups, decision 0019
+    a dated note on the callback reproduce block (a note, never a rewrite), and docs/tools/web.md a paragraph on how
+    knight verify confirms a blind finding; and the code holds what the pages name."""
+    adr = " ".join((ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text().split())
+    note = adr.split("- Note, 2026-11-29: M3b pull request 4 builds the callback confirmation as follows", 1)[1]
+    for phrase in ("ZAP raises no alert of its own for the callback rule", "exactly one token at the finding's place", "by a full match on its one shape",
+                   "never from a reply or from an alert's free text", "the container's id and the time the daemon says it last started",
+                   "the log's last index", "a `callback_read` chain entry", "never an address", "its index is above the recorded last index",
+                   "a late callback still counts", "there is no rule on the sender", "reads inconclusive", "judged again",
+                   "a token Knight makes itself and records before the tool runs", "the peer address and the arrival time",
+                   "the separate callback network"):
+        assert phrase in note, phrase
+    finding = " ".join((ROOT / "docs" / "decisions" / "0019-finding-record.md").read_text().split())
+    dated = finding.split("- 2026-11-29: a web finding of a blind rule is verified by a callback, not a replay", 1)[1]
+    for phrase in ("changes nothing for a replayed finding", "`callback`", "`run_id`, `chain_seq` and `evidence_sha256`", "`callback_read`",
+                   "`source_entry`", "`read_entry`", "`interaction_index` and `interaction_sha256`", "It names no address",
+                   "the replay fields or for the callback block", "`findings.problems`", "The three verdict kinds are unchanged",
+                   "judges it again as it reads", "stops the listing", "An inconclusive one moves nothing"):
+        assert phrase in dated, phrase
+    # A note, not a rewrite: the note of 2026-11-03 it adds to is still there, word for word where it starts.
+    assert "- 2026-11-03: the schema takes two ids, `knight.finding/1` and `knight.finding/2`" in finding
+    web_md = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    para = web_md.split("**Confirmed by a callback.**", 1)[1].split("**", 1)[0]
+    for phrase in ("`callback` section", "ZAP rule 40046", "(OAST)", "ZAP raises no alert of its own for the rule",
+                   "\"Blind server-side request forgery probe\"", "the listener's address in no record", "makes no call for such a candidate",
+                   "sends the target nothing", "a `callback_read` chain entry", "its container's id and its start time alone, never an address",
+                   "the last scan that reported it", "by a full match on the token's one shape", "an interaction above that snapshot carries any of those tokens",
+                   "a request carrying this call's token reached Knight's listener after the call began", "It names no sender",
+                   "`not_reproduced` when the listener was observed", "holds no token at that place", "judges it again at every read",
+                   "stops the listing", "\"no replay call\""):
+        assert phrase in para, phrase
+    from knight import findings, parse, verifier
+
+    assert findings.CALLBACK_READ == "callback_read" and findings.CALLBACK_FIELDS == ("source_entry", "read_entry", "interaction_index", "interaction_sha256")
+    assert findings.CALLBACK_READ_FIELDS == ("run_id", "container", "started_at", "interactions", "evidence_sha256")
+    assert parse.ZAP_PROBE_RULES[40046]["alert"] == "Blind server-side request forgery probe"
+    assert verifier.CALLBACK_DRY.startswith("no replay call")
+
+
+def test_report_md_says_how_a_probe_and_its_callback_appear_in_each_tier():
+    """docs/report.md says a finding a callback confirmed prints callback
+    lines in section 4, in whose words, what the sanitized tier does with it, and that a probe no callback confirmed is
+    listed nowhere and counted in section 6 under the one line whose words are true of it; and the
+    renderer holds the words the page quotes."""
+    from knight import report
+
+    page = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    four = page.split("- **Section 4, findings.**", 1)[1].split("- **Section 5", 1)[0]
+    for phrase in ("A finding a callback confirmed", "callback lines in place of the replay lines", "Knight's own fixed words for a probe of that rule",
+                   "since ZAP reported no alert for it", "\"Confirmed by a callback\"", "names the sealed log, so lint rehashes the log",
+                   "a callback shows that a request carrying the token the scan sent reached Knight's callback listener after the scan began",
+                   "the listener records no sender and no time, so it does not show which host sent the request",
+                   "host, path and parameter name as handles, by the rules for any web finding"):
+        assert phrase in four, phrase
+    six = page.split("- **Section 6, attempts that did not produce a finding.**", 1)[1].split("- **Section 7", 1)[0]
+    for phrase in ("A blind probe no callback confirmed is not a finding and is listed in no section of either tier",
+                   "in both tiers and only when there is one", "each under the one line whose words are true of it",
+                   "Only the first line says the listener recorded no callback", "whether its callback arrived is not known",
+                   "does not print \"Every finding was verified\"", "A probe in any other state stops the render",
+                   "The summary's counts of verified and candidate findings leave them out",
+                   "A probe a callback confirmed and the tester then rejected is listed here as any rejected finding is"):
+        assert phrase in six, phrase
+    # The page quotes each count's words as the renderer prints them, and the old single line is gone from both.
+    for words, _said in report.PROBE_LINES.values():
+        assert f"\"{words}: N\"" in six, words
+    assert "Blind probes no callback confirmed: N" not in page and "whose callback Knight's listener did not record" not in page
+    # The hash of an interaction is the listener's own figure, and the page and the line both say so.
+    for phrase in ("the interaction's SHA-256 is the listener's own figure, for bytes Knight does not keep", "never copies those bytes out",
+                   "nothing can check that hash afterwards"):
+        assert phrase in four, phrase
+    assert report.CALLBACK_LIMIT.startswith("A callback shows that a request carrying the token this scan sent reached Knight's callback listener after the scan began.")
+    assert "records no sender and no time, so it does not show which host sent the request." in report.CALLBACK_LIMIT
+    source = (ROOT / "src" / "knight" / "report.py").read_text()
+    assert 'f"{counted}: {len(held)}. {said}"' in source and '"Confirmed by a callback: run "' in source
+    assert "its own figure, for bytes Knight does not keep" in source and "PROBES_NOT_LISTED" not in source
+
+
+def test_web_md_describes_the_callback_path_and_the_metadata_stop():
+    """docs/tools/web.md says what the callback path is held to (the listener as a second
+    guard address, never a target, no public ingress in this version, no route off the lab yet) and
+    describes the metadata stop as built: reachability only, a harness-only field, never-auto credential_use, and cover
+    in waiting while nothing sets the field. The code holds what the paragraph names."""
+    web_md = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    para = web_md.split("**The callback path's limits, and the metadata stop.**", 1)[1].split("**", 1)[0]
+    for phrase in ("plants the address of Knight's callback listener and never dials it", "the callback comes from the target",
+                   "opens the one approved target and nothing else, for an OAST call too",
+                   "a connection from the scan's own container to the listener is dropped",
+                   "would confirm a finding the target never made", "no call is handed one",
+                   "by its recorded address, never by a name an operator could set", "never a scan target and carries no finding",
+                   "no public OAST ingress in this version (owner decision D5)", "no interactsh or BOAST server", "no delegated name off the lab",
+                   "refuse any callback address that is not the lab listener", "a blind class is tested in the lab alone",
+                   "the gate proves the address is Knight's recorded listener",
+                   "no route off the lab before M3b pull request 13", "reached a cloud metadata address stops at reachability",
+                   "fetches nothing from it", "the harness-only field `metadata_reach`", "the never-auto effect `credential_use`",
+                   "its own signed approval at every autonomy level", "`autonomy.allow_never_auto`",
+                   "lifts that only for a call that is not exploit class web work",
+                   "only where a standing approval or the autonomous level would otherwise run the call",
+                   "signed-only whenever it carries `credential_use`", "a listener address that is not loopback, the listener's name or a private address",
+                   "A `metadata_reach` that is not a cloud metadata address is refused outright",
+                   "No profile and no planner rule sets the field yet", "cover in waiting, not live cover"):
+        assert phrase in para, phrase
+    from knight import run
+
+    assert "metadata_reach" in run.HARNESS_ONLY and "callback_address" in run.HARNESS_ONLY
+    rego = (ROOT / "policy" / "gate.rego").read_text()
+    # The rule that gives a metadata reach its effect, as the gate writes it.
+    assert 'call_effects contains "credential_use" if {\n\tmetadata_reach_present\n\tmetadata_reach_address\n}' in rego
+    # Nothing sets the field yet: no profile and no planner rule names it.
+    for folder in ("profiles", "src/knight/rules"):
+        for path in sorted((ROOT / folder).rglob("*")):
+            if path.is_file() and path.suffix in (".yaml", ".py"):
+                assert "metadata_reach" not in path.read_text(), path
+
+
+def test_threat_model_says_the_scans_guard_opens_no_second_address_and_no_public_ingress():
+    """docs/threat-model.md's boundary row for the callback
+    listener says the scan plants its address and never dials it, so the scan's guard opens the one approved target
+    alone, that the listener is never a scan target, with no public ingress in this version, and the gate's table holds
+    a row for the metadata stop whose named tests exist."""
+    threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+    listener = next(line for line in threat if line.startswith("| B10 | Lab application to Knight's callback listener |"))
+    for phrase in ("scan plants its address and never dials it", "the scan's guard opens the one approved target alone",
+                   "drops a connection from the scan's own container to the listener",
+                   "is never a scan target", "confirms only an interaction whose token matches the call's own",
+                   "an image built locally on a base pinned by digest", "the gate proves the address is Knight's recorded listener",
+                   "There is no public OAST ingress in this version (owner decision D5)", "refuse any callback address that is not this listener",
+                   "`knight-net` has no route off the lab before M3b pull request 13"):
+        assert phrase in listener, phrase
+    stop = next(line for line in threat if line.startswith("| Elevation of privilege | A finding proves server-side request forgery to a cloud metadata address"))
+    for phrase in ("stops at reachability", "the harness-only field `metadata_reach`", "which admission drops from an outside caller",
+                   "the never-auto effect `credential_use`", "`autonomy.allow_never_auto`", "is refused outright",
+                   "only for a call that is not exploit class web work", "where a standing approval or the autonomous level would otherwise run the call",
+                   "is signed-only whatever the scope lists",
+                   "Built and tested as cover in waiting", "the reached address is not bound by the approval until a follow-up is built"):
+        assert phrase in stop, phrase
+    rego_tests = (ROOT / "policy" / "gate_metadata_test.rego").read_text()
+    for name in ("test_a_finding_reaching_a_metadata_address_stops_at_reachability",
+                 "test_a_credential_fetch_follow_up_carries_credential_use_so_autonomy_runs_it_only_when_the_scope_names_it",
+                 "test_a_metadata_reach_that_is_not_a_metadata_address_is_denied"):
+        assert f"`{name}`" in stop and f"\n{name} if {{" in rego_tests, name
+    unit_tests = (ROOT / "tests" / "test_gate_metadata.py").read_text()
+    for name in ("test_a_metadata_reach_follow_up_runs_signed_and_autonomy_runs_it_only_when_the_scope_names_credential_use",
+                 "test_no_shipped_planner_rule_proposes_a_metadata_reach_follow_up"):
+        assert f"`{name}`" in stop and f"\ndef {name}(" in unit_tests, name
+    # The roadmap's M3b row says the callback half is built in the lab alone and that its live test has not yet passed in CI.
+    row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
+    assert "M3b pull request 4 builds the callback half of the second sentence in the lab alone" in row
+    assert "Its live test, `tests/live/test_oast_live.py`, is written and has not yet passed in the CI `lab-3` job" in row
+    lab_3 = (ROOT / ".github" / "workflows" / "ci.yml").read_text().split("\n  lab-3:\n", 1)[1].split("\n  repo-checks:\n", 1)[0]
+    assert "tests/live/test_oast_live.py" in lab_3
+    assert "there is no public OAST ingress in this version" in row
+
+
+def test_decision_0023_notes_that_the_scans_guard_opens_no_second_address():
+    """Decision 0023 holds a dated note that the second address stays shut, a note and never a rewrite
+    of the note of 2026-11-28 it corrects, and the run loop is built as the note says: the gate is handed the callback
+    fields, and the guard is handed no callback."""
+    adr = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
+    note = next(line for line in adr.splitlines() if line.startswith("- Note, 2026-11-29, the second address stays shut:"))
+    for phrase in ("The real scan never dials the listener", "the callback comes from the target, which is outside the scan's guard",
+                   "counted no connection on the guard's callback leg", "confirmed a finding the target never made",
+                   "the run loop hands the scan's guard no callback", "opens the one approved target and nothing else for an OAST call as for any other",
+                   "a connection from the scan's own container to the listener is dropped",
+                   "The gate is still handed the callback fields and still proves the planted address is Knight's recorded listener",
+                   "now holds for every call with no exception", "stays as it is, with its tests, and no call uses it", "by a decision of its own"):
+        assert phrase in note, phrase
+    # The note of 2026-11-28 it corrects is still there, word for word where it starts.
+    assert "- Note, 2026-11-28: M3b pull request 4 adds an out-of-band application security testing (OAST) ingress" in adr
+    source = (ROOT / "src" / "knight" / "run.py").read_text()
+    assert 'call["callback_address"] = oast_endpoint.address' in source and 'call["callback_port"] = oast_endpoint.port' in source
+    # No call of the run loop hands a guard a callback: neither keyword is written anywhere in it.
+    assert source.count("container.Isolation(") == 2 and "callback=" not in source and "oast=" not in source
+    from knight import container
+
+    assert (container.Isolation.__dataclass_fields__["callback"].default, container.Isolation.__dataclass_fields__["oast"].default) == (None, False)
+
+
+def test_the_pages_say_what_the_security_fix_round_changed_in_the_callback_path():
+    """Decision 0023 holds one more dated note, a note
+    and never a rewrite of the notes it corrects, and web.md, the threat model, the two listener readmes, the wrapper's
+    readme and the binding's docstring say what is built: any of the scan's own tokens at a place confirms, one token
+    at two places is refused, the wrapper's baseline is the token in a raw request line, a scope target that covers the
+    listener refuses an out-of-band call in words of its own, as a target off the listener's network does in the
+    listener proof's, and the hash of an interaction is the listener's own figure. They also say what stays as it was:
+    a call that is not an out-of-band call is not checked against the listener's address. The code holds
+    what the pages name."""
+    adr = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
+    note = next(line for line in adr.splitlines() if line.startswith("- Note, 2026-11-29: four things in the notes above are built otherwise"))
+    for phrase in ("built otherwise, and this note holds", "The first note of 2026-11-29 says exactly one token at the finding's place",
+                   "takes every token the scan's own vouched record holds at that place", "carries any of them confirms the finding and is the one the verdict cites",
+                   "Every such token is that scan's own, so nothing foreign is accepted", "A place with no token reads inconclusive",
+                   "refuses a scan report in which one token sits in records of two places",
+                   "A token found in the request line of any request in ZAP's history that is not the active scan's own is one the scan did not make",
+                   "on any path or under any name, whether it stands as written or with its percent escapes undone once", "has no request line to read fails the call closed",
+                   "refused when any scope target covers the listener (its address, a range that holds it, or a name the scope's resolved record points at it)",
+                   "in fixed words of its own", "when its own target is not on the listener's network",
+                   "The run loop reads the listener for an OAST call alone", "a call that is not one is not checked against the listener's address",
+                   "A name the scope lists with no resolved record the gate cannot place", "an earlier decision closes that case within one engagement from the verifier", "A second engagement scanning the same listener the verifier does not see, so that case stays open",
+                   "Reading the listener before every call was weighed and not built", "to a temporary name it then renames",
+                   "the listener's own figure for bytes Knight does not keep", "No copy-out is built"):
+        assert phrase in note, phrase
+    # The notes it corrects are still there, word for word where they start.
+    for start in ("- Note, 2026-11-29: M3b pull request 4 builds the callback confirmation as follows", "- Note, 2026-11-29, the second address stays shut:"):
+        assert start in adr, start
+    web_md = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    confirmed = web_md.split("**Confirmed by a callback.**", 1)[1].split("**", 1)[0]
+    for phrase in ("A token found in the request line of any request that is not the scan's own is one the scan did not make",
+                   "on any path and under any name, whether it stands as written or with its percent escapes undone once", "has no request line to read fails the call closed",
+                   "refuses a scan report in which one token sits in records of two places", "gives every token it sent at the finding's place",
+                   "Every such token is that scan's own, so none is foreign", "the verdict cites the first such interaction in the log's own order",
+                   "no interaction above the snapshot carries any of them"):
+        assert phrase in confirmed, phrase
+    assert "exactly one token" not in confirmed and "the one token it sent" not in confirmed
+    limits = web_md.split("**The callback path's limits, and the metadata stop.**", 1)[1].split("**", 1)[0]
+    for phrase in ("The gate holds that for an OAST call, the one call the harness reads the listener for",
+                   "refused too when any scope target covers the listener", "as a range that holds it (the lab network listed whole among them)",
+                   "in fixed words of its own: \"the scope covers Knight's own callback listener, so callback calls are refused\"",
+                   "A call that is not an OAST call is not checked against the listener's address",
+                   "a scope that covers the listener can send such a call to it",
+                   "a name the scope lists with no resolved record the gate cannot place", "A second engagement scanning the same listener is not protected",
+                   "when its own target is not on the listener's network"):
+        assert phrase in limits, phrase
+    assert "every call, not for an OAST call alone" not in web_md
+    row = next(line for line in (ROOT / "docs" / "threat-model.md").read_text().splitlines() if line.startswith("| B10 |"))
+    assert "an OAST call is refused when its target is the listener, when the scope's addresses, ranges or resolved record cover the listener, or when its own target is off the listener's network" in row
+    assert "a name the scope lists with no resolved record the gate does not see, which knight verify closes within one engagement" in row and "a second engagement scanning the same listener stays open" in row
+    # The two places that still said a call opens the listener say what is built, plants and never dials.
+    readme = " ".join((ROOT / "oast" / "README.md").read_text().split())
+    for phrase in ("plants this listener's address in the requests it sends and never dials it", "the callback comes from the lab application",
+                   "opens its one approved target and nothing else", "a connection from the scan's own container to this listener is dropped",
+                   "to a temporary name that is then renamed, so the hash name holds a whole request or nothing",
+                   "never copies the raw bytes out", "the listener's own figure for bytes Knight does not keep"):
+        assert phrase in readme, phrase
+    assert "second guard address" not in readme and "in addition, this listener" not in readme and "The raw bytes are the evidence" not in readme
+    lab_readme = " ".join((ROOT / "lab" / "oast" / "README.md").read_text().split())
+    assert "never copies the raw bytes out" in lab_readme and "the listener's own figure for bytes Knight does not keep" in lab_readme
+    from knight import binding, parse, run
+    from knight.verify import web
+
+    doc = " ".join(binding.network_mode.__doc__.split())
+    assert "may plant the address of Knight's callback listener" in doc and "plants the address and never dials it" in doc
+    assert "the scan's guard opens no second address" in doc and "also opens Knight's callback listener" not in doc
+    active_readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    for phrase in ("A token found in the request line of any request in the history that is not the active scan's own is one the scan did not make",
+                   "searched as raw text, and with its percent escapes undone once, and never parsed",
+                   "on the path and parameter it was served at or on any other", "has no request line to read fails the call with no report"):
+        assert phrase in active_readme, phrase
+    # The code the pages name.
+    source = (ROOT / "src" / "knight" / "run.py").read_text()
+    # The listener is read inside the branch an OAST call alone takes, and its three fields are set there.
+    branch = source.split("if is_oast_call(call, values, catalog_raw):", 1)[1].split("verified_scope = prover.attach_address(", 1)[0]
+    assert source.count("lab.oast_listener_endpoint(") == 1 and "oast_endpoint = lab.oast_listener_endpoint(oast_daemon)" in branch
+    assert 'call["oast_listener"] = oast_endpoint.address' in branch
+    assert "knight lab down" in run.OAST_NO_SNAPSHOT and "knight lab up --oast" in run.OAST_NO_SNAPSHOT
+    rego = (ROOT / "policy" / "gate.rego").read_text()
+    assert "not scope_covers_listener" in rego and "net.cidr_contains(input.oast_network, resolved_address)" in rego
+    assert 'deny contains "the scope covers Knight\'s own callback listener, so callback calls are refused" if {' in rego
+    assert callable(web.callback_tokens) and not hasattr(web, "callback_token")
+    assert parse.ZAP_PROBE_PLACE == ("scheme", "host", "port", "method", "path", "param")
+    active = (ROOT / "zap-active" / "active.py").read_text()
+    assert "def held_tokens(" in active and "token not in baseline" in active and "has no request line to read" in active
+    for copy in (ROOT / "oast" / "listener.py", ROOT / "lab" / "oast" / "listener.py"):
+        text = copy.read_text()
+        assert "os.replace(partial, path)" in text and 'open(path, "xb")' not in text, copy
+        assert "the listener's own figure for bytes Knight does not keep" in " ".join(text.split()), copy
+
+
+def test_the_active_readme_says_how_an_oast_call_records_what_it_sent():
+    """zap-active/README.md says ZAP raises no alert of its own for the callback rule, that the wrapper reads
+    what the scan sent from ZAP's own history for an out-of-band application security testing (OAST) call only, the one
+    exact form a record is made for, what a record holds and does not, that a planted link makes none, and that a cap
+    passed fails the call; and the wrapper holds what the page names."""
+    readme = " ".join((ROOT / "zap-active" / "README.md").read_text().split())
+    for phrase in ("ZAP raises no alert of its own for the callback rule", "For an OAST call only", "ZAP's own message history",
+                   "sending the target nothing more", "(`callback_probes` in `active.py`)", "the whole of `http://<listener>:<port>/<token>`",
+                   "the method, the URL without its query, the parameter's name and the token", "`knightCallbackProbes`",
+                   "never among ZAP's alerts", "The listener's address is in no record",
+                   "a link the target planted makes no record", "capped by count and by size", "fails the call with no report",
+                   "only when its listener later records a request carrying that token",
+                   "A plain active scan makes none of these reads"):
+        assert phrase in readme, phrase
+    active = (ROOT / "zap-active" / "active.py").read_text()
+    assert "def callback_probes(" in active and 'PROBES_KEY = "knightCallbackProbes"' in active
+    for cap in ("HISTORY_MAX_MESSAGES", "HISTORY_MAX_SENT", "HISTORY_MAX_BYTES"):
+        assert f"if int(total) > {cap}" in active or f"if len(ids) > {cap}" in active or f"if read > {cap}" in active, cap
 
 
 # The words the docs give the wrapper's refusal of an IPv6 literal
@@ -1795,3 +2130,31 @@ def test_the_web_page_defines_the_replays_request_hash_as_the_replay_does():
             "written except for an http request line in absolute form;") in records
     replay = " ".join((ROOT / "replay" / "replay.py").read_text().split())
     assert "`request_sha256` of the request as the target receives it, in origin form, which is the exact bytes written except for an http request line in absolute form" in replay
+
+
+def test_web_md_names_the_send_profile_its_methods_and_the_change_keys():
+    """The docs commit: web.md's replay section says which profile sends a body, its methods, one send,
+    the cap, the signature and knight-net rules, every change log key and undo word read from changelog.py (one source),
+    what a null outcome means, and where a body is kept; the cleanup attestation template, the roadmap and grc.md say
+    the change log exists. Failed before the paragraphs were written."""
+    from knight import changelog
+
+    page = (ROOT / "docs" / "tools" / "web.md").read_text()
+    paragraphs = page.split("\n\n")
+    send = next(p for p in paragraphs if p.startswith("**The send profile.**"))
+    for phrase in ("POST, PUT, `PATCH` or DELETE", "once", "8192 bytes", "its own signed approval", "only on knight-net", "`knight verify` never calls it"):
+        assert phrase in send, phrase
+    log = next(p for p in paragraphs if p.startswith("**Change log.**"))
+    for key in (*changelog.KEYS, *changelog.OUTCOME_KEYS, "change_outcome"):
+        assert f"`{key}`" in log, key
+    for word in (*set(changelog.UNDO.values()), changelog.SEE_EVIDENCE):
+        assert f"`{word}`" in log, word
+    for phrase in ("treat a null as changed", "treat a change with no outcome the same way", "until that container is removed", "sealed run record",
+                   "Knight undoes nothing itself", "at most 1,024 characters"):
+        assert phrase in log, phrase
+    template = (ROOT / "templates" / "cleanup-attestation.md").read_text()
+    assert "(planned). At the end" not in template and "`change_outcome`" in template and "or no outcome at all" in template
+    roe = (ROOT / "templates" / "rules-of-engagement.md").read_text()
+    assert "change log (planned)" not in roe and "Knight undoes nothing itself" in roe
+    for doc in ("docs/roadmap.md", "docs/grc.md"):
+        assert "Hand-filled today from the change log Knight writes in the audit chain" in (ROOT / doc).read_text(), doc

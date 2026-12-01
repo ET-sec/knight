@@ -208,7 +208,7 @@ def test_the_repository_passes(check_repo, monkeypatch):
 
 
 PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "lab/agents", "lab/assistant", "lab/counter",
-                 "lab/ledgerapi", "lab/ledgerline", "lab/lure", "mcp-call", "mcpfuzz", "osint", "replay")
+                 "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call", "mcpfuzz", "oast", "osint", "replay")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -228,14 +228,14 @@ BEFORE = {
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
 }
-COMPILED = {"agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "osint", "replay"}
+COMPILED = {"agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "replay"}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)
 def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder):
     # The check counted a guard the shell never runs, after a `#` on a continued line, or
     # after `exit 0 &&`, `set -n &&` or `exec true &&`. So each image's cleanup RUN, read as Docker reads it, is one
-    # allowed text whole: PYTHON_CLEANUP_COMPILED where the standard library is compiled, PYTHON_CLEANUP for the lab's four.
+    # allowed text whole: PYTHON_CLEANUP_COMPILED where the standard library is compiled, PYTHON_CLEANUP for the lab's images.
     text = (REPO / folder / "Dockerfile").read_text()
     runs = [inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst]
     assert len(runs) == 1, folder

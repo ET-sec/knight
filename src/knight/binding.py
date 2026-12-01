@@ -102,6 +102,10 @@ ISOLATION = "runc"
 ISOLATION_MIN = "runc"
 # A tool runs behind a guard open to one address (container.GUARDED); there is `none` (container.NONE) as well, which no profile uses yet.
 NETWORK_MODE = container.GUARDED
+# The fixed port the egress guard opens for Knight's callback listener on an out-of-band application security testing
+# (OAST) call, the one oast/listener.py binds. The listener's runtime address is a harness-only input the gate reads
+# at call time and varies per lab-up, so it is never bound here; only the membership and this fixed port are.
+CALLBACK_PORT = 8888
 # Copies of the limits container.container_argv passes when a profile names none. A change to its literals reaches
 # the hash only through these copies; test_a_profile_that_names_no_limits_hashes_the_containers_defaults fails
 # until they match again.
@@ -221,7 +225,7 @@ def members(
         "holder_image": holder_image,
         "resolver": lookup,
         "isolation": str(prof.data.get("isolation", ISOLATION)),
-        "network_mode": {"kind": NETWORK_MODE, "port": port},
+        "network_mode": network_mode(entry, catalog_profile, port),
         "limits": {
             "memory": str(prof.data.get("memory", DEFAULT_MEMORY)),
             "pids": str(prof.data.get("pids", DEFAULT_PIDS)),
@@ -238,6 +242,20 @@ def members(
     if proxied is not None:
         bound["egress_proxy"] = proxied
     return bound
+
+
+def network_mode(entry: dict[str, Any], catalog_profile: str | None, port: int | None) -> dict[str, Any]:
+    """The guarded network the call runs on: its kind and the one target port the guard opens. A call whose profile
+    the catalog lists under `oast` (gate.rego oast_profile) may plant the address of Knight's callback listener, with
+    CALLBACK_PORT in it, so the hash binds the oast membership and that fixed port; every other call carries neither
+    key and keeps its hash. It plants the address and never dials it: the scan's guard opens no second address, and the
+    callback comes from the target. The listener's runtime address is not bound: it is a harness-only
+    input the gate reads at call time and varies per lab-up."""
+    mode: dict[str, Any] = {"kind": NETWORK_MODE, "port": port}
+    if catalog_profile is not None and catalog_profile in (entry.get("oast") or []):
+        mode["oast"] = True
+        mode["callback_port"] = CALLBACK_PORT
+    return mode
 
 
 def max_output_mb(tool: str, entry: dict[str, Any]) -> int:

@@ -68,6 +68,9 @@ checks_but_approval if {
 	not address_never_connect
 	environments_sound
 	staging_ok
+	callback_ok
+	not listener_is_target
+	metadata_reach_ok
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -161,6 +164,98 @@ port_ok if {
 port_ok if {
 	one_port_profile
 	valid_port(input.egress_port)
+}
+
+# --- out-of-band application security testing (OAST) callback --------------
+
+# A profile the catalog lists under `oast` plants Knight's own callback listener's
+# address in the requests it sends, so the lab application can call back out of
+# band; the scan never dials the listener. The membership is
+# read from the tool's entry exactly as single_port is.
+oast_profile if {
+	tool_runnable
+	input.profile in object.get(tools[input.tool], "oast", [])
+}
+
+# Knight records the running listener in harness-only input fields the harness
+# sets from the started listener at call time. input.oast_listener is the listener
+# address, input.oast_port the fixed port the listener binds, and
+# input.oast_network the lab network it runs in, a CIDR Knight writes. These are
+# harness-only (run.HARNESS_ONLY), so admission drops any value an operator or
+# outside caller supplies, exactly as it drops resolved_address; the signed scope
+# never names the listener, and a signed-scope read-back could never hold the
+# runtime address, known only at lab-up. With no well-formed record there is no
+# listener, so no callback can open.
+oast_recorded if {
+	is_string(input.oast_listener)
+	is_ip(canonical(input.oast_listener))
+	valid_port(input.oast_port)
+	is_string(input.oast_network)
+	net.cidr_is_valid(input.oast_network)
+}
+
+# The callback plants Knight's recorded listener and nothing else: the one
+# recorded address, on the one recorded port, inside the recorded lab network,
+# and never an excluded, decoy or never-connect address. The call's own target
+# sits on that same network: a planted listener address means something only to
+# a host that can reach the listener, and off that network it would name some
+# other host of the target's own network, one Knight does not own and the scope
+# does not list.
+callback_is_listener if {
+	oast_recorded
+	c := canonical(input.callback_address)
+	is_ip(c)
+	c == canonical(input.oast_listener)
+	input.callback_port == input.oast_port
+	net.cidr_contains(input.oast_network, c)
+	not address_excluded(c)
+	not address_is_decoy(c)
+	not never_connect_row(c)
+	net.cidr_contains(input.oast_network, resolved_address)
+}
+
+# A scope target covers an address when it is that address, a range that holds
+# it, or a name the scope's own resolved record points at it, as an exclusion
+# covers one (address_excluded).
+scope_target_covers(a) if {
+	some e in data.scope.targets
+	address_in_entry_or_resolved(e, a)
+}
+
+# The scope covers Knight's recorded listener: a scope that lists the lab
+# network as a range covers it as surely as one that lists its address. Under
+# such a scope a call that is not a callback call may take the listener as its
+# target and carry a token to it, so no callback call runs in that engagement,
+# no token is planted, and nothing can be confirmed by it.
+# The refusal has fixed words of its own, so an operator whose scope
+# lists the lab network whole is told why.
+scope_covers_listener if {
+	oast_recorded
+	scope_target_covers(canonical(input.oast_listener))
+}
+
+# A call that opens no callback passes. A call that opens one passes only when
+# its profile is listed under oast, the callback is Knight's own listener, and
+# no scope target covers that listener.
+callback_ok if not "callback_address" in object.keys(input)
+
+callback_ok if {
+	oast_profile
+	callback_is_listener
+	not scope_covers_listener
+}
+
+# The listener is Knight's own infrastructure, never a scan target, by its own
+# rule: once Knight has recorded a listener, a call whose target or resolved
+# address is that listener address is refused, whatever the scope lists.
+listener_is_target if {
+	oast_recorded
+	target == canonical(input.oast_listener)
+}
+
+listener_is_target if {
+	oast_recorded
+	resolved_address == canonical(input.oast_listener)
 }
 
 # An ai lane call to a tool the catalog marks endpoint_bound reaches one model
@@ -813,6 +908,45 @@ target_never_connect if never_connect_row(target)
 
 address_never_connect if never_connect_row(resolved_address)
 
+# The cloud metadata rows, named once: the IPv4 possible-never rows and the five
+# IPv6 cloud-metadata rows of never_connect_ranges (AWS, Oracle, Scaleway and
+# the two Akamai/Google forms). The AS112 rows and the link-local rows are not
+# metadata. gate_metadata_test holds every member inside possible_never_rows or
+# never_connect_ranges, and the AS112 and link-local rows out of this set.
+metadata_rows := possible_never_rows | {
+	"fd00:ec2::/32",
+	"fd20:ce::254/128",
+	"fd00:c1::a9fe:a9fe/128",
+	"fd00:a9fe:a9fe::1/128",
+	"fd00:42::42/128",
+}
+
+# A follow-up names the cloud metadata address its evidence shows a request
+# reached in input.metadata_reach, a harness-only field (run.HARNESS_ONLY, so
+# admission drops any value an outside caller sends). The field is present when
+# the input carries the key at all.
+metadata_reach_present if "metadata_reach" in object.keys(input)
+
+# The reach is a metadata address when it canonicalizes to an address literal
+# inside one of the metadata rows, in either family.
+metadata_reach_address if {
+	c := canonical(input.metadata_reach)
+	is_ip(c)
+	some r in metadata_rows
+	net.cidr_contains(r, c)
+}
+
+# A call that carries no metadata_reach passes. A call that carries one passes
+# only when it is a cloud metadata address; a reach that is anything else, an
+# address outside the metadata rows, a non-address string or a malformed value,
+# is refused outright, since the field is harness-only and never a free pass.
+metadata_reach_ok if not metadata_reach_present
+
+metadata_reach_ok if {
+	metadata_reach_present
+	metadata_reach_address
+}
+
 private_and_small(r) if {
 	net_of(r)
 	some p in private_ranges
@@ -1214,6 +1348,17 @@ call_effects contains e if {
 call_effects contains "off_plan" if {
 	call_class in gated_classes
 	not input.planned == true
+}
+
+# A follow-up whose evidence shows a request reached a cloud metadata address
+# carries never-auto credential_use: Knight records the finding reachable and
+# stops there, so fetching a credential from that address needs a signed
+# approval at every autonomy level. The field is harness-only and this rule is
+# dormant cover until a later part wires a metadata-reach follow-up (decision
+# 0023, note of 2026-11-28); no profile in this plan sets it.
+call_effects contains "credential_use" if {
+	metadata_reach_present
+	metadata_reach_address
 }
 
 uncovered contains e if {
@@ -1966,6 +2111,39 @@ deny contains msg if {
 	msg := sprintf("%q may reach the whole address, so egress_port %v is refused; only single_port profiles carry one", [input.tool, input.egress_port])
 }
 
+# A callback opens Knight's recorded listener alone. One reason for each way it
+# can fail, in fixed words that name no target, address or operator.
+deny contains "a callback address is opened only by a call whose profile the catalog lists under oast" if {
+	"callback_address" in object.keys(input)
+	not oast_profile
+}
+
+deny contains "a callback opens Knight's recorded listener, and Knight has recorded no listener" if {
+	"callback_address" in object.keys(input)
+	oast_profile
+	not oast_recorded
+}
+
+deny contains "a callback opens Knight's recorded listener alone, on its recorded port, inside its recorded network" if {
+	"callback_address" in object.keys(input)
+	oast_profile
+	oast_recorded
+	not callback_is_listener
+}
+
+deny contains "the scope covers Knight's own callback listener, so callback calls are refused" if {
+	"callback_address" in object.keys(input)
+	oast_profile
+	scope_covers_listener
+}
+
+deny contains "Knight's callback listener is never a target" if listener_is_target
+
+deny contains "a metadata reach is set only to a cloud metadata address, and this one is not" if {
+	metadata_reach_present
+	not metadata_reach_address
+}
+
 # One reason for each way an endpoint-bound ai call fails ai_endpoint_ok. The
 # id they name is the harness's, read from the signed scope.
 deny contains msg if {
@@ -2570,6 +2748,27 @@ osint_checks if {
 	osint_source_ok
 	osint_port_ok
 	osint_destination_ok
+	# A main-path-only harness field never rides the osint path. `callback_ok`, `not listener_is_target` and
+	# `metadata_reach_ok` are the same checks the main allow path runs (checks_but_approval), added here for parity
+	# since `deny` never grants; `osint_no_listener_fields` is the structural backstop that refuses an osint call
+	# carrying any of the harness-only listener or metadata fields, so one can never ride to a check this path
+	# omits.
+	callback_ok
+	not listener_is_target
+	metadata_reach_ok
+	osint_no_listener_fields
+}
+
+# The harness-only fields the main allow path opens a second address or a credential effect from
+# (callback_address, callback_port, oast_listener, oast_port, oast_network, metadata_reach). An osint
+# call reaches a third-party source, never a target, so it carries none of them; any one present refuses it.
+osint_no_listener_fields if {
+	not "callback_address" in object.keys(input)
+	not "callback_port" in object.keys(input)
+	not "oast_listener" in object.keys(input)
+	not "oast_port" in object.keys(input)
+	not "oast_network" in object.keys(input)
+	not "metadata_reach" in object.keys(input)
 }
 
 # A lookup whose source the catalog tags with a never-auto effect does not run

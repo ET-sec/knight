@@ -4570,3 +4570,27 @@ def test_a_tool_container_removal_the_daemon_cannot_answer_says_why_it_may_stand
     assert isinstance(left, container.RunError)
     assert str(left) == ("container knight-tool-1 may not have been removed:"
                          " the daemon at unix:///knight-test/other.sock did not answer")
+
+
+# A second guard address for an out-of-band application security testing (OAST) call: Docker.run forwards the isolation's callback, callback_port and
+# oast to guard.start, which opens Knight's listener beside the one approved target. A non-OAST isolation forwards none,
+# so its guard command is byte for byte as before. The fake backend never calls guard.start, so this is the Docker path.
+OAST_GUARDED = replace(GUARDED, callback="172.18.0.9", callback_port=8888, oast=True)
+
+
+def test_docker_run_forwards_the_oast_callback_to_the_guard(backend, monkeypatch):
+    box, log, _ = backend
+    if not isinstance(box, container.Docker):
+        pytest.skip("the fake backend stands in for the guard and never calls guard.start")
+    seen: list[dict[str, object]] = []
+
+    def spy(*a, callback=None, callback_port=None, oast=False, **k):
+        seen.append({"callback": callback, "callback_port": callback_port, "oast": oast})
+        log.append(("start", a[2]))
+        return a[2]
+
+    monkeypatch.setattr(guard, "start", spy)
+    box.run(PROF, ARGV, "knight-nmap:test", OAST_GUARDED, name=NAME, stopped=lambda up: None, ran=lambda: None)
+    assert seen[-1] == {"callback": "172.18.0.9", "callback_port": 8888, "oast": True}
+    box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda up: None, ran=lambda: None)
+    assert seen[-1] == {"callback": None, "callback_port": None, "oast": False}

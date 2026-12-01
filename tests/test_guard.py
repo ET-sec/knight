@@ -1830,6 +1830,38 @@ def test_guard_start_refuses_an_owner_the_script_would_refuse(fake, address, kw,
     assert f.calls == []
 
 
+# --- guard.start passes a callback into the guard, and only for a call whose profile the catalog
+# lists under out-of-band application security testing (OAST) ---
+def test_a_guard_given_a_callback_passes_it_between_the_port_and_the_deadline(fake):
+    f = fake()
+    until = datetime(2026, 10, 29, 12, 30, 5, tzinfo=UTC)
+    guard.start("192.0.2.7", "knight-lab", "g", "r1", "lab-001", "web", port=443, daemon=daemons.lanes(),
+                callback="198.51.100.9", callback_port=8888, oast=True, until=until)
+    guard.start("192.0.2.7", "knight-lab", "h", "r1", "lab-001", "web", port=443, daemon=daemons.lanes(), until=until)
+    oast, plain = [c for c in f.calls if dockerargv.sub(c) == "run"]
+    assert oast[-9:] == ["knight-guard:test", "192.0.2.7", "443", "--callback", "198.51.100.9", "--callback-port", "8888", "--until", "1793277005"]
+    assert plain[-5:] == ["knight-guard:test", "192.0.2.7", "443", "--until", "1793277005"]
+    assert "--callback" not in plain
+
+
+@pytest.mark.parametrize(("kw", "why"), [
+    # A callback on a call the catalog does not list under oast, whatever else is right, is refused in fixed words.
+    ({"port": 443, "callback": "198.51.100.9", "callback_port": 8888}, "only for a call whose profile the catalog lists under oast"),
+    ({"callback": "198.51.100.9", "callback_port": 8888, "oast": True, "resolve": True}, "takes no callback"),
+    ({"port": 443, "callback": "198.51.100.9", "oast": True}, "callback port None is not a whole number from 1 to 65535"),
+    ({"port": 443, "callback": "198.51.100.9", "callback_port": 70000, "oast": True}, "callback port 70000 is not a whole number from 1 to 65535"),
+    ({"port": 443, "callback": "not-an-address", "callback_port": 8888, "oast": True}, "the guard opens one address literal"),
+    ({"port": 443, "callback": "2001:db8::99", "callback_port": 8888, "oast": True}, "a guard opens its callback address in the family of its target"),
+    ({"port": 443, "callback_port": 8888}, "a callback port is opened only with the callback address it opens"),
+], ids=["not-oast", "resolve", "no-port", "port-range", "garbage", "cross-family", "port-without-address"])
+def test_guard_start_refuses_a_callback_the_script_would_refuse(fake, kw, why):
+    f = fake()
+    address = guard.EMBEDDED_RESOLVER if kw.get("resolve") else "192.0.2.7"
+    with pytest.raises(guard.GuardError, match=re.escape(why)):
+        guard.start(address, "knight-lab", "g", "r1", "lab-001", "web", daemon=daemons.lanes(), **kw)
+    assert f.calls == []
+
+
 def test_only_a_brokered_call_starts_its_guard_with_the_brokers_user(monkeypatch):
     # container.Docker.run hands guard.start the broker's user only for a call handed a broker, and no owner keyword
     # at all for any other call, so every other guard starts with the arguments it had.
@@ -2466,6 +2498,87 @@ def test_a_resolve_guard_sets_no_counting_rule(tmp_path):
     assert _counting(_rules(tmp_path, "resolve", "127.0.0.11")) == []
 
 
+# --- A call that names OAST opens its target and Knight's callback listener, and nothing else ------
+# The listener is a second guard address, opened as narrowly as the target: one TCP port, outbound from the tool, its
+# answers in the established state alone, counted on its own connmark bit 0x2, in the target's family. Each test below
+# failed before this commit, where guard.sh refused --callback as unknown.
+CALLBACK = "198.51.100.9"
+V6_CALLBACK = "2001:db8::99"
+CBPORT = "8888"
+COUNT2 = "-m connmark --mark 0x0/0x2"
+MARK2 = f"{COUNT2} -j CONNMARK --set-xmark 0x2/0x2"
+
+
+@pytest.mark.parametrize(("target", "listener"), [(("192.0.2.7", "443"), CALLBACK), ((V6, "443"), V6_CALLBACK)],
+                         ids=["ipv4", "ipv6"])
+def test_a_callback_opens_one_second_address_as_narrowly_as_the_target(tmp_path, target, listener):
+    rules = _rules(tmp_path, *target, "--callback", listener, "--callback-port", CBPORT)
+    t = _family(listener)
+    match = f"-d {listener} -p tcp --dport {CBPORT}"
+    # One outbound accept to the listener on its port, its counting pair and reopen before it on bit 0x2, and its -C.
+    pair = [f"{t} -A OUTPUT {match} {COUNT2}", f"{t} -A OUTPUT {match} {MARK2}", _reopen(t, "-A", match)]
+    accept = rules.index(f"{t} -A OUTPUT {match} -j ACCEPT")
+    assert rules[accept - 3:accept] == pair
+    assert rules[-3:] == [r.replace(" -A ", " -C ", 1) for r in pair]
+    # Its answers come back in the established state alone, with the related state for the control-message errors an
+    # answer may bring; nothing else inbound names the listener, and it opens no bare accept and no second port.
+    assert f"{t} -A INPUT -s {listener} -p tcp --sport {CBPORT} -m conntrack --ctstate ESTABLISHED -j ACCEPT" in rules
+    inbound = [r for r in rules if " -A INPUT " in r and listener in r.split()]
+    assert all(" --ctstate ESTABLISHED " in r or " --ctstate RELATED " in r for r in inbound), inbound
+    assert not any(r.endswith(f"-d {listener} -j ACCEPT") or r.endswith(f"-s {listener} -j ACCEPT") for r in rules)
+
+
+def test_a_callback_leg_is_counted_apart_from_the_target_leg_on_its_own_bit(tmp_path):
+    # The target leg counts on bit 0x1 and the listener leg on bit 0x2, so a counts read tells the two apart.
+    rules = _rules(tmp_path, "192.0.2.7", "443", "--callback", CALLBACK, "--callback-port", CBPORT)
+    target = [r for r in _counting(rules) if "192.0.2.7" in r]
+    listener = [r for r in _counting(rules) if CALLBACK in r]
+    assert target and listener
+    assert all("0x0/0x1" in r or "0x1/0x1" in r or r.endswith(REOPEN) for r in target)
+    assert all("0x2" in r or r.endswith(REOPEN) for r in listener)
+    assert not any("0x2" in r for r in target) and not any("0x0/0x1" in r or "0x1/0x1" in r for r in listener)
+
+
+def test_a_brokered_callback_leg_carries_the_brokers_owner_too(tmp_path):
+    # When the call is brokered, the listener leg is at least as narrow as the target: it carries the owner match too.
+    rules = _rules(tmp_path, "192.0.2.7", "443", "--owner", OWNER, "--callback", CALLBACK, "--callback-port", CBPORT)
+    assert f"iptables -A OUTPUT -d {CALLBACK} -p tcp --dport {CBPORT} {OWNER_MATCH} -j ACCEPT" in rules
+    assert f"iptables -A OUTPUT -d {CALLBACK} -p tcp --dport {CBPORT} {OWNER_MATCH} {COUNT2}" in rules
+
+
+def test_an_ipv6_callback_is_route_checked_like_an_ipv6_target(tmp_path):
+    rules = _rules(tmp_path, V6, "443", "--callback", V6_CALLBACK, "--callback-port", CBPORT)
+    assert [r for r in rules if r.startswith("ip -6 route get ")] == [f"ip -6 route get {V6}", f"ip -6 route get {V6_CALLBACK}"]
+
+
+@pytest.mark.parametrize(("args", "why"), [
+    (("192.0.2.7", "443", "--callback", "2001:db8::99", "--callback-port", "8888"),
+     "a guard opens its callback address in the family of its target, and 2001:db8::99 is not 192.0.2.7's family"),
+    ((V6, "443", "--callback", "198.51.100.9", "--callback-port", "8888"),
+     "a guard opens its callback address in the family of its target, and 198.51.100.9 is not 2001:db8::7's family"),
+    (("192.0.2.7", "443", "--callback", "224.0.0.1", "--callback-port", "8888"),
+     "a guard opens one host, and 224.0.0.1 is a multicast address, which reaches many"),
+    (("192.0.2.7", "443", "--callback", "not-an-address", "--callback-port", "8888"),
+     "a guard opens one address literal, a dotted quad of four decimal parts from 0 to 255 with no leading zero or lowercase IPv6 as Python prints it, and its address is neither"),
+    (("192.0.2.7", "443", "--callback", "198.51.100.9"), "a callback opens one port on Knight's listener; --callback needs --callback-port"),
+    (("192.0.2.7", "443", "--callback", "198.51.100.9", "--callback-port", "70000"), "port out of range"),
+    (("192.0.2.7", "443", "--callback", "198.51.100.9", "--callback-port", "08888"), "a port is written without a leading zero, since iptables reads a leading zero as octal"),
+    (("resolve", "127.0.0.11", "--callback", "198.51.100.9", "--callback-port", "8888"), "a resolve guard opens Docker's resolver alone and takes no callback"),
+], ids=["v4-target-v6-callback", "v6-target-v4-callback", "multicast", "garbage", "no-port", "port-range", "port-zero", "resolve"])
+def test_guard_sh_refuses_a_callback_it_cannot_open_before_any_rule(tmp_path, args, why):
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 2 and "ready" not in proc.stdout, (proc.stdout, proc.stderr)
+    assert proc.stderr == f"{why}\n"
+    assert rules == [] and not _ready_file(tmp_path).exists()
+
+
+def test_guard_sh_refuses_a_callback_port_with_no_callback_address(tmp_path):
+    proc, rules = _guard_sh(tmp_path, "192.0.2.7", "443", "--callback-port", "8888")
+    assert proc.returncode == 2 and rules == []
+    # Its own argument never read, --callback-port falls to the deadline check, which takes only --until.
+    assert proc.stderr == "after the address and port a guard takes only --until and a whole number of seconds since 1970\n"
+
+
 def _refusing(tmp_path: Path, family: str, refused: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run guard.sh for a brokered guard of `family` whose iptables or ip6tables stand-in refuses every command whose
     words, with a space on each side, match the shell pattern `refused`, as a kernel with no connmark match would, and
@@ -2579,6 +2692,22 @@ def _pair(count: object, again: object = 0) -> str:
     return PAIR_V4.format(count=count, again=again)
 
 
+# The callback leg's counting pair and reopen rule, as the guard image would list them in the same outbound chain: to
+# Knight's listener on bit 0x2, no owner, right before the callback accept. Its spacing collapses the same way the
+# target pair's does when counts splits a line.
+CBPAIR_V4 = """\
+       {count}      180            tcp  --  *      *       0.0.0.0/0            198.51.100.9         tcp dpt:8888 connmark match  0x0/0x2
+       3      180 CONNMARK   tcp  --  *      *       0.0.0.0/0            198.51.100.9         tcp dpt:8888 connmark match  0x0/0x2 CONNMARK or 0x2
+       {again}      120            tcp  --  *      *       0.0.0.0/0            198.51.100.9         tcp dpt:8888 flags:0x17/0x02 ctstate ESTABLISHED
+      21     1460 ACCEPT     tcp  --  *      *       0.0.0.0/0            198.51.100.9         tcp dpt:8888
+"""
+
+
+def _cbpair(count: object, again: object = 0) -> str:
+    """CBPAIR_V4 with `count` on the callback pair's counting rule and `again` on its reopen rule."""
+    return CBPAIR_V4.format(count=count, again=again)
+
+
 LISTED_V6 = """\
 Chain OUTPUT (policy DROP {dropped} packets, 0 bytes)
     pkts      bytes target     prot opt in     out     source               destination
@@ -2606,7 +2735,7 @@ def _counts(tmp_path: Path, v4: str, v6: str, code: int = 0, cwd: Path | None = 
 
 def test_guard_sh_counts_prints_one_line_of_whole_numbers_and_changes_nothing(tmp_path):
     proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5))
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5\n", "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5 cb4=0 cb6=0\n", "")
     # It only lists: no rule, policy or counter is set, checked or zeroed, and no ready file is written.
     assert (tmp_path / "rules.log").read_text().splitlines() == ["iptables -L OUTPUT -n -v -x", "ip6tables -L OUTPUT -n -v -x"]
     assert not _ready_file(tmp_path).exists()
@@ -2615,14 +2744,14 @@ def test_guard_sh_counts_prints_one_line_of_whole_numbers_and_changes_nothing(tm
 def test_guard_sh_counts_reads_an_ipv6_guards_pair(tmp_path):
     pair = _pair(7, 1).replace("0.0.0.0/0  ", "::/0       ").replace("192.0.2.7", "2001:db8::7")
     proc = _counts(tmp_path, LISTED_V4.format(dropped=0, rules=""), LISTED_V6.format(dropped=2) + pair)
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=8 dropped4=0 dropped6=2\n", "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=8 dropped4=0 dropped6=2 cb4=0 cb6=0\n", "")
 
 
 def test_guard_sh_counts_adds_the_connections_opened_again_on_a_live_entry(tmp_path):
     # One connection counted by the pair and two opened again on its 5-tuple after a reset, which the
     # reopen rule counted, are three connections.
     proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=_pair(1, 2)), LISTED_V6.format(dropped=5))
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5\n", "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5 cb4=0 cb6=0\n", "")
 
 
 def _no_reopen(text: str) -> str:
@@ -2659,7 +2788,7 @@ BARE_ACCEPT = "      21     1460 ACCEPT     tcp  --  *      *       0.0.0.0/0   
 def test_guard_sh_counts_reads_a_resolve_guard_as_no_connection_in_either_family(tmp_path):
     # A resolve guard opens no address, so it lets no connection out, and its counts say so with both policies read.
     proc = _counts(tmp_path, RESOLVE_V4.format(dropped=3, rules=""), RESOLVE_V6.format(dropped=1, rules=""))
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=0 dropped4=3 dropped6=1\n", "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=0 dropped4=3 dropped6=1 cb4=0 cb6=0\n", "")
 
 
 # The IPv6 routing header drop as `ip6tables -L OUTPUT -n -v -x` lists it in the guard image, read from
@@ -2753,9 +2882,9 @@ def test_guard_sh_counts_reads_the_same_lines_in_a_folder_holding_a_columns_word
     resolve_dir.mkdir()
     pair_dir.mkdir()
     resolve = _counts(resolve_dir, RESOLVE_V4.format(dropped=3, rules=""), RESOLVE_V6.format(dropped=1, rules=""), cwd=folder)
-    assert (resolve.returncode, resolve.stdout, resolve.stderr) == (0, "counts v4=0 v6=0 dropped4=3 dropped6=1\n", "")
+    assert (resolve.returncode, resolve.stdout, resolve.stderr) == (0, "counts v4=0 v6=0 dropped4=3 dropped6=1 cb4=0 cb6=0\n", "")
     pair = _counts(pair_dir, LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5), cwd=folder)
-    assert (pair.returncode, pair.stdout, pair.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5\n", "")
+    assert (pair.returncode, pair.stdout, pair.stderr) == (0, "counts v4=3 v6=0 dropped4=12 dropped6=5 cb4=0 cb6=0\n", "")
 
 
 def test_guard_sh_counts_reads_exact_counters_and_never_the_rounded_ones(tmp_path):
@@ -2772,7 +2901,40 @@ def test_guard_sh_counts_reads_exact_counters_and_never_the_rounded_ones(tmp_pat
                                 'while IFS= read -r line; do printf \'%s\\n\' "$line"; done < "$f"\n')
     env = {"PATH": str(bin_dir), "KNIGHT_GUARD_READY": str(_ready_file(tmp_path))}
     proc = subprocess.run(["/bin/sh", str(GUARD_SH), "counts"], env=env, capture_output=True, text=True, timeout=30, check=False)
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=234567 v6=0 dropped4=123456 dropped6=5\n", "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=234567 v6=0 dropped4=123456 dropped6=5 cb4=0 cb6=0\n", "")
+
+
+# --- Counts reads the callback leg apart from the target leg, on cb4 and cb6 --------------------
+def test_guard_sh_counts_reads_the_callback_leg_apart_from_the_target_leg(tmp_path):
+    # An oast guard's outbound chain holds the target pair on bit 0x1 and the listener pair on bit 0x2. Their counts are
+    # read apart: the target's into v4, the listener's into cb4, each the pair's counter plus its reopen rule's.
+    v4 = LISTED_V4.format(dropped=12, rules=_pair(3, 1) + _cbpair(2, 4))
+    proc = _counts(tmp_path, v4, LISTED_V6.format(dropped=5))
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=4 v6=0 dropped4=12 dropped6=5 cb4=6 cb6=0\n", "")
+
+
+def test_guard_sh_counts_reads_an_ipv6_callback_leg_into_cb6(tmp_path):
+    cb = _cbpair(2, 0).replace("0.0.0.0/0  ", "::/0       ").replace("198.51.100.9", "2001:db8::99")
+    v6 = LISTED_V6.format(dropped=5) + _pair(3, 0).replace("0.0.0.0/0  ", "::/0       ").replace("192.0.2.7", "2001:db8::7") + cb
+    proc = _counts(tmp_path, LISTED_V4.format(dropped=0, rules=""), v6)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "counts v4=0 v6=3 dropped4=0 dropped6=5 cb4=0 cb6=2\n", "")
+
+
+@pytest.mark.parametrize(("rules", "why"), [
+    (_pair(3) + _cbpair(2) * 2, "ipv4 callback counted twice"),
+    (_pair(3) + _no_reopen(_cbpair(2)), "ipv4 callback counting rules unpaired"),
+    # A lone callback reopen, with no callback counting rule before it to name its leg, reads as a second reopen on the
+    # target leg the last counting rule named, so counts refuses it.
+    (_pair(3) + _reopen_only(_cbpair(2)), "ipv4 reopen counted twice"),
+    (_pair(3) + _cbpair("2K"), "ipv4 callback counter unread"),
+    (_pair(3) + _cbpair(2, "4K"), "ipv4 callback reopen counter unread"),
+], ids=["twice", "no-reopen", "reopen-alone", "counter", "reopen-counter"])
+def test_guard_sh_counts_never_reads_a_callback_count_it_cannot_read(tmp_path, rules, why):
+    # The callback leg is held to the same reading as the target leg: one pair, one reopen rule beside it, each a
+    # whole number, or counts prints no line and exits 1 with one fixed reason.
+    proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=rules), LISTED_V6.format(dropped=5))
+    assert proc.returncode == 1 and proc.stdout == ""
+    assert proc.stderr.splitlines()[-1] == f"guard_counts_unread: {why}"
 
 
 # --- guard.counts reads `guard.sh counts` in a running guard, strictly, and never reads a failure as 0 -------
@@ -2784,7 +2946,7 @@ COUNTS_ARGS = ["exec", "knight-c1-1-guard", "/bin/sh", "/usr/local/bin/guard.sh"
 class CountsExec:
     """Answers the one docker exec guard.counts runs, and keeps it with the time limit it was given."""
 
-    def __init__(self, stdout="counts v4=3 v6=0 dropped4=12 dropped6=5\n", code=0, stderr="", raises=None):
+    def __init__(self, stdout="counts v4=3 v6=0 dropped4=12 dropped6=5 cb4=0 cb6=0\n", code=0, stderr="", raises=None):
         self.stdout, self.code, self.stderr, self.raises = stdout, code, stderr, raises
         self.calls = []
 
@@ -2805,8 +2967,8 @@ def counting(monkeypatch, **kw) -> CountsExec:
 def test_guard_counts_reads_the_one_line_into_whole_numbers_with_one_bounded_exec(monkeypatch):
     f = counting(monkeypatch)
     found = guard.counts("knight-c1-1-guard", daemon=daemons.lanes())
-    assert found == guard.Counts(v4=3, v6=0, dropped4=12, dropped6=5)
-    assert all(type(getattr(found, k)) is int for k in ("v4", "v6", "dropped4", "dropped6"))
+    assert found == guard.Counts(v4=3, v6=0, dropped4=12, dropped6=5, cb4=0, cb6=0)
+    assert all(type(getattr(found, k)) is int for k in ("v4", "v6", "dropped4", "dropped6", "cb4", "cb6"))
     ((cmd, kwargs),) = f.calls
     assert dockerargv.args(cmd) == COUNTS_ARGS
     assert dockerargv.split(cmd)[0][1:] == ["--host", daemons.lanes().host]
@@ -2826,7 +2988,7 @@ def test_guard_counts_reads_what_guard_sh_counts_prints(tmp_path, monkeypatch):
     # The parser and the script agree on the line: the stand-in listing goes through the real guard.sh counts.
     proc = _counts(tmp_path, LISTED_V4.format(dropped=12, rules=_pair(3)), LISTED_V6.format(dropped=5))
     counting(monkeypatch, stdout=proc.stdout)
-    assert guard.counts("knight-c1-1-guard", daemon=daemons.lanes()) == guard.Counts(v4=3, v6=0, dropped4=12, dropped6=5)
+    assert guard.counts("knight-c1-1-guard", daemon=daemons.lanes()) == guard.Counts(v4=3, v6=0, dropped4=12, dropped6=5, cb4=0, cb6=0)
 
 
 @pytest.mark.parametrize("stdout", [

@@ -258,12 +258,14 @@ def test_a_profile_that_takes_a_finding_is_held_to_the_floor_whatever_its_own_cl
     for kept in tree.mod.SECCOMP_FLOOR:
         names = [n for n in full if n != kept]
         remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
-        # replay.active and replay.request both take a finding and name seccomp 'replay', so the generated file's floor
-        # violation is reported for each, named by its profile file.
+        # replay.active, replay.request and replay.send all take a finding and name seccomp 'replay', so the generated file's floor
+        # violation is reported for each, named by its profile file: the first two as profiles that take a finding, and
+        # replay.send, exploit class in its own file, in the words for an exploit class profile.
         (tree.root / "seccomp" / "replay.json").write_bytes(make.cut(default, names))
         tail = (f"seccomp 'replay' leaves {kept} allowed; the seccomp profile of a profile that takes a finding, "
                 "whose replay of exploit work is exploit class, removes at least ptrace, process_vm_readv and process_vm_writev (C3)")
-        assert tree() == [f"profiles/web/replay.active.yaml: {tail}", f"profiles/web/replay.request.yaml: {tail}"]
+        exploit = f"seccomp 'replay' leaves {kept} allowed; an exploit class profile's seccomp profile removes at least ptrace, process_vm_readv and process_vm_writev (C3)"
+        assert tree() == [f"profiles/web/replay.active.yaml: {tail}", f"profiles/web/replay.request.yaml: {tail}", f"profiles/web/replay.send.yaml: {exploit}"]
 
 
 def test_a_profile_that_takes_a_finding_names_a_seccomp_profile(tree):
@@ -287,3 +289,22 @@ def test_a_profile_with_its_own_resolve_step_and_a_seccomp_key_fails_check_repo(
     at = "profiles/web/zap.baseline.yaml"
     assert _exploit(tree, seccomp="zap-active", resolve_argv=["nmap", "-sL", "{target}"]) == [
         f"{at}: seccomp 'zap-active' is refused on a profile with its own resolve_argv; its name lookup runs the same profile under no bound seccomp hash"]
+
+
+def test_the_replay_send_profile_runs_under_the_replay_seccomp_profile():
+    """The send profile is exploit class under runc, so it names a seccomp profile (profile.validate,
+    check_repo's check_seccomp). It names seccomp/replay.json, the file every replay runs under, cut by at least the
+    floor, and its SHA-256 is bound into the call's exec_sha256. Failed before the profile file existed."""
+    from knight import binding, profile
+
+    prof = profile.load("web", "replay", catalog_profile="send")
+    assert prof.data["class"] == "exploit" and prof.data.get("isolation", "runc") == "runc" and "resolve_argv" not in prof.data
+    assert prof.seccomp == "replay"
+    data = (SECCOMP / "replay.json").read_bytes()
+    assert _script("make_seccomp").cut((SECCOMP / "docker-default.json").read_bytes(), removal(SECCOMP / "replay.remove")) == data
+    bound = binding.members("web", "replay", "send", {"finding": "F-" + "0" * 24, "port": 80, "body": hashlib.sha256(b"").hexdigest()})
+    assert bound["seccomp_sha256"] == hashlib.sha256(data).hexdigest()
+    # Without the key the profile does not load: exploit class work never runs under Docker's default.
+    bare = {key: value for key, value in prof.data.items() if key != "seccomp"}
+    with pytest.raises(profile.ProfileError, match="an exploit class profile under runc names a seccomp profile"):
+        profile.validate(bare, "web", "replay")

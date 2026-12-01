@@ -19,8 +19,8 @@ test_a_replay_runs_on_one_port_with_no_approval if {
 	g.allowed(replay)
 	g.scope.standing_approvals == []
 	not replay.approval
-	data.catalog.tools.replay.single_port == ["request", "active"]
-	data.catalog.tools.replay.profiles == {"request": "verify", "active": "verify"}
+	data.catalog.tools.replay.single_port == ["request", "active", "send"]
+	data.catalog.tools.replay.profiles == {"request": "verify", "active": "verify", "send": "exploit"}
 }
 
 test_a_replay_off_scope_is_refused if {
@@ -282,6 +282,182 @@ test_an_unsigned_replay_of_exploit_work_gets_its_own_reason_alone if {
 				g.allowed_with(object.union(call, {"approval": replay_signoff}), s)
 				count(g.reasons_with(object.union(call, {"approval": replay_signoff}), s)) == 0
 			}
+		}
+	}
+}
+
+# The send profile resends one state-changing request. The catalog classes it exploit and gives it
+# the never-auto effect data_change, so it is exploit class web work that changes data, and decision D9's signed-only
+# rule (gate.rego d9_signed_only) covers it with no rule of its own: it runs only on its own signed approval, on
+# knight-net. Every test below failed before the catalog named send, but the two whose comment says otherwise.
+send := object.union(replay, {"profile": "send", "planned": true, "args_sha256": "aaa", "exec_sha256": "eee", "daemon": "knight-net"})
+
+unplanned_send := object.remove(send, ["planned"])
+
+send_of_active := object.union(send, {"replay_of": object.union(baseline, {"profile": "active"})})
+
+send_signoff := object.union(g.signoff, {"lane": "web", "tool": "replay", "profile": "send"})
+
+send_entry := {"lane": "web", "tool": "replay", "profile": "send", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
+
+send_d9_reason := "replay/send changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval"
+
+# The ask level refuses every call under a scope that lists standing approvals, so it lists none.
+send_entries("ask") := []
+
+send_entries(l) := [send_entry] if l != "ask"
+
+# Each level with a standing entry for the send above ask and both of its never-auto effects allowed by name, so
+# nothing but the signed-only rule stands between an unsigned send and the gate.
+send_scope(l) := object.union(g.scope, {"autonomy": {"level": l, "allow_never_auto": ["data_change", "off_plan"]}, "standing_approvals": send_entries(l)})
+
+# The same level with nothing allowed by name.
+bare_send_scope(l) := object.union(g.scope, {"autonomy": {"level": l}, "standing_approvals": send_entries(l)})
+
+effects_of(i) := e if e := gate.call_effects with input as i with data.scope as g.scope with time.now_ns as g.noon
+
+send_reasons("ask") := {exploit_needs_approval}
+
+send_reasons(l) := {exploit_needs_approval, send_d9_reason} if l != "ask"
+
+says_it_changes_data("ask", _)
+
+says_it_changes_data(l, texts) if {
+	l != "ask"
+	some text in texts
+	contains(text, "changes data")
+}
+
+test_replay_send_is_exploit_class_with_the_data_change_effect if {
+	data.catalog.tools.replay.profiles.send == "exploit"
+	data.catalog.tools.replay.profile_never_auto == {"send": ["data_change"]}
+	class_of(send) == "exploit"
+	effects_of(send) == {"data_change"}
+
+	# A send no plan chose is off plan too, as every exploit class call is.
+	effects_of(unplanned_send) == {"data_change", "off_plan"}
+	gate.d9_signed_only with input as send with data.scope as g.scope with time.now_ns as g.noon
+	gate.signed_only with input as send with data.scope as g.scope with time.now_ns as g.noon
+}
+
+# At ask a signed-only call is given the exploit reason alone: the never-auto reason offers a plan and
+# allow_never_auto, and neither runs it (gate.rego, the reason above never_auto_blocked).
+test_an_unsigned_replay_send_at_ask_gets_the_exploit_approval_reason_alone if {
+	every call in [send, unplanned_send] {
+		not g.allowed(call)
+		g.reasons(call) == {exploit_needs_approval}
+		count({text | some text in g.reasons(call); contains(text, "never-auto effects")}) == 0
+		gate.needs_signature with input as call with data.scope as g.scope with time.now_ns as g.noon
+	}
+
+	# A send of a finding from exploit work gets the replay's own reason in the exploit reason's place.
+	not g.allowed(send_of_active)
+	g.reasons(send_of_active) == {needs_own_signature}
+}
+
+# Passes before and after: the request profile keeps its class, has no effect and is not signed-only.
+test_a_replay_request_call_is_unchanged if {
+	data.catalog.tools.replay.profiles.request == "verify"
+	object.get(data.catalog.tools.replay, ["profile_never_auto", "request"], []) == []
+	class_of(replay) == "verify"
+	effects_of(replay) == set()
+	not gate.signed_only with input as replay with data.scope as g.scope with time.now_ns as g.noon
+	g.allowed(replay)
+}
+
+test_an_autonomous_scope_that_allows_data_change_by_name_still_refuses_an_unsigned_replay_send if {
+	s := object.union(g.scope, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}})
+	not g.allowed_with(send, s)
+	g.reasons_with(send, s) == {exploit_needs_approval, send_d9_reason}
+	not gate.autonomous_ok with input as send with data.scope as s with time.now_ns as g.noon
+	basis(send, s) == "none"
+
+	# With no data_change effect the same planned call runs at this level, so only the signed-only rule refuses it.
+	g.allowed_with(send, s) with data.catalog.tools.replay.profile_never_auto.send as []
+	basis(send, s) == "autonomous" with data.catalog.tools.replay.profile_never_auto.send as []
+
+	# Its own signed approval, the one thing both reasons ask for, runs it.
+	g.allowed_with(object.union(send, {"approval": send_signoff}), s)
+}
+
+test_a_standing_approval_never_covers_a_replay_send if {
+	every l in ["standing", "autonomous"] {
+		every call in [send, unplanned_send] {
+			not g.allowed_with(call, send_scope(l))
+			send_d9_reason in g.reasons_with(call, send_scope(l))
+			not gate.standing_ok with input as call with data.scope as send_scope(l) with time.now_ns as g.noon
+			basis(call, send_scope(l)) == "none"
+		}
+
+		# With no data_change effect the entry covers the same call, so only the signed-only rule keeps it from counting.
+		gate.standing_ok with input as send with data.scope as send_scope(l) with time.now_ns as g.noon
+			with data.catalog.tools.replay.profile_never_auto.send as []
+	}
+}
+
+test_a_signed_replay_send_on_knight_net_is_allowed if {
+	every call in [send, unplanned_send, send_of_active] {
+		signed := object.union(call, {"approval": send_signoff})
+		class_of(signed) == "exploit"
+		g.allowed(signed)
+		g.allowed_with(signed, object.union(g.scope, {"web_daemon": "knight-net"}))
+		every l in ["ask", "standing", "autonomous"] {
+			every s in [send_scope(l), bare_send_scope(l)] {
+				g.allowed_with(signed, s)
+				count(g.reasons_with(signed, s)) == 0
+				basis(signed, s) == "signed"
+			}
+		}
+	}
+
+	# An approval signed for another call signs nothing here.
+	other := object.union(send, {"approval": object.union(send_signoff, {"args_sha256": "bbb"})})
+	not g.allowed(other)
+	g.reasons(other) == {exploit_needs_approval}
+}
+
+# The send's source here is scan work, so the catalog's class for the profile alone sends it to knight-net.
+test_a_signed_replay_send_on_the_lanes_daemon_is_refused_by_the_daemon_rule if {
+	signed := object.union(send, {"approval": send_signoff})
+	g.allowed(signed)
+	every daemon in ["lanes", "knight-re"] {
+		call := object.union(signed, {"daemon": daemon})
+		not g.allowed(call)
+		g.reasons(call) == {sprintf("replay/send is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon])}
+	}
+	bare := object.remove(signed, ["daemon"])
+	not g.allowed(bare)
+	g.reasons(bare) == {"replay/send is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon unnamed"}
+}
+
+# Passes before and after: a scope that allows data_change by name changes nothing for the request profile.
+test_a_replay_request_with_no_effect_is_unaffected if {
+	every l in ["ask", "standing", "autonomous"] {
+		every s in [send_scope(l), bare_send_scope(l)] {
+			g.allowed_with(replay, s)
+			count(g.reasons_with(replay, s)) == 0
+			basis(replay, s) == "none"
+		}
+	}
+}
+
+test_every_unsigned_replay_send_refusal_names_replay_and_above_ask_says_it_changes_data if {
+	every l in ["ask", "standing", "autonomous"] {
+		every s in [send_scope(l), bare_send_scope(l)] {
+			every call in [send, unplanned_send] {
+				not g.allowed_with(call, s)
+				g.reasons_with(call, s) == send_reasons(l)
+				every text in g.reasons_with(call, s) {
+					contains(text, "replay")
+				}
+				says_it_changes_data(l, g.reasons_with(call, s))
+			}
+
+			# A send of a finding from exploit work: the replay's own reason, and above ask the signed-only one beside it.
+			not g.allowed_with(send_of_active, s)
+			needs_own_signature in g.reasons_with(send_of_active, s)
+			says_it_changes_data(l, g.reasons_with(send_of_active, s))
+			count({text | some text in g.reasons_with(send_of_active, s); contains(text, "never-auto effects")}) == 0
 		}
 	}
 }

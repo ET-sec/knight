@@ -1082,12 +1082,22 @@ def check_verification(errors: list[str]) -> None:
         return
     check_ai_verification(errors, doc)
     folder = ROOT / "tests/fixtures/replay"
-    for plugin, row in ((p, r) for rows in doc["verification"]["web"].values() for p, r in rows.items()):
-        # A row that reads the body is verified only against a control send, and its static fixture, a page that shows
-        # the marker to every request, must not verify (web.fixture_problems).
-        for kind in ("positive", "negative", *(("static",) if web.needs_control(row) else ())):
-            if not (folder / f"{plugin}-{kind}.jsonl").is_file():
-                errors.append(f"catalog/verification.yaml: row {plugin} needs the fixture tests/fixtures/replay/{plugin}-{kind}.jsonl")
+    callback_folder = ROOT / "tests/fixtures/verify"
+    for section, rows in doc["verification"]["web"].items():
+        if section == web.CALLBACK_SECTION:
+            # A blind rule a callback confirms reads no reply, so it has no replay fixture; it needs a positive callback
+            # log (one that carries the call's token) and a negative one (only other tokens or null) in tests/fixtures/verify.
+            for plugin in rows:
+                for kind in ("positive", "negative"):
+                    if not (callback_folder / f"{plugin}-{kind}.jsonl").is_file():
+                        errors.append(f"catalog/verification.yaml: callback row {plugin} needs the fixture tests/fixtures/verify/{plugin}-{kind}.jsonl")
+            continue
+        for plugin, row in rows.items():
+            # A row that reads the body is verified only against a control send, and its static fixture, a page that shows
+            # the marker to every request, must not verify (web.fixture_problems).
+            for kind in ("positive", "negative", *(("static",) if web.needs_control(row) else ())):
+                if not (folder / f"{plugin}-{kind}.jsonl").is_file():
+                    errors.append(f"catalog/verification.yaml: row {plugin} needs the fixture tests/fixtures/replay/{plugin}-{kind}.jsonl")
     # Judging the fixtures reads them through knight.parse and knight.loot, which need Knight's runtime. The repo-checks
     # job installs only scripts/requirements.txt, so there this stops at the table and the fixture files, and
     # tests/test_verify.py judges every fixture in the unit test shards; a full environment judges them here too.
@@ -1096,6 +1106,7 @@ def check_verification(errors: list[str]) -> None:
     except ImportError:
         return
     errors.extend(f"tests/fixtures/replay/{p}" for p in web.fixture_problems(folder) if (folder / p.split(":")[0]).is_file())
+    errors.extend(f"tests/fixtures/verify/{p}" for p in web.callback_fixture_problems(callback_folder) if (callback_folder / p.split(":")[0]).is_file())
 
 
 def check_ai_verification(errors: list[str], doc: dict) -> None:

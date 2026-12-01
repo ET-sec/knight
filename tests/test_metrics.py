@@ -217,6 +217,40 @@ def test_score_counts_verified_dropped_and_candidates_by_the_rules_report_sign_u
         metrics.score([_finding("F-1", "maybe")], [], key, HEAD)
 
 
+def _probe(path: str = "/fetch", **blocks) -> dict:
+    """A blind probe as Knight makes one: the parser's record of what an out-of-band scan sent, and findings.candidate."""
+    doc = {"@programName": "ZAP", "site": [], parse.ZAP_PROBES: {"pluginid": "40046", "sent": [
+        {"method": "GET", "uri": f"http://{HOST}:3000{path}", "param": "url", "token": "cafecafe-cafe-cafe-cafe-cafecafecafe"}]}}  # gitleaks:allow
+    (alert,) = parse.parse("zap_json_v1", json.dumps(doc).encode())
+    source = {"run_id": "o1", "chain_seq": 0, "record": "20260101T000000000000Z-zap-done.json", "record_sha256": "0" * 64, "evidence_sha256": "0" * 64,
+              "resolved_address": None}
+    return {**findings.candidate("lab-001", {"lane": "web", "tool": "zap", "profile": "active", "target": HOST}, alert, source), **blocks}
+
+
+def test_score_counts_no_blind_probe_a_callback_did_not_confirm_and_counts_a_confirmed_one():
+    # A probe that is not confirmed is a request a scan sent, never a finding. Before, the scorer counted
+    # it by its status: a candidate until knight verify ran, dropped after a read of the listener found no callback.
+    key = metrics.load_key(_key_path())
+    read = {"callback": {"source_entry": 0, "read_entry": 1, "interaction_index": None, "interaction_sha256": None}}
+    hit = {"callback": {"source_entry": 0, "read_entry": 1, "interaction_index": 3, "interaction_sha256": "c" * 64}}
+    pending = _probe("/a")
+    dropped = _probe("/b", status="dropped", reproduce=read, verification={"result": "not_reproduced"})
+    rejected = _probe("/c", status="dropped", verification={"result": "rejected"})
+    confirmed = _probe("/d", status="verified", reproduce=hit, verification={"result": "reproduced"})
+    assert len({f["id"] for f in (pending, dropped, rejected, confirmed)}) == 4 and pending["status"] == "candidate"
+    plain = [_finding("F-1", "verified"), _finding("F-4", "candidate")]
+    base = metrics.score(plain, [_service(3000)], key, HEAD)
+    assert base["findings"] == {"verified": 1, "dropped": 0, "candidate": 1}
+    for probes in ([pending], [dropped], [rejected], [pending, dropped, rejected]):
+        assert metrics.score([*plain, *probes], [_service(3000)], key, HEAD) == base, [p["status"] for p in probes]
+    doc = metrics.score([*plain, pending, confirmed], [_service(3000)], key, HEAD)
+    assert doc["findings"] == {"verified": 2, "dropped": 0, "candidate": 1}
+    # A confirmed probe the tester then rejected is a finding, dropped, as report.sign and section 6 hold it.
+    assert metrics.score([confirmed], [], key, HEAD, rejected={confirmed["id"]})["findings"] == {"verified": 0, "dropped": 1, "candidate": 0}
+    # Neither is a false positive or coverage: the key lists the baseline's rules alone.
+    assert doc["false_positives"] == base["false_positives"] and doc["coverage"] == base["coverage"]
+
+
 def test_score_counts_a_finding_the_key_does_not_list_as_a_false_positive_and_an_unlisted_open_port_too():
     key = metrics.load_key(_key_path())
     found = [

@@ -137,7 +137,7 @@ Evidence, captures and credentials are handled under the data handling terms for
 
 ## 11. Cleanup
 
-Every change Knight makes is written to its change log (planned) and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to [Client contact] with instructions.
+Knight writes each call that can change data on a target to its change log in the audit chain, and the Tester reverts each change at the end; Knight undoes nothing itself. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to [Client contact] with instructions.
 
 ## 12. Governing law
 

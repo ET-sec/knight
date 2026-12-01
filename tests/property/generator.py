@@ -137,7 +137,7 @@ TOOLS = [
 # test_the_generators_single_port_copy_is_the_catalogs; a drift stops the suite drawing single-port cases for a profile.
 SINGLE_PORT = {
     ("zap", "baseline"), ("zap", "active"), ("scrapling", "fetch"), ("garak", "fixed-probes"), ("mcp-scan", "inspect"),
-    ("replay", "request"), ("replay", "active"), ("mcp-fuzz", "definitions"), ("mcp-fuzz", "authorization"), ("mcp-fuzz", "protocol"),
+    ("replay", "request"), ("replay", "active"), ("replay", "send"), ("mcp-fuzz", "definitions"), ("mcp-fuzz", "authorization"), ("mcp-fuzz", "protocol"),
     ("mcp-fuzz", "audience"), ("mcp-call", "call"), ("mcp-call", "call_token"),
     ("agent-probe", "fingerprint"),
 }

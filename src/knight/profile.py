@@ -64,7 +64,24 @@ KNOWN_SLOTS |= {"replay.host_header", "replay.method", "replay.path"}
 # The control path: the finding's path with its attacked parameter left empty, for the one control send a replay call
 # may add (argv_when_set), so a row that reads the reply's body is judged against a send without the attack value.
 KNOWN_SLOTS |= {"replay.control_path"}
-REPLAY_SLOTS = ("{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.control_path}")
+# The request body of a profile whose replay_methods is state, in base64 after a fixed prefix: the bytes of the input member its one sha256
+# input pins, which the harness read and checked against that pin (run.replay_request). No other profile may use it.
+BODY_SLOT = "{replay.body_encoded}"
+KNOWN_SLOTS |= {"replay.body_encoded"}
+REPLAY_SLOTS = ("{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.control_path}", BODY_SLOT)
+# The methods a profile that takes a finding resends: `read`, GET and HEAD, unless it names `state`, the four that
+# change state on the target (verify/web.py STATE_METHODS). Only an exploit class profile may name state, and it sends
+# once.
+REPLAY_METHODS = ("read", "state")
+# A state profile's body cap and content types: the replay tool's own (replay/replay.py BODY_MAX and CONTENT_TYPES,
+# findings.py REPLAY_BODY_MAX and REPLAY_CONTENT_TYPES), held equal by tests/test_replay.py.
+STATE_BODY_MAX = 8192
+STATE_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
+# The flag a state profile alone passes (replay/replay.py STATE_FLAG), without which the tool refuses a state method.
+STATE_FLAG = "--state"
+# The replay tool's flags that say how many requests go out, which method, and which body: a replay profile spells each
+# whole, as a word of its own (_held_spelling), since the tool's parser takes an abbreviation or a joined value.
+REPLAY_HELD_FLAGS = (STATE_FLAG, "--sends", "--ordinal", "--controls", "--control-path", "--body-b64", "--body-sha256", "--content-type")
 # The ai lane's slots (run.ai_slots): the path and the API shape of the ai_endpoints entry of the signed scope that the
 # harness matched to the call's target, and the Host header built from that entry's target and port as the replay's is
 # (findings.host_header). Only the harness fills them, never the call, and only for an ai lane profile.
@@ -75,6 +92,11 @@ KNOWN_SLOTS |= AI_SLOTS
 # never the call, and only for an mcp lane profile.
 MCP_SLOTS = frozenset({"mcp.path", "mcp.scheme"})
 KNOWN_SLOTS |= MCP_SLOTS
+# The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
+# and port, read from the started listener container on the lab network. Only the harness fills them, never the call,
+# and only for an OAST call (argv_when_set on the active profile's oast input); held outside args_sha256 like
+# resolved_ip, since the address varies per lab start, and proven equal to input.oast_listener.
+KNOWN_SLOTS |= {"oast_listener", "oast_port"}
 NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
@@ -285,6 +307,12 @@ class Profile:
     def timeout_seconds(self) -> int:
         """How long the harness lets the tool run before it kills the container."""
         return int(self.data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+
+    @property
+    def replay_methods(self) -> str:
+        """Which methods a call to this profile resends, `read` or `state` (validate checks it); `read` when it names none."""
+        found = self.data.get("replay_methods")
+        return found if isinstance(found, str) else REPLAY_METHODS[0]
 
     @property
     def seccomp(self) -> str | None:
@@ -665,6 +693,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
         raise ProfileError("a profile takes at most one finding input, and only with a scheme input and an egress_port")
     if not finding_inputs and any(a in REPLAY_SLOTS for argv in templates for a in argv):
         raise ProfileError("the replay slots are filled only from a finding input, and this profile has none")
+    _validate_replay_methods(data, specs, templates, bool(finding_inputs))
     tmp = data.get("tmp_mb", DEFAULT_TMP_MB)
     if type(tmp) is not int or not 1 <= tmp <= MAX_TMP_MB:
         raise ProfileError(f"tmp_mb {tmp!r} must be a whole number of megabytes from 1 to {MAX_TMP_MB}")
@@ -924,6 +953,77 @@ def _validate_output(output: Any, parsed: bool, tool: str) -> None:
     # The in-image wrapper fills one member from the tool's stdout, so a second could never arrive.
     if len(output) != wire.MEMBERS:
         raise ProfileError("a profile declares exactly one output member: the in-image wrapper fills one member from the tool's stdout")
+
+
+def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templates: list[list[str]], takes_finding: bool) -> None:
+    """The replay_methods key and the body slot. A profile that names `state` resends a request that changes state, so
+    it is exploit class, takes a finding, sends once with no control, pins one request body and is not proxied; only
+    such a profile uses the body slot."""
+    named = data.get("replay_methods", REPLAY_METHODS[0])
+    if named not in REPLAY_METHODS:
+        raise ProfileError(f"replay_methods {named!r} must be read or state")
+    # The arguments family_args puts after the binary (with_family): held by the rules below as the templates are.
+    family = [extra for extra in (data.get("family_args") or {}).values() if isinstance(extra, list)]
+    # The replay tool's parser takes a flag abbreviated or
+    # joined to its value with =, so a replay profile spells each flag below whole, as a word of its own.
+    if takes_finding and any(_held_spelling(a) for argv in [*templates, *family] for a in argv if isinstance(a, str)):
+        raise ProfileError(f"a replay profile passes {', '.join(REPLAY_HELD_FLAGS[:-1])} and {REPLAY_HELD_FLAGS[-1]} whole and as words of their "
+                           "own, never abbreviated or joined to a value with =")
+    # The replay tool sends a state-changing method only with STATE_FLAG, so a profile
+    # passes it exactly when it names state, once in every mode's template and in no flag list.
+    flag_ok = all(argv.count(STATE_FLAG) == (named == "state") for argv in (data.get("argv_by_profile") or {}).values()) and not any(
+        STATE_FLAG in extra for extra in [*(data.get("argv_when_set") or {}).values(), *family])
+    flag_refused = f"a profile whose replay_methods is state passes {STATE_FLAG} in every argument template, and no other profile passes it"
+    if named != "state":
+        if any(BODY_SLOT in argv for argv in templates):
+            raise ProfileError(f"the slot {BODY_SLOT} is filled only for a profile whose replay_methods is state")
+        if not flag_ok:
+            raise ProfileError(flag_refused)
+        return
+    if data["class"] != "exploit" or not takes_finding:
+        raise ProfileError("replay_methods state is for an exploit class profile that takes a finding")
+    if not flag_ok:
+        raise ProfileError(flag_refused)
+    once = all(specs.get(name, {}).get("type") == "int" and (specs[name]["min"], specs[name]["max"]) == (1, 1) for name in ("sends", "ordinal"))
+    if not once or "controls" in specs:
+        raise ProfileError("a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input")
+    if len([name for name, spec in specs.items() if spec["type"] == "sha256"]) != 1:
+        raise ProfileError("a profile whose replay_methods is state names exactly one sha256 input, its request body")
+    # Without the slot the tool would get no body while the request hash binds one, and only the run's request hash
+    # check would catch it, after a state-changing request had gone out.
+    if not all(BODY_SLOT in argv for argv in templates):
+        raise ProfileError(f"a profile whose replay_methods is state passes {BODY_SLOT} in every argument template, so the tool sends the body the hashes bind")
+    # One send and no control is held by the templates too, never by the input names
+    # alone, so no flag list set by another input and no literal count can ask for a second request.
+    if data.get("argv_when_set") or any(a in ("--controls", "--control-path", "{replay.control_path}") for argv in [*templates, *family] for a in argv):
+        raise ProfileError("a profile whose replay_methods is state passes no argv_when_set, no --controls or --control-path and no "
+                           "{replay.control_path}, so nothing in it asks for a second request")
+    # The body cap and the content types are the tool's (findings.py REPLAY_BODY_MAX and REPLAY_CONTENT_TYPES).
+    (pin,) = [name for name, spec in specs.items() if spec["type"] == "sha256"]
+    kind = specs.get("content_type") or {}
+    if kind.get("type") != "enum" or not set(kind.get("values") or ()) <= set(STATE_CONTENT_TYPES) or specs[pin]["max_bytes"] > STATE_BODY_MAX:
+        raise ProfileError(f"a profile whose replay_methods is state has a content_type enum input of {', '.join(STATE_CONTENT_TYPES[:-1])} or "
+                           f"{STATE_CONTENT_TYPES[-1]}, and a body input of at most {STATE_BODY_MAX} bytes")
+    pairs = (("--sends", "{inputs.sends}"), ("--ordinal", "{inputs.ordinal}"), ("--body-sha256", f"{{inputs.{pin}}}"), ("--content-type", "{inputs.content_type}"))
+    # Each flag once, followed by its own input, so no second literal count can follow it (argparse keeps the last).
+    once_each = all(argv.count(pair[0]) == 1 and any(argv[i:i + 2] == list(pair) for i in range(len(argv))) for argv in templates for pair in pairs)
+    if not once_each or any(pair[0] in extra for extra in family for pair in pairs):
+        raise ProfileError(f"a profile whose replay_methods is state passes {', '.join(' '.join(p) for p in pairs[:-1])} and {' '.join(pairs[-1])} "
+                           "in every argument template")
+    # Such a profile runs on knight-net alone (gate.rego web_exploit), and a proxied call does not run there (LIMITATIONS).
+    if "proxy" in data:
+        raise ProfileError("a profile whose replay_methods is state names no proxy map: it runs on knight-net alone, where a proxied call does not run")
+
+
+def _held_spelling(arg: str) -> bool:
+    """Whether `arg` spells one of REPLAY_HELD_FLAGS other than whole: abbreviated (a strict prefix the tool's parser would
+    read as it) or joined to a value with =."""
+    name = arg.split("=", 1)[0]
+    if not name.startswith("--") or len(name) <= 2:
+        return False
+    if name in REPLAY_HELD_FLAGS:
+        return "=" in arg
+    return any(flag.startswith(name) for flag in REPLAY_HELD_FLAGS)
 
 
 def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any]) -> None:

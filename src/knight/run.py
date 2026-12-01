@@ -242,6 +242,7 @@ command of one call goes to the one daemon its backend names with `--host`
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import fcntl
@@ -267,7 +268,7 @@ import ipaddress
 
 import yaml
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, broker, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -281,7 +282,7 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy")
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
 # lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
@@ -1149,6 +1150,9 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     call runs there until it is recreated; a mark that cannot be written adds its reason to the call's. Either way the
     call's `standing` says on the terminal what may still stand there and that the daemon takes no further call.
     """
+    if "change_outcome" in extra:
+        # A committed change's outcome, settled from what the call kept (changelog.outcome), in the record and the entry.
+        extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses)
     daemon = extra.get("daemon")
     unmarked = None
     if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
@@ -1326,6 +1330,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "rootful_override": extra.get("rootful_override", False),
             # Only a call on knight-net carries the basis it ran on, so every other call's entry keeps its shape.
             **({"isolation_basis": extra["isolation_basis"]} if extra.get("isolation_basis") else {}),
+            # Only a call whose commit carried a change says what came of it (changelog.outcome).
+            **({"change_outcome": extra["change_outcome"]} if "change_outcome" in extra else {}),
             "plan": extra.get("plan"),
             "claim_refused": extra.get("claim_refused", False),
             # A refusal at a flagged decoy stops its lane; refusals that only follow a stopped lane are marked too.
@@ -1489,6 +1495,25 @@ def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reade
     return None
 
 
+# The send profile, the one profile whose replay_methods is state, is not proxied either, so it has no
+# trust source for an https certificate and is refused an https origin as replay.active is, before the call connects.
+NO_HTTPS_SEND = ("replay.send has no trust source for an https certificate, so Knight refuses an https origin for it before the call connects; "
+                 "a state-changing request to an https origin is not sent until replay.send has a trust source")
+STATE_WITHOUT_DATA_CHANGE = ("replay.send changes data on its target, and the catalog row bound for this call names no data_change effect, "
+                             "so the gate's signed-only rule would not hold it; the call is refused")
+
+
+def send_body(prof: profile.Profile, values: dict[str, Any]) -> bytes:
+    """The request body a state-changing replay sends: the bytes of the input member its one sha256 input pins, read and
+    held to the pin and to the input's cap as every member is (check_input_members). ProfileError says why there is none."""
+    held: dict[str, bytes] = {}
+    refused = check_input_members(prof, values, held)
+    if refused is not None:
+        raise profile.ProfileError(refused)
+    (body,) = held.values()
+    return body
+
+
 def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None,
                    reader: records.Reader | None = None) -> tuple[dict[str, str], dict[str, Any]] | None:
     """The replay slots and the call's `replay_of` for a profile with a finding input; None for every other profile.
@@ -1515,10 +1540,22 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
         raise findings.FindingError("replay.active has no trust source for an https certificate, so Knight refuses an "
                                     "https origin for it before the call connects; an active-scan finding on https is "
                                     "not replay-verified until replay.active has a trust source")
+    state = prof.replay_methods == "state"
+    if state and values.get("scheme") == "https":
+        raise findings.FindingError(NO_HTTPS_SEND)
     # The finding must be of the call's own lane, so a replay call never builds a request from another lane's finding.
-    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"])
-    _, sha256 = findings.request_bytes(req["method"], req["path"], req["host_header"])
+    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"],
+                           methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS)
+    # Plan decision 4: the send profile resends only a finding from ZAP's active scan, refused before its body is read.
+    if state and (req["source"]["tool"], req["source"]["profile"]) != ("zap", "active"):
+        raise findings.FindingError(f"finding {values[names[0]]} was found by {req['source']['tool']}/{req['source']['profile']}; only a finding from ZAP's active scan is resent by this profile")
+    # A state-changing replay's body: the pinned member's checked bytes, bound into the request hash and, through the
+    # body slot, into the argument hash. Every other replay has none, and its request is the bytes it always was.
+    body = send_body(prof, values) if state else b""
+    _, sha256 = findings.request_bytes(req["method"], req["path"], req["host_header"], values.get("content_type"), body)
     slots = {"replay.host_header": req["host_header"], "replay.method": req["method"], "replay.path": req["path"]}
+    if state:
+        slots["replay.body_encoded"] = findings.REPLAY_BODY_PREFIX + base64.b64encode(body).decode("ascii")
     replay_of = {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
     # A call sends one control at most, and only ordinal 1 of a request sends it, whatever bound the profile names; the
     # run loop also holds it to a replay of exploit class work once it has read the catalog (control_refusal).
@@ -1569,6 +1606,38 @@ def call_class(call: dict[str, Any], prof: profile.Profile, catalog_raw: bytes) 
     except Exception:  # noqa: BLE001 - fail closed: a catalog that cannot be read names no class for the replayed work
         return "exploit"
     return "exploit" if isinstance(profiles, dict) and profiles.get(named.get("profile")) == "exploit" else prof.tool_class
+
+
+# The fixed reason an OAST scan is refused when Knight's callback listener is not up as one well-formed container. No
+# silent downgrade to a plain active scan: a blind weakness that cannot be confirmed by a callback is
+# not scanned. It names the command, never an address or a path.
+OAST_NO_LISTENER = "an OAST scan needs Knight's own callback listener up on the lab, and it is not up as one well-formed listener; bring it up with knight lab up --oast"
+# The fixed reason an OAST scan is refused when the listener is up and its interaction log cannot be read whole before
+# the call begins. The log's last index at that moment is the lower bound of the call's window: only an interaction above
+# it can confirm the call's finding, so a scan whose window cannot be set is never run, for the same reason
+# as above: nothing it found could be confirmed or cleared. The advice names the two commands that clear it:
+# Docker keeps a container's log for the container's life, across a start in place, so a log that reads wrong
+# (an index out of order after a restart, a line on standard error, a log past the size cap) stays wrong until the
+# container is removed. `knight lab up --oast` alone starts the same container again and clears nothing.
+OAST_NO_SNAPSHOT = ("an OAST scan needs the callback listener's interaction log read before it begins, and the log could not be read whole; the log lasts as "
+                    "long as the listener's container, so remove the container with knight lab down, then start a new one with knight lab up --oast")
+
+
+def is_oast_call(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes) -> bool:
+    """Whether this call is an OAST scan, so the harness reads Knight's callback listener and hands its address to the
+    gate and to the tool: the catalog lists the call's profile under its tool's `oast` key and the call's typed `oast`
+    input is set.
+
+    Both are required. The catalog check is load-bearing: without it a profile that carried an `oast` input but that the
+    catalog does not list under oast would carry the listener, so a mutant dropping it must die. A
+    catalog that cannot be read lists no oast profile, so the call is not one (fail closed, no listener).
+    """
+    try:
+        oast_profiles = (tools.parse_catalog(catalog_raw).get(call.get("tool")) or {}).get("oast") or []
+    except Exception:  # noqa: BLE001 - fail closed: a catalog that cannot be read lists no oast profile
+        return False
+    requested = values.get("oast")
+    return call.get("profile") in oast_profiles and type(requested) is int and requested > 0
 
 
 def control_refusal(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], catalog_raw: bytes) -> str | None:
@@ -2739,6 +2808,9 @@ def _execute(
         catalog_raw = binding.read_catalog()
         lookup_read = binding.resolver_read(prof)
         bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw), catalog_raw=catalog_raw, resolver=lookup_read)
+        # A state profile runs only while its bound catalog row names data_change, the effect the gate's signed-only rule reads.
+        if prof.replay_methods == "state" and "data_change" not in [*bound["catalog"]["never_auto"], *bound["catalog"]["profile_never_auto"]]:
+            raise binding.BindingError(STATE_WITHOUT_DATA_CHANGE)
         call["exec_sha256"] = binding.digest(bound)
         # The most stdout this call keeps, from the members the hash covers, so the cap it runs under is the one it records.
         output_cap = binding.output_cap(bound)
@@ -2755,8 +2827,11 @@ def _execute(
         if not dry_run:
             result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
+    # The change log object of a call that can change data on its target (changelog.change), from values already hashed,
+    # so a call that would run unlogged is refused before the dry run returns.
+    change, refused_change = changelog.change(call, bound, slots, values, egress_port)
     # Before the dry run returns, so batch signing and knight approve --call never sign a control on other work.
-    refused_control = control_refusal(call, prof, values, catalog_raw)
+    refused_control = control_refusal(call, prof, values, catalog_raw) or refused_change
     if refused_control is not None:
         result = Result("refused", call, reasons=[refused_control], argv=template, failure_class=failure.POLICY)
         if not dry_run:
@@ -3345,6 +3420,40 @@ def _execute(
                 return held_back()
             return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
+        # An OAST call plants the address of Knight's recorded callback listener: the harness reads the started
+        # listener from the daemon and sets the harness-only fields the gate proves that address against, exactly as
+        # resolved_address above is set and admission drops from a caller. A call that is not one (the catalog does not
+        # list its profile under oast, or its typed oast input is 0) sets none of them and is byte for byte as before.
+        # When the listener is not up as one well-formed container the OAST scan is refused here, before the gate and
+        # the claim, never run with no listener (no silent downgrade).
+        oast_endpoint = None
+        if is_oast_call(call, values, catalog_raw):
+            oast_daemon = daemons.Daemon(ident["name"], ident["host"])
+            oast_endpoint = lab.oast_listener_endpoint(oast_daemon)
+            if oast_endpoint is None:
+                return refuse([OAST_NO_LISTENER], failure.INFRA_TRANSIENT)
+            # The listener's last index now, just before the call begins, -1 when it holds no interaction yet: the lower
+            # bound of this call's window, with the byte length and the SHA-256 of the bytes read, which the
+            # harness keeps. A log that cannot be read whole sets no window, so the scan is refused here as
+            # it is with no listener, before the gate and the claim.
+            oast_snapshot = lab.oast_listener_snapshot(oast_daemon, oast_endpoint)
+            if oast_snapshot is None:
+                return refuse([OAST_NO_SNAPSHOT], failure.INFRA_TRANSIENT)
+            call["oast_listener"] = oast_endpoint.address
+            call["oast_port"] = oast_endpoint.port
+            call["oast_network"] = oast_endpoint.network
+            call["callback_address"] = oast_endpoint.address
+            call["callback_port"] = oast_endpoint.port
+            # The listener the call plants, named in the run record and bound by the chain's call entry, as the name
+            # lookup's record is (extra["resolve"] above). Beside its address, port and network
+            # sit the one start of the listener it was read from (the container's id and when the daemon says it last
+            # started) and the last index snapshot, which the verifier compares at its own read: the same start and an
+            # index that never went backwards make the listener observed for this call's window (conditions 5 and 7). The
+            # length and the SHA-256 of the bytes read are what the verifier's own read must begin with.
+            extra["oast_listener"] = {"address": oast_endpoint.address, "port": oast_endpoint.port, "network": oast_endpoint.network,
+                                      "container": oast_endpoint.container, "started_at": oast_endpoint.started_at,
+                                      "last_index": oast_snapshot.last_index, "log_bytes": oast_snapshot.log_bytes,
+                                      "log_sha256": oast_snapshot.log_sha256}
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
         verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
         with observe.in_flight("opa eval"):
@@ -3447,7 +3556,7 @@ def _execute(
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
-                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source))
+                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change))
                 return None
 
             def unlink_spent() -> None:
@@ -3470,6 +3579,8 @@ def _execute(
                 commit_refused.append(classed[0] if classed else failure.of_error(exc, failure.POLICY))
                 return str(exc)
             extra["start_entry"] = started["seq"]
+            if change is not None:
+                extra["change_outcome"] = changelog.pending(change)
             # The call entry and the run record carry the source address of a call that committed; any other has null, as
             # has a committed call whose guard's address could not be read, whose start entry's `source.reason` says why.
             extra["source_address"] = source.get("address") if source is not None else None
@@ -3485,8 +3596,16 @@ def _execute(
                     return str(exc)
             return None
 
-        argv = prof.argv(inputs, {**slots, "resolved_ip": address}, family=family)
+        # The listener's address and port fill the --oast-listener slots for an OAST call, as the resolved address fills
+        # resolved_ip: both stay literal in args_sha256, so a different listener across lab starts keeps the same hash.
+        oast_slots = {"oast_listener": oast_endpoint.address, "oast_port": str(oast_endpoint.port)} if oast_endpoint is not None else {}
+        argv = prof.argv(inputs, {**slots, "resolved_ip": address, **oast_slots}, family=family)
         guarded_to = {"network": network, "allowed": address, "port": egress_port}
+        # The scan's guard opens its one approved address and no second one, for an OAST call too. The
+        # scan plants the listener's address and never dials it: the callback comes from the target, which is outside
+        # this guard. An open leg to the listener would let a request from the scan's own container carry the token
+        # there, and that would confirm a finding the target never made. The guard can still open a callback
+        # (guard.start, container.Isolation); no call is handed one.
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
             deadline=hard, until=commit.guard_until(hard, window_end), isolation=isolation_class, max_output=output_cap, holder_image=holder_image, seccomp_sha256=seccomp_sha256,
@@ -3643,6 +3762,9 @@ def _execute(
     report = outcome.egress if launch is not None else None
     if launch is not None and report is not None:
         extra["proxy"] = proxy_facts(call["engagement"], report, launch.issued)
+    if outcome.stopped and "change_outcome" in extra:
+        # The tool never started (container.Outcome; a closed window sets stopped too), so a committed change was not sent.
+        extra["change_outcome"]["started"] = False
     if outcome.unstopped:
         extra["unstopped"] = True
     if outcome.cleanup:
@@ -3716,6 +3838,15 @@ def _execute(
             hit = token_in_output(watch, proc, cut=token_cut(proc, output_cap, stopping, mem_verdict.outcome != "clean")) if proc is not None else None
         finally:
             zero_token(watch)
+    if oast_endpoint is not None:
+        # One more read of the listener's log once the tool has returned: its byte length and SHA-256, which
+        # the verifier's own read must begin with, so a line the listener wrote during the call and a taken-over
+        # listener rewrites afterwards is caught. Null when the read fails, which changes nothing else about the call.
+        # After the halt and stop checks above, so a halt that lands during this read, which can take two docker cp
+        # limits, never files a tool that had already returned as one killed while it ran; after a tool token's copy is
+        # zeroed, so it is never held across the read; and never on a call the run is stopping, whose output is not
+        # parsed, so no read follows the kill switch and its end is null.
+        extra["oast_listener"]["end"] = None if stopping else lab.oast_listener_end(oast_daemon, oast_endpoint)
     if stopping:
         if watch is not None:
             # A halted token call records the memory verdict's facts beside the stop's words, the same as the other
@@ -4096,7 +4227,7 @@ def _execute(
                 otherwise = replayed_otherwise(records, bound.get("request_sha256"), bound.get("control_sha256"))
                 # Held to the call while the harness built its request, as replayed_otherwise is; replay_request builds one for
                 # every replay call, profile.values filled both inputs, and replay_request held controls to 0 or 1.
-                miscount = None if bound.get("request_sha256") is None else replay_miscount(records, values["sends"], values["controls"])
+                miscount = None if bound.get("request_sha256") is None else replay_miscount(records, values["sends"], values.get("controls") or 0)
                 if otherwise:
                     # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
                     result.status = "failed"

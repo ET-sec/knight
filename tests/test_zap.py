@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -407,6 +408,43 @@ def test_active_inputs_are_bounded(inputs, message):
         profile.load("web", "zap", catalog_profile="active").argv(inputs, SLOTS)
 
 
+# --- the callback policy: the callback call runs rule 40046 alone, a plain call rule 40018 alone -------
+def test_the_callback_policy_runs_the_ssrf_rule_and_the_plain_policy_the_sqli_rule():
+    # lab-1 (the plain active scan) is untouched: SQL injection, rule 40018, alone. lab-oast-1 (the callback call) runs
+    # the server-side request forgery rule 40046 alone, so the out-of-band callback the slice is planned around fires.
+    # No policy runs both families, and scan() enables exactly POLICIES[policy], so a call runs one family or the other.
+    w = load_active()
+    assert w.POLICIES == {"lab-1": ("40018",), "lab-oast-1": ("40046",)}
+    assert w.OAST_POLICY == "lab-oast-1" and w.POLICIES[w.OAST_POLICY] == ("40046",)
+
+
+def test_an_oast_invocation_must_name_the_callback_policy_and_a_plain_one_may_not():
+    # The call's own typed inputs choose the policy, and the two must agree: an OAST invocation (one that names Knight's
+    # listener) runs lab-oast-1, a plain one runs lab-1. A callback call with lab-1, or a plain call with the callback
+    # policy, is refused before any scan starts, in the image, per policy.
+    w = load_active()
+    # The matched forms pass check: a plain call with lab-1, and an OAST call with the listener and lab-oast-1.
+    w.check(aargs(w, policy="lab-1"))
+    w.check(aargs(w, policy="lab-oast-1", **{"oast-listener": w.OAST_LISTENER_HOST}))
+    # An OAST call that does not name the callback policy is refused, naming no operator text beyond the bounded policy.
+    with pytest.raises(w.ScanError, match="an OAST call runs the callback policy lab-oast-1"):
+        w.check(aargs(w, policy="lab-1", **{"oast-listener": w.OAST_LISTENER_HOST}))
+    # A plain active scan may not reach for the callback policy: without a listener there is no second address to confirm.
+    with pytest.raises(w.ScanError, match="the callback policy lab-oast-1 runs only for an OAST call"):
+        w.check(aargs(w, policy="lab-oast-1"))
+
+
+def test_the_callback_policy_is_in_the_profile_enum_and_the_plain_call_argv_is_unchanged():
+    # The profile's policy enum lists both, in sync with the image's POLICIES (also asserted at the profile test above),
+    # so an approval binds the typed policy inside args_sha256. The plain call's argv stays byte for byte what it is.
+    prof = profile.load("web", "zap", catalog_profile="active")
+    assert prof.data["inputs"]["policy"]["values"] == ["lab-1", "lab-oast-1"]
+    plain = prof.argv({**ACTIVE_INPUTS, "policy": "lab-1"}, SLOTS)
+    assert plain == ["zap", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "https",
+                     "--spider-minutes", "1", "--max-depth", "3", "--rate", "5", "--scan-minutes", "4", "--policy", "lab-1"]
+    assert prof.argv({**ACTIVE_INPUTS, "policy": "lab-oast-1"}, SLOTS)[-1] == "lab-oast-1"
+
+
 def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
     data = profile.load("web", "zap", catalog_profile="baseline").data
     for bad in (0, 2048, "512"):
@@ -503,12 +541,15 @@ def test_every_pinned_add_on_is_one_allowed_file_with_a_sha256():
 
 # --- the active image's add-on lists (zap-active/) ---------------------------------------
 
-KEEP_OUT = {"ascanrulesBeta", "ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence", "paramdigger",
+KEEP_OUT = {"ascanrulesAlpha", "openapi", "soap", "graphql", "postman", "websocket", "authhelper", "sequence", "paramdigger",
             "fuzz", "bruteforce", "mcp", "llm", "scripts", "automation", "requester", "retest", "client", "selenium", "spiderAjax",
             "accessControl", "encoder", "exim", "grpc"}
 ASCANRULES = ("ascanrules-release-84.zap", "f3c0f8a9c1bcac5a8b43b63d219a698fc5656f96cf4ad4197f8b088d089d2d84")
 # The oast file the pinned base image ships beside an older one (0.24.0), the same bytes on linux/amd64 and linux/arm64.
 OAST = ("oast-beta-0.26.0.zap", "d1471b0bbcd75315d7d142bbd4675d950aefbd31ad39e999b6df8f09a97bda0e")
+# The one beta rule add-on in the active image, for its rule 40046; the zap-active Dockerfile fetches
+# this version from the maker's release and checks it against this SHA-256.
+BETA = ("ascanrulesBeta-beta-67.zap", "81e84d592b1f7ad803470bcc8d8b659d4f7e21370546a482b606207e57a7db69")
 NO_RULES = "<zapaddon/>"
 
 
@@ -541,12 +582,14 @@ def own_problems(problems):
 
 def test_the_active_allow_list_is_the_baseline_list_plus_ascanrules_and_the_oast_it_needs():
     h = load_harden()
-    assert h.ACTIVE_ADDONS == {**h.ADDONS, ASCANRULES[0]: ASCANRULES[1], OAST[0]: OAST[1]}
+    assert h.ACTIVE_ADDONS == {**h.ADDONS, ASCANRULES[0]: ASCANRULES[1], BETA[0]: BETA[1], OAST[0]: OAST[1]}
     assert h.pinned("active") is h.ACTIVE_ADDONS
-    assert h.ACTIVE_RULE_ADDONS == {"ascanrules"}
-    # The baseline lists stay as they were: the active rules, oast and the keep-out ids are on neither.
-    assert len(h.ADDONS) == 11 and "ascanrules" not in h.ALLOWED_ADDONS and "oast" not in h.ALLOWED_ADDONS
-    assert h.KEEP_OUT == KEEP_OUT
+    # ascanrulesBeta may declare active rules in the active image; active.py holds it to rule 40046.
+    assert h.ACTIVE_RULE_ADDONS == {"ascanrules", "ascanrulesBeta"}
+    # The baseline lists stay as they were: the active rules, the beta rule add-on, oast and the keep-out ids are on neither.
+    assert len(h.ADDONS) == 11 and "ascanrules" not in h.ALLOWED_ADDONS and "ascanrulesBeta" not in h.ALLOWED_ADDONS and "oast" not in h.ALLOWED_ADDONS
+    # ascanrulesBeta came off the keep-out list (it is the one beta rule add-on now kept); ascanrulesAlpha and the rest stay out.
+    assert h.KEEP_OUT == KEEP_OUT and "ascanrulesBeta" not in h.KEEP_OUT and "ascanrulesAlpha" in h.KEEP_OUT
     assert not {h.addon_id(f) for f in h.ACTIVE_ADDONS} & h.KEEP_OUT
     # oast is let in as a dependency alone, with its reason beside it: never on KEEP_OUT, never a holder of active rules.
     assert set(h.ACTIVE_DEPENDENCIES) == {"oast"} and not set(h.ACTIVE_DEPENDENCIES) & (h.KEEP_OUT | h.ACTIVE_RULE_ADDONS | h.ALLOWED_ADDONS)
@@ -849,7 +892,7 @@ class FakeZap:
             ("network", "getRateLimitRules"): {"getRateLimitRules": [{"matchString": "juice-shop.lab.test", "requestsPerSecond": rate, "enabled": True}]},
             ("spider", "status"): {"status": "100"},
             ("ascan", "status"): {"status": "100"},
-            ("ascan", "scanners"): {"scanners": [{"id": i, "enabled": "true" if i in enabled else "false"} for i in ("40012", "40018", "40019", "90019")]},
+            ("ascan", "scanners"): {"scanners": [{"id": i, "enabled": "true" if i in enabled else "false", "quality": "beta" if i == "40046" else "release"} for i in ("40012", "40018", "40019", "40046", "90019")]},
             ("pscan", "recordsToScan"): {"recordsToScan": "0"},
             ("core", "numberOfMessages"): {"numberOfMessages": "12"},
         }
@@ -877,8 +920,9 @@ def test_the_active_wrapper_scopes_zap_to_one_origin_and_enables_only_the_named_
         assert not rx.match(other), other
     hosts = Path(w.hosts_file(a, str(tmp_path))).read_text().splitlines()
     assert hosts[1] == "172.18.0.2 juice-shop.lab.test" and len(hosts) == 2
-    # One fixed map of policies; lab-1 is one rule family, the SQL injection rule of the pinned ascanrules release.
-    assert w.POLICIES == {"lab-1": ("40018",)}
+    # One fixed map of policies: lab-1 is the SQL injection rule, lab-oast-1 the callback call's server-side request
+    # forgery rule, each one rule family of the pinned ascanrules release.
+    assert w.POLICIES == {"lab-1": ("40018",), "lab-oast-1": ("40046",)}
     with pytest.raises(SystemExit):
         aargs(w, policy="all")
     # Check's own port, max-depth and rate bounds, tested at the wrapper (the profile's
@@ -1007,9 +1051,9 @@ def test_the_active_report_holds_only_the_alerts_of_the_policys_rules(tmp_path, 
     monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
     monkeypatch.setattr(w, "scan", lambda a, zap: {"kind": "zap_active_summary"})
     # The oast checks have tests of their own below; this one reads the report alone.
-    monkeypatch.setattr(w, "held_inert", lambda zap: None)
-    monkeypatch.setattr(w, "no_payload", lambda zap: None)
-    argv = vars(aargs(w))
+    monkeypatch.setattr(w, "held_inert", lambda zap, oast=None: None)
+    monkeypatch.setattr(w, "no_payload", lambda zap, oast=None: None)
+    argv = {k: v for k, v in vars(aargs(w)).items() if v is not None}
     assert w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))]) == 0
     out, err = capsys.readouterr()
     doc = json.loads(out)
@@ -1071,16 +1115,75 @@ def test_the_listener_parser_reads_the_kernels_socket_table_forms():
 class InertZap(FakeZap):
     """FakeZap with oast and its counters as the built active image answers them, held inert, and ZAP's report."""
 
-    def __init__(self, service="", in_memory="true", counters=None):
-        super().__init__()
+    def __init__(self, service="", in_memory="true", counters=None, enabled=("40018",)):
+        super().__init__(enabled=enabled)
         self.views[("oast", "getActiveScanService")] = {"getActiveScanService": service}
         self.views[("stats", "optionInMemoryEnabled")] = {"InMemoryEnabled": in_memory}
         self.views[("stats", "stats")] = {} if counters is None else counters
+        # What an OAST call reads back of what it sent (callback_probes): one scan, and by default an empty history.
+        self.views[("ascan", "scans")] = {"scans": [{"id": "0", "progress": "100", "state": "FINISHED"}]}
+        self.views[("ascan", "messagesIds")] = {"messagesIds": []}
+        self.views[("core", "messages")] = {"messages": []}
 
     def call(self, kind, component, name, timeout=30, **params):
         assert (kind, component, name) == ("other", "core", "jsonreport")
         self.calls.append((component, name, params))
         return FIXTURE.read_bytes()
+
+
+PROBE_LISTENER, PROBE_PORT = "172.18.0.9", 8888
+PROBE_TOKEN = "d5c4468d-817c-4ce1-9150-1e237d8ef1e0"  # gitleaks:allow (a stand-in callback token that opens nothing)
+PROBE_ORIGIN = "http://juice-shop.lab.test:3000"
+
+
+def sent_message(ident, target, method="GET", body="ok"):
+    """One message as ZAP's core messages view answers it: the request line names the whole URL."""
+    return {"id": str(ident), "type": "14", "cookieParams": "", "note": "", "rtt": "1", "tags": [], "timestamp": "1",
+            "requestHeader": f"{method} {target} HTTP/1.1\r\nhost: juice-shop.lab.test:3000\r\n\r\n", "requestBody": "",
+            "responseHeader": "HTTP/1.1 200 OK\r\n\r\n", "responseBody": body}
+
+
+def planted_value(token=PROBE_TOKEN, listener=PROBE_LISTENER, port=PROBE_PORT, lead="http://", tail=""):
+    """The query value ZAP's callback rule plants, percent-encoded as ZAP sends it."""
+    return urllib.parse.quote(f"{lead}{listener}:{port}/{token}{tail}", safe="")
+
+
+# The history of the real scan of the lab's blind fixture, in ZAP's own shapes (read from the built image): the spider's
+# requests, the link the fixture's root page carries, and the active scan's two requests on that link's parameter, the
+# plain planted address and the rule's second form, which puts a scheme in front of it.
+REAL_HISTORY = [
+    sent_message(4, f"{PROBE_ORIGIN}/robots.txt"),
+    sent_message(6, f"{PROBE_ORIGIN}/"),
+    sent_message(9, f"{PROBE_ORIGIN}/fetch?url=http://knight-oast.lab.test:8888/seed"),
+    sent_message(12, PROBE_ORIGIN),
+    sent_message(13, f"{PROBE_ORIGIN}/fetch?url={planted_value()}"),
+    sent_message(14, f"{PROBE_ORIGIN}/fetch?url={planted_value(token='73d8693b-2186-4fa8-aca2-2bd9abf6e444', lead='http://http://')}"),  # gitleaks:allow
+]
+REAL_SENT = ("12", "13", "14")
+
+
+class HistoryZap(InertZap):
+    """InertZap for an OAST call, with a message history: `messages` as core messages answers them, a page at a time
+    from ZAP's first message, numbered 1, and `sent` the ids ZAP lists for the active scan."""
+
+    def __init__(self, messages=REAL_HISTORY, sent=REAL_SENT, **kw):
+        super().__init__(service="Callback", enabled=("40046",), **kw)
+        self.messages = list(messages)
+        self.views[("ascan", "messagesIds")] = {"messagesIds": list(sent)}
+        self.views[("core", "numberOfMessages")] = {"numberOfMessages": str(len(self.messages))}
+
+    def view(self, component, name, **params):
+        if (component, name) == ("core", "messages"):
+            self.calls.append((component, name, params))
+            start, count = int(params["start"]), int(params["count"])
+            assert start >= 1 and params["baseurl"] == PROBE_ORIGIN, params
+            return {"messages": self.messages[start - 1:start - 1 + count]}
+        return super().view(component, name, **params)
+
+
+def run_oast(w, tmp_path, monkeypatch, zap, **changes):
+    return run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path),
+                      **{"oast-listener": PROBE_LISTENER, "oast-port": str(PROBE_PORT), "policy": "lab-oast-1", **changes})
 
 
 def run_active(w, tmp_path, monkeypatch, zap, tables, **changes):
@@ -1104,7 +1207,7 @@ def run_active(w, tmp_path, monkeypatch, zap, tables, **changes):
     monkeypatch.setattr(w.subprocess, "Popen", popen)
     monkeypatch.setattr(w, "free_port", lambda: 1)
     monkeypatch.setattr(w, "wait_up", lambda zap, proc: None)
-    argv = vars(aargs(w, **changes))
+    argv = {k: v for k, v in vars(aargs(w, **changes)).items() if v is not None}
     rc = w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))])
     return rc, started[0] if started else None
 
@@ -1233,6 +1336,407 @@ def test_the_active_wrapper_refuses_a_service_set_stats_off_or_a_payload_counted
     names = {(c, n) for c, n, _ in zap.calls}
     assert ("core", "jsonreport") not in names
     assert (("ascan", "scan") in names) is scanned and bool(TARGET_CALLS & names) is scanned
+
+
+# --- an OAST call points oast at Knight's listener; the build refuses any public server ---------
+
+# BOAST and interactsh instances and other off-lab callback hosts the build check must refuse; none is Knight's listener.
+PUBLIC_OAST = ("oast.pro", "oast.fun", "oast.site", "oast.me", "oast.online", "interact.sh", "boast.me",
+               "c6a1b2c3d4e5.oast.pro", "192.0.2.1", "203.0.113.9", "198.51.100.7")
+
+
+def test_an_oast_call_points_the_callback_service_at_knights_listener(tmp_path, monkeypatch, capsys):
+    # With --oast-listener given, the call is an OAST call: the start line points the callback at Knight's listener on
+    # the lab network and names Knight's self-hosted callback service, where an inert run keeps loopback and no service.
+    w = load_active()
+    listener = "172.18.0.9"
+    # An OAST call runs the callback policy, so the enabled rule it reads back is the server-side request
+    # forgery rule 40046.
+    zap = InertZap(service=w.OAST_SERVICE, enabled=("40046",))
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), **{"oast-listener": listener, "policy": "lab-oast-1"})
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert json.loads(out)["@programName"] == "ZAP"
+    configs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "-config"]
+    assert f"oast.callback.remoteaddr={listener}" in configs
+    assert f"oast.activeScanService={w.OAST_SERVICE}" in configs
+    # Not the inert line: neither loopback for the remote callback nor the empty service.
+    assert "oast.callback.remoteaddr=127.0.0.1" not in configs and "oast.activeScanService=None" not in configs
+    # ZAP binds its own callback handler locally, the listener on the lab network receives the callbacks.
+    assert "oast.callback.localaddr=127.0.0.1" in configs
+    # The service for scan rules is read back, and Knight's service is accepted.
+    assert zap.named("oast", "getActiveScanService") == [{}]
+
+
+def test_an_oast_call_records_each_query_value_its_scan_changed_to_the_listeners_address_and_token(tmp_path, monkeypatch, capsys):
+    # ZAP raises no alert for the callback rule (its handler is on loopback, and the address
+    # planted is Knight's listener), so the wrapper reads what the scan sent from ZAP's own history and keeps one record
+    # for the one exact match: the method, the URL without its query, the parameter's name and the token.
+    w = load_active()
+    zap = HistoryZap()
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, zap)
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    doc = json.loads(out)
+    assert doc[w.PROBES_KEY] == {"pluginid": "40046", "sent": [
+        {"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "url", "token": PROBE_TOKEN}]}
+    # The listener's address is in no record: only the token is kept of the planted value.
+    assert PROBE_LISTENER not in json.dumps(doc[w.PROBES_KEY])
+    # ZAP's own report is as it was beside the new key, and the summary counts the records.
+    assert {k: v for k, v in doc.items() if k != w.PROBES_KEY}["@programName"] == "ZAP"
+    assert json.loads(err.strip().splitlines()[-1])["callback_probes"] == 1
+    # The read sends nothing to the target: every call after the scan's own is a view of the API or the report.
+    names = [(c, n) for c, n, _ in zap.calls]
+    after = names[names.index(("ascan", "scan")) + 1:]
+    assert not set(after) & TARGET_CALLS, after
+    assert zap.named("ascan", "messagesIds") == [{"scanId": "0"}]
+    assert [p["start"] for p in zap.named("core", "messages")] == [1]
+
+
+def test_a_plain_active_run_never_reads_the_history_and_its_report_holds_no_record_of_what_it_sent(tmp_path, monkeypatch, capsys):
+    # For an OAST call only: a plain active scan makes none of the reads and its report and summary gain nothing.
+    w = load_active()
+    zap = InertZap()
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert w.PROBES_KEY not in json.loads(out) and "callback_probes" not in json.loads(err.strip().splitlines()[-1])
+    for read in (("ascan", "scans"), ("ascan", "messagesIds"), ("core", "messages")):
+        assert zap.named(*read) == [], read
+
+
+NOT_A_MATCH = {
+    "another address": planted_value(listener="172.18.0.10"),
+    "another port": planted_value(port=8889),
+    "a name, not the listener's address": planted_value(listener="knight-oast.lab.test"),
+    "the rule's second form, a scheme in front": planted_value(lead="http://http://"),
+    "https": planted_value(lead="https://"),
+    "text after the token": planted_value(tail="/x"),
+    "a query after the token": planted_value(tail="?a=1"),
+    "text in front": planted_value(lead="x http://"),
+    "the hyphen-free run of 32": planted_value(token=PROBE_TOKEN.replace("-", "")),
+    "upper case": planted_value(token=PROBE_TOKEN.upper()),
+    "a short token": planted_value(token=PROBE_TOKEN[:-1]),
+    "no token": planted_value(token=""),
+    "the token alone": PROBE_TOKEN,
+    "user text in front of the address": urllib.parse.quote(f"http://x@{PROBE_LISTENER}:{PROBE_PORT}/{PROBE_TOKEN}", safe=""),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_A_MATCH))
+def test_a_changed_value_that_is_not_the_whole_address_form_makes_no_record(tmp_path, monkeypatch, capsys, case):
+    # A record is made only for an exact match. Each value here differs from the whole of
+    # http://<listener>:<port>/<token> in one way, and makes none; the exact one beside it still makes its own.
+    w = load_active()
+    history = [sent_message(9, f"{PROBE_ORIGIN}/fetch?url=seed&q=1"),
+               sent_message(13, f"{PROBE_ORIGIN}/fetch?url={NOT_A_MATCH[case]}&q=1"),
+               sent_message(15, f"{PROBE_ORIGIN}/fetch?url=seed&q={planted_value()}")]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13", "15")))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "q", "token": PROBE_TOKEN}], case
+
+
+def test_a_link_the_target_planted_makes_no_record_since_the_scan_did_not_change_it(tmp_path, monkeypatch, capsys):
+    # A target that has seen the listener's address can serve a link that names it with a token of its own choosing.
+    # The spider fetches that link, so the token is in the baseline, and it is not one the scan made: neither the
+    # spider's request nor a scan request that carries the value along beside the field it attacks makes a record of
+    # it. The field the scan did change, in the same request, makes its own.
+    w = load_active()
+    history = [sent_message(9, f"{PROBE_ORIGIN}/x?p=1&u={planted_value(token=THEIRS)}"),
+               sent_message(13, f"{PROBE_ORIGIN}/x?p={planted_value()}&u={planted_value(token=THEIRS)}")]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13",)))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/x", "param": "p", "token": PROBE_TOKEN}]
+    assert THEIRS not in out
+
+
+@pytest.mark.parametrize("seed", [f"/fetch?q={PROBE_TOKEN}", f"/api/{PROBE_TOKEN}?expand=items"])
+def test_a_seed_that_holds_a_token_makes_no_probe_record_for_it_on_a_callback_scan(tmp_path, monkeypatch, capsys, seed):
+    # A seed is written before the scan and opened by accessUrl,
+    # which is not one of the active scan's own messages, so a token it holds goes into the baseline and the scan's
+    # request that carries the same token at the listener's whole address makes no record of it. A seed cannot name a
+    # token the scan then confirms. The field the scan changed with a token of its own still makes its record.
+    w = load_active()
+    ours = "73d8693b-2186-4fa8-aca2-2bd9abf6e444"  # gitleaks:allow (a stand-in callback token that opens nothing)
+    history = [sent_message(3, f"{PROBE_ORIGIN}{seed}"),
+               sent_message(13, f"{PROBE_ORIGIN}/fetch?url={planted_value()}"),
+               sent_message(15, f"{PROBE_ORIGIN}/fetch?url={planted_value(token=ours)}")]
+    zap = HistoryZap(history, sent=("13", "15"))
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, zap, seeds=seed)
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert zap.named("core", "accessUrl") == [{"url": f"{PROBE_ORIGIN}{seed}", "followRedirects": "false"}]
+    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/fetch", "param": "url", "token": ours}]
+
+
+THEIRS = "0badc0de-0bad-c0de-0bad-c0de0badc0de"  # gitleaks:allow (a token the target chose, which opens nothing)
+ESCAPED = "".join(f"%{ord(c):02X}" for c in THEIRS)
+# Each is the one request that is not the scan's own, holding the target's token somewhere in its request line. The
+# scan's request then carries that token at /y under the name u, a place and a shape the baseline request does not share.
+PLANTED_ELSEWHERE = {
+    "on another path": sent_message(9, f"{PROBE_ORIGIN}/x?u={planted_value(token=THEIRS)}"),
+    "under another name": sent_message(9, f"{PROBE_ORIGIN}/y?v={planted_value(token=THEIRS)}"),
+    "with every character percent-escaped": sent_message(9, f"{PROBE_ORIGIN}/x?u=http://{PROBE_LISTENER}:{PROBE_PORT}/{ESCAPED}"),
+    "with the value left unescaped": sent_message(9, f"{PROBE_ORIGIN}/x?u=http://{PROBE_LISTENER}:{PROBE_PORT}/{THEIRS}"),
+    "in the path, not the query": sent_message(9, f"{PROBE_ORIGIN}/seen/{THEIRS}/page"),
+    "alone, with no address around it": sent_message(9, f"{PROBE_ORIGIN}/x?note={THEIRS}"),
+    "inside a longer run of the same characters": sent_message(9, f"{PROBE_ORIGIN}/x?note=ffffffff-ffff-ffff-ffff-ffffffff{THEIRS}0000"),
+    "in a request to another origin": sent_message(9, f"http://other.lab.test:3000/x?u={planted_value(token=THEIRS)}"),
+    "in a request line of two words": {**sent_message(9, PROBE_ORIGIN), "requestHeader": f"GET {PROBE_ORIGIN}/x?u={planted_value(token=THEIRS)}\r\n\r\n"},
+    "in a request with a port that is no number": sent_message(9, f"http://juice-shop.lab.test:notaport/x?u={planted_value(token=THEIRS)}"),
+    "by another method": sent_message(9, f"{PROBE_ORIGIN}/x?u={planted_value(token=THEIRS)}", method="POST"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(PLANTED_ELSEWHERE))
+def test_a_token_any_request_that_is_not_the_scans_own_held_makes_no_record_wherever_the_scan_carries_it(tmp_path, monkeypatch, capsys, case):
+    # The baseline is the planted value itself. The target's token was in the request line of a request
+    # the scan did not make, so it is the target's wherever a scan request then carries it: on another path, under
+    # another name, in a query the scanner rebuilt, in another encoding. Before, the baseline was keyed on the path and
+    # the name, and each of these made a record holding a token the target chose, which the target could then confirm.
+    # The scan's own token, in the same request, still makes its record.
+    w = load_active()
+    history = [PLANTED_ELSEWHERE[case],
+               sent_message(13, f"{PROBE_ORIGIN}/y?u={planted_value(token=THEIRS)}&q={planted_value()}")]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13",)))
+    out, err = capsys.readouterr()
+    assert rc == 0, (case, err)
+    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "GET", "uri": f"{PROBE_ORIGIN}/y", "param": "q", "token": PROBE_TOKEN}], case
+    assert THEIRS not in out, case
+
+
+def test_a_token_only_the_scans_own_requests_hold_is_recorded_at_each_place_it_was_sent(tmp_path, monkeypatch, capsys):
+    # The other side of the rule above: a token no other request held is the scan's own, and a scan request before it
+    # that holds it is no baseline. One record for each place.
+    w = load_active()
+    history = [sent_message(9, f"{PROBE_ORIGIN}/x?u=seed"), sent_message(13, f"{PROBE_ORIGIN}/y?u={planted_value()}"),
+               sent_message(14, f"{PROBE_ORIGIN}/x?v={planted_value()}")]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13", "14")))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert [(r["uri"], r["param"]) for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [(f"{PROBE_ORIGIN}/x", "v"), (f"{PROBE_ORIGIN}/y", "u")]
+
+
+NO_REQUEST_LINE = {
+    "no request header": None,
+    "a header that is no text": 7,
+    "an empty header": "",
+    "a header whose first line is empty": "\r\nhost: juice-shop.lab.test:3000\r\n\r\n",
+    "a header whose first line is blank": "   \r\nhost: juice-shop.lab.test:3000\r\n\r\n",
+}
+
+
+@pytest.mark.parametrize("case", sorted(NO_REQUEST_LINE))
+def test_a_request_that_is_not_the_scans_own_with_no_request_line_to_read_fails_the_oast_call_closed(tmp_path, monkeypatch, capsys, case):
+    # What such a request held cannot be told from what the scan sent, so the report is withheld: exit
+    # 3 and nothing on stdout. Before, the request was skipped and the call went on without it in the baseline.
+    w = load_active()
+    unread = {**sent_message(9, PROBE_ORIGIN), "requestHeader": NO_REQUEST_LINE[case]}
+    history = [unread, sent_message(13, f"{PROBE_ORIGIN}/fetch?url={planted_value()}")]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=("13",)))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "", (case, rc, out[:200])
+    assert "has no request line to read" in err, (case, err)
+    # The same request among the scan's own makes no record and fails nothing, as before: it is no baseline.
+    again = tmp_path / "again"
+    again.mkdir()
+    rc, _cmd = run_oast(w, again, monkeypatch, HistoryZap(history, sent=("9", "13")))
+    out, err = capsys.readouterr()
+    assert rc == 0, (case, err)
+    assert [r["token"] for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN], case
+
+
+def test_held_tokens_finds_every_token_a_search_of_the_request_line_would():
+    w = load_active()
+    a, b = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaa1111", "1111bbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    # Two tokens that share four characters: a search finds both, where a walk that steps over each match finds one.
+    assert w.held_tokens(f"GET /x?n={a}bbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb HTTP/1.1\r\n\r\n") == {a, b}
+    # Only the request line is read: a header below it is not.
+    assert w.held_tokens(f"GET / HTTP/1.1\r\nreferer: http://x/{a}\r\n\r\n") == set()
+    # Escapes are undone once, the one decoding a value goes through, and not twice.
+    once = "".join(f"%{ord(c):02x}" for c in a)
+    assert w.held_tokens(f"GET /x?n={once} HTTP/1.1") == {a}
+    assert w.held_tokens(f"GET /x?n={once.replace('%', '%25')} HTTP/1.1") == set()
+    assert w.held_tokens("GET / HTTP/1.1") == set() and w.held_tokens(f"GET /{a.upper()} HTTP/1.1") == set()
+    for unread in (None, 7, b"GET / HTTP/1.1", "", "\r\nGET / HTTP/1.1", " \t\r\n"):
+        assert w.held_tokens(unread) is None, unread
+
+
+def test_a_request_to_another_origin_or_one_that_is_no_request_line_makes_no_record(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    q = f"/fetch?url={planted_value()}"
+    history = [sent_message(13, f"http://juice-shop.lab.test:3001{q}"), sent_message(14, f"https://juice-shop.lab.test:3000{q}"),
+               sent_message(15, f"http://other.lab.test:3000{q}"), sent_message(16, f"http://juice-shop.lab.test:notaport{q}"),
+               {**sent_message(17, f"{PROBE_ORIGIN}{q}"), "requestHeader": f"GET {PROBE_ORIGIN}{q}\r\n\r\n"},
+               {**sent_message(18, f"{PROBE_ORIGIN}{q}"), "requestHeader": None},
+               sent_message(19, f"{PROBE_ORIGIN}/post?url={planted_value()}", method="POST")]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, HistoryZap(history, sent=tuple(str(n) for n in range(13, 20))))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    # Only the last is a request line to this call's origin; its method is kept as ZAP sent it.
+    assert json.loads(out)[w.PROBES_KEY]["sent"] == [{"method": "POST", "uri": f"{PROBE_ORIGIN}/post", "param": "url", "token": PROBE_TOKEN}]
+
+
+def test_an_oast_call_with_no_port_named_makes_no_record(tmp_path, monkeypatch, capsys):
+    # The form names this call's own listener and port; with no port there is no such form, so nothing matches.
+    w = load_active()
+    argv = {"oast-listener": PROBE_LISTENER, "policy": "lab-oast-1"}
+    rc, _cmd = run_active(w, tmp_path, monkeypatch, HistoryZap(), proc_tables(tmp_path), **argv)
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert json.loads(out)[w.PROBES_KEY] == {"pluginid": "40046", "sent": []}
+
+
+def test_the_history_is_read_a_page_at_a_time_from_zaps_first_message(tmp_path, monkeypatch, capsys):
+    w = load_active()
+    monkeypatch.setattr(w, "HISTORY_PAGE", 2)
+    zap = HistoryZap()
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, zap)
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert [(p["start"], p["count"]) for p in zap.named("core", "messages")] == [(1, 2), (3, 2), (5, 2)]
+    assert [r["token"] for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN]
+
+
+def _over(w, monkeypatch, name, value):
+    monkeypatch.setattr(w, name, value)
+    return HistoryZap()
+
+
+def history_text(history=REAL_HISTORY):
+    """The request and reply text the wrapper counts against HISTORY_MAX_BYTES for `history`: every text value of every message."""
+    return sum(len(v) for message in history for v in message.values() if isinstance(v, str))
+
+
+def _shaped(key, answer):
+    zap = HistoryZap()
+    zap.views[key] = answer
+    return zap
+
+
+class _BadPage(HistoryZap):
+    def __init__(self, page):
+        super().__init__()
+        self.page = page
+
+    def view(self, component, name, **params):
+        if (component, name) == ("core", "messages"):
+            return self.page
+        return super().view(component, name, **params)
+
+
+HISTORY_REFUSALS = {
+    "more messages than the cap": (lambda w, m: _over(w, m, "HISTORY_MAX_MESSAGES", len(REAL_HISTORY) - 1), "ZAP's history holds more than"),
+    "the scan sent more than the cap": (lambda w, m: _over(w, m, "HISTORY_MAX_SENT", len(REAL_SENT) - 1), "the active scan sent more than"),
+    "more text than the cap": (lambda w, m: _over(w, m, "HISTORY_MAX_BYTES", history_text() - 1), "ZAP's message history is larger than"),
+    "no scan listed": (lambda w, m: _shaped(("ascan", "scans"), {"scans": []}), "exactly one active scan"),
+    "two scans listed": (lambda w, m: _shaped(("ascan", "scans"), {"scans": [{"id": "0"}, {"id": "1"}]}), "exactly one active scan"),
+    "a scan with no id": (lambda w, m: _shaped(("ascan", "scans"), {"scans": [{"state": "FINISHED"}]}), "exactly one active scan"),
+    "scans not a mapping": (lambda w, m: _shaped(("ascan", "scans"), []), "exactly one active scan"),
+    "ids not a list": (lambda w, m: _shaped(("ascan", "messagesIds"), {"messagesIds": "13"}), "not a list of message ids"),
+    "an id that is no number": (lambda w, m: _shaped(("ascan", "messagesIds"), {"messagesIds": ["13", "x"]}), "not a list of message ids"),
+    "an id that is no text": (lambda w, m: _shaped(("ascan", "messagesIds"), {"messagesIds": [13]}), "not a list of message ids"),
+    "a page that is no list": (lambda w, m: _BadPage({"messages": {}}), "not a list of at most the messages asked for"),
+    "a page that is no mapping": (lambda w, m: _BadPage([]), "not a list of at most the messages asked for"),
+    "a page longer than asked for": (lambda w, m: _BadPage({"messages": [sent_message(n, PROBE_ORIGIN) for n in range(101)]}), "not a list of at most the messages asked for"),
+    "a message that is no mapping": (lambda w, m: _BadPage({"messages": ["x"]}), "not a mapping with an id"),
+    "a message with no id": (lambda w, m: _BadPage({"messages": [{"requestHeader": "GET / HTTP/1.1"}]}), "not a mapping with an id"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HISTORY_REFUSALS))
+def test_a_history_past_a_cap_or_out_of_shape_fails_the_oast_call_closed_with_no_report(tmp_path, monkeypatch, capsys, case):
+    # The read has a count cap and a size cap, and the call fails closed when either is passed, as
+    # it does on an answer that is not in ZAP's shape: exit 3, nothing on stdout, the reason in the wrapper's own words.
+    w = load_active()
+    make, why = HISTORY_REFUSALS[case]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, make(w, monkeypatch))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "", (case, rc, out[:200])
+    assert why in err, (case, err)
+
+
+# Each cap is the most the read takes, not one less: a history exactly at a cap is read whole and its probe recorded, and
+# the cases above refuse one past it. Without these a cap could refuse at its own value and no test would say so.
+HISTORY_AT_A_CAP = {
+    "as many messages as the cap": ("HISTORY_MAX_MESSAGES", lambda: len(REAL_HISTORY)),
+    "as many sent as the cap": ("HISTORY_MAX_SENT", lambda: len(REAL_SENT)),
+    "as much text as the cap": ("HISTORY_MAX_BYTES", history_text),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HISTORY_AT_A_CAP))
+def test_a_history_exactly_at_a_cap_is_read_whole_and_its_probe_recorded(tmp_path, monkeypatch, capsys, case):
+    w = load_active()
+    name, value = HISTORY_AT_A_CAP[case]
+    rc, _cmd = run_oast(w, tmp_path, monkeypatch, _over(w, monkeypatch, name, value()))
+    out, err = capsys.readouterr()
+    assert rc == 0, (case, err)
+    assert [r["token"] for r in json.loads(out)[w.PROBES_KEY]["sent"]] == [PROBE_TOKEN], case
+
+
+def test_the_read_of_what_was_sent_refuses_a_message_count_that_is_no_count():
+    # The scan reads the same count first and refuses one that is no number, so main never reaches this; the read holds
+    # its own check all the same, since it sizes its loop by the count.
+    w = load_active()
+    a = aargs(w, **{"oast-listener": PROBE_LISTENER, "oast-port": str(PROBE_PORT), "policy": "lab-oast-1"})
+    for answer in ({"numberOfMessages": "many"}, {"numberOfMessages": 6}, {}, []):
+        with pytest.raises(w.ScanError, match="is not a count"):
+            w.callback_probes(a, _shaped(("core", "numberOfMessages"), answer), (PROBE_LISTENER, PROBE_PORT))
+
+
+def test_a_non_oast_active_run_keeps_oast_inert_as_before(tmp_path, monkeypatch, capsys):
+    # No --oast-listener: the start line is loopback and no service, byte for byte as before, and the strict inert
+    # checks still refuse any service set for scan rules.
+    w = load_active()
+    inert = tmp_path / "inert"
+    inert.mkdir()
+    rc, cmd = run_active(w, inert, monkeypatch, InertZap(), proc_tables(inert))
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    configs = [cmd[i + 1] for i, x in enumerate(cmd) if x == "-config"]
+    assert {"oast.callback.localaddr=127.0.0.1", "oast.callback.remoteaddr=127.0.0.1", "oast.activeScanService=None"} <= set(configs)
+    assert not any(c.endswith(f"={w.OAST_SERVICE}") or c.endswith(w.OAST_LISTENER_HOST) for c in configs)
+    service = tmp_path / "service"
+    service.mkdir()
+    rc, _ = run_active(w, service, monkeypatch, InertZap(service="Callback"), proc_tables(service))
+    out, err = capsys.readouterr()
+    assert rc == 3 and out == "" and "oast's service for scan rules reads 'Callback', where it must be empty" in err, err
+
+
+def test_the_build_check_fails_on_a_public_oast_server_setting(tmp_path, monkeypatch, capsys):
+    # The build's audit of the oast keep-out passes on loopback and Knight's listener and fails on any public server,
+    # so no active image is tagged whose wrapper would point oast off the lab.
+    w = load_active()
+    assert w.oast_build_check() == []
+    assert w.oast_address_ok("127.0.0.1") and w.oast_address_ok("::1") and w.oast_address_ok(w.OAST_LISTENER_HOST)
+    assert w.oast_address_ok("172.18.0.9")
+    for public in PUBLIC_OAST:
+        assert not w.oast_address_ok(public), public
+    # Building a start line for a public server is refused with a fixed reason that names no operator text.
+    with pytest.raises(w.ScanError, match="a public OAST server is refused"):
+        w.oast_config(("oast.pro", None))
+    # And such a server handed in as --oast-listener is refused before ZAP starts: exit 2, no start line, no call.
+    zap = InertZap()
+    rc, cmd = run_active(w, tmp_path, monkeypatch, zap, proc_tables(tmp_path), **{"oast-listener": "oast.pro"})
+    out, err = capsys.readouterr()
+    assert rc == 2 and out == "" and cmd is None and "a public OAST server is refused" in err, err
+    assert zap.calls == []
+
+
+def test_a_boast_or_interactsh_server_outside_the_lab_is_refused(tmp_path, monkeypatch, capsys):
+    # The specific public-server shapes: a BOAST or interactsh host, a delegated instance, or a public address, none
+    # of them Knight's listener, are refused by the build check and before ZAP starts.
+    w = load_active()
+    for server in PUBLIC_OAST:
+        assert not w.oast_address_ok(server), server
+        with pytest.raises(w.ScanError, match="a public OAST server is refused"):
+            w.oast_config((server, None))
+    rc, cmd = run_active(w, tmp_path, monkeypatch, InertZap(), proc_tables(tmp_path), **{"oast-listener": "interact.sh"})
+    out, err = capsys.readouterr()
+    assert rc == 2 and out == "" and cmd is None and "a public OAST server is refused" in err, err
 
 
 # --- an IPv6 literal origin, refused before ZAP starts until Knight's ZAP image takes IPv6 -------------
@@ -1368,7 +1872,8 @@ FORTY_SEVEN = tuple(str(i) for i in range(40000, 40048) if i != 40018)
 def loaded(ids, enabled="false"):
     """FakeZap listing `ids` as the active rules it has loaded, as ascan/view/scanners answers with no scan policy named."""
     zap = FakeZap()
-    zap.views[("ascan", "scanners")] = {"scanners": [{"id": i, "enabled": enabled, "name": f"rule {i}"} for i in ids]}
+    zap.views[("ascan", "scanners")] = {"scanners": [{"id": i, "enabled": enabled, "name": f"rule {i}",
+                                                       "quality": "beta" if i == "40046" else "release"} for i in ids]}
     return zap
 
 
@@ -1380,9 +1885,10 @@ def test_the_load_check_needs_every_rule_of_every_policy_and_not_a_count(monkeyp
         w.rules_loaded(zap)
     # The read is ZAP's whole list of the rules it loaded: no scan policy is named, since a build makes none.
     assert zap.calls == [("ascan", "scanners", {})]
-    # A rule counts as loaded whether or not ZAP's default policy has it on.
-    assert w.rules_loaded(loaded((*FORTY_SEVEN, "40018"))) == ["40018"]
-    assert w.rules_loaded(loaded(("40018",), enabled="true")) == ["40018"]
+    # A rule counts as loaded whether or not ZAP's default policy has it on. FORTY_SEVEN already holds the callback
+    # policy's rule 40046, so with 40018 added every policy's rule is loaded, and the return names both.
+    assert w.rules_loaded(loaded((*FORTY_SEVEN, "40018"))) == ["40018", "40046"]
+    assert w.rules_loaded(loaded(("40018", "40046"), enabled="true")) == ["40018", "40046"]
     # Every rule of every policy, not only the first policy's.
     monkeypatch.setattr(w, "POLICIES", {"lab-1": ("40018",), "lab-2": ("40012", "90019")})
     with pytest.raises(w.ScanError, match=re.escape("ZAP has loaded 48 active rules, and not 90019 (policy lab-2)")):
@@ -1396,6 +1902,36 @@ def test_the_load_check_needs_every_rule_of_every_policy_and_not_a_count(monkeyp
         zap.views[("ascan", "scanners")] = answer
         with pytest.raises(w.ScanError, match="not a list of active rules with ids"):
             w.rules_loaded(zap)
+
+
+def scanners(pairs):
+    """A FakeZap whose ascan/view/scanners answers with each (id, quality) given, every rule enabled."""
+    zap = FakeZap()
+    zap.views[("ascan", "scanners")] = {"scanners": [{"id": i, "enabled": "true", "quality": q} for i, q in pairs]}
+    return zap
+
+
+def test_the_beta_rule_add_on_is_held_to_one_rule_by_the_load_check(monkeypatch):
+    # The active image takes ascanrulesBeta for rule 40046 alone. ZAP tags each loaded rule with its
+    # quality; the load check refuses the build when a policy names a beta rule ACTIVE_BETA_RULES does not admit, and
+    # when a rule ACTIVE_BETA_RULES names is not a loaded beta rule.
+    w = load_active()
+    assert w.ACTIVE_BETA_RULES == frozenset({"40046"})
+    # The real shape: 40018 is a release rule, 40046 the one admitted beta rule, both loaded. No gap.
+    w.beta_rules_held_to_one(scanners([("40018", "release"), ("40046", "beta")]))
+    # A rule ACTIVE_BETA_RULES names that ZAP did not load as beta (a typo, or a rule no longer beta) fails.
+    with pytest.raises(w.ScanError, match=re.escape("ACTIVE_BETA_RULES names 40046, which ZAP did not load as a beta rule")):
+        w.beta_rules_held_to_one(scanners([("40018", "release"), ("40046", "release")]))
+    # An answer that is not a list of rules with ids refuses, as rules_loaded does.
+    bad = FakeZap()
+    bad.views[("ascan", "scanners")] = {"scanners": ["40046"]}
+    with pytest.raises(w.ScanError, match="not a list of active rules with ids"):
+        w.beta_rules_held_to_one(bad)
+    # A policy that names another beta rule the add-on loads fails, naming the stray id (POLICIES patched last so the
+    # fixture's isolation is not undone mid-test).
+    monkeypatch.setattr(w, "POLICIES", {"lab-1": ("40018",), "lab-oast-1": ("40046",), "lab-oast-2": ("40047",)})
+    with pytest.raises(w.ScanError, match=re.escape("a policy names beta rule(s) 40047, which ACTIVE_BETA_RULES does not admit")):
+        w.beta_rules_held_to_one(scanners([("40018", "release"), ("40046", "beta"), ("40047", "beta")]))
 
 
 def run_self_check(w, folder, monkeypatch, zap, up=None):
@@ -1443,7 +1979,8 @@ def test_the_build_load_check_starts_zap_as_a_scan_does_and_leaves_no_file(tmp_p
     rc, cmd, work = run_self_check(w, tmp_path / "48", monkeypatch, zap)
     out, err = capsys.readouterr()
     assert rc == 0 and out == "" and "ZAP has loaded every rule of every policy: 40018" in err, err
-    assert not work.exists() and zap.calls == [("ascan", "scanners", {}), ("core", "shutdown", {})]
+    # The load check reads the rules twice: once for the per-policy coverage, once to hold the beta add-on to its one rule.
+    assert not work.exists() and zap.calls == [("ascan", "scanners", {}), ("ascan", "scanners", {}), ("core", "shutdown", {})]
     # ZAP starts as a scan starts it, oast's settings included: the same line, but for the run's key and folder and
     # Java's performance data file, which the check turns off so that its folder in /tmp is not left in the image.
     key = next(x for x in cmd if x.startswith("api.key="))
@@ -1484,7 +2021,7 @@ def test_the_active_image_builds_only_once_the_load_check_passes_offline():
 # real images, whose builds pass only through the same steps.
 
 # The add-on files each mode keeps, written here apart from harden.py's lists, as each Dockerfile step writes its own.
-KEPT = {"baseline": ("zap", 11), "active": ("zap-active", 13)}
+KEPT = {"baseline": ("zap", 11), "active": ("zap-active", 14)}
 
 
 def build_step(folder, *needles):
@@ -1538,12 +2075,15 @@ def self_check_stub(policies, says, code=0, leaves=None, runs=None):
 
 def test_the_active_load_check_step_passes_on_its_positive_line_exit_0_and_no_folder_left(tmp_path):
     w = load_active()
-    assert LOADED + "40018" == LOADED + ", ".join(sorted({r for rules in w.POLICIES.values() for r in rules}))
-    stubs = stub(tmp_path / "knight", "active.py", self_check_stub(w.POLICIES, LOADED + "40018"))
+    # The positive line names every rule of every policy, sorted: the SQL injection rule and the callback server-side
+    # request forgery rule.
+    line = LOADED + ", ".join(sorted({r for rules in w.POLICIES.values() for r in rules}))
+    assert line == LOADED + "40018, 40046"
+    stubs = stub(tmp_path / "knight", "active.py", self_check_stub(w.POLICIES, line))
     ran = run_step(build_step("zap-active", "active.py", "--self-check"), tmp_path, stubs)
     assert ran.returncode == 0, ran.stderr
     # The child's output is shown in the build's log.
-    assert LOADED + "40018" in ran.stderr.splitlines()
+    assert line in ran.stderr.splitlines()
 
 
 @pytest.mark.parametrize("case", ["entrypoint-does-nothing", "lower-rule-count", "no-rule-named", "leaves-its-folder", "exits-1",
@@ -1832,7 +2372,7 @@ def test_a_failed_load_check_or_scan_shows_the_last_2048_bytes_of_zaps_log(tmp_p
     load_check_fakes(w, monkeypatch, InertZap(), log=LONG_LOG)
     monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(work))
     monkeypatch.setattr(w, "PROC_NET", table(tmp_path, ""), raising=False)
-    argv = vars(aargs(w))
+    argv = {k: v for k, v in vars(aargs(w)).items() if v is not None}
     assert w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))]) == 3
     err = capsys.readouterr().err
     reason, tail = err.split("\n", 1)
@@ -1947,7 +2487,7 @@ def run_scan_main(w, tmp_path, monkeypatch, zap, proc, log=b""):
     load_check_fakes(w, monkeypatch, zap, proc=proc, log=log)
     monkeypatch.setattr(w.tempfile, "mkdtemp", lambda **_: str(work))
     monkeypatch.setattr(w, "PROC_NET", proc_tables(tmp_path), raising=False)
-    argv = vars(aargs(w))
+    argv = {k: v for k, v in vars(aargs(w)).items() if v is not None}
     return w.main([x for k, v in argv.items() for x in (f"--{k.replace('_', '-')}", str(v))])
 
 
@@ -3000,7 +3540,12 @@ def test_the_active_image_builds_and_its_check_passes():
     check = livelab.docker("run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check", "active")
     assert check.returncode == 0, check.stderr
     # The image built, so both its check steps saw their lines; the image's own check prints this one and nothing else.
-    assert check.stderr.splitlines() == [kept_line("active", 13)], check.stderr
+    # Fourteen add-ons, every file ACTIVE_ADDONS pins (KEPT): the baseline's eleven, ascanrules, oast, and ascanrulesBeta,
+    # for rule 40046 alone. That change set KEPT and the image's own build check to
+    # 14 and left 13 here, so this live test, run only in the lab-2 job, read the first 13 names in sorted order and lost
+    # spider; the count is taken from KEPT now, so the two cannot drift again.
+    assert check.stderr.splitlines() == [kept_line("active", KEPT["active"][1])], check.stderr
+    assert KEPT["active"][1] == len(load_harden().pinned("active")) == 14
     probe = livelab.docker(
         "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
         "import glob, json, os; print(json.dumps([sorted(os.listdir('/usr/bin')), sorted(os.listdir('/opt/knight')), sorted(os.path.basename(p) for p in glob.glob('/zap/plugin/*.zap')),"
@@ -3011,7 +3556,9 @@ def test_the_active_image_builds_and_its_check_passes():
     assert usr_bin == ["java", "python3", "python3.11"] and knight == ["active.py", "harden.py"]
     # The build's load check left nothing where it could write: /tmp holds the base image's own folder alone.
     assert tmp == ["hsperfdata_root"] and var_tmp == []
-    assert len(shipped) == 13 and "ascanrules-release-84.zap" in shipped and "ascanrules-release-78.zap" not in shipped
+    # The image ships exactly the files the allow list pins, ascanrulesBeta's among them, and no other.
+    assert sorted(shipped) == sorted(load_harden().pinned("active")), shipped
+    assert len(shipped) == KEPT["active"][1] and "ascanrules-release-84.zap" in shipped and "ascanrules-release-78.zap" not in shipped
     assert OAST[0] in shipped and "oast-beta-0.24.0.zap" not in shipped
     # The baseline image is unchanged by the active one: the same eleven add-ons, no active rules.
     baseline = livelab.docker("run", "--rm", "--entrypoint", "/usr/bin/python3", images.ensure("zap", daemon=daemons.lanes()), "-B", "/opt/knight/harden.py", "check", "baseline")

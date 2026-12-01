@@ -40,7 +40,9 @@ SERVER_ENTRY = {"id": "ledgerline", "target": "ledgerline.lab.test", "scheme": "
 CALL = {"engagement": ENGAGEMENT, "run_id": "m1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect",
         "target": "ledgerline.lab.test", "mcp_server": "ledgerline", "inputs": {"port": 8000}}
 # The web and ai parts' hashes before the mcp part came: the mcp rows move neither.
-WEB_TABLE_SHA256 = "8cf88b10283ccdc4d2819806e25a38adc586bbcde88c295b6ff53acccfe71550"
+# The web hash moved when the callback section was added, and for nothing else.
+# Recorded again from the tree with the callback section beside row 40018.
+WEB_TABLE_SHA256 = "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
 AI_TABLE_SHA256 = "2706733f98aec1cd81138f5e0190bf9a9dec1108ece9712f3a0b733d42454e23"
 
 

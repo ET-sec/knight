@@ -482,9 +482,15 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     chain = _Chain(entries)
     scope_sha = decision.scope_sha256(verified_scope)
     scope_claim = Claim("scope", (), (scope_sha,))
-    verified = [f for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)]
-    candidates = [f for f in found if f["status"] == "candidate"]
-    six, criteria = _not_verified(chain, found, life, renderer)
+    # A blind probe no callback confirmed is a request a scan sent, never a finding: it is left out of every section in
+    # both tiers and counted in section 6, by what is known of it (_unconfirmed_probe, _probe_state). `found` stays
+    # whole below, where the values the sanitized tier must not print are learned, so a probe's path and parameter are
+    # learned as any finding's are.
+    probes = [f for f in found if _unconfirmed_probe(f)]
+    shown = [f for f in found if not _unconfirmed_probe(f)]
+    verified = [f for f in shown if f["status"] == "verified" and not _rejected(f["id"], entries)]
+    candidates = [f for f in shown if f["status"] == "candidate"]
+    six, criteria = _not_verified(chain, shown, life, renderer, probes)
     nine, classes = _cleanup(chain, calls)
     sections = (
         _summary(chain, calls, verified, candidates, osint, notes, renderer),
@@ -789,6 +795,9 @@ def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, 
     sends): its `replays`, which findings.blocks writes for every verdict that holds, one to three entries, the one
     call carrying every send for a verdict written before `replay_entries`. `knight.report/1` takes the one call the
     block names, the last, in every case. A block with no replay, as a candidate's is, gives none."""
+    if "callback" in rep:
+        # A block a callback verdict filled rests on a read of the listener and on no replay call.
+        return []
     if rep.get("chain_seq") is None:
         return []
     if renderer == CITES_ONE_REPLAY:
@@ -798,6 +807,9 @@ def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, 
 
 def web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     """The chain entries of the replays a web finding's reproduce block rests on (the web row of findings.LANES)."""
+    if "callback" in f["reproduce"]:
+        # The one entry a callback verdict's block rests on: the read of Knight's callback listener.
+        return [f["reproduce"]["chain_seq"]]
     return [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
 
 
@@ -950,7 +962,13 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
     if loc.get("param"):
         where += [", parameter ", _v(loc["param"], "param")]
     lines.append(_fact(seen, *where, "."))
-    lines.append(_fact(seen, "ZAP risk ", _v(sev["risk"], "name"), ", confidence ", _v(sev["confidence"], "name"), ", as ZAP reported them."))
+    by_callback = "callback" in rep
+    if by_callback:
+        # ZAP reported no alert for a blind probe, so the two words are Knight's own for the rule, and the line says so.
+        lines.append(_fact(seen, "Risk ", _v(sev["risk"], "name"), ", confidence ", _v(sev["confidence"], "name"),
+                           ", in Knight's own fixed words for a probe of this rule: ZAP reported no alert for it."))
+    else:
+        lines.append(_fact(seen, "ZAP risk ", _v(sev["risk"], "name"), ", confidence ", _v(sev["confidence"], "name"), ", as ZAP reported them."))
     weak: list[Part] = [f"Weakness: CWE-{std['cwe']}" if std.get("cwe") is not None else "Weakness: no CWE given"]
     owasp = std.get("owasp_top10_2021") or []
     weak.append(f"; OWASP Top 10 2021: {', '.join(owasp)}." if owasp else "; no OWASP Top 10 2021 category lists it.")
@@ -961,6 +979,8 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
     for s in f["sources"]:
         lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
                            "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    if by_callback:
+        return lines + _callback_lines(chain, f, sources, renderer)
     req = rep["request"]
     ran = _replay_entries(rep, renderer)
     cites = [seq for seq, _run, _evidence, _sends in ran]
@@ -991,6 +1011,84 @@ def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
         lines.append(_fact(chain.claim("finding", [e["seq"], d.get("replay_entry", e["seq"])], [d.get("evidence_sha256")]),
                            f"Reproduced again: verdict at audit chain entry {e['seq']}, judged on replay entry {d.get('replay_entry')}, result ",
                            _v(d.get("result"), "name"), "."))
+    return lines
+
+
+# What every finding a callback confirmed says of its proof, in both tiers (decision 0023): what a callback
+# shows and what it does not.
+CALLBACK_LIMIT = ("A callback shows that a request carrying the token this scan sent reached Knight's callback listener after the scan began. The "
+                  "listener records no sender and no time, so it does not show which host sent the request.")
+# Section 6's counts of the blind probes no callback confirmed, which no section lists. A probe is
+# counted under the one line whose words are true of it: that the listener recorded no callback is
+# said only of a probe a read of the listener dropped, never of one no read has judged. For each state: the words its
+# count is printed under, and what is said of every probe in it.
+PROBE_LINES = {
+    "dropped": ("Blind probes a read of Knight's callback listener dropped",
+                "Each is a request an out-of-band scan sent. A read of the listener's log by knight verify found no interaction carrying the request's "
+                "token after the scan began, so it is not a finding, and none is listed in this report."),
+    "rejected": ("Blind probes the tester rejected before any callback confirmed them",
+                 "Each is a request an out-of-band scan sent that the tester rejected, not a finding, and none is listed in this report."),
+    "pending": ("Blind probes not yet judged, or left inconclusive",
+                "Each is a request an out-of-band scan sent that no callback has confirmed and no read of Knight's callback listener has dropped: "
+                "knight verify has not judged it, or could not judge it. Whether its callback arrived is not known, and none is listed in this report."),
+}
+
+
+def _unconfirmed_probe(f: dict[str, Any]) -> bool:
+    """Whether `f` is a blind probe no callback confirmed: a web finding of a rule only a callback confirms
+    (verify/web.py callback_confirmable) whose reproduce block names no interaction. Such a probe is a request a scan
+    sent, whatever its status: a candidate no verdict moved, one a verdict dropped, or one the tester rejected before
+    any callback. A probe a callback confirmed names its interaction, and is a finding like any other, in section 4, or
+    in section 6 when the tester rejected it afterwards."""
+    if f.get("lane") != "web":
+        return False
+    try:
+        if verify_web.callback_confirmable(f) is not None:
+            return False
+    except VerifyError as exc:
+        raise ReportError(f"the verifier's criteria table cannot be read: {exc}") from exc
+    block = (f.get("reproduce") or {}).get("callback")
+    return not (isinstance(block, dict) and block.get("interaction_index") is not None)
+
+
+def _probe_state(f: dict[str, Any]) -> str:
+    """What is known of a blind probe no callback confirmed (_unconfirmed_probe), as a key of PROBE_LINES.
+
+    `dropped`: a read of Knight's listener judged it and found no callback, a true negative (verify/web.py,
+    judge_callback). `rejected`: the tester rejected it before any callback. `pending`: still a candidate, so no verdict
+    has moved it: knight verify has not judged it, or its verdict was inconclusive (the listener not up, started again
+    or unreadable, or no snapshot). A probe in any other state has no line whose words are true of it, and the report
+    is not rendered."""
+    status, result = f.get("status"), (f.get("verification") or {}).get("result")
+    if status == "candidate":
+        return "pending"
+    if status == "dropped" and result == "not_reproduced":
+        return "dropped"
+    if status == "dropped" and result == "rejected":
+        return "rejected"
+    raise ReportError(f"the report is not rendered: blind probe {f.get('id')} holds status {status!r} with result {result!r} and names no callback, "
+                      "a state section 6 has no words for")
+
+
+def _callback_lines(chain: _Chain, f: dict[str, Any], sources: list[int], renderer: str) -> list[Line]:
+    """Section 4's lines for a verified web finding a callback confirmed, in place of the replay lines: the read of
+    Knight's callback listener the verdict rests on, a claim on that read's entry and the sealed log it names, the
+    verdict, and what a callback shows and does not."""
+    rep, ver = f["reproduce"], f["verification"]
+    block = rep["callback"]
+    read, scan = block["read_entry"], block["source_entry"]
+    lines: list[Line] = []
+    if renderer not in BEFORE_THE_BASIS:
+        lines += _isolation(chain, sources)
+    lines.append(_fact(chain.claim("finding", [read], [rep.get("evidence_sha256")]),
+                       "Confirmed by a callback: run ", _v(rep["run_id"], "id"), f" read Knight's callback listener at audit chain entry {read}, and interaction "
+                       f"{block['interaction_index']} of its log carries a token the scan at audit chain entry {scan} recorded it sent. The listener gives "
+                       "SHA-256 ", _v(block["interaction_sha256"], "hash"), " for that request's bytes: its own figure, for bytes Knight does not keep. "
+                       "The listener's whole log, which Knight does keep, is evidence ", _v(rep.get("evidence_sha256"), "hash"), ".", full_only=True))
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], read, scan], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on the read of the listener at audit chain entry {read}: ", _v(ver["reason"], "text"), "."))
+    lines.append(_text(CALLBACK_LIMIT))
     return lines
 
 
@@ -1447,13 +1545,19 @@ def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, ".", full_only=True)]
 
 
-def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[Section, str | None]:
+def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str,
+                  probes: list[dict[str, Any]] | None = None) -> tuple[Section, str | None]:
     """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019);
     and the SHA-256 of the verifier's criteria table when a line printed it."""
     lines: list[Line] = [_text("Every finding a scanner reported that is not in section 4, and why. A finding the verifier could not reproduce is a "
                                "record of what was tried; it says nothing about whether the weakness is there.")]
     rows = [f for f in found if f["status"] != "verified" or _rejection(f["id"], chain.entries)]
-    if not rows:
+    by_state: dict[str, list[dict[str, Any]]] = {state: [] for state in PROBE_LINES}
+    for probe in probes or []:
+        by_state[_probe_state(probe)].append(probe)
+    # Never above a probe that is not yet judged: its callback may sit in the listener's log unread, so
+    # "every finding" is not yet known to be every one.
+    if not rows and not by_state["pending"]:
         lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}."))
     # Each lane's row says why its findings are not in section 4, in the order `collect` lists them, lane by lane in the
     # table's order; a row is asked even when it has none, as the web row reads its criteria table every time.
@@ -1473,6 +1577,12 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
         raise ReportError(f"the report is not rendered: lanes {', '.join(names[:-1])} and {names[-1]} print criteria tables of different SHA-256 "
                           "in section 6, and a report records one")
     criteria = next(iter(printed_by.values()), None)
+    for state, (counted, said) in PROBE_LINES.items():
+        held = by_state[state]
+        if held:
+            # In both tiers, and only when there is one: the probes are counted on a claim that rests on the scans that
+            # sent them and on the verdicts that moved them, and no line names one.
+            lines.append(_fact(chain.claim("finding", _finding_seqs(held, renderer), _finding_hashes(held)), f"{counted}: {len(held)}. {said}"))
     return Section(6, "Attempts that did not produce a finding", tuple(lines)), criteria
 
 

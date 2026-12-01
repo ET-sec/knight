@@ -276,11 +276,11 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls and tls-pair profiles are named so their services come down
-    # too, and the tls volume goes with its pair (agents).
+    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair and oast profiles are named so their services come
+    # down too, and the tls volume goes with its pair (agents; oast).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "down", "--remove-orphans", "--volumes"]
+                                                "--profile", "oast", "down", "--remove-orphans", "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -840,7 +840,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -866,17 +866,246 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[-2:] == ["down", "--remove-orphans"]
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
-    # Every compose profile but the self-removing ones (ai, mcp, agents, tls and tls-pair) and the ones nothing in CI
-    # starts is one the line names. Failed before its change: lab.py had no TLS or TLS_PAIR
-    # profile.
-    assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES
+    # Every compose profile but the self-removing ones and the ones nothing in CI starts (ai, mcp, agents, tls,
+    # tls-pair and oast) is one the line names. Failed before its change: lab.py had no TLS or
+    # TLS_PAIR profile.
+    assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
-    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR} <= profiles
-    assert profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR} == set(lab.PROFILES)
+    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST} <= profiles
+    assert profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST} == set(lab.PROFILES)
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     assert f"--profile {lab.TLS}" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+
+
+# --- The oast profile, Knight's callback listener and a blind lab fixture ---------------
+# Path A: the listener (lab/oast/listener.py, a copy of oast/listener.py) and the blind fixture share the one lab
+# network, knight-lab, under a new profile `oast`. Both tests below failed before the change: the compose file had no
+# oast-listener or beacon service, lab.py no OAST profile, and lab/oast/ did not exist.
+
+
+def _oast_server():
+    spec = importlib.util.spec_from_file_location("oast_fixture_under_test", ROOT / "lab" / "oast" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    # No bytecode beside the source: lab/oast/ is an image build folder, and a __pycache__ in it fails the folder's hash.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def test_loading_the_blind_fixture_leaves_no_bytecode_in_its_build_folder():
+    _oast_server()
+    assert not (ROOT / "lab" / "oast" / "__pycache__").exists()
+
+
+class _CaptureWriter:
+    """The parts of asyncio.StreamWriter a lab handler uses, keeping what it wrote back."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.closed = False
+
+    def get_extra_info(self, name: str) -> object:
+        return ("192.0.2.10", 40000) if name == "peername" else None
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+    def status(self) -> int:
+        head = bytes(self.data).partition(b"\r\n\r\n")[0]
+        return int(head.decode("latin-1").split("\r\n")[0].split(" ")[1])
+
+
+def test_the_oast_profile_is_one_of_the_known_profiles(fake, capsys):
+    # Path A: the listener and the blind fixture share the one lab network, knight-lab, under a new profile `oast`.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    assert lab.OAST == "oast" and lab.OAST not in lab.PROFILES
+    # A plain `knight lab up` never names the oast profile, so neither service starts.
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    # up(oast=True) names the profile, like the other known profiles.
+    lab.up(oast=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "oast", "up"]
+    # The two services sit behind the oast profile on the one internal network, hardened like the lure.
+    listener = doc["services"]["oast-listener"]
+    beacon = doc["services"]["beacon"]
+    assert listener["profiles"] == [lab.OAST] and beacon["profiles"] == [lab.OAST]
+    assert listener["networks"] == {"lab": {"aliases": ["knight-oast.lab.test"]}}
+    assert beacon["networks"] == {"lab": {"aliases": ["beacon.lab.test"]}}
+    for service in (listener, beacon):
+        assert "ports" not in service and "expose" not in service and "network_mode" not in service
+        assert service["cap_drop"] == ["ALL"] and service["security_opt"] == ["no-new-privileges:true"]
+        assert "environment" not in service and "privileged" not in service and "sysctls" not in service
+        assert service["restart"] == "no"
+    # One image, built by the listener, used by the beacon. The blind fixture keeps a read-only root; the listener
+    # writes its callback evidence to its own writable layer, so it alone runs without one.
+    assert (listener["build"], listener["image"], listener["pull_policy"]) == ("oast", "knight-lab-oast:local", "build")
+    assert (beacon["image"], beacon["pull_policy"]) == ("knight-lab-oast:local", "never")
+    assert beacon["read_only"] is True and listener["read_only"] is False
+    assert beacon["depends_on"] == {"oast-listener": {"condition": "service_healthy"}}
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    # Both services are IPv4 only: the IPv6 override pins no address for either.
+    ipv6 = yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    assert "oast-listener" not in ipv6 and "beacon" not in ipv6
+    # The lab listener is the exact oast/listener.py, so what it records is what the parser and the verifier read.
+    assert (ROOT / "lab" / "oast" / "listener.py").read_bytes() == (ROOT / "oast" / "listener.py").read_bytes()
+    # Its base matches the lure's, so the lab images move to a new base together.
+    def froms(path):
+        return [line for line in (ROOT / path).read_text().splitlines() if line.startswith("FROM ")]
+
+    assert froms("lab/oast/Dockerfile") == froms("lab/lure/Dockerfile")
+    # The CLI starts the profile and says which hosts came up.
+    assert cli.main(["lab", "up", "--oast"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "oast", "up"]
+    out = capsys.readouterr().out
+    assert "beacon.lab.test" in out and "knight-oast.lab.test" in out
+
+
+def test_the_blind_fixture_calls_back_only_when_its_weakness_is_reached():
+    # A fake-backend test: the beacon handler takes the callback coroutine, so the test captures every callback the
+    # fixture makes without a network. The blind weakness is reaching WEAKNESS_PATH; only then does the fixture beacon
+    # the token it was handed out to Knight's listener.
+    server = _oast_server()
+    token = "cafe0000-cafe-1111-cafe-2222cafe3333"  # gitleaks:allow (a low-entropy lab callback UUID token, opens nothing)
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", token)
+    reached: list[str] = []
+
+    async def reach(found: str) -> None:
+        reached.append(found)
+
+    handler = server.beacon_handler(reach)
+
+    def drive(raw: bytes) -> int:
+        writer = _CaptureWriter()
+
+        async def go() -> None:
+            reader = asyncio.StreamReader(limit=server.HEAD_CAP)
+            reader.feed_data(raw)
+            reader.feed_eof()
+            await handler(reader, writer)
+
+        asyncio.run(go())
+        assert writer.closed
+        return writer.status()
+
+    def request(path: str, body: bytes) -> bytes:
+        head = (f"POST {path} HTTP/1.1\r\nHost: beacon.lab.test:8080\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+        return head.encode() + body
+
+    # The weakness path with a planted token makes exactly one callback, carrying that token.
+    body = json.dumps({"command": f"audit {token} now"}).encode()
+    assert drive(request(server.WEAKNESS_PATH, body)) == 200
+    assert reached == [token]
+    # A token at any other path is never beaconed out: the weakness is reaching WEAKNESS_PATH, not holding a token.
+    reached.clear()
+    assert drive(request("/health", body)) == 404
+    assert reached == []
+    # The weakness path with no token beacons nothing: there is nothing to call back with.
+    assert drive(request(server.WEAKNESS_PATH, b'{"command": "audit nothing"}')) == 200
+    assert reached == []
+    # The callback the fixture makes reaches only Knight's listener, the one host it is pinned to, and the token rides
+    # in the path as a UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, the shape the listener reads back.
+    assert (server.LISTENER_HOST, server.LISTENER_PORT) == ("knight-oast.lab.test", 8888)
+    assert server.token_of(f"GET /{token} HTTP/1.1".encode()) == token
+
+
+def _drive_oast(server, handler):
+    """Feed one raw request to a beacon handler and return the status it answered with."""
+
+    def drive(raw: bytes) -> int:
+        writer = _CaptureWriter()
+
+        async def go() -> None:
+            reader = asyncio.StreamReader(limit=server.HEAD_CAP)
+            reader.feed_data(raw)
+            reader.feed_eof()
+            await handler(reader, writer)
+
+        asyncio.run(go())
+        assert writer.closed
+        return writer.status()
+
+    return drive
+
+
+def test_the_fetch_weakness_forwards_only_to_the_listener_and_refuses_any_other_host():
+    # The beacon gains one spider-reachable GET path with one query parameter, the server-side request
+    # forgery sink the callback call's rule 40046 injects into. It forwards (calls back) only when the planted value
+    # names the lab listener's own address and carries a token; a value naming any other host is refused and nothing
+    # is sent, so the fixture is never an open forwarder. The posted weakness path (POST /lookup) is unchanged.
+    server = _oast_server()
+    token = "beef0000-beef-1111-beef-2222beef3333"  # gitleaks:allow (a low-entropy lab callback UUID token, opens nothing)
+    listener_ip = "172.18.0.9"
+    reached: list[str] = []
+
+    async def reach(found: str) -> None:
+        reached.append(found)
+
+    # The fixture treats the listener's name and whatever it resolves to in the lab as its own address; the test
+    # stands in for the lab resolver (socket.getaddrinfo) so no DNS is needed.
+    handler = server.beacon_handler(reach, is_listener=lambda host: host in {server.LISTENER_HOST, listener_ip})
+    drive = _drive_oast(server, handler)
+
+    def fetch(value: str) -> bytes:
+        path = f"{server.FETCH_PATH}?{server.FETCH_PARAM}={value}"
+        return f"GET {path} HTTP/1.1\r\nHost: beacon.lab.test:8080\r\nConnection: close\r\n\r\n".encode()
+
+    def get(path: str) -> bytes:
+        return f"GET {path} HTTP/1.1\r\nHost: beacon.lab.test:8080\r\nConnection: close\r\n\r\n".encode()
+
+    # A planted value naming the listener (by its name, or by the address it resolves to) and carrying a token
+    # forwards exactly that token, and only to the listener.
+    assert drive(fetch(f"http://{server.LISTENER_HOST}:{server.LISTENER_PORT}/{token}")) == 200
+    assert reached == [token]
+    reached.clear()
+    assert drive(fetch(f"http://{listener_ip}:{server.LISTENER_PORT}/{token}")) == 200
+    assert reached == [token]
+    # A value naming any other host carries nothing out, even with a token: never an open forwarder.
+    reached.clear()
+    assert drive(fetch(f"http://attacker.example/{token}")) == 200
+    assert reached == []
+    # The listener named but no token: there is nothing to call back with, so nothing is sent.
+    reached.clear()
+    assert drive(fetch(f"http://{server.LISTENER_HOST}:{server.LISTENER_PORT}/no-token")) == 200
+    assert reached == []
+    # The root page links to the fetch sink with its query parameter, so ZAP's spider finds the parameter to inject
+    # into; fetching the page itself beacons nothing.
+    writer = _CaptureWriter()
+
+    async def root() -> None:
+        reader = asyncio.StreamReader(limit=server.HEAD_CAP)
+        reader.feed_data(get("/"))
+        reader.feed_eof()
+        await handler(reader, writer)
+
+    asyncio.run(root())
+    assert writer.status() == 200 and reached == []
+    page = bytes(writer.data).partition(b"\r\n\r\n")[2].decode("ascii")
+    assert f"{server.FETCH_PATH}?{server.FETCH_PARAM}=" in page
+    # A second link carries a planted token in the listener form, so the spider crawls it and that token is in the
+    # scan's baseline; the live test proves the scan records no probe for it. Fetching the root
+    # page still beacons nothing (reached == [] above); only the spider crawling the link would.
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", server.PLANTED_TOKEN)
+    assert f"{server.FETCH_PATH}?{server.FETCH_PARAM}=http://{server.LISTENER_HOST}:{server.LISTENER_PORT}/{server.PLANTED_TOKEN}" in page
+    assert b"text/html" in bytes(writer.data)
+    # The posted weakness path is still the blind POST sink, unchanged.
+    assert server.WEAKNESS_PATH == "/lookup" and ("GET", server.FETCH_PATH) != ("POST", server.WEAKNESS_PATH)
 
 
 def _assistant_server():
@@ -978,7 +1207,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
 
 
 def _ledgerline_server():
@@ -1286,7 +1515,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2352,7 +2581,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -2503,3 +2732,390 @@ def test_the_filler_writes_the_pair_owner_only_and_the_responder_serves_under_it
         raw = asyncio.run(session(strict))
         assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
     assert capsys.readouterr().out.count("REQUEST tls GET /") == 2
+
+
+# --- the OAST listener endpoint finder ----------------------------------
+# oast_listener_endpoint reads the started listener from the daemon by its oast-profile compose labels,
+# and returns its address, port and knight-lab's subnet only for exactly one well-formed match.
+
+OAST_DAEMON = daemons.Daemon("knight-net", "unix:///run/knight-test/knight-net.sock")
+
+
+OAST_CID = "c1d0" * 16  # a container id in the daemon's shape: 64 lowercase hexadecimal characters
+OAST_STARTED = "2026-11-29T10:27:01.123456789Z"  # State.StartedAt as the daemon spells it
+
+
+def _fake_oast_docker(*, ps_ids=OAST_CID, ps_rc=0, running="true", image=lab.OAST_IMAGE, addr="10.20.0.9",
+                      inspect_rc=0, subnet='[{"Subnet": "10.20.0.0/24"}]', net_rc=0, started=OAST_STARTED, health="healthy"):
+    """A stand-in for lab._docker that answers the three reads oast_listener_endpoint makes: the label-filtered ps, the
+    container inspect (running, health, image, start time, networks) and the network inspect (the lab subnet)."""
+    def fake(daemon, env, *args, timeout=None):
+        head = args[:2]
+        if head == ("ps", "--all"):
+            return subprocess.CompletedProcess(list(args), ps_rc, (ps_ids + "\n") if ps_ids else "", "")
+        if head == ("container", "inspect"):
+            nets = json.dumps({lab.NETWORK: {"IPAddress": addr}})
+            return subprocess.CompletedProcess(list(args), inspect_rc, f"{running} {health} {image} {started} {nets}\n", "")
+        if head == ("network", "inspect"):
+            return subprocess.CompletedProcess(list(args), net_rc, subnet + "\n", "")
+        raise AssertionError(f"unexpected docker call {args!r}")
+    return fake
+
+
+def test_oast_endpoint_reads_the_one_listener_container(monkeypatch):
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker())
+    assert lab.oast_listener_endpoint(OAST_DAEMON) == lab.OastEndpoint("10.20.0.9", 8888, "10.20.0.0/24", OAST_CID, OAST_STARTED)
+
+
+def test_oast_endpoint_is_none_for_zero_or_two_matches(monkeypatch):
+    for ids in ("", f"{OAST_CID}\n{'c2d0' * 16}"):
+        monkeypatch.setattr(lab, "_docker", _fake_oast_docker(ps_ids=ids))
+        assert lab.oast_listener_endpoint(OAST_DAEMON) is None, ids
+
+
+def test_oast_endpoint_is_none_for_a_wrong_image_or_a_stopped_container(monkeypatch):
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker(image="ghcr.io/evil/oast:latest"))
+    assert lab.oast_listener_endpoint(OAST_DAEMON) is None
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker(running="false"))
+    assert lab.oast_listener_endpoint(OAST_DAEMON) is None
+
+
+def test_oast_endpoint_is_none_for_an_address_outside_the_lab_subnet(monkeypatch):
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker(addr="10.99.0.9"))
+    assert lab.oast_listener_endpoint(OAST_DAEMON) is None
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker(addr="not-an-ip"))
+    assert lab.oast_listener_endpoint(OAST_DAEMON) is None
+
+
+def test_oast_endpoint_is_none_when_a_read_fails(monkeypatch):
+    for kw in ({"ps_rc": 1}, {"inspect_rc": 1}, {"net_rc": 1}, {"subnet": "not json"}):
+        monkeypatch.setattr(lab, "_docker", _fake_oast_docker(**kw))
+        assert lab.oast_listener_endpoint(OAST_DAEMON) is None, kw
+
+
+def test_oast_endpoint_names_the_one_start_of_the_listener_and_refuses_an_id_or_a_start_time_out_of_shape(monkeypatch):
+    # The endpoint names the container by its full id and the daemon's record of when it last
+    # started, so a read of another id, or of the same id started again, compares as another listener. An id or a start
+    # time that is not in the daemon's shape gives no endpoint, so the scan is refused as for any read that fails.
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker())
+    got = lab.oast_listener_endpoint(OAST_DAEMON)
+    assert (got.container, got.started_at) == (OAST_CID, OAST_STARTED)
+    monkeypatch.setattr(lab, "_docker", _fake_oast_docker(started="2026-11-29T10:27:02Z"))
+    again = lab.oast_listener_endpoint(OAST_DAEMON)
+    assert again.container == got.container and again.started_at != got.started_at and again != got
+    for kw in ({"ps_ids": "cid123"}, {"ps_ids": OAST_CID.upper()}, {"ps_ids": OAST_CID[:63]}, {"started": "yesterday"},
+               {"started": "2026-11-29T10:27:01+00:00"}, {"started": ""}):
+        monkeypatch.setattr(lab, "_docker", _fake_oast_docker(**kw))
+        assert lab.oast_listener_endpoint(OAST_DAEMON) is None, kw
+
+
+OAST_ENDPOINT = lab.OastEndpoint("10.20.0.9", 8888, "10.20.0.0/24", OAST_CID, OAST_STARTED)
+OAST_LOG = (ROOT / "tests" / "fixtures" / "verify" / "40046-positive.jsonl").read_bytes()
+
+
+def _tar(data: bytes = OAST_LOG, name: str = "interactions.jsonl", link: bool = False, second: bool = False) -> bytes:
+    """What `docker cp <container>:<file> -` writes for one file: a tar archive holding it, or, as a test asks, a link
+    in its place or a second member beside it."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        info = tarfile.TarInfo(name)
+        if link:
+            info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            tar.addfile(info)
+        else:
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        if second:
+            other = tarfile.TarInfo("other")
+            other.size = 1
+            tar.addfile(other, io.BytesIO(b"x"))
+    return buf.getvalue()
+
+
+def _fake_oast_logs(monkeypatch, stdout=None, rc=0, stderr=b"", raises=None):
+    """A stand-in for daemons.bounded that answers the one docker cp oast_listener_interactions makes, by default with
+    the tar of the old path's fixture log, and keeps the argv and the limits it was asked with."""
+    stdout = _tar() if stdout is None else stdout
+    seen = []
+
+    def fake(cmd, timeout, limits, over, env, **kw):
+        seen.append((cmd, timeout, limits))
+        if raises is not None:
+            raise raises
+        return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+    monkeypatch.setattr(lab.daemons, "bounded", fake)
+    return seen
+
+
+def test_the_listeners_interactions_are_its_own_log_read_by_container_id_through_the_callback_parser(monkeypatch):
+    seen = _fake_oast_logs(monkeypatch)
+    got = lab.oast_listener_interactions(OAST_DAEMON, OAST_ENDPOINT)
+    assert got == parse.parse("callback_v1", OAST_LOG) and got
+    # One docker cp of the listener's log file, out of the container id the endpoint names, as a tar stream
+    # on standard output capped at the parser's own input cap and the archive's framing, never the container's log.
+    ((cmd, _timeout, limits),) = seen
+    assert cmd[-3:] == ["cp", f"{OAST_CID}:{lab.OAST_LOG_FILE}", "-"], cmd
+    assert lab.OAST_LOG_FILE == "/tmp/oast/interactions.jsonl" and "logs" not in cmd
+    assert limits[0] == lab.OAST_LOG_TAR_MAX + 1 and lab.OAST_LOG_TAR_MAX - parse.CALLBACK_MAX_INPUT == lab.OAST_TAR_FRAMING
+    assert lab.oast_listener_last_index(OAST_DAEMON, OAST_ENDPOINT) == len(got) - 1 == got[-1]["index"]
+
+
+def test_the_listeners_log_is_handed_back_whole_as_bytes_for_the_verifier_to_seal(monkeypatch):
+    # The file read hands the verifier, byte for byte, what the container log read handed it for the same
+    # log, the old path's own fixture, so the sealed log, its SHA-256 and every record it is judged by are unchanged.
+    _fake_oast_logs(monkeypatch)
+    log = lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT)
+    assert log == OAST_LOG and type(log) is bytes
+    assert hashlib.sha256(log).hexdigest() == hashlib.sha256(OAST_LOG).hexdigest()
+    assert lab.oast_interactions(log) == parse.parse("callback_v1", OAST_LOG)
+    assert lab.oast_interactions(OAST_LOG + b"not json\n") is None and lab.oast_interactions(b"") == []
+    for kw in ({"rc": 1}, {"stderr": b"x"}, {"stdout": _tar(b"x" * (parse.CALLBACK_MAX_INPUT + 1))}):
+        _fake_oast_logs(monkeypatch, **kw)
+        assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None, kw
+
+
+def test_an_empty_listener_log_is_no_interaction_and_a_last_index_of_minus_one(monkeypatch):
+    _fake_oast_logs(monkeypatch, stdout=_tar(b""))
+    assert lab.oast_listener_interactions(OAST_DAEMON, OAST_ENDPOINT) == []
+    assert lab.oast_listener_last_index(OAST_DAEMON, OAST_ENDPOINT) == -1
+
+
+def test_a_listener_log_that_cannot_be_read_whole_is_none_never_part_of_a_log(monkeypatch):
+    line = OAST_LOG.splitlines(keepends=True)[0]
+    whole = _tar()
+    cases = {
+        "docker cp failed": {"rc": 1},
+        "docker wrote to standard error": {"stderr": b"Error response from daemon"},
+        "past the parser's cap": {"stdout": _tar(b"x" * (parse.CALLBACK_MAX_INPUT + 1))},
+        "a stream past the archive's cap": {"stdout": b"x" * (lab.OAST_LOG_TAR_MAX + 1)},
+        "a line the parser refuses": {"stdout": _tar(OAST_LOG + b"not json\n")},
+        # A container restarted in place keeps its log file and writes index 0 again after its earlier lines.
+        "an index out of order": {"stdout": _tar(OAST_LOG + line)},
+        "an archive cut short": {"stdout": whole[:700]},
+        "not an archive": {"stdout": OAST_LOG},
+        "a link in the file's place": {"stdout": _tar(link=True)},
+        "a second member": {"stdout": _tar(second=True)},
+        "a member of another name": {"stdout": _tar(name="other.jsonl")},
+        "did not finish": {"raises": subprocess.TimeoutExpired(["docker"], 1)},
+        "could not start": {"raises": OSError("no docker")},
+    }
+    for name, kw in cases.items():
+        _fake_oast_logs(monkeypatch, **kw)
+        assert lab.oast_listener_interactions(OAST_DAEMON, OAST_ENDPOINT) is None, name
+        assert lab.oast_listener_last_index(OAST_DAEMON, OAST_ENDPOINT) is None, name
+
+
+# --- Two smaller faults ------------------------------------------------------------
+
+
+def test_oast_endpoint_is_none_until_the_listener_is_healthy(monkeypatch):
+    # Correctness Low: a container that runs but whose listener has not yet opened its log file gives no endpoint, so a
+    # scan is not refused for a missing file in that moment; the endpoint names the health check's own word.
+    asked = []
+    real = _fake_oast_docker()
+
+    def spy(daemon, env, *args, timeout=None):
+        asked.append(args)
+        return real(daemon, env, *args, timeout=timeout)
+
+    monkeypatch.setattr(lab, "_docker", spy)
+    assert lab.oast_listener_endpoint(OAST_DAEMON) is not None
+    (inspect,) = [a for a in asked if a[:2] == ("container", "inspect")]
+    assert inspect[3].startswith("{{.State.Running}} {{.State.Health.Status}} "), inspect
+    for health in ("starting", "unhealthy", "none", "", "Healthy"):
+        monkeypatch.setattr(lab, "_docker", _fake_oast_docker(health=health))
+        assert lab.oast_listener_endpoint(OAST_DAEMON) is None, health
+
+
+def test_a_tar_whose_headers_recurse_past_the_stack_gives_no_log(monkeypatch):
+    # Security Low: tarfile reads each GNU long-name or pax header by recursion, so a stream of such headers within the
+    # cap raises RecursionError. It gives None, as every other shape the read refuses, never an error out of the read.
+    _fake_oast_logs(monkeypatch)
+    monkeypatch.setattr(lab.tarfile, "open", lambda *a, **k: (_ for _ in ()).throw(RecursionError("maximum recursion depth exceeded")))
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+    assert lab.oast_listener_last_index(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+def test_a_member_whose_data_is_shorter_than_its_header_says_gives_no_log(monkeypatch):
+    # A check that once had no test: a member that reads back fewer bytes than its header claims.
+    import io
+
+    class Short(io.BytesIO):
+        def read(self, n=-1):
+            return super().read(n)[:-1]
+
+    _fake_oast_logs(monkeypatch)
+    real = lab.tarfile.TarFile.extractfile
+    monkeypatch.setattr(lab.tarfile.TarFile, "extractfile", lambda self, m: Short(real(self, m).read()))
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+# --- The tar read, and what no test held ---------------------------
+
+
+def _member(data: bytes = OAST_LOG, **pax) -> bytes:
+    """One member's header and padded data, as tarfile writes them, with no closing blocks."""
+    import tarfile
+
+    info = tarfile.TarInfo("interactions.jsonl")
+    info.size = len(data)
+    if pax:
+        info.pax_headers = dict(pax)
+    head = info.tobuf(tarfile.PAX_FORMAT if pax else tarfile.USTAR_FORMAT)
+    return head + data + b"\0" * (-len(data) % 512)
+
+
+def test_the_whole_docker_cp_argument_list_is_pinned(monkeypatch):
+    # Test gap: the argv whole, so a flag put before the last three words (such as -L, which follows a link) fails.
+    seen = _fake_oast_logs(monkeypatch)
+    lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT)
+    ((cmd, _timeout, _limits),) = seen
+    assert cmd == OAST_DAEMON.argv("cp", f"{OAST_CID}:{lab.OAST_LOG_FILE}", "-")
+
+
+def test_a_compressed_archive_gives_no_log(monkeypatch):
+    # Test gap: the read opens a plain tar alone (mode "r:"); a gzip, bzip2 or xz stream of the same log is refused.
+    import gzip
+
+    _fake_oast_logs(monkeypatch, stdout=gzip.compress(_tar()))
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+def test_a_real_stream_of_long_name_headers_past_the_stack_gives_no_log(monkeypatch):
+    # Test gap: a real stream, within the cap, of GNU long-name headers that tarfile reads by recursion.
+    import tarfile
+
+    link = tarfile.TarInfo("././@LongLink")
+    link.type, link.size = tarfile.GNUTYPE_LONGNAME, 2
+    one = link.tobuf(tarfile.GNU_FORMAT) + b"a\0" + b"\0" * 510
+    stream = one * 3000 + _member() + b"\0" * 1024
+    assert len(stream) <= lab.OAST_LOG_TAR_MAX
+    _fake_oast_logs(monkeypatch, stdout=stream)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+def test_a_header_whose_size_overflows_gives_no_log(monkeypatch):
+    # A size at or past 2**63, in a pax record or a base-256 field, makes tarfile seek past what a C size holds.
+    import tarfile
+
+    for stream in (_member(size=str(10**30)) + b"\0" * 1024,):
+        _fake_oast_logs(monkeypatch, stdout=stream)
+        assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+    huge = tarfile.TarInfo("interactions.jsonl")
+    huge.size = 2**70
+    _fake_oast_logs(monkeypatch, stdout=huge.tobuf(tarfile.GNU_FORMAT) + OAST_LOG + b"\0" * 1024)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+def test_only_one_regular_member_and_closing_zero_blocks_are_read(monkeypatch):
+    # Each shape tarfile itself lets through, which is not the file's own bytes or not the archive Docker writes.
+    import tarfile
+
+    whole = _member() + b"\0" * 1024
+    _fake_oast_logs(monkeypatch, stdout=whole)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) == OAST_LOG
+    sparse = tarfile.TarInfo("interactions.jsonl")
+    sparse.type, sparse.size = tarfile.GNUTYPE_SPARSE, len(OAST_LOG)
+    cases = {
+        "garbage after the member and no closing blocks": _member() + b"x" * 512,
+        "no closing blocks": _member(),
+        "a second archive after the closing blocks": whole + _tar(),
+        "a GNU sparse member": sparse.tobuf(tarfile.GNU_FORMAT) + OAST_LOG + b"\0" * (-len(OAST_LOG) % 512) + b"\0" * 1024,
+        "a pax sparse map": _member(**{"GNU.sparse.map": "0,1", "GNU.sparse.size": str(len(OAST_LOG))}) + b"\0" * 1024,
+        "a pax sparse size": _member(**{"GNU.sparse.size": str(len(OAST_LOG))}) + b"\0" * 1024,
+    }
+    for name, stream in cases.items():
+        _fake_oast_logs(monkeypatch, stdout=stream)
+        assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None, name
+
+
+def test_a_read_whose_only_fault_is_an_unterminated_last_line_is_read_once_more(monkeypatch):
+    # A copy that raced an append can end inside a line; the read is made once more, and only once.
+    torn = OAST_LOG + OAST_LOG.splitlines(keepends=True)[0][:20].replace(b'"index":0', b'"index":2')
+    answers = [_tar(torn), _tar()]
+    calls = []
+
+    def fake(cmd, timeout, limits, over, env, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, answers[min(len(calls), len(answers)) - 1], b"")
+
+    monkeypatch.setattr(lab.daemons, "bounded", fake)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) == OAST_LOG and len(calls) == 2
+    calls.clear()
+    answers[:] = [_tar(torn), _tar(torn)]
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) == torn and len(calls) == 2
+    assert lab.oast_interactions(torn) is None
+    calls.clear()
+    answers[:] = [_tar(OAST_LOG + b"not json\n")]
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) == OAST_LOG + b"not json\n" and len(calls) == 1
+
+
+# --- The harness keeps what it has read of the listener's log ----------------------------------------
+
+
+def test_the_snapshot_read_gives_the_last_index_and_the_length_and_sha256_of_the_bytes_it_read(monkeypatch):
+    # Every harness read of the log records the byte length and the SHA-256 of the bytes it read, so the verifier can
+    # show its own read begins with them: the harness, not the listener's writable layer, keeps what it has read.
+    _fake_oast_logs(monkeypatch)
+    got = lab.oast_listener_snapshot(OAST_DAEMON, OAST_ENDPOINT)
+    held = parse.parse("callback_v1", OAST_LOG)
+    assert got == lab.OastSnapshot(len(held) - 1, len(OAST_LOG), hashlib.sha256(OAST_LOG).hexdigest()), got
+    assert type(got.log_bytes) is int and got.log_bytes > 0
+    _fake_oast_logs(monkeypatch, stdout=_tar(b""))
+    assert lab.oast_listener_snapshot(OAST_DAEMON, OAST_ENDPOINT) == lab.OastSnapshot(-1, 0, hashlib.sha256(b"").hexdigest())
+    # A log that cannot be read whole, or that the parser refuses, gives no snapshot at all, as it gave no last index.
+    for kw in ({"rc": 1}, {"stdout": _tar(OAST_LOG + b"not json\n")}, {"raises": OSError("no docker")}):
+        _fake_oast_logs(monkeypatch, **kw)
+        assert lab.oast_listener_snapshot(OAST_DAEMON, OAST_ENDPOINT) is None, kw
+
+
+def test_the_end_read_gives_the_length_and_sha256_of_the_bytes_it_read_or_none_and_never_raises(monkeypatch):
+    _fake_oast_logs(monkeypatch)
+    assert lab.oast_listener_end(OAST_DAEMON, OAST_ENDPOINT) == {"log_bytes": len(OAST_LOG), "log_sha256": hashlib.sha256(OAST_LOG).hexdigest()}
+    # The end read keeps what it read whether or not the parser reads it: the verifier's own read must begin with
+    # those bytes, and a log the parser refuses is refused at the verifier's read in any case.
+    odd = OAST_LOG + b"not json\n"
+    _fake_oast_logs(monkeypatch, stdout=_tar(odd))
+    assert lab.oast_listener_end(OAST_DAEMON, OAST_ENDPOINT) == {"log_bytes": len(odd), "log_sha256": hashlib.sha256(odd).hexdigest()}
+    for kw in ({"rc": 1}, {"stderr": b"x"}, {"raises": subprocess.TimeoutExpired(["docker"], 1)}):
+        _fake_oast_logs(monkeypatch, **kw)
+        assert lab.oast_listener_end(OAST_DAEMON, OAST_ENDPOINT) is None, kw
+    # Any error out of the read is a failed read, never an error out of the call that ran: the run loop records null.
+    _fake_oast_logs(monkeypatch)
+    monkeypatch.setattr(lab, "oast_listener_log", lambda daemon, at: (_ for _ in ()).throw(RuntimeError("the read broke")))
+    assert lab.oast_listener_end(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+# --- the tar read's tests each fail when what they pin is removed -----------------------------------
+
+
+def test_only_a_log_whose_one_fault_is_an_unterminated_last_line_is_read_again(monkeypatch):
+    # The retry is for a copy that raced an append alone: a read that failed, an empty log and a whole log are read once.
+    for name, kw in (("a failed read", {"rc": 1}), ("an empty log", {"stdout": _tar(b"")}), ("a whole log", {})):
+        seen = _fake_oast_logs(monkeypatch, **kw)
+        lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT)
+        assert len(seen) == 1, (name, len(seen))
+
+
+def test_one_closing_block_is_not_the_archive_docker_writes(monkeypatch):
+    # Docker closes the archive with two zero blocks; a stream that ends after one is cut short, and gives no log.
+    _fake_oast_logs(monkeypatch, stdout=_member() + b"\0" * 512)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+    _fake_oast_logs(monkeypatch, stdout=_member() + b"\0" * 1024)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) == OAST_LOG
+
+
+def test_a_contiguous_file_member_is_not_the_plain_regular_file_docker_writes(monkeypatch):
+    # tarfile counts a contiguous file (CONTTYPE) as a regular file and hands back its bytes; Docker writes a plain
+    # regular file alone, so the type must be the regular file type (REGTYPE) or its alternate form (AREGTYPE).
+    import tarfile
+
+    info = tarfile.TarInfo("interactions.jsonl")
+    info.type, info.size = tarfile.CONTTYPE, len(OAST_LOG)
+    assert info.isreg()
+    stream = info.tobuf(tarfile.USTAR_FORMAT) + OAST_LOG + b"\0" * (-len(OAST_LOG) % 512) + b"\0" * 1024
+    _fake_oast_logs(monkeypatch, stdout=stream)
+    assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None

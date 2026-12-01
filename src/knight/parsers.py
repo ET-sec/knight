@@ -34,7 +34,9 @@ a server record the address its key names, which the wrapper writes from its own
 port and a path of the scope pattern. mcp_fuzz_v1's records hold no text an MCP server wrote: digests, counts, true or
 false and words from closed sets, and a server record the address, port and path the fuzz client was given.
 mcp_call_v1's record holds no text an MCP server wrote: counts, a status, an error code, digests and words from closed
-sets.
+sets. callback_v1's records hold no text a caller wrote: an index and a length as counts, a protocol and a method word
+from closed sets, the call token kept only in its hexadecimal shape or null, and the digest of the raw request bytes,
+which are the evidence the digest keys.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -71,6 +73,9 @@ from knight.parse import (
     AGENT_CONTENT_TYPES,
     AGENT_PLATFORMS,
     AGENT_VERSION,
+    CALLBACK_METHODS,
+    CALLBACK_PROTOS,
+    CALLBACK_TOKEN_CHARS,
     CONTROL,
     INSPECT_MAX_HOST,
     INSPECT_MAX_PATH,
@@ -473,6 +478,19 @@ FIELDS["mcp_call_v1"] = {
     "basis": _basis("record"),
 }
 
+# callback_v1's records hold no text a caller wrote: the interaction index and length as counts, the protocol and
+# method as words of closed sets, the call token kept only in its hexadecimal shape or null, and the SHA-256 of the
+# raw request bytes, which are the evidence the hash keys.
+FIELDS["callback_v1"] = {
+    "index": INT,
+    "proto": _text(max(len(proto) for proto in CALLBACK_PROTOS)),
+    "method": _text(max(len(method) for method in CALLBACK_METHODS)),
+    "token": _text(CALLBACK_TOKEN_CHARS, nullable=True),
+    "interaction_sha256": _SHA256,
+    "bytes": INT,
+    "basis": _basis("proto"),
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -694,6 +712,7 @@ _FAMILIES = {
     "agent_platform_v1": "platforms",
     "mcp_fuzz_v1": "mcp_fuzz",
     "mcp_call_v1": "mcp_call",
+    "callback_v1": "callback",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
@@ -715,9 +734,10 @@ _OSINT = (
 )
 
 # The parsers in parse.py that read a sensor's output, never a tool's: kind sensor. `knight joust ingest` reads a Falco
-# output file with falco_json_v1. No profile in any lane may name one: a tool profile that did would send a tool's
-# output, which a target can shape, through a parser built for a sensor's alerts and into a run record field.
-SENSORS = ("falco_json_v1",)
+# output file with falco_json_v1, and the verifier reads the callback listener's interaction log with callback_v1. No
+# profile in any lane may name one: a tool profile that did would send a tool's output, which a target can shape,
+# through a parser built for a sensor's output and into a run record field.
+SENSORS = ("falco_json_v1", "callback_v1")
 # profile.validate refuses a profile naming a sensor parser in these words, and scripts/check_repo.py a tracked one.
 # They quote nothing from the profile.
 SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, and no tool profile may name one"

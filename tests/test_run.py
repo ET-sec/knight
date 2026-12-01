@@ -1030,7 +1030,8 @@ def test_run_and_admission_drop_the_same_harness_fields():
 
     from knight import admission
 
-    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy")
+    assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy",
+                                "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
@@ -6221,7 +6222,9 @@ def test_one_call_makes_the_guard_image_ready_once_for_its_lookup_and_its_tool(v
     assert ensured == ["image"]
     # Both guards carry the call they guard: its id, attempt and hard deadline, when each drops all traffic,
     # and the call's budget to cut each docker command to.
-    call = {"call_id": json.loads(sealed.text(result.record))["call_id"], "attempt": 1, "deadline": _hard()}
+    # callback/callback_port/oast are None/None/False for every guard but an out-of-band application security testing (OAST) call's.
+    call = {"call_id": json.loads(sealed.text(result.record))["call_id"], "attempt": 1, "deadline": _hard(),
+            "callback": None, "callback_port": None, "oast": False}
     steps = [s.pop("step") for s in started]
     assert callable(steps[0]) and steps[0] == steps[1]
     assert started == [
@@ -8383,7 +8386,7 @@ def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network
     assert callable(started[0].pop("step"))
     assert started == [{
         "port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": json.loads(sealed.text(result.record))["call_id"], "attempt": 1,
-        "deadline": _hard(), "until": _hard() + timedelta(seconds=120),
+        "deadline": _hard(), "until": _hard() + timedelta(seconds=120), "callback": None, "callback_port": None, "oast": False,
     }]
 
 
@@ -17582,3 +17585,301 @@ def test_both_token_behind_proxy_stops_are_present_in_execute():
             and n.func.id == "refuse" and "TOKEN_BEHIND_PROXY" in ast.unparse(n)]
     assert len(early) == 1, "the early (first-try) token-behind-proxy raise is missing or duplicated"
     assert len(late) == 1, "the late (below-gate) token-behind-proxy refuse is missing or duplicated"
+
+
+
+
+# --- the OAST wiring (W2) -------------------------------------------------------------
+# An OAST active scan plants the address of Knight's recorded callback listener: the harness reads the started
+# listener, sets the harness-only fields the gate proves against (set as resolved_address is), and adds --oast-listener
+# to the tool argv (filled from a slot held outside args_sha256). The scan's own guard opens no second address for it:
+# the scan never dials the listener, the target does, and an open leg would let a request from the
+# scan's own container carry the token to the listener and confirm a finding the target never made. A listener that is
+# not up refuses the scan. A plain active scan (oast 0) is byte for byte as before.
+OAST_INPUTS = {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 1, "policy": "lab-1", "oast": 1}
+OAST_ACTIVE = {"engagement": "lab-001", "run_id": "o1", "lane": "web", "tool": "zap", "profile": "active",
+               "target": "juice-shop.lab.test", "inputs": OAST_INPUTS}
+PLAIN_ACTIVE = {**OAST_ACTIVE, "run_id": "o2", "inputs": {**OAST_INPUTS, "oast": 0}}
+LAB_CONTAINER = "0a57" * 16  # the listener container's id, in the daemon's shape
+LAB_STARTED = "2026-11-29T10:27:01.123456789Z"  # when the daemon says it last started
+LAB_ENDPOINT = lab.OastEndpoint("172.18.0.9", 8888, "172.18.0.0/16", LAB_CONTAINER, LAB_STARTED)
+
+
+def test_is_oast_call_needs_both_the_catalog_listing_and_the_input():
+    cat = binding.read_catalog()
+    assert run.is_oast_call({"tool": "zap", "profile": "active"}, {"oast": 1}, cat)
+    assert not run.is_oast_call({"tool": "zap", "profile": "active"}, {"oast": 0}, cat)
+    # The catalog check is load-bearing: a profile the catalog does not list under oast opens no second address, whatever
+    # its oast input says, so the mutant dropping this check dies here.
+    assert not run.is_oast_call({"tool": "zap", "profile": "baseline"}, {"oast": 1}, cat)
+
+
+def test_the_oast_form_differs_from_the_plain_form_and_is_address_independent():
+    p = profile.load("web", "zap", None, catalog_profile="active")
+    oast_t = p.template({"scheme": "http", "port": 3000, "oast": 1})
+    plain_t = p.template({"scheme": "http", "port": 3000, "oast": 0})
+    # The listener address is a slot, so it never reaches args_sha256: the oast form hashes the same across lab starts.
+    assert "{oast_listener}" in oast_t and "{oast_listener}" not in plain_t
+    assert profile.args_sha256(oast_t) != profile.args_sha256(plain_t)
+
+
+# What the harness read of the listener's log: the snapshot just before the call, and the end read.
+OAST_SNAP_BYTES, OAST_SNAP_SHA = 480, "5a" * 32
+OAST_END = {"log_bytes": 576, "log_sha256": "e0" * 32}
+
+
+def _oast_net(monkeypatch, tmp_path, endpoint=LAB_ENDPOINT, last_index=4):
+    """knight-net set up for an active scan, with zap.active answered and the listener endpoint, the snapshot of its log
+    (its last index, and the length and SHA-256 of the bytes read) and the end read standing in for the started
+    container (the container's docker reads are proven in tests/test_lab.py)."""
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    for fake in (lanes, net):
+        fake.answers["zap.active"] = lambda r: ZAP_JUICE_SHOP.read_bytes()
+    monkeypatch.setattr(run.lab, "oast_listener_endpoint", lambda daemon: endpoint)
+    snap = None if last_index is None else lab.OastSnapshot(last_index, OAST_SNAP_BYTES, OAST_SNAP_SHA)
+    monkeypatch.setattr(run.lab, "oast_listener_snapshot", lambda daemon, at: snap if at is endpoint else None)
+    monkeypatch.setattr(run.lab, "oast_listener_end", lambda daemon, at: dict(OAST_END) if at is endpoint else None)
+    return lanes, net, sock
+
+
+def _sign(call, net_scope, tmp_path):
+    return approval.sign(run.execute(dict(call), net_scope[0], net_scope[1], dry_run=True).call, "operator-1", tmp_path / "net.key")
+
+
+@needs_opa
+def test_an_oast_active_call_carries_knights_listener_to_the_gate_and_the_tool_and_its_guard_opens_no_second_address(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path)
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    asked, real_ask = [], run.gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, *a, **k: asked.append(dict(call)) or real_ask(call, *a, **k))
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    tool = [r for r in net.tools if r.profile_id == "zap.active"][0]
+    # The tool argv carries the recorded listener address, which the scan plants and never dials.
+    assert "--oast-listener" in tool.argv and "172.18.0.9" in tool.argv and "8888" in tool.argv
+    # The scan's guard is handed no callback, so it opens its one approved address and nothing else.
+    assert (tool.isolation.callback, tool.isolation.callback_port, tool.isolation.oast) == (None, None, False), tool.isolation
+    assert (tool.isolation.allowed, tool.isolation.port) == (result.call["resolved_address"], 3000), tool.isolation
+    # The gate was asked about the listener's address and port, beside the listener Knight recorded. These fields are
+    # the gate's only word of the address the scan plants: without them its proof that the address is Knight's own
+    # listener never runs. The gate is asked twice: once on the planned daemon before anything is read, and once
+    # more, with the listener read, just before the tool starts. The second ask is the one that judges what the call
+    # is about to run with.
+    assert len(asked) == 2, [sorted(c) for c in asked]
+    assert "callback_address" not in asked[0] and "oast_listener" not in asked[0]
+    seen = asked[-1]
+    assert (seen.get("callback_address"), seen.get("callback_port")) == ("172.18.0.9", 8888), seen
+    assert (seen.get("oast_listener"), seen.get("oast_port"), seen.get("oast_network")) == ("172.18.0.9", 8888, "172.18.0.0/16"), seen
+    # The call carried the harness-only fields, and the run record names the listener (condition 6).
+    record = json.loads(sealed.text(result.record))
+    assert record["oast_listener"] == {"address": "172.18.0.9", "port": 8888, "network": "172.18.0.0/16",
+                                       "container": LAB_CONTAINER, "started_at": LAB_STARTED, "last_index": 4,
+                                       "log_bytes": OAST_SNAP_BYTES, "log_sha256": OAST_SNAP_SHA, "end": OAST_END}
+
+
+@needs_opa
+def test_an_oast_call_whose_listener_the_gate_does_not_prove_is_refused_and_opens_nothing(net_scope, home, tmp_path, monkeypatch):
+    # The gate judges the address the guard would open. A listener that reads as outside its own recorded network is
+    # not one the gate proves Knight's own, so the scan is refused with the gate's fixed words and no tool starts.
+    odd = lab.OastEndpoint("172.18.0.9", 8888, "10.99.0.0/16", LAB_CONTAINER, LAB_STARTED)
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path, endpoint=odd)
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "refused", result.reasons
+    assert "a callback opens Knight's recorded listener alone, on its recorded port, inside its recorded network" in result.reasons, result.reasons
+    assert net.tools == [] and lanes.tools == [], (net.tools, lanes.tools)
+
+
+@needs_opa
+def test_a_plain_active_call_opens_one_address_only_and_carries_no_oast_field(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path)
+    signed = _sign(PLAIN_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(PLAIN_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    tool = [r for r in net.tools if r.profile_id == "zap.active"][0]
+    assert "--oast-listener" not in tool.argv
+    assert tool.isolation.callback is None and tool.isolation.callback_port is None and tool.isolation.oast is False
+    record = json.loads(sealed.text(result.record))
+    assert "oast_listener" not in record
+
+
+@needs_opa
+def test_an_oast_scan_with_the_listener_down_is_refused_and_sends_nothing(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path, endpoint=None)
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "refused", result.reasons
+    assert run.OAST_NO_LISTENER in result.reasons, result.reasons
+    assert net.tools == [], net.tools
+
+
+@needs_opa
+@pytest.mark.parametrize("held", [-1, 0, 41])
+def test_an_oast_call_records_the_listeners_last_index_and_its_one_start_before_the_tool_runs(net_scope, home, tmp_path, monkeypatch, held):
+    # The harness reads the listener's last index just before the call begins and records it beside the
+    # listener's fields, with the one start of the listener it read (condition 7). -1 is a listener that holds nothing
+    # yet. The read comes before the tool starts, so the snapshot never counts an interaction the call itself caused.
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path, last_index=held)
+    order = []
+    monkeypatch.setattr(run.lab, "oast_listener_snapshot",
+                        lambda daemon, at: (order.append(("snapshot", len(net.tools))), lab.OastSnapshot(held, OAST_SNAP_BYTES, OAST_SNAP_SHA))[1])
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    assert order == [("snapshot", 0)], order
+    record = json.loads(sealed.text(result.record))
+    assert record["oast_listener"]["last_index"] == held and type(record["oast_listener"]["last_index"]) is int
+    assert (record["oast_listener"]["container"], record["oast_listener"]["started_at"]) == (LAB_CONTAINER, LAB_STARTED)
+    # The chain's call entry binds the record that names them, as it binds the name lookup's.
+    (entry,) = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"].get("run_id") == "o1"]
+    assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
+
+
+@needs_opa
+def test_an_oast_scan_whose_listener_log_cannot_be_read_is_refused_and_sends_nothing(net_scope, home, tmp_path, monkeypatch):
+    # No snapshot, no window: the scan is refused before the gate and the claim, in its own fixed words, as it is with
+    # no listener (no silent downgrade to a scan nothing could confirm or clear).
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path, last_index=None)
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "refused", result.reasons
+    assert result.reasons == [run.OAST_NO_SNAPSHOT], result.reasons
+    assert net.tools == [], net.tools
+    # The advice names the two commands that clear it, in order: the container's log outlives a start
+    # in place, so starting the listener again is no advice at all.
+    said = run.OAST_NO_SNAPSHOT
+    assert "knight lab down" in said and said.index("knight lab down") < said.index("knight lab up --oast"), said
+    assert "start the listener again" not in said and "docker logs" not in said, said
+
+
+@needs_opa
+def test_an_oast_call_keeps_what_it_read_of_the_listeners_log_at_the_snapshot_and_at_its_end(net_scope, home, tmp_path, monkeypatch):
+    # The log is a file in the listener's own layer, so the harness keeps what it read. The snapshot
+    # before the tool runs and one more read once the tool has returned each record the length and the SHA-256 of the
+    # bytes read, in the listener block of the call's run record, which the chain's call entry binds.
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path)
+    order = []
+    monkeypatch.setattr(run.lab, "oast_listener_snapshot",
+                        lambda daemon, at: (order.append(("snapshot", len(net.tools))), lab.OastSnapshot(4, OAST_SNAP_BYTES, OAST_SNAP_SHA))[1])
+    monkeypatch.setattr(run.lab, "oast_listener_end", lambda daemon, at: (order.append(("end", len(net.tools), at, daemon.name)), dict(OAST_END))[1])
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    # One read before the tool started and one after it returned, of the same listener on the same daemon.
+    assert order == [("snapshot", 0), ("end", 1, LAB_ENDPOINT, "knight-net")], order
+    record = json.loads(sealed.text(result.record))
+    block = record["oast_listener"]
+    assert (block["log_bytes"], block["log_sha256"], block["end"]) == (OAST_SNAP_BYTES, OAST_SNAP_SHA, OAST_END), block
+    (entry,) = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"].get("run_id") == "o1"]
+    assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
+
+
+@needs_opa
+def test_the_end_read_comes_after_the_halt_and_stop_checks_of_a_call_whose_tool_returned(net_scope, home, tmp_path, monkeypatch):
+    # The end read can take up to two docker cp limits. Read before the halt
+    # and stop checks, a halt landing during it filed a finished scan as killed while it ran and lost its output. The
+    # checks are read first, so a halt that lands during the end read is the next call's to meet.
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path)
+    order = []
+    real_halted = run.audit.halted
+    monkeypatch.setattr(run.audit, "halted", lambda engagement, *a, **k: (order.append(("halted", len(net.tools))), real_halted(engagement, *a, **k))[1])
+    monkeypatch.setattr(run.lab, "oast_listener_end", lambda daemon, at: (order.append(("end", len(net.tools))), dict(OAST_END))[1])
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    after_tool = [what for what, tools in order if tools == 1]
+    assert "end" in after_tool and "halted" in after_tool, order
+    assert after_tool.index("halted") < after_tool.index("end"), order
+
+
+@needs_opa
+@pytest.mark.parametrize("stop", ["halt", "lane stop", "run stop"])
+def test_a_halted_or_stopped_oast_call_makes_no_end_read_and_records_it_null(net_scope, home, tmp_path, monkeypatch, stop):
+    # A call the run is stopping keeps nothing it would read, so no end read is made after the kill
+    # switch; its record says null, as a failed read does.
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path)
+    reads = []
+    monkeypatch.setattr(run.lab, "oast_listener_end", lambda daemon, at: (reads.append("end"), dict(OAST_END))[1])
+    after_tool = lambda: bool(net.tools)  # noqa: E731 - true once the tool has run
+    kw = {}
+    if stop == "halt":
+        real_halted = run.audit.halted
+        monkeypatch.setattr(run.audit, "halted", lambda engagement, *a, **k: True if after_tool() else real_halted(engagement, *a, **k))
+    elif stop == "lane stop":
+        kw["lane_stopped"] = lambda: "a decoy stopped the lane" if after_tool() else None
+    else:
+        kw["run_killed"] = lambda: ("credential_revoke", "the run's credential was revoked") if after_tool() else None
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed, **kw)
+    assert result.status == "halted", (stop, result.status, result.reasons)
+    assert reads == [], reads
+    record = json.loads(sealed.text(result.record))
+    assert "end" in record["oast_listener"] and record["oast_listener"]["end"] is None, record["oast_listener"]
+
+
+def test_the_end_read_comes_after_the_tool_tokens_copy_is_zeroed():
+    # The harness copy of a tool token is zeroed before the up to two docker cp reads of the end read,
+    # never held across them. Read from the code: no profile is both a token call and an out-of-band call today.
+    import inspect
+
+    source = inspect.getsource(run._execute)
+    end_at = source.index('extra["oast_listener"]["end"] =')
+    assert source.index("zero_token(watch)") < end_at < source.index("    if stopping:\n        if watch is not None:"), "the end read sits between the zeroing and the stop exits"
+
+
+@needs_opa
+def test_an_end_read_that_fails_records_null_and_changes_nothing_else_about_the_call(net_scope, home, tmp_path, monkeypatch):
+    # A read that fails at the call's end records null in the block's end field, and the call is the same call: the
+    # same status, the same failure class and every other field of its record.
+    got = {}
+    for name, end in (("read", lambda daemon, at: dict(OAST_END)), ("failed", lambda daemon, at: None)):
+        lanes, net, sock = _oast_net(monkeypatch, tmp_path / name)
+        monkeypatch.setattr(run.lab, "oast_listener_end", end)
+        signed = _sign({**OAST_ACTIVE, "run_id": f"o-{name}"}, net_scope, tmp_path)
+        result = run.execute({**OAST_ACTIVE, "run_id": f"o-{name}"}, net_scope[0], net_scope[1], approval_doc=signed)
+        got[name] = (result, json.loads(sealed.text(result.record)))
+    (ok, ok_record), (failed, failed_record) = got["read"], got["failed"]
+    assert (failed.status, failed.failure_class, failed.reasons) == (ok.status, ok.failure_class, ok.reasons) == ("done", None, []), failed
+    assert ok_record["oast_listener"]["end"] == OAST_END and "end" in failed_record["oast_listener"] and failed_record["oast_listener"]["end"] is None
+    assert {k: v for k, v in ok_record["oast_listener"].items() if k != "end"} == {k: v for k, v in failed_record["oast_listener"].items() if k != "end"}
+    # The record holds the same fields either way, and the tool's own output the same parse of it.
+    assert set(ok_record) == set(failed_record), set(ok_record) ^ set(failed_record)
+    assert ok_record.get("alerts") == failed_record.get("alerts") and ok_record.get("status") == failed_record.get("status")
+
+
+@needs_opa
+def test_a_plain_active_call_never_reads_the_listener_or_its_log(net_scope, home, tmp_path, monkeypatch):
+    # What a call that is not an OAST call sees of the snapshot: nothing. Neither read is made.
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path)
+    reads = []
+    monkeypatch.setattr(run.lab, "oast_listener_endpoint", lambda daemon: reads.append("endpoint"))
+    monkeypatch.setattr(run.lab, "oast_listener_snapshot", lambda daemon, at: reads.append("log"))
+    monkeypatch.setattr(run.lab, "oast_listener_end", lambda daemon, at: reads.append("end"))
+    signed = _sign(PLAIN_ACTIVE, net_scope, tmp_path)
+    assert run.execute(dict(PLAIN_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed).status == "done"
+    assert reads == []
+
+
+@needs_opa
+def test_an_oast_approval_does_not_cover_the_plain_form_and_the_reverse(net_scope, home, tmp_path, monkeypatch):
+    _oast_net(monkeypatch, tmp_path)
+    oast_signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    plain_signed = _sign(PLAIN_ACTIVE, net_scope, tmp_path)
+    # The oast input is inside args_sha256, so neither approval covers the other form.
+    cross = run.execute(dict(PLAIN_ACTIVE), net_scope[0], net_scope[1], approval_doc=oast_signed)
+    assert cross.status == "refused" and any("approval" in r for r in cross.reasons), cross.reasons
+    back = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=plain_signed)
+    assert back.status == "refused" and any("approval" in r for r in back.reasons), back.reasons
+
+
+@needs_opa
+def test_the_same_oast_approval_matches_when_the_listener_address_differs(net_scope, home, tmp_path, monkeypatch):
+    # The listener address is outside args_sha256, so one approval covers the oast form whatever address the next lab
+    # start gives the listener.
+    lanes, net, sock = _oast_net(monkeypatch, tmp_path, endpoint=lab.OastEndpoint("172.18.0.42", 8888, "172.18.0.0/16", LAB_CONTAINER, LAB_STARTED))
+    signed = _sign(OAST_ACTIVE, net_scope, tmp_path)
+    result = run.execute(dict(OAST_ACTIVE), net_scope[0], net_scope[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    tool = [r for r in net.tools if r.profile_id == "zap.active"][0]
+    assert "172.18.0.42" in tool.argv and tool.isolation.callback is None

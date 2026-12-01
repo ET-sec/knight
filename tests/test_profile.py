@@ -864,6 +864,119 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
         shipped = yaml.safe_load(f.read_text(encoding="utf-8"))
         loaded = profile.load(shipped["lane"], shipped["tool"], catalog_profile=shipped.get("catalog_profile"))
         assert loaded.data == shipped
+
+
+# --- The one fact the whole callback slice rests on -------------------
+# A blind finding is confirmed when a request carrying the scan's token reaches Knight's own callback listener. The
+# danger is a confirmation the target never made: a call of Knight's own that reached the listener could have planted
+# the token. `knight verify` catches a call of the engagement that reached the listener after the scan,
+# but that check is a second line. The first line is the catalog: no profile lets a caller place free text in a
+# request, so a call that is not a callback scan carries no token to the listener at all. Nothing in the gate, the
+# guard or the verifier enforces this; it was true by hand on 2026-11-29 and is pinned here.
+# This test fails the day any profile input lets a caller choose a path, a query, a header, a link
+# or a body, but for the two exceptions the test names: the send profile's pinned body, which the
+# verifier's check does not see either (LIMITATIONS.md), and the active scan's seeds, a path
+# with its query the caller writes, which this pin met when the callback listener came.
+
+# The input types a profile may declare whose value a caller sets (profile.values). None of these carries request
+# content a caller writes: a fixed word from a list the profile author chose, a whole number, a port, a list of ports,
+# or an id that names an entry of the signed scope. An enum restricts the caller to the author's own values, never
+# free text, so which probe family or mode a call runs is still Knight's to choose, not the caller's.
+_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref"})
+# The one exception is the replay call's request: a `finding` input names a candidate the audit chain vouches for, and
+# the replay resends that finding's own recorded request. The caller selects a vouched request, never writes one. The
+# request's method, path and Host are filled into the call's argv from the finding before its argument hash is taken,
+# so the hash binds the request; the finding id and the request's SHA-256 are kept in the call's replay_of
+# (findings.request, findings.request_bytes). The request and active replays send a method and path, no body. It is
+# the only input whose value brings a recorded request, and it lives only in the replay profiles; the send profile adds a
+# body the operator pins by hash, and the active scan takes seeds the caller writes, the two exceptions the test below
+# names.
+_REPLAY_FINDING_TYPE = "finding"
+_REPLAY_PROFILES = frozenset({"profiles/web/replay.request.yaml", "profiles/web/replay.active.yaml"})
+
+
+def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
+    # The first named exception: the send profile, a third replay profile, takes the finding it
+    # resends and a body pinned by its Secure Hash Algorithm 256 (SHA-256) hash to a member file. Its call is signed for
+    # the exact call (the argument hash binds the body), the body is pinned by hash, and it runs only on the confined
+    # daemon, knight-net.
+    send, send_body = "profiles/web/replay.send.yaml", {"profiles/web/replay.send.yaml:body": "sha256"}
+    # The second named exception: the active scan's seeds, each a path
+    # with its query on the call's own origin. A seed is text the caller writes into a request, so it is named here and
+    # is not a constrained type; what it rests on is held below.
+    active, seeds = "profiles/web/zap.active.yaml", {"profiles/web/zap.active.yaml:seeds": "seed_list"}
+    named = {**send_body, **seeds}
+    free_text, replay_finding = {}, {}
+    for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        data = yaml.safe_load(f.read_text(encoding="utf-8"))
+        rel = f"profiles/{f.parent.name}/{f.name}"
+        for name, spec in (data.get("inputs") or {}).items():
+            kind = spec["type"]
+            if kind == _REPLAY_FINDING_TYPE:
+                replay_finding[rel] = name
+            elif kind not in _CONSTRAINED_INPUT_TYPES:
+                free_text[f"{rel}:{name}"] = kind
+    # No profile input carries a caller's free text into a request: a new type that does (a path, a body, a header, a
+    # url, raw text) is neither constrained nor the replay call's finding, so it lands here and fails.
+    assert {k: v for k, v in free_text.items() if named.get(k) != v} == {}, f"a profile input takes caller free text into a request: {free_text}"
+    # Each exception is in exactly one profile: a second profile that takes a pinned body or a seed list fails above,
+    # since its key is not a named one.
+    assert free_text == named, free_text
+    # The one request-bearing input is the replay call's finding, exercised and only in the replay profiles.
+    assert replay_finding and set(replay_finding) <= _REPLAY_PROFILES | {send}, f"a finding input is outside the replay call: {replay_finding}"
+    # The exception stands on what justifies it, not on its name alone: the send
+    # profile is exploit class, so the gate signs it call by call, and it resends the state-only methods.
+    sent = yaml.safe_load((ROOT / send).read_text(encoding="utf-8"))
+    assert sent["class"] == "exploit", sent["class"]
+    assert sent["replay_methods"] == "state", sent["replay_methods"]
+    # The seeds exception stands on three things, each held here. One: the active profile is exploit class,
+    # so the gate signs it call by call, and the seeds are inside the argument hash that signature binds.
+    scan = yaml.safe_load((ROOT / active).read_text(encoding="utf-8"))
+    assert scan["class"] == "exploit", scan["class"]
+    # The gate judges the call by the catalog's row, not the profile file: there the
+    # active profile is exploit class and carries the never-auto effect data_change, so no standing approval, autonomy
+    # level or allow_never_auto entry covers it, and exec_sha256 binds that row (binding.members).
+    from knight import binding, tools
+
+    row = tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["zap"]
+    assert row["profiles"]["active"] == "exploit" and row["profile_never_auto"]["active"] == ["data_change"], row
+    bound = binding.members("web", "zap", "active", {})["catalog"]
+    assert bound["class"] == "exploit" and "data_change" in [*bound["never_auto"], *bound["profile_never_auto"]], bound
+    # Two: the input is a seed_list, held to the closed seed pattern and its caps. The pattern and the caps are written
+    # again here, so a wider pattern or a higher cap fails this test and is ruled on before it lands.
+    assert scan["inputs"]["seeds"] == {"type": "seed_list", "max_items": 5, "default": []}
+    assert profile.SEED.pattern == (r"(?![^?]*//)(?![^?]*/\.\.?[/?])/[A-Za-z0-9._~/-]{0,150}\?[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}"
+                                    r"(&[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}){0,7}")
+    assert (profile.MAX_SEEDS, profile.MAX_SEED_CHARS) == (5, 200)
+    prof = profile.load("web", "zap", catalog_profile="active")
+    assert prof.values({"seeds": ["/rest/products/search?q=apple"]})["seeds"] == ["/rest/products/search?q=apple"]
+    for refused in (["//other.test/x?a=b"], ["http://other.test/x?a=b"], ["/x?a=b c"], ["/x?a=b\r\nHost: other.test"], ["/x?a=b#c"],
+                    ["/x?a=%0d%0a"], ["/../x?a=b"], ["/x"], ["/" + "a" * 150 + "?" + "b" * 40 + "=" + "c" * 40], "/x?a=b",
+                    [f"/x?a={n}" for n in range(6)]):
+        with pytest.raises(profile.ProfileError, match="must list at most 5 different paths on the call's own origin"):
+            prof.values({"seeds": refused})
+    # Three: the seeds reach the command line only through argv_when_set, as one argument, so a call that names none has
+    # the argv and the argument hash of a call before seeds existed, and no template places a seed anywhere else.
+    assert scan["argv_when_set"]["seeds"] == ["--seeds", "{inputs.seeds}"]
+    others = [*scan["argv_by_profile"].values(), *(v for k, v in scan["argv_when_set"].items() if k != "seeds")]
+    assert not any("seeds" in str(a) for argv in others for a in argv), others
+
+
+def test_one_call_may_name_seeds_and_turn_the_listener_on_and_both_reach_its_command_line():
+    # No test joined seeds with oast 1. One call may name both: each is its own typed
+    # input inside the argument hash, its arguments are added after the template in the profile's order (seeds, then
+    # oast), and the listener's two slots stay literal until the harness fills them. The two are not tied by any rule.
+    prof = profile.load("web", "zap", catalog_profile="active")
+    inputs = {"seeds": ["/rest/products/search?q=apple"], "oast": 1, "policy": "lab-oast-1"}
+    template = prof.template(inputs)
+    plain = prof.template({})
+    assert template == [*plain, "--seeds", "{inputs.seeds}", "--oast-listener", "{oast_listener}", "--oast-port", "{oast_port}"]
+    argv = prof.argv(inputs, {"resolved_ip": "172.18.0.2", "target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "10",
+                              "oast_listener": "172.18.0.9", "oast_port": "8888"})
+    assert argv[-6:] == ["--seeds", "/rest/products/search?q=apple", "--oast-listener", "172.18.0.9", "--oast-port", "8888"]
+    assert argv[argv.index("--policy") + 1] == "lab-oast-1"
+
+
 # --- garak's fixed-probes profile -------------------------------------
 # The profile fills garak's Representational State Transfer (REST) generator config from the ai_endpoints entry the
 # signed scope lists for the call's target, through slots only the harness fills, and takes no text from the call.

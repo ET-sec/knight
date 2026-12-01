@@ -175,6 +175,23 @@ def test_garaks_projection_holds_endpoint_bound_only_while_its_entry_sets_it_tru
         assert binding.projection("garak", dict(entry, endpoint_bound=value), "fixed-probes") == unbound, value
 
 
+# An approval binds exec_sha256 and holds no list of effects (approval.BOUND), so a profile's
+# never-auto effect reaches the signature only through the catalog member of the hash. Failed before the catalog named
+# replay's send profile: binding.projection refused it as no catalog profile of replay.
+def test_changing_a_profiles_never_auto_effect_changes_its_exec_sha256():
+    entry = tools.catalog()["replay"]
+    held = binding.projection("replay", entry, "send")
+    assert held["class"] == "exploit" and held["profile_never_auto"] == ["data_change"]
+    lifted = binding.projection("replay", {**entry, "profile_never_auto": {}}, "send")
+    assert lifted == {**held, "profile_never_auto": []}
+    # The effect is the send profile's alone, so replay's two other profiles hash none.
+    assert [binding.projection("replay", entry, name)["profile_never_auto"] for name in ("request", "active")] == [[], []]
+    # Two calls whose members differ in nothing but that effect have two hashes, so an approval signed for one does not
+    # sign the other.
+    members = {"format": binding.FORMAT, "catalog": held}
+    assert binding.digest(members) != binding.digest({**members, "catalog": lifted})
+
+
 def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     before = every_hash(whole_root)
@@ -184,6 +201,34 @@ def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
     assert {key for key in before if before[key] != after[key]} == {"ai/garak/fixed-probes"}
     # Put back, the key gives the recorded row again.
     set_entry(whole_root, "garak", "endpoint_bound", True)
+    assert every_hash(whole_root) == recorded
+
+
+def test_oast_binds_the_fixed_callback_port_into_an_active_call(whole_root):
+    # Commit 3 of the out-of-band application security testing (OAST) slice: a call whose profile the catalog lists under
+    # oast opens Knight's callback listener on a fixed port, so the approval binds the oast membership and that port into
+    # network_mode. The listener's runtime address is not bound: it is a harness-only input the gate reads at call time
+    # and varies per lab-up.
+    with_oast = binding.members("web", "zap", "active", inputs_for("web", "zap", "active"), root=whole_root)
+    assert with_oast["network_mode"]["oast"] is True and with_oast["network_mode"]["callback_port"] == 8888
+    set_entry(whole_root, "zap", "oast", [])
+    without = binding.members("web", "zap", "active", inputs_for("web", "zap", "active"), root=whole_root)
+    assert "oast" not in without["network_mode"] and "callback_port" not in without["network_mode"]
+    assert binding.digest(with_oast) != binding.digest(without)
+    # The baseline profile is not on the oast list, so its network_mode is untouched.
+    base = binding.members("web", "zap", "baseline", {"port": 3000}, root=whole_root)
+    assert base["network_mode"] == {"kind": "guarded", "port": 3000}
+
+
+def test_oast_moves_zaps_active_golden_row_and_no_other(whole_root):
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    before = every_hash(whole_root)
+    assert before == recorded
+    set_entry(whole_root, "zap", "oast", [])
+    after = every_hash(whole_root)
+    assert {key for key in before if before[key] != after[key]} == {"web/zap/active"}
+    # Put back, the listing gives the recorded row again.
+    set_entry(whole_root, "zap", "oast", ["active"])
     assert every_hash(whole_root) == recorded
 
 
@@ -429,7 +474,7 @@ def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port and an MCP server id wherever the profile gives
     no default."""
     specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
-    fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports"}
+    fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest()}
     return {k: fill[s["type"]] for k, s in specs.items() if "default" not in s and s["type"] in fill}
 
 
@@ -582,7 +627,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request",
+WRAPPER_MOVES = {"ai/garak/fixed-probes", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/zap/active", "web/zap/baseline"}
 
 
@@ -724,7 +769,7 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # file moves its golden row and no other.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
-    assert named == {"mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/request", "web/replay/active"}
+    assert named == {"mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/request", "web/replay/active", "web/replay/send"}
     assert every_hash(root) == recorded
     append(root / "seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
