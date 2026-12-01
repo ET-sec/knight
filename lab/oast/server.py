@@ -6,8 +6,9 @@ One small program, two roles, picked by the first argument:
 
 - `listener`: Knight's callback listener. It is the exact `listener.py` this folder copies from the repository's
   `oast/listener.py`, so what the lab records is byte for byte what the parser (`src/knight/parse.py` callback_v1) and
-  the verifier read. It waits on `knight-oast.lab.test:8888`, answers every request with a fixed empty 200 and writes
-  one closed record line per interaction, with the raw bytes kept under their own hash. It never reaches out.
+  the verifier read. It waits on `knight-oast.lab.test:8888`, answers every request it records with a fixed empty 200
+  and writes one closed record line per interaction, with the raw bytes kept under their own hash; a request line that
+  is not three words, or a request its deadline cut, gets no line. It never reaches out.
 - `beacon`: the blind fixture, `beacon.lab.test:8080`. It stands for an application with two blind weaknesses. Input
   posted to WEAKNESS_PATH is passed, unsanitized, to a fixed out-of-band audit endpoint, so any call token the input
   carries rides out to the listener. A GET of FETCH_PATH reads the host and the token in its `url` parameter, and only

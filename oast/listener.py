@@ -4,8 +4,9 @@
 
 It runs on the lab network inside knight-net and waits for the lab
 application to call back when a blind weakness is reached. It never reaches out:
-it only accepts connections and records what arrived. For every request it keeps
-a fixed, closed record and nothing the caller wrote: the interaction's index,
+it only accepts connections and records what arrived. For every request it
+records, one whose request line is three words and that it read whole inside its
+total deadline, it keeps a fixed, closed record and nothing the caller wrote: the interaction's index,
 the protocol word (http), the method word from a closed set (anything else is
 "other"), the call token the request carried in its path if one is there (a UUID
 of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, else null), the SHA-256 of the raw
@@ -126,7 +127,9 @@ def record(index: int, raw_method: str, target: bytes, raw: bytes) -> dict[str, 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     """One interaction per request. It answers a fixed 200 with no body and writes one record line, so a caller learns
-    nothing from the reply and the record holds nothing the caller wrote but the token's hexadecimal shape."""
+    nothing from the reply and the record holds nothing the caller wrote but the token's hexadecimal shape. A request
+    whose line is not three words, or one the reaper shut or past its total deadline when it is checked just ahead of
+    the write, gets no reply and no line."""
 
     protocol_version = "HTTP/1.1"
     # socketserver sets this on the connection's socket, and the base handler ends a request that times out.
@@ -144,10 +147,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args: object) -> None:  # noqa: D401 - silence the base handler's stderr log
         return
 
+    def parse_request(self) -> bool:
+        """Refuse a request line that is not exactly three words (method, target, version) with no reply, closing the
+        connection, before the base handler parses it. The base handler takes a two-word line that starts
+        with GET as an HTTP/0.9 GET, and what it does then rests on the Python version: on 3.12.16 it wrote a line for
+        such a request, a trickled line the reaper cut to "GET /s" included (main's unit run 46729480395), and on the
+        image's 3.15.2 it raised before the write. Deciding here gives the same result on both, the versions this was
+        run on. A line over 64 KiB never reaches this: the base handler answers it 414 first, and it writes no line."""
+        words = str(self.raw_requestline, "iso-8859-1").rstrip("\r\n").split()
+        if len(words) != 3:
+            self.close_connection = True
+            return False
+        return super().parse_request()
+
     def _seen(self) -> None:
         raw = self._raw()
         # The record is made first, with no index: the server gives the index as it writes the line.
         line = record(0, self.command, self.path.encode("latin-1", "replace"), raw)
+        # A request the reaper shut, or one past its total deadline, writes no line and gets no reply: the
+        # bytes read after a shut are what was cut, and a request is only kept inside its deadline.
+        if self.server.expired(self.connection):  # type: ignore[attr-defined]
+            self.close_connection = True
+            return
         self.server.write(line, raw)
         self.send_response(200)
         self.send_header("Content-Length", "0")
@@ -192,6 +213,8 @@ class _Server(http.server.ThreadingHTTPServer):
                               if not name.endswith(".partial"))
         self._handlers = threading.BoundedSemaphore(MAX_HANDLERS)
         self._deadlines: dict[socket.socket, float] = {}
+        # The sockets the reaper shut, marked under the deadlines lock as it shuts them, so their handlers write no line.
+        self._cut: set[socket.socket] = set()
         self._deadlines_lock = threading.Lock()
         super().__init__(address, _Handler)
         threading.Thread(target=self._reap, daemon=True).start()
@@ -221,19 +244,32 @@ class _Server(http.server.ThreadingHTTPServer):
     def unwatch(self, sock: socket.socket) -> None:
         with self._deadlines_lock:
             self._deadlines.pop(sock, None)
+            self._cut.discard(sock)
+
+    def expired(self, sock: socket.socket) -> bool:
+        """Whether the request on `sock` may no longer write a line: the reaper shut it, or its total deadline has passed.
+        A socket not watched has no deadline and counts as expired. On the monotonic clock a socket the reaper marked is
+        always past its deadline too, so the deadline alone decides today; the mark is kept so that a shut
+        socket stays refused whatever later moves a deadline."""
+        with self._deadlines_lock:
+            deadline = self._deadlines.get(sock)
+            return sock in self._cut or deadline is None or deadline <= time.monotonic()
 
     def _reap(self) -> None:
-        """Shut the socket of every request past its total deadline, so its handler's read ends and its thread is freed."""
+        """Shut the socket of every request past its total deadline, so its handler's read ends and its thread is freed.
+        Each is marked and shut under the deadlines lock, so a handler that reads the mark sees every shut made before its read, and a socket
+        its handler has unwatched is never shut."""
         while True:
             time.sleep(REAPER_SECONDS)
             now = time.monotonic()
             with self._deadlines_lock:
-                late = [sock for sock, deadline in self._deadlines.items() if deadline <= now]
-            for sock in late:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+                for sock, deadline in self._deadlines.items():
+                    if deadline <= now and sock not in self._cut:
+                        self._cut.add(sock)
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
 
     def handle_error(self, request: object, client_address: object) -> None:
         """Nothing is written for a connection that failed: the base server would print a traceback to stderr. So a

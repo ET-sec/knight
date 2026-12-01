@@ -453,6 +453,207 @@ def test_a_request_that_trickles_past_its_total_deadline_is_closed(tmp_path, mon
         server.server_close()
 
 
+def _read_to_end(conn) -> bytes:
+    """Every byte the listener sent before it closed the connection; a reset ends the read like a close does. A
+    connection still open when the socket's own timeout runs out ends with the mark b"<still open>", so a test that
+    wants a closed connection with nothing sent asserts b"" and sees which it got."""
+    got = b""
+    try:
+        while chunk := conn.recv(4096):
+            got += chunk
+    except ConnectionResetError:
+        pass
+    except TimeoutError:
+        got += b"<still open>"
+    return got
+
+
+def _ended(server) -> None:
+    """Wait until no connection is watched: every handler has run its finish, so a line it was going to write is
+    written by now."""
+    import time
+
+    until = time.monotonic() + 5
+    while server._deadlines and time.monotonic() < until:
+        time.sleep(0.01)
+    assert not server._deadlines, "a handler never finished"
+
+
+def test_a_two_word_request_line_the_deadline_cut_writes_no_line(tmp_path, monkeypatch):
+    # Main's unit run 46729480395 on Python 3.12. The reaper's shut makes the handler's read of a request
+    # line that is still arriving return the part that came, here "GET /<token>", and the base handler took two words as
+    # an HTTP/0.9 GET and wrote a line for it. A request line that is not three words is refused before the base handler
+    # parses it, and a connection the reaper shut writes no line.
+    import socket
+    import time
+
+    oast = listener()
+    monkeypatch.setattr(oast, "REQUEST_SECONDS", 0.5)
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            started = time.monotonic()
+            conn.sendall(f"GET /{TOKEN}".encode())
+            assert _read_to_end(conn) == b""
+            assert time.monotonic() - started < 4
+        _ended(server)
+        assert log.getvalue() == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("line", [f"GET /{TOKEN}\r\n", f"GET /{TOKEN} HTTP/1.1 more\r\nHost: x\r\n\r\n", "GET\r\n"],
+                         ids=["http-0.9", "four-words", "one-word"])
+def test_a_request_line_that_is_not_three_words_gets_no_reply_and_no_line(tmp_path, line):
+    # A whole HTTP/0.9 request, a request line with no version, is refused the same on 3.12.16 and the
+    # image's 3.15.2, the versions run, as is any other line that is not three words: no reply, no line, the connection
+    # closed. Python 3.12's base handler took the first as a GET and wrote a line; the base handler answered the other
+    # two with a 400.
+    import socket
+
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(line.encode())
+            conn.shutdown(socket.SHUT_WR)
+            assert _read_to_end(conn) == b""
+        _ended(server)
+        assert log.getvalue() == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_request_line_that_is_not_three_words_after_a_kept_alive_request_ends_the_connection(tmp_path):
+    # The refusal closes the connection. A kept-alive HTTP/1.1 request leaves the connection open for the
+    # next one, so a two-word line after it must end the connection, and the request sent behind it is never read.
+    import socket
+
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+            conn.sendall(b"GET /first HTTP/1.1\r\nHost: x\r\n\r\n")
+            reply = b""
+            while not reply.endswith(b"\r\n\r\n"):
+                reply += conn.recv(1)
+            assert reply.startswith(b"HTTP/1.1 200 ") and b"Content-Length: 0\r\n" in reply, reply
+            conn.sendall(f"GET /x\r\nGET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            assert _read_to_end(conn) == b""
+        _ended(server)
+    finally:
+        server.shutdown()
+        server.server_close()
+    (line,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert (line["index"], line["token"]) == (0, None), line
+
+
+def test_a_whole_request_the_reaper_cut_before_its_line_was_written_writes_no_line(tmp_path, monkeypatch):
+    # A request whose line and headers arrived whole, but whose handler was still making its record when the
+    # reaper shut the connection, wrote its line anyway. The reaper marks each socket it shuts under the deadlines lock,
+    # and the handler writes no line for a marked socket or one past its total deadline. Over the network the deadline
+    # is past too by the time the handler checks, so the network half shows the reaper's path and the next test the
+    # deadline alone; the direct check at the end is the one place the mark is read by itself.
+    import socket
+    import time
+
+    oast = listener()
+    monkeypatch.setattr(oast, "REQUEST_SECONDS", 0.3)
+    real_record = oast.record
+
+    def record(index, raw_method, target, raw):
+        time.sleep(1.0)
+        return real_record(index, raw_method, target, raw)
+
+    monkeypatch.setattr(oast, "record", record)
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            assert _read_to_end(conn) == b""
+        _ended(server)
+        assert log.getvalue() == ""
+        # The mark alone is read: a socket the reaper shut counts as cut while its deadline is still ahead, and unwatch
+        # drops both its deadline and its mark, after which the socket, with no deadline, counts as expired. The deadline
+        # is a minute ahead, so neither the reaper nor a slow machine decides this part.
+        monkeypatch.setattr(oast, "REQUEST_SECONDS", 60)
+        with socket.socket() as other:
+            server.watch(other)
+            assert not server.expired(other)
+            with server._deadlines_lock:
+                server._cut.add(other)
+            assert server.expired(other)
+            server.unwatch(other)
+            assert other not in server._cut and other not in server._deadlines
+            assert server.expired(other)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_whole_request_past_its_total_deadline_writes_no_line_before_the_reaper_runs(tmp_path, monkeypatch):
+    # The deadline is read at the write too, not only by the reaper, so a request whose total deadline passed
+    # while its record was made writes no line and gets no reply even when the reaper has not run yet, and its kept-alive
+    # connection is closed at once: the client's own 3 s limit is under the handler's 5 s read limit and the idle
+    # reaper's 30 s, so a connection left open reads as b"<still open>".
+    import socket
+    import time
+
+    oast = listener()
+    monkeypatch.setattr(oast, "REAPER_SECONDS", 30)
+    monkeypatch.setattr(oast, "REQUEST_SECONDS", 0.3)
+    real_record = oast.record
+
+    def record(index, raw_method, target, raw):
+        time.sleep(0.6)
+        return real_record(index, raw_method, target, raw)
+
+    monkeypatch.setattr(oast, "record", record)
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+            conn.sendall(f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            assert _read_to_end(conn) == b""
+        _ended(server)
+        assert log.getvalue() == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("record_seconds", [0, 0.5], ids=["at-once", "past-two-reaper-passes"])
+def test_a_normal_callback_with_a_token_still_writes_its_one_line(tmp_path, monkeypatch, record_seconds):
+    # The control: an HTTP/1.1 callback with a call token in its path is answered 200 and writes exactly
+    # one line, carrying that token, also when its record takes long enough for the reaper to pass over it twice while
+    # it is still inside its 10 second deadline.
+    import http.client
+    import time
+
+    oast = listener()
+    real_record = oast.record
+
+    def record(index, raw_method, target, raw):
+        time.sleep(record_seconds)
+        return real_record(index, raw_method, target, raw)
+
+    monkeypatch.setattr(oast, "record", record)
+    server, log, port = served(oast, tmp_path)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", f"/cb/{TOKEN}", headers={"Host": "x"})
+        reply = conn.getresponse()
+        assert (reply.status, reply.read()) == (200, b"")
+        conn.close()
+        _ended(server)
+    finally:
+        server.shutdown()
+        server.server_close()
+    (line,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert (line["index"], line["method"], line["token"]) == (0, "GET", TOKEN), line
+
+
 def test_the_raw_store_has_a_total_cap_past_which_lines_are_still_written_and_raw_bytes_are_not_kept(tmp_path, monkeypatch):
     # The raw store kept up to 64 KiB of each distinct request with no total. Past RAW_TOTAL_MAX the listener still
     # writes every line, with its hash, and keeps no more raw bytes: the line is the record, and the raw bytes were

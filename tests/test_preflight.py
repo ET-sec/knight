@@ -71,7 +71,12 @@ def test_knight_plan_names_the_ranks_that_need_a_signature(home, tmp_path, keys,
 
 
 def lab_with_effect(tmp_path, monkeypatch):
-    """A copy of the gate and catalog where naabu, the planned first look, carries a never-auto effect, so it needs a signature."""
+    """A copy of the gate and catalog where naabu, the planned first look, carries a never-auto effect, so it needs a signature.
+
+    The effect is privilege_escalation, which the gate holds to a signature like every never-auto effect and nothing in
+    the harness reads otherwise. It was data_change until the change log came: a call whose catalog row carries
+    data_change and has no change log kind (changelog.KINDS, a scout tool has none) is refused before the dry run
+    returns (changelog.NO_KIND), ahead of the plan's own bookkeeping, a shape no shipped profile has."""
     import yaml
     from pathlib import Path
 
@@ -82,7 +87,7 @@ def lab_with_effect(tmp_path, monkeypatch):
         shutil.copytree(repo / part, root / part)
     cat = root / "catalog" / "tools.yaml"
     data = yaml.safe_load(cat.read_text())
-    data["catalog"]["tools"]["naabu"]["never_auto"] = ["data_change"]
+    data["catalog"]["tools"]["naabu"]["never_auto"] = ["privilege_escalation"]
     cat.write_text(yaml.safe_dump(data))
     # The gate loads its rule files only from a root where git tracks them.
     (root / "scripts").mkdir()

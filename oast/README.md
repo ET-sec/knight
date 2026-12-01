@@ -34,8 +34,10 @@ small listener of Knight's own, is what is built.
 
 ## What it records
 
-`listener.py` answers every request with a fixed empty 200 and writes one line
-per interaction, each holding only closed, fixed fields: the interaction's index,
+`listener.py` answers every request it records with a fixed empty 200 and
+writes one line per interaction. It records a request whose line is three words
+and that it read whole inside its total deadline; any other request line, and a
+request its deadline cut, get no line. Each line holds only closed, fixed fields: the interaction's index,
 the protocol word (`http`), the method word from a closed set (anything else is
 `other`), the call token the request carried in its path if one is there (a
 UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, else null), the SHA-256 of the raw

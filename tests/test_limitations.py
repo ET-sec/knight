@@ -2567,12 +2567,21 @@ def test_limitations_says_a_lab_host_can_flood_or_stall_the_callback_listener() 
     for phrase in ("a byte budget in the listener", "a listener not observed", "Not scheduled"):
         assert phrase in closed, phrase
     assert "no total cap" not in effect and "a deadline on a whole request" not in closed
+    # A request line that is not three words, HTTP/0.9 among them, and a request the reaper shut or past its
+    # deadline at the check ahead of the write are closed with no line, and the listener holds the code the sentence names.
+    assert ("The listener also closes with no reply and no line a callback sent as HTTP/0.9, a request line with no version, and any "
+            "other request whose line is not three words, save a line over 64 KiB, which the base handler answers with a fixed 414 and "
+            "no line; and it closes with no line, and no reply past any interim 100 Continue the caller asked for, a request the reaper "
+            "shut or whose total deadline had passed when the listener checked it just ahead of the write. A callback "
+            "closed that way is never recorded") in effect
+    assert "records every well-formed request it is sent" in effect and "records every request it is sent" not in effect
     from knight import parse
 
     assert parse.CALLBACK_MAX_INPUT == 4 * 1024 * 1024
     listener = (ROOT / "oast" / "listener.py").read_text(encoding="utf-8")
     assert "MAX_REQUEST = 64 * 1024" in listener and "TIMEOUT_SECONDS = 5" in listener
     assert "RAW_TOTAL_MAX = 16 * 1024 * 1024" in listener and "MAX_HANDLERS = 32" in listener and "REQUEST_SECONDS = 10" in listener
+    assert "if len(words) != 3:" in listener and "if self.server.expired(self.connection):" in listener and "self._cut.add(sock)" in listener
     compose = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))["services"]["oast-listener"]
     assert compose["pids_limit"] == 64 and compose["read_only"] is False
     lab_py = (ROOT / "src" / "knight" / "lab.py").read_text(encoding="utf-8")
