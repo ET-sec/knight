@@ -2,7 +2,7 @@
 # count of tests that passed, with skipped, failed, xfailed and xpassed tests left out (tests/shardcount.py), and the
 # policy job's first step fails when their sum is lower, so a module left out of every shard, a filter that deselects
 # tests, a conftest.py that skips them or an xfail mark cannot pass unseen. The last commit of a merge sets this number
-# from the whole suite's count: it adds the `knight-shard collected` lines of the three shard logs, takes
+# from the whole suite's count: it adds the `knight-shard collected` lines of the four shard logs, takes
 # about 1 percent off, and changes the number here and the floor line of the policy step in .github/workflows/ci.yml,
 # then runs `python scripts/facts.py --check`. A single pull request leaves both floor lines alone; the floor is a
 # minimum, so it is raised only when several changes are merged together, and a floor that lags new tests in between is fine.

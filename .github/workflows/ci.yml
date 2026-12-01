@@ -23,14 +23,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The unit tests, split three ways so each part runs on a runner of its own. Each shard names its test modules,
+  # The unit tests, split four ways so each part runs on a runner of its own. Each shard names its test modules,
   # and every tracked test module is in exactly one list (scripts/check_repo.py check_shards); a new module goes on
   # one of them, the shard whose summed module seconds are lowest. The lists were balanced by the seconds each
   # module took in CI run 41973563931 (the `knight-shard seconds` lines, every test's phases summed across workers):
   # largest first, each into the shard with the lowest sum so far, about 850 seconds each. On 2026-11-30 three modules
   # moved by the seconds of runs 46502122036 and 46292456222: the same module took up to half as long again on one
-  # runner as on another, and the slowest shard then came to about 30 minutes. A 40 minute limit follows in its own two
-  # pull requests, the rule in scripts/check_repo.py first, since the workflow guard judges with main's. Each shard
+  # runner as on another, and the slowest shard then came to about 30 minutes. That evening unit-3 ran for 46 minutes in
+  # run 46540025582, and one runner took up to 1.72 times as long as another over the same modules, so a fourth shard
+  # took ten modules, one more moved, and every shard's limit went from 30 minutes to 45. They were chosen by each
+  # module's slowest seconds in runs 46540025582, 46533079617 and 46502122036, with new and grown modules at their seconds
+  # on the developer's machine times 1.09, the ratio of those slowest seconds to
+  # that machine's over 28 modules that had not changed. That put each shard at about 32 minutes, 12 under its limit. The shard count and limit are one of the shapes scripts/check_repo.py SHARD_SHAPES
+  # holds; check_shards took the new shape on main first, since the workflow guard judges each pull request with main's copy
+  # of scripts/audit_workflows.py, which runs check_shards. Each shard
   # has the setup the tests need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an
   # environment of its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them
   # and fails unless each one passed. Until the debut each shard skips on a pull request (the Actions minutes trim,
@@ -46,7 +52,7 @@ jobs:
   unit-1:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       collected: ${{ steps.pytest.outputs.collected }}
     steps:
@@ -69,7 +75,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 1 of 3
+      - name: Python unit tests, shard 1 of 4
         id: pytest
         env:
           PYTHONPATH: src
@@ -77,18 +83,16 @@ jobs:
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto --dist worksteal --durations=30
-          tests/injection/test_advisor_exit.py
           tests/injection/test_m2_exit.py
           tests/live/test_halt_live.py
           tests/live/test_tools_install_live.py
+          tests/test_advisor_plan.py
           tests/test_anchor_real.py
           tests/test_check_repo_anchor.py
           tests/test_check_repo_docker.py
           tests/test_check_repo_lab_list.py
           tests/test_check_repo_models.py
-          tests/test_check_repo_sensors.py
           tests/test_check_repo_shards.py
-          tests/test_check_repo_tracked.py
           tests/test_ci.py
           tests/test_cli_datastatus.py
           tests/test_cli_tools.py
@@ -127,7 +131,6 @@ jobs:
           tests/test_profile.py
           tests/test_ranges.py
           tests/test_replay.py
-          tests/test_report_joust.py
           tests/test_sched.py
           tests/test_sched_scenarios.py
           tests/test_semgrep.py
@@ -140,7 +143,7 @@ jobs:
   unit-2:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       collected: ${{ steps.pytest.outputs.collected }}
     steps:
@@ -163,7 +166,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 2 of 3
+      - name: Python unit tests, shard 2 of 4
         id: pytest
         env:
           PYTHONPATH: src
@@ -218,7 +221,6 @@ jobs:
           tests/test_guard_checks.py
           tests/test_ledgerapi.py
           tests/test_ledgerline.py
-          tests/test_livelab.py
           tests/test_livemods.py
           tests/test_loot.py
           tests/test_m1_exit.py
@@ -234,13 +236,10 @@ jobs:
           tests/test_plan_inputs_inclusion.py
           tests/test_plan_weights.py
           tests/test_preflight.py
-          tests/test_pump.py
           tests/test_queue_rows.py
           tests/test_queuestore.py
           tests/test_reconcile.py
-          tests/test_report.py
           tests/test_report_canary.py
-          tests/test_report_lint.py
           tests/test_report_reason_sites.py
           tests/test_rules_ai_mcp.py
           tests/test_rules_registry.py
@@ -260,7 +259,7 @@ jobs:
   unit-3:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       collected: ${{ steps.pytest.outputs.collected }}
     steps:
@@ -283,7 +282,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 3 of 3
+      - name: Python unit tests, shard 3 of 4
         id: pytest
         env:
           PYTHONPATH: src
@@ -302,12 +301,10 @@ jobs:
           tests/test_admission.py
           tests/test_advisor_channels.py
           tests/test_advisor_eval.py
-          tests/test_advisor_plan.py
           tests/test_agent_probe.py
           tests/test_agents_lab.py
           tests/test_assistant.py
           tests/test_audit.py
-          tests/test_authorize.py
           tests/test_batch.py
           tests/test_binding.py
           tests/test_broker.py
@@ -383,6 +380,50 @@ jobs:
           tests/test_verify_scout.py
           tests/test_vm_wrappers.py
           tests/test_witness.py
+
+  unit-4:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 4 of 4
+        id: pytest
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
+        run: >-
+          python -m pytest -q -n auto --dist worksteal --durations=30
+          tests/injection/test_advisor_exit.py
+          tests/test_authorize.py
+          tests/test_check_repo_sensors.py
+          tests/test_check_repo_tracked.py
+          tests/test_livelab.py
+          tests/test_pump.py
+          tests/test_report.py
+          tests/test_report_joust.py
+          tests/test_report_lint.py
           tests/test_workflow_guard.py
 
   # The required check that stands for the unit test shards. It needs them and runs whatever they ended in, since a
@@ -395,7 +436,7 @@ jobs:
   # folded suite, then runs `python scripts/facts.py --check` (pipeline rule 60); a single pull request leaves both
   # alone. The step `--check` prints on a mismatch is the reference.
   policy:
-    needs: [unit-1, unit-2, unit-3]
+    needs: [unit-1, unit-2, unit-3, unit-4]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -406,24 +447,29 @@ jobs:
           RESULT_UNIT_1: ${{ needs.unit-1.result }}
           RESULT_UNIT_2: ${{ needs.unit-2.result }}
           RESULT_UNIT_3: ${{ needs.unit-3.result }}
+          RESULT_UNIT_4: ${{ needs.unit-4.result }}
           COLLECTED_UNIT_1: ${{ needs.unit-1.outputs.collected }}
           COLLECTED_UNIT_2: ${{ needs.unit-2.outputs.collected }}
           COLLECTED_UNIT_3: ${{ needs.unit-3.outputs.collected }}
+          COLLECTED_UNIT_4: ${{ needs.unit-4.outputs.collected }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             test "$RESULT_UNIT_1" = skipped || { echo "unit-1 ended $RESULT_UNIT_1 on a pull request, where every unit test shard is skipped"; exit 1; }
             test "$RESULT_UNIT_2" = skipped || { echo "unit-2 ended $RESULT_UNIT_2 on a pull request, where every unit test shard is skipped"; exit 1; }
             test "$RESULT_UNIT_3" = skipped || { echo "unit-3 ended $RESULT_UNIT_3 on a pull request, where every unit test shard is skipped"; exit 1; }
+            test "$RESULT_UNIT_4" = skipped || { echo "unit-4 ended $RESULT_UNIT_4 on a pull request, where every unit test shard is skipped"; exit 1; }
             echo "On a pull request every unit test shard is skipped: the unit tests run in the daily run on main and on the developer's machine"
             exit 0
           fi
           test "$RESULT_UNIT_1" = success || { echo "unit-1 ended $RESULT_UNIT_1, not success"; exit 1; }
           test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
           test "$RESULT_UNIT_3" = success || { echo "unit-3 ended $RESULT_UNIT_3, not success"; exit 1; }
+          test "$RESULT_UNIT_4" = success || { echo "unit-4 ended $RESULT_UNIT_4, not success"; exit 1; }
           [[ "$COLLECTED_UNIT_1" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-1 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_2" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-2 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_3" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-3 published no count of the tests it ran"; exit 1; }
-          total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2 + COLLECTED_UNIT_3))
+          [[ "$COLLECTED_UNIT_4" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-4 published no count of the tests it ran"; exit 1; }
+          total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2 + COLLECTED_UNIT_3 + COLLECTED_UNIT_4))
           test "$total" -ge 13994 || { echo "the shards ran $total tests between them, fewer than the floor of 13994 in scripts/ci-floor.toml"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

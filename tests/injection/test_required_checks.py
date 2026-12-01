@@ -62,7 +62,7 @@ NEGATIVE = Path(__file__).resolve().parent / "data" / "workflow-pull-request.yml
 # The required checks, by the name GitHub gives each one (lab-2 is the second lab job).
 BEFORE = ("policy", "lab", "lab-2", "repo-checks", "secrets", "workflow-audit")
 # The unit test shards the policy job needs, which are not required checks of their own.
-SHARDS = ("unit-1", "unit-2", "unit-3")
+SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4")
 WORDS = {"six": 6}
 
 # The one place a ci.yml job reads the schedule: the freshness flag of check_repo.py.
@@ -150,11 +150,11 @@ def _policy(ci: dict, **change: object) -> dict:
 def test_a_shard_dropped_from_policys_needs_fails_the_check() -> None:
     ci = workflows.load(CI)
     facts = facts_module()
-    dropped = _policy(ci, needs=list(SHARDS[:2]))
+    dropped = _policy(ci, needs=list(SHARDS[:-1]))
     # The gate step still reads the dropped shard, which policy no longer waits for.
     assert any("first step" in e for e in facts.gate_errors(dropped))
     # And the dropped shard now counts as a required check that the ruleset does not hold.
-    assert facts.ci_check_names(dropped) == set(BEFORE) | {SHARDS[2]}
+    assert facts.ci_check_names(dropped) == set(BEFORE) | {SHARDS[-1]}
 
 
 def test_a_policy_job_without_if_always_fails_the_check() -> None:
@@ -173,7 +173,7 @@ def test_a_gate_step_that_misses_a_shard_or_lets_one_through_fails_the_check() -
     facts = facts_module()
     steps = ci["jobs"]["policy"]["steps"]
     first = steps[0]
-    last = facts.result_variable(SHARDS[2])
+    last = facts.result_variable(SHARDS[-1])
     run_lines = first["run"].splitlines()
     mutants = {
         "moved to second": [steps[1], first, *steps[2:]],
@@ -234,7 +234,7 @@ def test_a_gate_step_that_loses_the_count_or_the_floor_fails_the_check() -> None
     facts = facts_module()
     steps = ci["jobs"]["policy"]["steps"]
     first = steps[0]
-    last = facts.collected_variable(SHARDS[2])
+    last = facts.collected_variable(SHARDS[-1])
     lines = first["run"].splitlines(keepends=True)
     counts = [line for line in lines if line.startswith("[[ ")]
     results_only = {**first, "env": {k: v for k, v in first["env"].items() if k.startswith("RESULT_")},
@@ -243,7 +243,7 @@ def test_a_gate_step_that_loses_the_count_or_the_floor_fails_the_check() -> None
         "the count missing": results_only,
         "a shard's count left out of the sum": {**first, "run": first["run"].replace(f" + {last}))", "))")},
         "a shard's count read from another shard": {**first, "env": {**first["env"], last: "${{ needs.unit-1.outputs.collected }}"}},
-        "a shard's count read from its result": {**first, "env": {**first["env"], last: "${{ needs.unit-3.result }}"}},
+        "a shard's count read from its result": {**first, "env": {**first["env"], last: "${{ needs.unit-4.result }}"}},
         "a shard's count not checked": {**first, "run": first["run"].replace(counts[1], "")},
         "an empty count allowed": {**first, "run": first["run"].replace("{0,8})$ ]]", "{0,8})?$ ]]")},
         "a count of any digits allowed": {**first, "run": first["run"].replace("^(0|[1-9][0-9]{0,8})$", "^[0-9]*$")},
@@ -298,7 +298,7 @@ SKIPPED = ["skipped"] * len(SHARDS)
 
 def test_the_gate_script_on_a_pull_request_passes_only_when_every_shard_was_skipped() -> None:
     facts = facts_module()
-    passed = _gate_run(facts, ["", "", ""], SKIPPED, "pull_request")
+    passed = _gate_run(facts, ["", "", "", ""], SKIPPED, "pull_request")
     assert passed.returncode == 0
     assert passed.stdout == ("On a pull request every unit test shard is skipped: the unit tests run in the daily run on"
                              " main and on the developer's machine\n")
@@ -306,26 +306,26 @@ def test_the_gate_script_on_a_pull_request_passes_only_when_every_shard_was_skip
     for result in ("failure", "cancelled", "success", ""):
         for i, shard in enumerate(SHARDS):
             results = [*SKIPPED[:i], result, *SKIPPED[i + 1:]]
-            failed = _gate_run(facts, ["10", "10", "10"], results, "pull_request")
+            failed = _gate_run(facts, ["10", "10", "5", "5"], results, "pull_request")
             assert failed.returncode == 1, (result, shard)
             assert failed.stdout == f"{shard} ended {result} on a pull request, where every unit test shard is skipped\n"
     # On every other event a skipped shard fails the step, as before.
     for event in ("schedule", "workflow_dispatch", "push", "", "pull_request_target", "Pull_Request"):
-        assert _gate_script(facts, ["", "", ""], SKIPPED, event) == 1, event
-        assert _gate_script(facts, ["10", "10", "10"], None, event) == 0, event
+        assert _gate_script(facts, ["", "", "", ""], SKIPPED, event) == 1, event
+        assert _gate_script(facts, ["10", "10", "5", "5"], None, event) == 0, event
 
 
 def test_the_gate_script_passes_only_a_whole_count_at_or_over_the_floor(tmp_path: Path) -> None:
     facts = facts_module()
-    assert _gate_script(facts, ["10", "10", "10"]) == 0
-    assert _gate_script(facts, ["0", "0", "30"]) == 0
-    assert _gate_script(facts, ["10", "10", "9"]) == 1
-    assert _gate_script(facts, ["10", "10", "10"], ["success", "success", "failure"]) == 1
+    assert _gate_script(facts, ["10", "10", "5", "5"]) == 0
+    assert _gate_script(facts, ["0", "0", "0", "30"]) == 0
+    assert _gate_script(facts, ["10", "10", "5", "4"]) == 1
+    assert _gate_script(facts, ["10", "10", "5", "5"], ["success", "success", "success", "failure"]) == 1
     marker = tmp_path / "ran"
     for bad in ["", " ", "x", "12a", "-5", "+5", "1e3", " 30", "30 ", "30\n", "5\n25", "030", "0x1f", "1" * 10,
                 f"a[$(touch {marker})]", f"$(touch {marker})", "COLLECTED_UNIT_1"]:
-        assert _gate_script(facts, ["10", "10", bad]) == 1, repr(bad)
-        assert _gate_script(facts, [bad, "15", "15"]) == 1, repr(bad)
+        assert _gate_script(facts, ["10", "10", "10", bad]) == 1, repr(bad)
+        assert _gate_script(facts, [bad, "10", "10", "10"]) == 1, repr(bad)
     assert not marker.exists()
 
 
@@ -356,15 +356,15 @@ def test_a_need_outside_the_shard_names_fails_the_check() -> None:
         errors = facts.gate_errors(_gated(ci, facts, [*SHARDS, name], **jobs))
         assert errors == [f"ci.yml: the policy job needs {name}; the jobs it needs are the unit test shards, named"
                           " unit-1, unit-2 and so on, one result variable each"], name
-    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-4"], **{"unit-4": ci["jobs"][SHARDS[0]]})) == []
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-5"], **{"unit-5": ci["jobs"][SHARDS[0]]})) == []
 
 
 def test_a_need_that_is_no_job_fails_the_check() -> None:
     ci = workflows.load(CI)
     facts = facts_module()
-    missing = "ci.yml: the policy job needs unit-4, which is not a job in ci.yml"
-    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-4"])) == [missing]
-    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-4"], **{"unit-4": None})) == [missing]
+    missing = "ci.yml: the policy job needs unit-5, which is not a job in ci.yml"
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-5"])) == [missing]
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-5"], **{"unit-5": None})) == [missing]
 
 
 def test_needs_written_as_one_string_are_read() -> None:
