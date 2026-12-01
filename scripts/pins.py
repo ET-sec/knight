@@ -93,12 +93,14 @@ SHELLS = {"sh", "ash", "bash", "dash"}
 NO_HASHES = "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"
 # An Alpine package pinned to one build: name=version-rN.
 APK_EXACT = re.compile(r"^\S+-r\d+$")
-APK_CONSTRAINT = re.compile(r"^([^=<>~]+)(=|[<>~]=?|=~)?(.*)$")
+# =~ before =, so a fuzzy pin (name=~1.2-r0) is never read as an exact one.
+APK_CONSTRAINT = re.compile(r"^([^=<>~]+)(=~|=|[<>~]=?)?(.*)$")
 # apk options that take a value, so the word after them is not a package.
 APK_VALUE_OPTIONS = {"-t", "--virtual", "-X", "--repository", "-p", "--root", "--arch", "--keys-dir", "--cache-dir",
                      "--repositories-file", "--timeout", "--cache-max-age", "--progress-fd", "--wait"}
 APK_LOOSE = "not pinned to an exact revision, so apk takes whatever the index serves"
 APK_NO_BRANCH = "installed on a base image whose tag names no Alpine release, so nothing can say which index serves it"
+APK_TAGGED = "installed from a tagged repository (name@tag), whose index is not the branch's main or community one"
 
 
 @dataclass
@@ -833,8 +835,10 @@ def apk_pins(root: Path | Source = ROOT) -> list[ApkPin]:
                         m = APK_CONSTRAINT.match(spec)
                         name, op, version = (m.group(1), m.group(2), m.group(3)) if m else (spec, None, "")
                         exact = op == "=" and bool(APK_EXACT.match(version))
-                        pin = ApkPin(rel, n, name, version if exact else "", branch)
-                        if not exact:
+                        pin = ApkPin(rel, n, name.split("@", 1)[0], version if exact else "", branch)
+                        if "@" in name:
+                            pin.problem = APK_TAGGED
+                        elif not exact:
                             pin.problem = APK_LOOSE
                         elif not branch:
                             pin.problem = APK_NO_BRANCH

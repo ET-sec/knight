@@ -7,9 +7,9 @@ and runs the scanner holds no token at all:
 
 python scripts/tool_freshness.py lookups --out freshness
     Finds every pin (scripts/pins.py) and asks each registry or GitHub for
-    newer stable releases, and each Alpine package index whether it still
-    serves every package revision an apk add pins. Writes
-    freshness/lookups.json.
+    newer stable releases, and each Alpine package index, for x86_64 and
+    aarch64, whether it still serves every package revision an apk add pins.
+    Writes freshness/lookups.json.
 
 python scripts/tool_freshness.py scan --grype ./grype --out freshness
     Builds each folder with a Dockerfile and scans the image it builds, and
@@ -36,7 +36,12 @@ python scripts/tool_freshness.py issue --report freshness/report.json
     command line. Needs GH_TOKEN with issues: write, and GH_REPO. A missing or
     malformed report, or CHECK_RESULT other than success (a failed, timed out
     or cancelled check job), becomes a comment on that issue naming RUN_URL,
-    reopening or opening it if needed, and the run fails.
+    reopening or opening it if needed, and the run fails. A pinned Alpine
+    revision an index no longer serves fails the run too, with one line in
+    the log, printed before the issue is touched, for each place and
+    architecture:
+    stale apk pin: <package> pinned <revision>, Alpine <branch> <arch> index
+    holds <its version>, <file>:<line>.
 
 The issue closes only when every pin is current, no scanned image has a
 fixable Critical or High, nothing is unpinned, and every check ran. Anything
@@ -117,10 +122,12 @@ NOT_SCANNED = {"docker.io/bkimminich/juice-shop": "deliberately vulnerable lab t
 BASE_NOT_SCANNED = "base image: the image built from it is scanned"
 MAX_TAG_PAGES = 60
 # Alpine keeps only the newest build of each package in a branch, so a pinned revision that a fix replaced is gone
-# from its index, and the next build of that folder fails. Each branch's index is read for the scanned platform.
+# from its index, and the next build of that folder fails. Each branch's index is read for both architectures Knight
+# builds on (the scans use x86_64, a Mac's knight-net aarch64), since each drops a revision on its own.
 ALPINE_CDN = "https://dl-cdn.alpinelinux.org/alpine"
 ALPINE_REPOSITORIES = ("main", "community")
 ALPINE_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
+ALPINE_ARCHES = ("x86_64", "aarch64")
 RELEASE_PAGES = 3  # of 100 releases each
 # Open Policy Agent (OPA) is the gate engine, so no update reaches it on its own. When the release Knight pins in
 # src/knight/opa.py is older than the latest one the release lookup found, the issue opens with a heading that says
@@ -346,20 +353,29 @@ def apk_index(branch: str, arch: str = ALPINE_ARCH[PLATFORM[1]]) -> dict[str, st
     return out
 
 
-def check_apk(pin, indexes: dict[str, dict[str, str] | Exception]) -> dict:
-    """Whether the branch's index still serves the pinned revision. One fetch per branch, a failure included."""
-    if pin.branch not in indexes:
-        try:
-            indexes[pin.branch] = apk_index(pin.branch)
-        except Exception as exc:  # noqa: BLE001 - kept so every pin on that branch says the same error
-            indexes[pin.branch] = exc
-    index = indexes[pin.branch]
-    if isinstance(index, Exception):
-        raise index
-    now = index.get(pin.package)
-    if now == pin.revision:
-        return {"latest": now, "behind": False}
-    return {"latest": f"{now or 'not in the index'} ({pin.revision} dropped)", "behind": True}
+def check_apk(pin, indexes: dict[tuple[str, str], dict[str, str] | Exception]) -> dict:
+    """Whether the branch's index still serves the pinned revision for each architecture in ALPINE_ARCHES. One fetch
+    per branch and architecture, a failure included; `stale` names each architecture whose index dropped it."""
+    served: dict[str, str] = {}
+    for arch in ALPINE_ARCHES:
+        if (pin.branch, arch) not in indexes:
+            try:
+                indexes[(pin.branch, arch)] = apk_index(pin.branch, arch)
+            except Exception as exc:  # noqa: BLE001 - kept so every pin on that branch says the same error
+                indexes[(pin.branch, arch)] = exc
+        index = indexes[(pin.branch, arch)]
+        if isinstance(index, Exception):
+            raise index
+        served[arch] = index.get(pin.package, "")
+    stale = [{"arch": arch, "branch": pin.branch, "index": now} for arch, now in served.items() if now != pin.revision]
+    if not stale:
+        return {"latest": pin.revision, "behind": False, "stale": []}
+    seen = {s["index"] for s in stale}
+    if len(stale) == len(ALPINE_ARCHES) and len(seen) == 1:
+        latest = seen.pop() or "not in the index"
+    else:
+        latest = ", ".join(f"{s['arch']} {s['index'] or 'not in the index'}" for s in stale)
+    return {"latest": f"{latest} ({pin.revision} dropped)", "behind": True, "stale": stale}
 
 
 def check_release(pin, today: dt.date) -> dict:
@@ -680,7 +696,7 @@ def apk_rows(apk: list, errors: list[str]) -> list[dict]:
         alpine = f"Alpine {pin.branch}" if pin.branch else "Alpine"
         row = {"name": f"{pin.package} ({alpine})", "kind": "apk", "ref": pin.ref, "pinned": pin.revision,
                "used_in": used_in, "problem": pin.problem, "latest": "", "days_behind": None, "behind": False,
-               "advisories": [], "scanned": False, "not_scanned": "", "target": None}
+               "advisories": [], "scanned": False, "not_scanned": "", "target": None, "stale": []}
         try:
             if not pin.problem:
                 row.update(check_apk(pin, indexes))
@@ -840,6 +856,12 @@ def vet(report: object) -> dict:
         for a in r["advisories"]:
             _need(isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("url"), str)
                   and a.get("severity") in SEVERITIES, "an advisory is malformed")
+        stale = r.get("stale", [])
+        _need(isinstance(stale, list) and all(isinstance(x, dict) and set(x) == {"arch", "branch", "index"}
+                                              and x["arch"] in ALPINE_ARCHES and isinstance(x["branch"], str)
+                                              and isinstance(x["index"], str) for x in stale),
+              "stale must list an architecture, a branch and the index's version for each architecture")
+        _need(not stale or (r["kind"] == "apk" and r["behind"]), "only an apk row that is behind lists stale architectures")
     out = dict(report)
     out["errors"] = report["errors"] + [e for e in completeness(report["rows"]) if e not in report["errors"]]
     out["findings"] = any(r["behind"] or r["advisories"] or r["problem"] for r in report["rows"])
@@ -851,7 +873,8 @@ def vet(report: object) -> dict:
 
 
 def cell(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[|\r\n<>`\[\]]", " ", str(text))).strip()
+    # Control characters too (C0, the delete character and C1), so no terminal escape an index or a report wrote reaches the log or the issue.
+    return re.sub(r"\s+", " ", re.sub(r"[|\r\n<>`\[\]\x00-\x1f\x7f-\x9f]", " ", str(text))).strip()
 
 
 def opa_pinned() -> str:
@@ -925,6 +948,19 @@ def render(report: dict) -> str:
         lines += ["", "Could not check (the next run tries again):", ""] + [f"- {cell(e)}" for e in report["errors"]]
     lines += ["", f"<!-- tool-freshness:fingerprint={report['fingerprint']} -->", ""]
     return "\n".join(lines)
+
+
+def stale_apk_lines(report: dict) -> list[str]:
+    """One plain line per apk pin an Alpine index no longer serves, for each place that installs it and each
+    architecture whose index dropped it: the package, the pinned revision, the index's revision, the file and line."""
+    lines = []
+    for r in report["rows"]:
+        for place in r["used_in"] if r["kind"] == "apk" else []:
+            for s in r.get("stale", []):
+                held = s["index"] or "no such package"
+                lines.append(cell(f"stale apk pin: {r['ref'].split('=', 1)[0]} pinned {r['pinned']}, Alpine {s['branch']} "
+                                  f"{s['arch']} index holds {held}, {place}"))
+    return lines
 
 
 def gh(*args: str) -> str:
@@ -1023,9 +1059,14 @@ def main() -> int:
     except (OSError, ValueError, BadReport) as exc:
         print(report_failure(str(exc), run_url))
         return 1
+    # A pinned Alpine revision an index dropped fails the next build of its folder, so it fails this run too, with one
+    # plain line each in the log, printed before the issue is touched so a gh failure cannot hide them.
+    stale = stale_apk_lines(report)
+    for line in stale:
+        print(line)
     print(sync_issue(report, body, run_url))
     # A failed lookup shows as a failed run, so a silent outage never reads as "all current".
-    return 1 if report["errors"] else 0
+    return 1 if report["errors"] or stale else 0
 
 
 if __name__ == "__main__":

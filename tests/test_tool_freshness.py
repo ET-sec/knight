@@ -435,8 +435,8 @@ def test_a_dropped_alpine_revision_is_reported(tmp_path, monkeypatch):
     # Failed before its fix: the freshness check read no apk pin, so a revision Alpine had replaced went unreported
     # until a build failed.
     cdn = "https://dl-cdn.alpinelinux.org/alpine/v3.24"
-    served = {f"{cdn}/main/x86_64/APKINDEX.tar.gz": apkindex(("iptables", "1.8.13-r1"), ("zlib", "1.4-r0")),
-              f"{cdn}/community/x86_64/APKINDEX.tar.gz": apkindex(("nmap", "7.99-r0"))}
+    served = {f"{cdn}/main/{arch}/APKINDEX.tar.gz": apkindex(("iptables", "1.8.13-r1"), ("zlib", "1.4-r0")) for arch in ("x86_64", "aarch64")}
+    served |= {f"{cdn}/community/{arch}/APKINDEX.tar.gz": apkindex(("nmap", "7.99-r0")) for arch in ("x86_64", "aarch64")}
     asked = []
 
     def fake_http(url, headers=None, method="GET"):
@@ -1152,3 +1152,163 @@ def test_an_unreadable_opa_pin_is_said_on_the_issue_and_fails_the_run(monkeypatc
     assert code == 1
     assert fake.verbs() == ["comment"]
     assert "the OPA version Knight pins" in fake.calls[-1][-1]
+
+
+# --- A stale apk pin fails the daily run, one plain line each, for x86_64 and aarch64 -----------------------
+# On 2026-11-30 Alpine replaced a pinned revision and every lab job failed until a person read the log; the daily check
+# read only the x86_64 index and only opened an issue row. Each test below failed before the change.
+
+CDN = "https://dl-cdn.alpinelinux.org/alpine/v3.24"
+
+
+def serve(monkeypatch, by_arch):
+    """Alpine's v3.24 main and community indexes, `by_arch` mapping each architecture to its main index's packages;
+    the URLs asked, in order."""
+    served = {}
+    for arch, packages in by_arch.items():
+        served[f"{CDN}/main/{arch}/APKINDEX.tar.gz"] = apkindex(*packages)
+        served[f"{CDN}/community/{arch}/APKINDEX.tar.gz"] = apkindex(("nmap", "7.99-r0"))
+    asked = []
+
+    def fake_http(url, headers=None, method="GET"):
+        asked.append(url)
+        return (200, {}, served[url]) if url in served else (404, {}, b"")
+
+    monkeypatch.setattr(tf, "http", fake_http)
+    return asked, served
+
+
+def test_the_check_reads_each_branch_index_for_x86_64_and_aarch64_once(tmp_path, monkeypatch):
+    asked, served = serve(monkeypatch, {"x86_64": [("iptables", "1.8.13-r0")], "aarch64": [("iptables", "1.8.13-r0")]})
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11), apk_pin("iptables", "1.8.13-r0", 30)]))
+    r = tf.finish(tf.lookups(TODAY), tmp_path)
+    assert sorted(asked) == sorted(served) and len(asked) == 4
+    (got,) = r["rows"]
+    assert (got["latest"], got["behind"], got["stale"], r["errors"]) == ("1.8.13-r0", False, [], [])
+
+
+def test_a_revision_only_the_aarch64_index_dropped_is_stale(tmp_path, monkeypatch):
+    serve(monkeypatch, {"x86_64": [("iptables", "1.8.13-r0")], "aarch64": [("iptables", "1.8.13-r1")]})
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11)]))
+    r = tf.finish(tf.lookups(TODAY), tmp_path)
+    (got,) = r["rows"]
+    assert got["behind"] is True and got["latest"] == "aarch64 1.8.13-r1 (1.8.13-r0 dropped)"
+    assert got["stale"] == [{"arch": "aarch64", "branch": "v3.24", "index": "1.8.13-r1"}]
+    assert tf.stale_apk_lines(tf.vet(r)) == [
+        "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 aarch64 index holds 1.8.13-r1, guard/Dockerfile:11"]
+
+
+def test_an_unreadable_aarch64_index_is_an_error_never_current(tmp_path, monkeypatch):
+    serve(monkeypatch, {"x86_64": [("iptables", "1.8.13-r0")]})
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11)]))
+    r = tf.finish(tf.lookups(TODAY), tmp_path)
+    assert r["rows"][0]["behind"] is False and r["rows"][0]["latest"] == ""
+    assert any(e.startswith("iptables=1.8.13-r0: upstream check failed") and "aarch64" in e for e in r["errors"])
+
+
+def stale_report(tmp_path, monkeypatch):
+    serve(monkeypatch, {"x86_64": [("iptables", "1.8.13-r1")], "aarch64": [("iptables", "1.8.13-r1")]})
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11), apk_pin("iptables", "1.8.13-r0", 30),
+                                                          apk_pin("zlib", "1.4-r0", 12)]))
+    return tf.finish(tf.lookups(TODAY), tmp_path)
+
+
+def test_the_issue_job_fails_with_one_plain_line_per_stale_pin_place_and_architecture(tmp_path, monkeypatch, capsys):
+    r = stale_report(tmp_path, monkeypatch)
+    assert r["errors"] == [] and r["rows"][0]["latest"] == "1.8.13-r1 (1.8.13-r0 dropped)"
+    code, fake = run_issue(monkeypatch, tmp_path, [], r)
+    assert code == 1 and fake.verbs() == ["create"]
+    out = capsys.readouterr().out.splitlines()
+    want = [f"stale apk pin: {p} pinned {v}, Alpine v3.24 {a} index holds {i}, guard/Dockerfile:{n}"
+            for p, v, i, n in (("iptables", "1.8.13-r0", "1.8.13-r1", 11), ("iptables", "1.8.13-r0", "1.8.13-r1", 30),
+                               ("zlib", "1.4-r0", "no such package", 12))
+            for a in ("x86_64", "aarch64")]
+    assert [line for line in out if line.startswith("stale apk pin:")] == want
+
+
+def test_a_report_with_current_apk_pins_and_no_errors_passes(tmp_path, monkeypatch, capsys):
+    serve(monkeypatch, {"x86_64": [("iptables", "1.8.13-r0")], "aarch64": [("iptables", "1.8.13-r0")]})
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11)]))
+    code, _ = run_issue(monkeypatch, tmp_path, [], tf.finish(tf.lookups(TODAY), tmp_path))
+    assert code == 0 and "stale apk pin" not in capsys.readouterr().out
+
+
+def test_a_stale_line_holds_no_markup_or_line_break_the_index_wrote(tmp_path, monkeypatch):
+    r = stale_report(tmp_path, monkeypatch)
+    r["rows"][0]["stale"][0]["index"] = "1.8<b>|x`y"
+    (line, *_) = tf.stale_apk_lines(tf.vet(r))
+    assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 b x y, guard/Dockerfile:11"
+
+
+@pytest.mark.parametrize("bad", [
+    lambda r: r["rows"][0].update(stale=[{"arch": "riscv64", "branch": "v3.24", "index": "1"}]),
+    lambda r: r["rows"][0].update(stale=[{"arch": "x86_64", "branch": "v3.24", "index": 1}]),
+    lambda r: r["rows"][0].update(stale=[{"arch": "x86_64", "index": "1"}]),
+    lambda r: r["rows"][0].update(stale="x86_64"),
+    lambda r: r["rows"][0].update(behind=False),
+    lambda r: r["rows"].append(row(stale=[{"arch": "x86_64", "branch": "v3.24", "index": "1"}])),
+    # Each clause of the check on its own.
+    lambda r: r["rows"].append(row(behind=True, stale=[{"arch": "x86_64", "branch": "v3.24", "index": "1"}])),
+    lambda r: r["rows"][0].update(stale=None),
+    lambda r: r["rows"][0].update(stale=""),
+    lambda r: r["rows"][0].update(stale=[1]),
+    lambda r: r["rows"][0].update(stale=[{"arch": "x86_64", "branch": "v3.24", "index": "1", "extra": "1"}]),
+    lambda r: r["rows"][0].update(stale=[{"arch": "x86_64", "branch": 1, "index": "1"}]),
+])
+def test_a_malformed_stale_list_is_refused_before_the_issue(tmp_path, monkeypatch, bad):
+    r = stale_report(tmp_path, monkeypatch)
+    bad(r)
+    with pytest.raises(tf.BadReport):
+        tf.vet(r)
+
+
+
+# --- Each failed before its fix or held a guard no test held ------------------------------
+
+
+@pytest.mark.parametrize("x86, arm, latest", [
+    ("1.8.13-r1", "1.8.13-r2", "x86_64 1.8.13-r1, aarch64 1.8.13-r2 (1.8.13-r0 dropped)"),
+    ("1.8.13-r1", None, "x86_64 1.8.13-r1, aarch64 not in the index (1.8.13-r0 dropped)"),
+])
+def test_two_architectures_that_disagree_are_each_named(tmp_path, monkeypatch, x86, arm, latest):
+    serve(monkeypatch, {"x86_64": [("iptables", x86)], "aarch64": [("iptables", arm)] if arm else [("zlib", "1.4-r0")]})
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11)]))
+    (got,) = tf.finish(tf.lookups(TODAY), tmp_path)["rows"]
+    assert got["latest"] == latest and [s["index"] for s in got["stale"]] == [x86, arm or ""]
+
+
+def test_each_branch_is_read_from_its_own_index(tmp_path, monkeypatch):
+    served = {}
+    for branch, rev in (("v3.24", "1.8.13-r0"), ("v3.23", "1.8.11-r1")):
+        for arch in ("x86_64", "aarch64"):
+            served[f"https://dl-cdn.alpinelinux.org/alpine/{branch}/main/{arch}/APKINDEX.tar.gz"] = apkindex(("iptables", rev))
+            served[f"https://dl-cdn.alpinelinux.org/alpine/{branch}/community/{arch}/APKINDEX.tar.gz"] = apkindex(("nmap", "7.99-r0"))
+    asked = []
+    monkeypatch.setattr(tf, "http", lambda url, headers=None, method="GET": asked.append(url) or ((200, {}, served[url]) if url in served else (404, {}, b"")))
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11),
+                                                          pins.ApkPin("nmap/Dockerfile", 4, "iptables", "1.8.11-r1", "v3.23")]))
+    r = tf.finish(tf.lookups(TODAY), tmp_path)
+    assert sorted(asked) == sorted(served) and [x["behind"] for x in r["rows"]] == [False, False] and r["errors"] == []
+
+
+def test_stale_lines_print_beside_errors_and_before_a_gh_failure(tmp_path, monkeypatch, capsys):
+    r = stale_report(tmp_path, monkeypatch)
+    r["errors"].append("x: scan failed: timeout")
+    code, _ = run_issue(monkeypatch, tmp_path, [], r)
+    assert code == 1 and sum(line.startswith("stale apk pin:") for line in capsys.readouterr().out.splitlines()) == 6
+
+    def broken(*args):
+        raise subprocess.CalledProcessError(1, ["gh", *args])
+
+    monkeypatch.setattr(tf, "gh", broken)
+    with pytest.raises(subprocess.CalledProcessError):
+        tf.main()
+    assert sum(line.startswith("stale apk pin:") for line in capsys.readouterr().out.splitlines()) == 6
+
+
+def test_a_control_character_never_reaches_a_stale_line_or_the_issue(tmp_path, monkeypatch):
+    r = stale_report(tmp_path, monkeypatch)
+    r["rows"][0]["stale"][0]["index"] = "1.8\x1b[31m\x07\x9bx\x7f"
+    (line, *_) = tf.stale_apk_lines(tf.vet(r))
+    assert line == "stale apk pin: iptables pinned 1.8.13-r0, Alpine v3.24 x86_64 index holds 1.8 31m x , guard/Dockerfile:11"
+    assert tf.cell("a\x00b\x1bc\x85d") == "a b c d"

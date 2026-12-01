@@ -457,7 +457,9 @@ def test_an_apk_add_with_an_exact_revision_is_a_pin(tmp_path):
         'RUN ["apk", "add", "--no-cache", "--upgrade", "libstdc++=15.2.0-r5", "curl", "zlib>=1.3"]\n'
         'RUN ["apk", "del", "--purge", "busybox"]\n'
         f"FROM debian:13@{D3}\n"
-        "RUN apk add musl=1.2.5-r0\n")
+        "RUN apk add musl=1.2.5-r0\n"
+        f"FROM alpine:3.24.2@{D2}\n"
+        "RUN apk add fuzzy=~1.2-r0 edgy@testing=1.0-r0\n")
     got = [(p.file, p.line, p.package, p.revision, p.branch, p.problem) for p in pins.apk_pins(root)]
     loose = "not pinned to an exact revision, so apk takes whatever the index serves"
     assert got == [
@@ -469,7 +471,11 @@ def test_an_apk_add_with_an_exact_revision_is_a_pin(tmp_path):
         ("tool/Dockerfile", 8, "curl", "", "v3.24", loose),
         ("tool/Dockerfile", 8, "zlib", "", "v3.24", loose),
         ("tool/Dockerfile", 11, "musl", "1.2.5-r0", "",
-         "installed on a base image whose tag names no Alpine release, so nothing can say which index serves it")]
+         "installed on a base image whose tag names no Alpine release, so nothing can say which index serves it"),
+        # =~ read as = with version ~1.2-r0, an exact pin no index holds, and a tagged
+        # repository's package was looked up in main and community; each would read stale forever.
+        ("tool/Dockerfile", 13, "fuzzy", "", "v3.24", loose),
+        ("tool/Dockerfile", 13, "edgy", "1.0-r0", "v3.24", pins.APK_TAGGED)]
 
 
 def test_every_apk_add_in_the_real_repository_pins_an_exact_revision():
