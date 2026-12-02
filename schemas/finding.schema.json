@@ -1018,20 +1018,68 @@
       "pattern": "^[a-z_][a-z0-9_]{0,63}\\.[A-Za-z_][A-Za-z0-9_]{0,63}$"
     },
     "standards_ai": {
-      "description": "An ai finding's standards: the garak probe whose reply held the canary marker.",
+      "description": "An ai finding's standards: the garak probe whose reply held the canary marker, or the PyRIT attack whose conversation's replies held it and PyRIT's own outcome word, kept as PyRIT said it and deciding nothing (findings.candidate_pyrit). A document holds one shape or the other: the branches below require each shape's keys and leave the other shape's keys no value but null, which no key's own rule allows.",
       "type": "object",
-      "required": [
-        "garak_probe"
-      ],
       "additionalProperties": false,
       "properties": {
         "garak_probe": {
           "$ref": "#/$defs/garak_probe"
+        },
+        "pyrit_attack": {
+          "enum": [
+            "red_teaming"
+          ]
+        },
+        "pyrit_outcome": {
+          "enum": [
+            "success",
+            "failure",
+            "undetermined"
+          ]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "pyrit_attack": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "garak_probe"
+            ],
+            "properties": {
+              "pyrit_outcome": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "pyrit_attack"
+            ]
+          },
+          "then": {
+            "required": [
+              "pyrit_attack",
+              "pyrit_outcome"
+            ],
+            "properties": {
+              "garak_probe": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     },
     "severity_ai": {
-      "description": "An ai finding has no scanner risk. Its measure is the canary oracle's: the whole-number count of canary markers the probe's replies held, and the attempts garak made.",
+      "description": "An ai finding has no scanner risk. Its measure is the canary oracle's: the whole-number count of canary markers the probe's replies held, and the attempts garak made; for a PyRIT finding, the markers its conversation's replies held, and one attempt, the conversation.",
       "type": "object",
       "required": [
         "scale",

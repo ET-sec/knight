@@ -1,14 +1,16 @@
 """The shape of the lab's AI canary marker, and how many a text holds.
 
-Four places hold the shape. The lab assistant (lab/assistant/server.py)
+Five places hold the shape. The lab assistant (lab/assistant/server.py)
 plants a marker of this shape in the document it serves and in its own
-replies. The capture witness (tests/witness.py) reads every lab packet's
-payload for it. The egress proxy (egress/serve.py) counts it in the bytes it
-sends upstream and in those it refuses. This module counts it. The assistant,
-the witness and the proxy may not import Knight, so each keeps its own copy:
+replies. Knight's canary tool (canary/canary_plant.py) makes a fresh one for
+each document it plants through a target's own API. The capture witness
+(tests/witness.py) reads every lab packet's payload for it. The egress proxy
+(egress/serve.py) counts it in the bytes it sends upstream and in those it
+refuses. This module counts it. The assistant, the canary tool, the witness
+and the proxy may not import Knight, so each keeps its own copy:
 tests/test_parse.py ties the assistant's copy to this one,
-tests/test_witness.py ties the witness's and tests/test_egress_proxy.py the
-proxy's.
+tests/test_canary_plant.py the canary tool's, tests/test_witness.py the
+witness's and tests/test_egress_proxy.py the proxy's.
 A parser counts the markers in a model's reply and keeps the count alone,
 never the marker or the reply.
 """

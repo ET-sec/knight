@@ -257,15 +257,16 @@ import json
 import re
 import unicodedata
 import urllib.parse
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, fields
+from collections.abc import Callable, Iterable, Mapping
+import dataclasses
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, decision, egress, failure, findings, joust, loot, osint, parse, parsers, passkey, paths, records, run, schema, tools
+from knight import audit, credential, decision, egress, failure, findings, joust, loot, osint, parse, parsers, passkey, paths, records, run, schema, tools
 from knight.gate import repo_root
 from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
@@ -491,7 +492,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     verified = [f for f in shown if f["status"] == "verified" and not _rejected(f["id"], entries)]
     candidates = [f for f in shown if f["status"] == "candidate"]
     six, criteria = _not_verified(chain, shown, life, renderer, probes)
-    nine, classes = _cleanup(chain, calls)
+    nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed})
     sections = (
         _summary(chain, calls, verified, candidates, osint, notes, renderer),
         _scope(chain, verified_scope, scope_sha, scope_claim),
@@ -1308,8 +1309,10 @@ def _risk_class(catalog: dict[str, Any], tool: str, prof: str | None) -> str:
     return str(named or t.get("class") or "not in the catalog")
 
 
-def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> tuple[Section, list[list[str | None]]]:
-    """Section 9, and the risk class it read from the tool catalog for each tool and profile, as `[tool, profile, class]`."""
+def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+             failures: Mapping[int, Any] | None = None) -> tuple[Section, list[list[str | None]]]:
+    """Section 9, and the risk class it read from the tool catalog for each tool and profile, as `[tool, profile, class]`;
+    `failures` is each failed record's failure word by its call entry's seq, which a plant's outcome reads."""
     catalog = tools.catalog()
     lines: list[Line] = []
     groups: dict[tuple[str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
@@ -1327,6 +1330,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
         if data.get("unstopped"):
             lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]), f"The call at audit chain entry {entry['seq']} finished, and its daemon did not confirm its containers were removed: ",
                                _v(data.get("cleanup"), "text"), "."))
+    lines += _plants(chain, failures)
     lines += _authorities(chain)
     lines += _proxied(chain)
     read = [[tool, prof, _risk_class(catalog, tool, prof)] for tool, prof in sorted(groups, key=lambda k: (k[0], k[1] or ""))]
@@ -1419,6 +1423,193 @@ def _proxied(chain: _Chain) -> list[Line]:
             *log, ", authority certificate SHA-256 ", _hash(said.get("authority_sha256")), ", leaf certificate SHA-256 ",
             _hash(said.get("leaf_sha256")), "."))
     return lines
+
+
+# How section 9 and knight engagement close name a canary-plant call's outcome, from its call entry: its status, and
+# for a failed call the parser's reason code (run.PARSER_REFUSED) or the deadline it was killed at. A call the window
+# end stopped (its cause window_closed, a halt) ended at its deadline whatever its status. A start with no outcome
+# entry, as after a halt that reached its daemon or a crash before reconcile, has an unknown outcome.
+PLANT_OUTCOMES = {"done": "finished", "halted": "ended by a halt", "abandoned": "abandoned"}
+PLANT_UNKNOWN = "unknown outcome"
+PLANT_DEADLINE = "ended at its deadline"
+PLANT_PARSER = "refused by the parser"
+PLANT_FAILED = "failed"
+# How the one reason of a tool killed at its timeout opens (container.RunError and UnstoppedError), whatever follows:
+# read only where no run record is at hand (plant_lines, once a close has shredded the store, and close itself).
+TIMEOUT_REASON = re.compile(r"tool did not finish in [0-9]+(?:\.[0-9]+)? seconds and ")
+# What section 9 says of a plant no remove finished: left on the target, or left there under the operator's signed close.
+NOT_REMOVED = "planted, not removed"
+KEPT_PLANTED = "planted, kept by the operator's signature"
+# What section 9 says of a remove that finished but did not remove its plant: one whose start names another address
+# than the plant's start or whose pairing field names another port than the plant's plant_doc, and one that started
+# before the plant's start was closed (closing_entry), so the plant could still write after it.
+REMOVE_ELSEWHERE = "finished at another address or port than the plant's"
+REMOVE_EARLY = "finished but started before the plant's call ended"
+# And of a remove whose status word is gone (the target answered 404 or 410), whatever the plant's word: a target with
+# no delete route answers 404 with the document still there, and a plant that did not finish may still have written it
+# (a target that answers after the deadline or 5xx after storing, a halt after the body was sent, a line the parser
+# refused). So gone never removes a plant, which is left to a later remove answered 2xx or the operator's signed
+# close.
+REMOVE_GONE = "found no document (404 or 410)"
+
+
+def plant_outcome(data: Any, failure_word: Any = None) -> str:
+    """The fixed words for a canary-plant call's outcome, given its call entry's data, or None when the chain holds no
+    outcome entry for it, which reads PLANT_UNKNOWN. `failure_word` is the failure word of the call's run record where it
+    was read (a failed record's `failure`, `knight_timeout` for a tool killed at its deadline); with none, a failed
+    call killed at its deadline is told by its failure class and the opening of its one reason (TIMEOUT_REASON)."""
+    if not isinstance(data, dict):
+        return PLANT_UNKNOWN
+    if data.get("cause") == credential.WINDOW_CLOSED:
+        return PLANT_DEADLINE
+    status = data.get("status")
+    if status == "failed":
+        if data.get("reason_code") == run.PARSER_REFUSED:
+            return PLANT_PARSER
+        if failure_word is not None:
+            return PLANT_DEADLINE if failure_word == "knight_timeout" else PLANT_FAILED
+        reasons = data.get("reasons")
+        if data.get("failure_class") == failure.TOOL and isinstance(reasons, list) and reasons and isinstance(reasons[0], str) \
+                and TIMEOUT_REASON.match(reasons[0]):
+            return PLANT_DEADLINE
+        return PLANT_FAILED
+    return PLANT_OUTCOMES.get(status, PLANT_UNKNOWN) if isinstance(status, str) else PLANT_UNKNOWN
+
+
+@dataclass(frozen=True)
+class Plant:
+    """One canary plant that started, read from the chain alone: its call_started entry, which carries the document id
+    the harness made (plant_doc); the call entry that gave its outcome, if any; every remove call entry that names it by
+    its pairing field (`removes`, its call id and start entry), in chain order; the first of those that removed it
+    (`remove_word` is None for it): one that finished, whose start names the plant start's address, whose pairing field
+    names the port the plant's plant_doc names, and which started after the entry that closed the plant's start, a
+    halt with no call entry for the plant included (`closed`, from closing_entry), and whose status word is not gone,
+    since a remove that found no document removes no plant (REMOVE_GONE); the engagement_closed entry whose
+    signed statement keeps it planted (`keeps_planted`), if any; and the failure word of each failed run record read
+    beside the chain, by its call entry's seq (`failures`), empty where only the chain is read."""
+
+    start: dict[str, Any]
+    call_id: str
+    endpoint: Any
+    document: Any
+    outcome: dict[str, Any] | None
+    removes: tuple[dict[str, Any], ...]
+    removed: dict[str, Any] | None
+    kept: dict[str, Any] | None
+    closed: int | None
+    failures: Mapping[int, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def word(self) -> str:
+        if self.outcome is None:
+            return PLANT_UNKNOWN
+        return plant_outcome(self.outcome.get("data"), self.failures.get(self.outcome["seq"]))
+
+    def remove_word(self, remove: dict[str, Any], starts: dict[int, dict[str, Any]]) -> str | None:
+        """None when the remove call entry `remove` removed this plant, else the fixed words for how it ended; `starts`
+        maps each call_started entry's seq to its data."""
+        data = remove["data"]
+        if data.get("status") != "done":
+            return plant_outcome(data, self.failures.get(remove["seq"]))
+        own = data.get("start_entry")
+        started = starts.get(own) if type(own) is int else None
+        if started is None or started.get("address") != self.start["data"].get("address") \
+                or data["removes"].get("port") != self.start["data"]["plant_doc"].get("port"):
+            return REMOVE_ELSEWHERE
+        if self.closed is None or own < self.closed:
+            return REMOVE_EARLY
+        if data["removes"].get("status") == "gone":
+            return REMOVE_GONE
+        return None
+
+
+def _kept_planted(entry: dict[str, Any]) -> list[str]:
+    """The plant call ids an engagement_closed entry's signed statement keeps planted; none when it names none."""
+    statement = (entry.get("data") or {}).get("statement") if isinstance(entry.get("data"), dict) else None
+    try:
+        kept = json.loads(statement) if isinstance(statement, str) else {}
+    except ValueError:
+        return []
+    named = kept.get("keeps_planted") if isinstance(kept, dict) else None
+    return [k for k in named if isinstance(k, str)] if isinstance(named, list) else []
+
+
+def _starts(entries: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Each call_started entry's data in the chain `entries`, by its seq."""
+    return {e["seq"]: e["data"] for e in entries if e.get("kind") == audit.CALL_STARTED and isinstance(e.get("data"), dict) and type(e.get("seq")) is int}
+
+
+def closing_entry(entries: list[dict[str, Any]], start: dict[str, Any]) -> int | None:
+    """The seq of the first entry of the chain `entries` that closed the call_started entry `start`, as
+    audit.open_starts closes a start: a call or osint_query entry naming it that does not say a container of the call
+    may still run (`unstopped`), a slot_release naming it, a halt that reached the daemon it recorded, or a
+    halt_incomplete that reported that daemon replaced. None while nothing has closed it."""
+    seq = start["seq"]
+    daemon = start["data"].get("daemon")
+    for e in entries:
+        at, kind = e.get("seq"), e.get("kind")
+        data: dict[str, Any] = e["data"] if isinstance(e.get("data"), dict) else {}
+        if type(at) is not int or at <= seq:
+            continue
+        names = type(data.get("start_entry")) is int and data["start_entry"] == seq
+        if (kind in ("call", "osint_query") and names and data.get("unstopped") is not True) or (kind == audit.SLOT_RELEASE and names) \
+                or (kind == "halt" and audit.reached_by(data, daemon)) or (kind == audit.HALT_INCOMPLETE and seq in audit.replaced(data)):
+            return at
+    return None
+
+
+def plants(entries: list[dict[str, Any]], failures: Mapping[int, Any] | None = None) -> list[Plant]:
+    """Every canary plant the chain `entries` started, in chain order, with its outcome, its removes and its keeping;
+    `failures` maps a failed call entry's seq to its run record's failure word, where the records were read."""
+    found: list[Plant] = []
+    closing = next((e for e in entries if e.get("kind") == audit.CLOSED and isinstance(e.get("data"), dict)), None)
+    kept = _kept_planted(closing) if closing is not None else []
+    calls = [e for e in entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
+    starts = _starts(entries)
+    for start in entries:
+        data = start.get("data")
+        if start.get("kind") != audit.CALL_STARTED or not isinstance(data, dict) or not isinstance(data.get("plant_doc"), dict) \
+                or not isinstance(data.get("call_id"), str):
+            continue
+        seq, call_id, doc = start["seq"], data["call_id"], data["plant_doc"]
+        outcome = next((e for e in calls if type(e["data"].get("start_entry")) is int and e["data"]["start_entry"] == seq), None)
+        removes = tuple(e for e in calls if isinstance(e["data"].get("removes"), dict) and e["data"]["removes"].get("call_id") == call_id
+                        and e["data"]["removes"].get("start_entry") == seq)
+        plant = Plant(start, call_id, doc.get("endpoint"), doc.get("document"), outcome, removes, None, None, closing_entry(entries, start),
+                      dict(failures or {}))
+        removed = next((e for e in removes if plant.remove_word(e, starts) is None), None)
+        found.append(replace(plant, removed=removed, kept=closing if removed is None and call_id in kept else None))
+    return found
+
+
+def _plants(chain: _Chain, failures: Mapping[int, Any] | None = None) -> list[Line]:
+    """Section 9's line for each canary plant that started, in chain order (`plants`): its start entry, its endpoint id,
+    its document id and its outcome in fixed words, then the remove that finished, or the fixed words NOT_REMOVED, or
+    KEPT_PLANTED with the engagement_closed entry that signed it, with each remove that did not finish and how it ended.
+    The claim rests on the start, the outcome, every remove and the close that kept it."""
+    lines: list[Line] = []
+    starts = _starts(chain.entries)
+    for p in plants(chain.entries, failures):
+        parts: list[Part] = [f"Canary plant started at audit chain entry {p.start['seq']}, endpoint ", _v(p.endpoint, "name"),
+                             ", document ", _v(p.document, "hash"), f": {p.word}; "]
+        if p.removed is not None:
+            parts.append(f"removed by the call at audit chain entry {p.removed['seq']}.")
+        else:
+            said = NOT_REMOVED if p.kept is None else f"{KEPT_PLANTED} at audit chain entry {p.kept['seq']}"
+            tried = [f"its remove at audit chain entry {r['seq']} {p.remove_word(r, starts)}" for r in p.removes]
+            parts.append("; ".join([said, *tried]) + ".")
+        called = [e for e in (p.outcome, *p.removes) if e is not None]
+        seqs = [p.start["seq"], *(e["seq"] for e in called), *([] if p.kept is None else [p.kept["seq"]])]
+        lines.append(_fact(chain.claim("call", seqs, [e["data"].get("record_sha256") for e in called]), *parts))
+    return lines
+
+
+def plant_lines(entries: list[dict[str, Any]]) -> list[str]:
+    """Section 9's plant lines as plain text, from the chain `entries` alone: a closed engagement's store is shredded,
+    so its report cannot be built, and this is how a plant its close kept is read."""
+    if not entries:
+        return []
+    return ["".join(part if isinstance(part, str) else part.text for part in line.parts) for line in _plants(_Chain(entries))]
 
 
 def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]], renderer: str) -> Section:

@@ -1,0 +1,6 @@
+# base2048 installs on x86_64 alone. PyRIT 1.2.1 requires it, and PyPI has base2048 0.1.3
+# wheels for Linux x86_64, macOS and Windows but no Linux arm64 wheel, and the image builds no Rust extension. Only
+# PyRIT's Base2048 converter imports it, and no profile uses a converter, so the arm64 image goes without it; the
+# Dockerfile's pip check expects exactly that one missing requirement there. At each PyRIT or base2048 version bump,
+# look again for a Linux arm64 wheel: once one exists, this file and the marker leave in that commit.
+base2048==0.1.3 ; platform_machine == "x86_64"

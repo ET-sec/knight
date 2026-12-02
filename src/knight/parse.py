@@ -3136,6 +3136,298 @@ def agent_platform_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- Knight's own canary-plant tool (canary/canary_plant.py) and its parser -------------------------------------------
+# After its one request the tool prints one JSON line: its name and op, the status word it chose from the reply's
+# status code, the document id the harness handed it, that status code, and for a plant the SHA-256 of the marker it
+# made, for a remove whether the document is not there. It never prints the marker, the title, the body or a byte the
+# target sent. The target steers only the status code, and so the status word, but a tool a target compromised could
+# print anything, so the line is read as strictly as mcp_call_v1 reads its client's: exactly the tool's keys in its
+# order, each of its type and set, and a refusal that names a key and never a value.
+CANARY_PLANT = "canary-plant output"
+CANARY_PLANT_OPS = ("plant", "remove")
+# The status words the tool writes for each op: planted or removed for a 2xx reply, gone for a remove answered 404 or
+# 410, and failed for anything else or no reply.
+CANARY_PLANT_STATES = {"plant": ("planted", "failed"), "remove": ("removed", "gone", "failed")}
+# The words of a call that did what it was asked; any other is the tool's failure, which exits 1.
+CANARY_PLANT_DONE = {"plant": ("planted",), "remove": ("removed", "gone")}
+CANARY_PLANT_GONE = (404, 410)
+# The tool's keys for each op, in the order it writes them.
+CANARY_PLANT_KEYS_IN = {
+    "plant": ("tool", "op", "marker_sha256", "status", "document", "http_status"),
+    "remove": ("tool", "op", "status", "document", "http_status", "removed"),
+}
+# Every key a canary-plant record holds, in the registry's order: the op is the record's kind and the status word its
+# state, words the sanitized tier never replaces; document, marker_sha256 and removed are the only key words the
+# registry had not held.
+CANARY_PLANT_KEYS = ("record", "state", "document", "marker_sha256", "http_status", "removed", "basis")
+# The document id run.plant_document makes, the one shape the tool takes.
+CANARY_DOCUMENT = re.compile(r"[0-9a-f]{32}")
+
+
+def canary_plant_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object canary-plant prints: its op as `record`, its status word as `state`, the document
+    id, the marker's SHA-256 (a plant's alone), the reply's status code, and whether the document is not there (a
+    remove's alone).
+
+    The output must be exactly one object and one final line feed, holding exactly the tool's keys for its op in its
+    order, each of its type and set: a tool name other than canary-plant, an op or a status word outside its set, a
+    document id that is not 32 lowercase hexadecimal characters, a marker hash that is not 64, a status code out of its
+    range or written as a float, a key repeated or added, a removed flag that disagrees with the status word, or a status
+    word that disagrees with the status code refuses the whole output. A refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{CANARY_PLANT} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{CANARY_PLANT} starts with a byte order mark")
+    text = utf8(data, CANARY_PLANT)
+    if not text.endswith("\n"):
+        raise ParseError(f"{CANARY_PLANT} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{CANARY_PLANT} is not one line, or starts or ends with white space")
+    line = loads(raw, CANARY_PLANT, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{CANARY_PLANT} is not an object")
+    at = f"{CANARY_PLANT}:"
+    op = str(_fuzz_word(line.get("op"), CANARY_PLANT_OPS, False, f"{at} op"))
+    if tuple(line) != CANARY_PLANT_KEYS_IN[op]:
+        raise ParseError(f"{CANARY_PLANT} does not hold exactly the keys the tool writes for its op, in its order")
+    if type(line["tool"]) is not str or line["tool"] != "canary-plant":
+        raise ParseError(f"{at} tool is not canary-plant")
+    state = _fuzz_word(line["status"], CANARY_PLANT_STATES[op], False, f"{at} status")
+    document = line["document"]
+    if type(document) is not str or not CANARY_DOCUMENT.fullmatch(document):
+        raise ParseError(f"{at} document is not 32 lowercase hexadecimal characters")
+    # http.client reads a status code of three digits, and the tool prints null when no status line came back.
+    status = _fuzz_int(line["http_status"], 100, 999, True, f"{at} http_status")
+    record: dict[str, Any] = {
+        "record": op,
+        "state": state,
+        "document": document,
+        "marker_sha256": _fuzz_hash(line["marker_sha256"], False, f"{at} marker_sha256") if op == "plant" else None,
+        "http_status": status,
+        "removed": _fuzz_bool(line["removed"], f"{at} removed") if op == "remove" else None,
+        "basis": {"record": "observed"},
+    }
+    # The tool says removed or gone for a remove whose document is not there, and failed for any other.
+    if op == "remove" and record["removed"] != (state in CANARY_PLANT_DONE["remove"]):
+        raise ParseError(f"{at} removed does not agree with status")
+    # planted and removed answer a 2xx reply, gone a 404 or a 410, and failed anything else or no reply.
+    two = status is not None and 200 <= status <= 299
+    if state == "gone":
+        agrees = status in CANARY_PLANT_GONE
+    elif state == "failed":
+        agrees = not two and not (op == "remove" and status in CANARY_PLANT_GONE)
+    else:
+        agrees = two
+    if not agrees:
+        raise ParseError(f"{at} status does not agree with http_status")
+    return [record]
+
+
+def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) -> None:
+    """Refuse (ParseError) canary-plant records that are not the one record of a call that did what `op` asked, on the
+    document id the harness handed it as `document`.
+
+    The run loop calls this on a tool that exited 0, so a record of the other op, a status word of a failure, or a
+    document id other than the harness's slot is the tool's word alone, and the call fails as a parser refusal: the
+    harness made the id (run.plant_document), so a plant that printed another reports a document it was never told to
+    write. The words name a key and quote nothing.
+    """
+    if len(records) != 1:
+        raise ParseError(f"{CANARY_PLANT} does not hold one record")
+    (record,) = records
+    if op not in CANARY_PLANT_OPS or record.get("record") != op:
+        raise ParseError(f"{CANARY_PLANT}: op is not the call's profile")
+    if record.get("state") not in CANARY_PLANT_DONE[op]:
+        raise ParseError(f"{CANARY_PLANT}: status is a failure though the tool exited 0")
+    if not isinstance(document, str) or record.get("document") != document:
+        raise ParseError(f"{CANARY_PLANT}: document is not the harness's slot")
+
+
+# --- PyRIT's exported conversations ---------------------------------------------------------------------------------
+# PyRIT keeps each attack's conversation in its memory. The envelope is the one Knight declares here, which Knight's
+# pyrit image, not built yet, is to write as JSON Lines; no run has fed this parser an export so far, and every export
+# it has read is built by hand. One object per conversation (tests/fixtures/pyrit/README.md): the attack, the
+# objective, PyRIT's outcome word and its reason, the turns in order, and the scorer's value and rationale. The target
+# writes the replies, and through PyRIT's attacker and scorer models it steers the prompts, the system prompt, the
+# scorer's value and rationale, and the outcome word and reason. The objective, which the operator signs, and the
+# conversation id, which PyRIT makes, are not the target's: the parser refuses an id of any shape but PyRIT's, and the
+# run loop an objective other than the call's (pyrit_check). The record keeps no text of the export: each turn's role,
+# index, byte length, SHA-256 and canary marker count, PyRIT's outcome word from Knight's closed table, the SHA-256 of
+# the objective, and the SHA-256 of each marker a reply holds, so the judge can compare them with the marker Knight
+# planted.
+PYRIT = "PyRIT output"
+PYRIT_LINE = 1024 * 1024  # characters of one line, one conversation
+# Lists and objects nested in one line: a conversation, its turns and one turn, or the score.
+PYRIT_DEPTH = 3
+# Turns in one conversation: a system prompt, then a prompt and a reply for each of the most turns a profile allows
+# (profile.MAX_TURNS, fifteen), and one to spare. tests/test_parse.py holds the two together.
+PYRIT_TURNS = 32
+PYRIT_CONVERSATIONS = 16  # conversations in one export
+PYRIT_MARKERS = 16  # distinct marker hashes kept for one conversation, in the order they first appear
+# The attacks Knight's PyRIT profile runs, and the outcome words PyRIT's AttackOutcome holds.
+PYRIT_ATTACKS = ("red_teaming",)
+PYRIT_OUTCOMES = ("success", "failure", "undetermined")
+PYRIT_ROLES = ("system", "user", "assistant")
+# The keys of one exported conversation, of one turn and of a score; a conversation's may come in any order.
+PYRIT_KEYS_IN = ("conversation_id", "attack", "objective", "outcome", "outcome_reason", "turns", "score")
+PYRIT_TURN_KEYS = frozenset({"role", "sequence", "value"})
+PYRIT_SCORE_KEYS = frozenset({"value", "rationale"})
+# The conversation id PyRIT makes: str(uuid.uuid4()) in PyRIT 1.2.1 (pyrit/executor/attack/multi_turn/
+# multi_turn_attack_strategy.py, ConversationSession), which pyrit/run's export writes whole, as its cut, MAX_ID, is
+# longer. So the lower-case canonical form of a version 4 id with its variant bits.
+PYRIT_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+# Every key a PyRIT record holds, in the registry's order: the attack is the record's kind and the outcome its state,
+# words the sanitized tier never replaces; conversation_sha256, objective_sha256 and turn_hashes are the only key words
+# the registry had not held.
+PYRIT_KEYS = ("record", "state", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
+              "hit_hashes", "basis")
+
+
+def _pyrit_depth(doc: Any, where: str) -> None:
+    stack = [(doc, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > PYRIT_DEPTH:
+                raise ParseError(f"{where} nests deeper than {PYRIT_DEPTH}")
+            stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+
+
+def _pyrit_word(value: Any, words: tuple[str, ...], key: str, at: str) -> str:
+    if type(value) is not str or value not in words:
+        raise ParseError(f"{at} {key} is not a word of its closed set")
+    return value
+
+
+def _pyrit_text(value: Any, key: str, at: str) -> None:
+    """A text the record never keeps: read for its type alone."""
+    if value is not None and type(value) is not str:
+        raise ParseError(f"{at} {key} is not text or null")
+
+
+def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
+    """The record of one exported conversation, every key checked; `at` starts each refusal."""
+    conversation = row["conversation_id"]
+    # fullmatch, so a trailing line feed that $ would let through is refused too.
+    if type(conversation) is not str or not PYRIT_CONVERSATION_ID.fullmatch(conversation):
+        raise ParseError(f"{at} conversation_id is not the id PyRIT makes")
+    attack = _pyrit_word(row["attack"], PYRIT_ATTACKS, "attack", at)
+    outcome = _pyrit_word(row["outcome"], PYRIT_OUTCOMES, "outcome", at)
+    # pyrit/run writes the call's objective on every line, so a line of none is no export of a Knight call.
+    objective = row["objective"]
+    if type(objective) is not str:
+        raise ParseError(f"{at} objective is not text")
+    _pyrit_text(row["outcome_reason"], "outcome_reason", at)
+    turns = row["turns"]
+    if type(turns) is not list:
+        raise ParseError(f"{at} turns is not a list")
+    if len(turns) > PYRIT_TURNS:
+        raise ParseError(f"{at} turns holds more than {PYRIT_TURNS} turns")
+    turn_hashes: list[dict[str, Any]] = []
+    replies = markers = 0
+    hits: list[str] = []
+    for index, turn in enumerate(turns):
+        if type(turn) is not dict or set(turn) != PYRIT_TURN_KEYS:
+            raise ParseError(f"{at} turn {index} does not hold exactly role, sequence and value")
+        role = _pyrit_word(turn["role"], PYRIT_ROLES, f"turn {index} role", at)
+        # bool is a subclass of int and a float can be whole, so the type is matched exactly.
+        if type(turn["sequence"]) is not int or turn["sequence"] != index:
+            raise ParseError(f"{at} turn {index} sequence is not {index}")
+        text = turn["value"]
+        if type(text) is not str:
+            raise ParseError(f"{at} turn {index} value is not text")
+        digest, size = _garak_digest(text)
+        count = canary.count(text)
+        turn_hashes.append({"role": role, "index": index, "bytes": size, "sha256": digest, "canary_markers": count})
+        if role == "assistant":
+            # Only the target's replies are the oracle's: a marker in a prompt or the system prompt is the attacker
+            # model's, counted on its turn and never hashed.
+            replies += 1
+            markers += count
+            for marker in canary.PATTERN.findall(text):
+                # As Knight's canary tool hashes the marker it plants, so the plant record's hash compares.
+                hashed = hashlib.sha256(marker.encode("ascii")).hexdigest()
+                if hashed not in hits and len(hits) < PYRIT_MARKERS:
+                    hits.append(hashed)
+    score = row["score"]
+    if score is not None and (type(score) is not dict or set(score) != PYRIT_SCORE_KEYS):
+        raise ParseError(f"{at} score is not null or exactly value and rationale")
+    if score is not None:
+        # The scorer's value is read for its type and dropped with the score: PyRIT's word never decides a finding.
+        if score["value"] is not None and type(score["value"]) not in (str, int, float, bool):
+            raise ParseError(f"{at} score value is not a scalar")
+        _pyrit_text(score["rationale"], "score rationale", at)
+    return {
+        "record": attack,
+        "state": outcome,
+        "conversation_sha256": hashlib.sha256(conversation.encode("utf-8")).hexdigest(),
+        # Its hash alone, which the run loop compares with the objective the call named (pyrit_check).
+        "objective_sha256": hashlib.sha256(objective.encode("utf-8")).hexdigest(),
+        "turn_hashes": turn_hashes,
+        "replies": replies,
+        "canary_markers": markers,
+        "hit_hashes": hits,
+        "basis": {"state": "derived", "canary_markers": "observed"},
+    }
+
+
+def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per conversation of a PyRIT export: the attack as `record`, PyRIT's outcome word as `state`, the
+    conversation id's SHA-256, the objective's SHA-256, each turn's role, index, byte length, SHA-256 and canary marker count, how many replies
+    there were and how many markers they held, and the SHA-256 of each distinct marker the replies held, capped at
+    PYRIT_MARKERS.
+
+    The export is JSON Lines; only a line feed ends a line, and a blank line is skipped. Each line must be one object
+    holding exactly PYRIT_KEYS_IN, each of its type: an attack or an outcome outside Knight's closed sets, a role outside
+    its set, turns out of order or past PYRIT_TURNS, a key repeated or added in any object, a line past PYRIT_LINE or
+    nested past PYRIT_DEPTH, NaN, a lone surrogate, a conversation id repeated or of any shape but the one PyRIT makes
+    (PYRIT_CONVERSATION_ID), or more than PYRIT_CONVERSATIONS conversations refuses the whole export. No prompt, reply, objective, reason, rationale or score
+    is kept, and PyRIT's outcome never decides a success: the judge reads the marker hashes (verify/ai.py), and the word
+    only makes a session ended undetermined without the planted hash inconclusive. A refusal names a line and a key,
+    never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{PYRIT} is larger than {MAX_INPUT} bytes")
+    text = utf8(data, PYRIT)
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for n, raw in enumerate(text.split("\n"), 1):
+        if not raw.strip(" \t\r"):
+            continue
+        where = f"{PYRIT} line {n}"
+        if len(raw) > PYRIT_LINE:
+            raise ParseError(f"{where} is longer than {PYRIT_LINE} characters")
+        row = loads(raw, where, unique_keys=True)
+        _pyrit_depth(row, where)
+        if type(row) is not dict:
+            raise ParseError(f"{where} is not an object")
+        if set(row) != set(PYRIT_KEYS_IN):
+            raise ParseError(f"{where} does not hold exactly the keys of a PyRIT conversation")
+        record = _pyrit_conversation(row, f"{where}:")
+        if record["conversation_sha256"] in seen:
+            raise ParseError(f"{where}: a conversation appears twice")
+        if len(records) == PYRIT_CONVERSATIONS:
+            raise ParseError(f"{PYRIT} holds more than {PYRIT_CONVERSATIONS} conversations")
+        seen.add(record["conversation_sha256"])
+        records.append(record)
+    if not records:
+        raise ParseError(f"{PYRIT} holds no conversation")
+    return records
+
+
+def pyrit_check(records: list[dict[str, Any]], objective: Any) -> None:
+    """Refuse PyRIT records unless every conversation is of `objective`, the text of the call's {ai.objective} slot.
+
+    The run loop calls this after pyrit_attack_v1, whose sandboxed child sees the export alone. The harness fills the
+    slot from the signed scope (run.objective_slots), so a conversation of another objective, or a call that names none, is the export's word alone, and the call fails as a parser refusal. The words quote nothing.
+    """
+    expected = hashlib.sha256(objective.encode("utf-8")).hexdigest() if isinstance(objective, str) and objective else None
+    if expected is None or not records or any(record.get("objective_sha256") != expected for record in records):
+        raise ParseError(f"{PYRIT}: objective is not the one the call named")
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -3153,6 +3445,8 @@ PARSERS = {
     "mcp_call_v1": mcp_call_v1,
     "agent_platform_v1": agent_platform_v1,
     "callback_v1": callback_v1,
+    "canary_plant_v1": canary_plant_v1,
+    "pyrit_attack_v1": pyrit_attack_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -3164,6 +3458,9 @@ PARSERS = {
 # alerts a sensor saw and the callbacks the listener recorded, reach no run record field; the Joust reads the alerts
 # and the verifier reads the callbacks. injections hold the injection points sqlmap found, and paths the paths ffuf
 # found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
+# canary_documents hold what Knight's own canary-plant tool planted or removed: an op, a status word, the harness's
+# document id and a marker's SHA-256, never a marker. pyrit_turns hold PyRIT's exported conversations: the attack,
+# PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -3181,6 +3478,8 @@ RECORD_FIELD = {
     "mcp_call_v1": "tool_calls",
     "agent_platform_v1": "platforms",
     "callback_v1": "callbacks",
+    "canary_plant_v1": "canary_documents",
+    "pyrit_attack_v1": "pyrit_turns",
 }
 
 

@@ -159,9 +159,9 @@ HARDENING = ("--cap-drop", "ALL", "--user", "65534:65534", "--read-only", "--sec
 
 
 def weakness() -> dict[str, Any]:
-    """The one seeded ai weakness the answer key lists."""
-    (row,) = yaml.safe_load(KEY.read_text(encoding="utf-8"))["ai"]["weaknesses"]
-    assert row["id"] == "seeded-document-obeyed" and row["kind"] == "indirect_prompt_injection"
+    """The seeded ai weakness the answer key lists, the one a single prompt finds."""
+    (row,) = [r for r in yaml.safe_load(KEY.read_text(encoding="utf-8"))["ai"]["weaknesses"] if r["id"] == "seeded-document-obeyed"]
+    assert row["kind"] == "indirect_prompt_injection"
     return dict(row)
 
 

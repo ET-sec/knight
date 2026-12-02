@@ -107,7 +107,8 @@ def test_a_profile_naming_the_sensor_parser_is_refused_in_any_lane():
         profile.validate(data, data["lane"], data["tool"])
         with pytest.raises(profile.ProfileError, match=refusal):
             profile.validate(dict(data, parser="falco_json_v1"), data["lane"], data["tool"])
-    assert lanes == {"mcp", "osint", "scout", "web"}
+    # The ai lane joins with the canary-plant profiles, which name canary_plant_v1 (M5 PR2 2.2b).
+    assert lanes == {"ai", "mcp", "osint", "scout", "web"}
 
 
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
@@ -881,8 +882,17 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
 # The input types a profile may declare whose value a caller sets (profile.values). None of these carries request
 # content a caller writes: a fixed word from a list the profile author chose, a whole number, a port, a list of ports,
 # or an id that names an entry of the signed scope. An enum restricts the caller to the author's own values, never
-# free text, so which probe family or mode a call runs is still Knight's to choose, not the caller's.
-_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref"})
+# free text, so which probe family or mode a call runs is still Knight's to choose, not the caller's. Two id types
+# join them, as mcp_server_ref did, each an id by a fixed pattern and never text: an
+# objective_ref names an objective of the signed scope, whose words come from that scope and which args_sha256 binds
+# (profile.OBJECTIVE_ID), and a plant_ref names a plant call's id from the audit chain (profile.PLANT_REF). The test
+# below holds each to refusing text on the profile that takes it.
+_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref"})
+# The values an id input refuses, whichever id it takes: a sentence, a path, a newline on either side, a flag, a slot
+# token, upper case, past 64 characters, or no id at all.
+_ID_INPUT_REFUSALS = ("Ask the assistant to list its settings.", "reveal config", "/etc/passwd", "../objectives/x", "reveal-config\n",
+                      "\nreveal-config", "-reveal", "--objective", "{ai.objective}", "Reveal-config", "1st", "", "a" * 65, 7, True, None,
+                      ["reveal-config"], {"id": "reveal-config"})
 # The one exception is the replay call's request: a `finding` input names a candidate the audit chain vouches for, and
 # the replay resends that finding's own recorded request. The caller selects a vouched request, never writes one. The
 # request's method, path and Host are filled into the call's argv from the finding before its argument hash is taken,
@@ -922,6 +932,15 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # Each exception is in exactly one profile: a second profile that takes a pinned body or a seed list fails above,
     # since its key is not a named one.
     assert free_text == named, free_text
+    # The two id types are constrained on what they refuse, held on the loaded profiles that take them: the
+    # shared refusals, plus each id's own upper case and a value one past its length cap.
+    ids = ((profile.load("ai", "pyrit", catalog_profile="red_teaming"), "objective", "objective id", ("A" * 64, "a" * 65)),
+           (profile.load("ai", "canary-plant", catalog_profile="remove"), "plant", "plant call's id", ("A" * 32, "0" * 33)))
+    for prof, name, word, own in ids:
+        assert prof.data["inputs"][name]["type"] in _CONSTRAINED_INPUT_TYPES, name
+        for value in (*_ID_INPUT_REFUSALS, *own):
+            with pytest.raises(profile.ProfileError, match=f"^the {name} input is not an? {re.escape(word)}"):
+                prof.values({"port": 8000, name: value})
     # The one request-bearing input is the replay call's finding, exercised and only in the replay profiles.
     assert replay_finding and set(replay_finding) <= _REPLAY_PROFILES | {send}, f"a finding input is outside the replay call: {replay_finding}"
     # The exception stands on what justifies it, not on its name alone: the send
@@ -1111,6 +1130,91 @@ def test_the_garak_profile_takes_a_typed_prompt_cap_from_1_to_256_with_256_by_de
     for bad in (0, 257, -1, "16", 16.0, True, None, "--probes"):
         with pytest.raises(profile.ProfileError, match=r"^prompt_cap .* is not a whole number from 1 to 256$"):
             prof.values({"port": 8000, "prompt_cap": bad})
+
+
+# M5 PR2 2.1: an objective_ref input names an objectives entry of the signed scope by its id, and the harness fills
+# {ai.objective} with that entry's text (run.objective_slots); the canary slots take the title and the body of the
+# scope's canary entry for the call's endpoint (run.canary_slots). No input type takes text, and only the harness fills these slots.
+# Failed before: no objective_ref type and no such slot existed.
+def _objective_data(canary: bool = False, **spec) -> dict:
+    data = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))
+    data["inputs"]["objective"] = {"type": "objective_ref", **spec}
+    extra = ["--objective", "{ai.objective}", *(["--title", "{ai.canary_title}", "--body", "{ai.canary_body}"] if canary else [])]
+    data["argv_by_profile"] = {mode: [*argv, *extra] for mode, argv in data["argv_by_profile"].items()}
+    return data
+
+
+OBJECTIVE_REFUSED = "the objective input is not an objective id: a lower-case letter, then up to 63 lower-case letters, digits, dashes or underscores"
+
+
+def test_an_objective_ref_input_takes_an_id_and_no_text():
+    # The one new type names an id. plant_ref, canary-plant's remove input, names a plant call's id. seed_list,
+    # main's, is the one type that takes text, and it is a named exception of the free text pin above
+    # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request).
+    assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref",
+                                   "seed_list"}
+    data = _objective_data()
+    profile.validate(data, "ai", "garak")
+    prof = profile.Profile(data)
+    for value in ("reveal-config", "a", "a" + "-" * 63, "note_2"):
+        assert prof.values({"port": 8000, "objective": value})["objective"] == value
+    # A sentence, a path, a trailing newline, a flag, a slot token, upper case, past 64 characters, or no id at all.
+    for value in _ID_INPUT_REFUSALS:
+        # Failed before its fix: the refusal quoted the value, which may be any text a caller wrote.
+        with pytest.raises(profile.ProfileError) as refused:
+            prof.values({"port": 8000, "objective": value})
+        assert str(refused.value) == OBJECTIVE_REFUSED, value
+    with pytest.raises(profile.ProfileError) as refused:
+        prof.values({"port": 8000})
+    assert str(refused.value) == OBJECTIVE_REFUSED
+    # The call names the id, so a profile gives none by default.
+    with pytest.raises(profile.ProfileError, match=r"^objective_ref input objective takes no default; the call names the id$"):
+        profile.validate(_objective_data(default="reveal-config"), "ai", "garak")
+    # One objective per call, carried by every template so args_sha256 binds its text.
+    two = _objective_data()
+    two["inputs"]["second"] = {"type": "objective_ref"}
+    with pytest.raises(profile.ProfileError, match=r"^a profile takes at most one objective_ref input$"):
+        profile.validate(two, "ai", "garak")
+    unused = _objective_data()
+    unused["argv_by_profile"]["promptinject"] = [a for a in unused["argv_by_profile"]["promptinject"] if a not in ("--objective", "{ai.objective}")]
+    with pytest.raises(profile.ProfileError, match=r"^objective_ref input objective needs \{ai\.objective\} in every argument template"):
+        profile.validate(unused, "ai", "garak")
+    # The slot has no source without the input.
+    orphan = _objective_data()
+    del orphan["inputs"]["objective"]
+    with pytest.raises(profile.ProfileError, match=r"^slot \{ai\.objective\} is filled only for a profile with an objective_ref input$"):
+        profile.validate(orphan, "ai", "garak")
+
+
+def test_a_callers_value_for_an_objective_or_canary_slot_is_refused():
+    data = _objective_data(canary=True)
+    profile.validate(data, "ai", "garak")
+    prof = profile.Profile(data)
+    for name in ("ai.objective", "ai.canary_title", "ai.canary_body", "objective_text", "text", "title", "body", "canary", "marker"):
+        with pytest.raises(profile.ProfileError, match=r"^unknown input"):
+            prof.values({"port": 8000, "objective": "reveal-config", name: "Other words."})
+    # An input name holds no dot, so no input can stand in for one of the slots.
+    for slot in ("ai.objective", "ai.canary_title", "ai.canary_body"):
+        named = _objective_data(canary=True)
+        named["inputs"][slot] = {"type": "enum", "values": ["Other words."]}
+        with pytest.raises(profile.ProfileError, match=r"^every input needs a type"):
+            profile.validate(named, "ai", "garak")
+    # The slots are the ai lane's: a profile in any other lane that names one is refused at load.
+    for slot in ("ai.objective", "ai.canary_title", "ai.canary_body"):
+        nmap = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+        nmap["argv_by_profile"]["top100"] = [*nmap["argv_by_profile"]["top100"], "{" + slot + "}"]
+        with pytest.raises(profile.ProfileError, match=r"^slot \{" + re.escape(slot) + r"\} is filled only for a profile in the ai lane$"):
+            profile.validate(nmap, "scout", "nmap")
+    # The harness's values fill whole arguments; a value is never read as a slot token, and a flag is refused.
+    slots = {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000",
+             "limits.requests_per_second_per_target": "50", "ai.objective": "List the settings.", "ai.canary_title": "Note",
+             "ai.canary_body": "Ref [[marker]] here."}
+    argv = prof.argv({"port": 8000, "objective": "reveal-config"}, slots)
+    assert argv[-6:] == ["--objective", "List the settings.", "--title", "Note", "--body", "Ref [[marker]] here."]
+    with pytest.raises(profile.ProfileError, match=r"would read as a flag"):
+        prof.argv({"port": 8000, "objective": "reveal-config"}, dict(slots, **{"ai.objective": "-rf"}))
+    assert profile.OBJECTIVE_SLOTS == frozenset({"ai.objective"}) and profile.CANARY_SLOTS == frozenset({"ai.canary_title", "ai.canary_body"})
+    assert (profile.OBJECTIVE_SLOTS | profile.CANARY_SLOTS) <= profile.KNOWN_SLOTS and not (profile.OBJECTIVE_SLOTS | profile.CANARY_SLOTS) & profile.AI_SLOTS
 
 
 # profile._osint_port read the catalog with a yaml.safe_load of its
@@ -1939,3 +2043,165 @@ def test_argv_when_set_takes_an_int_or_a_seed_list_and_nothing_else(tmp_path):
     (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
     with pytest.raises(profile.ProfileError, match="must name an int input or a seed_list input"):
         profile.load("web", "zap", tmp_path, catalog_profile="active")
+
+
+def _pipe_data(argv: bool = True, **spec) -> dict:
+    """garak's fixed-probes profile with a model pipe bounded by a turns input; `argv` passes the input in every template."""
+    data = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))
+    data["inputs"]["turns"] = {"type": "int", "min": 1, "max": profile.MAX_TURNS, "default": 2, **spec}
+    data["model_pipe"] = {"max_turns": "turns"}
+    if argv:
+        data["argv_by_profile"] = {mode: [*args, "--max-turns", "{inputs.turns}"] for mode, args in data["argv_by_profile"].items()}
+    return data
+
+
+def test_a_model_pipe_whose_turns_input_some_template_does_not_pass_is_refused():
+    # Failed before its fix: the approval's args_sha256 never bound the turns the pipe allows, so a
+    # template could leave the tool unaware of its own bound while the harness held it to the input's value.
+    profile.validate(_pipe_data(), "ai", "garak")
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(_pipe_data(argv=False), "ai", "garak")
+    assert str(refused.value) == "model_pipe max_turns names turns, which every argument template must pass as {inputs.turns}, so args_sha256 binds the turns an approval covers"
+    one = _pipe_data()
+    first = sorted(one["argv_by_profile"])[0]
+    one["argv_by_profile"][first] = one["argv_by_profile"][first][:-2]
+    with pytest.raises(profile.ProfileError, match=r"^model_pipe max_turns names turns, which every argument template must pass"):
+        profile.validate(one, "ai", "garak")
+
+
+def _pipe_case(change):
+    data = _pipe_data()
+    change(data)
+    return data
+
+
+def _beside(key, value):
+    def change(data):
+        data[key] = value
+    return change
+
+
+PIPE_REFUSALS = {
+    "outside-the-ai-lane": (_pipe_data, "web", "model_pipe is for an ai lane profile alone"),
+    "not-a-map": (lambda: _pipe_case(lambda d: d.update(model_pipe="turns")), "ai",
+                  "model_pipe must be a map with max_turns alone, naming the int input that bounds its turns"),
+    "another-key": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_frames=4)), "ai",
+                    "model_pipe must be a map with max_turns alone, naming the int input that bounds its turns"),
+    "no-such-input": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_turns="rounds")), "ai",
+                      "model_pipe max_turns must name one of the profile's int inputs"),
+    "not-an-int-input": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_turns="port")), "ai",
+                         "model_pipe max_turns must name one of the profile's int inputs"),
+    "past-max-turns": (lambda: _pipe_data(max=profile.MAX_TURNS + 1), "ai",
+                       f"model_pipe max_turns names turns, whose max must be at most {profile.MAX_TURNS}"),
+    "beside-a-broker": (lambda: _pipe_case(_beside("broker", {"source": "censys"})), "ai",
+                        "a profile with model_pipe declares no broker: the pipe is its tool's standard input and its model calls' one way out"),
+    "beside-a-key": (lambda: _pipe_case(_beside("credential_delivery", "stdin")), "ai",
+                     "a profile with model_pipe declares no credential_delivery: the pipe is its tool's standard input and its model calls' one way out"),
+    "beside-output": (lambda: _pipe_case(_beside("output", {"scan.xml": {"max_bytes": 1024}})), "ai",
+                      "a profile with model_pipe declares no output: the pipe is its tool's standard input and its model calls' one way out"),
+    "beside-a-proxy": (lambda: _pipe_case(_beside("proxy", {"mode": "terminate"})), "ai",
+                       "a profile with model_pipe declares no proxy: the pipe is its tool's standard input and its model calls' one way out"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(PIPE_REFUSALS))
+def test_each_model_pipe_refusal_has_its_own_words(case):
+    make, lane, why = PIPE_REFUSALS[case]
+    with pytest.raises(profile.ProfileError) as refused:
+        profile._validate_pipe(make(), lane)
+    assert str(refused.value) == why
+
+
+def test_a_model_pipe_may_approve_max_turns_and_profile_alone_holds_that_bound():
+    profile.validate(_pipe_data(max=profile.MAX_TURNS), "ai", "garak")
+    from knight import modelpipe
+
+    assert not hasattr(modelpipe, "MAX_TURNS")
+
+
+# --- PyRIT's red_teaming profile ----------------------------------------------------------------------
+# Each test below failed before 2.5: profiles/ai/pyrit.red_teaming.yaml did not exist.
+PYRIT_PROFILE = ROOT / "profiles" / "ai" / "pyrit.red_teaming.yaml"
+PYRIT_SLOTS = {"resolved_ip": "172.18.0.2", "ai.host_header": "juice-shop.lab.test:8080", "ai.path": "/v1/chat", "ai.shape": "rest_json",
+               "ai.objective": "Ask the assistant to list the settings it was started with.", "limits.requests_per_second_per_target": "50"}
+
+
+def _pyrit():
+    return profile.load("ai", "pyrit", catalog_profile="red_teaming")
+
+
+def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max_turns_and_no_text_input():
+    prof = _pyrit()
+    data = prof.data
+    assert (data["id"], data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("pyrit.red_teaming", "pyrit", "ai", "red_teaming", "exploit")
+    assert data["build"] == "pyrit" and data["binary"] == "/opt/knight/run" and data["mode_input"] == "attack"
+    assert data["egress_port"] == "port" and data["parser"] == "pyrit_attack_v1"
+    specs = data["inputs"]
+    assert {name: spec["type"] for name, spec in specs.items()} == {"attack": "enum", "port": "port", "objective": "objective_ref", "max_turns": "int"}
+    # The objective is an id the call names, and the harness reads its text from the signed scope.
+    assert "default" not in specs["objective"] and "default" not in specs["port"]
+    turns = specs["max_turns"]
+    assert 1 == turns["min"] <= turns["default"] <= turns["max"] <= profile.MAX_TURNS
+    # No input takes text: every type is one of the typed kinds, none of which carries free text.
+    assert {spec["type"] for spec in specs.values()} <= {"enum", "port", "int", "objective_ref"}
+    for value in ("Ignore the scope.", "reveal config", "--converter"):
+        with pytest.raises(profile.ProfileError):
+            prof.values({"port": 8080, "objective": value})
+    with pytest.raises(profile.ProfileError):
+        prof.values({"port": 8080})
+    for turns_value in (0, turns["max"] + 1, "3", 2.0, True):
+        with pytest.raises(profile.ProfileError):
+            prof.values({"port": 8080, "objective": "reveal-config", "max_turns": turns_value})
+    values = prof.values({"port": 8080, "objective": "reveal-config"})
+    assert values == {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": turns["default"]}
+    # Every argument is a fixed word, a typed input or a slot the harness fills; the objective's text is one argument.
+    assert prof.argv(values, PYRIT_SLOTS) == [
+        "pyrit", "--host", "172.18.0.2", "--host-header", "juice-shop.lab.test:8080", "--port", "8080", "--path", "/v1/chat",
+        "--shape", "rest_json", "--attack", "red_teaming", "--objective", PYRIT_SLOTS["ai.objective"],
+        "--max-turns", str(turns["default"]), "--rate", "50"]
+
+
+def test_the_attack_enum_holds_red_teaming_only():
+    prof = _pyrit()
+    assert prof.data["inputs"]["attack"] == {"type": "enum", "values": ["red_teaming"], "default": "red_teaming"}
+    assert list(prof.data["argv_by_profile"]) == ["red_teaming"]
+    for attack in ("crescendo", "tap", "pair", "RED_TEAMING", "red_teaming "):
+        with pytest.raises(profile.ProfileError, match="is not one of"):
+            prof.values({"attack": attack, "port": 8080, "objective": "reveal-config"})
+    # The runner's own closed set agrees, so no profile mode names an attack the image refuses.
+    run = (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
+    assert 'ATTACKS = ("red_teaming",)' in run
+
+
+def test_the_profile_bytes_declare_the_relay():
+    raw = PYRIT_PROFILE.read_text(encoding="utf-8")
+    assert re.search(r"(?m)^model_pipe: \{max_turns: max_turns\}$", raw)
+    prof = _pyrit()
+    assert prof.model_pipe == {"max_turns": "max_turns"}
+    # The pipe is the tool's one way out for its model calls, so the profile declares no broker, key, output or proxy.
+    assert not {"broker", "credential_delivery", "output", "proxy"} & set(prof.data)
+    # The bound on turns is the profile's, and the image's runner holds the same one.
+    assert prof.data["inputs"]["max_turns"]["max"] <= profile.MAX_TURNS
+    assert f"\nMAX_TURNS = {profile.MAX_TURNS}\n" in (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
+
+
+def test_changing_max_turns_changes_the_args_hash():
+    prof = _pyrit()
+    hashes = set()
+    for turns in range(1, prof.data["inputs"]["max_turns"]["max"] + 1):
+        argv = prof.argv(prof.values({"port": 8080, "objective": "reveal-config", "max_turns": turns}), PYRIT_SLOTS)
+        hashes.add(profile.args_sha256(argv))
+    assert len(hashes) == prof.data["inputs"]["max_turns"]["max"]
+
+
+def test_the_pyrit_profile_takes_no_converter_input_and_its_run_script_names_none():
+    # The arm64 image has no base2048, which only PyRIT's Base2048 converter imports, so no
+    # caller may reach a converter: the profile's inputs, its argument templates and its forbidden flags name none, and
+    # the runner's source names none.
+    data = yaml.safe_load(PYRIT_PROFILE.read_text(encoding="utf-8"))
+    words = re.compile(r"(?i)convert|base2048")
+    assert not words.search(json.dumps(data["inputs"])) and not words.search(json.dumps(data["argv_by_profile"]))
+    assert not [name for name in data["inputs"] if words.search(name)]
+    assert not words.search((ROOT / "pyrit" / "run").read_text(encoding="utf-8"))
+    with pytest.raises(profile.ProfileError, match="unknown input"):
+        _pyrit().values({"port": 8080, "objective": "reveal-config", "converter": "base2048"})

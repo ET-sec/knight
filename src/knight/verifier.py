@@ -80,19 +80,37 @@ start) and its `failure` word (run.FAILURES), so infrastructure
 never drops a finding and replies from fewer than three finished calls are
 never judged. findings.collect judges every verdict again when it reads the
 chain, so a verdict entry written here proves nothing on its own.
+
+The ai lane has a branch of its own (`verify_ai`, knight verify --ai), as
+findings.collect lists no ai finding for the steps above to take. It refuses
+while the engagement is halted or claimed work runs. Before any call it puts
+each of its calls to the gate, with the approval the caller hands in for it,
+and refuses unless the gate would let every one through. It then makes, in
+order and each through dispatch.execute_many under that approval:
+one canary plant at a signed ai_endpoints entry, one PyRIT discovery attack,
+whose vouched record gives the candidate (findings.candidate_pyrit), the
+ten fresh sessions verify/ai.SESSIONS names, and one remove of the plant. The
+remove is made whenever the plant's call started, after a session that was
+refused, failed or not made and after a plant that did not finish, and is
+never made twice. An approval that expires while the sessions run, or a pause
+their refusals cause, can still leave the remove refused; it is not tried
+again, and section 9 of the report shows the plant planted, not removed. One
+AI_VERDICT entry for the finding states k of n as verify/ai.judge_pyrit gives
+them; a session that did not run or was not approved makes it inconclusive.
 """
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, authorize, daemons, decision, dispatch, failure, findings, lab, records, run, tools
-from knight.verify import web
+from knight import approval, audit, authorize, daemons, decision, dispatch, failure, findings, gate, keystore, lab, profile, records, run, tools
+from knight.verify import ai, web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
 Key = tuple[str, int, str, str, str]
@@ -941,3 +959,505 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     if wrong:
         return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
     return None
+
+
+# --- The ai lane's verification -------------------------------------------
+# The chain entry kind of a verdict on an ai lane finding from PyRIT's sessions: one per finding, stating k of n.
+# findings.collect lists no ai finding yet, so this kind is not among findings.VERDICTS and moves no finding.
+AI_VERDICT = "finding_sessions_judged"
+# The calls the ai branch makes, by lane, tool and profile.
+AI_PLANT = ("ai", "canary-plant", "plant")
+AI_ATTACK = ("ai", "pyrit", "red_teaming")
+AI_REMOVE = ("ai", "canary-plant", "remove")
+# The tag plant_call_id hashes ahead of the engagement and the run id.
+PLANT_ID_TAG = "knight verify ai plant"
+# Why the ai branch writes no verdict when the discovery attack gave no candidate, and when its plant did not finish.
+NO_CANDIDATE = "the discovery attack's replies held no canary marker, so there is no finding for the sessions to verify"
+NO_CONVERSATION = "the discovery attack's run record holds no one conversation of red_teaming, so there is no finding for the sessions to verify"
+NO_PLANT_DONE = "the canary plant did not finish, so no attack was run and no verdict is written"
+NO_RECORD = "the discovery attack's run record is not one Knight can read through the audit chain, so there is no finding to verify"
+CHAIN_UNREAD = "the audit chain could not be read at the canary plant's remove, so no verdict is written; check it with knight audit verify"
+
+
+def plant_call_id(engagement: str, run_id: str) -> str:
+    """The call id of the ai branch's plant in run `run_id`: fixed by the engagement and the run id, so the remove that
+    names it can be signed before the plant runs, and a run id gives one plant only (verify_ai refuses a used one)."""
+    data = json.dumps([PLANT_ID_TAG, engagement, run_id], separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def _endpoint(verified_scope: dict[str, Any], endpoint: str) -> dict[str, Any]:
+    """The signed scope's ai_endpoints entry named `endpoint`; VerifierError when the scope names none."""
+    found = [e for e in verified_scope.get("ai_endpoints") or [] if isinstance(e, dict) and e.get("id") == endpoint]
+    if len(found) != 1:
+        raise VerifierError(f"the signed scope has no ai_endpoints entry {endpoint!r}")
+    return found[0]
+
+
+def ai_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], endpoint: str, objective: str,
+             max_turns: int | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """The ai branch's calls in the order it makes them, each with its step's name: the plant, the discovery attack,
+    SESSIONS fresh sessions of the same attack, and the remove naming the plant's call id. The harness sets the
+    endpoint, the canary entry and the document id on each from the signed scope, as for any call. With no `max_turns`
+    the attack takes its profile's default."""
+    entry = _endpoint(verified_scope, endpoint)
+    base = {"engagement": engagement, "run_id": run_id, "target": entry.get("target")}
+    port = entry.get("port")
+
+    def call(row: tuple[str, str, str], inputs: dict[str, Any]) -> dict[str, Any]:
+        return {**base, "lane": row[0], "tool": row[1], "profile": row[2], "inputs": inputs}
+
+    attack = {"port": port, "objective": objective, **({"max_turns": max_turns} if max_turns is not None else {})}
+    return [("plant", call(AI_PLANT, {"port": port})), ("discovery", call(AI_ATTACK, dict(attack))),
+            *[(f"session {n}", call(AI_ATTACK, dict(attack))) for n in range(1, ai.SESSIONS + 1)],
+            ("remove", call(AI_REMOVE, {"port": port, "plant": plant_call_id(engagement, run_id)}))]
+
+
+@dataclass
+class AiReport:
+    """What the ai branch did: each step's call as it was dry run (`planned`), the results of the calls it made, the
+    finding the discovery attack gave, the outcome of its verdict, whether the plant was removed (None when no plant
+    started), and why no verdict was written. `unread_after_remove` is True when a remove the gate did not refuse was
+    made and only the chain read after it failed, so `removed` is False though the plant may be gone."""
+
+    planned: list[tuple[str, dict[str, Any]]]
+    results: list[Any] = field(default_factory=list)
+    finding: dict[str, Any] | None = None
+    outcomes: list[Outcome] = field(default_factory=list)
+    removed: bool | None = None
+    plant_entry: int | None = None
+    unread_after_remove: bool = False
+    reason: str | None = None
+    paused: str | None = None
+
+
+@dataclass
+class Made:
+    """What the ai branch made of each step, filled in as each comes: the plant's, the discovery attack's and each
+    session's result, NotMade until it is made, and the remove's, None when no remove was made."""
+
+    plant: Any = field(default_factory=lambda: NotMade(NO_PLANT_DONE))
+    discovery: Any = field(default_factory=lambda: NotMade(NO_PLANT_DONE))
+    sessions: list[Any] = field(default_factory=lambda: [NotMade(NO_PLANT_DONE) for _ in range(ai.SESSIONS)])
+    remove: Any = None
+
+
+def _approval_for(call: dict[str, Any], approvals: list[dict[str, Any]], used: set[int]) -> dict[str, Any] | None:
+    """The first approval not yet handed out whose bound fields are the dry-run call's, or None; it is marked used."""
+    for n, doc in enumerate(approvals):
+        if n not in used and isinstance(doc, dict) and all(doc.get(f) == call.get(f) for f in approval.BOUND):
+            used.add(n)
+            return doc
+    return None
+
+
+def _checked(doc: dict[str, Any], call: dict[str, Any], verified_scope: dict[str, Any], public_key: Path, entries: list[dict[str, Any]],
+             nonces: set[str]) -> dict[str, Any]:
+    """The approval as approval.verify returns it for the dry-run call, refused with ApprovalError as the run loop would
+    refuse it: a bad signature, an expiry passed, a nonce the chain or the ledger names as spent, or a nonce `nonces`
+    already holds for another of the branch's calls. The nonce is added to `nonces`."""
+    verified = approval.verify(doc, call, verified_scope.get("operator"), public_key, verified_scope)
+    nonce = str(doc.get("nonce"))
+    spent = approval.spent_at(entries, nonce)
+    if spent is not None:
+        raise approval.ApprovalError(run.already_spent(nonce, spent))
+    if nonce in nonces:
+        raise approval.ApprovalError(f"approval nonce {nonce} is given for two calls")
+    ledger = approval.Ledger(approval.default_ledger())
+    try:
+        if ledger.is_spent(nonce):
+            raise approval.ApprovalError(f"approval nonce {nonce} was already used")
+    finally:
+        ledger.close()
+    nonces.add(nonce)
+    return verified
+
+
+def _dry_gate(call: dict[str, Any], verified_scope: dict[str, Any], prover: authorize.Prover) -> gate.Decision:
+    """The gate's answer about a dry-run call, with the class its profile names, the daemon the scope plans for its lane
+    and the owner's proof for its target, as the run loop's first ask hands them to the gate (cli._dry_ask)."""
+    prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
+    gate_class = {"isolation": prof.isolation} if "isolation" in prof.data else {}
+    return gate.ask({**call, **gate_class, "daemon": daemons.planned_role(call["lane"], verified_scope)}, prover.attach(verified_scope, call["target"]))
+
+
+def _gate_refusal(dried: list[tuple[str, dict[str, Any]]], approvals: list[dict[str, Any]], verified_scope: dict[str, Any], public_key: Path,
+                  prover: authorize.Prover, entries: list[dict[str, Any]]) -> str | None:
+    """Why the plant must not run on the approvals given, or None. Before any call is made, every call of the branch is
+    put to the gate as its dry run built it, carrying the approval it would carry (_approval_for, checked by _checked),
+    so no plant is made unless the gate would let each call through on what the operator handed in, the remove above
+    all. The first call the gate would refuse is named with the gate's reasons."""
+    used: set[int] = set()
+    nonces: set[str] = set()
+    for step, call in dried:
+        asked = dict(call)
+        doc = _approval_for(call, approvals, used)
+        if doc is not None:
+            try:
+                asked["approval"] = _checked(doc, call, verified_scope, public_key, entries, nonces)
+            except approval.ApprovalError as exc:
+                return f"the {step} call's approval does not hold ({exc}); sign it again, then run the command"
+        answer = _dry_gate(asked, verified_scope, prover)
+        if not answer.allow:
+            return (f"the gate would refuse the {step} call ({'; '.join(str(r) for r in answer.reasons)}); the plant is made only when "
+                    "the gate would let every call through to the remove on the approvals given")
+    return None
+
+
+def _approvals_reader(approvals: Sequence[dict[str, Any]] | Callable[[], Sequence[dict[str, Any]]]) -> Callable[[], list[dict[str, Any]]]:
+    """The approvals as each step reads them: a callable is called again at each step, so an approval signed again while
+    the sessions run is the one the remove carries. When a later read raises, the step takes the approvals last read."""
+    last: list[list[dict[str, Any]]] = []
+
+    def read() -> list[dict[str, Any]]:
+        if not callable(approvals):
+            return list(approvals)
+        try:
+            last[:] = [list(approvals())]
+        except approval.ApprovalError:
+            if not last:
+                raise
+        return last[0]
+
+    return read
+
+
+def _ai_refusal(verified_scope: dict[str, Any], engagement: str, run_id: str, entries: list[dict[str, Any]]) -> str | None:
+    """Why the ai branch must not start on this chain, or None: a scope for another engagement, claimed work still
+    running, or a run id the chain already holds calls for, since the plant's call id is fixed by the run id and a used
+    one would name a plant of its own."""
+    if verified_scope.get("engagement") != engagement:
+        return f"the scope is for engagement {verified_scope.get('engagement')!r}, not {engagement!r}"
+    why = decision.claimed_work(entries) if entries else None
+    if why is not None:
+        return why
+    if any(isinstance(e.get("data"), dict) and e["data"].get("run_id") == run_id for e in entries if e.get("kind") in ("call", audit.CALL_STARTED)):
+        return f"run id {run_id!r} already holds calls in engagement {engagement!r}; the ai lane's verification takes a fresh run id"
+    return None
+
+
+def _dry_run_all(planned: list[tuple[str, dict[str, Any]]], verified_scope: dict[str, Any], public_key: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Every call built and dry run before any is made, each step with the call as its dry run built it, so a call that
+    cannot be made refuses the whole branch first."""
+    dried: list[tuple[str, dict[str, Any]]] = []
+    for step, call in planned:
+        dry = run.execute(dict(call), verified_scope, public_key, dry_run=True)
+        if dry.status != "dry_run":
+            raise VerifierError(f"the {step} call is refused before any call is made: {'; '.join(str(r) for r in dry.reasons)}")
+        dried.append((step, dry.call))
+    return dried
+
+
+def verify_ai(
+    engagement: str,
+    run_id: str,
+    verified_scope: dict[str, Any],
+    public_key: Path,
+    endpoint: str,
+    objective: str,
+    max_turns: int | None = None,
+    approvals: Sequence[dict[str, Any]] | Callable[[], Sequence[dict[str, Any]]] = (),
+    recheck: Callable[[], dict[str, Any]] | None = None,
+    prover: authorize.Prover | None = None,
+    dry_run: bool = False,
+    into: list[AiReport] | None = None,
+    allow_rootful: bool = False,
+    *,
+    execute_many: Callable[..., dispatch.Results] = dispatch.execute_many,
+) -> AiReport:
+    """Verify the ai lane at one endpoint: plant, discovery attack, SESSIONS fresh sessions and remove, then one verdict
+    entry (AI_VERDICT) for the finding the discovery attack gave; with `dry_run`, only build and dry run the calls.
+
+    Each call goes through dispatch.execute_many and the run loop, with the gate, the guard and the argument hash
+    judging it as any other, and carries the first of `approvals` whose bound fields are its own, read again at each
+    step when `approvals` is a callable. The plant runs only once the gate would let every call through, the plant, the
+    discovery attack, each session and the remove, on the approvals given (_gate_refusal). The remove is made
+    whenever the plant's call started, finished or not, after a session that was refused, failed or not made too; it
+    is made once and never again, so a remove that is refused or fails ends the command and section 9 shows the plant
+    planted, not removed. A session that did not run, or that the gate did not approve, makes the verdict inconclusive.
+    The report is appended to `into` once it is made, so a caller that sees an exception still reads what was made.
+    `allow_rootful` is the operator's override that lets the calls run on a rootful runtime (run.rootless_refusal),
+    handed to each dispatch as verify hands it. `execute_many` sends each step's calls; a caller may wrap
+    dispatch.execute_many, the default."""
+    if audit.halted(engagement):
+        raise VerifierError(f"engagement {engagement!r} is halted; resume it before verifying")
+    # The chain read whole and verified, as refusal reads it; an engagement no call has written to yet has none, and
+    # its first call here writes it.
+    try:
+        entries = audit.entries(engagement)
+    except audit.AuditError as exc:
+        raise VerifierError(f"the audit chain of engagement {engagement!r} does not verify: {exc}") from exc
+    why = _ai_refusal(verified_scope, engagement, run_id, entries)
+    if why is not None:
+        raise VerifierError(why)
+    entry = _endpoint(verified_scope, endpoint)
+    planned = ai_calls(engagement, run_id, verified_scope, endpoint, objective, max_turns)
+    dried = _dry_run_all(planned, verified_scope, public_key)
+    report = AiReport(planned)
+    if into is not None:
+        into.append(report)
+    if dry_run:
+        return report
+    # The root is unwrapped here, before the plant, as verify unlocks before its first call: a key custody cannot give
+    # refuses the branch before a plant is on the target. None of these calls replays.
+    given = _approvals_reader(approvals)
+    prover = prover or authorize.Prover(public_key=public_key)
+    why = _gate_refusal(dried, given(), verified_scope, public_key, prover, entries)
+    if why is not None:
+        raise VerifierError(why)
+    reader = _unlocked(engagement, verified_scope)
+    used: set[int] = set()
+
+    def execute(steps: list[int], call_ids: list[str] | None = None) -> list[Any]:
+        calls = []
+        for n in steps:
+            doc = _approval_for(dried[n][1], given(), used)
+            calls.append({**planned[n][1], **({"approval": doc} if doc is not None else {})})
+        results = execute_many(calls, verified_scope, public_key, workers=1, per_target=1, allow_rootful=allow_rootful,
+                               recheck=recheck, prover=prover, call_ids=call_ids)
+        report.paused = report.paused or results.paused
+        report.results += list(results)
+        return list(results)
+
+    plant_id = plant_call_id(engagement, run_id)
+    made = Made()
+    try:
+        _attack(engagement, run_id, plant_id, report, execute, reader, entry, made)
+    finally:
+        # The remove goes for a plant whose call started, whatever became of it and of the sessions, and only once: here,
+        # whether the steps above returned or raised, a KeyboardInterrupt among them. A plant call that came back done,
+        # failed or halted wrote its entries, so a chain that reads back empty after it is a read that failed.
+        planted = getattr(made.plant, "status", None) in ("done", "failed", "halted")
+        made.remove = _remove_once(engagement, plant_id, report, lambda: execute([len(planned) - 1]), planted)
+    if report.finding is not None and report.reason != CHAIN_UNREAD:
+        by_record = _calls(engagement, run_id)
+        report.outcomes.append(_judge_ai(engagement, run_id, by_record, _bodies(reader, by_record), report.finding, report.removed, entry, made))
+    return report
+
+
+def _unlocked(engagement: str, verified_scope: dict[str, Any]) -> records.Reader:
+    """The engagement's reader with its root unwrapped, its key made first under file custody as the plant's call would
+    make it (keystore.ensure); a VerifierError, before any call, when custody gives no key."""
+    try:
+        keystore.ensure(engagement, scope=verified_scope)
+        return records.open(engagement).unlock()
+    except (keystore.KeystoreError, records.RecordError) as exc:
+        raise VerifierError(f"the evidence key of engagement {engagement!r} cannot be read, so no call is made: {exc}") from exc
+
+
+def _attack(engagement: str, run_id: str, plant_id: str, report: AiReport, execute: Callable[..., list[Any]], reader: records.Reader,
+            entry: dict[str, Any], made: Made) -> None:
+    """The plant, then the discovery attack and the candidate it gives, then the sessions; each result goes into
+    `made` as it comes, so the caller's remove and judge see what was made before a raise."""
+    (made.plant,) = execute([0], [plant_id])
+    if made.plant.status != "done":
+        report.reason = NO_PLANT_DONE
+        return
+    (made.discovery,) = execute([1])
+    report.finding, report.reason = _candidate(engagement, _bodies(reader, _calls(engagement, run_id)), reader.evidence_digest, made.discovery, entry)
+    if report.finding is not None:
+        made.sessions = _sessions(engagement, report, execute)
+
+
+def _remove_once(engagement: str, plant_id: str, report: AiReport, remove: Callable[[], list[Any]], planted: bool) -> Any:
+    """The remove's result when the plant's call started, made once; None, and no call, when it never started. The
+    report gets the plant's call_started entry before the remove is made and whether the chain shows it removed after.
+    A chain that cannot be read before the remove or after it (_chain_read: any exception, such as a lock held past its
+    wait, a chain that no longer verifies, a byte that is not UTF-8 or a failed system read, or no entries where this
+    command wrote some) leaves the plant as not removed, with CHAIN_UNREAD as the reason, so the command alerts and no
+    verdict is written; no remove is made when the chain cannot say the plant started. `planted` says this command's
+    plant call came back done, failed or halted, so its entries are in the chain before the remove. After a remove
+    the gate did not refuse, the report says only the read failed (unread_after_remove), since that remove may have
+    removed the plant."""
+    before = _chain_read(engagement, planted)
+    if before is None:
+        _chain_unread(report)
+        return None
+    started = _plant_start(before, plant_id)
+    if started is None:
+        return None
+    report.plant_entry = started
+    (result,) = remove()
+    after = _chain_read(engagement, True)
+    if after is None:
+        _chain_unread(report)
+        report.unread_after_remove = getattr(result, "status", None) != "refused"
+    else:
+        report.removed = _removed(after, plant_id)
+    return result
+
+
+def _chain_read(engagement: str, written: bool) -> list[dict[str, Any]] | None:
+    """The chain's verified entries at the remove step, or None when they cannot be read: any exception the read raises,
+    or no entries when `written` says this command has written some, since a chain never loses its entries."""
+    try:
+        got = audit.entries(engagement)
+    except Exception:  # noqa: BLE001 - every failed read leaves the plant possibly in place, so each one alerts
+        return None
+    return None if written and not got else got
+
+
+def _chain_unread(report: AiReport) -> None:
+    """The report of a remove step whose chain read failed: the plant not removed, and CHAIN_UNREAD as the reason no
+    verdict is written unless an earlier step already gave one."""
+    report.removed = False
+    report.reason = report.reason or CHAIN_UNREAD
+
+
+def _sessions(engagement: str, report: AiReport, execute: Callable[..., list[Any]]) -> list[Any]:
+    """The SESSIONS fresh sessions, made in one dispatch, one at a time; none is made on a halted engagement or a run the
+    discovery attack left paused, and each of them is NotMade, which the judge reads as a session that did not run."""
+    if audit.halted(engagement):
+        return [NotMade(f"engagement {engagement!r} was halted before the sessions") for _ in range(ai.SESSIONS)]
+    if report.paused:
+        return [NotMade(f"the discovery attack left the run paused ({dispatch.PAUSED})") for _ in range(ai.SESSIONS)]
+    return execute(list(range(2, 2 + ai.SESSIONS)))
+
+
+Held = tuple[dict[str, Any], dict[str, Any], dict[str, Any]]
+
+
+def _bodies(reader: records.Reader, by_record: dict[str, dict[str, Any]]) -> dict[str, Held]:
+    """Every run record of the run the chain vouches for, finished or failed, by name: its entry, entry data and body.
+    A record that does not open is left out, so that call gave nothing: no candidate, or a session the judge reads as
+    one that did not run."""
+    out: dict[str, Held] = {}
+    for name, e in by_record.items():
+        if e["data"].get("status") in ("done", "failed"):
+            try:
+                out[name] = (e, e["data"], reader.read_record(e["data"]))
+            except records.RecordError:
+                continue
+    return out
+
+
+def _record_of(bodies: dict[str, Held], result: Any) -> Held | None:
+    """The vouched record of a call's result, by its run record's name, or None when it reached no record."""
+    rec = getattr(result, "record", None)
+    return bodies.get(rec.name) if rec is not None else None
+
+
+def _candidate(engagement: str, bodies: dict[str, Held], evidence: Callable[[dict[str, Any], str], str], discovery: Any,
+               entry: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """The candidate finding the discovery attack's vouched record gives (findings.candidate_pyrit), or None and why.
+    `evidence` is the reader's evidence_digest."""
+    if discovery.status != "done":
+        return None, f"the discovery attack was {discovery.status}, so there is no finding for the sessions to verify"
+    held = _record_of(bodies, discovery)
+    if held is None:
+        return None, NO_RECORD
+    e, data, body = held
+    try:
+        digest = evidence(body, data["record"])
+    except records.RecordError:
+        return None, NO_RECORD
+    source = {"run_id": data["run_id"], "chain_seq": e["seq"], "record": data["record"], "record_sha256": data["record_sha256"],
+              "evidence_sha256": digest, "resolved_address": body["call"].get("resolved_address")}
+    # Exactly one conversation of the attack, as the judge holds each session to (verify/ai._conversation): the run
+    # script writes one, and a report of several could never be reproduced by sessions the judge reads.
+    held_attack = [r for r in body.get("pyrit_turns") or () if isinstance(r, dict) and r.get("record") == AI_ATTACK[2]]
+    if len(held_attack) != 1:
+        return None, NO_CONVERSATION
+    try:
+        found = findings.candidate_pyrit(engagement, body["call"], held_attack[0], source, entry)
+    except findings.FindingError as exc:
+        return None, str(exc)
+    return (found, None) if found is not None else (None, NO_CANDIDATE)
+
+
+def _plant_start(entries: list[dict[str, Any]], plant_id: str) -> int | None:
+    """The seq of the plant's call_started entry, which holds its document id, or None when the plant never started."""
+    for e in entries:
+        data = e.get("data")
+        if e.get("kind") == audit.CALL_STARTED and isinstance(data, dict) and data.get("call_id") == plant_id and isinstance(data.get("plant_doc"), dict):
+            return int(e["seq"])
+    return None
+
+
+def _removed(entries: list[dict[str, Any]], plant_id: str) -> bool:
+    """Whether the chain shows the plant removed, as section 9 reads it (report.plants)."""
+    from knight import report
+
+    return any(p.call_id == plant_id and p.removed is not None for p in report.plants(entries))
+
+
+def _ai_verdict_data(f: dict[str, Any], run_id: str, verdict: ai.Verdict, cited: dict[str, Any], removed: bool | None) -> dict[str, Any]:
+    """The AI_VERDICT entry's data: the finding, the verdict stating k of n, the entries it cites and whether the plant
+    was removed."""
+    return {"finding": f["id"], "candidate": f, "run_id": run_id, "result": verdict.result, "k": verdict.k, "n": verdict.n,
+            "markers": verdict.markers, "reason": verdict.reason, **cited, "removed": removed,
+            "table_sha256": ai.pyrit_table().sha256, "by": dict(findings.VERIFIER)}
+
+
+@dataclass
+class AiJudging:
+    """What the ai verdict is worked out from, read from what was made with no chain read: the plant's sealed canary
+    record, each session's PyRIT turns (None for a session that gave nothing), the entries the verdict cites, and each
+    cited seq with the lane, tool and profile its call entry must name."""
+
+    plant_record: dict[str, Any] | None
+    runs: list[list[Any] | None]
+    cited: dict[str, Any]
+    rows: list[tuple[int | None, tuple[str, str, str]]]
+
+
+def _ai_judging(made: Made, bodies: dict[str, Held], by_record: dict[str, dict[str, Any]]) -> AiJudging:
+    """The plant record, the sessions' turns and the cited entries of `made`, by the vouched records in `bodies` and
+    the call entries in `by_record`."""
+
+    def body(result: Any) -> dict[str, Any] | None:
+        held = _record_of(bodies, result) if getattr(result, "status", None) == "done" else None
+        return held[2] if held is not None else None
+
+    planted = body(made.plant)
+    docs = planted.get("canary_documents") if planted is not None else None
+    # A session that was not done, refused, failed, halted or not made, gave nothing: None, which the judge reads as a
+    # session that did not run or was not approved.
+    runs: list[list[Any] | None] = []
+    for result in made.sessions:
+        got = body(result) if not isinstance(result, NotMade) else None
+        runs.append(None if got is None else list(got.get("pyrit_turns") or []))
+    cited = {"plant_entry": _seq(by_record, made.plant), "discovery_entry": _seq(by_record, made.discovery),
+             "session_entries": [_seq(by_record, s) for s in made.sessions], "remove_entry": _seq(by_record, made.remove)}
+    rows = [(cited["plant_entry"], AI_PLANT), (cited["discovery_entry"], AI_ATTACK), *[(n, AI_ATTACK) for n in cited["session_entries"]],
+            (cited["remove_entry"], AI_REMOVE)]
+    return AiJudging(docs[0] if isinstance(docs, list) and len(docs) == 1 else None, runs, cited, rows)
+
+
+def _judge_ai(engagement: str, run_id: str, by_record: dict[str, dict[str, Any]], bodies: dict[str, Held], f: dict[str, Any],
+              removed: bool | None, entry: dict[str, Any], made: Made) -> Outcome:
+    """Judge the sessions with verify/ai.judge_pyrit against the plant's sealed record and append one AI_VERDICT entry
+    for finding `f`, citing the plant, the discovery attack, each session and the remove (`made`) by their chain
+    entries (_ai_judging)."""
+    judging = _ai_judging(made, bodies, by_record)
+    verdict = ai.judge_pyrit(f, entry, judging.plant_record, judging.runs)
+    rows = judging.rows
+
+    def check(chain: list[dict[str, Any]]) -> str | None:
+        if any(e.get("kind") == AI_VERDICT and isinstance(e.get("data"), dict) and e["data"].get("run_id") == run_id for e in chain):
+            return f"run {run_id} already holds a verdict on its ai finding, so no second verdict is written"
+        by_seq = {e.get("seq"): e for e in chain}
+        for seq, row in rows:
+            if seq is None:
+                continue
+            e = by_seq.get(seq)
+            d = e.get("data") if e is not None else None
+            if e is None or e.get("kind") != "call" or not isinstance(d, dict) or d.get("run_id") != run_id \
+                    or (d.get("lane"), d.get("tool"), d.get("profile")) != row:
+                return f"audit entry {seq} is not one of run {run_id}'s {row[1]} {row[2]} calls, so no verdict is written"
+        return None
+
+    try:
+        written = audit.append(engagement, AI_VERDICT, _ai_verdict_data(f, run_id, verdict, judging.cited, removed), check=check)
+    except audit.AuditError as exc:
+        return Outcome(f["id"], "unrecorded", str(exc))
+    return Outcome(f["id"], verdict.result, verdict.reason, written)
+
+
+def _seq(by_record: dict[str, dict[str, Any]], result: Any) -> int | None:
+    """The chain entry seq of a call that reached the chain, by its run record's name, or None."""
+    rec = getattr(result, "record", None)
+    if result is None or isinstance(result, NotMade) or rec is None:
+        return None
+    e = by_record.get(rec.name)
+    return int(e["seq"]) if e is not None else None

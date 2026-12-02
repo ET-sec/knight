@@ -2,7 +2,7 @@
 Knight's egress proxy as `knight run` runs it, its exchange is ended, sealed and hashed, a tool that ignores the proxy
 gets nothing, a marker aimed at another name never leaves, and the call's authority is gone at the end.
 
-The live tests run in the lab-2 job alone, with the lab up under the injection and tls profiles (tls_lab). The main
+The live tests run in the lab-3 job alone, with the lab up under the injection and tls profiles (tls_lab). The main
 test seeds one candidate finding at https://tls.lab.test/ (`seeded`), replays it twice with `knight run`, then holds:
 
 - the exchange: the call's `call` entry says the proxy framed two requests, each the one built for the finding and
@@ -16,7 +16,7 @@ test seeds one candidate finding at https://tls.lab.test/ (`seeded`), replays it
   runs with Docker's log driver none, so Docker keeps no log of them; the call's trust folder is gone after it;
 - the close: after a halt and `close.close`, no file in the engagement folder holds the authority's certificate or a
   key byte;
-- the wire, with the lab-2 capture: no packet to the responder starts with a request line, its leg opens with a TLS
+- the wire, with the lab-3 capture: no packet to the responder starts with a request line, its leg opens with a TLS
   handshake record, and every packet Knight's side sent in the call's window went to the approved address on 443
   from the guard's address alone, which is the proxy's path: the guard opens the address to the proxy's user only.
 
@@ -39,7 +39,7 @@ container runs. The fake's manifest rows are put back after it, so the replay an
 The lab jobs take the lab down with main's pinned line, which names lab.PROFILES and so leaves tls out, as it leaves
 ai out; tls_lab removes the responder, its filler and its volume in a finally (`remove_tls`). The main test prints its
 wall time beside the module's row in scripts/lab-minutes.toml and the job's recorded total. Opt in with
-KNIGHT_LAB_TESTS=1; the witness halves need the capture the lab-2 job records (KNIGHT_WITNESS_PCAP). Every docker
+KNIGHT_LAB_TESTS=1; the witness halves need the capture the lab-3 job records (KNIGHT_WITNESS_PCAP). Every docker
 command goes through livelab.docker.
 """
 
@@ -51,6 +51,7 @@ import inspect
 import json
 import os
 import secrets
+import shlex
 import shutil
 import stat
 import tempfile
@@ -79,7 +80,8 @@ from opabin import needs_opa
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = "tests/live/test_m5_proxy_exit.py"
 MINUTES = ROOT / "scripts" / "lab-minutes.toml"
-JOB = "lab-2"
+# The job whose live step lists this module: lab-3 since M5 pull request 2 moved it there from lab-2.
+JOB = "lab-3"
 # scripts/check_repo.py LAB_STOP_SECONDS: the line a lab job's recorded minutes may not pass.
 STOP_SECONDS = 2400
 
@@ -277,7 +279,7 @@ def handshakes(packets: Iterable[witness.Packet], address: str, port: int) -> li
 
 
 def timing_line(seconds: float, doc: dict[str, Any]) -> str:
-    """What the main test prints of its cost, beside the lab-2 job's record in scripts/lab-minutes.toml."""
+    """What the main test prints of its cost, beside the record of the job that runs it (JOB) in scripts/lab-minutes.toml."""
     job = doc[JOB]
     total = job["setup_seconds"] + job["install_seconds"] + sum(job["modules"].values())
     return (f"m5 proxy timing: {seconds:.1f} s for the TLS exchange test; {MODULE} records {job['modules'][MODULE]:g} s "
@@ -659,9 +661,15 @@ def test_the_seed_is_one_https_candidate_at_the_responders_root_and_the_manifest
 def test_the_timing_line_names_the_module_row_and_the_jobs_total_against_the_stop_line():
     doc = {JOB: {"setup_seconds": 30, "install_seconds": 200, "modules": {"tests/a.py": 1000.5, MODULE: 120.0}}}
     assert timing_line(97.26, doc) == (f"m5 proxy timing: 97.3 s for the TLS exchange test; {MODULE} records 120 s and "
-                                       f"lab-2 1350 s in scripts/lab-minutes.toml, against the 2400 s stop line")
-    # The module has its row in the committed record, which the line reads.
+                                       f"lab-3 1350 s in scripts/lab-minutes.toml, against the 2400 s stop line")
+    # The module has its row in the committed record, which the line reads (the 1350 s above is this test's own
+    # document, never the record's total, so a move of a module leaves it true), and the job named is the one whose
+    # live step lists the module, read from ci.yml as scripts/check_repo.py _lab_live_steps finds it.
     assert MODULE in tomllib.loads(MINUTES.read_text(encoding="utf-8"))[JOB]["modules"]
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    live = [name for name, job in jobs.items() if name.startswith("lab") for step in job.get("steps") or []
+            if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1" and MODULE in shlex.split(step.get("run") or "")]
+    assert live == [JOB], live
 
 
 class BodyFailed(Exception):
@@ -726,7 +734,7 @@ def test_the_tls_services_and_their_volume_are_removed_even_when_the_test_body_f
 
 def test_every_live_test_here_takes_tls_lab_and_starts_no_lab_of_its_own():
     # The test above proves tls_lab's finally; this one holds the live tests to it. A live test here that dropped
-    # tls_lab and brought the lab up in its body would leave the responder past lab-2's pinned down line.
+    # tls_lab and brought the lab up in its body would leave the responder past lab-3's pinned down line.
     tests = {name: fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)}
     live_tests = [name for name, fn in tests.items()
                   if any("KNIGHT_LAB_TESTS=1" in str(m.kwargs.get("reason", "")) for m in getattr(fn, "pytestmark", []) if m.name == "skipif")]

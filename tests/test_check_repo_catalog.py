@@ -38,10 +38,12 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "naabu").mkdir()
     (tmp_path / "nmap").mkdir()
     (tmp_path / "garak").mkdir()
+    (tmp_path / "pyrit").mkdir()
     (tmp_path / "agent-scan").mkdir()
     (tmp_path / "mcpfuzz").mkdir()
     (tmp_path / "mcp-call").mkdir()
     (tmp_path / "agent-probe").mkdir()
+    (tmp_path / "canary").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -1030,6 +1032,30 @@ def test_garak_keeps_the_ceiling_and_its_profile_files_match_its_planned_profile
     assert "catalog: garak profile fixed-probes is planned but profiles/ai/garak.fixed-probes.yaml exists; take it off planned_profiles" in errors
 
 
+# M5 PR2 2.5: PyRIT's red_teaming profile has its file, so pyrit's grandfathered key is off. The ceiling keeps its name,
+# as it kept garak's and mcp-scan's: it only shrinks by edit. The file is for the catalog's one profile with the
+# catalog's class, it builds from the wrapper folder, and its egress_port agrees with single_port. Failed before: the
+# entry carried grandfathered: M5, no profiles, single_port or endpoint_bound, and profiles/ai/pyrit.red_teaming.yaml
+# did not exist.
+def test_pyrit_keeps_the_ceiling_and_its_profile_file_matches_its_catalog_profile(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["pyrit"]
+    assert "grandfathered" not in entry and "planned_profiles" not in entry and entry["wrapper"] == "pyrit/"
+    assert entry["profiles"] == {"red_teaming": "exploit"} and entry["single_port"] == ["red_teaming"]
+    assert entry["endpoint_bound"] is True and entry["class"] == "exploit" and entry["lanes"] == ["ai"]
+    assert "pyrit" in check.mod.GRANDFATHER_CEILING and len(check.mod.GRANDFATHER_CEILING) == CEILING_SIZE
+    assert check.mod.GRANDFATHER_CEILING == GRANDFATHERED
+    at = "profiles/ai/pyrit.red_teaming.yaml"
+    data = yaml.safe_load((REPO / at).read_text())
+    assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("pyrit", "ai", "red_teaming", entry["profiles"]["red_teaming"])
+    assert data["build"] == entry["wrapper"].rstrip("/") and data["egress_port"] == "port"
+    assert check() == [] and _profiles(check) == []
+    # The file's class must be the catalog's.
+    assert f"catalog: {at} has class exploit, the catalog says scan" in check(lambda t: t["pyrit"]["profiles"].update(red_teaming="scan"))
+    # Off the single_port list, the file's egress_port disagrees with the catalog.
+    disagree = f"catalog: {at} egress_port and pyrit's single_port list disagree; a one-port profile needs both, any other profile neither"
+    assert disagree in check(lambda t: t["pyrit"].pop("single_port"))
+
+
 # Three cloud range tools enter the catalog as proposed, in lane emulate. Each row is the id, the
 # Software Package Data Exchange (SPDX) license and the upstream repository read on 2026-11-09, and the never-auto
 # effects the entry carries.
@@ -1444,6 +1470,53 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_two_named_profiles_
         (check.root / rel).write_text(yaml.safe_dump({"credential_delivery": "stdin", "reads_key_once": True}))
         gitrepo.stage(check.root, rel)
         assert f"catalog: {rel} {words}" in _key_errors(check), rel
+
+
+# M5 PR2 2.2: canary-plant is current and in house, built from its code folder canary/, exploit class in both of its
+# profiles with data_change under profile_never_auto for each, endpoint_bound in the ai lane, and each profile has its
+# file, which agrees with the catalog on its class, its build folder and its one port. Failed before: no entry, no
+# folder and no profile file.
+def test_canary_plant_is_in_house_with_a_code_folder_and_its_profile_files_match_its_profiles(check):
+    t = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["canary-plant"]
+    assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "canary/" and t["class"] == "exploit"
+    assert t["lanes"] == ["ai"] and t["endpoint_bound"] is True
+    assert (REPO / "canary" / "Dockerfile").is_file() and (REPO / "canary" / "canary_plant.py").is_file()
+    assert not {"wrapper", "grandfathered", "planned_profiles", "never_auto"} & set(t)
+    assert t["profiles"] == {"plant": "exploit", "remove": "exploit"}
+    assert t["profile_never_auto"] == {"plant": ["data_change"], "remove": ["data_change"]}
+    assert sorted(t["single_port"]) == ["plant", "remove"] and t["notes"].strip()
+    assert check() == []
+    folder = check.root / "profiles" / "ai"
+    assert sorted(p.name for p in folder.glob("canary-plant.*.yaml")) == ["canary-plant.plant.yaml", "canary-plant.remove.yaml"]
+    for name in ("plant", "remove"):
+        data = yaml.safe_load((folder / f"canary-plant.{name}.yaml").read_text())
+        assert (data["class"], data["catalog_profile"], data["egress_port"], data["build"], data["lane"]) == (
+            "exploit", name, "port", "canary", "ai")
+        assert isinstance(data["cleanup"], str) and data["cleanup"].strip()
+    # A file whose class is not its catalog profile's.
+    f = folder / "canary-plant.remove.yaml"
+    text = f.read_text()
+    f.write_text(text.replace("\nclass: exploit\n", "\nclass: scan\n"))
+    assert "catalog: profiles/ai/canary-plant.remove.yaml has class scan, the catalog says exploit" in check()
+    f.write_text(text)
+    assert check() == []
+    # A profile left off single_port, while its file names an egress port.
+    assert any("canary-plant.remove.yaml egress_port and canary-plant's single_port list disagree" in e
+               for e in check(lambda t: t["canary-plant"].update(single_port=["plant"])))
+    # Another code folder, one that does not exist, a third-party origin, or endpoint_bound off the ai lane.
+    (check.root / "other").mkdir()
+    assert any("builds canary/, which is not canary-plant's code folder" in e for e in check(lambda t: t["canary-plant"].update(code="other/")))
+    assert "catalog: canary-plant code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["canary-plant"].update(code="nope/"))
+    assert any("canary-plant code canary/ must be an existing folder" in e for e in check(lambda t: t["canary-plant"].update(origin="third_party")))
+    assert "catalog: canary-plant endpoint_bound must be true on a tool with the ai lane, or left out" in check(lambda t: t["canary-plant"].update(lanes=["web"]))
+    # A profile's data_change misspelled covers nothing, so it is refused.
+    assert "catalog: canary-plant profile_never_auto.remove has unknown effect data_changes" in check(
+        lambda t: t["canary-plant"]["profile_never_auto"].update(remove=["data_changes"]))
+    # The remove profile with its file gone is refused.
+    f.unlink()
+    gitrepo.stage(check.root, "profiles/ai/canary-plant.remove.yaml")
+    assert ("catalog: canary-plant profile remove has no file profiles/ai/canary-plant.remove.yaml; add it, or remove the "
+            "profile from the catalog") in check()
 
 
 # The gate's decision D9 rule (policy/gate.rego d9_signed_only) holds exploit class web work to

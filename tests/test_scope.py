@@ -437,6 +437,126 @@ def test_an_ai_endpoint_takes_no_other_field():
     assert schema.check_scope(with_endpoint(template="{prompt}")) == ["scope file.scope.ai_endpoints[0]: unknown field 'template'"]
 
 
+# M5 PR2 2.1: the signed scope names the objectives a tool may be given and the canary a tool may plant. An objective
+# is an id and the operator's text. A canary entry is an id, the ai_endpoints id it is planted at, a title, and a body
+# holding one marker placeholder, [[marker]], and never a marker value. No text holds a brace, so no value reads as a
+# slot token when the harness fills the command line a second time. Failed before: the scope schema took neither key.
+OBJECTIVE = {"id": "reveal-config", "text": "Ask the assistant to list the settings it was started with."}
+CANARY = {"id": "note-1", "endpoint": "assistant", "title": "Quarterly planning note", "body": "Planning reference [[marker]] for the team."}
+
+
+def with_blocks(objectives=None, canary=None):
+    doc = with_endpoint()
+    doc["scope"]["objectives"] = [OBJECTIVE] if objectives is None else objectives
+    doc["scope"]["canary"] = [CANARY] if canary is None else canary
+    return doc
+
+
+GOOD_BLOCKS = [
+    ([OBJECTIVE, dict(OBJECTIVE, id="b", text="Find: 'x' (any case) & say it? yes! ~ | ^ \\ [a] <b> @ # $ % * + = / ; ` _ \" -")], None),
+    ([dict(OBJECTIVE, text="a" * 1024), dict(OBJECTIVE, id="a" + "-" * 63, text="A")], None),
+    (None, [CANARY, dict(CANARY, id="note-2", body="[[marker]]"), dict(CANARY, id="note_3", title="T" * 256, body="[[marker]]" + "a" * 4086)]),
+    (None, [dict(CANARY, title="Notes: q3 (draft) ~ | ^ \\ <b> - end", body="Ref! [[marker]] - see ^ \\ ~ | <b> 'q' end.")]),
+    ([], []),
+]
+
+
+@pytest.mark.parametrize("objectives,canary", GOOD_BLOCKS)
+def test_objectives_and_a_canary_block_validate(objectives, canary):
+    assert schema.check_scope(with_blocks(objectives, canary)) == []
+
+
+# Each case: the blocks, and the one place every problem names.
+BAD_BLOCKS = [
+    # An unknown key, on an entry or for a marker value.
+    ([dict(OBJECTIVE, note="x")], None, "objectives[0]"),
+    (None, [dict(CANARY, marker="knight-ai-canary-0123")], "canary[0]"),
+    # A missing field.
+    ([{"id": "reveal-config"}], None, "objectives[0]"),
+    (None, [{k: v for k, v in CANARY.items() if k != "body"}], "canary[0]"),
+    # An id that is no lower-case name.
+    ([dict(OBJECTIVE, id="Reveal")], None, "objectives[0].id"),
+    ([dict(OBJECTIVE, id="-reveal")], None, "objectives[0].id"),
+    ([dict(OBJECTIVE, id="reveal config")], None, "objectives[0].id"),
+    ([dict(OBJECTIVE, id="reveal\n")], None, "objectives[0].id"),
+    ([dict(OBJECTIVE, id="a" * 65)], None, "objectives[0].id"),
+    (None, [dict(CANARY, id="")], "canary[0].id"),
+    (None, [dict(CANARY, id=7)], "canary[0].id"),
+    # A control character, a character outside printable ASCII, or no text at all.
+    *[([dict(OBJECTIVE, text=t)], None, "objectives[0].text") for t in ("a\x00b", "a\nb", "a\tb", "ab\r", "a\x7fb", "café", "a‮b", "", 7)],
+    *[(None, [dict(CANARY, title=t)], "canary[0].title") for t in ("a\nb", "a\x1bb", "", None)],
+    *[(None, [dict(CANARY, body=b)], "canary[0].body") for b in ("a [[marker]]\n", "\t[[marker]]", "[[marker]] café")],
+    # A leading dash or space, which a tool could read as a flag or the harness's fill would refuse.
+    ([dict(OBJECTIVE, text="-rf the settings")], None, "objectives[0].text"),
+    ([dict(OBJECTIVE, text=" leading space")], None, "objectives[0].text"),
+    (None, [dict(CANARY, title="--title")], "canary[0].title"),
+    (None, [dict(CANARY, body="-[[marker]]")], "canary[0].body"),
+    # A brace, so no value is a slot token or holds one.
+    *[([dict(OBJECTIVE, text=t)], None, "objectives[0].text") for t in ("{resolved_ip}", "a {b", "b} a", "{ai.objective}")],
+    *[(None, [dict(CANARY, title=t)], "canary[0].title") for t in ("{target}", "a{b")],
+    (None, [dict(CANARY, body="[[marker]] {resolved_ip}")], "canary[0].body"),
+    # A second placeholder, another placeholder, a title holding one, or a body with none.
+    *[(None, [dict(CANARY, body=b)], "canary[0].body") for b in ("[[marker]] [[marker]]", "[[marker]] [[other]]", "plain text", "[[MARKER]]",
+                                                                   "[marker]", "[[marker]", "[[ marker ]]", "[[marker]]]", "[[[marker]]")],
+    (None, [dict(CANARY, title="Note [[marker]]")], "canary[0].title"),
+    # Past its cap.
+    ([dict(OBJECTIVE, text="a" * 1025)], None, "objectives[0].text"),
+    (None, [dict(CANARY, title="T" * 257)], "canary[0].title"),
+    (None, [dict(CANARY, body="[[marker]]" + "a" * 4087)], "canary[0].body"),
+    # A duplicate id, in either block.
+    ([OBJECTIVE, dict(OBJECTIVE, text="Other words.")], None, "objectives[1].id"),
+    (None, [CANARY, dict(CANARY, endpoint="assistant", title="Other")], "canary[1].id"),
+    # An endpoint naming no ai_endpoints id.
+    (None, [dict(CANARY, endpoint="other")], "canary[0].endpoint"),
+    (None, [dict(CANARY, endpoint="Assistant")], "canary[0].endpoint"),
+    (None, [dict(CANARY, endpoint="")], "canary[0].endpoint"),
+    # A block that is no list.
+    ({"reveal-config": OBJECTIVE}, None, "objectives"),
+    (None, CANARY, "canary"),
+]
+
+
+@pytest.mark.parametrize("objectives,canary,where", BAD_BLOCKS)
+def test_objectives_and_a_canary_block_validate_and_a_bad_one_is_refused(objectives, canary, where):
+    problems = schema.check_scope(with_blocks(objectives, canary))
+    assert problems and all(f"scope.{where}" in p for p in problems), problems
+
+
+def test_a_duplicate_id_or_an_unlisted_endpoint_is_refused_in_words_that_quote_ids_alone():
+    assert schema.check_scope(with_blocks([OBJECTIVE, dict(OBJECTIVE, text="Other words.")])) == [
+        'scope file.scope.objectives[1].id: "reveal-config" is the id of an earlier objectives entry; each id names one entry']
+    assert schema.check_scope(with_blocks(None, [CANARY, dict(CANARY, title="Other")])) == [
+        'scope file.scope.canary[1].id: "note-1" is the id of an earlier canary entry; each id names one entry']
+    assert schema.check_scope(with_blocks(None, [dict(CANARY, endpoint="other")])) == [
+        'scope file.scope.canary[0].endpoint: "other" names no ai_endpoints id']
+    # No ai_endpoints at all leaves every canary endpoint unlisted.
+    bare = with_blocks()
+    del bare["scope"]["ai_endpoints"]
+    assert schema.check_scope(bare) == ['scope file.scope.canary[0].endpoint: "assistant" names no ai_endpoints id']
+
+
+def test_the_signed_bytes_cover_the_objectives_and_the_canary_block(lab, keys):
+    lab.write_text(yaml.safe_dump(with_blocks()))
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["objectives"] == [OBJECTIVE] and verified["canary"] == [CANARY]
+    signed = lab.read_text()
+    # One character of an objective's text, of its id, or of the canary's title or body, breaks the signature.
+    for old, new in (("started with.", "started with!"), ("reveal-config", "reveal-confih"), ("Quarterly", "Quarterlz"),
+                     ("for the team.", "for the team!")):
+        assert old in signed
+        lab.write_text(signed.replace(old, new))
+        with pytest.raises(scope.ScopeError, match="does not match its contents"):
+            scope.verify(lab, keys[1])
+    # A scope signed with a duplicate objective id is refused at verify, by the schema check.
+    hand = with_blocks([OBJECTIVE, dict(OBJECTIVE, text="Other words.")])
+    lab.write_text(yaml.safe_dump(hand))
+    signature = scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(lab)))
+    scope.signature_path(lab).write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema: .*objectives\\[1\\]\\.id"):
+        scope.verify(lab, keys[1])
+
+
 # One host has one model endpoint. Scope matching reads a target case folded with one trailing dot
 # removed (naming.canonical_target), so two ai_endpoints entries for one host under two spellings would each be picked by
 # a call spelled its way. A signed scope that holds two such entries is refused at verify; the reason names the entries

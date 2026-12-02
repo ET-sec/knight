@@ -109,6 +109,25 @@ provider = "off"
 # input_usd_per_million_tokens = "<dollars>"
 # output_usd_per_million_tokens = "<dollars>"
 
+# The local model a tool's model calls go to, when its profile declares
+# model_pipe (src/knight/modelpipe.py). The tool makes them on its standard
+# streams and the harness makes each one here, so the tool's guard still
+# opens one address. With provider = "off" every such call is refused before
+# it starts. The table takes the keys [advisor] takes, with these rules:
+# provider is "ollama" or "off", since a target can shape a tool's prompts
+# and so they go to no hosted provider whatever the scope's model_policy;
+# digest is required; base_url is on a loopback address; and prices are not
+# taken, since a local model has no bill. Every call counts against the
+# signed scope's model budgets with the advisor's, and a call runs only when
+# the scope's limits set model_calls_max or tokens_max.
+[model_pipe]
+provider = "off"
+# model = "gemma4:e4b"
+# base_url = "http://127.0.0.1:11434"
+# digest = "<64 hex digits>"
+# timeout_seconds = 120
+# max_tokens = 1024
+
 # Rule sets ai-1 and mcp-1 (rules/ai_1.py, rules/mcp_1.py, `knight plan
 # --rules ai-1`). Each plans what web-1 plans, then the agent fingerprint probe
 # on every HTTP port and its own lane's calls on what the signed scope lists.

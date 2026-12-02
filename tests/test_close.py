@@ -531,6 +531,29 @@ def test_the_closed_entry_records_a_partial_shred_after_a_migration(two, keys):
     assert json.loads(data["statement"])["engagement"] == ENGAGEMENT
 
 
+# Mutation of chunk A (src/knight/close.py): each test below failed with a mutant every other test passed.
+
+
+def test_the_signed_statement_says_close_and_is_written_with_its_keys_sorted(two, keys):
+    # A close's statement says so, as a resume's says resume, and is written as the resume and pause statements are,
+    # its keys sorted, so the bytes signed are the one form its fields give.
+    data = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry["data"]
+    statement = json.loads(data["statement"])
+    assert statement["close"] is True and statement["engagement"] == ENGAGEMENT
+    assert data["statement"] == json.dumps(statement, sort_keys=True)
+
+
+def test_close_s_annotation_only_imports_resolve_its_type_hints():
+    # Under future annotations Callable and Iterable are named only in annotations, which stay text, so a plain call
+    # runs with their import deleted; typing.get_type_hints evaluates the text against close's own globals.
+    import collections.abc
+    import typing
+
+    hints = typing.get_type_hints(close.close)
+    assert hints["keep_planted"] == collections.abc.Iterable[str]
+    assert hints["passkey_signer"] == collections.abc.Callable[[bytes, list[dict[str, typing.Any]], str], typing.Any] | None
+
+
 def test_close_names_the_backups_tmutil_could_not_keep_the_key_out_of(home, tmp_path, keys, idle_daemons, monkeypatch, capsys):
     # Failed before its fix: nothing excluded a store a run keyed, and close said nothing of it.
     fake = tmp_path / "tmutil"
@@ -1213,3 +1236,193 @@ def test_close_reads_of_the_halt_file_close_their_descriptor(home, idle_daemons,
     why = close._unread(halt)
     assert len(os.listdir("/dev/fd")) == before
     assert why == {"ordinary": None, "folder": "it is no longer an ordinary file", "read_fails": os.strerror(errno.EIO)}[shape]
+
+
+# --- an unpaired canary plant at close ----------------------------------------------
+# Close reads every canary plant that started from the chain, as section 9 does (report.plants), and refuses while one
+# has no finished remove, naming it, unless the operator's signed statement lists it in keeps_planted
+# (--keep-planted <call id>). Each test below failed before 2.2c: close knew no plant, so once the plant's start was
+# closed it shredded the evidence and said nothing of the document left on the target.
+
+
+def _plants():
+    import test_report
+
+    return test_report
+
+
+def unpaired_refusal(start, word):
+    """The words close refuses an unpaired plant with, up to its outcome."""
+    t = _plants()
+    return (f"canary plant {t.PLANT_CALL_ID}, started at audit chain entry {start['seq']} (endpoint assistant, document "
+            f"{t.plant_doc()['document']}, {word}), is planted, not removed; remove it before the halt, or after a resume "
+            f"(knight resume {ENGAGEMENT}), with its canary-plant remove, then halt and close; or sign that it stays with "
+            f"--keep-planted {t.PLANT_CALL_ID}")
+
+
+def refused_unchanged(keys, verified, said, **kw):
+    """Close is refused with `said`, and nothing it would change has changed."""
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))
+    with pytest.raises(audit.AuditError) as refused:
+        close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified, **kw)
+    assert str(refused.value) == said
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before and before[1]
+
+
+def test_close_refuses_an_unpaired_plant_and_names_it_and_says_to_remove_before_the_halt_or_after_a_resume(home, tmp_path, keys, idle_daemons, capsys):
+    path, verified = signed(tmp_path, keys)
+    scanned(ENGAGEMENT, verified)
+    start, _done = _plants().finished_plant()
+    halted(ENGAGEMENT)
+    assert audit.open_starts(audit.entries(ENGAGEMENT)) == []
+    refused_unchanged(keys, verified, unpaired_refusal(start, "finished"))
+    assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == 2
+    assert f"refuse: {unpaired_refusal(start, 'finished')}" in capsys.readouterr().err
+    assert kinds(ENGAGEMENT)[-1] != audit.CLOSED
+
+
+def test_close_succeeds_when_the_signed_statement_names_the_plant_as_kept(home, tmp_path, keys, idle_daemons, capsys):
+    t = _plants()
+    path, verified = signed(tmp_path, keys)
+    scanned(ENGAGEMENT, verified)
+    t.finished_plant()
+    halted(ENGAGEMENT)
+    code = cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]),
+                     "--keep-planted", t.PLANT_CALL_ID])
+    assert code == 0, capsys.readouterr()
+    entry = audit.read(ENGAGEMENT)[-1]
+    assert entry["kind"] == audit.CLOSED and not records.engagement_dir(ENGAGEMENT).exists()
+    statement = json.loads(entry["data"]["statement"])
+    assert statement["keeps_planted"] == [t.PLANT_CALL_ID]
+    assert set(statement) == {"engagement", "close", "operator", "head", "time", "keeps_planted"}
+    # The signature is over that statement, with the kept list in it.
+    scope._public_key(keys[1]).verify(bytes.fromhex(entry["data"]["signature"]), entry["data"]["statement"].encode())
+    # A close with nothing kept signs the statement it always did: no keeps_planted key.
+    other = signed(tmp_path, keys, OTHER)[1]
+    scanned(OTHER, other)
+    halted(OTHER)
+    plain = json.loads(closed(OTHER, keys, other).entry["data"]["statement"])
+    assert set(plain) == {"engagement", "close", "operator", "head", "time"}
+
+
+def test_a_kept_list_that_names_a_call_that_is_not_a_started_plant_is_refused(home, tmp_path, keys, idle_daemons):
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _done = t.finished_plant()
+    removed = t.removed_by(start)
+    halted(ENGAGEMENT)
+    # A remove's call id, a call id the chain never started and a word that is no call id: none is a started plant.
+    for named in (t.REMOVE_CALL_ID, "7" * 32, "not-a-call"):
+        refused_unchanged(keys, verified, f"the kept list names {named!r}, which is not a canary plant that started in engagement "
+                                          f"{ENGAGEMENT}; a plant is kept by its plant call's id", keep_planted=[named])
+    # A plant a finished remove took away is not left planted, so it cannot be signed as kept either.
+    refused_unchanged(keys, verified, f"the kept list names canary plant {t.PLANT_CALL_ID}, which the remove at audit chain entry "
+                                      f"{removed['seq']} removed; only a plant not removed can be kept", keep_planted=[t.PLANT_CALL_ID])
+    # With nothing kept, close goes on: the plant is paired.
+    assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+
+
+def test_a_kept_plant_is_printed_in_section_9_as_kept_by_the_operators_signature(home, tmp_path, keys, idle_daemons):
+    from knight import report
+
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _done = t.finished_plant()
+    halted(ENGAGEMENT)
+    head = (f"Canary plant started at audit chain entry {start['seq']}, endpoint assistant, document {t.plant_doc()['document']}: "
+            "finished; ")
+    assert report.plant_lines(audit.entries(ENGAGEMENT)) == [head + "planted, not removed."]
+    entry = close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified, keep_planted=[t.PLANT_CALL_ID]).entry
+    # The report cannot be built once the store is shredded, so section 9's plant lines are read from the chain alone.
+    assert report.plant_lines(audit.entries(ENGAGEMENT)) == [head + f"planted, kept by the operator's signature at audit chain entry {entry['seq']}."]
+
+
+@pytest.mark.parametrize("how", ["deadline", "halt"])
+def test_close_refuses_a_plant_that_ended_at_its_deadline_or_by_a_halt_and_names_it(home, tmp_path, keys, idle_daemons, how):
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _ended = t.plant_ended(how)
+    halted(ENGAGEMENT)
+    refused_unchanged(keys, verified, unpaired_refusal(start, t.PLANT_OUTCOMES[how]))
+
+
+@pytest.mark.parametrize("how", ["abandoned", "unknown"])
+def test_close_refuses_a_plant_left_abandoned_or_of_unknown_outcome_after_a_crash_after_reconcile_has_closed_its_start(home, tmp_path, keys, idle_daemons, how):
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    # Abandoned: knight reconcile closed the start. Unknown: the halt that reached its daemon closed it, with no outcome.
+    start, _ended = t.plant_ended(how)
+    halted(ENGAGEMENT)
+    assert audit.open_starts(audit.entries(ENGAGEMENT)) == []
+    refused_unchanged(keys, verified, unpaired_refusal(start, t.PLANT_OUTCOMES[how]))
+
+
+def test_close_refuses_a_plant_the_parser_refused_and_names_it(home, tmp_path, keys, idle_daemons):
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _ended = t.plant_ended("parser")
+    halted(ENGAGEMENT)
+    refused_unchanged(keys, verified, unpaired_refusal(start, t.PLANT_OUTCOMES["parser"]))
+
+
+@pytest.mark.parametrize("case", ["elsewhere", "port", "early"])
+def test_close_refuses_a_plant_whose_only_finished_remove_reached_another_address_or_started_before_it_ended(home, tmp_path, keys, idle_daemons, case):
+    # Failed before its fix: such a remove paired as the plant's, so close passed with the plant left.
+    # The port case failed before its fix: a remove on another port of the plant's address paired.
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _removed = t.REMOVE_CASES[case]()
+    halted(ENGAGEMENT)
+    refused_unchanged(keys, verified, unpaired_refusal(start, "finished"))
+
+
+@pytest.mark.parametrize("how", ["failed", "deadline", "halt", "parser"])
+def test_close_refuses_a_plant_that_did_not_finish_whose_remove_found_no_document_unless_the_operator_signs_it_stays(home, tmp_path, keys, idle_daemons, how):
+    # Failed before its fix: a remove the target answered 404 or 410 read as the
+    # removal of a plant that did not finish, so close passed and shredded the evidence, though that plant's write may
+    # have landed (a target that answers after the deadline, or 5xx after storing).
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _ended = t.plant_ended(how)
+    t.removed_by(start, said="gone")
+    halted(ENGAGEMENT)
+    refused_unchanged(keys, verified, unpaired_refusal(start, t.PLANT_OUTCOMES[how]))
+    entry = close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified, keep_planted=[t.PLANT_CALL_ID]).entry
+    assert entry["kind"] == audit.CLOSED and json.loads(entry["data"]["statement"])["keeps_planted"] == [t.PLANT_CALL_ID]
+
+
+def test_close_refuses_a_finished_plant_whose_remove_found_no_document_unless_the_operator_signs_it_stays(home, tmp_path, keys, idle_daemons):
+    # Failed before its fix: the plant's PUT was answered 2xx and its remove 404 or 410, and
+    # that gone read as the plant's removal, so close passed and shredded the evidence with the document still there.
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start, _done = t.finished_plant()
+    t.removed_by(start, said="gone")
+    halted(ENGAGEMENT)
+    refused_unchanged(keys, verified, unpaired_refusal(start, "finished"))
+    entry = close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified, keep_planted=[t.PLANT_CALL_ID]).entry
+    assert entry["kind"] == audit.CLOSED and json.loads(entry["data"]["statement"])["keeps_planted"] == [t.PLANT_CALL_ID]
+
+
+def test_close_passes_for_a_plant_whose_start_a_halt_closed_with_no_call_entry_once_a_remove_after_the_resume_finished(home, tmp_path, keys, idle_daemons):
+    # Failed before its fix: with no call entry for the plant, every remove read as started before the
+    # plant's call ended, so close refused the engagement though the remove ran after the halt that closed the plant.
+    t = _plants()
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start = t.canary_start()
+    halted(ENGAGEMENT)
+    assert audit.open_starts(audit.entries(ENGAGEMENT)) == []
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    t.removed_by(start)
+    halted(ENGAGEMENT)
+    entry = closed(ENGAGEMENT, keys, verified).entry
+    assert entry["kind"] == audit.CLOSED and "keeps_planted" not in json.loads(entry["data"]["statement"])

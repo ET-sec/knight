@@ -63,20 +63,20 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "playwright"]
+                                                               "pyrit", "playwright"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
     rows = {row.tool: row for row in supply.trust_rows()}
     catalog = tools.rows()
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
-    assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan"}
+    assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "playwright": "none"}
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "playwright": "none"}
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
@@ -118,9 +118,9 @@ def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
 
 
 def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
-    # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak, and
-    # mcp-scan, Snyk Agent Scan, on garak's conditions.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan"})
+    # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak,
+    # mcp-scan, Snyk Agent Scan, on garak's conditions, and PyRIT on the same conditions.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
 
 
 def test_the_trust_table_has_no_opa_row(table):

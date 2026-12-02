@@ -231,23 +231,43 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert rows["nmap"]["exec_sha256"] == {"scout/nmap": nmap}
     assert rows["zap"]["exec_sha256"] == {"web/zap/active": active, "web/zap/baseline": zap}
     assert rows["replay"]["exec_sha256"] == {"web/replay/request": None, "web/replay/active": None, "web/replay/send": None}
+    # Each canary-plant profile needs the call's port, and the remove the plant call whose document it deletes, so
+    # neither hashes until a call names its inputs.
+    assert rows["canary-plant"]["exec_sha256"] == {"ai/canary-plant/plant": None, "ai/canary-plant/remove": None}
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
-    # docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call, mcp/mcp-call/call_token (since K4)
-    # and web/zap/active and web/replay/send (since M3b pull request 2, with no hash until a call
-    # names its inputs) as the exploit class profiles tools list hashes, and say no capture class
-    # profile has a file. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
+    # README.md, docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and
+    # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
+    # with no hash until a call names its inputs), and ai/canary-plant/plant, ai/canary-plant/remove and
+    # ai/pyrit/red_teaming as the exploit class profiles with a file, and say no capture class
+    # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
     # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
     # grandfathered Metasploit. A new exploit or capture class profile with a hash fails here, so the scope.md example
     # is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
-        "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send"}
+        "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
+        "ai/pyrit/red_teaming"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
     entries = [line for line in example.splitlines() if line.lstrip().startswith("- {")]
     assert entries and not [line for line in entries if "tool: zap" in line and "profile: active" in line]
     assert "web/zap/active" not in example
+    # The README's sentence and the two docs' name each of those profiles, and none
+    # dates one by a step of an internal plan.
+    exploit = sorted(name for name, klass in classes.items() if klass == "exploit")
+    lead = "The exploit class profiles with a file today are "
+    readme = (ROOT / "README.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
+    # replay's send joined at the fold onto main, where it is an exploit class profile with a file.
+    owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's"}
+    for name in exploit:
+        lane_tool_profile = name.split("/")
+        assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
+    for doc in ("docs/scope.md", "docs/architecture.md"):
+        said = (ROOT / doc).read_text(encoding="utf-8").split(lead, 1)[1].split(", and no capture class profile has one", 1)[0]
+        assert "step 2.5" not in said, doc
+        for name in exploit:
+            assert f"`{name}`" in said, (doc, name)
 
 
 # Knight's agent fingerprint probe entered the catalog as proposed, and became current with
@@ -348,9 +368,10 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once; the holder, the mcpfuzz folder, the egress proxy and the
-    # agent probe are harness images too, and zap-active carries no tool.lock of its own (it builds from the
-    # line zap/tool.lock locks), so it is built here; the third-party folders are left to knight tools install.
-    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
+    # agent probe and the canary tool are harness images too, and zap-active carries no tool.lock of its
+    # own (it builds from the line zap/tool.lock locks), so it is built here; the third-party folders are left to
+    # knight tools install.
+    assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
     assert "osint: knight-osint:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
@@ -363,7 +384,7 @@ def test_tools_build_refuses_a_locked_folder_and_still_builds_in_house_ones(tmp_
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["agent-probe", "broker", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
+    assert built == ["agent-probe", "broker", "canary", "egress", "guard", "holder", "mcp-call", "mcpfuzz", "osint", "replay", "zap-active"]
     out = capsys.readouterr().out
     assert "guard: knight-guard:x" in out
     for folder in ("crawler", "naabu", "nmap", "zap"):
@@ -521,7 +542,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the eighteen Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the twenty Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -538,10 +559,11 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The eighteen Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The twenty Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # The images whose cleanup compiles the standard library first (the lab's seven do not).
-COMPILED = {"agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "replay"}
+COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
+            "replay"}
 
 
 def probed(tag: str) -> dict:
@@ -552,12 +574,12 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the eighteen Python images, built as it is built for real: the crawler, garak and Snyk Agent
-    Scan as the debut install's images (images.ensure), Knight's own eight by images.ready, and the lab's seven by the
+    """The tag of one of the twenty Python images, built as it is built for real: the crawler, garak, PyRIT and Snyk
+    Agent Scan as the debut install's images (images.ensure), Knight's own nine by images.ready, and the lab's seven by the
     lab's compose file, as the lab job builds them (Q-B), under compose's own tags."""
-    if name in ("agent-scan", "crawler", "garak"):
+    if name in ("agent-scan", "crawler", "garak", "pyrit"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("agent-probe", "broker", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay"):
+    if name in ("agent-probe", "broker", "canary", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay"):
         return images.ready(name, daemon=daemons.lanes())
     from knight import lab
     service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),
@@ -816,6 +838,29 @@ def test_tools_list_and_the_advisor_menu_offer_mcp_scan_as_its_inspect_profile(c
     (item,) = [m for m in advisor.menu() if m["tool"] == "mcp-scan"]
     assert (item["lane"], item["profile"], item["class"]) == ("mcp", "inspect", "scan")
     assert set(item["inputs"]) == {"port", "port_profile"} and item["inputs"]["port_profile"]["values"] == ["inspect"]
+
+
+# With its grandfathered key off and its red_teaming profile in, PyRIT is listed as runnable, built from
+# pyrit/, as an exploit class profile, which the gate allows only behind a signed approval. The advisor menu never
+# offers it (advisor.NOT_ON_MENU). Failed before: pyrit was grandfathered, so tools list named no runnable
+# profile for it and printed its milestone instead.
+def test_tools_list_offers_pyrit_behind_an_approval_and_the_advisor_menu_does_not(capsys):
+    from knight import advisor
+
+    assert "pyrit" not in tools.grandfathered()
+    entry = tools.catalog()["pyrit"]
+    assert entry["class"] == "exploit" and entry["profiles"] == {"red_teaming": "exploit"}
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("pyrit "))
+    assert "runs as: ai/pyrit/red_teaming" in lines[at + 1] and "grandfathered" not in lines[at + 1]
+    assert cli.main(["tools", "list", "--json"]) == 0
+    rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["pyrit"]["runnable"] == ["ai/pyrit/red_teaming"] and rows["pyrit"]["builds"] == ["pyrit"]
+    assert rows["pyrit"]["grandfathered"] is None
+    # The port and the objective have no default, so the hash waits for a call that names them.
+    assert rows["pyrit"]["exec_sha256"] == {"ai/pyrit/red_teaming": None}
+    assert "pyrit" in advisor.NOT_ON_MENU and not [m for m in advisor.menu() if m["tool"] == "pyrit"]
 
 
 # tools.parse_catalog read catalog/tools.yaml with yaml.safe_load,

@@ -2029,6 +2029,24 @@ def bare_python(tmp_path: Path, site: Path) -> str:
     return str(venv / "bin" / "python")
 
 
+def test_check_repo_on_a_python_with_scripts_requirements_alone_imports_every_module_its_checks_read(
+        tmp_path: Path) -> None:
+    # src/knight/verify/ai.py imported knight.parse at its top, parse imports
+    # defusedxml, and check_ai_verification imports knight.verify.ai, so on the repo-checks job, which installs
+    # scripts/requirements.txt alone, python scripts/check_repo.py ended in ModuleNotFoundError. The whole run test
+    # above uses the test Python, which has every package, so it passed. Here the checker runs as that job runs it, on
+    # a Python with PyYAML alone (bare_python), so a module any check imports that reaches another third party package
+    # fails this test. The child's `PYTHONPATH` names only that PyYAML: the tests/noanchor shim imports knight modules
+    # that need packages this Python lacks, and the checker reads no anchor.
+    root = checker_tree(tmp_path / "repo")
+    site = tmp_path / "site"
+    python = bare_python(tmp_path, site)
+    done = subprocess.run([python, "scripts/check_repo.py"], cwd=root, capture_output=True, text=True, timeout=900,
+                          check=False, env=childenv.child_env(tmp_path / "home", PYTHONPATH=str(site)))
+    assert "ModuleNotFoundError" not in done.stderr, done.stderr[-4000:]
+    assert SUMMARY.fullmatch(done.stdout.splitlines()[-1] if done.stdout else ""), (done.stdout[-2000:], done.stderr[-4000:])
+
+
 @pytest.mark.parametrize("argv", [["scripts/check_repo.py"], ["-m", "scripts.check_repo"]], ids=["script", "module"])
 def test_one_whole_run_of_check_repo_looks_up_nothing_outside_its_list_in_scripts_src_or_the_root(
         tmp_path: Path, argv: list[str]) -> None:

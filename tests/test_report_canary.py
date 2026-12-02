@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 import canary
-from knight import findings, parsers, run
+from knight import findings, parsers, run, verifier
 from test_report import keys  # noqa: F401 - a fixture
 from test_run import home  # noqa: F401 - a fixture
 
@@ -283,6 +283,10 @@ LISTED = {
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
+    "canary_plant_v1": "its records go to the field canary_documents, which no module under src/knight but parse, run and verifier names, so no section reads it",
+    # M5 PR2 2.6: the PyRIT field is written by run and declared by parse alone, as the canary-plant field is. 2.7b: the
+    # verifier reads both to judge the ai lane's sessions, and the verdict entry it writes is one no section reads.
+    "pyrit_attack_v1": "its records go to the field pyrit_turns, which no module under src/knight but parse, run and verifier names, so no section reads it",
 }
 
 
@@ -313,6 +317,14 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             assert entry.record_field in run.REFUSED_FIELDS, parser
         elif why.startswith("a sensor"):
             assert parser in parsers.SENSORS
+        elif "no section reads it" in why:
+            # The canary-plant field is written by run and declared by parse; a report or finding module
+            # that read it would name it, and would need a canary record of it. The verifier reads it for the ai
+            # lane's verdict entry (verifier.AI_VERDICT), a kind the report does not read, which the check below holds.
+            readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
+                       if entry.record_field in p.read_text(encoding="utf-8") and p.name not in ("parse.py", "run.py", "verifier.py")]
+            assert verifier.AI_VERDICT not in report_kinds(), parser
+            assert entry.kind == "tool" and not readers, (parser, readers)
         else:
             assert entry.kind == "osint", parser
 
@@ -360,7 +372,18 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # run.execute for a proxied call, which the canary does not make; tests/test_report.py makes one on the
              # fake backend and holds the sanitized tier to the name's host handle.
              "egress_authority": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend",
-             "egress_authority_end": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend"}
+             "egress_authority_end": "planted by tests/test_report.py's section 9 cases through run.execute on the fake backend",
+             # Section 9's canary plant list (2.2c) reads a plant's call_started entry and the engagement_closed entry
+             # that signs a plant kept. The canary makes no canary-plant call and closes no engagement; tests/test_report.py
+             # writes a plant's call_started entry for its section 9 cases and pins their golden pair, and
+             # tests/test_close.py closes an engagement that keeps a plant and reads its section 9.
+             "call_started": "planted by tests/test_report.py's section 9 plant cases, which write a canary-plant call's entry",
+             "engagement_closed": "planted by tests/test_close.py, which signs a plant kept at close and reads section 9",
+             # Section 9 reads both (report.closing_entry): each closes a plant's start as
+             # audit.open_starts does. The canary makes no canary-plant call, so none is closed; tests/test_report.py's
+             # section 9 cases write a slot_release through knight reconcile and a halt_incomplete through audit.halt.
+             "slot_release": "planted by tests/test_report.py's section 9 cases through reconcile, closing a plant left unstopped",
+             "halt_incomplete": "planted by tests/test_report.py's section 9 cases through audit.halt, its plant's daemon replaced"}
 
 
 def appended_kinds():

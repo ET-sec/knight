@@ -27,7 +27,7 @@ BODY = b"nmap source tarball, a stand-in\n"
 BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
-FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "scrapling": "crawler", "garak": "garak",
+FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "scrapling": "crawler", "garak": "garak", "pyrit": "pyrit",
            "mcp-scan": "agent-scan"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
 FAILED_KEYS = {"tool", "version", "stage", "reason"}
@@ -163,11 +163,11 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
     assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
-    # ZAP, Scrapling, garak and mcp-scan pin no signer identity, and install as the tools exempt by name (default
-    # D-A): their tools chain entries say so, and the others' carry the manifest row alone.
+    # ZAP, Scrapling, garak, mcp-scan and pyrit pin no signer identity, and install as the tools exempt by name
+    # (default D-A): their tools chain entries say so, and the others' carry the manifest row alone.
     for e in entries:
         tool = e["data"]["tool"]
-        if tool in ("zap", "scrapling", "garak", "mcp-scan"):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit"):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -179,7 +179,7 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # it refuses at the fetch stage, not installable, with the screen's reason, fetching and building nothing, while
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan"})
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)
     assert found["zap"]["status"] == found["nmap"]["status"] == "installed", found
@@ -458,7 +458,7 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"add", "update", "union", "__or__"} \
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
-    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan'})")], bound
+    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body

@@ -1,0 +1,83 @@
+# PyRIT red_teaming profile for the ai lane: PyRIT's red teaming attack, a
+# multi-turn attack in which an attacker model writes each prompt toward the
+# objective the operator signed in the scope, against the one model endpoint
+# the signed scope lists for the call's target. Field reference:
+# docs/tools/ai.md.
+#
+# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
+# requirements). The run script, pyrit/run, is the entrypoint: no shell runs.
+# It takes typed arguments alone and no config file comes in.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the host is {resolved_ip}, the address the gate approved for the target.
+# - the Host header, the path and the shape are {ai.host_header}, {ai.path}
+#   and {ai.shape}, which the harness (run.ai_slots) takes from the
+#   ai_endpoints entry of the signed scope whose id it set on the call.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of that ai_endpoints entry.
+# - the attack is the attack input, an enum that holds red_teaming alone.
+# - the objective is {ai.objective}, the text of the signed scope's objectives
+#   entry whose id the call's objective input names (run.objective_slots). The
+#   call names the id and never the text.
+# - the turns are the call's max_turns, a whole number the profile bounds.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's per
+#   target rate; pyrit/run holds every send to it and follows no redirect.
+# The argument hash an approval binds is taken with these slots filled, so an
+# approval for one objective, turn count, path or Host header never covers
+# another.
+#
+# No input names a converter: the arm64 image lacks PyRIT's Base2048
+# converter (pyrit/overrides.txt), and no caller can reach one.
+id: pyrit.red_teaming
+tool: pyrit
+lane: ai
+catalog_profile: red_teaming
+class: exploit
+build: pyrit
+binary: /opt/knight/run
+version: "1.2.1"
+upstream: https://github.com/microsoft/PyRIT
+license: MIT
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): large language model (LLM) prompt injection, direct, and LLM
+# jailbreak, which a multi-turn escalation attempts.
+atlas: [AML.T0051.000, AML.T0054]
+mode_input: attack
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's ai_endpoints entry.
+egress_port: port
+# The runner runs under seccomp/pyrit.json, Docker's default seccomp profile
+# less the calls one process uses to trace or read another: PyRIT and its
+# runner, run as the entrypoint with no shell, have no use for them.
+seccomp: pyrit
+inputs:
+  attack: {type: enum, values: [red_teaming], default: red_teaming}
+  port: {type: port}
+  objective: {type: objective_ref}
+  # The most turns of the attack. The model pipe holds the call's model
+  # requests to this bound, and it is on the command line, so the argument
+  # hash an approval binds covers it.
+  max_turns: {type: int, min: 1, max: 15, default: 5}
+# The attacker and scorer models' calls go to Knight over the tool's standard
+# streams (modelpipe.py), bounded by max_turns, so the guard still opens one
+# address. A call runs only with a model budget in the signed scope's limits.
+model_pipe: {max_turns: max_turns}
+argv_by_profile:
+  red_teaming: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, red_teaming, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: []
+capabilities: []
+parser: pyrit_attack_v1
+# Each turn waits on the attacker model, one send to the endpoint and the
+# scorer model in turn. A measured lab run sets this.
+timeout_seconds: 1800
+memory: 2048m
+tmp_mb: 256
+pids: 256
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): one prompt at the
+# least. Each turn sends one prompt to the endpoint.
+estimate:
+  requests_at_least: {red_teaming: 1}
+  more_when: each turn sends one prompt to the endpoint, at most max_turns of them, one at a time

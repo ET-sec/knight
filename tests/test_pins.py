@@ -427,14 +427,15 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # four unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the crawler; the dev requirements in each of the milestone Windows workflow's
-    # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; and
-    # Snyk Agent Scan's one.
+    # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
+    # Agent Scan's one; and PyRIT's two, its build backend and then its requirements.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "agent-scan/Dockerfile",
-                                                  "crawler/Dockerfile", "garak/Dockerfile"]
-    assert len(installs) == 25
+                                                  "crawler/Dockerfile", "garak/Dockerfile", "pyrit/Dockerfile"]
+    # Twenty-seven: the fourth unit shard brought two, and PyRIT two.
+    assert len(installs) == 27
 
 
 def apk(root, rel, text):
@@ -652,6 +653,7 @@ def test_the_real_repository_records_a_uv_version_for_its_uv_locks():
         "agent-scan/requirements.txt",
         "crawler/requirements.txt",
         "garak/requirements.txt",
+        "pyrit/requirements.txt",
         "requirements-dev.txt",
         "scripts/requirements-semgrep.txt",
     }

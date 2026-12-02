@@ -4594,3 +4594,67 @@ def test_docker_run_forwards_the_oast_callback_to_the_guard(backend, monkeypatch
     assert seen[-1] == {"callback": "172.18.0.9", "callback_port": 8888, "oast": True}
     box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda up: None, ran=lambda: None)
     assert seen[-1] == {"callback": None, "callback_port": None, "oast": False}
+
+
+# --- M5 PR2 2.3: a tool's model calls on its standard streams ---------------------------------------------------
+# The model pipe's feed is the tool's standard input, as a key's is, and only for a call whose profile declares the
+# pipe. Each test failed before 2.3: Docker.run and the fake took no `pipe`, and container had no check_pipe.
+
+PIPE_TOOL = profile.Profile({**UNWRAPPED.data, "model_pipe": {"max_turns": "turns"}})
+
+
+def a_pipe(written: bytes = b"\x01\x11\x00\x00\x00\x00\x00\x00"):
+    def feed(stream, ended):
+        stream.write(written)
+        stream.flush()
+
+    return feed
+
+
+def test_a_model_pipe_call_runs_with_its_stdin_open_and_the_pipe_as_its_feed(cli):
+    (cli.folder / "tool_reads_to_eof").touch()
+    container.Docker(daemons.lanes()).run(PIPE_TOOL, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, pipe=a_pipe())
+    assert cli.names() == ["guard_start", "tool_run", "tool_stdin_eof", "tool_end", "guard_remove"]
+    assert cli.sent("tool_stdin.bin") == b"\x01\x11\x00\x00\x00\x00\x00\x00"
+    plain = dockerargv.args(
+        container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes())
+    )
+    at = plain.index("--entrypoint")
+    memory = plain[plain.index("--memory") + 1]
+    assert dockerargv.args(cli.argv("tool_run")) == [*plain[:at], "--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i", *plain[at:]]
+
+
+def an_egress_proxy():
+    from test_container_egress import a_proxy  # imported here: that module imports this one
+
+    return {"egress": a_proxy()}
+
+
+REFUSED_PIPES = {
+    "undeclared": (UNWRAPPED, dict, GUARDED, True, r"^nmap\.service_scan declares no model_pipe, so its standard input carries no model frames$"),
+    "with-a-key": (profile.Profile({**PIPE_TOOL.data, "credential_delivery": "stdin", "reads_key_once": True}), lambda: {"credential": a_key()}, GUARDED, True,
+                   r"^a call's standard input carries its key or its model pipe, not both$"),
+    "with-a-broker": (PIPE_TOOL, lambda: {"broker": a_launch()}, GUARDED, True, r"^a call's model pipe never runs beside a broker$"),
+    "with-an-egress-proxy": (PIPE_TOOL, an_egress_proxy, replace(GUARDED, port=443), True, r"^a call's model pipe never runs beside an egress proxy$"),
+    "wrapped": (profile.Profile({**PIPE_TOOL.data, "output": {"scan.xml": {"max_bytes": 1024}}}), dict, GUARDED, True,
+                r"^a wrapped tool's standard input is its control stream and carries no model frames$"),
+    "declared-handed-none": (PIPE_TOOL, dict, GUARDED, False, r"^nmap\.service_scan declares a model_pipe, and the call was handed none$"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_PIPES))
+def test_a_model_pipe_goes_only_to_a_call_that_declares_one(backend, case):
+    box, log, _ = backend
+    prof, make, spec, handed, why = REFUSED_PIPES[case]
+    with pytest.raises(container.RunError, match=why):
+        box.run(prof, ARGV, "knight-nmap:test", spec, name=NAME, stopped=asking(log), pipe=a_pipe() if handed else None, **make())
+    assert log == []
+
+
+def test_a_model_pipe_that_is_no_feed_is_refused_before_anything_runs(backend):
+    # Mutation of chunk A: with check_pipe's feed check deleted, a pipe that is not callable went on to the run on a
+    # profile that declares one, as every test above still passed.
+    box, log, _ = backend
+    with pytest.raises(container.RunError, match=r"^a call's model pipe is a feed, not bytes$"):
+        box.run(PIPE_TOOL, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), pipe=b"frames")
+    assert log == []

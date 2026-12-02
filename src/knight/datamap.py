@@ -814,6 +814,7 @@ ROWS: tuple[Row, ...] = (
         lifetime='nothing kept',
         sites=(
             ('src/knight/cli.py', '_quiet_stdout'),
+            ('src/knight/modelpipe.py', 'decoded'),
             ('src/knight/sandbox.py', 'parse'),
         ),
     ),

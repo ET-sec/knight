@@ -86,12 +86,13 @@ def test_the_checker_names_a_profile_with_a_duplicate(tree):
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Twenty-two profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and mcp
-    # lanes' eight (garak, Snyk Agent Scan, mcp-fuzz's authorization, definitions, protocol and audience, and
-    # mcp-call's call and call_token) name ATLAS ids under atlas, which the checker reads as well. The agent probe's
-    # is a scout profile with ATT&CK ids; zap.active and replay.active are the web
-    # lane's exploit profiles, and replay.send the replay that changes state.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 22
+    # Twenty-five profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # mcp lanes' eleven (garak, Snyk Agent Scan, mcp-fuzz's authorization, definitions, protocol and audience, mcp-call's
+    # call and call_token, canary-plant's plant and remove, and PyRIT's red_teaming) name ATLAS ids under atlas, which
+    # the checker reads as well. The agent probe's is a scout profile with ATT&CK ids; zap.active and
+    # replay.active are the web lane's exploit profiles, and replay.send the replay
+    # that changes state.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 25
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

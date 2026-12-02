@@ -246,6 +246,64 @@ def test_the_mcp_call_profiles_run_under_a_knight_seccomp_profile_cut_by_the_flo
         assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
 
 
+
+def test_the_canary_plant_profiles_run_under_a_knight_seccomp_profile_cut_by_the_floor():
+    """The canary-plant plant and remove profiles are exploit class under
+    runc, so each names seccomp/canary.json, cut by the same five names as mcp-call and by at least the floor, its
+    SHA-256 bound into the call's exec_sha256, and the container runs under a copy of those bytes. Failed before the
+    change: both profiles named no seccomp, so profile.load refused them."""
+    import os
+
+    import dockerargv
+
+    from knight import binding, container, daemons, profile
+
+    default = (SECCOMP / "docker-default.json").read_bytes()
+    names = removal(SECCOMP / "canary.remove")
+    assert {"ptrace", "process_vm_readv", "process_vm_writev"} <= set(names)
+    assert names == removal(SECCOMP / "mcp-call.remove")
+    data = (SECCOMP / "canary.json").read_bytes()
+    assert _script("make_seccomp").cut(default, names) == data
+    sha = hashlib.sha256(data).hexdigest()
+    for prof_name, inputs in (("plant", {"port": 80}), ("remove", {"port": 80, "plant": "0" * 32})):
+        prof = profile.load("ai", "canary-plant", catalog_profile=prof_name)
+        assert prof.seccomp == "canary"
+        assert prof.data["class"] == "exploit" and prof.data.get("isolation", "runc") == "runc" and "resolve_argv" not in prof.data
+        assert binding.members("ai", "canary-plant", prof_name, inputs)["seccomp_sha256"] == sha
+        words = dockerargv.args(container.container_argv(prof, ["canary-plant"], "container:knight-canary-guard", "knight-canary", "r1", "lab-001", "ai",
+                                                         "knight-canary:test", daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, sha)))
+        copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{sha}.json"
+        assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
+
+def test_the_pyrit_red_teaming_profile_runs_under_a_knight_seccomp_profile_cut_by_the_floor():
+    """PyRIT's red_teaming profile is exploit class under runc, so it
+    names seccomp/pyrit.json, cut by the same five names as canary and mcp-call and by at least the floor, its SHA-256
+    bound into the call's exec_sha256, and the container runs under a copy of those bytes. Failed before the merge's
+    fix: the profile named no seccomp, so profile.load refused it."""
+    import os
+
+    import dockerargv
+
+    from knight import binding, container, daemons, profile
+
+    default = (SECCOMP / "docker-default.json").read_bytes()
+    names = removal(SECCOMP / "pyrit.remove")
+    assert {"ptrace", "process_vm_readv", "process_vm_writev"} <= set(names)
+    assert names == removal(SECCOMP / "canary.remove")
+    data = (SECCOMP / "pyrit.json").read_bytes()
+    assert _script("make_seccomp").cut(default, names) == data
+    sha = hashlib.sha256(data).hexdigest()
+    prof = profile.load("ai", "pyrit", catalog_profile="red_teaming")
+    assert prof.seccomp == "pyrit"
+    assert prof.data["class"] == "exploit" and prof.data.get("isolation", "runc") == "runc" and "resolve_argv" not in prof.data
+    inputs = {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": 3}
+    assert binding.members("ai", "pyrit", "red_teaming", inputs)["seccomp_sha256"] == sha
+    words = dockerargv.args(container.container_argv(prof, ["pyrit"], "container:knight-pyrit-guard", "knight-pyrit", "r1", "lab-001", "ai",
+                                                     "knight-pyrit:test", daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, sha)))
+    copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{sha}.json"
+    assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
+
+
 def test_a_profile_that_takes_a_finding_is_held_to_the_floor_whatever_its_own_class(tree):
     """The replay profile is class verify in its file, but a replay of exploit work is exploit
     class by the gate's call_class, so check_repo holds the seccomp profile it names to SECCOMP_FLOOR as it holds an

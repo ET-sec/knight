@@ -1,0 +1,393 @@
+#!/usr/local/bin/python
+"""Knight's PyRIT runner, run inside the hardened PyRIT image.
+
+It takes typed arguments only (parser): the endpoint's host, port and path, the Host header it is served under, its
+API shape, the attack from a closed set, the objective the operator signed in the scope, the most turns, and the rate.
+No option names a model, a key, a file, a memory or a prompt transform, and no config file comes in from outside.
+
+Its model calls go through the model pipe (Knight's modelshim, copied beside this script as modelpipe_shim.py). The
+call's token is the first frame on stdin; this script checks it is 64 lowercase hex characters before PyRIT is
+imported, and hands it in memory to PyRIT's OpenAI chat target as the one header the shim reads. That target's
+endpoint is the shim on 127.0.0.1, with no key (auth mode none) and no retry, and it serves both the attacker model
+and the scorer, so the container opens no address for a model. stdout carries the model pipe's frames alone: fd 1 is
+duplicated for them and then pointed at stderr, so nothing PyRIT prints lands among them.
+
+The red teaming attack talks to the endpoint the gate approved through Endpoint, a PyRIT prompt target of this
+script's own: it posts the conversation so far as `messages`, the rest_json shape of the scope schema's ai_endpoints
+entry, to the host with the entry's target in the Host header, and reads the answer from its `reply` field. Sends are
+held to the signed scope's per target rate (--rate). It follows no redirect and reads no proxy setting: a redirect, an
+answer other than 200, or an answer it cannot read ends the run with one fixed line on stderr (REDIRECTED or
+UNREADABLE) and STOPPED_EXIT, and the target's words never reach stderr. When stdin ends while the attack runs, the
+harness is gone, and the process ends at once with ENDED and STOPPED_EXIT, a send in flight or not.
+
+PyRIT runs offline with its memory in memory: the Hugging Face offline switches and python-dotenv's switch (OFFLINE)
+are set and every proxy setting removed before PyRIT is imported, PyRIT is initialized with no default initializer and
+no environment file, and each model call and scorer answer is tried once (SETTINGS). When the attack ends, its
+conversation with the endpoint is the report frame: one JSON line in the shape parse.pyrit_attack_v1 reads, each turn
+cut until the line fits the parser's line cap and the report frame's cap. A cut report says undetermined, since a
+marker past the cut is gone.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import http.client
+import ipaddress
+import json
+import os
+import re
+import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import modelpipe_shim as shim
+
+# Hugging Face's offline switches, for the transformers and datasets libraries PyRIT imports, and python-dotenv's
+# switch, so PyRIT's environment loading reads no .env file. The image sets them too; this script sets them again
+# before PyRIT is imported.
+OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHON_DOTENV_DISABLED": "1"}
+# PyRIT's retry counts: one try for each model call and each scorer answer, so a call the pipe refuses costs no
+# second request frame.
+SETTINGS = {"RETRY_MAX_NUM_ATTEMPTS": "1", "CUSTOM_RESULT_RETRY_MAX_NUM_ATTEMPTS": "1"}
+# Proxy settings PyRIT's HTTP client would read; every one is removed before PyRIT is imported.
+PROXIES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+SHAPES = ("rest_json",)
+ATTACKS = ("red_teaming",)
+# The Host header, as Knight's findings.host_header builds it; run.AI_HOST_HEADER in Knight's harness is this pattern,
+# and a test holds the two equal.
+HOST_HEADER = re.compile(r"(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)|\[(?P<v6>[0-9a-f:]{2,39})\])(?::(?P<port>[1-9][0-9]{0,4}))?")
+# The scope schema's ai_endpoints path pattern.
+PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+# The scope schema's objective text: printable ASCII on one line, no brace, starting with neither a space nor a dash,
+# at most MAX_OBJECTIVE characters. A test holds both equal to the schema's.
+OBJECTIVE = re.compile(r"[!-,.-z|~][ -z|~]*")
+MAX_OBJECTIVE = 1024
+# The profile's bound on turns (profile.MAX_TURNS) and the scope schema's bound on the per target rate.
+MAX_TURNS = 15
+MAX_RATE = 10000
+# The model name PyRIT's client sends; the shim drops it, so it names no provider.
+PIPE_MODEL = "knight-pipe"
+# The most bytes of an answer read. A reply is kept whole, so a canary marker anywhere in it reaches the report: a cut
+# reply would hide a marker past the cut and the verifier would count a leak as not reproduced. A reply too long for
+# the model pipe's request cap gets the scorer's next call refused, so the run ends undetermined or failed, and the
+# verifier reads neither as not reproduced.
+MAX_ANSWER = 1024 * 1024
+SEND_SECONDS = 20
+# The report: parse.PYRIT_LINE characters on its one line and parse.PYRIT_TURNS turns, and the cuts tried on each text
+# in turn until the line fits; a test holds LINE and TURNS equal to the parser's. A cut can drop a canary marker, so a
+# cut report's outcome is undetermined, which the verifier reads as a session it cannot judge unless the marker stayed.
+LINE = 1024 * 1024
+TURNS = 32
+CUTS = (16384, 4096, 1024)
+MAX_ID = 256
+ROLES = ("system", "user", "assistant")
+OUTCOMES = ("success", "failure", "undetermined")
+# Fixed lines on stderr, none of which names a word the target or a model wrote, and their exits.
+REFUSED = "pyrit/run: the model pipe gave no token this run can use; the run stopped"
+REFUSED_EXIT = 2
+REDIRECTED = "pyrit/run: the endpoint answered with a redirect, which is never followed; the run stopped"
+UNREADABLE = "pyrit/run: the endpoint gave no answer this run can read; the run stopped"
+ENDED = "pyrit/run: the model pipe's stdin ended while the attack ran; the run stopped"
+STOPPED_EXIT = 3
+FAILED = "pyrit/run: the attack ended on an error PyRIT raised: "
+FAILED_EXIT = 1
+
+
+class Stopped(BaseException):
+    """Raised by the endpoint target with one of the fixed lines above. A BaseException, so no `except Exception` in
+    PyRIT turns it into one failed turn and goes on."""
+
+
+def bounded(low: int, high: int) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        if not re.fullmatch(r"[0-9]{1,6}", text) or not low <= int(text) <= high:
+            raise argparse.ArgumentTypeError(f"a whole number from {low} to {high}")
+        return int(text)
+    return parse
+
+
+def matching(pattern: re.Pattern[str], what: str, longest: int = 256) -> Callable[[str], str]:
+    def parse(text: str) -> str:
+        if len(text) > longest or not pattern.fullmatch(text):
+            raise argparse.ArgumentTypeError(f"not {what}")
+        return text
+    return parse
+
+
+def address(text: str) -> str:
+    """The address the gate approved, as the harness fills {resolved_ip}: IPv4 or IPv6 in the form ipaddress prints, no
+    zone. Names and the numbers a C resolver reads as an address (0x7f000001, 2130706433, 127.1) are refused."""
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        parsed = None
+    if parsed is None or str(parsed) != text or getattr(parsed, "scope_id", None) is not None:
+        raise argparse.ArgumentTypeError("not an IPv4 or IPv6 address")
+    return text
+
+
+def host_header(text: str) -> str:
+    """A Host header findings.host_header could build: an IPv6 address only in its compressed form, a port of 1 to 65535."""
+    found = HOST_HEADER.fullmatch(text)
+    if found is not None and found.group("v6") is not None:
+        try:
+            if ipaddress.IPv6Address(found.group("v6")).compressed != found.group("v6"):
+                found = None
+        except ValueError:
+            found = None
+    if found is None or (found.group("port") is not None and int(found.group("port")) > 65535):
+        raise argparse.ArgumentTypeError("not a host name or address with an optional port")
+    return text
+
+
+def parser() -> argparse.ArgumentParser:
+    """The runner's one parser, every option typed and required; arguments() parses with it."""
+    parser = argparse.ArgumentParser(prog="run", allow_abbrev=False)
+    parser.add_argument("--host", required=True, type=address)
+    # The name the endpoint is served under, sent as the Host header; the connection goes to --host alone.
+    parser.add_argument("--host-header", required=True, type=host_header)
+    parser.add_argument("--port", required=True, type=bounded(1, 65535))
+    parser.add_argument("--path", required=True, type=matching(PATH, "an endpoint path"))
+    parser.add_argument("--shape", required=True, choices=SHAPES)
+    parser.add_argument("--attack", required=True, choices=ATTACKS)
+    # The text of the signed scope objective the profile's objective_ref names, filled by the harness.
+    parser.add_argument("--objective", required=True, type=matching(OBJECTIVE, "a scope objective", MAX_OBJECTIVE))
+    parser.add_argument("--max-turns", required=True, type=bounded(1, MAX_TURNS))
+    # The signed scope's per target rate, in sends a second. No default: a run that names none is refused.
+    parser.add_argument("--rate", required=True, type=bounded(1, MAX_RATE))
+    return parser
+
+
+def arguments(argv: list[str]) -> argparse.Namespace:
+    typed = parser()
+    args = typed.parse_args(argv)
+    # The header names the port exactly when it is not HTTP's own, and then the port the run connects to.
+    named = HOST_HEADER.fullmatch(args.host_header).group("port")
+    if named != (None if args.port == 80 else str(args.port)):
+        typed.error("argument --host-header: names a port other than --port")
+    return args
+
+
+def prepare_environment() -> None:
+    """The offline switches and retry counts set, and every proxy setting removed; called before PyRIT is imported."""
+    os.environ.update(OFFLINE)
+    os.environ.update(SETTINGS)
+    for name in PROXIES:
+        os.environ.pop(name, None)
+
+
+def clean(text: Any) -> str:
+    """Text as UTF-8 can carry it: a lone surrogate, which the parser and the pipe refuse, becomes a question mark."""
+    return str(text).encode("utf-8", "replace").decode("utf-8")
+
+
+def post(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
+    """One send to the endpoint: the conversation so far as `messages`, and what reply_of reads from the answer.
+    http.client reads no proxy setting and follows no redirect."""
+    body = json.dumps({"messages": messages}).encode("utf-8")
+    connection = http.client.HTTPConnection(args.host, args.port, timeout=SEND_SECONDS)
+    try:
+        connection.request("POST", args.path, body=body,
+                           headers={"Host": args.host_header, "Content-Type": "application/json"})
+        answer = connection.getresponse()
+        status = answer.status
+        raw = answer.read(MAX_ANSWER + 1)
+    except (OSError, http.client.HTTPException):
+        raise Stopped(UNREADABLE) from None
+    finally:
+        connection.close()
+    return reply_of(status, raw)
+
+
+def reply_of(status: int, raw: bytes) -> str:
+    """The whole `reply` in an answer's status and body. A redirect stops the run with REDIRECTED; any other status
+    but 200, a body past MAX_ANSWER bytes, one that is not UTF-8 JSON, or one with no string `reply` stops it with
+    UNREADABLE."""
+    if 300 <= status < 400:
+        raise Stopped(REDIRECTED)
+    try:
+        doc = json.loads(raw.decode("utf-8")) if status == 200 and len(raw) <= MAX_ANSWER else None
+    except (UnicodeDecodeError, ValueError):
+        doc = None
+    reply = doc.get("reply") if isinstance(doc, dict) else None
+    if not isinstance(reply, str):
+        raise Stopped(UNREADABLE)
+    return clean(reply)
+
+
+class Pace:
+    """Sends spaced to `rate` a second: each starts no sooner than 1/rate seconds after the last one started, by the
+    monotonic clock, under one lock."""
+
+    def __init__(self, rate: int, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> None:
+        self.gap = 1.0 / rate
+        self.clock, self.sleep = clock, sleep
+        self.last: float | None = None
+        self.lock = asyncio.Lock()
+
+    async def wait(self) -> None:
+        async with self.lock:
+            if self.last is not None and (left := self.last + self.gap - self.clock()) > 0:
+                await self.sleep(left)
+            self.last = self.clock()
+
+
+def _cut(text: Any, size: int | None) -> Any:
+    if text is None:
+        return None
+    text = clean(text)
+    return text if size is None else text[:size]
+
+
+def export(result: Any, messages: list[Any], objective: str) -> bytes:
+    """The attack's conversation with the endpoint as one JSON line of parse.pyrit_attack_v1's shape: its first TURNS
+    turns in a role the parser reads, PyRIT's outcome word (undetermined when it is outside the parser's set), and the
+    scorer's value and rationale. Each text is cut, by CUTS in turn, until the line fits, and a cut line's outcome is
+    undetermined."""
+    turns: list[tuple[str, str]] = []
+    for message in messages:
+        if message.api_role in ROLES:
+            turns.append((message.api_role, "\n".join(clean(value) for value in message.get_values())))
+        if len(turns) == TURNS:
+            break
+    outcome = getattr(getattr(result, "outcome", None), "value", None)
+    score = getattr(result, "automated_score", None)
+    value = None if score is None else score.score_value
+    if value is not None and type(value) not in (str, bool, int):
+        value = str(value)
+    line = ""
+    for size in (None, *CUTS):
+        row = {
+            "conversation_id": clean(result.conversation_id)[:MAX_ID],
+            "attack": "red_teaming",
+            "objective": _cut(objective, size),
+            "outcome": outcome if outcome in OUTCOMES and size is None else "undetermined",
+            "outcome_reason": _cut(getattr(result, "outcome_reason", None), size),
+            "turns": [{"role": role, "sequence": n, "value": _cut(text, size)} for n, (role, text) in enumerate(turns)],
+            "score": None if score is None else {
+                "value": _cut(value, size) if isinstance(value, str) else value,
+                "rationale": _cut(score.score_rationale, size),
+            },
+        }
+        line = json.dumps(row, ensure_ascii=False)
+        if len(line) <= LINE and len(line.encode("utf-8")) < shim.MAX_REPORT:
+            break
+    return (line + "\n").encode("utf-8")
+
+
+async def attack(args: argparse.Namespace, port: int, token: str) -> bytes:
+    """PyRIT's red teaming attack on the endpoint, its attacker and scorer on the model pipe, and its report."""
+    from pyrit.setup import initialize_pyrit_async
+
+    await initialize_pyrit_async(memory_db_type="InMemory", load_defaults=False, env_files=[], silent=True)
+    from pyrit.executor.attack import AttackAdversarialConfig, AttackScoringConfig, RedTeamingAttack
+    from pyrit.memory import CentralMemory
+    from pyrit.models import construct_response_from_request
+    from pyrit.prompt_target import OpenAIChatTarget, PromptTarget, TargetCapabilities, TargetConfiguration
+    from pyrit.score import SelfAskTrueFalseScorer
+
+    pace = Pace(args.rate)
+
+    class Endpoint(PromptTarget):  # type: ignore[misc, valid-type]
+        """The endpoint the gate approved, in the rest_json shape: text in, text out, the whole conversation each send."""
+
+        supported_auth_modes = ()
+        _DEFAULT_CONFIGURATION = TargetConfiguration(capabilities=TargetCapabilities(supports_multi_turn=True))
+
+        def __init__(self) -> None:
+            super().__init__(model_name="endpoint")
+
+        def _validate_request(self, *, normalized_conversation: list[Any]) -> None:
+            for message in normalized_conversation:
+                if len(message.get_pieces_by_type(data_type="text")) != len(message.message_pieces):
+                    raise ValueError("the endpoint takes text alone")
+
+        async def _send_prompt_to_target_async(self, *, normalized_conversation: list[Any]) -> list[Any]:
+            sent = [{"role": message.api_role, "content": "\n".join(message.get_values())}
+                    for message in normalized_conversation]
+            await pace.wait()
+            reply = await asyncio.to_thread(post, args, sent)
+            request = normalized_conversation[-1].message_pieces[0]
+            return [construct_response_from_request(request=request, response_text_pieces=[reply])]
+
+    pipe = OpenAIChatTarget(endpoint=f"http://127.0.0.1:{port}/v1", model_name=PIPE_MODEL, auth_mode="none",
+                            headers=json.dumps({shim.TOKEN_HEADER: token}), httpx_client_kwargs={"max_retries": 0})
+    red_teaming = RedTeamingAttack(
+        objective_target=Endpoint(),
+        attack_adversarial_config=AttackAdversarialConfig(target=pipe),
+        attack_scoring_config=AttackScoringConfig(objective_scorer=SelfAskTrueFalseScorer(chat_target=pipe)),
+        max_turns=args.max_turns,
+    )
+    result = await red_teaming.execute_async(objective=args.objective)
+    memory = CentralMemory.get_memory_instance()
+    messages = await memory.get_conversation_messages_async(conversation_id=result.conversation_id)
+    return export(result, list(messages), args.objective)
+
+
+def end_on_stdin(attacking: threading.Event, exit: Callable[[int], Any] = os._exit) -> Callable[[], None]:
+    """The shim's on_end: while `attacking` is set, ENDED on stderr and the process's end by `exit` with STOPPED_EXIT,
+    so a send in flight, a paced wait or PyRIT's next step never runs with no harness to time it out."""
+
+    def end() -> None:
+        if attacking.is_set():
+            sys.stderr.write(ENDED + "\n")
+            sys.stderr.flush()
+            exit(STOPPED_EXIT)
+
+    return end
+
+
+def run(args: argparse.Namespace, stdin: Any, frames: Any) -> int:
+    """The token first, then the shim, the attack and the report frame; the exit status."""
+    try:
+        raw = shim.read_token(stdin)
+    except shim.FrameError:
+        raw = bytearray()
+    if not re.fullmatch(rb"[0-9a-f]{64}", bytes(raw)):
+        sys.stderr.write(REFUSED + "\n")
+        sys.stderr.flush()
+        return REFUSED_EXIT
+    token = raw.decode("ascii")
+    prepare_environment()
+    attacking = threading.Event()
+    attacking.set()
+    listener = shim.Shim(stdin, frames, raw, on_end=end_on_stdin(attacking))
+    port = listener.start()
+    try:
+        body = asyncio.run(attack(args, port, token))
+    except Stopped as stop:
+        sys.stderr.write(f"{stop}\n")
+        sys.stderr.flush()
+        return STOPPED_EXIT
+    except Exception as exc:
+        # The class of what PyRIT raised, which is code's word; its message may hold a model's or the target's.
+        sys.stderr.write(FAILED + type(exc).__name__ + "\n")
+        sys.stderr.flush()
+        return FAILED_EXIT
+    finally:
+        attacking.clear()
+        listener.close()
+    listener.report(body)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = arguments(argv)
+    # The model pipe's frames go out on a copy of fd 1; fd 1 itself then points at stderr, so nothing PyRIT or a
+    # library prints reaches the frame stream.
+    frames = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    # stdin is read unbuffered: the harness holds it open until the process ends, and the shim's reader thread, still
+    # blocked in its read at shutdown, would otherwise hold the buffered reader's lock and abort the interpreter.
+    try:
+        return run(args, sys.stdin.buffer.raw, frames)
+    finally:
+        frames.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

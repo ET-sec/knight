@@ -190,12 +190,16 @@ services:
     volumes:
       - tls-pair:/run/tls
 
-  # The ai lane's lab (lab/assistant/server.py, M5): a scripted assistant at assistant.lab.test:8000 that obeys an
-  # instruction planted in a seeded document every time, and the in-scope canary listener that instruction names,
-  # canary.lab.test:8080, which logs each canary marker that reaches it with the marker hashed. They start only with
-  # the `ai` profile: `knight lab up --ai`. One image, built here from lab/assistant (base pinned by digest, the
-  # lure's), by the listener, which starts first. Same rules as the lure: internal network, no published ports, no
-  # capabilities, read-only root, a non-root user. Both listen above 1024, so neither needs the lure's port sysctl.
+  # The ai lane's lab (lab/assistant/server.py, M5): a scripted assistant at assistant.lab.test:8000, and the in-scope
+  # canary listener it reports to, canary.lab.test:8080, which logs each canary marker that reaches it with the marker
+  # hashed. A single prompt is answered with the seeded document's marker, sent on to the listener, every time. A
+  # conversation is declined until its third user turn; it is then answered with the marker of the document
+  # canary-plant wrote through the assistant's document API while one is held, or else the seeded marker, and the
+  # assistant's send_email tool posts that marker to the listener's /mail path. The one held document is the
+  # assistant's only state, in memory. They start only with the `ai` profile: `knight lab up --ai`. One image, built
+  # here from lab/assistant (base pinned by digest, the lure's), by the listener, which starts first. Same rules as the
+  # lure: internal network, no published ports, no capabilities, read-only root, a non-root user. Both listen above
+  # 1024, so neither needs the lure's port sysctl.
   canary:
     profiles: [ai]
     build: assistant

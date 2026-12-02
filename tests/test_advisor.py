@@ -763,7 +763,9 @@ def test_a_finished_job_of_a_tool_with_its_own_profile_file_still_hides_its_repe
     assert v["shown"]["done"] == [{"lane": "scout", "tool": "naabu", "target": "target#1", "inputs": {"port_profile": "top100"}}]
 
 
-SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64}
+# plant_ref: canary-plant's remove names its plant by a call id and takes no default.
+SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64,
+          "plant_ref": "0" * 32}
 
 
 def _required(p) -> dict:
@@ -806,3 +808,46 @@ def test_no_finished_job_of_one_profile_reads_as_another_profiles_job_for_any_sp
             assert shown in ([], [other["profile"]]), named
             pairs += other["profile"] != mine["profile"]
     assert pairs >= 12
+
+
+# --- canary-plant and pyrit are never on the advisor menu ---------------------------------
+# At autonomy level autonomous with data_change named, the gate lets a planned exploit call run with no signature
+# (policy/gate_canary_test.rego pins it), so a model may not propose a plant or choose PyRIT's objective. The first test
+# failed before 2.2: NOT_ON_MENU held mcp-call alone, and canary-plant, once current with its profile files, would be on
+# the menu like any other current tool.
+PLANT_JOB = {"lane": "ai", "tool": "canary-plant", "profile": "plant", "target": "target#1", "inputs": {"port": 8080}, "why": "plant a note"}
+PYRIT_JOB = {"lane": "ai", "tool": "pyrit", "profile": None, "target": "target#1", "inputs": {}, "why": "run an attack"}
+
+
+def test_an_advisor_proposal_for_canary_plant_or_pyrit_is_refused_and_neither_is_on_the_menu(monkeypatch):
+    from knight import tools
+
+    catalog = tools.catalog()
+    assert catalog["canary-plant"]["status"] == "current" and catalog["pyrit"]["status"] == "current"
+    assert {"canary-plant", "pyrit"} <= advisor.NOT_ON_MENU
+    v = advisor.view(recorded(["a.lab.test"]))
+    for name in ("canary-plant", "pyrit"):
+        assert not [m for m in advisor.menu() if m["tool"] == name], name
+        assert not [m for m in v["shown"]["menu"] if m["tool"] == name], name
+        assert name not in json.dumps(advisor.messages(v)), name
+    # A proposal naming either is a menu problem, whatever its profile or inputs.
+    assert kinds(advisor.check(answer(PLANT_JOB), v)) == ["menu"]
+    assert kinds(advisor.check(answer(dict(PLANT_JOB, profile="remove", inputs={"port": 8080, "plant": "0" * 32})), v)) == ["menu"]
+    assert kinds(advisor.check(answer(PYRIT_JOB), v)) == ["menu"]
+    # Two layers keep canary-plant off: the set, and MENU_NEVER, which leaves out every exploit class profile.
+    # Without the set the class still keeps both profiles off; without both, the menu would offer both of them.
+    monkeypatch.setattr(advisor, "NOT_ON_MENU", frozenset())
+    assert not [m for m in advisor.menu() if m["tool"] == "canary-plant"]
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset())
+    offered = [(m["lane"], m["tool"], m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "canary-plant"]
+    assert offered == [("ai", "canary-plant", "plant", "exploit"), ("ai", "canary-plant", "remove", "exploit")]
+
+
+def test_every_not_on_menu_name_is_a_catalog_entry():
+    from knight import tools
+
+    assert advisor.NOT_ON_MENU == frozenset({"mcp-call", "canary-plant", "pyrit"})
+    catalog = tools.catalog()
+    for name in sorted(advisor.NOT_ON_MENU):
+        assert name in catalog and catalog[name]["status"] == "current", name
+        assert not [m for m in advisor.menu() if m["tool"] == name], name

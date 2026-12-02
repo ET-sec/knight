@@ -10,8 +10,8 @@ Every other call writes neither key, and its entries keep their bytes.
 
 `change` holds a fixed set of keys (KEYS), each always present, taken from the
 call's hashed members and the request the harness built, never from a reply:
-the effect, the kind of call (KINDS), lane, tool, profile, target, scheme and
-port, and for a replay the finding, its source, the method, the path, the
+the effect, the kind of call (KINDS: replay, scan, call or canary), lane, tool,
+profile, target, scheme and port, and for a replay the finding, its source, the method, the path, the
 content type when a body was sent, the body's SHA-256 and length, and the
 request's SHA-256. `undo` is a word from a fixed table (UNDO); Knight undoes
 nothing itself. A scan that names seeds adds one key, `seeds`, the paths with
@@ -47,6 +47,10 @@ KINDS = {
     ("zap", "active"): "scan",
     ("mcp-call", "call"): "call",
     ("mcp-call", "call_token"): "call",
+    # canary-plant's plant writes one synthetic document on the target and its remove deletes it: the
+    # entry's profile says which, and the call entry's plants and removes fields pair them.
+    ("canary-plant", "plant"): "canary",
+    ("canary-plant", "remove"): "canary",
 }
 # How to undo a replayed request, by method. Knight reads no prior value before a send and undoes nothing itself.
 UNDO = {"POST": "delete_created", "PUT": "restore_prior", "PATCH": "restore_prior", "DELETE": "restore_from_backup"}
@@ -83,6 +87,12 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
         return None, NO_KIND
     # A call's scheme is the mcp.scheme slot the harness fills from the signed scope (run.mcp_slots); a replay's and a scan's is the input.
     scheme = slots.get("mcp.scheme") if kind == "call" else values.get("scheme")
+    if kind == "canary":
+        # The ai lane's own scheme, the one the call's origin names: no ai profile takes a scheme input.
+        # Imported here, not at the top, since run imports this module; by the time a call asks, both are loaded.
+        from knight import run
+
+        scheme = run.AI_SCHEME
     entry: dict[str, Any] = dict.fromkeys(KEYS)
     entry.update(effect=EFFECT, kind=kind, lane=call["lane"], tool=call["tool"], profile=call.get("profile"), target=call["target"],
                  scheme=scheme if scheme in ("http", "https") else None, port=port, undo=SEE_EVIDENCE)

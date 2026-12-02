@@ -1,0 +1,69 @@
+# canary-plant plant profile for the ai lane: Knight's own tool writes one
+# synthetic document, the signed scope's canary entry for the call's model
+# endpoint, through the target's own document API with one PUT. Field
+# reference: docs/tools/ai.md.
+#
+# Built by Knight from canary/ (canary_plant.py, standard library only). The
+# script is the entrypoint: no shell runs.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the host is {resolved_ip}, the address the gate approved for the target,
+#   and the port is the call's one port input (egress_port), which the gate
+#   holds to the port of the ai_endpoints entry the harness matched.
+# - the Host header is {ai.host_header}, built by the harness (run.ai_slots)
+#   from the target and port of that entry.
+# - the title and the body are {ai.canary_title} and {ai.canary_body}, the
+#   one canary entry the signed scope lists for the endpoint, which the
+#   harness reads (run.canary_slots) and names on the call's canary field.
+#   The tool puts a fresh marker where the body holds [[marker]] and prints
+#   only its SHA-256.
+# - the document id is {ai.canary_doc}, which the harness makes from the
+#   engagement, the canary entry and this call's own id (run.plant_document).
+#   A dry run's call id is not the real call's, so the harness fills it
+#   beside the address, after the argument hash an approval binds is taken;
+#   the hash binds everything else on the line.
+# The class is exploit and the catalog lists data_change under this
+# profile's never-auto effects, so each plant needs a signed approval for
+# that call unless the signed scope names data_change at the standing or
+# autonomous level. The advisor never proposes it (advisor.NOT_ON_MENU).
+id: canary-plant.plant
+tool: canary-plant
+lane: ai
+catalog_profile: plant
+class: exploit
+build: canary
+binary: /opt/knight/canary_plant.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): retrieval augmented generation poisoning, a document planted where
+# the model's retrieval reads it.
+atlas: [AML.T0070]
+mode_input: op
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's ai_endpoints entry.
+egress_port: port
+# The tool runs under seccomp/canary.json, Docker's default seccomp
+# profile less the calls one process uses to trace or read another: a
+# Knight-built Python tool, standard library only, has no use for them.
+seccomp: canary
+inputs:
+  op: {type: enum, values: [plant], default: plant}
+  port: {type: port}
+argv_by_profile:
+  plant: [canary-plant, plant, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --document, "{ai.canary_doc}", --title, "{ai.canary_title}", --body, "{ai.canary_body}"]
+forbidden_flags: [--target, --path, --marker]
+capabilities: []
+# The tool's one JSON line, read by canary_plant_v1 into the canary_documents field: an op, a status
+# word, the harness's document id and a marker's SHA-256, never a marker.
+parser: canary_plant_v1
+timeout_seconds: 60
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+cleanup: the remove profile deletes the document this plant wrote, named by this plant's call id; until it runs the document stays on the target
+estimate:
+  requests_at_least: {plant: 1}
+  more_when: never; the tool sends one request a run and follows no redirect

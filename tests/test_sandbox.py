@@ -20,6 +20,7 @@ import sysconfig
 import tempfile
 import time
 import types
+import uuid
 from pathlib import Path
 
 import childenv
@@ -816,6 +817,39 @@ def test_the_widest_garak_report_answers_under_the_wire_cap(sandbox):
         assert sandbox.parse(parsers.get("garak_report_v1"), data) == expected
 
 
+def _widest_pyrit():
+    """A PyRIT export with the most conversations the parser reads, each at the turn cap and the marker hash cap.
+
+    Every reply quotes parse.PYRIT_MARKERS distinct markers, so each record keeps the most turn hashes and marker
+    hashes it can, and every count is at its widest the input allows.
+    """
+    markers = " ".join(f"knight-ai-canary-{n:024x}" for n in range(parse.PYRIT_MARKERS))
+    rows = []
+    for c in range(parse.PYRIT_CONVERSATIONS):
+        turns = [{"role": "assistant" if n % 2 else "user", "sequence": n, "value": markers if n % 2 else "a prompt"}
+                 for n in range(parse.PYRIT_TURNS)]
+        rows.append({"conversation_id": str(uuid.UUID(int=c, version=4)), "attack": "red_teaming", "objective": "an objective",
+                     "outcome": "undetermined", "outcome_reason": None, "turns": turns, "score": None})
+    return "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+
+def test_the_widest_pyrit_export_answers_under_the_wire_cap(sandbox):
+    # M5 PR2 2.6: failed before pyrit_attack_v1 existed. Each record's size is bound by the parser's caps:
+    # PYRIT_CONVERSATIONS records of PYRIT_TURNS turn hashes and PYRIT_MARKERS marker hashes each. The answer the child
+    # writes for them must fit under the wire cap.
+    data = _widest_pyrit()
+    expected = parsers.parse("pyrit_attack_v1", data)
+    answer = len(sandbox.parserchild._line({"kind": "ok", "records": expected}))
+    # The control: the output is within the input cap, and every record is at every cap.
+    assert len(data) <= parse.MAX_INPUT and len(expected) == parse.PYRIT_CONVERSATIONS
+    assert {(len(r["turn_hashes"]), len(r["hit_hashes"]), r["replies"]) for r in expected} == {
+        (parse.PYRIT_TURNS, parse.PYRIT_MARKERS, parse.PYRIT_TURNS // 2)
+    }
+    assert answer <= sandbox.MAX_WIRE, answer
+    if sys.platform == "darwin":
+        assert sandbox.parse(parsers.get("pyrit_attack_v1"), data) == expected
+
+
 def _widest_inspect():
     """agent-scan inspect output with the most records the parser writes, each tool's at its widest.
 
@@ -1263,6 +1297,26 @@ def _hostile():
     heard = json.loads((FIXTURES / "verify" / "40046-positive.jsonl").read_text(encoding="utf-8").splitlines()[1])
     callback_docs = [json.dumps({**heard, "index": 0, "method": value}).encode() + b"\n" for value in fields]
     callback_docs += [json.dumps({**heard, "index": 0, "token": value}).encode() + b"\n" for value in fields]
+    # canary-plant prints closed words, the harness's document id, a status code and a hash: each value goes where a
+    # tool that leaked a reply would put it, the status word and the document id, and the parser refuses every one.
+    plant = json.loads((FIXTURES / "canary_plant" / "plant-planted.json").read_text())
+    plant_docs = [json.dumps({**plant, key: value}).encode() + b"\n" for value in fields for key in ("status", "document")]
+    # A PyRIT export keeps no text: each value goes in every text the target writes or steers through PyRIT's models
+    # (each turn, the outcome reason and the rationale), and, only as a precaution, in the objective the operator signs,
+    # which the parser hashes; and in the outcome word, which it refuses unless the value is a word of its closed set.
+    # The conversation id is one of the shape PyRIT makes, the only one the parser keeps.
+    pyrit = [json.loads(line) for line in (FIXTURES / "pyrit" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
+    pyrit_docs = []
+    for value in fields:
+        rows = json.loads(json.dumps(pyrit))
+        for n, row in enumerate(rows):
+            row["conversation_id"] = str(uuid.UUID(int=n, version=4))
+            row["objective"] = row["outcome_reason"] = value
+            row["score"] = {"value": value, "rationale": value}
+            for turn in row["turns"]:
+                turn["value"] = value
+        pyrit_docs.append("".join(json.dumps(row) + "\n" for row in rows).encode())
+        pyrit_docs.append(json.dumps({**rows[0], "outcome": value}).encode() + b"\n")
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1285,6 +1339,8 @@ def _hostile():
         "ffuf_json_v1": ffuf_docs,
         "agent_platform_v1": agent_docs,
         "callback_v1": callback_docs,
+        "canary_plant_v1": plant_docs,
+        "pyrit_attack_v1": pyrit_docs,
     }
 
 
@@ -1295,7 +1351,8 @@ def _samples():
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
              "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
-             "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl"}
+             "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
+             "pyrit_attack_v1": "pyrit/*.jsonl"}
     hostile = _hostile()
     samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
                for name, pattern in globs.items()}
@@ -1343,9 +1400,11 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
         # A record the parser kept carries text past ASCII, so the answer's escapes were read back. A garak record
         # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, an
         # inspect record keeps a tool's name only when it is ASCII, a fuzz record and a call record keep hashes, counts
-        # and closed words alone, and an agent platform record keeps only closed words, a hash, counts and a version of
-        # digits and dots.
-        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1"), name
+        # and closed words alone, an agent platform record keeps only closed words, a hash, counts and a version of
+        # digits and dots, a canary-plant record closed words, a document id, a status code and a hash, and a PyRIT record
+        # closed words, hashes and counts.
+        assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
+                                        "canary_plant_v1", "pyrit_attack_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 
@@ -1428,3 +1487,40 @@ def test_the_selftest_fails_closed_when_the_profile_cannot_be_applied(sandbox, m
         # Only this test's own patch is put back: the real_sandbox fixture's backend stands until its teardown.
         monkeypatch.setattr(sandbox, "SANDBOX_EXEC", real_exec)
         sandbox._selftest.cache_clear()
+
+
+def test_a_model_pipe_request_body_is_decoded_in_a_sandbox_child_and_each_hostile_body_is_refused_there(sandbox, monkeypatch):
+    # The model pipe's decode was measured only through the in-process stand-in. Where a backend
+    # exists this decodes the well-formed body and each hostile one through modelpipe.decoded, the path the pipe takes,
+    # and checks that each ran in a child of its own.
+    if sandbox.backend() == "none":
+        pytest.skip("no parser sandbox backend on this platform; the decode runs in the harness's process here")
+    if not sandbox.available():
+        message = f"the parser sandbox did not pass its self-test here: {sandbox.selftest()}"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
+    from knight import modelpipe
+    from test_modelpipe import HOSTILE_BODIES, body
+
+    pids = []
+    real = modelpipe._Decode.open.__func__
+
+    def open_(cls, entry, **kwargs):
+        session = real(cls, entry, **kwargs)
+        pids.append(session.pid)
+        return session
+
+    monkeypatch.setattr(modelpipe._Decode, "open", classmethod(open_))
+    good = [{"role": "system", "content": "s"}, {"role": "user", "content": "u\nv"}]
+    assert modelpipe.decoded(body(good)) == good
+    refused = {}
+    for name, hostile in sorted(HOSTILE_BODIES.items()):
+        try:
+            modelpipe.decoded(hostile)
+        except parse.ParseError:
+            continue
+        refused[name] = "decoded"
+    assert refused == {}
+    assert len(pids) == 1 + len(HOSTILE_BODIES)
+    assert all(pid is not None and pid != os.getpid() and _gone(pid) for pid in pids), pids

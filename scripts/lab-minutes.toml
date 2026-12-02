@@ -17,7 +17,11 @@ note = "pull request B's own CI run (ci/lab-2-second-job), lab and lab-2 both gr
 
 [lab]
 setup_seconds = 38
-install_seconds = 284
+# install_seconds: 284 s measured on run 43456971983, plus 199.5 s projected for the PyRIT image (pyrit/),
+# which knight tools install has built in every lab job since M5 pull request 2 added it to the catalog: 1.5 x its
+# 133 s cold build measured on a workstation (2026-11-30). A PROJECTION, not a CI measurement; replaced with the
+# measured number after this job's first run with it.
+install_seconds = 483.5
 
 [lab.modules]
 "tests/test_lab.py" = 37.316
@@ -47,7 +51,11 @@ install_seconds = 284
 
 [lab-2]
 setup_seconds = 31
-install_seconds = 195
+# install_seconds: 195 s measured on run 43456971983, plus 199.5 s projected for the PyRIT image (pyrit/),
+# which knight tools install has built in every lab job since M5 pull request 2 added it to the catalog: 1.5 x its
+# 133 s cold build measured on a workstation (2026-11-30). A PROJECTION, not a CI measurement; replaced with the
+# measured number after this job's first run with it.
+install_seconds = 394.5
 
 [lab-2.modules]
 "tests/test_audit.py" = 34.949
@@ -67,7 +75,6 @@ install_seconds = 195
 # in its install, plus the upper bound of the plan's projection for eleven garak runs (741 s), counted here in full
 # so the record runs high. Replaced with the measured number after lab-2's first run with this module.
 "tests/live/test_m5_exit.py" = 984
-"tests/live/test_crash_points_live.py" = 103.213
 # A projection, eight calls of a few seconds each with the alpine pull: replaced by the measured number after lab-2's first run.
 "tests/live/test_memory_record_live.py" = 60.0
 # A local measurement, not a CI one: 157.63 s for the ten guard counts tests in one run of the module alone, each
@@ -77,28 +84,49 @@ install_seconds = 195
 # direct dial that waits out its 5 s timeout, one control call with a guard and the probe alone, plus the egress
 # image's build, which this module pays when it runs first; replaced by the measured number after lab-2's first run.
 "tests/live/test_egress_live.py" = 75.0
-# A projection, not a measurement: the tls profile's start with its pair filler, a seed call behind the
-# fake backend, two proxied replay sends through the real gate with a key search over the home, the engagement and
-# the temp roots, a halt and a close, one controls call whose direct dial waits out its 5 s timeout, and the plain
-# request control; replaced by the measured number after lab-2's first run.
-"tests/live/test_m5_proxy_exit.py" = 120.0
 
 # The third lab job: this change's two heaviest live modules leave the lab job for it, so lab,
 # lab-2 and lab-3 each sit under the warning line with no recorded number lowered (the join put both trains' live tests
-# in one lab job, over the stop line). setup_seconds and install_seconds are the lab job's own numbers, since lab-3 is
-# built from lab's shape; both are a PROJECTION, not a measurement, because lab-3 has never run. Replaced with the
-# measured numbers after lab-3's first run.
+# in one lab job, over the stop line). Its numbers are measured on run 46759114455, pull request 302's own run on main
+# (lab-3 job 143042671211: the whole job 952 s, its live step 882.95 s), except the rows that say they are a
+# projection.
 [lab-3]
-setup_seconds = 38
-install_seconds = 284
+# setup_seconds: the job's 952 s less its live step's 882.95 s, measured on run 46759114455.
+setup_seconds = 69.05
+# install_seconds: 440.05 s measured on run 46759114455 (the top --durations setup line, paid by the first test of
+# tests/test_m3b_exit.py), plus 199.5 s projected for the PyRIT image (pyrit/), which knight tools install has built
+# in every lab job since M5 pull request 2 added it to the catalog: 1.5 x its 133 s cold build measured on a
+# workstation (2026-11-30). The PyRIT share is a PROJECTION, not a CI measurement; replaced with the measured number
+# after this job's first run with it.
+install_seconds = 639.55
 
 [lab-3.modules]
-# A PROJECTION, not a CI measurement: the M3b exit path on one CPU; carried at the lab job's recorded number, unchanged.
-# Replaced with the measured number after lab-3's first run.
-"tests/test_m3b_exit.py" = 360.0
-"tests/live/test_zap_oast_live.py" = 300.0  # projected: ZAP's start on one CPU, a scan stopped at 3 minutes, the capture flush
-# A PROJECTION, not a CI measurement: four refusals, three before any tool and the spent approval used
-# again after the send, and one send of one request on the stand-in, each with a seeded record and no scan. Replaced
-# with the measured number after its first lab-3 run.
-"tests/test_m3b_state_change.py" = 90.0
-"tests/live/test_oast_live.py" = 660.0  # projected: two callback scans on one CPU (a 1 minute spider and a 2 minute scan each, one joined by the test and one through knight run), two refused calls, the capture flush
+# Measured on run 46759114455: 518.952 s less the install's 440.05 s, which the module's first test paid.
+"tests/test_m3b_exit.py" = 78.902
+"tests/live/test_zap_oast_live.py" = 213.772  # measured on run 46759114455
+"tests/test_m3b_state_change.py" = 14.201  # measured on run 46759114455
+"tests/live/test_oast_live.py" = 134.953  # measured on run 46759114455
+# A projection, not a measurement: three guarded calls of a probe from the osint image, each a
+# guard, a holder and a probe whose one request goes through the model pipe to a stand-in model on the host; two of
+# them wait out the probe's 5 s direct dial. Moved from lab-2 to lab-3, unchanged; replaced by the
+# measured number after lab-3's first run.
+"tests/live/test_modelpipe_live.py" = 60.0
+# Moved from lab-2 when every lab job's install began to build the PyRIT image, so lab-2 stays under the
+# warning line. Measured on run 46759114455 in the lab-2 job (143042671710), where main still runs it; replaced by
+# lab-3's own number after its first run here.
+"tests/live/test_crash_points_live.py" = 117.124
+# Moved from lab-2 with the module above. Measured on run 46759114455 in the lab-2 job (143042671710),
+# where main still runs it; replaced by lab-3's own number after its first run here.
+"tests/live/test_m5_proxy_exit.py" = 82.775
+# A projection, not a measurement: the planted canary found by PyRIT and verified 10 of
+# 10. Each of the eleven red_teaming runs is 13.01 s, the built PyRIT image's proof run with no network
+# (tests/test_pyrit_image.py) on a workstation (2026-11-30), plus 7 s for the call's guard and container start, which
+# that proof does not hold: 1.5 x (13.01 + 7) x 11 = 330.165 s. The plant and the remove at 7 s each, 14 s; the
+# stand-in model's start on the host, 1 s; the ai profile's lab assistant, listener and sink started and removed, 45 s;
+# two client containers (the capture's flush sentinel and the DELETE that finds the document gone) at 5.26 s each,
+# 10.52 s. 330.165 + 14 + 1 + 45 + 10.52 = 400.685, so lab-3 comes to 1410.327 + 400.685 = 1811.012 s, under 2160.
+# Replaced by the measured number after lab-3's first run with this module. The PyRIT profile's timeout_seconds is
+# still the 1800 s placeholder, so a run that hangs is cut by the job's 45 minute timeout before its own deadline: the
+# worst case is the whole job timed out with the plant left for the recovery LIMITATIONS.md gives for a failed
+# cleanup. The profile takes its measured timeout, with its exec_sha256 row recorded again, after this job's first run.
+"tests/live/test_m5_canary_exit.py" = 400.685

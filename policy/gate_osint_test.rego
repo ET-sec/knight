@@ -791,3 +791,15 @@ test_an_osint_call_carrying_a_callback_is_refused if {
 }
 
 test_a_clean_osint_call_is_still_allowed_after_the_harness_guard if A(ct)
+
+# canary, a harness field, never rides the osint path either. The run loop sets it on a
+# canary-plant call alone; an osint call reaches a third-party source and plants nothing, so osint_no_listener_fields
+# refuses one that carries it. The rule gives no reason of its own (it is the structural backstop, since deny never
+# grants), so the refusal is that rule failing, and allow with it, while the same call without the field passes.
+test_an_osint_call_carrying_a_canary_is_refused if {
+	i := object.union(ct, {"canary": "assistant-canary"})
+	not gate.osint_no_listener_fields with input as i with data.scope as scope with time.now_ns as g.noon
+	gate.osint_no_listener_fields with input as ct with data.scope as scope with time.now_ns as g.noon
+	not A(i)
+	A(ct)
+}

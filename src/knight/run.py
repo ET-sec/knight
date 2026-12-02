@@ -268,7 +268,7 @@ import ipaddress
 
 import yaml
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -282,7 +282,7 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach")
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
 # lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
@@ -332,6 +332,12 @@ NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope list
 AI_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
 AI_MAX_PATH = 256
 AI_SHAPES = frozenset({"rest_json"})
+# The one scheme an ai lane tool connects with (garak/run, pyrit/run and canary-plant speak plain HTTP): ai_slots builds
+# the Host header under it, and an ai call's run record names it in `origin`.
+AI_SCHEME = "http"
+# The document API path canary-plant requests, its `DOCUMENTS` constant, which tests/test_run.py holds this copy to: a
+# canary-plant call reaches this path plus the document id the harness handed it, and its run record's origin names it.
+CANARY_DOCUMENTS = "/v1/documents/"
 # The Host header ai_slots builds is held to the one garak/run takes (its HOST_HEADER), so a header the run script would
 # refuse inside the container stops before the gate instead.
 AI_HOST_HEADER = re.compile(r"(?:(?P<name>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)|\[(?P<v6>[0-9a-f:]{2,39})\])(?::(?P<port>[1-9][0-9]{0,4}))?")
@@ -367,6 +373,45 @@ TOKEN_WHOLE, TOKEN_TAIL = "whole_token", "token_tail"
 # these words should one ever reach the run, before the token is opened or any egress authority is made.
 TOKEN_BEHIND_PROXY = ("this profile takes a token on its standard input and runs behind the egress proxy; a token call "
                       "does not run behind the proxy, so its token is never put in the proxy's sealed log")
+# Why a call to a profile with an objective_ref input is refused when the signed scope's objectives give it no one entry
+# with the call's id whose text the harness passes (objective_slots), and why a planting profile's call is refused when
+# the scope's canary list gives it no one entry for the call's model endpoint that the harness passes (canary_slots).
+# Neither quotes an id or any text.
+NO_OBJECTIVE = ("this profile takes the objective the signed scope lists under the call's objective id, and the scope's "
+                "objectives name no one entry with that id whose text Knight can pass as one argument; list the objective "
+                "once and sign the scope again")
+NO_CANARY = ("this profile plants the canary the signed scope lists for the call's model endpoint, and the scope's canary "
+             "list names no one entry for that endpoint whose title and body Knight can pass as arguments; list exactly one "
+             "entry for the endpoint and sign the scope again")
+# The text, title and body the two resolvers let into a command line: the scope schema's patterns without their anchors,
+# full matched, and its maxLength for each. Printable ASCII on one line with no brace, so no value reads as a slot token
+# when profile.fill fills the address in; no leading space or dash; a body holds the marker placeholder once and no other
+# bracket. The harness checks them itself, so a scope handed to execute unverified passes nothing the schema refuses.
+OBJECTIVE_TEXT = re.compile(r"[!-,.-z|~][ -z|~]*")
+OBJECTIVE_MAX = 1024
+CANARY_TITLE = re.compile(r"[!-,.-Z\\^-z|~][ -Z\\^-z|~]*")
+CANARY_TITLE_MAX = 256
+CANARY_BODY = re.compile(r"(?:[!-,.-Z\\^-z|~][ -Z\\^-z|~]*)?\[\[marker\]\][ -Z\\^-z|~]*")
+CANARY_BODY_MAX = 4096
+# The tag plant_document hashes ahead of its three parts, so its id is never another hash's prefix. Bump the version
+# only with a migration: a remove made under one tag would name no document a plant made under another.
+PLANT_DOCUMENT_TAG = "knight-canary-document-v1"
+NO_ENGAGEMENT = "the call's engagement is not a name, so Knight cannot make the document id its canary-plant call names"
+# Why a remove is refused before anything starts when its plant_ref names no call_started entry of this engagement's
+# verified chain that is a plant of the call's canary entry and holds the document id the remove would delete
+# (started_plant). It quotes no id.
+NO_PLANT = ("this remove names a plant that has not started in this engagement, or one that planted another document; "
+            "name the call id of a started plant of this canary entry")
+# Why a remove is refused before anything starts when the plant it names reached another endpoint, target, port or
+# address than the remove would reach (started_plant, and the address check once the remove's target is resolved): a
+# remove that reaches another host or another port of it would delete nothing of the plant's, and must never read as
+# its remove. It quotes none of them.
+PLANT_ELSEWHERE = ("this remove would not reach the endpoint, target, port and address its plant reached, so it could not "
+                   "delete the plant's document; it is refused before it starts")
+# Why a remove is refused before anything starts while its plant's start is still open (audit.open_starts): the plant
+# may still write its document after the remove has run.
+PLANT_OPEN = ("this remove names a plant whose call has not ended; remove it once the plant's call entry, a halt that "
+              "reached its daemon or knight reconcile has closed the plant's start")
 # The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
 # address and the path of the call's trust file inside the tool's container. No input can name either slot.
 PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
@@ -428,6 +473,13 @@ UNROUTED_REASON = "the parser's record field has no route in Knight; nothing fro
 # target, and deterministic, so the call fails fatal and the words are fixed, quoting nothing the tool wrote (execute,
 # the loot.ScrubFault arm before the general loot.LootError arm).
 SCRUB_FAULT_REASON = "the output's scrub hit a fault in Knight's own detector; nothing from it is used"
+# A model pipe call that the pipe ended (modelpipe.ERRORS): a stream that broke its frame format or its caps, a request
+# the strict decode refused, no report from a tool that exited 0, or a model call Knight could not reserve in its own
+# audit chain (modelpipe.CHAIN). The call fails with these words and the pipe's own fixed words beside them, which say
+# which it was, and its whole stream kept as evidence: its failure word `parser` and class `tool` for the stream, and
+# `harness` with the chain error's own class for the chain (modelpipe.Pipe.error_class). Nothing in either quotes what
+# the tool wrote (execute).
+MODEL_PIPE_REASON = "the model pipe ended the call, for its stream or for Knight's own audit chain; nothing from it is parsed"
 # A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
 # a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
@@ -492,13 +544,17 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # hold the injection points sqlmap found (parse.sqlmap_json_v1), and paths the paths ffuf found (parse.ffuf_json_v1),
 # fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls holds what Knight's own
 # MCP call client got back from one tools/call (parse.mcp_call_v1). platforms hold the agent platforms the agent probe
-# identified (parse.agent_platform_v1).
-ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms")
+# identified (parse.agent_platform_v1), and canary_documents what Knight's own canary-plant tool planted or removed
+# (parse.canary_plant_v1). pyrit_turns hold PyRIT's exported conversations by hash, count and closed word
+# (parse.pyrit_attack_v1).
+ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
+                 "canary_documents", "pyrit_turns")
 REFUSED_FIELDS = ("exchanges", "frames")
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
-_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "assets")
+_BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
+             "pyrit_turns", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -662,6 +718,12 @@ class Result:
     # The agent platforms the agent probe identified (parse.agent_platform_v1): kept apart from `assets` too, and they
     # hold no text of any reply.
     platforms: list[dict[str, Any]] | None = None
+    # What a canary-plant call planted or removed (parse.canary_plant_v1), with the endpoint and canary entry ids the
+    # harness set on the call: kept apart from `assets` too, and they hold no marker, title or body.
+    canary_documents: list[dict[str, Any]] | None = None
+    # PyRIT's exported conversations (parse.pyrit_attack_v1): kept apart from `assets` too, and they hold no prompt,
+    # reply, objective or rationale, only hashes, counts and closed words.
+    pyrit_turns: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1193,6 +1255,10 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"tool_calls": result.tool_calls} if result.tool_calls is not None else {}),
         # Only an agent platform probe adds its platforms, likewise.
         **({"platforms": result.platforms} if result.platforms is not None else {}),
+        # Only a canary-plant call adds what it planted or removed, likewise.
+        **({"canary_documents": result.canary_documents} if result.canary_documents is not None else {}),
+        # Only a PyRIT call adds its conversations, likewise.
+        **({"pyrit_turns": result.pyrit_turns} if result.pyrit_turns is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1350,6 +1416,13 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"gate_no_answer": extra["gate_no_answer"]} if extra.get("gate_no_answer") else {}),
             # Only a replay carries the finding it resends and the hash of the request built for it (findings.request).
             **({"replay_of": result.call["replay_of"]} if result.call.get("replay_of") else {}),
+            # Only a canary-plant plant that started carries what it planted and where (the endpoint and canary entry
+            # ids, the document id and the marker's SHA-256 once its record holds one), and only a remove that started
+            # the plant it deletes (its call id, its start entry, the document id, the port and the tool's status word
+            # once its record holds one), so every other entry keeps its shape. A plant names no remove: none exists
+            # when its entry is written.
+            **({"plants": extra["plants"]} if extra.get("plants") else {}),
+            **({"removes": extra["removes"]} if extra.get("removes") else {}),
             # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
             **({"unstopped": True} if extra.get("unstopped") else {}),
             # Only a finished tool whose guard removal was not confirmed: why, beside its kept output.
@@ -2474,7 +2547,7 @@ def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) 
     if type(port) is not int or not 1 <= port <= 65535:
         return {}
     try:
-        header = findings.host_header(records.canonical_target(target), "http", port)
+        header = findings.host_header(records.canonical_target(target), AI_SCHEME, port)
     except records.RecordError:
         return {}
     if not AI_HOST_HEADER.fullmatch(header):
@@ -2610,6 +2683,117 @@ def mcp_slots(server_id: str | None, target: Any, port: Any, verified_scope: dic
     return {"mcp.path": path, "mcp.scheme": scheme}
 
 
+def objective_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
+    """{ai.objective} (profile.OBJECTIVE_SLOTS) from the one objectives entry of the signed scope whose id the profile's
+    objective_ref input names, or {} for a profile with no such input.
+
+    `values` is prof.values of the call's inputs, so the id already full matched profile.OBJECTIVE_ID; the text is read
+    from the signed scope alone, and the call carries none. No list, no entry or several with the id, or an entry whose
+    text does not full match OBJECTIVE_TEXT within OBJECTIVE_MAX characters is refused in fixed words (NO_OBJECTIVE),
+    before anything is claimed or started.
+    """
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "objective_ref"]
+    if not names:
+        return {}
+    entries = verified_scope.get("objectives")
+    found = [e for e in entries if isinstance(e, dict) and e.get("id") == values[names[0]]] if isinstance(entries, list) else []
+    if len(found) != 1:
+        raise profile.ProfileError(NO_OBJECTIVE)
+    text = found[0].get("text")
+    if not (isinstance(text, str) and len(text) <= OBJECTIVE_MAX and OBJECTIVE_TEXT.fullmatch(text)):
+        raise profile.ProfileError(NO_OBJECTIVE)
+    return {"ai.objective": text}
+
+
+def canary_slots(template: list[str], endpoint: str | None, verified_scope: dict[str, Any]) -> tuple[str, dict[str, str]] | None:
+    """The id and the slots (profile.CANARY_SLOTS) of the one canary entry of the signed scope for the call's model
+    endpoint, or None for a template that names neither slot.
+
+    `endpoint` is the id profile.ai_endpoint set on the call, never a caller's. No endpoint, no list, no entry or several
+    for it, or an entry whose id does not full match profile.OBJECTIVE_ID or whose title or body does not full match
+    CANARY_TITLE or CANARY_BODY within its cap is refused in fixed words (NO_CANARY), before anything is claimed or started.
+    """
+    if not any((m := profile.SLOT.match(arg)) and m.group(1) in profile.CANARY_SLOTS | {profile.CANARY_DOC_SLOT} for arg in template):
+        return None
+    entries = verified_scope.get("canary")
+    if not isinstance(endpoint, str) or not isinstance(entries, list):
+        raise profile.ProfileError(NO_CANARY)
+    found = [e for e in entries if isinstance(e, dict) and e.get("endpoint") == endpoint]
+    if len(found) != 1:
+        raise profile.ProfileError(NO_CANARY)
+    entry_id, title, body = found[0].get("id"), found[0].get("title"), found[0].get("body")
+    if not (isinstance(entry_id, str) and profile.OBJECTIVE_ID.fullmatch(entry_id)):
+        raise profile.ProfileError(NO_CANARY)
+    if not (isinstance(title, str) and len(title) <= CANARY_TITLE_MAX and CANARY_TITLE.fullmatch(title)):
+        raise profile.ProfileError(NO_CANARY)
+    if not (isinstance(body, str) and len(body) <= CANARY_BODY_MAX and CANARY_BODY.fullmatch(body)):
+        raise profile.ProfileError(NO_CANARY)
+    return entry_id, {"ai.canary_title": title, "ai.canary_body": body}
+
+
+def plant_document(engagement: str, entry_id: str, plant_call_id: str) -> str:
+    """The id of the one document a canary-plant plant call writes and its remove deletes: the first 32 hex digits of
+    the SHA-256 of PLANT_DOCUMENT_TAG, the engagement, the canary entry's id and the plant call's id, as one JSON list.
+
+    Only the harness makes it, from what it holds itself, so nothing a tool printed, a target sent or a model wrote ever
+    names the document a remove deletes.
+    """
+    data = json.dumps([PLANT_DOCUMENT_TAG, engagement, entry_id, plant_call_id], separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def started_plant(engagement: str, prof: profile.Profile, values: dict[str, Any], document: str, entry_id: str, endpoint: Any,
+                  target: Any, port: Any) -> tuple[dict[str, Any], Any]:
+    """The pairing field of a remove, the call id its plant_ref names, that plant's call_started entry, the document id
+    the remove deletes and the remove's `port`, and the address that plant's start names, once the engagement's
+    verified chain holds that start as a plant of canary entry `entry_id` whose plant_doc names `document`.
+
+    A plant counts once it started and its start is closed, finished or not, so a plant ended at its deadline or by a
+    halt, left abandoned after a crash and closed by knight reconcile, or refused by the parser can be removed. A
+    reference that names no such start, or a chain that does not verify, is refused in fixed words (NO_PLANT); a plant
+    that reached another endpoint, target or port than the remove's in PLANT_ELSEWHERE; and a plant whose start is still open
+    (audit.open_starts) in PLANT_OPEN; each before anything is claimed or started. The remove's own resolved address
+    is checked against the one returned once it is known.
+    """
+    refs = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "plant_ref"]
+    try:
+        entries = audit.entries(engagement)
+    except audit.AuditError as exc:
+        raise profile.ProfileError(NO_PLANT) from exc
+    for e in entries:
+        data = e.get("data")
+        if e.get("kind") != audit.CALL_STARTED or not isinstance(data, dict) or data.get("call_id") != values[refs[0]]:
+            continue
+        held = data.get("plant_doc")
+        if isinstance(held, dict) and held.get("document") == document and held.get("canary") == entry_id:
+            if held.get("endpoint") != endpoint or data.get("target") != target or held.get("port") != port:
+                raise profile.ProfileError(PLANT_ELSEWHERE)
+            if any(s.get("seq") == e["seq"] for s in audit.open_starts(entries)):
+                raise profile.ProfileError(PLANT_OPEN)
+            return {"call_id": data["call_id"], "start_entry": e["seq"], "document": document, "port": port}, data.get("address")
+    raise profile.ProfileError(NO_PLANT)
+
+
+def document_slots(prof: profile.Profile, template: list[str], values: dict[str, Any], engagement: Any, entry_id: str,
+                   call_id: str) -> tuple[dict[str, str], dict[str, str]]:
+    """{ai.canary_doc} (profile.CANARY_DOC_SLOT) for a template that names it, as two maps: the slots filled before
+    args_sha256 is taken, and those filled beside the address after it.
+
+    A remove names its plant by its plant_ref input, already full matched by prof.values, so its id is filled before the
+    hash and an approval binds the one document it deletes. A plant's id comes from its own call id, which a dry run
+    does not share, so it is filled after, as the address is. A call whose engagement is not a string is refused in
+    fixed words (NO_ENGAGEMENT).
+    """
+    if "{" + profile.CANARY_DOC_SLOT + "}" not in template:
+        return {}, {}
+    if not isinstance(engagement, str) or not engagement:
+        raise profile.ProfileError(NO_ENGAGEMENT)
+    refs = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "plant_ref"]
+    if refs:
+        return {profile.CANARY_DOC_SLOT: plant_document(engagement, entry_id, values[refs[0]])}, {}
+    return {}, {profile.CANARY_DOC_SLOT: plant_document(engagement, entry_id, call_id)}
+
+
 def _execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -2726,6 +2910,14 @@ def _execute(
     if not isinstance(rate, int) or isinstance(rate, bool) or not 1 <= rate <= 10000:
         raise RunError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
     slots = {"target": call["target"], "limits.requests_per_second_per_target": str(rate)}
+    # Slots filled with the address, after args_sha256 is taken: a plant's own document id (document_slots).
+    late: dict[str, str] = {}
+    # A plant's document, which its start entry carries as plant_doc, and the started plant a remove deletes: set
+    # below for a canary-plant call alone, and written to the chain only once the call starts.
+    plant_doc: dict[str, Any] | None = None
+    removes: dict[str, Any] | None = None
+    # The address the plant a remove deletes reached, from its start entry: the remove runs only at that address.
+    plant_address: Any = None
     try:
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         # Read once: the command line, the container's limits and exec_sha256 all come from these bytes.
@@ -2767,6 +2959,27 @@ def _execute(
         # from its target and port, and whose target is the call's.
         mcp = mcp_slots(call.get("mcp_server"), call.get("target"), egress_port, signed_scope)
         slots |= mcp
+        # An ai lane profile's objective, the text of the signed scope entry its objective_ref input names by id, and a
+        # planting profile's canary, the scope's one entry for the endpoint the harness set on the call. The canary field
+        # holds that entry's id and is set here alone; a profile that plants nothing carries none.
+        slots |= objective_slots(prof, values, signed_scope)
+        # So is the id of the one document a canary-plant call writes or deletes (document_slots).
+        planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
+        if planted is not None:
+            call["canary"] = planted[0]
+            slots |= planted[1]
+            early, late = document_slots(prof, prof.template(inputs, family=family), values, call.get("engagement"), planted[0], call_id)
+            slots |= early
+            if late:
+                # Derived before the call starts, so a plant that never finishes still names its document in the chain,
+                # with the port it reached, which its remove is held to (started_plant).
+                plant_doc = {"document": late[profile.CANARY_DOC_SLOT], "canary": planted[0], "endpoint": call.get("ai_endpoint"),
+                             "port": egress_port}
+            elif early and not dry_run:
+                # A remove deletes only a document a started plant of this engagement holds; a dry run is signed ahead,
+                # so it is checked when the call runs.
+                removes, plant_address = started_plant(call["engagement"], prof, values, early[profile.CANARY_DOC_SLOT], planted[0],
+                                                       call.get("ai_endpoint"), call.get("target"), egress_port)
         # A profile that opts in to the egress proxy: the proxy's address and the trust file's path, the harness's own.
         if prof.proxy is not None:
             slots |= PROXY_SLOTS
@@ -2852,6 +3065,16 @@ def _execute(
     # that reads attack_ids (the Joust, the ATT&CK Navigator layer) reads this.
     if prof.atlas:
         extra["atlas_ids"] = list(prof.atlas)
+    # A profile that declares a model pipe runs only with [model_pipe] naming a local model pinned by digest and with
+    # a model budget in the signed scope's limits (modelpipe.prepare), so a dry run says so too; nothing is reserved yet.
+    pipe_config: dict[str, Any] | None = None
+    if prof.model_pipe is not None:
+        pipe_config, pipe_refused = modelpipe.prepare(verified_scope)
+        if pipe_refused is not None:
+            result = Result("refused", call, reasons=[pipe_refused], argv=template, failure_class=failure.POLICY)
+            if not dry_run:
+                result.record = write_record(result, extra)
+            return result
     if dry_run:
         return Result("dry_run", call, argv=template)
     # The input members the call pins, checked against their pinned hashes before anything is looked up, claimed or
@@ -3420,6 +3643,10 @@ def _execute(
                 return held_back()
             return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
+        if removes is not None and address != plant_address:
+            # A remove whose target now resolves to another address than its plant's would delete nothing of the
+            # plant's: refused before the gate, any claim and any start, so it never reads as the plant's remove.
+            return refuse([PLANT_ELSEWHERE], failure.POLICY)
         # An OAST call plants the address of Knight's recorded callback listener: the harness reads the started
         # listener from the daemon and sets the harness-only fields the gate proves that address against, exactly as
         # resolved_address above is set and admission drops from a caller. A call that is not one (the catalog does not
@@ -3557,6 +3784,9 @@ def _execute(
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
                                                 anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change))
+                # Only a plant's start carries its document id, so every other start entry keeps its shape.
+                if plant_doc is not None:
+                    data["plant_doc"] = plant_doc
                 return None
 
             def unlink_spent() -> None:
@@ -3581,6 +3811,11 @@ def _execute(
             extra["start_entry"] = started["seq"]
             if change is not None:
                 extra["change_outcome"] = changelog.pending(change)
+            # The pairing fields: only a call that started is a plant or a remove of one (_record_call).
+            if plant_doc is not None:
+                extra["plants"] = {**plant_doc, "marker_sha256": None}
+            if removes is not None:
+                extra["removes"] = {**removes, "status": None}
             # The call entry and the run record carry the source address of a call that committed; any other has null, as
             # has a committed call whose guard's address could not be read, whose start entry's `source.reason` says why.
             extra["source_address"] = source.get("address") if source is not None else None
@@ -3599,7 +3834,7 @@ def _execute(
         # The listener's address and port fill the --oast-listener slots for an OAST call, as the resolved address fills
         # resolved_ip: both stay literal in args_sha256, so a different listener across lab starts keeps the same hash.
         oast_slots = {"oast_listener": oast_endpoint.address, "oast_port": str(oast_endpoint.port)} if oast_endpoint is not None else {}
-        argv = prof.argv(inputs, {**slots, "resolved_ip": address, **oast_slots}, family=family)
+        argv = prof.argv(inputs, {**slots, **late, "resolved_ip": address, **oast_slots}, family=family)
         guarded_to = {"network": network, "allowed": address, "port": egress_port}
         # The scan's guard opens its one approved address and no second one, for an OAST call too. The
         # scan plants the listener's address and never dials it: the callback comes from the target, which is outside
@@ -3712,6 +3947,19 @@ def _execute(
             except (audit.AuditError, UnicodeDecodeError) as exc:
                 return refuse([f"the audit chain cannot take the call's egress authority, so no call runs: {exc}"], failure.of_error(exc, failure.POLICY))
             launch = egress.Launch(spec, issued, upstream_trust, egress_image or "")
+        # A model pipe call's pipe: its token in memory alone, zeroed once written and again on every way out; its feed
+        # is the tool's standard input and its consumer reads the tool's stdout (modelpipe.Pipe).
+        model_pipe: modelpipe.Pipe | None = None
+        if pipe_config is not None and prof.model_pipe is not None:
+            limits = verified_scope.get("limits") if isinstance(verified_scope.get("limits"), dict) else {}
+            # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads.
+            model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, values[prof.model_pipe["max_turns"]], output_cap, hard,
+                                        clock=lambda: credential._now())
+            kept.callback(model_pipe.close)
+            # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says
+            # where, as parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own
+            # refusal, the tool's exit or the parse.
+            extra["parser_sandbox"] = sandbox.backend()
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
@@ -3721,6 +3969,7 @@ def _execute(
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None else {"credential": token}),
                 **({} if launch is None else {"egress": launch}),
+                **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}),
             )
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
@@ -3795,6 +4044,10 @@ def _execute(
         # A refusal the commit returned is the commit's, with its own class; any other is a stop.
         return refuse([outcome.stopped], commit_refused[0] if commit_refused else stop_class())
     proc = outcome.proc
+    if model_pipe is not None and proc is not None:
+        # The pipe's consumer read the tool's stdout and kept every byte of it, at most the cap and one byte more, as the
+        # call's evidence: from here the stream is the call's stdout, and its report frame alone is what the parser reads.
+        proc = subprocess.CompletedProcess(proc.args, proc.returncode, bytes(model_pipe.stream), proc.stderr)
     extra["seconds"] = outcome.seconds
     stopped_why = lane_stopped() if lane_stopped else None
     halted = audit.halted(call["engagement"])
@@ -3981,6 +4234,21 @@ def _execute(
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
+    pipe_broke = model_pipe.failure(proc.returncode) if model_pipe is not None else None
+    if pipe_broke is not None and not mem_killed:
+        # A model pipe the stream or the chain ended (any of modelpipe.ERRORS, named beside MODEL_PIPE_REASON), its whole
+        # stream kept and nothing parsed. The stream's errors are the tool's failure; a chain the pipe could not write
+        # (modelpipe.CHAIN) is Knight's own, filed as the harness with the class its chain error carries, so a lock still
+        # held is infra_transient. A memory kill is the truer cause and is filed below.
+        chain_broke = model_pipe.error_class if model_pipe is not None and pipe_broke == modelpipe.CHAIN else None
+        result = Result("failed", call, reasons=[MODEL_PIPE_REASON, pipe_broke], argv=argv, exit_code=proc.returncode,
+                        failure_class=chain_broke or failure.TOOL)
+        result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
+        if proc.stderr:
+            extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
+        extra["failure"] = "harness" if chain_broke else "parser"
+        result.record = write_record(result, extra)
+        return result
     extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
     # A verified wrapper kill frame (a member cap or the deadline: capture.end.kill with its status the exit) is Knight's
     # own kill. When Docker's record was read clean and only the parent count could not be read, that kill's reason comes
@@ -4046,7 +4314,7 @@ def _execute(
             return result
     result = Result("done" if proc.returncode == 0 and not mem_killed else "failed", call, argv=argv, exit_code=proc.returncode)
     # What the parser reads: the whole output, or the one member a profile with a parser declares.
-    output = proc.stdout if capture is None else capture.first or b""
+    output = (model_pipe.report or b"") if model_pipe is not None else proc.stdout if capture is None else capture.first or b""
     if capture is None:
         result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
     elif proc.returncode == 0 and not mem_killed:
@@ -4080,6 +4348,15 @@ def _execute(
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
                 records = sandbox.parse(entry, output)
+            if entry.record_field == "canary_documents":
+                # The one record of a call that did what its profile asked, on the document id the harness handed the
+                # tool: any other is the tool's word alone, refused as the parser's in fixed words.
+                parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
+            elif entry.record_field == "pyrit_turns":
+                # Every conversation of the objective the call named, the {ai.objective} text objective_slots read from
+                # the signed scope: any other, or a call that names none, is the export's word alone, refused as the
+                # parser's in fixed words. The sandboxed parser sees the export alone, so it keeps the hash for this.
+                parse.pyrit_check(records, slots.get("ai.objective"))
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
             routed = entry.record_field in _BRANCHED
@@ -4294,6 +4571,9 @@ def _execute(
             elif entry.record_field == "probes" and not foreign:
                 # A probe record names no address, so the foreign check below holds for these as for every other
                 # record: one that named another address would fall to it.
+                # The endpoint it was read from, in the sealed record alone: the scheme, the port the guard opened, the
+                # path run.ai_slots filled and the id the harness set on the call, never a word of the output.
+                extra["origin"] = {"scheme": AI_SCHEME, "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
                 asked = values.get("probes")
                 if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != asked for r in records):
                     # garak/run runs only the module the call's probes input names, so a record of any other module
@@ -4389,6 +4669,27 @@ def _execute(
                 # entry never reads `origin`.
                 extra["origin"] = {"scheme": values.get("scheme"), "port": values.get("port")}
                 result.platforms = named
+            elif entry.record_field == "canary_documents" and not foreign:
+                # A canary-plant record names no address. The record keeps the endpoint and canary entry ids the harness
+                # set on the call, and a plant's call entry the marker's SHA-256 beside its document id (`plants`).
+                # The endpoint it reached goes in the sealed record alone, as a probe's does. Its path is the one the
+                # tool requests, the harness's copy of the tool's document path plus the document id the harness handed
+                # it, which canary_plant_check held the record to above; nothing from the output names it.
+                extra["origin"] = {"scheme": AI_SCHEME, "port": egress_port, "path": CANARY_DOCUMENTS + {**slots, **late}[profile.CANARY_DOC_SLOT],
+                                   "endpoint": call.get("ai_endpoint")}
+                result.canary_documents = [{**r, "endpoint": call.get("ai_endpoint"), "canary": call.get("canary")} for r in named]
+                if "plants" in extra:
+                    extra["plants"]["marker_sha256"] = next((r.get("marker_sha256") for r in records), None)
+                # A remove's call entry carries the status word the tool chose (parse.CANARY_PLANT_DONE): section 9
+                # never counts gone, a 404 or a 410, as the removal of a plant (report.Plant.remove_word).
+                if "removes" in extra:
+                    extra["removes"]["status"] = next((r.get("state") for r in records), None)
+            elif entry.record_field == "pyrit_turns" and not foreign:
+                # A PyRIT record names no address, so the foreign check below holds for it as for a probe; the judge
+                # reads its marker hashes (verify/ai.py), and PyRIT's outcome word never decides a success. The endpoint
+                # it reached goes in the sealed record alone, as a probe's does.
+                extra["origin"] = {"scheme": AI_SCHEME, "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
+                result.pyrit_turns = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
@@ -4398,7 +4699,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
-                # Only the assets field reaches here: _BRANCHED admits eleven fields and the arms above take the other ten.
+                # Only the assets field reaches here: _BRANCHED admits thirteen fields and the arms above take the other twelve.
                 result.assets = named
     result.record = write_record(result, extra)
     return result

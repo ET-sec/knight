@@ -114,6 +114,21 @@ rows:
     second_source:
       - the matching release tag in the upstream repository, github.com/snyk/agent-scan
     cooldown_days: 7
+  # Checked 2026-11-29: PyPI publishes no attestation for PyRIT 1.2.1 (its provenance address answers 404 for the
+  # wheel and the source file, as it does for the 1.2.0 and 1.1.0 wheels), so this row pins no identity. The hashes in
+  # pyrit/requirements.txt, which pip checks for PyRIT and every requirement under it, are what Knight checks; every
+  # one comes from PyPI. The exemption is looked at again at each PyRIT version bump.
+  - tool: pyrit
+    kind: pypi_hash
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://pypi.org
+      - https://files.pythonhosted.org
+    second_source:
+      - the matching release tag in the upstream repository, github.com/microsoft/PyRIT
+    cooldown_days: 7
   # Unconfirmed: nobody has yet checked whether Playwright publishes any hash or signature for its
   # Chromium downloads, or which hosts serve them. Playwright with Chromium installs with GA-306c's build folder
   # (GA-305a PR2); until then no fetch for it is allowed, so it lists no host.

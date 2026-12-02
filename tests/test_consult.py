@@ -286,7 +286,7 @@ def test_a_dollar_cap_on_a_hosted_provider_needs_prices_and_holds_against_the_wo
     assert "sets no prices" in consult.budget_problem({"model_usd_max": 5}, [], worst(), sonnet(), NOW)[0]
     priced = sonnet(prices={"claude-sonnet-5": {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}})
     assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="4.99"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 could be passed: $4.99 spent, and this call could cost up to $0.012", False)
-    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="5"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 is used up: the audit chain counts $5 spent on this engagement's advisor calls", True)
+    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="5"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 is used up: the audit chain counts $5 spent on this engagement's model calls", True)
     assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="1"), worst(usd="0.012"), priced, NOW) == (None, False)
     # A local model has no bill, so a dollar cap never stops it.
     assert consult.budget_problem({"model_usd_max": 0}, [], worst(), gemma(), NOW) == (None, False)
@@ -781,3 +781,59 @@ def test_only_http_and_https_are_sent():
         REAL_SEND("GET", "file:///etc/passwd", {}, None, 5)
     assert err.value.kind == "connection"
 
+
+
+# --- M5 PR2 2.3: a tool's model calls share the advisor's budgets -----------------------------------------------
+# Each failed before 2.3: used read the advisor's own kinds alone, modelpipe.py did not exist, and ollama_chat always
+# sent a schema as `format`.
+
+PIPE_CONFIG = {"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0.0.1:11434", "timeout_seconds": 60, "max_tokens": 512, "digest": "a" * 64}
+
+
+def test_used_counts_relay_entries_with_advisor_entries():
+    from knight import modelpipe
+
+    entries = [
+        entry(0, "advisor_call", {"worst": worst()}),
+        entry(1, "advisor_reply", {"call": 0, "input_tokens": 300, "output_tokens": 40, "seconds": 2.5}),
+        entry(2, modelpipe.CALL, {"worst": worst()}),
+        entry(3, modelpipe.REPLY, {"call": 2, "input_tokens": 10, "output_tokens": 20, "seconds": 1.5}),
+        entry(4, modelpipe.CALL, {"worst": worst()}),
+        entry(5, "call", {}),
+    ]
+    assert [(u["seq"], u["tokens"], str(u["seconds"])) for u in consult.used(entries)] == [(0, 340, "2.5"), (2, 30, "1.5"), (4, 2024, "120")]
+
+
+def test_a_relay_call_whose_worst_case_could_pass_tokens_max_is_refused(monkeypatch):
+    from knight import audit, container, daemons, modelpipe, modelshim
+
+    sent = []
+    monkeypatch.setattr(providers, "send", lambda *args: sent.append(args) or (500, b""))
+    p = modelpipe.Pipe("lab-001", "c" * 32, dict(PIPE_CONFIG), {"tokens_max": 500}, 1, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
+    asked = json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode()
+    daemons.hand(io.BytesIO(modelshim.frame(modelshim.REQUEST, asked) + modelshim.frame(modelshim.REPORT, b"{}")), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    out = io.BytesIO()
+    ended = threading.Event()
+    ended.set()
+    p.feed(out, ended)
+    # 5 prompt bytes, the framing margin and 512 reply tokens could pass 500: refused before it is reserved or sent.
+    assert sent == [] and [e["kind"] for e in audit.read("lab-001")] == []
+    assert modelshim.frame(modelshim.REFUSAL, modelpipe.REFUSED_BUDGET) in out.getvalue() and p.error is None
+
+
+def test_model_calls_max_reached_by_relay_calls_refuses_the_next_advisor_call_too():
+    from knight import audit, modelpipe
+
+    for _ in range(2):
+        call = audit.append("lab-001", modelpipe.CALL, {"worst": worst()})
+        audit.append("lab-001", modelpipe.REPLY, {"call": call["seq"], "input_tokens": 10, "output_tokens": 20, "seconds": 1.0})
+    problem, exhausted = consult.budget_problem({"model_calls_max": 2}, consult.used(audit.read("lab-001")), worst(), gemma(), NOW)
+    assert problem == "model_calls_max 2 is used up: the audit chain records 2 model calls for this engagement" and exhausted is True
+
+
+def test_ollama_chat_without_a_schema_leaves_format_out_and_keeps_think_off():
+    fake = Recorder((200, ollama_reply("plain words")))
+    reply = providers.ollama_chat("http://127.0.0.1:11435", "gemma4:e4b", MESSAGES, None, 512, 60, fake)
+    (sent,) = fake.calls
+    assert sent["body"] == {"model": "gemma4:e4b", "messages": MESSAGES, "stream": False, "think": False, "options": {"temperature": 0, "num_predict": 512}}
+    assert reply.status == "answered" and reply.text == "plain words"

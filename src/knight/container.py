@@ -575,6 +575,33 @@ def check_delivery(prof: profile.Profile, isolation: Isolation, credential: obje
         raise RunError("a wrapped tool's standard input is its control stream and takes no key")
 
 
+def check_pipe(prof: profile.Profile, isolation: Isolation, pipe: object, credential: object = None, broker: object = None, egress: object = None) -> None:
+    """Refuse a model pipe on the tool's standard input anywhere but a call whose profile declares one (modelpipe.py):
+    every backend calls this just after check_delivery, before the tool starts.
+
+    The pipe is the call's feed, as a key's is, so a call carries one or the other. A wrapped tool's standard input is
+    its control stream, and a broker or an egress proxy beside the tool would be a second way out for what a model is
+    asked; profile.validate refuses each such profile first, and this holds for one built some other way.
+    """
+    tool = prof.data.get("id")
+    if pipe is None:
+        if prof.model_pipe is not None:
+            raise RunError(f"{tool} declares a model_pipe, and the call was handed none")
+        return
+    if not callable(pipe):
+        raise RunError(f"a call's model pipe is a feed, not {type(pipe).__name__}")
+    if prof.model_pipe is None:
+        raise RunError(f"{tool} declares no model_pipe, so its standard input carries no model frames")
+    if credential is not None:
+        raise RunError("a call's standard input carries its key or its model pipe, not both")
+    if broker is not None:
+        raise RunError("a call's model pipe never runs beside a broker")
+    if egress is not None:
+        raise RunError("a call's model pipe never runs beside an egress proxy")
+    if wrapped(prof, isolation):
+        raise RunError("a wrapped tool's standard input is its control stream and carries no model frames")
+
+
 @dataclass
 class Outcome:
     """What came of one run: the tool's output, or why it stopped before the tool started.
@@ -871,6 +898,7 @@ class Backend(Protocol):
         inputs: Sequence[tuple[str, str, bytes]] = (),
         credential: brokers.Credential | None = None,
         egress: proxies.Launch | None = None,
+        pipe: daemons.Feed | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -929,6 +957,11 @@ class Backend(Protocol):
         address. An egress.ProxyError it raises ends the call as a BrokerError does, its report lands on the outcome's
         `egress`, a proxy its close did not confirm gone marks the call unstopped, and the leaf's key is zeroed on
         every path. A call handed no proxy runs exactly as it did before.
+
+        `pipe`, a model pipe's feed (modelpipe.Pipe.feed), is the stdin feed of a tool whose profile declares
+        `model_pipe`, and such a call needs one. The tool runs with `-i` as a key's does, and the feed writes the call's
+        token, then each reply, until the tool's stdout ends. check_pipe refuses a pipe beside a key, a broker or an
+        egress proxy, and for a wrapped tool. A call handed no pipe runs exactly as it did before.
         """
         ...
 
@@ -1214,13 +1247,14 @@ def container_argv(
         # daemon.json sets "init": true, so docker-init never takes process 1: the wrapper's kills, its sweep and the
         # kernel's guard of a namespace's init hold only while the wrapper is process 1.
         return cmd + ["--init=false", "-i", "--entrypoint", WRAPPER, image]
-    # The binary is the entrypoint and argv[1:] its arguments: no shell parses them. A tool that takes its key on its
-    # standard input (key_feed) runs with it open, and, as the broker does for its key, with no swap beyond its memory
-    # and no core file, so neither host swap nor a core dump writes the key to the host's disk. It also passes
+    # The binary is the entrypoint and argv[1:] its arguments: no shell parses them. A tool fed on its standard input,
+    # its key (key_feed) or its model pipe's token and replies (modelpipe.Pipe.feed), runs with it open, and, as the
+    # broker does for its key, with no swap beyond its memory and no core file, so neither host swap nor a core dump
+    # writes the key or the token to the host's disk. It also passes
     # --init=false, as the wrapped branch does: a daemon whose daemon.json turns init on would otherwise put an init
     # at process 1 and make the tool its child, and Knight's token rule reads the exit the container reports, so the
     # tool is process 1 on every daemon and no init between it and the daemon can pass that exit on differently (a
-    # custom init-path could exit 0 after its child died by a signal). Every other call's words are as they were.
+    # custom init-path could exit 0 after its child died by a signal). Every call with neither keeps its words.
     held = ("--init=false", "--memory-swap", memory, "--ulimit", "core=0", "-i")
     return cmd + [*(held if stdin else ()), "--entrypoint", prof.binary, image, *argv[1:]]
 
@@ -1881,9 +1915,10 @@ class Docker:
         inputs: Sequence[tuple[str, str, bytes]] = (),
         credential: brokers.Credential | None = None,
         egress: proxies.Launch | None = None,
+        pipe: daemons.Feed | None = None,
     ) -> Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe)
         finally:
             # broker.start zeroes the key once the broker has it; a call refused or stopped before that zeroes it here.
             if isinstance(broker, brokers.Launch) and isinstance(broker.credential, brokers.Credential):
@@ -1914,10 +1949,12 @@ class Docker:
         inputs: Sequence[tuple[str, str, bytes]] = (),
         credential: brokers.Credential | None = None,
         proxy: proxies.Launch | None = None,
+        pipe: daemons.Feed | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch, egress=proxy)
         check_delivery(prof, isolation, credential, launch, proxy)
+        check_pipe(prof, isolation, pipe, credential, launch, proxy)
         check_runtime(isolation, self.identity)
         # The seccomp file is held to the hash the call bound and copied into the home's owner-only seccomp folder here,
         # before the guard and the commit, so a changed file or a folder others can open refuses a call that has spent
@@ -2107,7 +2144,7 @@ class Docker:
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                    runtime="runsc" if not guarded and isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None,
+                    runtime="runsc" if not guarded and isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None or pipe is not None,
                     cgroup_parent=parent, seccomp=seccomp, trust=trust,
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
@@ -2122,6 +2159,9 @@ class Docker:
                 if credential is not None:
                     # check_delivery has refused a key for a wrapped tool, so this feed is the tool's standard input alone.
                     feed = key_feed(credential)
+                elif pipe is not None:
+                    # check_pipe has refused a pipe beside a key or for a wrapped tool: the model pipe's token and replies.
+                    feed = pipe
                 started = time.monotonic()
                 try:
                     try:

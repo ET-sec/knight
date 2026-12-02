@@ -207,8 +207,8 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "lab/agents", "lab/assistant", "lab/counter",
-                 "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call", "mcpfuzz", "oast", "osint", "replay")
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "lab/agents", "lab/assistant", "lab/counter",
+                 "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit", "replay")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -227,8 +227,14 @@ BEFORE = {
     "garak": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
+    # PyRIT installs the whole lock with --no-deps, since base2048 is left out on arm64, then pyrit/pipcheck.py compares
+    # pip check's lines with the ones its architecture expects and is removed before pip is.
+    "pyrit": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
+             "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji --no-build-isolation "
+             "--no-deps -r /opt/knight/requirements.txt && python /opt/knight/pipcheck.py && rm /opt/knight/pipcheck.py && ",
 }
-COMPILED = {"agent-probe", "agent-scan", "broker", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "replay"}
+COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
+            "replay"}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

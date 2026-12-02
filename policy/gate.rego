@@ -2762,6 +2762,8 @@ osint_checks if {
 # The harness-only fields the main allow path opens a second address or a credential effect from
 # (callback_address, callback_port, oast_listener, oast_port, oast_network, metadata_reach). An osint
 # call reaches a third-party source, never a target, so it carries none of them; any one present refuses it.
+# canary joins them: the harness sets it on a canary-plant call alone, the planting path's one field,
+# and an osint call reaches a third-party source and plants nothing, so an osint call that carries one is refused.
 osint_no_listener_fields if {
 	not "callback_address" in object.keys(input)
 	not "callback_port" in object.keys(input)
@@ -2769,6 +2771,7 @@ osint_no_listener_fields if {
 	not "oast_port" in object.keys(input)
 	not "oast_network" in object.keys(input)
 	not "metadata_reach" in object.keys(input)
+	not "canary" in object.keys(input)
 }
 
 # A lookup whose source the catalog tags with a never-auto effect does not run

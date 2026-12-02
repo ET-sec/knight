@@ -33,7 +33,7 @@ from knight import binding, supply
 REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
-          "agent-scan": "mcp-scan"}
+          "agent-scan": "mcp-scan", "pyrit": "pyrit"}
 
 
 def copy_repo(root: Path) -> Path:
@@ -761,7 +761,7 @@ def test_the_garak_profile_hands_the_scopes_rate_to_garak_run_on_every_arm():
 
 def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # tests/livelab.py installs every tool the screen lists, once, before the live tests.
-    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan"]
+    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "scrapling", "garak", "pyrit", "mcp-scan"]
 
 
 AGENT_SCAN = REPO / "agent-scan"
@@ -799,6 +799,135 @@ def test_a_tool_lock_beside_no_wrapper_key_is_refused_and_agent_scan_has_both(re
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     assert "agent-scan/tool.lock: agent-scan has no trust row with a build folder in catalog/tools.yaml, so it takes no " \
            "tool lock" in supply.lock_problems(repo)
+
+
+PYRIT = REPO / "pyrit"
+# The answer that ruled base2048 onto x86_64 alone, the one requirement with a marker.
+BASE2048 = 'base2048==0.1.3 ; platform_machine == "x86_64"'
+
+
+def pyrit_row():
+    [row] = [row for row in supply.trust_rows(REPO) if row.tool == "pyrit"]
+    return row
+
+
+def test_the_pyrit_lock_agrees_with_its_pins():
+    # PyRIT builds from pyrit/ with its wheel held by the hash requirements.txt pins for it: 1.2.1, the
+    # newest release outside the seven day cooldown, the wheel whose SHA-256 was recorded before the build.
+    assert supply.locked_folders(REPO)["pyrit"] == "pyrit"
+    entry = supply.read_lock("pyrit", REPO)
+    assert supply.pin_problems(PYRIT, entry, pyrit_row()) == []
+    assert (entry["tool"], entry["folder"], entry["tier"], entry["version"]) == ("pyrit", "pyrit", "repo", "1.2.1")
+    assert entry["signer"] == {"kind": "pypi_hash", "identity": ""} and entry["signature"] == ""
+    assert entry["released"] == "2026-11-16"
+    [wheel] = entry["artifacts"]
+    assert wheel["name"] == "pyrit-1.2.1-py3-none-any.whl"
+    assert wheel["sha256"] == "4e404c415257d412bf2017beae42d6e116ebcd90cb32f5b1ef9394367ce2806a"
+    assert wheel["url"].startswith("https://files.pythonhosted.org/packages/") and wheel["url"].endswith("/" + wheel["name"])
+    pinned = requirement_lines(PYRIT / "requirements.txt")
+    [line] = pinned["pyrit"]
+    assert line.startswith("pyrit==1.2.1 ") and f"--hash=sha256:{wheel['sha256']}" in line.split()
+    # PyRIT with no extra, and the model client it reaches the pipe with pinned by hash like every other line.
+    assert (PYRIT / "requirements.in").read_text(encoding="utf-8").splitlines() == ["pyrit==1.2.1"]
+    [openai] = pinned["openai"]
+    assert openai.startswith("openai==3.58.0 --hash=sha256:")
+
+
+def test_a_pyrit_trust_row_names_its_identity_or_its_exemption():
+    # PyPI publishes no provenance for PyRIT, so the row names no identity and PyRIT is exempt by name; the
+    # check that found none is recorded with its date in supply.py and above the row.
+    row = pyrit_row()
+    assert (row.kind, row.identity, row.key_file, row.file_sha256) == ("pypi_hash", "", "", "")
+    assert row.hosts == ("pypi.org", "files.pythonhosted.org") and row.cooldown_days == 7
+    assert "github.com/microsoft/PyRIT" in " ".join(row.second_source)
+    assert "pyrit" in supply.NO_IDENTITY_EXEMPT and supply.EXEMPT_WORDS["pyrit"] == supply._NO_ATTESTATION
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    block = text[text.index("github.com/snyk/agent-scan"):text.index("  - tool: pyrit")]
+    for named in ("Checked 2026-11-29", "provenance", "1.2.1", "1.2.0", "1.1.0", "404"):
+        assert named in block, named
+    source = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8")
+    comment = " ".join(line.strip().removeprefix("# ") for line in source.splitlines() if line.startswith("# "))
+    for named in ("pyrit joined on 2026-11-30", "checked on 2026-11-29", "1.2.1 wheel and source file",
+                  "1.2.0 wheel and the 1.1.0 wheel", "answered 404", "version bump"):
+        assert named in comment, named
+
+
+def test_the_pyrit_lock_holds_no_litellm_no_pytorch_and_no_gpu_package():
+    pinned = requirement_lines(PYRIT / "requirements.txt")
+    found = sorted(name for name in pinned if supply._normal(name) in ("litellm", "torch", "triton")
+                   or supply._normal(name).startswith(("nvidia-", "cuda-")) or "cuda" in supply._normal(name))
+    assert found == [], (
+        f"pyrit/requirements.txt pins {found}. The PyRIT image carries no LiteLLM and no PyTorch or GPU package: "
+        "PyRIT reaches its model with its own OpenAI client, through the model pipe. If a later PyRIT release "
+        "needs LiteLLM as a hard dependency, pin litellm by hash at or above 1.109.1, garak's floor, in the commit that "
+        "bumps PyRIT, and change this test there; a PyTorch requirement takes PyTorch's CPU build by address and hash "
+        "as garak/requirements.txt does, and a CUDA package is a stop.")
+    for name in ("requirements.in", "requirements.txt", "overrides.txt", "build-requirements.txt", "Dockerfile"):
+        text = (PYRIT / name).read_text(encoding="utf-8")
+        assert not re.search(r"(?m)index-url|find-links|--index\b|^\s*-[if]\s", text), name
+
+
+def test_only_base2048_carries_a_marker_and_installs_on_x86_64_alone_through_the_override_file():
+    # PyPI has no Linux arm64 wheel for base2048, which only PyRIT's Base2048 converter imports, so it
+    # installs on x86_64 only; every other requirement installs on both architectures, held by the same hashes.
+    pinned = requirement_lines(PYRIT / "requirements.txt")
+    [base2048] = pinned["base2048"]
+    assert base2048.startswith(BASE2048 + " --hash=sha256:")
+    assert not [line for name, lines in pinned.items() if name != "base2048" for line in lines if ";" in line or " @ " in line]
+    override = (PYRIT / "overrides.txt").read_text(encoding="utf-8")
+    assert [line for line in override.splitlines() if line and not line.startswith("#")] == [BASE2048]
+    comment = " ".join(line.removeprefix("# ") for line in override.splitlines() if line.startswith("#"))
+    for named in ("2026-11-30", "no Linux arm64 wheel", "Base2048 converter", "no profile", "version bump"):
+        assert named in comment, named
+    readme = " ".join((PYRIT / "README.md").read_text(encoding="utf-8").split())
+    for machine in ("x86_64", "aarch64"):
+        assert (f"uv pip compile --python-platform {machine}-manylinux_2_28 --python-version 3.12 --exclude-newer "
+                "2026-11-23 --generate-hashes --only-binary :all: --no-binary ecoji --overrides overrides.txt "
+                f"requirements.in") in readme, machine
+
+
+@pytest.mark.parametrize("marker,refused", [
+    ('; platform_machine == "x86_64"', False), ('; platform_machine == "aarch64"', False),
+    ('; platform_machine == "arm64"', True), ('; python_version < "3.13"', True), ("; platform_machine", True),
+    ('; platform_machine != "x86_64"', True)])
+def test_a_pinned_requirement_may_carry_one_architecture_marker_and_no_other(repo, marker, refused):
+    # overrides.txt names the marked line, as a marked line needs, so only the marker's form is judged.
+    path = repo / "pyrit" / "requirements.txt"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace(BASE2048 + " \\", f"base2048==0.1.3 {marker} \\"), encoding="utf-8")
+    override = repo / "pyrit" / "overrides.txt"
+    override.write_text(override.read_text(encoding="utf-8").replace(BASE2048, f"base2048==0.1.3 {marker}"), encoding="utf-8")
+    found = supply._hashed_tree(repo / "pyrit", pyrit_row().hosts)
+    assert bool(found) is refused, found
+    if refused:
+        assert found[0].startswith("pyrit/requirements.txt: base2048==0.1.3 is not pinned by version and hash")
+
+
+MARKED = ("pyrit/requirements.txt: base2048==0.1.3 carries a platform_machine marker that pyrit/overrides.txt does not "
+          "name on a line of its own, and a requirement installs on one architecture only by such a line")
+
+
+@pytest.mark.parametrize("override", ["no file", "another architecture", "another version"])
+def test_a_marked_requirement_the_override_file_does_not_name_is_refused(repo, override):
+    # Before it, a marker on any name==version line of any lock passed; The rule allows the one line
+    # pyrit/overrides.txt names.
+    path = repo / "pyrit" / "overrides.txt"
+    if override == "no file":
+        path.unlink()
+    else:
+        wrong = 'base2048==0.1.3 ; platform_machine == "aarch64"' if override == "another architecture" else BASE2048.replace("0.1.3", "0.1.4")
+        path.write_text(path.read_text(encoding="utf-8").replace(BASE2048, wrong), encoding="utf-8")
+    assert supply._hashed_tree(repo / "pyrit", pyrit_row().hosts) == [MARKED]
+
+
+def test_a_marked_requirement_in_the_garak_lock_is_refused(repo):
+    # garak has no overrides.txt, so no line of its lock installs on one architecture only.
+    path = repo / "garak" / "requirements.txt"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("accelerate==1.15.0 \\", 'accelerate==1.15.0 ; platform_machine == "x86_64" \\', 1), encoding="utf-8")
+    assert supply._hashed_tree(repo / "garak", garak_row().hosts) == [
+        "garak/requirements.txt: accelerate==1.15.0 carries a platform_machine marker that garak/overrides.txt does not "
+        "name on a line of its own, and a requirement installs on one architecture only by such a line"]
 
 
 def test_the_lock_hash_is_the_sha256_of_its_canonical_bytes_as_binding_encodes_them():

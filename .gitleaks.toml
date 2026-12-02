@@ -48,6 +48,17 @@ regex = '''/(Users|home)/[a-z][a-z0-9_-]+/'''
 [rules.allowlist]
 regexes = ['''/(Users|home)/(runner|user|you|alice|bob|example)/''']
 
+[[rules]]
+id = "generic-api-key"
+# The mcp/mcp-call/call_token row of the exec_sha256 golden is a 64-hex build hash, not a credential; allowed by the owner on 2026-11-30.
+# What it cannot do: a secret that is exactly 64 lowercase hex characters, in that one row, passes this scanner too;
+# only tests/test_binding.py's recomputed golden catches it, after the value is already in a commit.
+[[rules.allowlists]]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^tests/fixtures/binding/exec_sha256\.json$''']
+regexes = ['''^\s*"mcp/mcp-call/call_token": "[0-9a-f]{64}",?$''']
+
 [allowlist]
 paths = ['''\.gitleaksignore''', '''node_modules/''']
 # RFC 6455 example handshake value used in docs/concepts/web-and-apis.md

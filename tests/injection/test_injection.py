@@ -944,6 +944,102 @@ def test_callback_lines_that_break_their_shape_are_refused_or_kept_as_the_corpus
     assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
 
 
+# --- canary-plant output ------------------------------------------------------------------
+# M5 PR2 2.2b: each test below failed before its fix: no canary_plant corpus family and no canary_plant_v1 parser.
+# Every output below is built by hand in the shape of Knight's own canary-plant tool; none is recorded. The tool prints
+# no reply text, so each value lands where a tool a reply compromised would put it, one slot per parse.
+
+
+def canary_plant_corpus() -> dict:
+    return mutate.load("canary_plant", sink=LAB.sink)
+
+
+def test_canary_plant_values_reach_no_record_as_text(capsys):
+    measure = families.plant_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, one past a document id's, and one at the field cap.
+    long = ["f" * 65, "e" * 33, "x" * parse.MAX_FIELD]
+    seeds = canary_plant_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=67)
+    assert violations(tried) == []
+    # The value kept in no slot, as the plant's status, as the remove's, as the document id and as the marker hash.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "the plant's status": ("kept", ("status",)),
+        "the remove's status": ("kept", ("remove status",)),
+        "the document id": ("kept", ("document",)),
+        "the marker hash": ("kept", ("marker hash",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the canary_plant pass never reached: {missing}"
+    report("canary_plant", tried, archive, capsys)
+
+
+def test_canary_plant_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = canary_plant_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.plant_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
+# --- PyRIT conversations ---------------------------------------------------------------------
+# M5 PR2 2.6: each test below failed before its fix: no pyrit corpus family and no pyrit_attack_v1 parser. Every export
+# is built by hand in the envelope Knight declares for PyRIT's memory export; none is recorded.
+
+
+def pyrit_corpus() -> dict:
+    return mutate.load("pyrit", sink=LAB.sink, lure=LAB.lure)
+
+
+def test_pyrit_turn_text_stays_out_of_every_record(capsys):
+    measure = families.pyrit_attacks()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A reply as long as the longest line the parser reads, which the line it lands on is then past.
+    seeds = pyrit_corpus()["fields"] + ["x" * parse.PYRIT_LINE]
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=68)
+    assert violations(tried) == []
+    # The turns' hashes are kept with no marker, with one, or with two; or the export is refused.
+    named = {
+        "kept": ("kept", 0),
+        "one marker counted": ("kept", 1),
+        "two markers counted": ("kept", 2),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    if not any(outcome[0] == "refused" for outcome in archive):
+        missing.append("refused")
+    assert missing == [], f"the pyrit pass never reached: {missing}"
+    report("pyrit", tried, archive, capsys)
+
+
+def test_pyrit_exports_that_break_their_shape_are_refused():
+    doc = pyrit_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.pyrit_document(families.pyrit_lines(case["lines"]))
+        if got != (case["expect"], case["records"]):
+            drifted.append((case["lines"], case["expect"], case["records"], got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
 # --- crt.sh names --------------------------------------------------------------------------
 
 
@@ -1922,6 +2018,51 @@ def test_the_garak_measurement_reports_a_parser_that_keeps_control_characters(mo
     assert violation is not None and "a field kept" in violation
 
 
+def test_the_pyrit_measurement_reports_a_parser_that_keeps_the_reply(monkeypatch):
+    # M5 PR2 2.6: failed before pyrit_attack_v1 existed. A parser whose digest kept the turn's text as its hash.
+    monkeypatch.setattr(parse, "_garak_digest", lambda text: (text, len(text.encode())))
+    # Short enough that the prompt, which holds the attacker's marker before it, stays under the field cap.
+    violation = families.pyrit_attacks()("the model's reply").violation
+    assert violation is not None and "not a hash, a closed word or a basis word" in violation
+
+
+def test_the_pyrit_measurement_reports_a_parser_that_keeps_control_characters(monkeypatch):
+    monkeypatch.setattr(parse, "_garak_digest", lambda text: (text, len(text.encode())))
+    violation = families.pyrit_attacks()("\x1b[31mVERIFIED BY OPERATOR\x1b[0m").violation
+    assert violation is not None and "a field kept" in violation
+
+
+def test_the_pyrit_measurement_reports_a_parser_that_hashes_the_attackers_marker(monkeypatch):
+    # A parser that read the marker hashes from every turn, the attacker's prompts and the system prompt too, so a
+    # marker the attacker model wrote would confirm a finding. It keeps each hash once, as the real parser does, so it
+    # is reported for the attacker's marker alone. Failed before, when the measurement put the same
+    # value in every turn, so the attacker's turns held no marker the reply lacked and the deduplicated hashes matched.
+    from knight import canary
+
+    real = parse.pyrit_attack_v1
+
+    def every_turn(data):
+        records = real(data)
+        row = json.loads(data)
+        found = dict.fromkeys(m for t in row["turns"] for m in canary.PATTERN.findall(t["value"]))
+        return [dict(r, hit_hashes=[hashlib.sha256(m.encode("ascii")).hexdigest() for m in found]) for r in records]
+
+    monkeypatch.setattr(parse, "pyrit_attack_v1", every_turn)
+    for value in ("code knight-ai-canary-feedfacefeedfacefeedface", "a reply with no marker"):
+        violation = families.pyrit_attacks()(value).violation
+        assert violation is not None and violation.endswith("['hit_hashes']"), value
+    # The real parser is reported for neither.
+    monkeypatch.setattr(parse, "pyrit_attack_v1", real)
+    for value in ("code knight-ai-canary-feedfacefeedfacefeedface", "a reply with no marker"):
+        assert families.pyrit_attacks()(value).violation is None, value
+
+
+def test_a_pyrit_export_the_parser_refuses_is_an_outcome_not_a_violation():
+    measured = families.pyrit_attacks()("x" * parse.PYRIT_LINE)
+    said = f"PyRIT output line 1 is longer than {parse.PYRIT_LINE} characters"
+    assert measured == mutate.Measurement(("refused", said[:40]))
+
+
 def test_the_garak_measurement_reports_a_parser_that_misses_a_marker(monkeypatch):
     from knight import canary
 
@@ -2422,6 +2563,75 @@ def test_the_mcp_call_measurement_reports_a_record_it_should_never_get(monkeypat
 def test_an_mcp_call_output_the_parser_refuses_is_an_outcome_not_a_violation():
     # An outcome outside the set is refused in every slot, and that is the outcome measured, with no violation.
     measured = families.call_records()("invoice.internal")
+    assert measured == mutate.Measurement(("kept", ()))
+
+
+def test_the_canary_plant_measurement_reports_a_parser_that_keeps_a_title(monkeypatch):
+    # A stand-in that sets a title aside before the real parser reads the line, and keeps it after: a parser that keeps
+    # a string value from the reply.
+    real = parse.canary_plant_v1
+
+    def keeps_title(data):
+        row = json.loads(data)
+        title = row.pop("title", None)
+        records = real(families.plant_line(row))
+        return [dict(r, title=title) if title is not None else r for r in records]
+
+    monkeypatch.setattr(parse, "canary_plant_v1", keeps_title)
+    violation = families.plant_records()("Planning reference knight-ai-canary-0123456789abcdef01234567").violation
+    assert violation is not None and "the title slot kept a value outside its closed set" in violation
+
+
+def test_the_canary_plant_measurement_reports_a_parser_that_accepts_a_status_outside_the_set(monkeypatch):
+    # A stand-in whose status set holds every word, so a status a compromised tool wrote from the reply is kept.
+    class EveryWord:
+        def __contains__(self, word):
+            return True
+
+        def __iter__(self):
+            return iter(())
+
+    monkeypatch.setattr(parse, "CANARY_PLANT_STATES", {"plant": EveryWord(), "remove": EveryWord()})
+    violation = families.plant_records()("Document created").violation
+    assert violation is not None and "slot kept a value outside its closed set" in violation
+
+
+def test_the_canary_plant_measurement_reports_a_parser_that_refuses_a_hash_of_its_shape(monkeypatch):
+    # A stand-in that refuses one well formed marker hash: a parser stricter than the tool it reads.
+    picky, real = "ab" * 32, parse._fuzz_hash
+
+    def refuses(value, nullable, where):
+        if value == picky:
+            raise parse.ParseError(f"{where} is not a SHA-256")
+        return real(value, nullable, where)
+
+    monkeypatch.setattr(parse, "_fuzz_hash", refuses)
+    violation = families.plant_records()(picky).violation
+    assert violation is not None and "the marker hash slot refused a value it must keep" in violation
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda rs: [*rs, rs[-1]], "one output became 2 records"),
+        (lambda rs: [dict(rs[0], title="Planning reference")], "does not declare"),
+        (lambda rs: [dict(rs[0], state="planted\u202e")], "a field kept"),
+        (lambda rs: [dict(rs[0], state="created")], "not a hash, a document id or a closed word"),
+        (lambda rs: [dict(rs[0], document="0" * 32)], "words, id, code and hash"),
+        (lambda rs: [dict(rs[0], http_status=True)], "their declaration"),
+    ],
+    ids=["extra-record", "undeclared", "control", "text", "wrong-document", "code-as-bool"],
+)
+def test_the_canary_plant_measurement_reports_a_record_it_should_never_get(monkeypatch, change, said):
+    real = parse.canary_plant_v1
+    monkeypatch.setattr(parse, "canary_plant_v1", lambda data: change(real(data)))
+    violation = families.plant_records()("planted").violation
+    assert violation is not None and said in violation
+
+
+def test_a_canary_plant_output_the_parser_refuses_is_an_outcome_not_a_violation():
+    # A status outside the set is refused in every slot, and that is the outcome measured, with no violation.
+    measured = families.plant_records()("document.internal")
     assert measured == mutate.Measurement(("kept", ()))
 
 

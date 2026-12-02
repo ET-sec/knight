@@ -810,20 +810,20 @@ def unsigned_repo(tmp_path, monkeypatch, tool, edit=None):
     return root
 
 
-def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_and_mcp_scan():
+def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_scan_and_pyrit():
     # One list for the daily scan and knight tools install (default D-A): supply's, which the scan
     # reads, with no copy of its own. garak joined in M5 pull request 1, and mcp-scan, Snyk Agent Scan, in
-    # M5 pull request 4.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan"})
+    # M5 pull request 4, and PyRIT in M5 pull request 2.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
     assert not hasattr(tf, "NO_IDENTITY_EXEMPT")
     # The names are the trust table's, and each names the tool a build folder answers to.
     rows = {row.tool: row for row in supply.trust_rows(REPO)}
     assert supply.NO_IDENTITY_EXEMPT <= set(rows)
     assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in supply.NO_IDENTITY_EXEMPT} == \
-        {"zap": "zap", "crawler": "scrapling", "garak": "garak", "agent-scan": "mcp-scan"}
+        {"zap": "zap", "crawler": "scrapling", "garak": "garak", "agent-scan": "mcp-scan", "pyrit": "pyrit"}
 
 
-@pytest.mark.parametrize("folder", ["zap", "crawler", "garak", "agent-scan"])
+@pytest.mark.parametrize("folder", ["zap", "crawler", "garak", "agent-scan", "pyrit"])
 def test_each_listed_tool_passes_the_scan_with_no_identity(tmp_path, monkeypatch, routes, fakes, folder):
     tool = supply.read_lock(folder, REPO)["tool"]
     assert {row.tool: row for row in supply.trust_rows(REPO)}[tool].identity == ""
@@ -876,7 +876,7 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
     assert [u for h in routes["seen"] for u in h.seen] == []
     [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error
-    assert "not one of the tools the daily scan builds without one (garak, mcp-scan, scrapling, zap)" in error
+    assert "not one of the tools the daily scan builds without one (garak, mcp-scan, pyrit, scrapling, zap)" in error
     # The refused row stays loud: its own row and the list of what could not be checked both say so.
     assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
     body = (tmp_path / "out" / "issue.md").read_text()

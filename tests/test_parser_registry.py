@@ -32,6 +32,8 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
         "agent_platform_v1": "platforms",
+        "canary_plant_v1": "canary_documents",
+        "pyrit_attack_v1": "pyrit_turns",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -44,6 +46,9 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
     # existed: the registry named eight tool parsers.
     agent = parsers.REGISTRY["agent_platform_v1"]
     assert (agent.kind, agent.function, agent.record_field, agent.family) == ("tool", parse.agent_platform_v1, "platforms", "platforms")
+    # PyRIT's records go to their own field as well (M5 PR2 2.6), which failed before the parser existed.
+    pyrit = parsers.REGISTRY["pyrit_attack_v1"]
+    assert (pyrit.kind, pyrit.function, pyrit.record_field, pyrit.family) == ("tool", parse.pyrit_attack_v1, "pyrit_turns", "pyrit")
 
 
 def test_agent_platform_v1_declares_its_text_fields_as_tight_as_the_table_and_the_closed_words():
@@ -269,6 +274,11 @@ OUTPUTS = {
     # The hand-built callback log (tests/fixtures/oast/lab-callback.jsonl): the token is seen both set and null, and
     # the methods are seen as themselves and as the closed word `other`.
     "callback_v1": [(FIXTURES / "oast" / "lab-callback.jsonl").read_bytes()],
+    # The recorded-style canary-plant lines (tests/fixtures/canary_plant/, one per status word of each op): only a plant
+    # sets marker_sha256 and only a remove sets removed, and a plant with no reply leaves http_status None.
+    "canary_plant_v1": [p.read_bytes() for p in sorted((FIXTURES / "canary_plant").glob("*.json"))],
+    # The recorded-style PyRIT exports (tests/fixtures/pyrit/, built by hand to Knight's envelope): no field is nullable.
+    "pyrit_attack_v1": [p.read_bytes() for p in sorted((FIXTURES / "pyrit").glob("*.jsonl"))],
 }
 
 
@@ -302,6 +312,8 @@ def test_parse_record_field_still_reads_the_same_table():
         "sqlmap_json_v1": "injections",
         "ffuf_json_v1": "paths",
         "agent_platform_v1": "platforms",
+        "canary_plant_v1": "canary_documents",
+        "pyrit_attack_v1": "pyrit_turns",
     }
 
 
@@ -385,7 +397,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
-# ffuf_json_v1, and agent_platform_v1.
+# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -410,6 +422,8 @@ FAMILIES = {
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
     "agent_platform_v1": "platforms",
+    "canary_plant_v1": "canary_plant",
+    "pyrit_attack_v1": "pyrit",
 }
 
 

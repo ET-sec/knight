@@ -35,6 +35,7 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
+         ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
 SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
@@ -160,7 +161,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
     # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
-    for tool in ("zap", "scrapling", "garak", "mcp-scan"):
+    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit"):
         found = block(text, tool)
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
         assert f"Exempt by name: no signer identity, pinned hash only. {tool} {supply.EXEMPT_WORDS[tool]}; the install " \
@@ -182,7 +183,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
 
 
 # The screen says why each tool exempt by name has no signer identity, in words its trust
-# row gives. garak and mcp-scan have none to check, as PyPI publishes no attestation for their releases; ZAP and
+# row gives. garak, mcp-scan and pyrit have none to check, as PyPI publishes no attestation for their releases; ZAP and
 # Scrapling keep the spike P3 words. The test below failed before its fix: one sentence named spike P3 for all four.
 def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_install):
     text = supply.screen().text
@@ -190,7 +191,7 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
     pypi = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
     p3 = "installs without one, since nobody has yet confirmed what its upstream signs"
-    assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan"}
+    assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit"}
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
         at = lines.index(f"  - tool: {tool}")
@@ -199,7 +200,7 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
             start -= 1
         comment = " ".join(line.removeprefix("  #").strip() for line in lines[start:at])
         unattested = "PyPI publishes no attestation for" in comment
-        assert unattested == (tool in ("garak", "mcp-scan")), tool
+        assert unattested == (tool in ("garak", "mcp-scan", "pyrit")), tool
         assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not unattested)
         words = pypi if unattested else p3
         assert supply.EXEMPT_WORDS[tool] == words

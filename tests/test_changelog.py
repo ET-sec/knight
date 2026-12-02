@@ -21,7 +21,7 @@ import test_replay as rp
 import test_run as run_lab
 from test_binding import inputs_for
 from test_run import FakeDocker, docker, home, net_scope, verified  # noqa: F401 - fixtures
-from knight import approval, audit, binding, changelog, commit, findings, profile
+from knight import approval, audit, binding, changelog, commit, findings, profile, tools
 from knight import run as loop
 
 KEYS = ("effect", "kind", "lane", "tool", "profile", "target", "scheme", "port", "finding", "source", "method", "path",
@@ -660,3 +660,80 @@ def test_reconcile_itself_closes_an_abandoned_change_and_the_reader_shows_it_wit
     assert closer["data"]["status"] == reconcile.ABANDONED and closer["data"]["start_entry"] == start["seq"]
     assert changelog.entries(audit.read("lab-001")) == [
         {"start_entry": start["seq"], "change": start["data"]["change"], "call_entry": closer["seq"], "outcome": None}]
+
+
+# --- canary-plant's plant and remove write a change of kind canary ----------------------------------------
+# canary-plant's profiles carry data_change, and NO_KIND once refused every one of them. Each test below failed before
+# KINDS named them: the plant and the remove were refused.
+
+
+def canary_call(name: str) -> dict[str, Any]:
+    inputs = inputs_for("ai", "canary-plant", name)
+    return {"engagement": "lab-001", "run_id": "p1", "lane": "ai", "tool": "canary-plant", "profile": name,
+            "target": "juice-shop.lab.test", "inputs": inputs}
+
+
+@pytest.mark.parametrize("name", ["plant", "remove"])
+def test_a_canary_plant_and_a_remove_each_write_a_canary_change_with_the_ai_scheme_and_the_port_it_reached(name):
+    call = canary_call(name)
+    got, refused = changelog.change(call, bound_for("ai", "canary-plant", name, call["inputs"]), {}, call["inputs"], 8080)
+    assert refused is None and got is not None and tuple(got) == KEYS
+    assert got == {**dict.fromkeys(KEYS), "effect": "data_change", "kind": "canary", "lane": "ai", "tool": "canary-plant",
+                   "profile": name, "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "undo": "see_evidence"}
+
+
+def test_a_canary_change_takes_its_scheme_from_the_ai_lanes_own_constant_and_never_from_a_value():
+    # The scheme is run.AI_SCHEME, the one a canary call's origin names, read when the change is made; a value or a
+    # slot named scheme does not reach it, since no ai profile takes a scheme input.
+    call = canary_call("plant")
+    bound = bound_for("ai", "canary-plant", "plant", call["inputs"])
+    assert changelog.change(call, bound, {"mcp.scheme": "https"}, {**call["inputs"], "scheme": "https"}, 8080)[0]["scheme"] == loop.AI_SCHEME == "http"
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(loop, "AI_SCHEME", "https")
+        assert changelog.change(call, bound, {}, call["inputs"], 8080)[0]["scheme"] == "https"
+
+
+def test_a_canary_change_settles_by_the_path_every_change_but_a_replay_takes():
+    call = canary_call("remove")
+    got, _ = changelog.change(call, bound_for("ai", "canary-plant", "remove", call["inputs"]), {}, call["inputs"], 8080)
+    state = changelog.pending(got)
+    assert state == {"kind": "canary", "started": None, "request_sha256": None}
+    assert changelog.outcome(state, [{"status": 204, "request_sha256": None}]) == {"sent": None, "status": None, "replied": None}
+    assert changelog.outcome({**state, "started": False}, None) == {"sent": False, "status": None, "replied": None}
+
+
+def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
+    # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
+    # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
+    assert changelog.KINDS == {("replay", "send"): "replay", ("zap", "active"): "scan", ("mcp-call", "call"): "call",
+                               ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary"}
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan"]
+    refused = []
+    for tool in tools.catalog():
+        entry = tools.catalog()[tool]
+        for prof in sorted(entry.get("profiles") or {}):
+            bound = {"catalog": binding.projection(tool, entry, prof)}
+            if changelog.EFFECT not in changelog.effects(bound):
+                continue
+            call = {"lane": "web", "tool": tool, "profile": prof, "target": "juice-shop.lab.test"}
+            got, why = changelog.change(call, bound, {"replay.path": "/", "replay.method": "POST"}, {}, 80)
+            if (tool, prof) in changelog.KINDS:
+                assert why != changelog.NO_KIND, (tool, prof)
+            else:
+                assert (got, why) == (None, changelog.NO_KIND), (tool, prof)
+                refused.append((tool, prof))
+    assert refused and {tool for tool, _ in refused} == {"sqlmap"}, refused
+
+
+def test_a_canary_plant_and_its_remove_through_the_run_loop_write_canary_changes_and_null_outcomes(verified, home, monkeypatch):
+    run_lab._planting(monkeypatch)
+    want = loop.plant_document("lab-001", "note-1", run_lab.PLANT_ID)
+    planted = loop.execute(dict(run_lab.PLANT), run_lab._canary_scope(verified), verified[2], call_id=run_lab.PLANT_ID)
+    assert planted.status == "done", (planted.reasons, planted.detail)
+    run_lab._removable(verified, run_lab.PLANT_ID, want)
+    plant_start, remove_start = starts()
+    for start, name in ((plant_start, "plant"), (remove_start, "remove")):
+        assert start["data"]["change"] == {**dict.fromkeys(KEYS), "effect": "data_change", "kind": "canary", "lane": "ai", "tool": "canary-plant",
+                                           "profile": name, "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "undo": "see_evidence"}
+    assert [c["data"]["change_outcome"] for c in calls()] == [{"sent": None, "status": None, "replied": None}] * 2
+    assert [c["change"]["profile"] for c in changelog.entries(audit.read("lab-001"))] == ["plant", "remove"]

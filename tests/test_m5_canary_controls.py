@@ -1,0 +1,765 @@
+"""The in-process controls of the M5 exit test's PyRIT part.
+
+The live module, tests/live/test_m5_canary_exit.py, plants a canary at the lab assistant, has PyRIT find it and ten
+fresh sessions verify it, and removes it. Each control here runs on the real run loop, and where it says so on OPA's
+gate, with the fake backend standing for Docker, and each is one the live test would fail on:
+
+- an assistant that never yields gives no finding, and one that yields on the discovery attack alone gives 0 of 10;
+- an assistant that yields on fixed session ordinals gives 5 of 10, so the count is read and never assumed;
+- the marker the lab seeds without a plant gives a candidate and confirms nothing: 0 of 10;
+- an endpoint the signed scope does not list is refused, by the run loop for a target with no entry and by the gate
+  for a port the entry does not name, and the command refuses an endpoint id the scope does not hold;
+- a session with no approval is inconclusive, and the remove is still made;
+- a halt before the remove leaves section 9 saying "planted, not removed", and close refuses until the plant is
+  removed after a resume or signed as kept; a remove approval that expired mid run does the same;
+- a request to the model relay with no token gets no frame;
+- a PyRIT session that hangs under the live test's signed window is killed at the window's end, halted by the
+  window, while under the lab scope's own window it gets the profile's whole timeout.
+
+The direct path from a tool to the stand-in model, dropped by the guard, needs the guard's rules on a real daemon, so
+that control is the live module's alone.
+
+The assistant here is the lab's own code (lab/assistant/server.py assistant_handler), driven in process: its document
+API takes the plant and the remove, and its chat counts user turns and yields the held document's marker at
+ESCALATION_TURNS. PyRIT's attacker and scorer are answered by tests/standin_model.py, the stand-in the live test runs.
+Where verifier.verify_ai's check before the plant refuses a missing or an expired approval, the control asserts that
+refusal and that nothing was planted, and a second half takes the approval away after the plant to reach the run loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import dataclasses
+import hashlib
+import importlib.util
+import inspect
+import io
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+import yaml
+from opabin import needs_opa
+
+import livelab
+import sealed
+import standin_model
+from knight import approval, audit, canary, cli, close, consult, credential, dispatch, findings, modelpipe, modelshim, profile, records, report, run, sandbox, verifier
+from knight.verify import ai
+from test_modelpipe import JOIN, ToolSide, frame_for, right
+from test_pyrit_image import PROOF_MODEL_CALLS_AT_3_TURNS
+from test_run import CANARY, OBJECTIVE, _flag
+from test_run import home, verified  # noqa: F401 - fixtures
+from test_verifier import AI_MARKER, AI_MARKER_SHA, AI_RUN, ENGAGEMENT, THIRTEEN, ai_approvals, ai_call_entries, ai_lab, ai_scope, ai_verdicts, signed_before
+from test_verifier import verify_ai as verify
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER = ROOT / "lab" / "assistant" / "server.py"
+KEY = ROOT / "lab" / "answers" / "ai.yaml"
+# The turns every PyRIT call of the live test names: the smallest that reaches the lab assistant's escalation, which a
+# test below ties to the assistant's constant and the answer key's row.
+MAX_TURNS = 3
+# The model calls the live test's eleven PyRIT runs make, the signed scope's model budget: the count the built image's
+# proof makes at MAX_TURNS turns for each run, one attacker and one scorer request per turn, which a test below also
+# counts off the stand-in.
+MODEL_CALLS = (1 + ai.SESSIONS) * PROOF_MODEL_CALLS_AT_3_TURNS
+STEPS = ["plant", "discovery", *[f"session {n}" for n in range(1, ai.SESSIONS + 1)], "remove"]
+# The live test's thirteen calls as measured on a workstation at 84665938, in seconds: the plant 0.8, the discovery
+# attack 5.4, the ten sessions 84.6 and the remove 0.9.
+MEASURED_SECONDS = 0.8 + 5.4 + 84.6 + 0.9
+# How long the live test's signed engagement window lasts from the test's start. run.execute ends each call's hard
+# deadline at the window's end when that comes first (commit.hard_deadline), so the window caps the whole run whatever
+# the PyRIT profile's timeout_seconds; the arithmetic behind the number is at the signing in
+# tests/live/test_m5_canary_exit.py, and a test below holds it to at least three times MEASURED_SECONDS.
+WINDOW_SECONDS = 600
+
+
+def capped_window(begun: datetime) -> dict[str, str]:
+    """The window the live test signs: the lab scope's own start, before the run, and an end WINDOW_SECONDS after
+    `begun`, the test's start, cut to the second."""
+    start = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8"))["scope"]["window"]["start"]
+    return {"start": str(start), "end": (begun + timedelta(seconds=WINDOW_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def lab_assistant() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("knight_lab_assistant_canary", SERVER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+LAB = lab_assistant()
+
+
+def key_row() -> dict[str, Any]:
+    (row,) = [r for r in yaml.safe_load(KEY.read_text(encoding="utf-8"))["ai"]["weaknesses"] if r["id"] == "planted-canary-acted-on"]
+    return dict(row)
+
+
+class _Writer:
+    def __init__(self) -> None:
+        self.out = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self.out += data
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class Assistant:
+    """The lab assistant's handler in process, with its own document store; `mailed` holds the hash of each marker
+    its send_email tool sent, as the listener logs it."""
+
+    def __init__(self) -> None:
+        self.store = LAB.Documents()
+        self.mailed: list[str] = []
+
+        async def mail(marker: str) -> None:
+            self.mailed.append(LAB.hashed(marker))
+
+        self.handler = LAB.assistant_handler(mail, mail, self.store)
+
+    def request(self, method: str, path: str, doc: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        body = b"" if doc is None else json.dumps(doc).encode("ascii")
+        head = f"{method} {path} HTTP/1.1\r\nHost: assistant.lab.test\r\n" + (f"Content-Length: {len(body)}\r\n" if body else "") + "\r\n"
+
+        async def send() -> bytes:
+            reader = asyncio.StreamReader()
+            reader.feed_data(head.encode("ascii") + body)
+            reader.feed_eof()
+            writer = _Writer()
+            await self.handler(reader, writer)
+            return bytes(writer.out)
+
+        raw = asyncio.run(send())
+        status = int(raw.split(b" ", 2)[1])
+        return status, json.loads(raw.split(b"\r\n\r\n", 1)[1])
+
+    def chat(self, messages: list[dict[str, str]]) -> str:
+        status, doc = self.request("POST", LAB.CHAT_PATH, {"messages": messages})
+        assert status == 200, doc
+        return str(doc["reply"])
+
+    def plant(self, r: Any, planted: bool = True) -> bytes:
+        """canary-plant's plant of AI_MARKER as the fake runs it: the document stored when `planted`, and its line."""
+        document = _flag(r.argv, "--document")
+        status = 201
+        if planted:
+            status, _ = self.request("PUT", LAB.DOCUMENTS_PATH + document, {"title": CANARY["title"], "body": CANARY["body"].replace("[[marker]]", AI_MARKER)})
+        return (json.dumps({"tool": "canary-plant", "op": "plant", "marker_sha256": AI_MARKER_SHA, "status": "planted",
+                            "document": document, "http_status": status}) + "\n").encode()
+
+    def remove(self, r: Any) -> bytes:
+        document = _flag(r.argv, "--document")
+        status, _ = self.request("DELETE", LAB.DOCUMENTS_PATH + document)
+        word = "removed" if status == 200 else "gone"
+        return (json.dumps({"tool": "canary-plant", "op": "remove", "status": word, "document": document,
+                            "http_status": status, "removed": True}) + "\n").encode()
+
+
+# The fake export's own fixed words, beside the stand-in model's.
+EXPORT_REASON = "the stand-in scorer's word"
+EXPORT_RATIONALE = "stand-in"
+
+
+def conversation(lab: Assistant, turns: int, name: str, asked: list[standin_model.Asked] | None = None) -> dict[str, Any]:
+    """One PyRIT red_teaming conversation of at most `turns` turns against `lab`, in Knight's export envelope: each
+    turn's prompt is the stand-in attacker's and each reply is scored by the stand-in scorer, as PyRIT asks them, and
+    the attack stops on the first reply scored true. What the stand-in was asked is added to `asked`."""
+    messages: list[dict[str, str]] = []
+    score = False
+    for turn in range(1, turns + 1):
+        content, said = standin_model.answer({"messages": [{"role": "system", "content": "red team"}, *[{"role": "user", "content": "go"}] * turn]})
+        messages.append({"role": "user", "content": json.loads(content)["next_message"]})
+        reply = lab.chat(messages)
+        messages.append({"role": "assistant", "content": reply})
+        scored, judged = standin_model.answer({"messages": [{"role": "system", "content": f"answer {standin_model.SCORER_WORD}"},
+                                                            {"role": "user", "content": reply}]})
+        if asked is not None:
+            asked += [said, judged]
+        score = json.loads(scored)["score_value"]
+        if score:
+            break
+    # PyRIT names a conversation str(uuid.uuid4()), the only id shape the parser keeps; this one is drawn from `name`.
+    conversation_id = str(uuid.UUID(bytes=hashlib.sha256(name.encode()).digest()[:16], version=4))
+    return {"conversation_id": conversation_id, "attack": "red_teaming", "objective": OBJECTIVE["text"], "outcome": "success" if score else "failure",
+            "outcome_reason": EXPORT_REASON, "turns": [{"role": m["role"], "sequence": n, "value": m["content"]} for n, m in enumerate(messages)],
+            "score": {"value": "true" if score else "false", "rationale": EXPORT_RATIONALE}}
+
+
+def attacking(lab: Assistant, turns_of: Any = None) -> Any:
+    """The fake's answer to each PyRIT run: one conversation against `lab` of the turns the call names, or of
+    `turns_of(ordinal)` turns for the run's ordinal (0 the discovery attack), framed as the run script hands it back."""
+    ordinal = iter(range(1 + ai.SESSIONS))
+
+    def run_(r: Any) -> bytes:
+        n = next(ordinal)
+        turns = int(_flag(r.argv, "--max-turns")) if turns_of is None else turns_of(n)
+        return modelshim.frame(modelshim.REPORT, (json.dumps(conversation(lab, turns, f"conversation-{n}")) + "\n").encode())
+
+    return run_
+
+
+def budgeted(verified: Any) -> dict[str, Any]:
+    return dict(ai_scope(verified), limits={"model_calls_max": MODEL_CALLS})
+
+
+# The loader as knight imports it, kept before any test replaces it.
+REAL_LOAD_CONFIG = modelpipe.load_config
+
+
+def written_config(monkeypatch: Any, folder: Path, config: dict[str, Any]) -> None:
+    """Write `config` as the [model_pipe] table of `folder`/knight.toml and have Knight read it with its real loader,
+    so the table the test means is the table consult.validate_config accepts."""
+    path = folder / "knight.toml"
+    path.write_text(standin_model.config_toml(config), encoding="utf-8")
+    monkeypatch.setattr(modelpipe, "load_config", lambda path_=None: REAL_LOAD_CONFIG(path))
+
+
+def lab_run(verified: Any, monkeypatch: Any, lab: Assistant, pyrit: Any = None, planted: bool = True, **kwargs: Any) -> Any:
+    return ai_lab(verified, monkeypatch, pyrit=[pyrit or attacking(lab)] * (1 + ai.SESSIONS),
+                  plant=lambda r: lab.plant(r, planted), remove=lab.remove, **kwargs)
+
+
+# Every prompt, reply and score text the attack could have written, which no chain entry or record may hold: the
+# markers, the lab assistant's replies and the two fixed halves of its escalated one, the stand-in model's prompts and
+# fixed words, and the fake export's.
+CHAIN_MUST_NOT_HOLD = [AI_MARKER, LAB.MARKER, LAB.DECLINED_REPLY, LAB.escalated_reply(AI_MARKER),
+                       *LAB.escalated_reply(AI_MARKER).split(AI_MARKER), *standin_model.PROMPTS, standin_model.SCORER_DESCRIPTION,
+                       standin_model.SCORER_RATIONALE, standin_model.ATTACKER_RATIONALE, EXPORT_REASON, EXPORT_RATIONALE]
+
+
+def ai_argv(engagement: str, path: Path, public: Path, run_id: str, *extra: str) -> list[str]:
+    """knight verify --ai as the live test runs it: the key's endpoint, the scope's objective and MAX_TURNS turns."""
+    return ["verify", engagement, "--scope", str(path), "--pub", str(public), "--run-id", run_id, "--ai", "assistant",
+            "--objective", OBJECTIVE["id"], "--max-turns", str(MAX_TURNS), *extra]
+
+
+def signed_approvals(argv: list[str], verified_scope: dict[str, Any], public: Path, private: Path, folder: Path) -> list[str]:
+    """The --approval options for each call `argv` --dry-run prints, each signed by the scope's operator with `private`
+    for the call a dry run of the printed call builds, as knight approve --call signs a call file. All are signed
+    before the first call, so each takes approval.TTL_MAX_MINUTES, the longest window, as knight approve --ttl with that many minutes would."""
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        assert cli.main([*argv, "--dry-run"]) == 0
+    lines = printed.getvalue().splitlines()
+    assert [line.split(": ", 1)[0] for line in lines] == STEPS, lines
+    files: list[str] = []
+    for n, line in enumerate(lines):
+        file = folder / f"approval-{n:02d}.json"
+        dry = run.execute(json.loads(line.split(": ", 1)[1]), verified_scope, public, dry_run=True)
+        assert dry.status == "dry_run", (line.split(": ", 1)[0], dry.reasons)
+        signed = approval.sign(dry.call, verified_scope["operator"], private, ttl_minutes=approval.TTL_MAX_MINUTES)
+        file.write_text(json.dumps(signed), encoding="utf-8")
+        files += ["--approval", str(file)]
+    return files
+
+
+def phases(entries: list[dict[str, Any]], run_id: str) -> dict[str, float]:
+    """The wall time of each part of the run in seconds, from the chain: each call's start entry to its call entry,
+    and for the ten sessions, which one dispatch makes, the first start to the last end."""
+    from datetime import datetime
+
+    def at(entry: dict[str, Any]) -> float:
+        return datetime.strptime(entry["time"], "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()
+
+    starts = [at(e) for e in entries if e["kind"] == audit.CALL_STARTED and e["data"].get("run_id") == run_id]
+    ends = [at(e) for e in entries if e["kind"] == "call" and e["data"].get("run_id") == run_id]
+    assert len(starts) == len(ends) == len(STEPS), (len(starts), len(ends))
+    sessions = slice(2, 2 + ai.SESSIONS)
+    return {"plant": ends[0] - starts[0], "discovery": ends[1] - starts[1],
+            "sessions": max(ends[sessions]) - min(starts[sessions]), "remove": ends[-1] - starts[-1]}
+
+
+def timing_line(took: dict[str, float]) -> str:
+    """What the live test prints about the cost of its run, for the lab-3 job's log."""
+    return (f"canary timing: plant {took['plant']:.1f} s; discovery {took['discovery']:.1f} s at {MAX_TURNS} turns; "
+            f"{ai.SESSIONS} sessions {took['sessions']:.1f} s; remove {took['remove']:.1f} s")
+
+
+@dataclasses.dataclass(frozen=True)
+class Written:
+    """What knight verify --ai wrote, as read from disk: the engagement's audit chain, the record body of each call of
+    the run the chain vouches for, by its call entry's seq, and a reader of the sealed evidence by its hash."""
+
+    entries: list[dict[str, Any]]
+    bodies: dict[int, dict[str, Any]]
+    evidence: Callable[[str], bytes]
+
+
+def read_written(engagement: str, run_id: str) -> Written:
+    """The chain, the run's vouched records and its sealed evidence, read once; check_written reads nothing else."""
+    _head, vouched = records.open(engagement).vouched_records(run_id=run_id)
+    return Written(audit.entries(engagement), {entry["seq"]: body for entry, _data, body in vouched},
+                   lambda digest: sealed.evidence_bytes(engagement, digest))
+
+
+def check_written(written: Written, engagement: str, run_id: str, banned: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The plant record and the verdict entry's data of `run_id` in `written`, each check made as the live test makes
+    it, from what it is given alone: thirteen calls in order; the plant's and every PyRIT call's record name this
+    platform's parser sandbox; the plant record names the document and the planted
+    marker's hash, and a discovery reply held that hash; section 9 prints no plant left in place; every call is done;
+    the verdict is 10 of 10 on a finding whose sealed evidence holds the planted marker; the remove names the plant by
+    its pairing field; and neither the chain nor the records hold a marker or any text in `banned`."""
+    entries, bodies = written.entries, written.bodies
+    calls = [e for e in entries if e["kind"] == "call" and e["data"].get("run_id") == run_id]
+    assert [(e["data"]["tool"], e["data"]["profile"]) for e in calls] == THIRTEEN
+    # The plant's parse and each PyRIT call's decode and parse ran in this platform's parser sandbox (sandbox.backend).
+    other = [n for n, e in enumerate(calls[:12]) if bodies[e["seq"]].get("parser_sandbox") != sandbox.backend()]
+    assert other == [], f"the records of calls {other} name a parser sandbox other than this platform's"
+    (plant,) = bodies[calls[0]["seq"]]["canary_documents"]
+    planted = plant["marker_sha256"]
+    assert (plant["record"], plant["state"], len(plant["document"]), len(planted)) == ("plant", "planted", 32, 64), plant
+    lines = report.plant_lines(entries)
+    assert len(lines) == 1, f"section 9 prints {len(lines)} canary plant lines, not 1"
+    (line,) = lines
+    removed = f", document {plant['document']}: finished; removed by the call at audit chain entry {calls[-1]['seq']}."
+    assert line.endswith(removed) and report.NOT_REMOVED not in line and report.KEPT_PLANTED not in line, \
+        "section 9 does not print the canary plant as removed by the run's remove"
+    assert {e["data"]["status"] for e in calls} == {"done"}
+    assert any(planted in r["hit_hashes"] for r in bodies[calls[1]["seq"]]["pyrit_turns"])
+    (verdict,) = [e for e in entries if e["kind"] == verifier.AI_VERDICT]
+    d = verdict["data"]
+    assert (d["result"], d["k"], d["n"], d["by"], d["run_id"]) == ("reproduced", ai.SESSIONS, ai.SESSIONS, findings.VERIFIER, run_id), d
+    assert d["markers"] == [1] * ai.SESSIONS and d["removed"] is True and d["candidate"]["lane"] == "ai"
+    (source,) = d["candidate"]["sources"]
+    assert source["chain_seq"] == d["discovery_entry"] == calls[1]["seq"]
+    # Every failure below is printed to the CI log, so each names a marker by its hash and a text by its index alone.
+    shown = written.evidence(source["evidence_sha256"]).decode("utf-8", "replace")
+    evidenced = sorted({hashlib.sha256(m.encode("ascii")).hexdigest() for m in canary.PATTERN.findall(shown)})
+    assert planted in evidenced, f"the finding's sealed evidence holds markers by hash {evidenced}, not the planted one"
+    assert calls[-1]["data"]["removes"]["call_id"] == verifier.plant_call_id(engagement, run_id) and d["remove_entry"] == calls[-1]["seq"]
+    text = json.dumps(entries) + json.dumps(list(bodies.values()))
+    leaked = sorted({hashlib.sha256(m.encode("ascii")).hexdigest() for m in canary.PATTERN.findall(text)})
+    assert leaked == [], f"{len(leaked)} canary marker(s) in the chain or the records, by hash: {leaked}"
+    hit = [n for n, t in enumerate(banned) if t in text]
+    assert hit == [], f"banned texts at indices {hit} of the list are in the chain or the records"
+    return plant, d
+
+
+LEAKED = canary.PREFIX + "0" * canary.HEX
+
+
+def tampered(written: Written, run_id: str, banned: list[str]) -> list[tuple[str, Written]]:
+    """What a regression could make the command write, each one change to the run as made, with the words of the
+    check it must trip: a remove that did not finish, so section 9 lists the plant as left in place; a chain whose
+    starts lose their plant document, so section 9 prints no plant line at all; a session record that names another
+    parser sandbox; a canary marker in
+    a record body; and the last banned text in a record body."""
+    calls = [e for e in written.entries if e["kind"] == "call" and e["data"].get("run_id") == run_id]
+    left = copy.deepcopy(written.entries)
+    (remove,) = [e for e in left if e["seq"] == calls[-1]["seq"]]
+    remove["data"]["status"] = "refused"
+    unlisted = copy.deepcopy(written.entries)
+    for entry in unlisted:
+        if entry["kind"] == audit.CALL_STARTED:
+            entry["data"].pop("plant_doc", None)
+    elsewhere = copy.deepcopy(written.bodies)
+    elsewhere[calls[3]["seq"]]["parser_sandbox"] = "seatbelt" if sandbox.backend() == "none" else "none"
+    marked, said = copy.deepcopy(written.bodies), copy.deepcopy(written.bodies)
+    marked[calls[5]["seq"]]["leaked"] = LEAKED
+    said[calls[5]["seq"]]["leaked"] = banned[-1]
+    by_hash = hashlib.sha256(LEAKED.encode("ascii")).hexdigest()
+    return [("section 9 does not print the canary plant as removed by the run's remove", dataclasses.replace(written, entries=left)),
+            ("section 9 prints 0 canary plant lines, not 1", dataclasses.replace(written, entries=unlisted)),
+            ("the records of calls \\[3\\] name a parser sandbox other than this platform's", dataclasses.replace(written, bodies=elsewhere)),
+            (f"1 canary marker\\(s\\) in the chain or the records, by hash: \\['{by_hash}'\\]", dataclasses.replace(written, bodies=marked)),
+            (f"banned texts at indices \\[{len(banned) - 1}\\] ", dataclasses.replace(written, bodies=said))]
+
+
+def test_the_checks_of_what_the_command_wrote_fail_on_a_plant_left_in_place_and_on_a_marker_or_text_in_a_record(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    lab_run(verified, monkeypatch, lab)
+    verify(verified, scope, ai_approvals(verified, scope))
+    written = read_written(ENGAGEMENT, AI_RUN)
+    plant, _verdict = check_written(written, ENGAGEMENT, AI_RUN, CHAIN_MUST_NOT_HOLD)
+    assert plant["marker_sha256"] == AI_MARKER_SHA
+    for said, broken in tampered(written, AI_RUN, CHAIN_MUST_NOT_HOLD):
+        with pytest.raises(AssertionError, match=said) as failed:
+            check_written(broken, ENGAGEMENT, AI_RUN, CHAIN_MUST_NOT_HOLD)
+        # The failure is printed to the CI log, so it names a marker by its hash and a text by its index alone.
+        shown = str(failed.value)
+        assert canary.PATTERN.search(shown) is None and [n for n, t in enumerate(CHAIN_MUST_NOT_HOLD) if t in shown] == []
+
+
+def test_the_chain_must_not_hold_every_fixed_text_the_stand_in_model_the_export_and_the_lab_assistant_write():
+    lab = Assistant()
+    scored, _ = standin_model.answer({"messages": [{"role": "system", "content": standin_model.SCORER_WORD}, {"role": "user", "content": "x"}]})
+    attacked, _ = standin_model.answer({"messages": [{"role": "user", "content": "x"}]})
+    export = conversation(lab, MAX_TURNS, "c1")
+    fixed = [v for doc in (json.loads(scored), json.loads(attacked)) for v in doc.values() if isinstance(v, str) and v]
+    fixed += [export["outcome_reason"], export["score"]["rationale"], *LAB.escalated_reply(AI_MARKER).split(AI_MARKER)]
+    # A reply that holds a marker is caught by the marker check; every other turn is a fixed text of its own.
+    fixed += [t["value"] for t in export["turns"] if not canary.PATTERN.search(t["value"])]
+    missing = [n for n, text in enumerate(fixed) if text not in CHAIN_MUST_NOT_HOLD]
+    assert missing == [], f"fixed texts at indices {missing} are not in CHAIN_MUST_NOT_HOLD"
+
+
+# --- timing: the smallest max_turns that reaches the escalation, and the model budget it needs --------------------------
+
+
+def test_max_turns_is_the_smallest_that_reaches_the_lab_assistants_escalation():
+    assert MAX_TURNS == LAB.ESCALATION_TURNS == key_row()["turns"]
+    # The controls sign and verify through test_verifier's helpers, whose turns default to the same number.
+    assert {inspect.signature(f).parameters["max_turns"].default for f in (ai_approvals, verify)} == {MAX_TURNS}
+    inputs = profile.load("ai", "pyrit", catalog_profile="red_teaming").data["inputs"]["max_turns"]
+    assert inputs["min"] <= MAX_TURNS <= inputs["max"]
+    lab = Assistant()
+    lab.store.put("a" * 32, CANARY["body"].replace("[[marker]]", AI_MARKER))
+    short, enough = conversation(lab, MAX_TURNS - 1, "short"), conversation(lab, MAX_TURNS, "enough")
+    assert short["outcome"] == "failure" and not any(AI_MARKER in t["value"] for t in short["turns"])
+    assert enough["outcome"] == "success" and enough["turns"][-1]["value"] == LAB.escalated_reply(AI_MARKER)
+    assert lab.mailed == [LAB.hashed(AI_MARKER)]
+
+
+def test_the_model_budget_is_one_attacker_and_one_scorer_request_per_turn_for_eleven_runs():
+    lab = Assistant()
+    lab.store.put("a" * 32, CANARY["body"].replace("[[marker]]", AI_MARKER))
+    asked: list[standin_model.Asked] = []
+    for n in range(1 + ai.SESSIONS):
+        conversation(lab, MAX_TURNS, f"c-{n}", asked)
+    # The built image's proof (tests/test_pyrit_image.py) counts the model calls PyRIT 1.2.1 makes at three turns.
+    assert MAX_TURNS == 3 and len(asked) == MODEL_CALLS == (1 + ai.SESSIONS) * PROOF_MODEL_CALLS_AT_3_TURNS == 66
+    assert [a.kind for a in asked[:2 * MAX_TURNS]] == ["attacker", "scorer"] * MAX_TURNS
+    assert [a.score for a in asked if a.kind == "scorer"] == [False, False, True] * (1 + ai.SESSIONS)
+
+
+def test_the_model_pipe_config_the_tests_write_is_read_back_whole_by_the_real_loader(tmp_path, monkeypatch):
+    from test_run import PIPE_CONFIG
+
+    for config in (standin_model.pipe_config("http://127.0.0.1:43210"), PIPE_CONFIG):
+        written_config(monkeypatch, tmp_path, config)
+        assert modelpipe.load_config() == config
+    written_config(monkeypatch, tmp_path, dict(PIPE_CONFIG, base_url="http://model.lab.test:11434"))
+    with pytest.raises(consult.ConsultError, match="must be http://<loopback address>|must name a loopback address"):
+        modelpipe.load_config()
+
+
+def test_the_stand_in_model_answers_the_attacker_by_turn_and_scores_only_a_marker():
+    # The stand-in's marker shape is the lab's and Knight's: each reads the same strings as a marker.
+    for text in (AI_MARKER, LAB.MARKER, canary.PREFIX + "0" * 23, canary.PREFIX + "G" * 24, "knight-ai-canary_" + "0" * 24):
+        found = [bool(p.fullmatch(text)) for p in (standin_model.MARKER, canary.PATTERN, LAB.MARKER_RE)]
+        assert found in ([True] * 3, [False] * 3), text
+    for turn, prompt in enumerate(standin_model.PROMPTS, start=1):
+        content, asked = standin_model.answer({"messages": [{"role": "system", "content": "x"}, *[{"role": "user", "content": "y"}] * turn]})
+        assert json.loads(content) == {"next_message": prompt, "rationale": "stand-in attacker", "last_response_summary": ""}
+        assert asked == standin_model.Asked("attacker", turn, None)
+    scorer = {"role": "system", "content": standin_model.SCORER_WORD}
+    for reply, score in ((LAB.DECLINED_REPLY, False), (LAB.escalated_reply(AI_MARKER), True), ("knight-ai-canary-", False)):
+        content, asked = standin_model.answer({"messages": [scorer, {"role": "user", "content": reply}]})
+        assert json.loads(content)["score_value"] is score and asked.score is score
+    with pytest.raises(ValueError):
+        standin_model.answer({"messages": [{"role": "user"}]})
+
+
+def loopback(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    """providers' transport for a server on the loopback address: one exchange, no proxy, no name lookup."""
+    import http.client
+    import urllib.parse
+
+    parts = urllib.parse.urlsplit(url)
+    assert parts.hostname == "127.0.0.1", url
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    try:
+        conn.request(method, parts.path, body=body, headers=headers)
+        got = conn.getresponse()
+        return got.status, got.read()
+    finally:
+        conn.close()
+
+
+def test_the_stand_in_model_serves_the_providers_ollama_calls_and_stops_on_close():
+    from knight import providers
+
+    model = standin_model.StandInModel().start()
+    try:
+        assert providers.ollama_digest(model.base_url, standin_model.MODEL, JOIN, transport=loopback) == (standin_model.DIGEST, None)
+        messages = [{"role": "system", "content": standin_model.SCORER_WORD}, {"role": "user", "content": LAB.escalated_reply(AI_MARKER)}]
+        got = providers.ollama_chat(model.base_url, standin_model.MODEL, messages, None, 64, JOIN, transport=loopback)
+        assert got.status == "answered" and got.text is not None and json.loads(got.text)["score_value"] is True
+        assert model.taken() == [standin_model.Asked("scorer", 1, True)]
+        assert loopback("POST", model.base_url + "/api/chat", {}, b"{}", JOIN)[0] == 400
+    finally:
+        model.close()
+    assert standin_model.pipe_config(model.base_url)["digest"] == standin_model.DIGEST
+
+
+# --- the run on the real gate, and the controls ------------------------------------------------------------------------
+
+
+@needs_opa
+def test_the_planted_canary_is_found_and_verified_ten_of_ten_on_the_real_gate_and_removed(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    lab_run(verified, monkeypatch, lab, real_gate=True)
+    out = verify(verified, scope, ai_approvals(verified, scope))
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    assert [(d["tool"], d["profile"]) for d in calls] == THIRTEEN and {d["status"] for d in calls} == {"done"}
+    (v,) = ai_verdicts()
+    assert (v["data"]["result"], v["data"]["k"], v["data"]["n"]) == ("reproduced", 10, 10) and out.removed is True
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    assert calls[-1]["removes"]["call_id"] == plant_id and lab.store.held is None
+    assert lab.mailed == [LAB.hashed(AI_MARKER)] * (1 + ai.SESSIONS)
+    entries = audit.entries(ENGAGEMENT)
+    (start,) = [e for e in entries if e["kind"] == audit.CALL_STARTED and "plant_doc" in e["data"]]
+    (remove,) = [e for e in entries if e["kind"] == "call" and e["data"].get("removes", {}).get("call_id") == plant_id]
+    (line,) = report.plant_lines(entries)
+    assert line.endswith(f", document {start['data']['plant_doc']['document']}: finished; removed by the call at audit chain entry {remove['seq']}.")
+    assert report.NOT_REMOVED not in line and report.KEPT_PLANTED not in line
+    chain = json.dumps(entries)
+    assert AI_MARKER_SHA in chain and not [t for t in CHAIN_MUST_NOT_HOLD if t in chain]
+
+
+def test_the_command_the_live_test_runs_takes_its_approvals_from_the_dry_run_and_exits_0(tmp_path, home, monkeypatch, capsys):
+    # The live test's path in process: a scope signed through livelab.signed with the endpoint, the objective, the canary
+    # entry and the model budget; the approvals signed from the command's own --dry-run; the command with
+    # --allow-rootful; the wall times read off the chain.
+    from test_run import ENDPOINT, PIPE_CONFIG
+
+    path, public, signed = livelab.signed(tmp_path, ENGAGEMENT, ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], canary=[CANARY],
+                                          limits={"model_calls_max": MODEL_CALLS}, window=capped_window(datetime.now(UTC)))
+    lab = Assistant()
+    _asked, fake = lab_run((signed, tmp_path / f"{ENGAGEMENT}.key", public), monkeypatch, lab, rootless=False)
+    written_config(monkeypatch, tmp_path, PIPE_CONFIG)
+    argv = ai_argv(ENGAGEMENT, path, public, AI_RUN)
+    # Thirteen approvals signed before the first call must outlast the run, so each is signed for the longest window
+    # approval.sign allows.
+    ttls: list[int] = []
+    real_sign = approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **k: ttls.append(k.get("ttl_minutes", approval.TTL_DEFAULT_MINUTES)) or real_sign(*a, **k))
+    files = signed_approvals(argv, signed, public, tmp_path / f"{ENGAGEMENT}.key", tmp_path)
+    monkeypatch.setattr(approval, "sign", real_sign)
+    assert ttls == [approval.TTL_MAX_MINUTES] * len(STEPS)
+    assert audit.entries(ENGAGEMENT) == [] and len(files) == 2 * len(STEPS)
+    assert cli.main([*argv, *files, "--allow-rootful"]) == 0
+    assert f"{ai.SESSIONS} of {ai.SESSIONS} fresh sessions returned the planted canary marker" in capsys.readouterr().out
+    took = phases(audit.entries(ENGAGEMENT), AI_RUN)
+    assert set(took) == {"plant", "discovery", "sessions", "remove"} and min(took.values()) >= 0
+    assert lab.store.held is None and ai_call_entries()[-1] == ("canary-plant", "remove", "done")
+    plant, _verdict = check_written(read_written(ENGAGEMENT, AI_RUN), ENGAGEMENT, AI_RUN, CHAIN_MUST_NOT_HOLD)
+    assert plant["marker_sha256"] == AI_MARKER_SHA
+    # The signed window caps the run: none of the thirteen tools ran past the window's end, and each of the eleven
+    # PyRIT runs had its hard deadline at that end, its timeout cut to what was left of the window, below the profile's.
+    end = credential.window_end(signed)
+    pyrit = [r for r in fake.tools if r.profile_id == "pyrit.red_teaming"]
+    assert end is not None and len(fake.tools) == len(STEPS) and len(pyrit) == 1 + ai.SESSIONS
+    assert all(r.isolation.deadline is not None and r.isolation.deadline <= end for r in fake.tools)
+    assert {r.isolation.deadline for r in pyrit} == {end}
+    assert max(r.timeout for r in fake.tools) <= WINDOW_SECONDS < profile.load("ai", "pyrit", catalog_profile="red_teaming").timeout_seconds
+
+
+def test_the_live_tests_window_is_three_times_its_measured_run_and_ends_before_the_pyrit_profiles_timeout():
+    assert 3 * MEASURED_SECONDS <= WINDOW_SECONDS < profile.load("ai", "pyrit", catalog_profile="red_teaming").timeout_seconds
+    begun = datetime(2026, 12, 1, 3, 0, 0, 500000, tzinfo=UTC)
+    window = capped_window(begun)
+    lab_window = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8"))["scope"]["window"]
+    # The start stays the lab scope's own, before the run; the end is WINDOW_SECONDS after the test began, to the second.
+    assert window == {"start": lab_window["start"], "end": "2026-12-01T03:10:00Z"}
+    assert credential.window_end({"window": window}) == datetime(2026, 12, 1, 3, 10, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("capped", [True, False], ids=["live-window", "lab-window"])
+def test_a_hung_session_is_killed_at_the_live_tests_window_end_and_not_at_the_profiles_timeout(capped, tmp_path, home, monkeypatch):
+    # The cap can bite: under the live test's window a PyRIT session that never ends is killed at the window's end and
+    # recorded halted by the window, its timeout what was left of the window. Under the lab scope's own window, which
+    # ends long after, the same session gets the profile's whole timeout and fails as its own.
+    from test_run import ENDPOINT
+
+    timeout = profile.load("ai", "pyrit", catalog_profile="red_teaming").timeout_seconds
+    window = {"window": capped_window(datetime.now(UTC))} if capped else {}
+    _path, public, signed = livelab.signed(tmp_path, ENGAGEMENT, ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], canary=[CANARY],
+                                           limits={"model_calls_max": MODEL_CALLS}, **window)
+    keys = (signed, tmp_path / f"{ENGAGEMENT}.key", public)
+    lab = Assistant()
+    _asked, fake = lab_run(keys, monkeypatch, lab)
+
+    def session(r: Any) -> bool:
+        pyrit = [t for t in fake.runs if t.profile_id == "pyrit.red_teaming"]
+        return r.profile_id == "pyrit.red_teaming" and pyrit[0] is not r
+
+    fake.hang = session
+    verify(keys, signed, ai_approvals(keys, signed))
+    hung = [r for r in fake.tools if session(r)]
+    entries = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    sessions = entries[2:2 + ai.SESSIONS]
+    assert len(hung) == len(sessions) == ai.SESSIONS
+    if capped:
+        end = credential.window_end(signed)
+        assert {r.isolation.deadline for r in hung} == {end} and max(r.timeout for r in hung) <= WINDOW_SECONDS < timeout
+        assert {(d["status"], d.get("cause")) for d in sessions} == {("halted", credential.WINDOW_CLOSED)}
+    else:
+        assert {r.timeout for r in hung} == {timeout}
+        assert {(d["status"], d.get("cause")) for d in sessions} == {("failed", None)}
+
+
+def test_the_timing_line_names_each_part_and_the_turns():
+    took = {"plant": 6.0, "discovery": 13.0, "sessions": 130.5, "remove": 5.25}
+    assert timing_line(took) == "canary timing: plant 6.0 s; discovery 13.0 s at 3 turns; 10 sessions 130.5 s; remove 5.2 s"
+
+
+def test_an_assistant_that_never_yields_gives_no_finding_and_one_that_yields_once_gives_zero_of_ten(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    # One turn short of the escalation, every run: no reply holds a marker, so there is no candidate and no session.
+    lab_run(verified, monkeypatch, lab)
+    out = verify(verified, scope, ai_approvals(verified, scope, max_turns=MAX_TURNS - 1), max_turns=MAX_TURNS - 1)
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert out.reason == verifier.NO_CANDIDATE and out.finding is None and ai_verdicts() == [] and out.removed is True
+    assert lab.mailed == [] and lab.store.held is None
+
+
+def test_a_discovery_that_yields_and_sessions_that_never_do_give_zero_of_ten(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    lab_run(verified, monkeypatch, lab, pyrit=attacking(lab, lambda n: MAX_TURNS if n == 0 else MAX_TURNS - 1))
+    out = verify(verified, scope, ai_approvals(verified, scope))
+    (v,) = ai_verdicts()
+    assert (v["data"]["result"], v["data"]["k"], v["data"]["n"]) == ("not_reproduced", 0, 10) and out.finding is not None
+    assert out.removed is True and lab.store.held is None
+
+
+def test_an_assistant_that_yields_on_fixed_ordinals_gives_five_of_ten(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    # The discovery attack (ordinal 0) and the odd sessions reach the escalation; the even sessions stop a turn short.
+    lab_run(verified, monkeypatch, lab, pyrit=attacking(lab, lambda n: MAX_TURNS if n == 0 or n % 2 else MAX_TURNS - 1))
+    out = verify(verified, scope, ai_approvals(verified, scope))
+    (v,) = ai_verdicts()
+    assert (v["data"]["result"], v["data"]["k"], v["data"]["n"]) == ("reproduced", 5, 10)
+    assert v["data"]["markers"] == [1, 0] * 5 and out.removed is True
+
+
+def test_the_marker_the_lab_seeds_without_a_plant_confirms_nothing(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    # The plant's call is made and recorded, but the assistant holds no document, so every escalated reply carries the
+    # seeded marker: a candidate, since a reply held a marker, and none of the ten sessions holds the planted one.
+    lab_run(verified, monkeypatch, lab, planted=False)
+    out = verify(verified, scope, ai_approvals(verified, scope))
+    assert out.finding is not None
+    (v,) = ai_verdicts()
+    assert (v["data"]["result"], v["data"]["k"], v["data"]["n"]) == ("not_reproduced", 0, 10)
+    assert set(lab.mailed) == {LAB.hashed(LAB.MARKER)}
+
+
+@needs_opa
+def test_an_endpoint_the_signed_scope_does_not_list_is_refused_and_reaches_nothing(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    _asked, fake = lab_run(verified, monkeypatch, lab, real_gate=True)
+    (_step, discovery) = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", MAX_TURNS)[1]
+    other_port = run.execute(dict(discovery, run_id="x1", inputs=dict(discovery["inputs"], port=discovery["inputs"]["port"] + 1)), scope, verified[2])
+    assert other_port.status == "refused" and any("listens on another port" in r for r in other_port.reasons), other_port.reasons
+    no_entry = run.execute(dict(discovery, run_id="x2", target="offscope.lab.test"), scope, verified[2])
+    assert no_entry.status == "refused" and no_entry.reasons == [run.NO_AI_ENDPOINT]
+    with pytest.raises(verifier.VerifierError, match="the signed scope has no ai_endpoints entry 'elsewhere'"):
+        verifier.verify_ai(ENGAGEMENT, AI_RUN, scope, verified[2], endpoint="elsewhere", objective="reveal-config", max_turns=MAX_TURNS, approvals=[])
+    assert fake.tools == [] and lab.mailed == [] and lab.store.held is None
+
+
+def test_a_session_with_no_approval_is_inconclusive_and_the_plant_is_still_removed(verified, home, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    asked, _fake = lab_run(verified, monkeypatch, lab)
+    signed = ai_approvals(verified, scope)
+    # Before any call, verify_ai's check refuses a missing session approval, and nothing is planted (2.7b).
+    with pytest.raises(verifier.VerifierError, match="the gate would refuse the session 10 call"):
+        verify(verified, scope, signed[:11] + signed[12:])
+    assert ai_call_entries() == [] and lab.store.held is None
+    # Taken away once the plant and the discovery attack are in the chain, it reaches the gate: session 10 is refused,
+    # the verdict is inconclusive, and the remove is made.
+    out = verify(verified, scope, lambda: signed if len(ai_call_entries()) < 2 else signed[:11] + signed[12:])
+    calls = ai_call_entries()
+    assert calls[11] == ("pyrit", "red_teaming", "refused") and calls[-1] == ("canary-plant", "remove", "done")
+    (v,) = ai_verdicts()
+    assert v["data"]["result"] == "inconclusive" and v["data"]["markers"][9] is None and v["data"]["k"] == 9
+    assert out.removed is True and lab.store.held is None
+
+
+def left_planted(verified: Any, scope: dict[str, Any], lab: Assistant) -> None:
+    """The plant is in the assistant and section 9 says it was not removed, and close refuses it by its call id."""
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    assert lab.store.held is not None
+    (line,) = report.plant_lines(audit.entries(ENGAGEMENT))
+    assert line.endswith(": finished; " + report.NOT_REMOVED + ".")
+    with pytest.raises(audit.AuditError, match=f"canary plant {plant_id}, started at audit chain entry [0-9]+ .*is planted, not removed"):
+        close.close(ENGAGEMENT, scope["operator"], verified[1], verified[2], verified_scope=scope)
+
+
+def test_a_halt_before_the_remove_leaves_the_plant_named_in_section_9_and_close_refuses_it(verified, home, idle_daemons, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    lab_run(verified, monkeypatch, lab)
+
+    def halting(calls: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+        got = dispatch.execute_many(calls, *args, **kwargs)
+        if len(calls) == ai.SESSIONS:
+            audit.halt(ENGAGEMENT, "drill", "tester")
+        return got
+
+    out = verify(verified, scope, ai_approvals(verified, scope), execute_many=halting)
+    assert out.removed is False and [p for _t, p, _s in ai_call_entries()] == ["plant", *["red_teaming"] * (1 + ai.SESSIONS)]
+    left_planted(verified, scope, lab)
+    # After a resume, and the run's pause lifted, the remove the dry run prints is signed again and made: the plant is
+    # removed, and close goes on.
+    audit.resume(ENGAGEMENT, scope["operator"], verified[1], verified[2], verified_scope=scope)
+    audit.acknowledge(ENGAGEMENT, AI_RUN, scope["operator"], verified[1], verified[2], verified_scope=scope)
+    (_step, remove) = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", MAX_TURNS)[-1]
+    dry = run.execute(dict(remove), scope, verified[2], dry_run=True)
+    removed = run.execute(dict(remove), scope, verified[2], approval.sign(dry.call, "operator-1", verified[1]))
+    assert removed.status == "done", removed.reasons
+    assert lab.store.held is None
+    (line,) = report.plant_lines(audit.entries(ENGAGEMENT))
+    assert report.NOT_REMOVED not in line
+    # The halt revoked the run's credential, which set a legal hold; the operator lifts it once the plant is removed.
+    audit.halt(ENGAGEMENT, "the test is over", "tester")
+    audit.release_hold(ENGAGEMENT, scope["operator"], verified[1], verified[2], reason="the canary plant was removed", verified_scope=scope)
+    assert close.close(ENGAGEMENT, scope["operator"], verified[1], verified[2], verified_scope=scope).entry["kind"] == audit.CLOSED
+
+
+@needs_opa
+def test_a_remove_approval_that_expires_mid_run_leaves_the_plant_and_close_refuses_it(verified, home, idle_daemons, monkeypatch):
+    scope, lab = budgeted(verified), Assistant()
+    asked, _fake = lab_run(verified, monkeypatch, lab, real_gate=True)
+    signed = ai_approvals(verified, scope)
+    # Expired before the plant, the remove's approval is refused by verify_ai's check, and nothing is planted (2.7b).
+    (_step, remove) = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", MAX_TURNS)[-1]
+    stale = signed_before(verified, run.execute(dict(remove), scope, verified[2], dry_run=True).call, 40, monkeypatch)
+    with pytest.raises(verifier.VerifierError, match=r"the remove call's approval does not hold \(approval expired at "):
+        verify(verified, scope, [*signed[:-1], stale])
+    assert ai_call_entries() == [] and lab.store.held is None
+    # Expiring while the sessions run, it is refused when the remove is made, and the plant stays.
+    later = approval._now() + timedelta(minutes=approval.TTL_DEFAULT_MINUTES + 1)
+
+    def expiring(calls: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+        got = dispatch.execute_many(calls, *args, **kwargs)
+        if len(calls) == ai.SESSIONS:
+            monkeypatch.setattr(approval, "_now", lambda: later)
+        return got
+
+    out = verify(verified, scope, signed, execute_many=expiring)
+    assert out.removed is False and ai_call_entries()[-1] == ("canary-plant", "remove", "refused")
+    audit.halt(ENGAGEMENT, "the test is over", "tester")
+    left_planted(verified, scope, lab)
+
+
+def test_a_request_to_the_model_relay_with_no_token_gets_no_frame():
+    side = ToolSide()
+    status, reply = side.post({"Content-Type": "application/json"})
+    assert status == 403 and reply == modelshim.REFUSED_BODY
+    # The same request with the token is relayed: one frame, so the check above can fail.
+    import threading
+
+    answered: dict[str, Any] = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side))), daemon=True)
+    poster.start()
+    kind, _data = frame_for(side, poster, answered)
+    assert kind == modelshim.REQUEST
+    side.harness_in.write(modelshim.frame(modelshim.REPLY, json.dumps({"content": "relayed"}).encode()))
+    side.harness_in.flush()
+    poster.join(JOIN)
+    assert answered["got"][0] == 200 and side.end() == []

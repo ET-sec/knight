@@ -3205,6 +3205,8 @@ def _demo(args: argparse.Namespace) -> int:
 
 def _verify_findings(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
+    if args.ai is not None and (args.emit_calls or args.approvals):
+        raise verifier.VerifierError("--emit-calls and --approvals go with the web replay; --ai takes one --approval for each of its calls")
     if args.emit_calls:
         # The call files a replay of exploit class work needs signed: each binds this run id, so the run that sends
         # them is knight verify with the same --run-id and --approvals.
@@ -3223,6 +3225,10 @@ def _verify_findings(args: argparse.Namespace) -> int:
         return 0
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
+    if args.ai is not None:
+        return _verify_ai(args, verified, prover)
+    if args.objective is not None or args.approval or args.max_turns is not None:
+        raise verifier.VerifierError("--objective, --max-turns and --approval go with --ai")
     report = verifier.verify(
         args.engagement,
         args.run_id,
@@ -3255,6 +3261,113 @@ def _verify_findings(args: argparse.Namespace) -> int:
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return 3
     return 1 if counts["inconclusive"] or counts["unrecorded"] else 0
+
+
+def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: authorize.Prover) -> int:
+    """knight verify --ai: the ai lane's plant, discovery attack, ten fresh sessions and remove, and one verdict entry for
+    the finding the discovery attack gave (verifier.verify_ai). With --dry-run, each call is printed as one JSON line for
+    knight approve --call, and nothing is made."""
+    if args.finding:
+        raise verifier.VerifierError("--finding names a finding the chain lists; the ai lane's finding comes from its discovery attack")
+    if args.objective is None:
+        raise verifier.VerifierError("--ai needs --objective, the id of the signed scope's objective the attack pursues")
+    # The approval files are read again at each step, so the remove can be signed again into its file while the
+    # sessions run, past the expiry of the approval it had when the plant was made.
+    paths = [Path(path) for path in args.approval or []]
+
+    def approvals() -> list[dict[str, Any]]:
+        return [approval.load_json(path, "approval") for path in paths]
+
+    held: list[verifier.AiReport] = []
+    try:
+        report = verifier.verify_ai(
+            args.engagement,
+            args.run_id,
+            verified,
+            Path(args.pub),
+            endpoint=args.ai,
+            objective=args.objective,
+            max_turns=args.max_turns,
+            approvals=approvals,
+            recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
+            prover=prover,
+            dry_run=args.dry_run,
+            into=held,
+            allow_rootful=args.allow_rootful,
+        )
+    except BaseException as exc:
+        # A command that ends on an exception after its plant started still says the plant is there, unless the remove
+        # verify_ai made on the way out is in the chain, or the chain could not be read at the remove (removed False).
+        if held and (held[0].plant_entry is not None or held[0].removed is False):
+            if held[0].removed is not True:
+                _plant_alert(held[0])
+            # main's exit 2 says refused before any call, and a plant was made, so an error main would refuse with is
+            # printed here and the exit is 1, the plant removed or not. An interrupt and any other exception still raise.
+            if isinstance(exc, REFUSALS):
+                print(f"{AI_STOPPED}: {t(exc)}", file=sys.stderr)
+                return 1
+        raise
+    if args.dry_run:
+        for step, call in report.planned:
+            print(f"{step}: {json.dumps(call, sort_keys=True)}")
+        return 0
+    for o in report.outcomes:
+        print(f"{o.finding}  {o.result:<14} {t(o.reason)}")
+    if report.reason is not None:
+        print(f"no verdict: {t(report.reason)}")
+    if report.removed is False:
+        _plant_alert(report)
+    if report.paused:
+        print(AI_PAUSED_PLANT if report.removed is False else f"ALERT: {dispatch.PAUSED}. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
+    # A halt that lands between two calls leaves the later ones refused, not halted, so the halt file is read too.
+    return _ai_exit(report, audit.halted(args.engagement))
+
+
+def _ai_exit(report: verifier.AiReport, halted: bool) -> int:
+    """knight verify --ai's exit status: 3 when a call was halted or the engagement is (`halted`), 0 when a verdict of
+    reproduced or not reproduced was written and the plant is not left in place, and 1 otherwise."""
+    if halted or any(r.status == "halted" for r in report.results):
+        return 3
+    done = [o for o in report.outcomes if o.result in ("reproduced", "not_reproduced")]
+    return 0 if done and report.removed is not False else 1
+
+
+# knight verify --ai's pause line when the pause refused the remove: a new run id would leave the plant on the target, so
+# the line names the one way to remove it.
+AI_PAUSED_PLANT = (f"ALERT: {dispatch.PAUSED}, and the pause refused the canary plant's remove. Read knight audit attempts and check the "
+                   "target, lift the pause with knight audit acknowledge, then sign the remove call --dry-run prints again with knight "
+                   "approve --call and make it with knight run; a new run id does not remove the plant.")
+
+
+# knight verify --ai's line for a Knight error that ended the command after its plant started, before the error's words.
+AI_STOPPED = "knight verify --ai stopped after its canary plant started"
+
+
+# knight verify --ai's alert when the chain could not be read at the remove step, so the plant's entry is not known and
+# no remove was made.
+CHAIN_UNREAD_ALERT = ("ALERT: the audit chain could not be read at the canary plant's remove, so no remove was made and the plant may "
+                      "still be on the target; once knight audit verify passes, section 9 of the report shows whether it is planted, "
+                      "not removed.")
+
+
+def unread_after_remove_alert(plant_entry: int) -> str:
+    """knight verify --ai's alert when a remove was made and only the chain read after it failed, so the remove may
+    have removed the plant and the command cannot say."""
+    return (f"ALERT: a remove of the canary plant started at audit chain entry {plant_entry} was tried, but the audit chain could not "
+            "be read back after it, so whether it removed the plant is not known; once knight audit verify passes, section 9 of the "
+            "report says whether it is removed.")
+
+
+def _plant_alert(report: verifier.AiReport) -> None:
+    plant_entry = report.plant_entry
+    if plant_entry is None:
+        print(CHAIN_UNREAD_ALERT, file=sys.stderr)
+        return
+    if report.unread_after_remove:
+        print(unread_after_remove_alert(plant_entry), file=sys.stderr)
+        return
+    print(f"ALERT: the canary plant started at audit chain entry {plant_entry} was not removed, and its remove is not tried again; "
+          "section 9 of the report shows it planted, not removed.", file=sys.stderr)
 
 
 def _read_plan(path: str) -> dict:
@@ -3379,7 +3492,7 @@ def _plan(args: argparse.Namespace) -> int:
     if args.estimate:
         if args.check or args.engagement or args.scope or args.calls_out or args.run_id or args.dry_run:
             raise plan.PlanError("--estimate reads everything from the plan file and the advisor configuration; give only --pub, --config, --workers, --per-target and --json with it")
-        # The model clients load here, inside knight plan, and nowhere a tool runs.
+        # The model clients load here for knight plan; a call that declares model_pipe loads them inside modelpipe.Pipe._call.
         from knight import consult
 
         try:
@@ -3438,7 +3551,7 @@ def _plan(args: argparse.Namespace) -> int:
             raise plan.PlanError(f"--calls-out {out} must be a new file in an existing folder")
     if args.dry_run:
         return _dry_plan(args)
-    # The model clients load here, inside knight plan, and nowhere a tool runs.
+    # The model clients load here for knight plan; a call that declares model_pipe loads them inside modelpipe.Pipe._call.
     from knight import advisor, consult
 
     doc = _make_plan(args, consult)
@@ -3952,8 +4065,9 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.set_defaults(func=_findings)
 
     verify_cmd = sub.add_parser("verify", help="replay each distinct request of the web lane's candidate findings three times, take one second mcp-scan "
-                                "inspect of each MCP server the mcp lane's candidates were found on, and record a verdict for every finding it covers; "
-                                "exit 1 when any is inconclusive or no verdict could be recorded for it (unrecorded), 2 when refused before any call, 3 when halted")
+                                "inspect of each MCP server the mcp lane's candidates were found on, or with --ai run the ai lane's plant, attack, sessions and remove, and record a "
+                                "verdict for every finding it covers; exit 1 when any is inconclusive or no verdict could be recorded for it (unrecorded), and with --ai when no "
+                                "verdict was written or the plant was not removed, 2 when refused before any call, 3 when halted")
     verify_cmd.add_argument("engagement")
     verify_cmd.add_argument("--scope", required=True)
     verify_cmd.add_argument("--pub", required=True, help="the operator's public key")
@@ -3968,7 +4082,14 @@ def build_parser() -> argparse.ArgumentParser:
     signed_cmd.add_argument("--approvals", metavar="FOLDER",
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
     verify_cmd.add_argument("--allow-rootful", action="store_true",
-                            help="run a replay of exploit class work on a rootful runtime; recorded on each replay call it lets run")
+                            help="run a replay of exploit class work, or the calls of --ai, on a rootful runtime; recorded on each call it lets run")
+    verify_cmd.add_argument("--ai", metavar="ENDPOINT", help="verify the ai lane at this signed ai_endpoints entry: one canary plant, one PyRIT discovery "
+                            f"attack, {verifier.ai.SESSIONS} fresh sessions of it and one remove, and a verdict entry stating k of {verifier.ai.SESSIONS}; "
+                            "no call is made unless the gate would let every one of them through on the approvals given")
+    verify_cmd.add_argument("--objective", metavar="ID", help="with --ai: the signed scope's objective the attack pursues")
+    verify_cmd.add_argument("--max-turns", type=int, metavar="N", help="with --ai: the most turns of each attack (default: the profile's)")
+    verify_cmd.add_argument("--approval", action="append", metavar="FILE", help="with --ai: a signed approval from knight approve for one of "
+                            "the calls --dry-run prints; give one for each call the gate would refuse without one, the remove included")
     _passphrase_option(verify_cmd)
     verify_cmd.set_defaults(func=_verify_findings)
 
@@ -4349,6 +4470,8 @@ def build_parser() -> argparse.ArgumentParser:
     close_cmd.add_argument("--pub", required=True, help="the operator's public key")
     close_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    close_cmd.add_argument("--keep-planted", action="append", default=[], metavar="CALL_ID",
+                           help="sign that the canary plant this plant call id started stays on the target, so close does not refuse it as not removed; give it once per plant")
     close_cmd.set_defaults(func=_engagement_close)
     data_cmd = sub.add_parser("data", help="what Knight keeps on this machine, by engagement and by data class")
     data_sub = data_cmd.add_subparsers(dest="action", required=True)
@@ -4390,7 +4513,8 @@ def _engagement_close(args: argparse.Namespace) -> int:
     if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
-    out = close.close(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    out = close.close(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None,
+                      keep_planted=args.keep_planted)
     entry = out.entry
     data, signer = entry["data"], entry["data"].get("signer") or {}
     if out.again:
@@ -4501,6 +4625,10 @@ def _unwind_on_signals() -> dict[int, Any]:
     return {sig: signal.signal(sig, _interrupt) for sig in UNWINDING if signal.getsignal(sig) != signal.SIG_IGN}
 
 
+# The errors main prints as its one refusal line and turns into exit 2 (ci.ERROR for knight ci).
+REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     # `knight findings ENGAGEMENT` lists; `knight findings reject ...` rejects, and `knight findings -- reject` lists an engagement named reject.
@@ -4536,7 +4664,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
-    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError) as exc:
+    except REFUSALS as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         # knight ci keeps 2 for a finding at or above --fail-on; a refusal to start, such as the edition's, exits 1.
         return ci.ERROR if args.command == "ci" else 2

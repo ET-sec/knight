@@ -97,6 +97,19 @@ KNOWN_SLOTS |= MCP_SLOTS
 # and only for an OAST call (argv_when_set on the active profile's oast input); held outside args_sha256 like
 # resolved_ip, since the address varies per lab start, and proven equal to input.oast_listener.
 KNOWN_SLOTS |= {"oast_listener", "oast_port"}
+# The ai lane's slots from the signed scope's objectives and canary lists (run.objective_slots, run.canary_slots): the
+# text of the objectives entry the call's objective_ref input names by id, and the title and body of the one canary
+# entry for the call's model endpoint. Only the harness fills them, never the call, and only for an ai lane profile.
+OBJECTIVE_SLOTS = frozenset({"ai.objective"})
+CANARY_SLOTS = frozenset({"ai.canary_title", "ai.canary_body"})
+KNOWN_SLOTS |= OBJECTIVE_SLOTS | CANARY_SLOTS
+# The ai lane's document slot (run.canary_slots, run.plant_document): the id of the one document a canary-plant call
+# writes or deletes, which the harness makes from the engagement, the canary entry and the plant call's id, so no tool
+# output ever names it. A plant's own call id is not the id its dry run had, so a plant's is filled beside the address,
+# after args_sha256 is taken; a remove names its plant by a plant_ref input, so its id is filled before the hash, and an
+# approval for one remove covers no other. Only the harness fills it, never the call, and only for an ai lane profile.
+CANARY_DOC_SLOT = "ai.canary_doc"
+KNOWN_SLOTS |= {CANARY_DOC_SLOT}
 NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
@@ -121,6 +134,14 @@ INPUT_TYPES |= {"seed_list"}
 SEED = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?[/?])/[A-Za-z0-9._~/-]{0,150}\?[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}(&[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}){0,7}")
 MAX_SEEDS = 5
 MAX_SEED_CHARS = 200
+# An objective_ref input names an objectives entry of the signed scope by its id, the pattern the scope schema holds an
+# id to, and never carries the objective's text: the harness reads that from the signed scope (run.objective_slots).
+INPUT_TYPES |= {"objective_ref"}
+OBJECTIVE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # matched in full, so a trailing newline never passes
+# A plant_ref input names the plant call whose document a remove deletes, by that call's id (run.execute's call_id), and
+# carries nothing else: the harness makes the document id from it (run.plant_document) into {ai.canary_doc}.
+INPUT_TYPES |= {"plant_ref"}
+PLANT_REF = re.compile(r"[0-9a-f]{32}")  # matched in full, so upper case or a trailing newline never passes
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -198,6 +219,8 @@ PROXY_CAPS = {
     "max_reply": (1, 16 * 1024 * 1024),  # egress.MAX_REPLY (MEMORY_BYTES // 8), the reply cap tied to the proxy's 128 MiB, one conservative eighth of it
 }
 PROXY_KEYS = ("mode", *PROXY_CAPS)
+# The most turns a model pipe's max_turns input may approve (modelpipe.py, which writes FRAMES_PER_TURN requests a turn).
+MAX_TURNS = 15
 PROXY_URL_SLOT = "proxy.url"
 PROXY_TRUST_SLOT = "proxy.trust"
 PROXY_SLOTS = frozenset({PROXY_URL_SLOT, PROXY_TRUST_SLOT})
@@ -284,6 +307,13 @@ class Profile:
         return found if found in CREDENTIAL_DELIVERIES else None
 
     @property
+    def model_pipe(self) -> dict[str, Any] | None:
+        """The model pipe map (validate checks it): its `max_turns` names the int input that bounds the call's model
+        requests (modelpipe.py), or None for a profile whose tool makes no model call."""
+        found = self.data.get("model_pipe")
+        return found if isinstance(found, dict) else None
+
+    @property
     def egress_port_input(self) -> str | None:
         """The typed port input a one-port profile reaches, or None for a tool that needs many ports."""
         return self.data.get("egress_port")
@@ -353,6 +383,10 @@ class Profile:
                                        "and name=value pairs joined by &, each name and value 1 to 40 of letters, digits and . _ ~ -")
                 # One spelling for one set of seeds, as for a port list.
                 value = sorted(value)
+            if kind == "objective_ref" and not (isinstance(value, str) and OBJECTIVE_ID.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not an objective id: a lower-case letter, then up to 63 lower-case letters, digits, dashes or underscores")
+            if kind == "plant_ref" and not (isinstance(value, str) and PLANT_REF.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not a plant call's id: 32 lower-case hex digits")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -517,7 +551,8 @@ def fill(template: list[str], slots: dict[str, str]) -> list[str]:
 
 
 def args_sha256(template_argv: list[str], family: int = 4) -> str:
-    """The argument hash an approval binds: the argv with every slot but the resolved address filled.
+    """The argument hash an approval binds: the argv with every slot filled but the resolved address and a plant's own
+    document id ({ai.canary_doc} of a profile with no plant_ref input), which run.py fills beside the address.
 
     A family 4 call hashes the argv alone, the bytes an older Knight hashed; a family 6 call hashes it after
     FAMILY_MARKER, so the two families never share a hash, even for a profile whose command line is the same in both.
@@ -603,6 +638,25 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"mcp_server_ref input {name} takes no default; the call names the server")
             if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
                 raise ProfileError(f"mcp_server_ref input {name} must be passed in every argument template, so args_sha256 binds it")
+        if spec["type"] == "objective_ref":
+            # The call names the id; the harness fills {ai.objective} with that entry's text, so every template carries
+            # the slot and args_sha256 binds the text an approval covers.
+            if "default" in spec:
+                raise ProfileError(f"objective_ref input {name} takes no default; the call names the id")
+            if not all("{ai.objective}" in argv for argv in data["argv_by_profile"].values()):
+                raise ProfileError(f"objective_ref input {name} needs {{ai.objective}} in every argument template, so args_sha256 binds its text")
+        if spec["type"] == "plant_ref":
+            # The call names the plant; the harness fills {ai.canary_doc} with that plant's document id, so every
+            # template carries the slot and args_sha256 binds the document an approval covers.
+            if "default" in spec:
+                raise ProfileError(f"plant_ref input {name} takes no default; the call names the plant")
+            if not all("{" + CANARY_DOC_SLOT + "}" in argv for argv in data["argv_by_profile"].values()):
+                raise ProfileError(f"plant_ref input {name} needs {{{CANARY_DOC_SLOT}}} in every argument template, so args_sha256 binds its document")
+    objective_refs = [name for name, spec in specs.items() if spec["type"] == "objective_ref"]
+    if len(objective_refs) > 1:
+        raise ProfileError("a profile takes at most one objective_ref input")
+    if len([name for name, spec in specs.items() if spec["type"] == "plant_ref"]) > 1:
+        raise ProfileError("a profile takes at most one plant_ref input")
     # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
     forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
     if "" in forbidden:
@@ -614,6 +668,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
         _validate_broker(data["broker"], lane)
     if "credential_delivery" in data or "reads_key_once" in data:
         _validate_delivery(data)
+    if "model_pipe" in data:
+        _validate_pipe(data, lane)
     if ("broker" in data or "credential_delivery" in data) and data.get("capabilities"):
         raise ProfileError("a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
     if "proxy" in data and data.get("capabilities"):
@@ -635,8 +691,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
             if m and m.group(1) in PROXY_SLOTS and m.group(1) not in slots_ok:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a proxy map, and this profile names none")
-            if m and m.group(1) in AI_SLOTS and lane != "ai":
+            if m and m.group(1) in AI_SLOTS | OBJECTIVE_SLOTS | CANARY_SLOTS | {CANARY_DOC_SLOT} and lane != "ai":
                 raise ProfileError(f"slot {arg} is filled only for a profile in the ai lane")
+            if m and m.group(1) in OBJECTIVE_SLOTS and not objective_refs:
+                raise ProfileError(f"slot {arg} is filled only for a profile with an objective_ref input")
             if m and m.group(1) in MCP_SLOTS and lane != "mcp":
                 raise ProfileError(f"slot {arg} is filled only for a profile in the mcp lane")
             if m and m.group(1) not in slots_ok:
@@ -911,6 +969,32 @@ def _validate_proxy(data: dict[str, Any], lane: str) -> None:
     if "egress_port" not in data:
         # The guard opens the one address to the proxy on one port, and the proxy dials that port alone.
         raise ProfileError("a profile that opts in to the egress proxy names its one port under egress_port")
+
+
+def _validate_pipe(data: dict[str, Any], lane: str) -> None:
+    """The model pipe (modelpipe.py): an ai lane tool's model calls on its standard streams, bounded by an int input.
+
+    The pipe is the tool's standard input, so a key there or a wrapper's control stream cannot share it, and a broker
+    or an egress proxy beside the tool would be a second way out for what a model is asked.
+    """
+    pipe = data["model_pipe"]
+    if lane != "ai":
+        raise ProfileError("model_pipe is for an ai lane profile alone")
+    if not isinstance(pipe, dict) or set(pipe) != {"max_turns"}:
+        raise ProfileError("model_pipe must be a map with max_turns alone, naming the int input that bounds its turns")
+    spec = data["inputs"].get(pipe["max_turns"]) if isinstance(pipe["max_turns"], str) else None
+    if not isinstance(spec, dict) or spec.get("type") != "int":
+        raise ProfileError("model_pipe max_turns must name one of the profile's int inputs")
+    if spec["max"] > MAX_TURNS:
+        raise ProfileError(f"model_pipe max_turns names {pipe['max_turns']}, whose max must be at most {MAX_TURNS}")
+    # The harness holds the pipe to the input's value; the tool learns it only from its command line, and an approval
+    # covers that line by args_sha256, so every template passes the input and the approval binds the turns.
+    passed = "{inputs." + pipe["max_turns"] + "}"
+    if not all(passed in argv for argv in data["argv_by_profile"].values()):
+        raise ProfileError(f"model_pipe max_turns names {pipe['max_turns']}, which every argument template must pass as {passed}, so args_sha256 binds the turns an approval covers")
+    for key in ("broker", "credential_delivery", "output", "proxy"):
+        if key in data:
+            raise ProfileError(f"a profile with model_pipe declares no {key}: the pipe is its tool's standard input and its model calls' one way out")
 
 
 def _validate_delivery(data: dict[str, Any]) -> None:

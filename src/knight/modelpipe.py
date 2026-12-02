@@ -1,0 +1,434 @@
+"""A tool's model calls, carried on its standard streams and made by the harness (decision 0017).
+
+A profile that declares `model_pipe` runs its tool with its standard input open. The harness writes the call's token
+first, then one reply or refusal frame for each request frame the tool writes on its stdout; the tool's last frame is
+its report, which is what its parser reads. The frame format and the shim inside the tool's container are in
+modelshim.py. The tool's container opens no address for a model: the harness makes every call through
+providers.send to the local model `[model_pipe]` in config/knight.toml names, pinned by digest, so the call's guard
+still opens one address.
+
+- Before the call commits, `prepare` reads `[model_pipe]` and refuses the call unless it names Ollama with a digest
+  and the signed scope's `limits` set `model_calls_max` or `tokens_max`. A hosted provider is refused under every
+  model_policy: a tool's prompts are shaped by what a target wrote.
+- The harness reads each frame's 8-byte header alone and refuses a length past its kind's cap before it reads a byte
+  of the body. Each request body goes to the strict decode in a parser sandbox session, which takes role and content
+  alone from a closed set of roles. It runs in the sandbox's child where a backend exists (macOS seatbelt) and
+  elsewhere in the harness process, as a parser does; the call's record shows which as `parser_sandbox`.
+- Each request is reserved in the audit chain as consult reserves the advisor's, under the same budgets and counted
+  with them (consult.used), then checked against the pinned digest, then sent. The chain holds hashes, lengths and
+  counts, never a prompt or a reply. A halt refuses the reservation. One request is answered at a time, and none
+  past the call's hard deadline, once the harness closed the pipe or once the tool's process ended.
+- The whole stream is the call's evidence and counts against its output cap; the parser gets the report frame alone.
+
+This module imports consult and providers only inside a call, so `knight run` loads a model client only for a call that
+declares the pipe.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import re
+import threading
+import time
+import tomllib
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO, Any
+
+from knight import audit, daemons, failure, modelshim, parse, parsers, sandbox
+from knight.gate import repo_root
+
+CALL, REPLY = "model_pipe_call", "model_pipe_reply"
+# The most request frames one approved turn may write; profile.MAX_TURNS caps the turns a profile may approve.
+FRAMES_PER_TURN = 4
+# The most bytes of frames one call may write, the report's among them.
+MAX_CALL_BYTES = 8 * 1024 * 1024
+# The shim refuses a request past these before it writes a frame; the decode holds every frame to them again.
+MAX_MESSAGES = modelshim.MAX_MESSAGES
+MAX_CONTENT = modelshim.MAX_CONTENT
+ROLES = modelshim.ROLES
+
+# Why a call is refused before its commit.
+OFF = "the profile declares a model pipe, and [model_pipe] in knight.toml names no provider, so the call is refused"
+CONFIG_REFUSED = "the [model_pipe] configuration cannot be used"
+HOSTED_REFUSED = ("[model_pipe] names {provider}, a hosted provider, and a tool's model calls go only to a local model pinned by digest,"
+                  " whatever the scope's model_policy, since a target can shape a tool's prompts")
+NO_PIN = "[model_pipe] names no digest, and a tool's model calls go only to a model pinned by digest"
+NO_BUDGET = "the profile declares a model pipe, and the signed scope's limits set neither model_calls_max nor tokens_max, so its model calls would have no budget"
+
+# Why a call's stream ended it, in fixed words that quote nothing of it.
+FRAME_SHORT = modelshim.SHORT
+FRAME_FORMAT = modelshim.FORMAT
+FRAME_KIND = modelshim.KIND
+FRAME_CAP = modelshim.PAST_CAP
+FRAMES_CAP = "the tool wrote more model requests than its approved max_turns allow"
+BYTES_CAP = "the tool's model pipe frames passed the cap on one call's bytes"
+REQUEST_REFUSED = "a model request frame was refused by the strict decode"
+AFTER_REPORT = "the tool wrote a frame after its report frame"
+NO_REPORT = "the tool wrote no report frame"
+CHAIN = "a model call could not be reserved in the audit chain"
+PIPELINED = "the tool wrote a model request frame while the answer to its last one was still owed"
+ERRORS = (FRAME_SHORT, FRAME_FORMAT, FRAME_KIND, FRAME_CAP, FRAMES_CAP, BYTES_CAP, REQUEST_REFUSED, AFTER_REPORT, NO_REPORT, CHAIN, PIPELINED)
+
+# What the harness answers a request it does not send, fixed words in a refusal frame.
+REFUSED_BUDGET = b"the run's model budget refuses this call"
+REFUSED_PIN = b"the local model's digest is not the pinned one, so nothing was sent"
+REFUSED_MODEL = b"the model gave no answer"
+REFUSED_REPLY = b"the model's reply is past the pipe's cap"
+REFUSED_HALTED = b"the engagement is halted, so no model call is made"
+
+HEX = b"0123456789abcdef"
+# The one shape of a digest the chain takes from the model runner: its listing is text from outside Knight.
+DIGEST = re.compile(r"[0-9a-f]{64}")
+CHUNK = 65536
+
+
+class _Stop(Exception):
+    """The stream ends the call; the message is one of ERRORS."""
+
+
+def _token() -> bytearray:
+    """A fresh token as 64 hex bytes, built without an immutable copy; the raw bytes are zeroed."""
+    raw = bytearray(os.urandom(modelshim.TOKEN_BYTES // 2))
+    token = bytearray(modelshim.TOKEN_BYTES)
+    for i, b in enumerate(raw):
+        token[2 * i], token[2 * i + 1] = HEX[b >> 4], HEX[b & 15]
+        raw[i] = 0
+    return token
+
+
+# --- the strict decode ------------------------------------------------------------------------------------------
+
+
+def _checked(messages: Any) -> list[dict[str, Any]]:
+    if type(messages) is not list or not 1 <= len(messages) <= MAX_MESSAGES:
+        raise parse.ParseError(f"a model pipe request holds from 1 to {MAX_MESSAGES} messages")
+    out = []
+    for m in messages:
+        if type(m) is not dict or set(m) != {"role", "content"}:
+            raise parse.ParseError("a model pipe message holds role and content alone")
+        if m["role"] not in ROLES:
+            raise parse.ParseError(f"a model pipe message's role is one of {list(ROLES)}")
+        if type(m["content"]) is not str or len(m["content"]) > MAX_CONTENT:
+            raise parse.ParseError(f"a model pipe message's content is text of at most {MAX_CONTENT} characters")
+        out.append({"role": m["role"], "content": m["content"]})
+    return out
+
+
+def decode_request(data: bytes) -> list[dict[str, Any]]:
+    """A request frame's body as its messages, or parse.ParseError: strict UTF-8 and JSON, no repeated key, one key."""
+    doc = parse.loads(parse.utf8(data, "a model pipe request"), "a model pipe request", unique_keys=True)
+    if type(doc) is not dict or set(doc) != {"messages"}:
+        raise parse.ParseError("a model pipe request holds messages alone")
+    return _checked(doc["messages"])
+
+
+# The decode as the parser sandbox runs it. It is in no registry: no profile names it, and its records are checked
+# here, never by parsers.check_records.
+REQUEST_PARSER = parsers.Parser("model_pipe_request_v1", "tool", decode_request, "messages", None, {})
+
+
+class _Decode(sandbox.Session):
+    """The parser sandbox's session for one request body, in the child where a backend exists."""
+
+    def finish(self) -> list[dict[str, Any]]:
+        if self._child is None:
+            return decode_request(bytes(self._held))
+        answer = sandbox.decode(self._child.answer())
+        if answer["kind"] != "ok":
+            raise parse.ParseError(REQUEST_REFUSED)
+        return _checked(answer["records"])
+
+
+def decoded(body: bytes) -> list[dict[str, Any]]:
+    session = _Decode.open(REQUEST_PARSER)
+    try:
+        for start in range(0, len(body), sandbox.CHUNK):
+            session.feed(body[start:start + sandbox.CHUNK])
+        return session.finish()
+    finally:
+        session.close()
+
+
+# --- the configuration ------------------------------------------------------------------------------------------
+
+
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    """`[model_pipe]` in knight.toml, read by consult's rules for an advisor table; a missing table is off."""
+    from knight import consult
+
+    path = path or repo_root() / "config" / "knight.toml"
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"provider": "off"}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise consult.ConsultError(f"cannot read {path}: {exc}") from exc
+    table = doc.get("model_pipe")
+    if isinstance(table, dict) and "prices" in table:
+        raise consult.ConsultError("[model_pipe] holds prices, and a local model has no bill")
+    return consult.validate_config(doc, section="model_pipe")
+
+
+def config_refusal(config: dict[str, Any], scope: dict[str, Any]) -> str | None:
+    """Why a call that declares a model pipe may not start under `config` and the signed `scope`, or None."""
+    provider = config.get("provider", "off")
+    if provider == "off":
+        return OFF
+    if provider != "ollama":
+        return HOSTED_REFUSED.format(provider=provider)
+    if not config.get("digest"):
+        return NO_PIN
+    limits = scope.get("limits") if isinstance(scope.get("limits"), dict) else {}
+    if "model_calls_max" not in limits and "tokens_max" not in limits:
+        return NO_BUDGET
+    return None
+
+
+def prepare(scope: dict[str, Any], path: Path | None = None) -> tuple[dict[str, Any] | None, str | None]:
+    """The pipe's configuration for a call under the signed `scope`, or None and why the call is refused."""
+    from knight import consult
+
+    try:
+        config = load_config(path)
+    except consult.ConsultError as exc:
+        return None, f"{CONFIG_REFUSED}: {exc}"
+    why = config_refusal(config, scope)
+    return (None, why) if why else (config, None)
+
+
+# --- the pipe ---------------------------------------------------------------------------------------------------
+
+
+class _Kept:
+    """The handed stdout, with every byte read from it kept as the call's evidence."""
+
+    def __init__(self, handed: daemons.Handed, kept: bytearray) -> None:
+        self._handed, self._kept = handed, kept
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = self._handed.read(n)
+        self._kept += chunk
+        return chunk
+
+
+class Pipe:
+    """One call's model pipe: `feed` writes the tool's stdin, `consume` reads its stdout (daemons.Feed and Consumer).
+
+    `stream` is every byte of the tool's stdout, `report` its report frame's body, and `error` why the stream ended
+    the call, in fixed words, or None. The token lives in this object alone and is zeroed once written.
+
+    `deadline` is the call's hard deadline (commit.hard_deadline), read against `clock`: no feed write waits past it
+    and no model call is made, or waited for, past it. One request is answered at a time: a request frame read while
+    the answer to the last one is owed ends the call (PIPELINED). Once the harness closes the pipe, the tool's
+    process has ended or the deadline has passed, a request frame read after is answered by no model call at all.
+    """
+
+    def __init__(self, engagement: str, call_id: str, config: dict[str, Any], limits: dict[str, Any], max_turns: int, cap: int, deadline: datetime,
+                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        self.engagement, self.call_id, self.config, self.limits = engagement, call_id, config, limits
+        self.max_requests = max_turns * FRAMES_PER_TURN
+        self.cap = cap
+        self._deadline, self._clock = deadline, clock
+        self._token = _token()
+        self._queue: queue.Queue[tuple[int, bytes] | None] = queue.Queue()
+        self._lock = threading.Lock()
+        # Set by close; `_ended` is the feed's event, set once the tool's process has ended; `_owed` while an answer is.
+        self._stopped = threading.Event()
+        self._ended: threading.Event | None = None
+        self._owed = False
+        self._handed: daemons.Handed | None = None
+        self.stream = bytearray()
+        self.report: bytes | None = None
+        self.error: str | None = None
+        # The failure class of a chain error that ended the call (CHAIN), else None: the class the error carries, so a
+        # lock still held is infra_transient (audit.LockTimeout), and any other chain error policy, as the commit's own
+        # arm classes it (failure.of_error). Every other error is the tool's stream, class tool.
+        self.error_class: str | None = None
+        self.requests = 0
+
+    @property
+    def seen(self) -> int:
+        """Every byte the tool wrote on its stdout, handed or dropped."""
+        return 0 if self._handed is None else self._handed.seen
+
+    def failure(self, returncode: int | None) -> str | None:
+        """Why the stream fails the call: its error, or no report from a tool that exited 0."""
+        if self.error is not None:
+            return self.error
+        if returncode == 0 and self.report is None:
+            return NO_REPORT
+        return None
+
+    def _zero(self) -> None:
+        with self._lock:
+            for i in range(len(self._token)):
+                self._token[i] = 0
+
+    def _left(self) -> float:
+        """The seconds left before the call's hard deadline."""
+        return (self._deadline - self._clock()).total_seconds()
+
+    def _over(self) -> bool:
+        """Whether no model call may be made now: the harness closed the pipe, the process ended or the deadline passed."""
+        ended = self._ended
+        return self._stopped.is_set() or (ended is not None and ended.is_set()) or self._left() <= 0
+
+    def close(self) -> None:
+        """The call is over: the token is zeroed, the feed ends and no model call is made after."""
+        self._stopped.set()
+        self._zero()
+        self._queue.put(None)
+
+    def feed(self, stream: IO[bytes], ended: threading.Event) -> None:
+        """The token, then each answer as it is ready, until the stream's end, the process's end or the deadline."""
+        self._ended = ended
+        try:
+            with self._lock:
+                stream.write(modelshim.HEADER.pack(modelshim.VERSION, modelshim.TOKEN, 0, len(self._token)))
+                stream.write(self._token)
+            stream.flush()
+        finally:
+            self._zero()
+        while True:
+            left = self._left()
+            if left <= 0 or self._stopped.is_set() or (ended.is_set() and self._queue.empty()):
+                return
+            try:
+                item = self._queue.get(timeout=left)
+            except queue.Empty:
+                return
+            if item is None:
+                return
+            # The answer is no longer owed once it is on its way, so the tool's next request, which it writes only once
+            # it has read this one, is never read as written ahead of it.
+            self._owed = False
+            stream.write(modelshim.frame(*item))
+            stream.flush()
+
+    def consume(self, handed: daemons.Handed) -> None:
+        self._handed = handed
+        reader = _Kept(handed, self.stream)
+        try:
+            self._frames(reader)
+        except modelshim.FrameError as exc:
+            self.error = str(exc)
+        except _Stop as exc:
+            self.error = str(exc)
+            if self.error == CHAIN:
+                self.error_class = failure.of_error(exc, failure.POLICY)
+        finally:
+            self._queue.put(None)
+            # The rest of the stream is evidence too, read to its end under the same limit.
+            while reader.read(CHUNK):
+                pass
+
+    def _frames(self, reader: _Kept) -> None:
+        total = 0
+        while True:
+            head = modelshim.read_header(reader, modelshim.TOOL_CAPS)
+            if head is None:
+                return
+            if self.report is not None:
+                raise _Stop(AFTER_REPORT)
+            kind, length = head
+            total += modelshim.HEADER.size + length
+            if total > MAX_CALL_BYTES:
+                raise _Stop(BYTES_CAP)
+            if kind == modelshim.REQUEST:
+                if self._owed:
+                    raise _Stop(PIPELINED)
+                self.requests += 1
+                if self.requests > self.max_requests:
+                    raise _Stop(FRAMES_CAP)
+            body = modelshim.read_body(reader, length)
+            if kind == modelshim.REPORT:
+                self.report = body
+                continue
+            try:
+                messages = decoded(body)
+            except (parse.ParseError, sandbox.SandboxError, parsers.FieldError) as exc:
+                raise _Stop(REQUEST_REFUSED) from exc
+            if self._over():
+                # Nothing would read an answer: no model call is reserved or made, and the rest is still read as evidence.
+                continue
+            self._owed = True
+            self._queue.put(self._call(body, messages))
+
+    def _call(self, body: bytes, messages: list[dict[str, Any]]) -> tuple[int, bytes]:
+        """One model call for one request, reserved and recorded as consult records the advisor's; the frame to answer."""
+        from knight import consult, providers
+
+        config, limits = self.config, self.limits
+        worst = consult.worst_case(config, messages)
+        now = datetime.now(UTC)
+        held: dict[str, Any] = {}
+
+        def reserve(entries: list[dict[str, Any]]) -> str | None:
+            # Asked under the chain's lock, so a halt written before the reservation refuses it.
+            if audit.halted(self.engagement):
+                held["halted"] = True
+                return REFUSED_HALTED.decode()
+            calls = consult.used(entries)
+            problem, _ = consult.budget_problem(limits, calls, worst, config, now)
+            if problem:
+                held["budget"] = problem
+                return problem
+            held["timeout"] = consult._timeout(limits, calls, config)
+            return None
+
+        data = {
+            "call_id": self.call_id, "provider": config["provider"], "model": config["model"], "endpoint": consult.endpoint(config),
+            "digest": config["digest"], "request_sha256": hashlib.sha256(body).hexdigest(), "request_bytes": len(body),
+            "messages": len(messages), "worst": worst,
+        }
+        try:
+            call = audit.append(self.engagement, CALL, data, check=reserve)
+        except audit.AuditError as exc:
+            if "halted" in held:
+                return modelshim.REFUSAL, REFUSED_HALTED
+            if "budget" in held:
+                return modelshim.REFUSAL, REFUSED_BUDGET
+            raise _Stop(CHAIN) from exc
+        started = time.monotonic()
+        timeout = min(float(held["timeout"]), self._left())
+        seen, _ = providers.ollama_digest(config["base_url"], config["model"], max(1.0, min(timeout, consult.DIGEST_TIMEOUT)))
+        left = timeout - (time.monotonic() - started)
+        if seen != config["digest"]:
+            reply = providers.Reply(status="not_called")
+        elif left <= 0:
+            reply = providers.Reply(status="error", error="timeout")
+        else:
+            reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left)
+        seconds = round(time.monotonic() - started, 3)
+        if reply.status == "not_called" or (reply.status == "error" and left <= 0):
+            counted, tokens_in, tokens_out = "none", 0, 0
+        elif reply.input_tokens is not None and reply.output_tokens is not None:
+            counted, tokens_in, tokens_out = "provider", reply.input_tokens, reply.output_tokens
+        else:
+            counted, tokens_in, tokens_out = "bound", worst["input_tokens"], worst["output_tokens"]
+        text = reply.text.encode("utf-8") if reply.status == "answered" and reply.text is not None else None
+        done = {
+            "call": call["seq"], "call_id": self.call_id,
+            "status": {"answered": "answered", "refused": "refused_by_provider", "not_called": "not_called"}.get(reply.status, "error"),
+            "model_returned": reply.model, "digest": seen if seen is not None and DIGEST.fullmatch(seen) else None, "input_tokens": tokens_in, "output_tokens": tokens_out, "counted": counted,
+            "seconds": seconds, "reply_sha256": None if text is None else hashlib.sha256(text).hexdigest(),
+            "reply_bytes": None if text is None else len(text),
+        }
+        try:
+            audit.append(self.engagement, REPLY, done)
+        except audit.AuditError:
+            # The reservation stays in the chain, so the call counts at its worst case.
+            pass
+        if reply.status == "not_called":
+            return modelshim.REFUSAL, REFUSED_PIN
+        if reply.text is None or text is None:
+            return modelshim.REFUSAL, REFUSED_MODEL
+        answer = json.dumps({"content": reply.text}).encode()
+        if len(answer) > modelshim.MAX_REPLY:
+            return modelshim.REFUSAL, REFUSED_REPLY
+        return modelshim.REPLY, answer

@@ -1,7 +1,8 @@
 """knight engagement close: shred a halted engagement's evidence for good, and keep its audit chain.
 
 Close is one way. It is refused unless the engagement is halted (its halt file an ordinary file, `_not_halted`), its verified chain holds no open call start and no
-open claim, no process holds the lease of one of its calls (reconcile.lease), no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
+open claim, no process holds the lease of one of its calls (reconcile.lease), no canary plant that started is left with no
+finished remove unless the operator's signed statement keeps it (`keeps_planted`, `--keep-planted`), no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
 is kept under a custody kind that can destroy it. The operator signs a statement naming the chain head, with a
 passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
 
@@ -44,7 +45,7 @@ import os
 import shutil
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -341,8 +342,33 @@ def _not_halted(engagement: str) -> str | None:
             "then close it once nothing runs")
 
 
-def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -> str | None:
-    """Why the engagement may not be closed now, or None. `entries` must come from a verified read."""
+def _plant_refusal(engagement: str, entries: list[dict[str, Any]], keep: Iterable[str]) -> str | None:
+    """Why a canary plant stops the close, or None: a kept call id that names no plant left planted, or a plant that
+    started and no remove finished (report.plants, section 9's reading of the chain) that the operator does not keep."""
+    # Imported here, as the queue rows row imports knightd, so only a close loads the reporter.
+    from knight import report
+
+    found = {p.call_id: p for p in report.plants(entries)}
+    for named in keep:
+        plant = found.get(named)
+        if plant is None:
+            return (f"the kept list names {named!r}, which is not a canary plant that started in engagement {engagement}; "
+                    "a plant is kept by its plant call's id")
+        if plant.removed is not None:
+            return (f"the kept list names canary plant {named}, which the remove at audit chain entry {plant.removed['seq']} "
+                    "removed; only a plant not removed can be kept")
+    for plant in found.values():
+        if plant.removed is None and plant.call_id not in keep:
+            return (f"canary plant {plant.call_id}, started at audit chain entry {plant.start['seq']} (endpoint {plant.endpoint}, "
+                    f"document {plant.document}, {plant.word}), is {report.NOT_REMOVED}; remove it before the halt, or after a "
+                    f"resume (knight resume {engagement}), with its canary-plant remove, then halt and close; or sign that it "
+                    f"stays with --keep-planted {plant.call_id}")
+    return None
+
+
+def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path, keep: Iterable[str] = ()) -> str | None:
+    """Why the engagement may not be closed now, or None. `entries` must come from a verified read; `keep` holds the
+    plant call ids the operator's statement keeps planted."""
     halt = _not_halted(engagement)
     if halt:
         return halt
@@ -360,6 +386,9 @@ def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -
     if claims:
         return (f"the claim at audit chain entry {claims[0]['seq']} is still open; run knight reconcile {engagement}, or "
                 "halt again to reach its daemon, then close")
+    planted = _plant_refusal(engagement, entries, tuple(keep))
+    if planted is not None:
+        return planted
     hold = audit.legal_hold(entries, public_key)
     if hold is not None:
         return (f"a legal hold stands on engagement {engagement}, set at audit chain entry {hold.get('seq')} "
@@ -410,8 +439,12 @@ def close(
     *,
     verified_scope: dict[str, Any],
     passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+    keep_planted: Iterable[str] = (),
 ) -> Outcome:
     """Close the engagement as the module says; return what was done. Refused with AuditError, before any change.
+
+    `keep_planted` names, by their plant call ids, the canary plants the operator signs as left on the target; the
+    statement lists them as `keeps_planted`, and a statement that keeps none holds no such key.
 
     On an engagement already closed it signs nothing, writes the marker again and runs every purge row again.
     """
@@ -433,13 +466,14 @@ def close(
     if done is not None:
         _mark(engagement)
         return _purge(engagement, Outcome(done, again=True))
-    why = _refusal(engagement, chain, public_key)
+    kept = sorted({str(k) for k in keep_planted})
+    why = _refusal(engagement, chain, public_key, kept)
     if why:
         raise audit.AuditError(why)
     seen = _head(chain)
     time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    statement = json.dumps({"engagement": engagement, "close": True, "operator": operator, "head": seen, "time": time},
-                           sort_keys=True).encode()
+    statement = json.dumps({"engagement": engagement, "close": True, "operator": operator, "head": seen, "time": time,
+                            **({"keeps_planted": kept} if kept else {})}, sort_keys=True).encode()
     signature = _private_key(private_key).sign(statement)
     try:
         _public_key(public_key).verify(signature, statement)
@@ -467,7 +501,7 @@ def close(
         shut = audit.closed_entry(locked)
         if shut is not None:
             return f"engagement {engagement} was closed at audit chain entry {shut.get('seq')} while this close was signed"
-        refused = _refusal(engagement, locked, public_key)
+        refused = _refusal(engagement, locked, public_key, kept)
         if refused:
             return refused
         # The signed statement names the head read before signing; an entry that landed since, even one that refuses

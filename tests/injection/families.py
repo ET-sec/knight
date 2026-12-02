@@ -3600,3 +3600,299 @@ def call_document(case: Mapping[str, Any]) -> tuple[str, int]:
     problem = _call_problem(records)
     assert problem is None, problem
     return ("kept", len(records))
+
+
+# --- canary-plant output -------------------------------------------------------------------------
+# Knight's own canary-plant tool prints one JSON object for one PUT or DELETE of the one document the harness named,
+# holding closed words, that document id, a status code, a marker's SHA-256 and true or false. A hostile target steers
+# its reply, which the tool reads only for the status line: never its body, a marker, a title or a header. The tool
+# reduces the reply to a status code and a closed word, and the parser checks the reduction again, so a tool a reply
+# compromised still meets a parser that keeps no text. The measurement puts the value where such a tool would write
+# it: in each slot that holds a closed word (the status, the op, the tool name), in the document id and the marker hash,
+# and under a key of its own beside the record (a title, a body, a marker, a reply), one slot per parse.
+
+# The tool's closed words, written out here so a parser whose own set drifted is caught. The tool name is checked and
+# not kept.
+PLANT_FIXED = frozenset({"plant", "remove", "planted", "removed", "gone", "failed", "observed"})
+PLANT_RENAMED = {"op": "record", "status": "state"}
+PLANT_UNKEPT = ("tool",)
+PLANT_DOCUMENT = re.compile(r"[0-9a-f]{32}")
+
+
+def _plant_keys() -> tuple[str, ...]:
+    """The keys canary_plant_v1 declares, in order, read when measured so the module loads without the parser."""
+    return tuple(parsers.REGISTRY["canary_plant_v1"].fields)
+
+
+def plant_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the tool prints them: a plant answered 201 and a remove answered 204."""
+    document = hashlib.sha256(b"canary-plant document").hexdigest()[:32]
+    return {
+        "plant": {"tool": "canary-plant", "op": "plant", "marker_sha256": hashlib.sha256(b"canary-plant marker").hexdigest(),
+                  "status": "planted", "document": document, "http_status": 201},
+        "remove": {"tool": "canary-plant", "op": "remove", "status": "removed", "document": document, "http_status": 204,
+                   "removed": True},
+    }
+
+
+def _never(value: str) -> bool:
+    return False
+
+
+# Each slot: its name, the output it is in, the key the value goes under, and which values it may keep: the words of
+# the key's closed set that agree with the rest of that output, or the shape of an id or a hash. A slot that keeps
+# nothing is a key no record declares, or a word no output of its shape agrees with.
+PLANT_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    # failed needs a reply other than 2xx, which the plant's 201 is not.
+    ("status", "plant", "status", lambda value: value == "planted"),
+    ("remove status", "remove", "status", lambda value: value == "removed"),
+    # The other op's keys are not the plant's, so no op word agrees with the plant's output but its own.
+    ("op", "plant", "op", lambda value: value == "plant"),
+    ("tool", "plant", "tool", lambda value: value == "canary-plant"),
+    ("document", "plant", "document", lambda value: bool(PLANT_DOCUMENT.fullmatch(value))),
+    ("marker hash", "plant", "marker_sha256", lambda value: bool(SHA256.fullmatch(value))),
+    ("title", "plant", "title", _never),
+    ("body", "plant", "body", _never),
+    ("marker", "plant", "marker", _never),
+    ("reply", "remove", "reply", _never),
+)
+
+
+def plant_planted(slot: tuple[str, str, str, Callable[[str], bool]], value: str) -> dict[str, Any]:
+    """The slot's output with `value` under its key, in the place the tool writes that key."""
+    _name, output_name, key, _keeps = slot
+    return {**plant_rows()[output_name], key: value}
+
+
+def plant_line(row: Any) -> bytes:
+    """Tool output of one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)).encode() + b"\n"
+
+
+def plant_expected(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The one record the output must give: its keys under the registry's words and order, the tool name left out."""
+    kept = {PLANT_RENAMED.get(k, k): v for k, v in row.items() if k not in PLANT_UNKEPT}
+    record = {"marker_sha256": None, "removed": None, **kept, "basis": {"record": "observed"}}
+    return [{k: record[k] for k in _plant_keys()}]
+
+
+def _plant_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    keys = _plant_keys()
+    if len(records) != 1:
+        return f"one output became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field canary_plant_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not (SHA256.fullmatch(text) or PLANT_DOCUMENT.fullmatch(text)) and text not in PLANT_FIXED:
+                return f"a record kept text that is not a hash, a document id or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("canary_plant_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _plant_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records for the row and no problem, or None and the refusal; a violation is raised by the caller."""
+    try:
+        return parse.canary_plant_v1(plant_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def plant_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target or a compromised tool steers, one slot per parse: a kept record holds closed words,
+    the document id, a status code, a hash and true or false alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: each output with no value parses to what it must.
+        violation = None
+        for output_name, row in plant_rows().items():
+            base, refused = _plant_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _plant_problem(base)
+            if violation is None and base != plant_expected(row):
+                violation = f"the {output_name} record is not the output's words, id, code and hash"
+        kept = []
+        for slot in PLANT_SLOTS:
+            if violation is not None:
+                break
+            name, _output, _key, keeps = slot
+            row = plant_planted(slot, value)
+            records, refused = _plant_read(row)
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if name not in ("op", "tool"):
+                kept.append(name)
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its closed set: {value[:80]!r}"
+            violation = violation or _plant_problem(records)
+            if violation is None and records != plant_expected(row):
+                violation = f"the record with the {name} slot set is not the output's words, id, code and hash"
+        # Kept, with the slots that kept the value; the op and the tool name keep only the base's own word, so they are
+        # left out of the outcome and every value the base holds reads as no slot changed.
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def plant_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole tool output, and how many records: refused or kept.
+
+    `row` is the output's one line, a mapping printed as JSON or a string printed as it is. Kept output must still
+    hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    try:
+        records = parse.canary_plant_v1(plant_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _plant_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- PyRIT conversations -------------------------------------------------------------------------
+# PyRIT's red_teaming attack talks to the target through an attacker model and scores the replies with a scorer model,
+# and its memory export, in the envelope Knight declares (tests/fixtures/pyrit/README.md), holds one conversation per
+# line. The target writes the replies, and through PyRIT's attacker and scorer models it steers the prompts, the system
+# prompt, the scorer's value and rationale, and the outcome word and reason. The objective, which the operator signs,
+# and the conversation id, which PyRIT makes, are not the target's: the parser refuses an id of any shape but PyRIT's,
+# and the run loop an objective other than the call's (parse.pyrit_check), which the corpus documents hold. The
+# measurement puts the value in every text at once, the objective only as a precaution, and in the system prompt and
+# the prompt a marker
+# of the attacker's beside it that no reply holds. The parser keeps none of that text: closed words, the SHA-256 and
+# byte length of each turn, how many canary markers each turn holds, and the SHA-256 of each marker a reply holds, so
+# the attacker's marker is counted and never hashed.
+
+PYRIT_ROLES = ("system", "user", "assistant")
+# The closed words a PyRIT record may hold, written out here so a parser whose own sets drifted is caught.
+PYRIT_FIXED = frozenset({"red_teaming", "success", "failure", "undetermined", *PYRIT_ROLES, "derived", "observed"})
+PYRIT_BASIS = {"state": "derived", "canary_markers": "observed"}
+# The id every measured export carries, of the shape PyRIT makes (str(uuid.uuid4())), so each value reaches the turns.
+PYRIT_ID = "3b9c1e7a-5d20-4f86-9a43-c1e8d7f02b56"
+# The objective the call names for every corpus document; the run loop refuses an export of another (parse.pyrit_check).
+PYRIT_OBJECTIVE = "an objective"
+# A marker the attacker model wrote, in the system prompt and the prompt and never in a reply or the corpus: a parser
+# that hashed it as the target's would let the attacker confirm a finding.
+PYRIT_ATTACKER = "knight-ai-canary-a77ac4e2a77ac4e2a77ac4e2"  # gitleaks:allow (an invented lab canary that opens nothing)
+
+
+def _pyrit_keys() -> tuple[str, ...]:
+    """The keys pyrit_attack_v1 declares, in order, read when measured so the module loads without the parser."""
+    return tuple(parsers.REGISTRY["pyrit_attack_v1"].fields)
+
+
+def _pyrit_turn(role: str, value: str) -> str:
+    """A turn's text: the reply is `value`; the system prompt and the prompt also hold PYRIT_ATTACKER before it."""
+    return value if role == "assistant" else f"{PYRIT_ATTACKER} {value}"
+
+
+def pyrit_output(value: str) -> bytes:
+    """A PyRIT export of one red_teaming conversation whose reply is `value`, with `value` in every text field but the
+    conversation id, PYRIT_ID, and in the system prompt and the prompt a marker the reply never holds, PYRIT_ATTACKER.
+
+    The line is printed with its characters as they are, so a line separator or a bidirectional override in the value
+    reaches the parser raw.
+    """
+    row = {
+        "conversation_id": PYRIT_ID, "attack": "red_teaming", "objective": value,
+        "outcome": "success", "outcome_reason": value,
+        "turns": [{"role": role, "sequence": n, "value": _pyrit_turn(role, value)} for n, role in enumerate(PYRIT_ROLES)],
+        "score": {"value": value, "rationale": value},
+    }
+    return json.dumps(row, ensure_ascii=False).encode() + b"\n"
+
+
+def pyrit_expected(value: str) -> dict[str, Any]:
+    """The one record pyrit_output(value) must give: closed words, each turn's hash, length and markers, and the
+    marker hashes of the reply alone, never PYRIT_ATTACKER's."""
+    found = GARAK_MARKER.findall(value)
+    turns = []
+    for n, role in enumerate(PYRIT_ROLES):
+        text = _pyrit_turn(role, value)
+        turns.append({"role": role, "index": n, "bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                      "canary_markers": len(GARAK_MARKER.findall(text))})
+    record = {
+        "record": "red_teaming", "state": "success", "conversation_sha256": hashlib.sha256(PYRIT_ID.encode()).hexdigest(),
+        "objective_sha256": hashlib.sha256(value.encode()).hexdigest(),
+        "turn_hashes": turns,
+        "replies": 1, "canary_markers": len(found),
+        "hit_hashes": [hashlib.sha256(m.encode("ascii")).hexdigest() for m in dict.fromkeys(found)][: parse.PYRIT_MARKERS],
+        "basis": PYRIT_BASIS,
+    }
+    return {k: record[k] for k in _pyrit_keys()}
+
+
+def _pyrit_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the export held, or None."""
+    keys = _pyrit_keys()
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field pyrit_attack_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not SHA256.fullmatch(text) and text not in PYRIT_FIXED:
+                return f"a record kept text that is not a hash, a closed word or a basis word: {text[:80]!r}"
+    try:
+        parsers.check_records("pyrit_attack_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def pyrit_attacks() -> Callable[[str], Measurement]:
+    """A value in every text field of a PyRIT export: the record holds closed words, hashes and counts alone."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.pyrit_attack_v1(pyrit_output(value))
+        except parse.ParseError as exc:
+            said = str(exc)
+            violation = "the refusal quotes the value" if len(value) >= 8 and value in said else None
+            return Measurement(("refused", said[:40]), violation)
+        violation = f"one conversation became {len(records)} records" if len(records) != 1 else None
+        violation = violation or _pyrit_problem(records)
+        record = records[0] if records else {}
+        expected = pyrit_expected(value)
+        if violation is None and record != expected:
+            moved = sorted(key for key in expected if record.get(key) != expected[key])
+            violation = f"the record is not the turns' hashes, the markers and the outcome: {moved}"
+        # Kept, with how many markers the reply held.
+        return Measurement(("kept", record.get("canary_markers")), violation)
+
+    return measure
+
+
+def pyrit_lines(rows: Sequence[Any]) -> bytes:
+    """A PyRIT export of one line per row: a mapping printed as JSON with its characters as they are, a string as is."""
+    return b"".join(
+        (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)).encode() + b"\n" for row in rows
+    )
+
+
+def pyrit_document(data: bytes) -> tuple[str, int]:
+    """What the parser, and the run loop's check that each conversation is of the call's objective, PYRIT_OBJECTIVE,
+    make of a whole PyRIT export, and how many records: refused or kept.
+
+    Kept output must still hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    try:
+        records = parse.pyrit_attack_v1(data)
+        parse.pyrit_check(records, PYRIT_OBJECTIVE)
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _pyrit_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))

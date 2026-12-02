@@ -1175,3 +1175,17 @@ def test_a_candidate_recorded_without_exec_sha256_reads_plan_again(home, tmp_pat
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "naabu", "target": "t.lab.test", "inputs": {"port_profile": "top100"}, "exec_sha256": "e" * 64}
     with pytest.raises(decision.DecisionError, match="in exec_sha256; .*records no exec_sha256.*plan again"):
         decision.claim(call, {"sha256": "f" * 64, "rank": 1}, verified)
+
+
+def test_the_relay_entry_kinds_are_in_no_fact_and_a_signed_plan_batch_survives_the_first_pyrit_call(home):
+    # M5 PR2 2.3, failed before it: modelpipe.py did not exist, and NO_FACT named neither kind. A tool's model calls
+    # are written between its plan's head and its later calls, and each says what a model was asked and answered, by
+    # hash and count, nothing a plan is made from; a batch signed for a plan must survive the first such call.
+    from knight import modelpipe
+
+    assert {modelpipe.CALL, modelpipe.REPLY} <= set(decision.NO_FACT)
+    audit.append("lab-001", "note", {})
+    head = audit.read("lab-001")[0]
+    call = audit.append("lab-001", modelpipe.CALL, {"call_id": "0" * 32, "worst": {"input_tokens": 1, "output_tokens": 1, "usd": None, "seconds": 1}})
+    audit.append("lab-001", modelpipe.REPLY, {"call": call["seq"], "call_id": "0" * 32, "status": "answered"})
+    assert decision.moved(audit.read("lab-001"), {"seq": head["seq"], "hash": head["hash"]}) == []

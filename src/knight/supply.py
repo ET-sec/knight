@@ -75,11 +75,12 @@ KEYED = frozenset({"openpgp"})
 # Kinds whose identity is empty: the lock's own hashes are what Knight checks.
 NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # The tools knight tools install and the daily scan (scripts/tool_freshness.py) take with no pinned signer identity,
-# named as config/supply/trust.yaml names them: ZAP, the Scrapling crawler, garak and mcp-scan (Snyk Agent Scan). Each
-# installs from its build folder once the consented lock agrees with the pins the folder builds from (`pin_problems`):
-# ZAP's base image digest, which the Docker build pulls by, and the wheel hashes of Scrapling, garak and Snyk Agent
-# Scan, which pip checks, with the PyTorch CPU wheels garak/requirements.txt names by address and hash. Any other tool
-# with no identity is refused, and a listed tool that has an identity is fetched and verified like any other (`exempt`).
+# named as config/supply/trust.yaml names them: ZAP, the Scrapling crawler, garak, mcp-scan (Snyk Agent Scan) and
+# pyrit (PyRIT). Each installs from its build folder once the consented lock agrees with the pins the folder builds
+# from (`pin_problems`): ZAP's base image digest, which the Docker build pulls by, and the wheel hashes of Scrapling,
+# garak, Snyk Agent Scan and PyRIT, which pip checks, with the PyTorch CPU wheels garak/requirements.txt names by
+# address and hash. Any other tool with no identity is refused, and a listed tool that has an identity is fetched and
+# verified like any other (`exempt`).
 # ZAP and Scrapling are here because nobody has yet confirmed what their upstreams sign.
 # garak joined on 2026-11-09 for another reason: PyPI publishes no attestation for its
 # release, checked that day on the provenance address of the 0.17.1 wheel and source file. Its control is the
@@ -90,14 +91,21 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # its release, checked that day on the provenance address of the 0.6.11 wheel and source file. Its control is the
 # hash-locked agent-scan/requirements.txt, which pip --require-hashes checks the same way, and its image runs the
 # tool's inspect mode only. mcp-scan leaves this set once PyPI attests a snyk-agent-scan release Knight pins.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan"})
+# pyrit joined on 2026-11-30 for garak's reason: PyPI's provenance address answered 404
+# for the pyrit 1.2.1 wheel and source file, the 1.2.0 wheel and the 1.1.0 wheel, checked on 2026-11-29. Its control
+# is the hash-locked pyrit/requirements.txt, which pip --require-hashes checks the same way. The exemption is looked at
+# again at each PyRIT version bump: that commit repeats the provenance check, and pyrit leaves this set in it once
+# the release has provenance.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
-# says: garak and mcp-scan have no signer to check, and ZAP and Scrapling wait for spike P3.
+# says: garak, mcp-scan and pyrit have no signer to check, and ZAP and Scrapling wait for
+# spike P3.
 _NO_ATTESTATION = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
 _UNTIL_P3 = "installs without one, since nobody has yet confirmed what its upstream signs"
-EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION}
+EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
+                "pyrit": _NO_ATTESTATION}
 ROW_KEYS = ("tool", "kind", "identity", "key_file", "file_sha256", "hosts", "second_source", "cooldown_days")
 # The judge's names, refused as a row however they are written.
 JUDGE = frozenset({"opa", "open-policy-agent", "openpolicyagent"})
@@ -868,9 +876,14 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
     --require-hashes and -r requirements.txt, so pip refuses any file, and any dependency, the file does not pin.
 
     A line may instead name one wheel by its address, as `_direct_wheel` holds it, on one of `hosts`, the tool's trust
-    row's hosts: garak takes PyTorch's CPU build that way, which PyPI does not serve."""
+    row's hosts: garak takes PyTorch's CPU build that way, which PyPI does not serve. A name==version line may carry
+    one marker before its hashes, platform_machine == "x86_64" or "aarch64", and no other, and only when the folder's
+    overrides.txt names that line, name, version and marker, on a line of its own: PyRIT's base2048 has no Linux arm64
+    wheel and installs on x86_64 alone (pyrit/overrides.txt)."""
     found = []
     machines: set[tuple[str, str]] = set()
+    overrides = path / "overrides.txt"
+    named = set(_logical_lines(overrides.read_text(encoding="utf-8"))) if overrides.is_file() else set()
     for line in _logical_lines((path / "requirements.txt").read_text(encoding="utf-8")):
         words = line.split(" ")
         if not words[0] or words[0].startswith("#"):
@@ -882,8 +895,15 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
                              '--hash=sha256 and a platform_machine == "x86_64" or "aarch64" marker for the wheel\'s '
                              "own architecture, once for each architecture")
             continue
-        hashes = [w for w in words[1:] if w.startswith("--hash=sha256:") and SHA256.fullmatch(w.removeprefix("--hash=sha256:"))]
-        if REQUIREMENT.fullmatch(words[0]) is None or not hashes or len(hashes) != len(words) - 1:
+        marked = " ".join(words[1:5]) in MACHINE_MARKERS
+        if marked and " ".join(words[:5]) not in named:
+            found.append(f"{path.name}/requirements.txt: {words[0]} carries a platform_machine marker that "
+                         f"{path.name}/overrides.txt does not name on a line of its own, and a requirement installs on "
+                         "one architecture only by such a line")
+            continue
+        rest = words[5:] if marked else words[1:]
+        hashes = [w for w in rest if w.startswith("--hash=sha256:") and SHA256.fullmatch(w.removeprefix("--hash=sha256:"))]
+        if REQUIREMENT.fullmatch(words[0]) is None or not hashes or len(hashes) != len(rest):
             found.append(f"{path.name}/requirements.txt: {words[0]} is not pinned by version and hash (name==version and "
                          "a --hash=sha256 for each file, nothing else on the line), so pip --require-hashes does not "
                          "hold the whole dependency tree")
@@ -910,6 +930,8 @@ def _hashed_tree(path: Path, hosts: tuple[str, ...] = ()) -> list[str]:
 
 
 REQUIREMENT = re.compile(r"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9,._-]*\])?==(?P<version>\S+)")
+# The one marker a name==version line may carry, for one architecture, as a requirements file writes it.
+MACHINE_MARKERS = ('; platform_machine == "x86_64"', '; platform_machine == "aarch64"')
 # A requirement line that names one wheel by its HTTPS address in place of name==version: the wheel file, the one hash
 # pip checks it against, and the marker that picks the line on one architecture. The only escape the address may hold
 # is %2B, the plus sign of a local version such as 2.15.0+cpu.

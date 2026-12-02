@@ -1,4 +1,2 @@
 # RFC 6455 example handshake value in docs/concepts/web-and-apis.md, not a credential
 067555fa288c21c73e3fb10173bbb3ec22617967:docs/concepts/web-and-apis.md:generic-api-key:157
-# mcp/mcp-call/call_token exec_sha256 build hash in tests/fixtures/binding/exec_sha256.json, a 64-hex value like the 18 rows beside it, not a credential; owner's yes 2026-11-26
-tests/fixtures/binding/exec_sha256.json:generic-api-key:4

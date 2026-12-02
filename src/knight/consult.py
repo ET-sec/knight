@@ -4,8 +4,10 @@ The advisor is optional and off by default (decisions 0010 and 0017). When
 `[advisor]` in `config/knight.toml` names a provider, `knight plan` calls
 `make_plan`, which hands `plan.make` the one advisor round as a function;
 `plan.make` calls it once, after the rule candidates passed the gate. Only
-the `knight plan` command imports this module and `providers`, inside the
-command, so `knight run` and the harness never load a model client:
+the `knight plan` command and a call whose profile declares a model pipe
+(modelpipe.py, which counts its calls against the same budgets) import this
+module and `providers`, inside the command or the call, so `knight run` and
+the harness load no model client for any other call:
 
 1. The configuration names a provider and an exact model ID. Ollama is
    reached only at a loopback address; Anthropic only at its own API, with
@@ -74,6 +76,10 @@ KEY_ENV = "ANTHROPIC_API_KEY"
 # Claude.ai sign-in tokens start this way; Knight never uses one (decision 0017, point 11).
 OAUTH_PREFIX = "sk-ant-oat"
 CALL, REPLY = "advisor_call", "advisor_reply"
+# Every chain entry kind that counts against the model budgets: the advisor's and a tool's model pipe's (modelpipe.CALL
+# and modelpipe.REPLY, written out here so this module loads no part of the pipe).
+CALLS = (CALL, "model_pipe_call")
+REPLIES = (REPLY, "model_pipe_reply")
 # A token never stands for less than one byte of prompt, so bytes plus a margin for message framing
 # bound the input tokens of a call before it is sent.
 FRAMING_TOKENS = 64
@@ -102,66 +108,69 @@ def _price(value: Any, name: str) -> str:
     return format(d.normalize(), "f")
 
 
-def _loopback(url: Any) -> str:
+def _loopback(url: Any, section: str = "advisor") -> str:
     """The Ollama base URL, refused unless it is http or https on a literal loopback address (decision 0017, point 3)."""
     if not isinstance(url, str) or not url.isascii():
-        raise ConsultError("[advisor] base_url must be text")
+        raise ConsultError(f"[{section}] base_url must be text")
     try:
         parts = urlsplit(url)
         port = parts.port
     except ValueError as exc:
-        raise ConsultError(f"[advisor] base_url {url!r} cannot be read: {exc}") from exc
+        raise ConsultError(f"[{section}] base_url {url!r} cannot be read: {exc}") from exc
     if parts.scheme not in ("http", "https") or parts.username or parts.password or parts.query or parts.fragment or parts.path not in ("", "/"):
-        raise ConsultError(f"[advisor] base_url {url!r} must be http://<loopback address>:<port> with nothing else")
+        raise ConsultError(f"[{section}] base_url {url!r} must be http://<loopback address>:<port> with nothing else")
     try:
         loop = ipaddress.ip_address(parts.hostname or "").is_loopback
     except ValueError:
         loop = False
     if not loop:
-        raise ConsultError(f"[advisor] base_url {url!r} must name a loopback address such as 127.0.0.1 or [::1]; a local runner is reached only on the loopback address, and a name is never looked up for it")
+        raise ConsultError(f"[{section}] base_url {url!r} must name a loopback address such as 127.0.0.1 or [::1]; a local runner is reached only on the loopback address, and a name is never looked up for it")
     host = f"[{parts.hostname}]" if ":" in (parts.hostname or "") else parts.hostname
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
-def validate_config(doc: Any) -> dict[str, Any]:
-    """The `[advisor]` table in canonical form, or ConsultError. A missing table means the advisor is off."""
-    table = doc.get("advisor") if isinstance(doc, dict) else None
+def validate_config(doc: Any, section: str = "advisor") -> dict[str, Any]:
+    """The `[advisor]` table, or another table of its form such as `[model_pipe]`, in canonical form, or ConsultError.
+
+    A missing table means that use of a model is off.
+    """
+    table = doc.get(section) if isinstance(doc, dict) else None
     if table is None:
         return {"provider": "off"}
     if not isinstance(table, dict):
-        raise ConsultError("[advisor] must be a table")
+        raise ConsultError(f"[{section}] must be a table")
     unknown = sorted(set(table) - KEYS)
     if unknown:
-        raise ConsultError(f"[advisor] holds unknown keys {unknown}; it takes {sorted(KEYS)}. An API key is never written here: Knight reads it from {KEY_ENV}")
+        raise ConsultError(f"[{section}] holds unknown keys {unknown}; it takes {sorted(KEYS)}. An API key is never written here: Knight reads it from {KEY_ENV}")
     provider = table.get("provider", "off")
     if provider not in PROVIDERS:
-        raise ConsultError(f"[advisor] provider must be one of {list(PROVIDERS)}, not {provider!r}")
+        raise ConsultError(f"[{section}] provider must be one of {list(PROVIDERS)}, not {provider!r}")
     if provider == "off":
         return {"provider": "off"}
     model = table.get("model")
     if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
-        raise ConsultError("[advisor] model must be the exact model ID, such as gemma4:e4b or claude-sonnet-5")
+        raise ConsultError(f"[{section}] model must be the exact model ID, such as gemma4:e4b or claude-sonnet-5")
     if model.endswith(("latest", ":")) or (provider == "ollama" and ":" not in model):
-        raise ConsultError(f"[advisor] model {model!r} is a moving name; pin an exact tag or model ID (decision 0017, point 4)")
+        raise ConsultError(f"[{section}] model {model!r} is a moving name; pin an exact tag or model ID (decision 0017, point 4)")
     if provider == "anthropic" and model not in providers.ANTHROPIC_MODELS:
-        raise ConsultError(f"[advisor] model {model!r} is not one Knight asks Anthropic for; it asks only {sorted(providers.ANTHROPIC_MODELS)}, each in the request shape that model accepts (src/knight/providers.py ANTHROPIC_MODELS)")
+        raise ConsultError(f"[{section}] model {model!r} is not one Knight asks Anthropic for; it asks only {sorted(providers.ANTHROPIC_MODELS)}, each in the request shape that model accepts (src/knight/providers.py ANTHROPIC_MODELS)")
     timeout = table.get("timeout_seconds", DEFAULT_TIMEOUT)
     if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT:
-        raise ConsultError(f"[advisor] timeout_seconds must be a whole number from 1 to {MAX_TIMEOUT}")
+        raise ConsultError(f"[{section}] timeout_seconds must be a whole number from 1 to {MAX_TIMEOUT}")
     max_tokens = table.get("max_tokens", DEFAULT_MAX_TOKENS)
     if type(max_tokens) is not int or not MIN_MAX_TOKENS <= max_tokens <= MAX_MAX_TOKENS:
-        raise ConsultError(f"[advisor] max_tokens must be a whole number from {MIN_MAX_TOKENS} to {MAX_MAX_TOKENS}")
+        raise ConsultError(f"[{section}] max_tokens must be a whole number from {MIN_MAX_TOKENS} to {MAX_MAX_TOKENS}")
     out: dict[str, Any] = {"provider": provider, "model": model, "timeout_seconds": timeout, "max_tokens": max_tokens}
     if provider == "ollama":
-        out["base_url"] = _loopback(table.get("base_url", DEFAULT_OLLAMA))
+        out["base_url"] = _loopback(table.get("base_url", DEFAULT_OLLAMA), section)
         if "digest" in table:
             m = DIGEST.fullmatch(table["digest"]) if isinstance(table["digest"], str) else None
             if m is None:
-                raise ConsultError("[advisor] digest must be the model's sha256 digest as Ollama lists it, 64 lower-case hex digits")
+                raise ConsultError(f"[{section}] digest must be the model's sha256 digest as Ollama lists it, 64 lower-case hex digits")
             out["digest"] = m.group(2)
     else:
         if "base_url" in table or "digest" in table:
-            raise ConsultError(f"[advisor] base_url and digest are for ollama; {provider} is reached only at its own API")
+            raise ConsultError(f"[{section}] base_url and digest are for ollama; {provider} is reached only at its own API")
     prices = table.get("prices")
     if prices is not None:
         priced = _prices_for(prices, model, provider in HOSTED)
@@ -282,11 +291,15 @@ def _when(entry: dict[str, Any]) -> datetime | None:
 
 
 def used(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every advisor call in the chain with what it used: its reply's counts, or its reserved worst case when no reply was recorded."""
-    replies = {e["data"].get("call"): e["data"] for e in entries if e.get("kind") == REPLY and isinstance(e.get("data"), dict)}
+    """Every model call in the chain with what it used: its reply's counts, or its reserved worst case when no reply was recorded.
+
+    The advisor's calls and a tool's model pipe calls (modelpipe.py) are counted together, so the scope's model
+    budgets bound both.
+    """
+    replies = {e["data"].get("call"): e["data"] for e in entries if e.get("kind") in REPLIES and isinstance(e.get("data"), dict)}
     calls = []
     for e in entries:
-        if e.get("kind") != CALL or not isinstance(e.get("data"), dict):
+        if e.get("kind") not in CALLS or not isinstance(e.get("data"), dict):
             continue
         worst = e["data"].get("worst") if isinstance(e["data"].get("worst"), dict) else {}
         r = replies.get(e["seq"]) or {}
@@ -325,21 +338,21 @@ def budget_problem(limits: dict[str, Any], calls: list[dict[str, Any]], worst: d
     """
     # Totals the counted usage has reached: no later plan can call.
     if "model_calls_max" in limits and len(calls) >= limits["model_calls_max"]:
-        return f"model_calls_max {limits['model_calls_max']} is used up: the audit chain records {len(calls)} advisor calls for this engagement", True
+        return f"model_calls_max {limits['model_calls_max']} is used up: the audit chain records {len(calls)} model calls for this engagement", True
     spent_tokens = sum(c["tokens"] for c in calls)
     if "tokens_max" in limits and spent_tokens >= limits["tokens_max"]:
-        return f"tokens_max {limits['tokens_max']} is used up: the audit chain counts {spent_tokens} tokens for this engagement's advisor calls", True
+        return f"tokens_max {limits['tokens_max']} is used up: the audit chain counts {spent_tokens} tokens for this engagement's model calls", True
     hosted = config["provider"] in HOSTED
     spent_usd = _spent_usd(calls)
     if "model_usd_max" in limits and hosted and spent_usd >= Decimal(str(limits["model_usd_max"])):
-        return f"model_usd_max {limits['model_usd_max']} is used up: the audit chain counts ${format(spent_usd, 'f')} spent on this engagement's advisor calls", True
+        return f"model_usd_max {limits['model_usd_max']} is used up: the audit chain counts ${format(spent_usd, 'f')} spent on this engagement's model calls", True
     cap = _duration(limits.get("wall_clock_max")) if "wall_clock_max" in limits else None
     if "wall_clock_max" in limits and cap is None:
-        return f"wall_clock_max {limits['wall_clock_max']!r} cannot be read, so the advisor's time cannot be counted", False
+        return f"wall_clock_max {limits['wall_clock_max']!r} cannot be read, so the model calls' time cannot be counted", False
     spent_seconds = sum((c["seconds"] for c in calls), Decimal(0))
     if cap is not None and spent_seconds + 1 > cap:
         # A call is given at least one second, so less than one second left is as good as none.
-        return f"wall_clock_max {limits['wall_clock_max']} is used up: the audit chain counts {format(spent_seconds, 'f')} seconds of advisor calls for this engagement, and a call needs at least one", True
+        return f"wall_clock_max {limits['wall_clock_max']} is used up: the audit chain counts {format(spent_seconds, 'f')} seconds of model calls for this engagement, and a call needs at least one", True
     # Refusals for this plan only.
     window = limits.get("model_requests_per_window")
     if isinstance(window, dict):
@@ -349,7 +362,7 @@ def budget_problem(limits: dict[str, Any], calls: list[dict[str, Any]], worst: d
         since = now - timedelta(seconds=span)
         recent = sum(1 for c in calls if c["time"] is None or c["time"] > since)
         if recent >= window.get("requests", 0):
-            return f"model_requests_per_window {window.get('requests')} per {window.get('window')} is used up for now: {recent} advisor calls in the last {window.get('window')}", False
+            return f"model_requests_per_window {window.get('requests')} per {window.get('window')} is used up for now: {recent} model calls in the last {window.get('window')}", False
     if "tokens_max" in limits:
         need = worst["input_tokens"] + worst["output_tokens"]
         if spent_tokens + need > limits["tokens_max"]:
@@ -363,7 +376,7 @@ def budget_problem(limits: dict[str, Any], calls: list[dict[str, Any]], worst: d
 
 
 def _timeout(limits: dict[str, Any], calls: list[dict[str, Any]], config: dict[str, Any]) -> int:
-    """The call's timeout, cut so the advisor's own time stays within wall_clock_max."""
+    """The call's timeout, cut so the model calls' time stays within wall_clock_max."""
     cap = _duration(limits.get("wall_clock_max"))
     if cap is None:
         return config["timeout_seconds"]

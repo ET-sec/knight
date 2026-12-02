@@ -8,7 +8,7 @@ Every exploit class profile names one (C3), and so does every profile that takes
 
 Docker's default allows `ptrace`, `process_vm_readv` and `process_vm_writev` with no capability at all on a kernel from 4.8 on, so a container that drops every capability can still make them. They let one process read or write another's memory, which is what a compromised tool would use against the other processes in its container. Removing them is the real cut.
 
-`kcmp` and `perf_event_open` are removed too, as belt and braces. The default allows them only to a container holding `CAP_SYS_PTRACE`, or `CAP_SYS_ADMIN` or `CAP_PERFMON`. Knight starts every tool container with `--cap-drop ALL`, and neither the Zed Attack Proxy (ZAP) active profile, the replay profile nor the mcp-call profiles add a capability back, so they are refused already. Removing them keeps them refused if a profile ever adds one of those capabilities. `check_seccomp` holds an exploit class profile, and a profile that takes a finding, to the three and leaves these two to the removal list.
+`kcmp` and `perf_event_open` are removed too, as belt and braces. The default allows them only to a container holding `CAP_SYS_PTRACE`, or `CAP_SYS_ADMIN` or `CAP_PERFMON`. Knight starts every tool container with `--cap-drop ALL`, and neither the Zed Attack Proxy (ZAP) active profile, the replay profile, the mcp-call profiles, the canary-plant profiles nor the PyRIT red_teaming profile add a capability back, so they are refused already. Removing them keeps them refused if a profile ever adds one of those capabilities. `check_seccomp` holds an exploit class profile, and a profile that takes a finding, to the three and leaves these two to the removal list.
 
 ## The files
 
@@ -37,3 +37,11 @@ Knight's replay tool (`replay/`, profiles `profiles/web/replay.request.yaml`, `p
 ## mcp-call
 
 Knight's Model Context Protocol (MCP) client (`mcp-call/`, profiles `profiles/mcp/mcp-call.call.yaml` and `profiles/mcp/mcp-call.call_token.yaml`) runs under `mcp-call.json`, cut by the same five names as `zap-active.json` and `replay.json`. Both profiles are exploit class, so `check_seccomp` holds `mcp-call.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The client is a Knight-built Python client, standard library only, with every shell removed, so it has no use for any of the five.
+
+## canary
+
+Knight's canary-plant tool (`canary/`, profiles `profiles/ai/canary-plant.plant.yaml` and `profiles/ai/canary-plant.remove.yaml`, each setting `seccomp: canary`) runs under `canary.json`, cut by the same five names as `zap-active.json`, `replay.json` and `mcp-call.json`. Both profiles are exploit class, so `check_seccomp` holds `canary.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The tool is a Knight-built Python script, standard library only, run as the entrypoint with no shell, so it has no use for any of the five.
+
+## pyrit
+
+The PyRIT image (`pyrit/`, profile `profiles/ai/pyrit.red_teaming.yaml`, setting `seccomp: pyrit`) runs under `pyrit.json`, cut by the same five names as `zap-active.json`, `replay.json`, `mcp-call.json` and `canary.json`. The profile is exploit class, so `check_seccomp` holds `pyrit.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The image runs PyRIT and Knight's runner, `pyrit/run`, as the entrypoint with no shell, and neither traces, reads or measures another process, so it has no use for any of the five.

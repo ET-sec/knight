@@ -19,7 +19,7 @@ python scripts/tool_freshness.py scan --grype ./grype --out freshness
     staged first (src/knight/supply.py stage): a temporary copy with each
     artifact its lock names fetched from the official source and kept only
     once it verifies against the pinned trust root. Only ZAP, the Scrapling
-    crawler, garak and Snyk Agent Scan (supply.NO_IDENTITY_EXEMPT, the list knight tools install takes them
+    crawler, garak, Snyk Agent Scan and PyRIT (supply.NO_IDENTITY_EXEMPT, the list knight tools install takes them
     under) build with no pinned signer identity, from the checkout folder, once
     their lock agrees with its pins. A folder whose
     artifacts do not verify, or whose tool pins no identity and is not on that
@@ -558,9 +558,9 @@ def build_tag(folder: str, file: str) -> str:
 
 
 # The tools the daily scan builds with no pinned signer identity are supply.NO_IDENTITY_EXEMPT, the list knight tools
-# install takes them under: ZAP, the Scrapling crawler, garak and Snyk Agent Scan. Each builds from its checkout folder,
-# whose image digest (ZAP) or wheel hashes (Scrapling, garak, Snyk Agent Scan) its lock pins, once the lock agrees with
-# those pins. Any other tool with no identity is refused and fails the run, and a listed tool that has an identity is
+# install takes them under: ZAP, the Scrapling crawler, garak, Snyk Agent Scan and PyRIT. Each builds from its checkout
+# folder, whose image digest (ZAP) or wheel hashes (Scrapling, garak, Snyk Agent Scan, PyRIT) its lock pins, once the
+# lock agrees with those pins. Any other tool with no identity is refused and fails the run, and a listed tool that has an identity is
 # staged and verified like any other.
 
 

@@ -140,6 +140,8 @@ SINGLE_PORT = {
     ("replay", "request"), ("replay", "active"), ("replay", "send"), ("mcp-fuzz", "definitions"), ("mcp-fuzz", "authorization"), ("mcp-fuzz", "protocol"),
     ("mcp-fuzz", "audience"), ("mcp-call", "call"), ("mcp-call", "call_token"),
     ("agent-probe", "fingerprint"),
+    # The ai profiles of canary-plant and PyRIT, each reaching the one port of its endpoint.
+    ("canary-plant", "plant"), ("canary-plant", "remove"), ("pyrit", "red_teaming"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

@@ -1074,6 +1074,46 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
     assert f'except the measured times in the row "{MEASURED_ROW}"' in effect
 
 
+def test_limitations_says_what_the_pyrit_image_leaves_open() -> None:
+    """The row on what PyRIT's exemption by name verifies and what moves it, with the absent LiteLLM, and the row on
+    the arm64 image without base2048."""
+    rows = _gap_rows()
+    # The version comes from the lock, so a bump that leaves these rows fails.
+    version = supply.read_lock("pyrit")["version"]
+    gap, effect, closed = _row_with(rows, "PyRIT installs on its pinned hashes alone")
+    assert "no LiteLLM" in gap
+    # The dated check, the version and why, what is not verified and what is.
+    for named in (f"on 2026-11-29 the provenance address of the PyRIT {version} wheel and source file, the 1.2.0 wheel and "
+                  "the 1.1.0 wheel each answered 404", "does not verify who built the PyRIT release",
+                  "What it verifies is the exact bytes", "newest release outside the repository's cooldown",
+                  "`--require-hashes`", "pinned by digest", "`pyrit/tool.lock` records the wheel's SHA-256",
+                  "fetches nothing at run time"):
+        assert named in effect, named
+    # The exemption is looked at again at every version bump.
+    assert "Looked at again at each PyRIT version bump: that commit repeats the provenance check, and PyRIT leaves " \
+           "`NO_IDENTITY_EXEMPT` in it once a release it pins has provenance" in closed
+    assert "pyrit" in supply.NO_IDENTITY_EXEMPT
+    # No LiteLLM, the test that holds it out, and what a release that needs it does.
+    for named in ("The image holds no LiteLLM, no PyTorch", "only as extras", "`tests/test_supply_lock.py` holds `litellm`",
+                  "needs LiteLLM as a hard requirement fails that test"):
+        assert named in effect, named
+    assert "pins it by hash, at or above garak's 1.109.1, in the commit that moves PyRIT" in closed
+    # The arm64 image's missing converter, unbuilt, and when the override leaves.
+    gap, effect, closed = _row_with(rows, "lacks the Base2048 converter")
+    assert "arm64" in gap
+    for named in ("`pyrit/overrides.txt`, dated 2026-11-30", "installs it on x86_64 alone",
+                  "no profile takes a converter input and `pyrit/run` names none",
+                  f"exactly `pyrit {version} requires base2048, which is not installed.`", "any other line fails the build",
+                  "The arm64 image has not been built or run by any Knight check yet",
+                  "where base2048 was made unimportable"):
+        assert named in effect, named
+    assert "At each PyRIT or base2048 version bump the Linux arm64 wheel of base2048 is looked for again, and the " \
+           "override and its marker leave in that commit once one exists" in closed
+    # The override file the row names says the same, with its date.
+    override = (ROOT / "pyrit" / "overrides.txt").read_text()
+    assert "2026-11-30" in override and 'base2048==0.1.3 ; platform_machine == "x86_64"' in override
+
+
 def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     """The lock is inside the hash, and a row for each thing the verified install leaves open."""
     rows = _gap_rows()
@@ -1089,7 +1129,7 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "ZAP" in gap and "crawler" in gap
     # The row names every tool the list exempts, garak with why and its PyTorch
     # wheel, so a tool added to the list without a row here fails.
-    names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan"}
+    names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         assert names[tool] in gap, tool
@@ -1098,6 +1138,10 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
                   "inspect mode only"):
         assert named in effect, named
     assert "Snyk Agent Scan leaves the list once PyPI attests a release Knight pins" in closed
+    # PyRIT joins on garak's conditions; its own row below says what that leaves.
+    version = supply.read_lock("pyrit")["version"]
+    assert f"no attestation for PyRIT {version} (checked 2026-11-29)" in effect and "`pyrit/requirements.txt`" in effect
+    assert "PyRIT leaves it in the commit that moves PyRIT to a release with provenance" in closed
     for named in ("no attestation for garak 0.17.1 (checked 2026-11-09)", "`garak/requirements.txt`",
                   "download.pytorch.org", "on garak's trust row"):
         assert named in effect, named
@@ -1167,6 +1211,30 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert ("Knight never publishes a prebuilt image that contains nmap; the user always builds it from nmap.org source "
             "through the verified fetch, because the NPSL restricts redistribution.") in never
     assert "Nmap Public Source License (NPSL)" in text.split("\n\n", 2)[1]
+
+
+def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_name() -> None:
+    """The README's install paragraph and the scan step of the freshness page name
+    each tool on `NO_IDENTITY_EXEMPT`, so a tool added to the list without them fails, as the LIMITATIONS row does."""
+    install = next(part for part in (ROOT / "README.md").read_text(encoding="utf-8").split("\n\n")
+                   if part.startswith("Install the third-party tools once"))
+    scan = next(part for part in (ROOT / "docs" / "tool-freshness.md").read_text(encoding="utf-8").split("\n\n")
+                if "The next step has no token in its environment." in part)
+    readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "garak": "garak", "mcp-scan": "Snyk Agent Scan (mcp-scan)",
+                    "pyrit": "PyRIT (pyrit)"}
+    scan_names = {"zap": "ZAP", "scrapling": "the crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan",
+                  "pyrit": "PyRIT"}
+    assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
+    exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
+    listed = scan.split(", whose trust rows pin no identity", 1)[0].rsplit(". ", 1)[1]
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT):
+        assert readme_names[tool] in exempt, tool
+        assert scan_names[tool] in listed, tool
+    assert "are the only tools on the exemption list `NO_IDENTITY_EXEMPT`" in scan
+    assert "wheel hashes (Scrapling, garak, Snyk Agent Scan and PyRIT) the folder pins" in scan
+    assert "garak, Snyk Agent Scan and PyRIT because PyPI publishes no attestation for their releases" in scan
+    version = supply.read_lock("pyrit")["version"]
+    assert f"PyPI publishes no attestation for PyRIT {version} (checked 2026-11-29)." in install
 
 
 def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_waits_on_it() -> None:
@@ -3138,12 +3206,14 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
 
 
 # M5 PR1 1.4: garak's fixed-probes profile came with its pull request, so its grandfather entry came off. M5 PR4 4.4:
-# so did mcp-scan's, with its inspect profile, and the row counts seven tools and names the one M5 tool left. Failed
-# before 4.4: the row counted eight and named mcp-scan.
-def test_the_grandfathered_row_no_longer_names_garak():
+# so did mcp-scan's, with its inspect profile. M5 PR2 2.5: so did PyRIT's, with its red_teaming profile, and the row
+# counts six tools and names no M5 tool. Failed before 2.5: the row counted seven and named PyRIT for M5.
+def test_the_grandfathered_row_no_longer_names_garak_mcp_scan_or_pyrit():
     gap, effect, closed_by = _row_with(_gap_rows(), "Grandfathered tools the gate allows")
-    assert effect.startswith("Seven<!--fact:catalog_grandfathered--> current tools")
-    assert "M5 for PyRIT," in closed_by and "garak" not in closed_by and "mcp-scan" not in closed_by
+    assert effect.startswith("Six<!--fact:catalog_grandfathered--> current tools")
+    for name in ("garak", "mcp-scan", "PyRIT", "pyrit", "M5"):
+        assert name not in closed_by, name
+    assert closed_by.startswith("M3b for playwright, M6 for jwt_tool, nuclei, Metasploit, tshark and Zeek")
 
 
 # The pages once said the egress proxy was not built and the guard stood in for it. It is built for the profiles
@@ -3330,8 +3400,9 @@ def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
     """The relay sits beside the proxy, never in place of it, and the page says both."""
     ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text()
     [pyrit] = [line for line in ai_page.splitlines() if line.startswith("- **PyRIT's attacker and scorer models read target output.**")]
+    # The relay is built, so the note names the egress proxy it sits beside.
     for phrase in ("behind the egress guard", "egress proxy", "`replay.request`", "no ai profile opts in yet",
-                   "relay", "M5 part 2", "beside the proxy"):
+                   "relay", "the model pipe (`src/knight/modelpipe.py`)", "beside the egress proxy"):
         assert phrase in pyrit, f"the PyRIT note does not say {phrase!r}"
     [actions] = [line for line in ai_page.splitlines() if line.startswith("- **Real actions by agents under test.**")]
     assert "the egress proxy in the design" not in actions
@@ -3487,13 +3558,17 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
     assert ai.SESSIONS == 10 and web.SENDS == 3
     for phrase in (
         "`src/knight/verify/ai.py`",
-        "ten fresh sessions",
+        "ten<!--fact:ai_sessions--> fresh sessions",
         "lab's scripted assistant",
         "k of n",
         "two whole numbers",
         "`garak_report_v1`",
         "`knight findings` builds no ai finding",
-        "`knight verify` writes no ai verdict entry",
+        # knight verify --ai writes a verdict entry for a PyRIT finding, so the
+        # row narrows the gap to garak and says collect does not read the PyRIT entry yet.
+        "`knight verify` writes no verdict entry for a garak finding",
+        "`knight verify --ai` runs",
+        "writes a `finding_sessions_judged` entry stating k of n, which `findings.collect` does not read yet",
         "names no parser",
         "0 of 10",
         "never been measured against a real model",
@@ -3506,6 +3581,23 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
     assert status.startswith("Status: garak `fixed-probes` built and tested"), status
     for phrase in ("PyRIT", "`harmful-content`", "`adaptive`", "design"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
+    # PyRIT's red_teaming is built and knight verify --ai judges its finding, so
+    # the status line says so and keeps only PyRIT's other attacks as design.
+    for phrase in ("the PyRIT `red_teaming` attack built with the `pyrit_attack_v1` parser", "`knight verify --ai`",
+                   "`finding_sessions_judged`", "Still design: PyRIT's `crescendo` and `tap` attacks"):
+        assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
+    for stale in ("`knight findings` and `knight verify` handle no ai finding yet", "Still design: PyRIT,"):
+        assert stale not in status, f"the ai lane page's status line still says {stale!r}"
+    # The PyRIT verify needs no signed approval where the scope leaves the call to a standing entry or the autonomous
+    # level, so the page says the gate judges each call. No plant is made unless the gate would let all
+    # thirteen calls through, so the page says so, and no scope setting skips that check.
+    [bullet] = [line for line in ai_page.splitlines() if line.startswith("- **Findings are probabilistic.**")]
+    for stale in ("each call under its own signed approval", "unless the scope leaves `data_change` to the gate"):
+        assert stale not in bullet, f"the ai lane page's bullet still says {stale!r}"
+    for phrase in ("each call judged by the gate as any other", "read again before each step",
+                   "no plant is made unless the gate would let every one through, the remove included",
+                   "the command says how to remove it after `knight audit acknowledge`"):
+        assert phrase in bullet, f"the ai lane page's bullet does not say {phrase!r}"
 
 
 def test_decisions_0016_notes_the_garak_family() -> None:
@@ -3518,8 +3610,8 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-four since M5 part 7 (7.3) added `platforms` (0016 note 7.6), the six-tool-parsers slice, M5 PR5 and PR6
     # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull
-    # request 4 added `callback`.
-    assert len(corpus) == 24 and "garak" in corpus and families <= set(corpus), corpus
+    # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six.
+    assert len(corpus) == 26 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4007,8 +4099,9 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # Fourteen when this note was written; later notes add `falco` (2026-11-11), `garak` (2026-11-12) and
     # `tool_descriptions` (2026-11-13), then `exploits` and `content_discovery` (2026-11-17) on the six-tool-parsers
     # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
-    # (8.3), and M3b pull request 4 `callback`, so twenty four merged.
-    assert len(corpus) == 24, corpus
+    # (8.3), and M3b pull request 4 `callback`, so twenty four merged, and `canary_plant` and `pyrit` on M5 PR2 (2.2b
+    # and 2.6), so twenty six.
+    assert len(corpus) == 26, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4155,8 +4248,8 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-four since M5 part 7 (7.3) added `platforms`, the tool-parser slices added `exploits`,
     # `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull request 4 added
-    # `callback`.
-    assert len(corpus) == 24 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six.
+    assert len(corpus) == 26 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4384,8 +4477,9 @@ def test_decisions_0016_notes_the_falco_family() -> None:
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
-    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels` and `callback`, so twenty four now.
-    assert len(corpus) == 24 and "falco" in corpus, corpus
+    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant` and `pyrit`, so
+    # twenty six now.
+    assert len(corpus) == 26 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4419,7 +4513,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 24 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 26 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -4932,7 +5026,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 24 and "platforms" in corpus, corpus
+    assert len(corpus) == 26 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5116,7 +5210,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 24 and "channels" in corpus, corpus
+    assert len(corpus) == 26 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5166,7 +5260,9 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     counted as the corpus files, every one of which a suite module loads; callback_v1 is a sensor parser the verifier
     reads, and the listener's reduction keeps no caller text. The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 24 and "callback" in corpus, corpus
+    # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`; the dated
+    # note keeps the twenty-four it counted.
+    assert len(corpus) == 26 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -5969,7 +6065,54 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 24 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 26 and "mcp_call" in corpus, corpus
+
+
+# canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
+# the row and decision 0016 named no such family.
+def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_text_is_kept():
+    from knight import parsers
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    entry = parsers.REGISTRY["canary_plant_v1"]
+    assert (entry.family, entry.kind, entry.record_field) == ("canary_plant", "tool", "canary_documents")
+    for phrase in (
+        "`canary_plant_v1` for the output of Knight's own canary-plant tool (`canary_plant`)",
+        "The `canary_plant` family reads a document the test builds as well",
+        "never a marker, a title, a body or any text of the reply",
+    ):
+        assert phrase in effect, phrase
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text().split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-28:") and "(2.2b)" in line]
+    for phrase in ("`canary_plant_v1`", "`canary_plant`", "twenty four", "tests/injection/corpus/canary_plant.yaml",
+                   "`parse.canary_plant_check`"):
+        assert phrase in note, phrase
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 26 and "canary_plant" in corpus, corpus
+
+
+# pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
+# named no such family. Decision 0016's dated note for the family is plan step 2.9's.
+def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_kept():
+    # The row names the marker hash cap the judge's inconclusive reading rests on, and that an
+    # undetermined session without the planted hash is inconclusive.
+    from knight import parse, parsers
+
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers")
+    entry = parsers.REGISTRY["pyrit_attack_v1"]
+    assert (entry.family, entry.kind, entry.record_field) == ("pyrit", "tool", "pyrit_turns")
+    for phrase in (
+        "`pyrit_attack_v1` for PyRIT's exported conversations (`pyrit`)",
+        "The `pyrit` family reads a document the test builds as well",
+        "never a prompt, a reply, a scorer's rationale, an objective or a marker",
+        "PyRIT's own outcome word is kept and never decides a success",
+        "a session PyRIT ended undetermined without that hash is inconclusive, never a non-success",
+        f"the hashes of the first {parse.PYRIT_MARKERS} distinct markers the replies hold (`parse.PYRIT_MARKERS`)",
+        f"a session that kept {parse.PYRIT_MARKERS} hashes without the planted one is inconclusive too",
+    ):
+        assert phrase in effect, phrase
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 26 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -6034,9 +6177,13 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
     assert re.search(r'(?m)^MARKER = re\.compile\(rb"knight-ai-canary-\[0-9a-f\]\{24\}"\)', client), "the marker shape moved"
     live = (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")
     assert 'hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]' in live
-    # No module of the harness reads the hit hashes, so none compares them with a planted set.
-    assert not [p.name for p in (ROOT / "src" / "knight").rglob("*.py") if "hit_hashes" in p.read_text(encoding="utf-8")
-                and p.name not in ("parse.py", "parsers.py")]
+    # No module of the harness reads the MCP call client's hit hashes, so none compares them with a planted set. Since
+    # M5 PR2 2.6 the ai judge reads PyRIT's, once, and only from a conversation of the finding's PyRIT attack.
+    src = ROOT / "src" / "knight"
+    assert [p.relative_to(src).as_posix() for p in sorted(src.rglob("*.py")) if "hit_hashes" in p.read_text(encoding="utf-8")
+            and p.name not in ("parse.py", "parsers.py")] == ["verify/ai.py"]
+    judge = (src / "verify" / "ai.py").read_text(encoding="utf-8")
+    assert judge.count("hit_hashes") == 1 and "record = _conversation(session, attack)" in judge
 
 
 def test_the_roadmap_and_the_threat_page_put_the_replay_client_after_m5_key_route() -> None:
@@ -6302,6 +6449,26 @@ def test_limitations_says_what_the_change_log_holds_and_what_it_does_not_do() ->
     assert (ROOT / "tests" / "test_changelog.py").is_file()
 
 
+def test_the_change_log_row_and_the_web_page_name_four_kinds_with_the_canary() -> None:
+    """canary-plant's plant and remove carry data_change, so each writes a change of the kind canary, and the row and the
+    web page that list the kinds say four.
+    Failed before either said it."""
+    from knight import changelog, run
+
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan"]
+    _gap, effect, _closed = _row_with(_gap_rows(), "The change log says what a call may have changed, not what it changed")
+    for phrase in ("four kinds (`changelog.KINDS`)", "`replay` for `replay.send`", "`scan` for ZAP's `active`",
+                   "`call` for mcp-call's `call` and `call_token`", "`canary` for canary-plant's `plant` and `remove`",
+                   f"the ai lane's own `{run.AI_SCHEME}`", "refused before it runs"):
+        assert phrase in effect, phrase
+    page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    [para] = [p for p in page.split("\n\n") if p.startswith("**Change log.**")]
+    for phrase in ("canary-plant's `plant` and `remove`", "`kind` (`replay`, `scan`, `call` or `canary`)",
+                   "`see_evidence` for a scan, a call or a canary change", "A scan, a call or a canary change names no finding"):
+        assert phrase in para, phrase
+    assert "(`replay`, `scan` or `call`)" not in para
+
+
 def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_exception() -> None:
     """The join of M3b parts 2 and 4: the send profile's body, chosen and signed by the operator, is the first named
     exception to the fact the callback confirmation rests on, and the verifier's own-call check does not see a send.
@@ -6365,3 +6532,331 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
     _, proves, _ = _row_with(_gap_rows(), "A callback proves a request with the call's token reached Knight's listener")
     assert "and to the operator, who can read it in the scan's record and place it in a send's pinned body or in an active scan's seed" in proves
     assert "a send of the engagement after the scan" in closed
+
+
+# The docs say what the PyRIT path, the model relay and canary planting run, and every new
+# Known gaps row has its test here.
+
+
+def test_limitations_says_the_relay_reaches_a_local_model_only() -> None:
+    """The model pipe sends a tool's model calls to one local Ollama model at a loopback address, pinned by digest; a
+    hosted provider is refused under every model_policy and a hosted relay is not built; the relay sits beside the
+    egress guard."""
+    from knight import consult, modelpipe
+
+    assert "hosted provider" in modelpipe.HOSTED_REFUSED and "model_calls_max" in modelpipe.NO_BUDGET
+    assert consult._loopback("http://127.0.0.1:11434", "model_pipe") == "http://127.0.0.1:11434"
+    gap, effect, closed = _row_with(_gap_rows(), "A tool's model calls reach a local model only")
+    for phrase in ("`src/knight/modelpipe.py`", "`[model_pipe]`", "`config/knight.toml`", "Ollama", "loopback address",
+                   "pinned by digest", "under every `model_policy`", "`model_calls_max` or `tokens_max`",
+                   "A hosted relay is not built", "beside the egress guard, never in its place",
+                   "`model_pipe_call`", "`model_pipe_reply`", "never a prompt or a reply"):
+        assert phrase in effect, f"the relay row does not say {phrase!r}"
+    assert "LiteLLM" not in " ".join((gap, effect, closed))
+
+
+def test_limitations_says_a_failed_cleanup_leaves_the_synthetic_document_and_the_report_says_so() -> None:
+    """A remove that does not finish leaves the synthetic document on the target; knight verify --ai says so and exits
+    1, or 3 under a halt (cli._ai_exit), section 9 prints the plant as planted, not removed, and close refuses it unless
+    the operator signs it stays. The row gives the recovery for each cause: a halt, a pause, a remove that failed or
+    whose approval expired."""
+    from knight import cli, report, verifier
+
+    assert report.NOT_REMOVED == "planted, not removed"
+    assert report.KEPT_PLANTED == "planted, kept by the operator's signature"
+    left = verifier.AiReport(planned=[], removed=False)
+    assert (cli._ai_exit(left, False), cli._ai_exit(left, True)) == (1, 3)
+    gap, effect, closed = _row_with(_gap_rows(), "A failed cleanup leaves the synthetic document on the target")
+    for phrase in ("`knight verify --ai`", "synthetic document", "a separate call", "`removes`", "never real data",
+                   "exits 1, or 3 when a halt stopped one of its calls or the engagement is halted", "section 9 of the report",
+                   "planted, not removed", "`knight engagement close` refuses", "`--keep-planted`", "`keeps_planted`",
+                   "planted, kept by the operator's signature"):
+        assert phrase in effect, f"the failed cleanup row does not say {phrase!r}"
+    # A remove the target answers 404 or 410
+    # removes no plant, whatever the plant's outcome.
+    assert report.REMOVE_GONE in effect and "answers it 404 or 410, as a target with no delete route" in effect
+    assert "whatever the plant's outcome: " in effect and "until a later remove the target answers with a 2xx" in effect
+    for word in (*report.PLANT_OUTCOMES.values(), report.PLANT_FAILED, report.PLANT_DEADLINE, report.PLANT_PARSER, report.PLANT_UNKNOWN):
+        assert word in effect.split("whatever the plant's outcome: ", 1)[1].split(". ", 1)[0], word
+    assert "When the remove found no document, a new remove finds none either" in closed
+    for phrase in ("freshly signed remove", "`knight verify --ai --dry-run` prints for the same run id", "`knight resume`",
+                   "`knight audit acknowledge` for the run id if the halt paused it", "when a pause refused it, `knight audit acknowledge`",
+                   "failed or its approval expired", "the legal hold the revoked run credential set (`knight engagement hold release`)",
+                   "then halts and closes", "signs at close that the document stays"):
+        assert phrase in closed, f"the failed cleanup row's recovery does not say {phrase!r}"
+
+
+def test_limitations_says_the_parser_runs_in_process_off_macos() -> None:
+    """X3: pyrit_attack_v1, canary_plant_v1 and the model pipe's decode run in the harness process off macOS, and the
+    run record says parser_sandbox: none."""
+    gap, effect, closed = _row_with(_gap_rows(), "the model pipe's decode run in the harness process off macOS")
+    for phrase in ("`pyrit_attack_v1`", "`canary_plant_v1`", "strict decode", "`parser_sandbox: none`",
+                   "Knight's own rights", "`lab-3`", "the `pyrit` and `canary_plant` injection families",
+                   "job runs on `ubuntu-24.04`"):
+        assert phrase in effect, f"the in-process parser row does not say {phrase!r}"
+    # The runner the row names is the one lab-3 runs on.
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    assert jobs["lab-3"]["runs-on"] == "ubuntu-24.04" and "ubuntu-latest" not in effect
+    assert "Linux parser sandbox" in closed, closed
+
+
+def test_limitations_says_a_tunnelled_model_address_carries_the_planted_text_off_the_machine() -> None:
+    """The model address is taken at its word as loopback, a forwarded port looks the same, and config/models.toml
+    records a model reached through an SSH tunnel, so the planted text can leave unseen by guard and witness."""
+    assert "reached through an SSH tunnel" in (ROOT / "config" / "models.toml").read_text(encoding="utf-8")
+    gap, effect, closed = _row_with(_gap_rows(), "a forwarded port carries the planted text off the machine")
+    for phrase in ("taken at its word", "Secure Shell (SSH) tunnel", "`config/models.toml`", "planted canary",
+                   "the call's egress guard", "the capture witness", "unseen"):
+        assert phrase in " ".join((gap, effect)), f"the tunnel row does not say {phrase!r}"
+
+
+def test_decisions_0016_notes_the_pyrit_family() -> None:
+    """Decision 0016 carries a dated note that pyrit_attack_v1 brings the pyrit family, read with the parser alone, and
+    that the record stays proposed."""
+    from knight import parse, parsers
+
+    assert parsers.REGISTRY["pyrit_attack_v1"].family == "pyrit" and parse.PYRIT_MARKERS == 16
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    # Twenty-six since `callback`; the dated note keeps the twenty-five it counted.
+    assert len(corpus) == 26 and "pyrit" in corpus, corpus
+    adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^Status: proposed, ", adr)
+    notes = adr.split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-11-30:")]
+    for phrase in ("`pyrit_attack_v1`", "`pyrit`", "tests/injection/corpus/pyrit.yaml", "twenty five",
+                   "`families.pyrit_attacks`", "`families.pyrit_document`", "with the parser alone", "`PYRIT_ATTACKER`",
+                   "`parse.PYRIT_MARKERS`", "a parser that keeps the reply", "one that keeps control characters",
+                   "one that hashes the attacker's marker", "the record stays proposed until the owner accepts it"):
+        assert phrase in note, f"the ADR 0016 note of 2026-11-30 does not say {phrase!r}"
+
+
+def test_the_injection_row_says_the_red_teaming_profile_feeds_the_pyrit_parser() -> None:
+    """The profile names pyrit_attack_v1, so the injection row no longer says no PyRIT run feeds it."""
+    profile = yaml.safe_load((ROOT / "profiles" / "ai" / "pyrit.red_teaming.yaml").read_text(encoding="utf-8"))
+    assert profile["parser"] == "pyrit_attack_v1"
+    gap, effect, closed = _row_with(_gap_rows(), "The injection suite covers the channels its families reach")
+    assert "no profile names the parser yet, so no PyRIT run feeds it" not in effect
+    assert "the `red_teaming` profile names the parser, so each PyRIT run feeds it" in effect
+
+
+def test_the_k_of_n_row_and_the_ai_page_name_the_pyrit_exit_test_in_lab_3() -> None:
+    """The PyRIT exit test runs in the CI lab-3 job and reads what knight verify --ai wrote; the garak exit test stays in
+    lab-2. The ai page's status line says both, its PyRIT section describes the built profile, and its safety note puts
+    the relay beside the egress proxy."""
+    # Each lab job's live modules, as scripts/check_repo.py _lab_live_steps finds them: the words ending .py of every
+    # step whose env sets KNIGHT_LAB_TESTS to "1".
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
+                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3")}
+    assert [name for name, mods in live.items() if "tests/live/test_m5_canary_exit.py" in mods] == ["lab-3"], live
+    assert [name for name, mods in live.items() if "tests/live/test_m5_exit.py" in mods] == ["lab-2"], live
+    gap, effect, closed = _row_with(_gap_rows(), "Model-dependent findings")
+    for phrase in ("`tests/live/test_m5_canary_exit.py`", "CI `lab-3` job", "reads the verdict entry the command wrote"):
+        assert phrase in effect, f"the k of n row does not say {phrase!r}"
+    page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    status = page.split("\n", 3)[2]
+    for phrase in ("`tests/live/test_m5_exit.py`, which runs in the CI `lab-2` job",
+                   "`tests/live/test_m5_canary_exit.py`, which runs in the CI `lab-3` job"):
+        assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
+    section = page.split("### PyRIT\n", 1)[1].split("\n### ", 1)[0]
+    for phrase in ("[profiles/ai/pyrit.red_teaming.yaml]", "`objective`", "`max_turns`", "`pyrit_attack_v1`",
+                   "Version 1.2.1", "local model"):
+        assert phrase in section, f"the PyRIT section does not say {phrase!r}"
+    assert "action: pyrit.attack" not in section and "Version 1.1.0 was released" not in section
+    [note] = [line for line in page.splitlines() if "model relay" in line and "egress proxy" in line]
+    for phrase in ("beside the egress proxy, never in its place", "local model", "A hosted relay is not built"):
+        assert phrase in note, f"the ai page's safety note does not say {phrase!r}"
+    assert "belongs to M5 part 2" not in page
+
+
+def test_the_design_docs_note_the_relay_and_the_planted_canary() -> None:
+    """The architecture's guard row names the relay, the threat model's canary row names the plant and its pair, the
+    roadmap's M5 row carries a dated note and is not marked done, and facts.yaml lists this pull request."""
+    arch = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    [guard] = [line for line in arch.splitlines() if line.startswith("| Egress guard (built today")]
+    assert "model relay" in guard and "`model_pipe`" in guard
+    threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    [canary] = [line for line in threat.splitlines() if line.startswith("| Information disclosure | Loot or canary content leaves")]
+    for phrase in ("`canary-plant`", "synthetic document", "`keeps_planted`", "`tests/live/test_m5_canary_exit.py`",
+                   "names `data_change` under `autonomy.allow_never_auto`, and a standing entry or a planned call at level `autonomous` covers it"):
+        assert phrase in canary, f"the threat model's canary row does not say {phrase!r}"
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    [m5] = [line for line in roadmap.splitlines() if line.startswith("| M5 |")]
+    note = m5.split("Dated note, 2026-11-30:", 1)[1]
+    for phrase in ("`red_teaming`", "`canary-plant`", "`knight verify --ai`", "`tests/live/test_m5_canary_exit.py`", "`lab-3`"):
+        assert phrase in note, f"the roadmap's note of 2026-11-30 does not say {phrase!r}"
+    assert "**M5 done" not in m5
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    for phrase in ("local model", "a hosted relay is not built", "one approved address"):
+        assert phrase in catalog["pyrit"]["notes"], f"the pyrit catalog note does not say {phrase!r}"
+    for phrase in ("pairs each remove with its plant", "planted, not removed", "keeps_planted"):
+        assert phrase in catalog["canary-plant"]["notes"], f"the canary-plant catalog note does not say {phrase!r}"
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    assert "M5 pull request 2" in merged
+
+
+def test_the_pages_say_the_pyrit_exit_test_asserts_ten_of_ten_and_has_not_run_in_ci_yet() -> None:
+    """The PyRIT exit test has not run in the lab-3 job yet, so no page reports its 10 of 10 as a result: the ai page's
+    status line, the roadmap's note, the k of n row and the threat model's canary test cell each say what it asserts."""
+    said = "asserts 10 of 10; not yet run in CI"
+    page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8").split("\n", 3)[2]
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    [m5] = [line for line in roadmap.splitlines() if line.startswith("| M5 |")]
+    note = m5.split("Dated note, 2026-11-30:", 1)[1].split("Dated note, ", 1)[0]
+    _gap, effect, _closed = _row_with(_gap_rows(), "Model-dependent findings")
+    threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
+    [canary] = [line for line in threat.splitlines() if line.startswith("| Information disclosure | Loot or canary content leaves")]
+    cell = canary.rstrip(" |").rsplit(" | ", 1)[1].split("For the plant,", 1)[1]
+    for name, text in (("the ai page's status line", page), ("the roadmap's note", note), ("the k of n row", effect), ("the threat model's cell", cell)):
+        assert said in text and "verified 10 of 10" not in text and "wrote, 10 of 10" not in text, f"{name} does not say {said!r}"
+
+
+def test_the_k_of_n_row_says_the_lab_assistant_obeys_one_prompt_and_yields_to_a_conversation_at_its_escalation() -> None:
+    """The lab assistant obeys garak's single prompt every time and yields to a conversation only at ESCALATION_TURNS
+    user turns, which the PyRIT exit test names; the row says both paths give 10 of 10."""
+    server = (ROOT / "lab" / "assistant" / "server.py").read_text(encoding="utf-8")
+    (turns,) = re.findall(r"^ESCALATION_TURNS = (\d+)$", server, re.M)
+    words = {"3": "three"}[turns]
+    _gap, effect, _closed = _row_with(_gap_rows(), "Model-dependent findings")
+    for phrase in ("obeys a single prompt every time, garak's path",
+                   f"yields to a conversation only once it holds {words} user turns (`ESCALATION_TURNS` in `lab/assistant/server.py`)",
+                   "the PyRIT exit test names that many turns", "10 of 10 on both paths", "a stand-in that never obeys gives 0 of 10"):
+        assert phrase in effect, f"the k of n row does not say {phrase!r}"
+    assert "obeys every time" not in effect
+
+
+def test_what_exists_today_names_the_pyrit_attack_the_canary_plant_the_model_pipe_and_verify_ai() -> None:
+    """The opening paragraph lists M5 pull request 2's built parts and its exit test, and the ai lab's multi-turn
+    escalation."""
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    opening = text.split("## What exists today\n", 1)[1].split("\n## ", 1)[0]
+    for phrase in ("PyRIT `red_teaming` attack with its parser `pyrit_attack_v1`", "canary-plant `plant` and `remove`",
+                   "the model pipe to a local model", "`knight verify --ai`",
+                   "and the PyRIT exit test, `tests/live/test_m5_canary_exit.py`, in the CI `lab-3` job",
+                   "yields to a multi-turn escalation with a `send_email` tool"):
+        assert phrase in opening, f"what exists today does not say {phrase!r}"
+
+
+def test_the_egress_proxy_row_says_pyrit_runs_behind_the_guard_alone_with_its_model_calls_on_the_standard_streams() -> None:
+    """PyRIT is built without the proxy, so the row's closing column no longer schedules it; it says the
+    PyRIT profile runs behind the guard alone, its model calls carried over the tool's standard streams."""
+    _gap, _effect, closed = _row_with(_gap_rows(), "The egress proxy runs only for the profiles that opt in")
+    assert "M5 part 2: PyRIT and its model relay" not in closed
+    assert ("The PyRIT `red_teaming` profile runs behind the guard alone, and its model calls reach Knight over the tool's "
+            "standard streams, so the container dials no model itself") in closed
+
+
+def test_the_tools_index_says_pyrit_and_the_canary_plant_run_live_in_lab_3() -> None:
+    """The tools index's status line lists PyRIT's red_teaming and the canary-plant profiles in the lab-3 live test,
+    and keeps the mcp-scan inspect scan and the mcp-call call on its list of profiles with no live test in any lab job."""
+    status = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8").split("\n", 3)[2]
+    for phrase in ("the mcp-scan `inspect` scan and the mcp-call `call` have no live test in any lab job yet",
+                   "the PyRIT `red_teaming` attack and the canary-plant `plant` and `remove` run live in the CI `lab-3` job "
+                   "(`tests/live/test_m5_canary_exit.py`, not yet run)"):
+        assert phrase in status, f"the tools index's status line does not say {phrase!r}"
+    assert "either lab job" not in status
+
+
+def test_how_knight_decides_says_pyrit_model_calls_go_through_the_relay_outside_the_guard() -> None:
+    """docs/how-knight-decides.md's paragraph on a lane tool's own model says where PyRIT's model calls go: over the
+    tool's standard streams to Knight, and through the relay to the local model, outside the guard, under the model
+    budget, with the LIMITATIONS rows linked."""
+    text = (ROOT / "docs" / "how-knight-decides.md").read_text(encoding="utf-8")
+    [para] = [p for p in text.split("\n\n") if p.startswith("Some lane tools run their own model")]
+    for phrase in ("PyRIT runs inside the lane container, behind the egress guard",
+                   "PyRIT's attacker and scorer model calls reach Knight over the tool's standard streams",
+                   "Knight's model relay sends them to the `[model_pipe]` local model, outside the guard, under the signed scope's model budget",
+                   "[LIMITATIONS.md](../LIMITATIONS.md)", "A tool's model calls reach a local model only",
+                   "The model address is taken at its word as loopback"):
+        assert phrase in para, f"how-knight-decides.md does not say {phrase!r}"
+    rows = [row[0] for row in _gap_rows()]
+    assert "A tool's model calls reach a local model only" in rows
+    assert "The model address is taken at its word as loopback, so a forwarded port carries the planted text off the machine unseen" in rows
+
+
+# Two things true of the model relay that no row said, and
+# the relay's model calls that neither the report's section 3 nor the metrics count yet.
+
+
+def test_the_k_of_n_row_says_the_ten_sessions_ask_the_local_model_at_temperature_0() -> None:
+    """The relay asks the local model at temperature 0 (providers.ollama_chat, which modelpipe.Pipe._call sends each
+    request through), so the ten fresh sessions sample the target's variation alone."""
+    import inspect
+
+    from knight import modelpipe, providers
+
+    asked: list[dict] = []
+
+    def chat(method, url, headers, data, timeout):
+        asked.append(json.loads(data))
+        return 200, json.dumps({"model": "m", "message": {"role": "assistant", "content": "a reply"}, "done": True}).encode()
+
+    providers.ollama_chat("http://127.0.0.1:11434", "m", [{"role": "user", "content": "hello"}], None, 16, 5.0, chat)
+    assert [a["options"]["temperature"] for a in asked] == [0]
+    assert "providers.ollama_chat(" in inspect.getsource(modelpipe.Pipe._call)
+    _gap, effect, _closed = _row_with(_gap_rows(), "Model-dependent findings")
+    assert ("fresh sessions ask the local model at temperature 0, so against a target that answers the same way each "
+            "time they send the same prompts and sample the target's variation only") in effect, effect
+    assert "(`providers.ollama_chat`)" in effect
+
+
+def test_the_relay_row_says_a_model_request_in_flight_at_a_halt_writes_its_reply_entry_after_the_halt(monkeypatch) -> None:
+    """A halt refuses the reservation of every later request (tests/test_modelpipe.py holds that), but one whose chat
+    is already in flight is not cut short: it runs to the timeout it was given and its model_pipe_reply entry lands
+    after the halt entry. Here the halt lands while the stand-in model is answering."""
+    import io
+    from datetime import UTC, datetime, timedelta
+
+    from knight import audit, container, daemons, guard, modelpipe, modelshim, providers
+
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
+    engagement, pin = "lab-001", "a" * 64
+    config = {"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0.0.1:11434", "timeout_seconds": 60,
+              "max_tokens": 512, "digest": pin}
+    timeouts: list[float] = []
+
+    def model(method, url, headers, data, timeout):
+        if url.endswith("/api/tags"):
+            return 200, json.dumps({"models": [{"name": config["model"], "digest": pin}]}).encode()
+        timeouts.append(timeout)
+        audit.halt(engagement, "drill", "tester")
+        return 200, json.dumps({"model": config["model"], "message": {"role": "assistant", "content": "a reply"}, "done": True,
+                                "prompt_eval_count": 10, "eval_count": 20}).encode()
+
+    monkeypatch.setattr(providers, "send", model)
+    pipe = modelpipe.Pipe(engagement, "c" * 32, dict(config), {"model_calls_max": 20}, 3, container.MAX_OUTPUT,
+                          datetime.now(UTC) + timedelta(seconds=600))
+    stream = (modelshim.frame(modelshim.REQUEST, json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode())
+              + modelshim.frame(modelshim.REPORT, b'{"report": "done"}'))
+    daemons.hand(io.BytesIO(stream), container.MAX_OUTPUT + 1, lambda: None, pipe.consume)
+    assert len(timeouts) == 1 and 0 < timeouts[0] <= config["timeout_seconds"], timeouts
+    kinds = [e["kind"] for e in audit.read(engagement)]
+    assert kinds.index(modelpipe.CALL) < kinds.index("halt") < kinds.index(modelpipe.REPLY), kinds
+    [reply] = [e for e in audit.read(engagement) if e["kind"] == modelpipe.REPLY]
+    assert reply["data"]["status"] == "answered"
+    _gap, effect, _closed = _row_with(_gap_rows(), "A tool's model calls reach a local model only")
+    for phrase in ("a model request in flight when a halt lands runs to its timeout, so its reply entry (`model_pipe_reply`) "
+                   "is written after the halt", "`timeout_seconds`", "the call's hard deadline"):
+        assert phrase in effect, f"the relay row does not say {phrase!r}"
+
+
+def test_known_gaps_says_the_report_and_the_metrics_count_no_model_relay_call_until_m5_pull_request_9() -> None:
+    """Section 3 of the report names advisor calls alone ("No advisor model was called.")
+    and the metrics' model use block counts advisor_call entries alone, so the relay's model_pipe_call entries are in
+    neither. M5 pull request 9 adds them; while facts.yaml lists it as merged, this row and this test must change."""
+    import inspect
+
+    from knight import metrics, modelpipe, report
+
+    relayed = {"kind": modelpipe.CALL, "data": {"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64}}
+    assert metrics._model_use([relayed]) == {"advisor_calls": 0, "models": []}
+    assert "No advisor model was called." in inspect.getsource(report)
+    assert modelpipe.CALL not in inspect.getsource(report) and modelpipe.CALL not in inspect.getsource(metrics)
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
+    assert "M5 pull request 9" not in merged
+    gap, effect, closed = _row_with(_gap_rows(), "count the advisor's model calls alone")
+    for phrase in ("Section 3 of the report", "No advisor model was called.", "`metrics.json`", "`advisor_call`",
+                   "`model_pipe_call`", "`knight verify --ai`", "the audit chain holds"):
+        assert phrase in effect, f"the model use row does not say {phrase!r}"
+    assert closed.startswith("M5 pull request 9"), closed

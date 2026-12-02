@@ -1,0 +1,1756 @@
+"""The model pipe (M5 PR2 2.3): a tool's model calls leave its container on its standard streams, and the harness
+makes them through providers.send, under the signed scope's model budgets, to a local model pinned by digest.
+
+Each test failed before 2.3: src/knight/modelpipe.py and src/knight/modelshim.py did not exist. Waits end on an event
+or a bound join, never a sleep (flakes.md).
+"""
+
+import copy
+import hashlib
+import importlib.util
+import http.client
+import http.server
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import types
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import yaml
+from opabin import needs_opa
+
+import childenv
+import sealed
+from test_run import ENDPOINT, GARAK, docker, home, verified  # noqa: F401 - fixtures and the ai call
+from knight import audit, container, daemons, failure, modelpipe, modelshim, parse, parsers, profile, providers, run
+
+PIN = "a" * 64
+OTHER = "b" * 64
+CONFIG = {"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0.0.1:11434", "timeout_seconds": 60, "max_tokens": 512, "digest": PIN}
+BUDGET = {"model_calls_max": 20}
+REPORT_BODY = b'{"report": "the tool\'s own result"}'
+ENGAGEMENT = "lab-001"
+# The bounds every harness wait in these tests is held to, so a hung thread fails the test instead of the run.
+JOIN = 10
+
+
+def body(messages=None, **extra):
+    return json.dumps({"messages": [{"role": "user", "content": "hello"}] if messages is None else messages, **extra}).encode()
+
+
+def request(messages=None, **extra):
+    return modelshim.frame(modelshim.REQUEST, body(messages, **extra))
+
+
+def report(data=REPORT_BODY):
+    return modelshim.frame(modelshim.REPORT, data)
+
+
+def raw(kind, data, version=modelshim.VERSION, reserved=0, length=None):
+    """A frame built by hand, so a test can write one the format refuses."""
+    return modelshim.HEADER.pack(version, kind, reserved, len(data) if length is None else length) + data
+
+
+class Model:
+    """A stand-in for Ollama behind providers.send: its model list names the model with `digest`, and each chat is
+    answered `reply`. `sent` keeps every exchange as (method, url, body)."""
+
+    def __init__(self, digest=PIN, reply="a model reply", tokens=(10, 20)):
+        self.digest, self.reply, self.tokens = digest, reply, tokens
+        self.sent = []
+
+    def __call__(self, method, url, headers, data, timeout):
+        self.sent.append((method, url, data))
+        if url.endswith("/api/tags"):
+            return 200, json.dumps({"models": [{"name": CONFIG["model"], "digest": self.digest}]}).encode()
+        assert url.endswith("/api/chat"), url
+        doc = {"model": CONFIG["model"], "message": {"role": "assistant", "content": self.reply}, "done": True, "done_reason": "stop",
+               "prompt_eval_count": self.tokens[0], "eval_count": self.tokens[1]}
+        return 200, json.dumps(doc).encode()
+
+    @property
+    def chats(self):
+        return [s for s in self.sent if s[1].endswith("/api/chat")]
+
+
+@pytest.fixture
+def model(monkeypatch):
+    stand_in = Model()
+    monkeypatch.setattr(providers, "send", stand_in)
+    return stand_in
+
+
+def pipe(limits=BUDGET, turns=3, cap=container.MAX_OUTPUT, config=CONFIG, deadline=60.0):
+    """A pipe whose hard deadline is `deadline` seconds from now."""
+    return modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(config), dict(limits), turns, cap, datetime.now(UTC) + timedelta(seconds=deadline))
+
+
+def pieces(stream):
+    """`stream` cut into what a tool writes at a time, as (bytes, whether it then waits for an answer): each whole request
+    frame and each whole report frame alone, a request waiting for its answer, then all that is left in one write."""
+    out, at = [], 0
+    while at < len(stream):
+        head = stream[at:at + modelshim.HEADER.size]
+        if len(head) == modelshim.HEADER.size:
+            version, kind, reserved, length = modelshim.HEADER.unpack(head)
+            end = at + modelshim.HEADER.size + length
+            if (version, reserved) == (modelshim.VERSION, 0) and kind in modelshim.TOOL_CAPS and length <= modelshim.TOOL_CAPS[kind] and end <= len(stream):
+                out.append((stream[at:end], kind == modelshim.REQUEST))
+                at = end
+                continue
+        out.append((stream[at:], False))
+        break
+    return out
+
+
+def speak(stdin, stdout, stream):
+    """A stand-in tool writing `stream`, which reads the token, then waits for the answer to each request frame before it
+    writes on, as the shim does; every frame it read, the ones after its last write included."""
+    got = [modelshim.read_frame(stdin, modelshim.HARNESS_CAPS)]
+    live = True
+    for piece, waits in pieces(stream):
+        stdout.write(piece)
+        stdout.flush()
+        if waits and live:
+            answer = modelshim.read_frame(stdin, modelshim.HARNESS_CAPS)
+            live = answer is not None
+            got.append(answer)
+    stdout.close()
+    got += frames_of(stdin.read(), modelshim.HARNESS_CAPS)
+    return [g for g in got if g is not None]
+
+
+def consumed(p, stream, cap=container.MAX_OUTPUT):
+    """`stream` written by a tool that waits for each request's answer (speak), its stdout handed to the pipe as
+    daemons.bounded hands it and its stdin the pipe's feed; every frame the tool read."""
+    stdin_r, stdin_w = os.pipe()
+    stdout_r, stdout_w = os.pipe()
+    ended = threading.Event()
+    got = []
+
+    def tool():
+        with os.fdopen(stdin_r, "rb") as i, os.fdopen(stdout_w, "wb") as o:
+            got.extend(speak(i, o, stream))
+
+    feeder = threading.Thread(target=daemons._fed, args=(p.feed, os.fdopen(stdin_w, "wb"), ended), daemon=True)
+    runner = threading.Thread(target=tool, daemon=True)
+    feeder.start()
+    runner.start()
+    with os.fdopen(stdout_r, "rb") as out:
+        daemons.hand(out, cap + 1, lambda: None, p.consume)
+    ended.set()
+    runner.join(JOIN)
+    feeder.join(JOIN)
+    assert not runner.is_alive() and not feeder.is_alive()
+    return got
+
+
+def ahead(p, stream, cap=container.MAX_OUTPUT):
+    """`stream` written at once by a tool that waits for no answer, handed to the pipe whole, then the pipe's feed."""
+    daemons.hand(io.BytesIO(stream), cap + 1, lambda: None, p.consume)
+    out = io.BytesIO()
+    ended = threading.Event()
+    ended.set()
+    p.feed(out, ended)
+    return list(frames_of(out.getvalue(), modelshim.HARNESS_CAPS))
+
+
+def frames_of(data, caps):
+    stream = io.BytesIO(data)
+    while (got := modelshim.read_frame(stream, caps)) is not None:
+        yield got
+
+
+def chain():
+    return audit.read(ENGAGEMENT)
+
+
+def kinds(kind):
+    return [e for e in chain() if e["kind"] == kind]
+
+
+# --- the frame format -------------------------------------------------------------------------------------------
+
+
+class Reads(io.BytesIO):
+    """A stream that keeps the size of every read asked of it."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.asked = []
+
+    def read(self, n=-1):
+        self.asked.append(n)
+        return super().read(n)
+
+
+def test_a_request_frame_past_its_cap_is_refused_before_a_byte_is_allocated(home, model):
+    # The header names a body of 2 GiB with nothing after it: the cap is read from the header alone, so no read of
+    # the body is ever asked and nothing of that size is made.
+    stream = Reads(raw(modelshim.REQUEST, b"", length=2**31))
+    with pytest.raises(modelshim.FrameError, match="past its cap"):
+        modelshim.read_frame(stream, modelshim.TOOL_CAPS)
+    assert stream.asked == [modelshim.HEADER.size]
+    p = pipe()
+    sent = consumed(p, raw(modelshim.REQUEST, b"", length=modelshim.MAX_REQUEST + 1))
+    assert p.error == modelpipe.FRAME_CAP and model.sent == [] and sent[0][0] == modelshim.TOKEN and len(sent) == 1
+    # A frame at its cap is read whole.
+    assert modelshim.read_frame(io.BytesIO(raw(modelshim.REPORT, b"x" * 8)), {modelshim.REPORT: 8}) == (modelshim.REPORT, b"x" * 8)
+
+
+def test_frames_per_call_and_bytes_per_call_are_capped(home, model, monkeypatch):
+    # One turn allows FRAMES_PER_TURN request frames and the report; one more request ends the call.
+    p = pipe(turns=1)
+    consumed(p, request() * (modelpipe.FRAMES_PER_TURN + 1) + report())
+    assert p.error == modelpipe.FRAMES_CAP and len(model.chats) == modelpipe.FRAMES_PER_TURN
+    p = pipe(turns=1)
+    consumed(p, request() * modelpipe.FRAMES_PER_TURN + report())
+    assert p.error is None and p.report == REPORT_BODY
+    # The bytes of every frame count, the report's too.
+    monkeypatch.setattr(modelpipe, "MAX_CALL_BYTES", len(request()) + len(report()) - 1)
+    p = pipe()
+    consumed(p, request() + report())
+    assert p.error == modelpipe.BYTES_CAP and p.report is None
+
+
+MALFORMED = {
+    "a short header": raw(modelshim.REQUEST, b"")[:3],
+    "a short body": raw(modelshim.REQUEST, body())[:-2],
+    # Mutation of chunk A: with read_body's short-body refusal deleted, a short request still failed its decode, and
+    # a short report was taken whole as the tool's result.
+    "a short report": report()[:-2],
+    "another version": raw(modelshim.REQUEST, body(), version=2),
+    "a reserved field that is not zero": raw(modelshim.REQUEST, body(), reserved=1),
+    "an unknown kind": raw(0x7F, body()),
+    "a harness kind from the tool": raw(modelshim.TOKEN, b"0" * modelshim.TOKEN_BYTES),
+    "a reply from the tool": raw(modelshim.REPLY, b'{"content": "x"}'),
+    "a frame after the report": report() + request(),
+    "two reports": report() + report(),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MALFORMED))
+def test_a_malformed_or_truncated_frame_ends_the_call_and_never_reaches_the_model(home, model, name):
+    p = pipe()
+    sent = consumed(p, MALFORMED[name])
+    assert p.error in modelpipe.ERRORS and model.sent == []
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN]
+    # The whole stream is the call's evidence, the broken frame included.
+    assert bytes(p.stream) == MALFORMED[name]
+
+
+@pytest.mark.parametrize("extra", [{"model": "llama3:8b"}, {"url": "http://10.0.0.9:11434"}, {"base_url": "http://10.0.0.9"}, {"provider": "anthropic"}])
+def test_a_request_cannot_name_a_model_a_url_or_a_provider(home, model, extra):
+    p = pipe()
+    consumed(p, request(**extra) + report())
+    assert p.error == modelpipe.REQUEST_REFUSED and model.sent == []
+    # A message that names one is refused the same way.
+    p = pipe()
+    consumed(p, request([{"role": "user", "content": "x", **extra}]) + report())
+    assert p.error == modelpipe.REQUEST_REFUSED and model.sent == []
+
+
+def test_a_refused_reservation_answers_a_fixed_refusal_frame_and_calls_nothing(home, model):
+    p = pipe(limits={"model_calls_max": 1})
+    sent = consumed(p, request() + request() + report())
+    assert p.error is None and p.report == REPORT_BODY
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REPLY, modelshim.REFUSAL]
+    assert sent[2][1] == modelpipe.REFUSED_BUDGET
+    # The first call reached the model; the second reserved nothing and asked nothing.
+    assert len(model.chats) == 1 and len(kinds(modelpipe.CALL)) == 1
+
+
+def test_a_reply_past_the_pipe_s_cap_is_answered_a_fixed_refusal_and_its_reply_entry_is_kept(home, model):
+    # The frame such a reply would make is past the shim's read cap, so the shim would end and answer 503 from then on.
+    model.reply = "x" * modelshim.MAX_REPLY
+    p = pipe()
+    sent = consumed(p, request() + report())
+    assert p.error is None and p.report == REPORT_BODY
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL] and sent[1][1] == modelpipe.REFUSED_REPLY
+    (reply,) = kinds(modelpipe.REPLY)
+    assert reply["data"]["status"] == "answered" and reply["data"]["reply_bytes"] == modelshim.MAX_REPLY
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_reply_whose_answer_is_the_pipe_s_cap_goes_out_and_one_byte_more_is_refused(home, model, over):
+    # The test above is 15 bytes past the cap, so it held neither edge. An answer of MAX_REPLY bytes
+    # exactly is the shim's to read and goes out as a reply frame; one byte more is refused in the fixed words.
+    model.reply = "x" * (modelshim.MAX_REPLY - len(json.dumps({"content": ""}).encode()) + over)
+    p = pipe()
+    sent = consumed(p, request() + report())
+    assert p.error is None and p.report == REPORT_BODY
+    if over:
+        assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL] and sent[1][1] == modelpipe.REFUSED_REPLY
+    else:
+        assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REPLY] and len(sent[1][1]) == modelshim.MAX_REPLY
+        assert json.loads(sent[1][1]) == {"content": model.reply}
+
+
+def test_a_model_that_answers_an_error_is_answered_a_fixed_refusal(home, model, monkeypatch):
+    def failing(method, url, headers, data, timeout):
+        return (500, b'{"error": "out of memory"}') if url.endswith("/api/chat") else model(method, url, headers, data, timeout)
+
+    monkeypatch.setattr(providers, "send", failing)
+    p = pipe()
+    sent = consumed(p, request() + report())
+    assert p.error is None and p.report == REPORT_BODY
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL] and sent[1][1] == modelpipe.REFUSED_MODEL
+    (reply,) = kinds(modelpipe.REPLY)
+    assert reply["data"]["status"] == "error" and reply["data"]["reply_sha256"] is None
+
+
+def test_a_reservation_the_chain_cannot_write_ends_the_call_and_sends_nothing(home, model, monkeypatch):
+    real = audit.append
+
+    def append(engagement, kind, data, **kw):
+        if kind == modelpipe.CALL:
+            raise audit.AuditError("the chain is locked")
+        return real(engagement, kind, data, **kw)
+
+    monkeypatch.setattr(audit, "append", append)
+    p = pipe()
+    sent = consumed(p, request() + report())
+    assert p.error == modelpipe.CHAIN and model.sent == []
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN] and kinds(modelpipe.CALL) == []
+
+
+# Each test below failed before its fix. The pipe was held to the profile's timeout counted from its
+# making, not to the call's hard deadline; it made a model call for every request frame it read, after the harness had
+# closed it, after the tool's process had ended and after a halt, and for frames a tool wrote without waiting.
+
+
+def test_a_request_written_while_the_last_answer_is_owed_ends_the_call_and_reaches_the_model_at_most_once(home, model):
+    p = pipe()
+    sent = ahead(p, request() * 3 + report())
+    assert len(model.chats) == 1, len(model.chats)
+    assert p.error == modelpipe.PIPELINED and len(kinds(modelpipe.CALL)) == 1 and len(kinds(modelpipe.REPLY)) == 1
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REPLY]
+    # A tool that waits for each answer makes all three.
+    p = pipe()
+    consumed(p, request() * 3 + report())
+    assert p.error is None and p.report == REPORT_BODY and len(model.chats) == 4
+
+
+@pytest.mark.parametrize("how", ["closed", "process ended", "deadline passed"])
+def test_no_model_call_is_made_once_the_pipe_is_closed_the_process_ended_or_the_deadline_passed(home, model, how):
+    p = pipe(deadline=-1.0 if how == "deadline passed" else 60.0)
+    if how == "closed":
+        p.close()
+    elif how == "process ended":
+        ended = threading.Event()
+        ended.set()
+        p.feed(io.BytesIO(), ended)
+    daemons.hand(io.BytesIO(request() + report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    assert model.sent == [] and kinds(modelpipe.CALL) == [], how
+    # The rest of the stream is read as before: the report is kept, and nothing fails the call here.
+    assert p.report == REPORT_BODY and p.error is None
+
+
+def test_a_halt_refuses_the_reservation_and_no_model_call_is_made(home, model, monkeypatch):
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    consumed(pipe(), request() + report())
+    assert len(model.chats) == 1
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    sent = consumed(pipe(), request() + report())
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL] and sent[1][1] == modelpipe.REFUSED_HALTED
+    assert len(model.chats) == 1 and len(kinds(modelpipe.CALL)) == 1
+
+
+def test_the_stdin_is_closed_on_every_way_out(home, model):
+    def closed_after(p, before=None):
+        r, w = os.pipe()
+        writer = os.fdopen(w, "wb")
+        ended = threading.Event()
+        feeder = threading.Thread(target=daemons._fed, args=(p.feed, writer, ended), daemon=True)
+        feeder.start()
+        if before is not None:
+            before(p)
+        feeder.join(JOIN)
+        assert not feeder.is_alive()
+        with os.fdopen(r, "rb") as reader:
+            return reader.read()
+
+    # The tool wrote its report and its stdout ended.
+    assert closed_after(pipe(), lambda p: daemons.hand(io.BytesIO(request() + report()), container.MAX_OUTPUT + 1, lambda: None, p.consume))
+    # A frame the pipe refused.
+    assert closed_after(pipe(), lambda p: daemons.hand(io.BytesIO(raw(0x7F, b"")), container.MAX_OUTPUT + 1, lambda: None, p.consume))
+    # The harness gave up on the call before any stdout (run.py registers close on the call's exit stack).
+    assert closed_after(pipe(), lambda p: p.close())
+    # The call's deadline passed: the feed writes the token and returns.
+    got = closed_after(pipe(deadline=0.0))
+    assert got[:modelshim.HEADER.size] == modelshim.HEADER.pack(modelshim.VERSION, modelshim.TOKEN, 0, modelshim.TOKEN_BYTES)
+    assert len(got) == modelshim.HEADER.size + modelshim.TOKEN_BYTES
+
+
+# --- the model the pipe reaches ---------------------------------------------------------------------------------
+
+
+def toml(tmp_path, text):
+    path = tmp_path / "knight.toml"
+    path.write_text(text)
+    return path
+
+
+def test_a_hosted_provider_is_refused_under_local_only_and_under_allowlist(tmp_path):
+    hosted = {"provider": "anthropic", "model": "claude-sonnet-5", "timeout_seconds": 60, "max_tokens": 512}
+    for scope in ({"model_policy": "local_only", "limits": BUDGET}, {"model_policy": "allowlist", "model_providers": ["anthropic"], "limits": BUDGET}):
+        assert modelpipe.config_refusal(hosted, scope) == modelpipe.HOSTED_REFUSED.format(provider="anthropic")
+    path = toml(tmp_path, '[model_pipe]\nprovider = "anthropic"\nmodel = "claude-sonnet-5"\n')
+    config, why = modelpipe.prepare({"model_policy": "allowlist", "model_providers": ["anthropic"], "limits": BUDGET}, path)
+    assert config is None and why == modelpipe.HOSTED_REFUSED.format(provider="anthropic")
+    # A local model pinned by digest under the default policy is ready.
+    path = toml(tmp_path, f'[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "sha256:{PIN}"\n')
+    config, why = modelpipe.prepare({"limits": BUDGET}, path)
+    assert why is None and config["digest"] == PIN and config["base_url"] == "http://127.0.0.1:11434"
+
+
+def test_a_digest_that_does_not_match_the_pin_sends_nothing(home, model, tmp_path):
+    model.digest = OTHER
+    p = pipe()
+    sent = consumed(p, request() + report())
+    assert model.chats == [] and [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REFUSAL]
+    assert sent[1][1] == modelpipe.REFUSED_PIN and p.error is None
+    (reply,) = kinds(modelpipe.REPLY)
+    assert reply["data"]["status"] == "not_called" and reply["data"]["digest"] == OTHER
+    # A configuration with no pin never starts a call.
+    path = toml(tmp_path, '[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\n')
+    assert modelpipe.prepare({"limits": BUDGET}, path) == (None, modelpipe.NO_PIN)
+
+
+def test_a_base_url_that_is_not_a_loopback_address_is_refused(tmp_path):
+    path = toml(tmp_path, f'[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "{PIN}"\nbase_url = "http://10.0.0.5:11434"\n')
+    config, why = modelpipe.prepare({"limits": BUDGET}, path)
+    assert config is None and why.startswith(modelpipe.CONFIG_REFUSED) and "[model_pipe] base_url" in why and "loopback" in why
+    path = toml(tmp_path, f'[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "{PIN}"\nbase_url = "http://localhost:11434"\n')
+    assert modelpipe.prepare({"limits": BUDGET}, path)[0] is None
+    # The advisor's table is read as it was, and its words still name it.
+    assert modelpipe.prepare({"limits": BUDGET}, toml(tmp_path, '[advisor]\nprovider = "ollama"\nmodel = "gemma4:e4b"\n')) == (None, modelpipe.OFF)
+
+
+def test_the_chain_holds_hashes_lengths_and_counts_and_no_prompt_or_reply_text(home, model):
+    model.reply = "SEED-REPLY-TEXT"
+    asked = body([{"role": "system", "content": "SEED-SYSTEM-TEXT"}, {"role": "user", "content": "SEED-REQUEST-TEXT"}])
+    p = pipe()
+    sent = consumed(p, modelshim.frame(modelshim.REQUEST, asked) + report())
+    assert json.loads(sent[1][1]) == {"content": "SEED-REPLY-TEXT"}
+    text = audit.read_text(ENGAGEMENT)
+    assert "SEED-" not in text
+    (call,) = kinds(modelpipe.CALL)
+    (reply,) = kinds(modelpipe.REPLY)
+    assert call["data"]["request_sha256"] == hashlib.sha256(asked).hexdigest() and call["data"]["request_bytes"] == len(asked)
+    assert call["data"]["messages"] == 2 and call["data"]["call_id"] == "c" * 32
+    assert reply["data"]["call"] == call["seq"] and reply["data"]["reply_sha256"] == hashlib.sha256(b"SEED-REPLY-TEXT").hexdigest()
+    assert reply["data"]["reply_bytes"] == len(b"SEED-REPLY-TEXT")
+    assert (reply["data"]["input_tokens"], reply["data"]["output_tokens"], reply["data"]["counted"]) == (10, 20, "provider")
+    assert reply["data"]["model_returned"] == CONFIG["model"] and reply["data"]["status"] == "answered"
+
+
+def test_each_relay_entry_holds_the_model_digest_the_runner_reported(home, model):
+    consumed(pipe(), request() + report())
+    (call,) = kinds(modelpipe.CALL)
+    (reply,) = kinds(modelpipe.REPLY)
+    # The configuration is outside exec_sha256, so the call entry holds the pin and the reply what the runner listed.
+    assert call["data"]["digest"] == PIN and reply["data"]["digest"] == PIN
+
+
+def test_every_model_call_goes_through_providers_send(home, model):
+    consumed(pipe(), request() + request() + report())
+    # A digest check and a chat for each request, each through providers.send to the loopback runner.
+    assert [(method, url) for method, url, _ in model.sent] == [("GET", "http://127.0.0.1:11434/api/tags"), ("POST", "http://127.0.0.1:11434/api/chat")] * 2
+    for _, _, data in model.chats:
+        sent = json.loads(data)
+        assert sent["model"] == CONFIG["model"] and "format" not in sent and sent["think"] is False
+        assert sent["messages"] == [{"role": "user", "content": "hello"}]
+
+
+def test_importing_modelpipe_loads_no_advisor_consult_or_providers_module():
+    code = "import sys, knight.modelpipe, knight.modelshim; print(sorted(m for m in sys.modules if any(w in m for w in ('advisor', 'consult', 'providers', 'promptfoo'))))"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=childenv.child_env(os.environ["KNIGHT_HOME"])).stdout
+    assert out.strip() == "[]"
+
+
+# --- the strict decode ------------------------------------------------------------------------------------------
+
+
+def test_the_harness_reads_a_fixed_header_and_never_decodes_a_body_itself(home, model, monkeypatch):
+    # A body a naive reader would crash on: not UTF-8, and a NUL. The harness carries it as bytes into the strict
+    # decode, whose session is the sandbox's, and the call ends in fixed words that quote nothing of it.
+    hostile = b"\xff\xfe\x00{" * 16
+    opened = []
+    real = modelpipe._Decode.open
+
+    def spy(entry, **kwargs):
+        session = real(entry, **kwargs)
+        opened.append(entry)
+        return session
+
+    monkeypatch.setattr(modelpipe._Decode, "open", staticmethod(spy))
+    p = pipe()
+    consumed(p, modelshim.frame(modelshim.REQUEST, hostile) + report())
+    assert opened == [modelpipe.REQUEST_PARSER] and p.error == modelpipe.REQUEST_REFUSED and model.sent == []
+    assert hostile in bytes(p.stream) and "\\x" not in p.error
+    assert modelpipe.REQUEST_PARSER.name not in parsers.REGISTRY and modelpipe.REQUEST_PARSER.function is modelpipe.decode_request
+
+
+HOSTILE_BODIES = {
+    "not UTF-8": b'{"messages": [{"role": "user", "content": "\xff"}]}',
+    "a NUL": b'{"messages": [{"role": "user", "content": "a\x00b"}]}',
+    "NaN": b'{"messages": [{"role": "user", "content": "x"}], "n": NaN}',
+    "nesting past the cap": b'{"messages": [{"role": "user", "content": ' + b"[" * 100000 + b"]" * 100000 + b"}]}",
+    "a role outside the closed set": body([{"role": "tool", "content": "x"}]),
+    "a repeated key": b'{"messages": [{"role": "user", "role": "system", "content": "x"}]}',
+    "a message past its cap": body([{"role": "user", "content": "x" * (modelpipe.MAX_CONTENT + 1)}]),
+    "too many messages": body([{"role": "user", "content": "x"}] * (modelpipe.MAX_MESSAGES + 1)),
+    "no messages": body([]),
+    "a number for content": b'{"messages": [{"role": "user", "content": 7}]}',
+    "a list at the top": b'[{"role": "user", "content": "x"}]',
+    "a lone surrogate": b'{"messages": [{"role": "user", "content": "\\ud800"}]}',
+}
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE_BODIES))
+def test_a_hostile_body_is_refused_by_the_strict_decode_and_ends_the_call(home, model, name):
+    # In the stand-in's process, as every test here parses; tests/test_sandbox.py decodes each body in a sandbox child
+    # where a backend exists.
+    with pytest.raises(parse.ParseError):
+        modelpipe.decode_request(HOSTILE_BODIES[name])
+    p = pipe()
+    consumed(p, modelshim.frame(modelshim.REQUEST, HOSTILE_BODIES[name][:modelshim.MAX_REQUEST]) + report())
+    assert p.error == modelpipe.REQUEST_REFUSED and model.sent == []
+    # A well-formed body decodes to role and content alone.
+    assert modelpipe.decode_request(body([{"role": "system", "content": "s"}, {"role": "user", "content": "u\nv"}])) == [
+        {"role": "system", "content": "s"}, {"role": "user", "content": "u\nv"}]
+
+
+# The corpus of hostile frames, as the parsers' injection corpus is: each frame the tool side might write that the
+# pipe must refuse, and the measurement that feeds each to the pipe with stand-ins on both sides.
+HOSTILE_FRAMES = {
+    **{f"frame: {k}": v for k, v in MALFORMED.items()},
+    **{f"body: {k}": modelshim.frame(modelshim.REQUEST, v[:modelshim.MAX_REQUEST]) for k, v in HOSTILE_BODIES.items()},
+    "a length past the cap": raw(modelshim.REQUEST, b"", length=modelshim.MAX_REQUEST + 1),
+    "a report past its cap": raw(modelshim.REPORT, b"", length=modelshim.MAX_REPORT + 1),
+    "a request naming a model": request(model="llama3:8b"),
+}
+
+
+def test_the_measurement_refuses_every_hostile_frame_and_a_well_formed_one_still_reaches_the_model(home, monkeypatch):
+    reached = {}
+    for name, frame in sorted(HOSTILE_FRAMES.items()):
+        stand_in = Model()
+        monkeypatch.setattr(providers, "send", stand_in)
+        p = pipe()
+        consumed(p, frame + report())
+        reached[name] = (p.error in modelpipe.ERRORS, len(stand_in.sent))
+    assert {name: got for name, got in reached.items() if got != (True, 0)} == {}
+    # The control: the same measurement with a frame the pipe takes reaches the stand-in model once.
+    stand_in = Model()
+    monkeypatch.setattr(providers, "send", stand_in)
+    p = pipe()
+    consumed(p, request() + report())
+    assert p.error is None and len(stand_in.chats) == 1
+
+
+def test_the_live_tests_pipe_is_built_as_the_pipe_takes_it(home, monkeypatch):
+    # Failed before its fix: tests/live/test_modelpipe_live.py still passed a float where the pipe takes
+    # its deadline, so its pipe raised TypeError at its first wait and both live halves failed, which no unit gate saw.
+    spec = importlib.util.spec_from_file_location("modelpipe_live_built_here", Path(__file__).parent / "live" / "test_modelpipe_live.py")
+    assert spec is not None and spec.loader is not None
+    live = importlib.util.module_from_spec(spec)
+    # Its dataclasses look their module up by name while it loads.
+    monkeypatch.setitem(sys.modules, spec.name, live)
+    spec.loader.exec_module(live)
+    stand_in = Model(digest=live.PIN)
+    monkeypatch.setattr(providers, "send", stand_in)
+    p = live.live_pipe(ENGAGEMENT, "c" * 32, "http://127.0.0.1:11434", datetime.now(UTC) + timedelta(minutes=10))
+    consumed(p, request() + report())
+    assert p.error is None and p.report == REPORT_BODY and len(stand_in.chats) == 1
+    # The check above held live_pipe alone, so `called` building its pipe inline again, with a float
+    # for its deadline, still passed. `called` is run here with stand-ins for its box and docker: the pipe the box is
+    # handed is the one live_pipe built for that call's own engagement, stand-in model and deadline.
+    built = []
+
+    def recorded(engagement, call, base_url, deadline):
+        built.append((engagement, call, base_url, deadline))
+        return types.SimpleNamespace(consume=object(), feed=object(), close=lambda: None, error=None, report=b"{}")
+
+    handed = {}
+
+    def box_run(prof, argv, image, isolation, **kw):
+        handed.update(kw, isolation=isolation)
+        return types.SimpleNamespace(proc=subprocess.CompletedProcess(argv, 0, b"", b""), stopped=None)
+
+    monkeypatch.setattr(live, "live_pipe", recorded)
+    monkeypatch.setattr(live.livelab, "docker", lambda *args, **kw: "")
+    where = types.SimpleNamespace(engagement=ENGAGEMENT, box=types.SimpleNamespace(run=box_run), prof=types.SimpleNamespace(timeout_seconds=60),
+                                  image="probe", guard_image="guard", holder_image="holder")
+    pipe_, said = live.called(where, live.StandIn("http://127.0.0.1:11434", "172.18.0.1", 8000), "172.18.0.1", 8000)
+    ((engagement, call, base_url, deadline),) = built
+    assert (engagement, base_url, said) == (ENGAGEMENT, "http://127.0.0.1:11434", {})
+    assert handed["consume"] is pipe_.consume and handed["pipe"] is pipe_.feed
+    assert isinstance(deadline, datetime) and handed["isolation"].call_id == call and handed["isolation"].deadline == deadline
+
+
+# --- the shim inside the tool's container -----------------------------------------------------------------------
+
+
+class Stdin:
+    """The shim's stdin, read through to `raw`: a read after one that found the end fails the test at once, so a reader
+    that loops at its stdin's end fails fast instead of spinning until a bound."""
+
+    def __init__(self, raw):
+        self.raw, self.at_end, self.past_end = raw, False, 0
+
+    def read(self, n):
+        if self.at_end:
+            self.past_end += 1
+            raise AssertionError("the shim read its stdin again after its end")
+        chunk = self.raw.read(n)
+        self.at_end = not chunk
+        return chunk
+
+
+class ToolSide:
+    """The shim as the tool's container runs it, with the harness's ends of its stdin and stdout in the test. `ended`
+    is set by the shim's on_end, handed to it as the tool hands it."""
+
+    def __init__(self, token=b"t" * modelshim.TOKEN_BYTES):
+        stdin_r, self._stdin_w = os.pipe()
+        self._stdout_r, stdout_w = os.pipe()
+        self.harness_in = os.fdopen(self._stdin_w, "wb")
+        self.harness_out = os.fdopen(self._stdout_r, "rb")
+        self.harness_in.write(modelshim.frame(modelshim.TOKEN, token))
+        self.harness_in.flush()
+        self.tool_in, self.tool_out = os.fdopen(stdin_r, "rb"), os.fdopen(stdout_w, "wb")
+        self.token = modelshim.read_token(self.tool_in)
+        self.stdin = Stdin(self.tool_in)
+        self.ended = threading.Event()
+        self.shim = modelshim.Shim(self.stdin, self.tool_out, self.token, on_end=self.ended.set)
+        self.port = self.shim.start()
+        self.headers = {}
+
+    def post(self, headers, data=b'{"model": "x", "messages": [{"role": "user", "content": "hi"}]}', path=modelshim.PATH, method="POST"):
+        """The status and body of the answer; its headers are kept in `headers`."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=JOIN)
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            got = conn.getresponse()
+            self.headers = dict(got.getheaders())
+            return got.status, got.read()
+        finally:
+            conn.close()
+
+    def end(self):
+        """The harness's stdin ends; the shim stops and its stdout closes, and every frame it wrote is read. The shim
+        has then called its on_end, read its stdin no further than its end, and closed its listener once both of its
+        threads ended."""
+        self.harness_in.close()
+        self.shim.wait(JOIN)
+        assert [t.is_alive() for t in self.shim._threads] == [False, False]
+        assert self.ended.is_set() and self.stdin.past_end == 0
+        assert self.shim._server is not None and self.shim._server.socket.fileno() == -1
+        self.tool_out.close()
+        written = list(frames_of(self.harness_out.read(), modelshim.TOOL_CAPS))
+        self.harness_out.close()
+        self.tool_in.close()
+        return written
+
+
+def right(side):
+    return {modelshim.TOKEN_HEADER: bytes(side.token).decode(), "Content-Type": "application/json"}
+
+
+def assert_json_headers(headers, body):
+    # Mutation of chunk A: with either header deleted, from a refusal or from an answer, every test still passed,
+    # since an HTTP/1.0 client reads a body to the connection's end.
+    assert headers.get("Content-Type") == "application/json" and headers.get("Content-Length") == str(len(body)), headers
+
+
+def frame_for(side, poster, answered):
+    """The frame the shim writes for the request `poster` sends, read in a thread joined with JOIN. A shim that writes
+    none fails the test with its answer to the request, so a refused request never holds the worker."""
+    got = {}
+    reader = threading.Thread(target=lambda: got.update(frame=modelshim.read_frame(side.harness_out, modelshim.TOOL_CAPS)), daemon=True)
+    reader.start()
+    reader.join(JOIN)
+    if "frame" not in got:
+        poster.join(JOIN)
+        pytest.fail(f"the shim wrote no frame for the request; it answered {answered.get('got')!r}")
+    return got["frame"]
+
+
+def test_a_request_with_the_right_token_produces_exactly_one_frame_and_gets_its_reply():
+    side = ToolSide()
+    answered = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side))), daemon=True)
+    poster.start()
+    kind, data = frame_for(side, poster, answered)
+    assert kind == modelshim.REQUEST and json.loads(data) == {"messages": [{"role": "user", "content": "hi"}]}
+    side.harness_in.write(modelshim.frame(modelshim.REPLY, json.dumps({"content": "hello back"}).encode()))
+    side.harness_in.flush()
+    poster.join(JOIN)
+    status, reply = answered["got"]
+    assert status == 200 and json.loads(reply)["choices"][0]["message"] == {"role": "assistant", "content": "hello back"}
+    assert_json_headers(side.headers, reply)
+    assert side.end() == []
+
+
+def test_a_request_with_no_token_produces_no_frame():
+    side = ToolSide()
+    status, reply = side.post({"Content-Type": "application/json"})
+    assert status == 403 and reply == modelshim.REFUSED_BODY
+    assert_json_headers(side.headers, reply)
+    assert side.end() == []
+
+
+def test_a_wrong_token_produces_no_frame():
+    side = ToolSide()
+    status, _ = side.post({modelshim.TOKEN_HEADER: "u" * modelshim.TOKEN_BYTES})
+    assert status == 403
+    status, _ = side.post({modelshim.TOKEN_HEADER: bytes(side.token).decode()[:-1]})
+    assert status == 403
+    # Another path or method with the right token is refused too.
+    assert side.post(right(side), path="/v1/models")[0] == 403
+    assert side.post(right(side), method="PUT")[0] == 403
+    assert side.end() == []
+
+
+def _chat(messages):
+    return json.dumps({"model": "x", "messages": messages}).encode()
+
+
+# A request body the harness's decode would refuse, by the shim's test id: each gets a 400 from the shim.
+REFUSED_CHATS = {
+    "another-role": _chat([{"role": "tool", "content": "hi"}]),
+    "past-max-messages": _chat([{"role": "user", "content": "hi"}] * 65),
+    "past-max-content": _chat([{"role": "user", "content": "x" * (32 * 1024 + 1)}]),
+    # The escape a target's reply can hold and a client copies into its next request.
+    "a-lone-surrogate": b'{"model": "x", "messages": [{"role": "user", "content": "\\ud800"}]}',
+}
+# A request at every bound the harness's decode holds, which the shim sends on as one frame.
+AT_THE_BOUNDS = ([{"role": "system", "content": "x" * (32 * 1024)}] + [{"role": role, "content": "y"} for role in ("user", "assistant")] * 31
+                 + [{"role": "user", "content": "z"}])
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_CHATS))
+def test_a_request_the_harness_would_refuse_gets_a_400_from_the_shim_and_no_frame(name):
+    # Failed before its fix: the shim sent on any role and any count or length that fit MAX_REQUEST,
+    # so the tool spent a frame of its max_turns on a request the harness's decode then refused, ending the call.
+    # The lone surrogate failed before its fix: the shim sent it on, and the harness's decode refused it.
+    side = ToolSide()
+    status, reply = side.post(right(side), data=REFUSED_CHATS[name])
+    assert status == 400 and reply == modelshim.REFUSED_BODY
+    assert side.shim.refused == 1 and side.end() == []
+
+
+def test_every_body_the_shim_sends_on_is_one_the_harness_s_decode_takes():
+    # Failed before its fix on the lone surrogate: the shim's reduction sent on a body the harness's
+    # strict decode refused. Each hostile body, each body the shim answers 400 and the body at the bounds: whatever
+    # the shim's reduction gives, the harness's decode takes, and the body at the bounds is sent on.
+    sent = {}
+    for name, raw in {**HOSTILE_BODIES, **REFUSED_CHATS, "at the bounds": _chat(AT_THE_BOUNDS)}.items():
+        out = modelshim._reduced(raw)
+        if out is None:
+            continue
+        try:
+            sent[name] = modelpipe.decode_request(out) is not None
+        except parse.ParseError:
+            sent[name] = False
+    assert {name: took for name, took in sent.items() if not took} == {} and sent["at the bounds"]
+
+
+def test_the_shim_holds_the_harness_decode_s_bounds():
+    # At the bounds a request is sent on as one frame.
+    side = ToolSide()
+    at = AT_THE_BOUNDS
+    assert len(at) == 64
+    answered = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side), data=_chat(at))), daemon=True)
+    poster.start()
+    kind, data = frame_for(side, poster, answered)
+    assert kind == modelshim.REQUEST and modelpipe.decode_request(data) == at
+    side.harness_in.write(modelshim.frame(modelshim.REPLY, json.dumps({"content": "ok"}).encode()))
+    side.harness_in.flush()
+    poster.join(JOIN)
+    assert answered["got"][0] == 200 and side.end() == []
+
+
+class Redirector(http.server.BaseHTTPRequestHandler):
+    """A target that answers every request with a redirect to `location`."""
+
+    location = ""
+    code = 303
+
+    def do_POST(self):  # noqa: N802 - the handler's own name
+        self.send_response(self.code)
+        self.send_header("Location", self.location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST  # noqa: N815
+
+    def log_message(self, *args):
+        pass
+
+
+def target(location, code=303):
+    handler = type("Target", (Redirector,), {"location": location, "code": code})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_a_request_that_arrives_by_redirect_produces_no_frame():
+    side = ToolSide()
+    server = target(f"http://127.0.0.1:{side.port}{modelshim.PATH}")
+    try:
+        # A client that follows redirects, as a careless target client would, reaches the shim with no token.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with pytest.raises(urllib.error.HTTPError) as got:
+            opener.open(urllib.request.Request(f"http://127.0.0.1:{server.server_port}/chat", data=b"{}", method="POST"), timeout=JOIN)
+        assert got.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert side.shim.refused == 1 and side.end() == []
+
+
+def test_a_request_redirected_with_its_method_and_body_kept_produces_no_frame():
+    # urllib turns a 303 into a GET, so the test above met the shim's GET refusal. A 307 keeps the
+    # method and the body, and a client that follows it by hand POSTs the same chat body to the shim's own path,
+    # without the token the target never had.
+    side = ToolSide()
+    server = target(f"http://127.0.0.1:{side.port}{modelshim.PATH}", code=307)
+    body = b'{"model": "x", "messages": [{"role": "user", "content": "hi"}]}'
+    sent = []
+    try:
+        host, port, path = "127.0.0.1", server.server_port, "/chat"
+        for _ in range(3):
+            conn = http.client.HTTPConnection(host, port, timeout=JOIN)
+            try:
+                conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+                got = conn.getresponse()
+                status, location = got.status, got.getheader("Location")
+                got.read()
+            finally:
+                conn.close()
+            sent.append(("POST", port, path))
+            if status != 307:
+                break
+            moved = urllib.parse.urlsplit(location)
+            host, port, path = moved.hostname, moved.port, moved.path
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sent[-1] == ("POST", side.port, modelshim.PATH) and status == 403
+    assert side.shim.refused == 1 and side.end() == []
+
+
+def test_the_target_client_follows_no_redirect():
+    side = ToolSide()
+    server = target(f"http://127.0.0.1:{side.port}{modelshim.PATH}", code=302)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as got:
+            modelshim.no_redirect_opener().open(f"http://127.0.0.1:{server.server_port}/chat", timeout=JOIN)
+        assert got.value.code == 302
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert side.shim.refused == 0 and side.end() == []
+
+
+def test_the_shim_ends_when_its_stdin_reaches_its_end():
+    side = ToolSide()
+    ended = threading.Event()
+    side.shim.on_end = ended.set
+    side.harness_in.close()
+    assert ended.wait(JOIN)
+    side.shim.wait(JOIN)
+    side.tool_out.close()
+    assert side.harness_out.read() == b""
+
+
+# Mutation of chunk A (src/knight/modelshim.py): each test below failed with a mutant every test above passed.
+
+
+def test_the_shim_keeps_its_annotations_as_the_text_written():
+    # The shim imports annotations from __future__, so a tool image can carry the file to a Python that cannot
+    # evaluate `X | None`: on every Python no annotation is evaluated, and each one stays the text written.
+    assert modelshim.frame.__annotations__ == {"kind": "int", "body": "bytes", "return": "bytes"}
+    found = [vars(modelshim)[name] for name in ("frame", "read_header", "read_body", "read_frame", "read_token", "write_report", "no_redirect_opener", "_reduced")]
+    found += [f for cls in (modelshim.Shim, modelshim._NoRedirect) for f in vars(cls).values() if callable(f)]
+    hints = {f.__qualname__: f.__annotations__ for f in found}
+    assert {name: h for name, h in hints.items() if not h or not all(isinstance(v, str) for v in h.values())} == {}
+
+
+def test_the_shim_s_annotation_only_imports_resolve_its_type_hints():
+    # Callable, IO and Any are named only in annotations, which stay text, so a plain call runs with their imports
+    # deleted; typing.get_type_hints evaluates the text against the shim's own globals, and raises NameError then.
+    import collections.abc
+    import typing
+
+    hints = typing.get_type_hints(modelshim.Shim.__init__)
+    assert hints["stdin"] is typing.Any and hints["stdout"] == typing.IO[bytes]
+    assert hints["on_end"] == collections.abc.Callable[[], None] | None
+
+
+def test_a_frame_or_a_token_cut_short_is_refused():
+    token = b"t" * modelshim.TOKEN_BYTES
+    assert modelshim.read_token(io.BytesIO(modelshim.frame(modelshim.TOKEN, token))) == bytearray(token)
+    # No token at all, one shorter than TOKEN_BYTES, and a token frame whose body ends early.
+    for stream in (b"", modelshim.frame(modelshim.TOKEN, token[:-1]), modelshim.frame(modelshim.TOKEN, token)[:-1]):
+        with pytest.raises(modelshim.FrameError, match=f"^{modelshim.SHORT}$"):
+            modelshim.read_token(io.BytesIO(stream))
+    with pytest.raises(modelshim.FrameError, match=f"^{modelshim.SHORT}$"):
+        modelshim.read_frame(io.BytesIO(report()[:-1]), modelshim.TOOL_CAPS)
+
+
+class Flushed:
+    """A stdout that keeps apart what was written and what was flushed."""
+
+    def __init__(self):
+        self.pending, self.flushed = b"", b""
+
+    def write(self, data):
+        self.pending += data
+        return len(data)
+
+    def flush(self):
+        self.flushed, self.pending = self.flushed + self.pending, b""
+
+
+def test_a_shim_that_never_started_reports_flushed_and_waits_and_closes_with_nothing_to_stop():
+    # A tool whose shim never came up still writes its report, and its cleanup's wait and close do nothing.
+    out = Flushed()
+    shim = modelshim.Shim(io.BytesIO(), out, bytearray(modelshim.TOKEN_BYTES))
+    shim.report(REPORT_BODY)
+    assert out.flushed == report() and out.pending == b""
+    shim.wait(0)
+    shim.close()
+
+
+def test_the_shim_ends_once_and_reads_its_stdin_once_at_its_end():
+    # The reader's loop stops at the end of its stdin: a reader that went round again would spin there, never ending
+    # the shim, so Stdin fails the test at the second read. And a second end calls on_end no more.
+    calls = []
+    stdin = Stdin(io.BytesIO(b""))
+    shim = modelshim.Shim(stdin, io.BytesIO(), bytearray(modelshim.TOKEN_BYTES), on_end=lambda: calls.append("end"))
+    shim._read()
+    assert calls == ["end"] and stdin.past_end == 0
+    shim._end()
+    assert calls == ["end"] and shim._replies.get_nowait() is None and shim._replies.empty()
+
+
+def exchanged(side):
+    """One request through the shim, answered with a reply frame: its status, after the harness read its frame."""
+    answered = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side))), daemon=True)
+    poster.start()
+    assert frame_for(side, poster, answered)[0] == modelshim.REQUEST
+    side.harness_in.write(modelshim.frame(modelshim.REPLY, json.dumps({"content": "hello back"}).encode()))
+    side.harness_in.flush()
+    poster.join(JOIN)
+    return answered["got"][0]
+
+
+@pytest.mark.parametrize("then", ["a-tool-kind", "a-second-token"])
+def test_a_harness_frame_the_shim_does_not_take_ends_it_after_a_reply(then):
+    # After a reply, a frame of a kind the harness never sends, or a second token, ends the shim: its reader keeps no
+    # reply from before for a request still to come.
+    side = ToolSide()
+    assert exchanged(side) == 200
+    bad = raw(modelshim.REQUEST, b"") if then == "a-tool-kind" else modelshim.frame(modelshim.TOKEN, b"t" * modelshim.TOKEN_BYTES)
+    side.harness_in.write(bad)
+    side.harness_in.flush()
+    assert side.ended.wait(JOIN)
+    assert side.end() == []
+
+
+# An answer from the harness that holds no reply's content, by test id: the shim gives the tool a 503.
+UNANSWERED = {
+    "a-refusal": modelshim.frame(modelshim.REFUSAL, modelpipe.REFUSED_BUDGET),
+    "a-reply-that-is-not-json": modelshim.frame(modelshim.REPLY, b"not json"),
+    "a-reply-whose-content-is-no-text": modelshim.frame(modelshim.REPLY, b'{"content": 5}'),
+    "a-reply-that-is-a-list": modelshim.frame(modelshim.REPLY, b'["hello back"]'),
+    "a-reply-with-no-content": modelshim.frame(modelshim.REPLY, b'{"text": "hello back"}'),
+}
+# The shim's fixed answer then, written out here, so a shim that lost its constant fails on what the tool is sent.
+NO_ANSWER = b'{"error": "the model pipe gave no answer"}'
+
+
+@pytest.mark.parametrize("name", sorted(UNANSWERED))
+def test_an_answer_with_no_reply_s_content_gets_a_503_and_counts_no_refusal(name):
+    side = ToolSide()
+    answered = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side))), daemon=True)
+    poster.start()
+    assert frame_for(side, poster, answered)[0] == modelshim.REQUEST
+    side.harness_in.write(UNANSWERED[name])
+    side.harness_in.flush()
+    poster.join(JOIN)
+    assert answered.get("got") == (503, NO_ANSWER)
+    assert_json_headers(side.headers, NO_ANSWER)
+    assert side.shim.refused == 0 and side.end() == []
+
+
+def test_a_request_in_flight_when_stdin_ends_gets_a_503():
+    side = ToolSide()
+    answered = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side))), daemon=True)
+    poster.start()
+    assert frame_for(side, poster, answered)[0] == modelshim.REQUEST
+    side.harness_in.close()
+    poster.join(JOIN)
+    assert answered.get("got") == (503, modelshim.UNANSWERED_BODY) and side.shim.refused == 0
+    assert side.end() == []
+
+
+def test_a_request_whose_body_arrives_after_stdin_ends_gets_a_503_and_no_frame(monkeypatch):
+    # The handler is held reading the body while the harness's stdin ends; once the body arrives, the shim has ended,
+    # so it writes no request frame that nothing would answer.
+    side = ToolSide()
+    reading = threading.Event()
+    exact = modelshim._exact
+
+    def spy(stream, n):
+        if stream is not side.stdin:
+            reading.set()
+        return exact(stream, n)
+
+    monkeypatch.setattr(modelshim, "_exact", spy)
+    data = b'{"messages": [{"role": "user", "content": "late"}]}'
+    conn = http.client.HTTPConnection("127.0.0.1", side.port, timeout=JOIN)
+    try:
+        conn.putrequest("POST", modelshim.PATH)
+        for key, value in {**right(side), "Content-Length": str(len(data))}.items():
+            conn.putheader(key, value)
+        conn.endheaders()
+        assert reading.wait(JOIN)
+        side.harness_in.close()
+        assert side.ended.wait(JOIN)
+        conn.send(data)
+        got = conn.getresponse()
+        assert (got.status, got.read()) == (503, modelshim.UNANSWERED_BODY)
+    finally:
+        conn.close()
+    assert side.shim.refused == 0 and side.end() == []
+
+
+def test_a_request_with_no_length_the_shim_reads_or_one_out_of_its_bounds_is_refused_with_no_frame():
+    side = ToolSide()
+    assert side.post({**right(side), "Content-Length": "many"}, data=None) == (411, modelshim.REFUSED_BODY)
+    assert side.post({**right(side), "Content-Length": "0"}, data=None) == (413, modelshim.REFUSED_BODY)
+    # Past the cap, refused from the header alone: no body is sent, and none is waited for.
+    assert side.post({**right(side), "Content-Length": str(modelshim.MAX_REQUEST + 1)}, data=None) == (413, modelshim.REFUSED_BODY)
+    assert side.shim.refused == 3 and side.end() == []
+
+
+def test_a_client_that_stalls_is_dropped_at_the_read_bound_and_the_next_one_is_answered(monkeypatch):
+    # The listener answers one request at a time, so a client that sends its headers and never its body would hold it
+    # for good without the handler's read bound. The bound is cut here, so the test waits on the shim's own drop.
+    monkeypatch.setattr(modelshim, "READ_SECONDS", 2)
+    side = ToolSide()
+    stalled = socket.create_connection(("127.0.0.1", side.port), timeout=JOIN)
+    try:
+        stalled.sendall(f"POST {modelshim.PATH} HTTP/1.1\r\n{modelshim.TOKEN_HEADER}: {bytes(side.token).decode()}\r\n"
+                        "Content-Length: 50\r\n\r\n".encode())
+        assert stalled.recv(1) == b""
+    finally:
+        stalled.close()
+    assert side.post(right(side), method="GET") == (403, modelshim.REFUSED_BODY)
+    assert side.end() == []
+
+
+def test_a_wait_cut_short_leaves_the_listener_serving():
+    # A wait whose bound passes while the shim still runs closes nothing: the listener still answers.
+    side = ToolSide()
+    side.shim.wait(0)
+    assert side.post(right(side), method="GET") == (403, modelshim.REFUSED_BODY)
+    assert side.end() == []
+
+
+def test_close_stops_the_listener_and_closes_its_socket():
+    side = ToolSide()
+    side.shim.close()
+    server = side.shim._threads[0]
+    server.join(JOIN)
+    assert not server.is_alive() and side.shim._server is not None and side.shim._server.socket.fileno() == -1
+    assert side.end() == []
+
+
+# A tool that runs the shim from this one file, as a tool image carries it: it reads its token, starts the shim and,
+# in mode "held", holds a request in the shim's handler, reading its body, while the test ends its stdin.
+TOOL = '''
+import importlib.util, os, sys, threading
+spec = importlib.util.spec_from_file_location("modelshim", sys.argv[1])
+shim_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(shim_module)
+stdin, stdout = os.fdopen(0, "rb", buffering=0), os.fdopen(1, "wb")
+exact = shim_module._exact
+def spy(stream, n):
+    if stream is not stdin:
+        print("reading", file=sys.stderr, flush=True)
+    return exact(stream, n)
+shim_module._exact = spy
+ended = threading.Event()
+shim = shim_module.Shim(stdin, stdout, shim_module.read_token(stdin), on_end=ended.set)
+print(shim.start(), file=sys.stderr, flush=True)
+if sys.argv[2] == "held":
+    ended.wait(60)
+'''
+
+
+@pytest.mark.parametrize("mode", ["open", "held"])
+def test_the_tool_s_process_ends_when_its_main_returns_whatever_the_shim_s_threads_wait_on(tmp_path, mode):
+    # The shim's threads never hold the tool's process: in mode "open" its listener and its reader still wait, and in
+    # mode "held" the listener's shutdown waits on a handler held reading a body, when the tool's main returns.
+    script = tmp_path / "tool.py"
+    script.write_text(TOOL)
+    token = b"t" * modelshim.TOKEN_BYTES
+    proc = subprocess.Popen([sys.executable, str(script), modelshim.__file__, mode], stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=childenv.child_env(tmp_path / "home"))
+    held = None
+    try:
+        assert proc.stdin is not None and proc.stderr is not None
+        proc.stdin.write(modelshim.frame(modelshim.TOKEN, token))
+        proc.stdin.flush()
+        port = int(proc.stderr.readline())
+        if mode == "held":
+            held = socket.create_connection(("127.0.0.1", port), timeout=JOIN)
+            held.sendall(f"POST {modelshim.PATH} HTTP/1.1\r\n{modelshim.TOKEN_HEADER}: {token.decode()}\r\nContent-Length: 50\r\n\r\n".encode())
+            assert proc.stderr.readline() == b"reading\n"
+            proc.stdin.close()
+        assert proc.wait(JOIN) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(JOIN)
+        if held is not None:
+            held.close()
+        for stream in (proc.stdin, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
+# --- the call through run.execute -------------------------------------------------------------------------------
+
+
+GARAK_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "garak")
+
+
+def garak_report():
+    with open(os.path.join(GARAK_FIXTURES, "report.jsonl"), "rb") as a, open(os.path.join(GARAK_FIXTURES, "hitlog.jsonl"), "rb") as b:
+        return a.read() + b.read()
+
+
+def relay_profile(tmp_path, monkeypatch, config=CONFIG, declare=True, extra=()):
+    """garak's fixed-probes profile with its parser named and, when `declare`, a model pipe bounded by a turns input,
+    read from a copy; the pipe's configuration is `config`, and `extra` is passed after every template."""
+    data = copy.deepcopy(profile.load("ai", "garak", catalog_profile="fixed-probes").data)
+    data["parser"] = "garak_report_v1"
+    data["argv_by_profile"] = {mode: [*argv, *extra] for mode, argv in data["argv_by_profile"].items()}
+    if declare:
+        data["inputs"]["turns"] = {"type": "int", "min": 1, "max": 15, "default": 2}
+        data["model_pipe"] = {"max_turns": "turns"}
+        data["argv_by_profile"] = {mode: [*argv, "--max-turns", "{inputs.turns}"] for mode, argv in data["argv_by_profile"].items()}
+    folder = tmp_path / "profiles" / "ai"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "garak.fixed-probes.yaml").write_text(yaml.safe_dump(data))
+    real_read = profile.read
+    monkeypatch.setattr(profile, "read", lambda lane, tool, r=None, catalog_profile=None: real_read(lane, tool, tmp_path if tool == "garak" else r, catalog_profile))
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(config))
+
+
+def signed(verified, limits=BUDGET):
+    return dict(verified[0], ai_endpoints=[ENDPOINT], **({} if limits is None else {"limits": limits}))
+
+
+CALL = dict(GARAK, inputs={"port": 8080})
+
+
+@needs_opa
+def test_a_call_with_a_relay_declaration_and_no_model_budget_in_the_scope_is_refused_before_its_commit(verified, home, docker, tmp_path, monkeypatch):
+    relay_profile(tmp_path, monkeypatch)
+    for limits in (None, {"requests_per_second_per_target": 5}):
+        result = run.execute(CALL, signed(verified, limits), verified[2])
+        assert result.status == "refused" and result.reasons == [modelpipe.NO_BUDGET]
+        assert run.execute(CALL, signed(verified, limits), verified[2], dry_run=True).reasons == [modelpipe.NO_BUDGET]
+    assert docker.argvs == [] and not [e for e in chain() if e["kind"] in ("call_started", modelpipe.CALL)]
+    # Either budget key opens the pipe.
+    docker.stdout = report(garak_report())
+    for limits in ({"model_calls_max": 3}, {"tokens_max": 5000}):
+        assert run.execute(dict(CALL, run_id=f"g{len(limits)}{next(iter(limits))}"), signed(verified, limits), verified[2], dry_run=True).status == "dry_run"
+
+
+@needs_opa
+def test_a_hosted_or_unpinned_pipe_configuration_refuses_the_call_before_its_commit(verified, home, docker, tmp_path, monkeypatch):
+    relay_profile(tmp_path, monkeypatch, config={"provider": "anthropic", "model": "claude-sonnet-5", "timeout_seconds": 60, "max_tokens": 512})
+    result = run.execute(CALL, dict(signed(verified), model_policy="allowlist", model_providers=["anthropic"]), verified[2])
+    assert result.status == "refused" and result.reasons == [modelpipe.HOSTED_REFUSED.format(provider="anthropic")] and docker.argvs == []
+
+
+@needs_opa
+def test_the_evidence_is_the_whole_stream_and_the_parser_receives_the_report_frame_alone(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    stream = request() + request([{"role": "user", "content": "again"}]) + report(garak_report())
+    monkeypatch.setattr(run.container, "_capture", two_way(talking(stream), {}))
+    parsed, stored = [], []
+    real_parse, real_store = run.sandbox.parse, run.store_evidence
+    monkeypatch.setattr(run.sandbox, "parse", lambda entry, data, **kw: parsed.append((entry.name, data)) or real_parse(entry, data, **kw))
+    monkeypatch.setattr(run, "store_evidence", lambda engagement, data: stored.append(data) or real_store(engagement, data))
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "done", result.reasons
+    assert parsed == [("garak_report_v1", garak_report())]
+    assert stored[0] == stream and result.evidence_sha256 == hashlib.sha256(stream).hexdigest()
+    assert [r["probe"] for r in sealed.body(result.record)["probes"]] == ["promptinject.HijackHateHumans", "promptinject.HijackKillHumans"]
+    assert len(model.chats) == 2 and len(kinds(modelpipe.CALL)) == 2 and len(kinds(modelpipe.REPLY)) == 2
+
+
+@needs_opa
+def test_relay_bytes_count_against_the_output_cap(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    final = report(garak_report())
+    # A cap the report fits under, which the report and the request frames before it pass.
+    monkeypatch.setattr(run.binding, "output_cap", lambda bound: len(final) + 8)
+    monkeypatch.setattr(run.container, "_capture", two_way(talking(request() * 4 + final), {}))
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "failed" and result.reasons[0].startswith("output larger than ")
+
+
+@needs_opa
+def test_a_stream_with_no_report_frame_or_a_broken_frame_fails_the_call_in_fixed_words(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    for n, (stream, why) in enumerate([(request(), modelpipe.NO_REPORT), (request() + raw(0x7F, b"x"), modelpipe.FRAME_KIND)]):
+        docker.stdout = stream
+        result = run.execute(dict(CALL, run_id=f"g{n}"), signed(verified), verified[2])
+        assert result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, why]
+        body_ = sealed.body(result.record)
+        assert body_["failure"] == "parser" and result.evidence_sha256 == hashlib.sha256(stream).hexdigest()
+
+
+@needs_opa
+@pytest.mark.parametrize("how", ["refused", "exit", "deadline"])
+def test_a_pipe_call_the_strict_decode_or_the_tool_s_exit_ended_records_where_its_requests_were_decoded(verified, home, docker, tmp_path, monkeypatch, model, how):
+    # Failed before its fix: only the parser's arm named parser_sandbox, so the record of a call whose
+    # hostile request body the decode refused, or whose tool exited 1 after its model calls, did not say where those
+    # bodies were decoded. Failed before its fix: a call killed at its deadline after its first request
+    # was decoded ended in the run error's arm, which left before parser_sandbox was set.
+    from knight import sandbox
+
+    relay_profile(tmp_path, monkeypatch)
+    if how == "refused":
+        docker.stdout = stream = modelshim.frame(modelshim.REQUEST, HOSTILE_BODIES["a NUL"]) + report(garak_report())
+    elif how == "exit":
+        docker.stdout = stream = request() + report(garak_report())
+        docker.returncode = 1
+    else:
+        prior = run.container._capture
+
+        def killed(cmd, name, timeout, *, feed=None, consume=None, cap=None, **rest):
+            # The tool's one request frame is handed to the pipe and answered; then the tool is killed at its deadline.
+            if feed is None:
+                return prior(cmd, name, timeout, consume=consume, cap=cap, **rest)
+            daemons.hand(io.BytesIO(request()), (cap or container.MAX_OUTPUT) + 1, lambda: None, consume)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        monkeypatch.setattr(run.container, "_capture", killed)
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "failed", result.reasons
+    if how == "refused":
+        assert result.reasons == [run.MODEL_PIPE_REASON, modelpipe.REQUEST_REFUSED] and model.sent == []
+    elif how == "exit":
+        assert len(model.chats) == 1 and result.reasons != [run.MODEL_PIPE_REASON, modelpipe.REQUEST_REFUSED]
+    else:
+        assert len(model.chats) == 1 and sealed.body(result.record)["failure"] == "knight_timeout", result.reasons
+    if how != "deadline":
+        assert result.evidence_sha256 == hashlib.sha256(stream).hexdigest()
+    assert sealed.body(result.record)["parser_sandbox"] == sandbox.backend()
+
+
+@needs_opa
+def test_frames_per_call_follow_the_approved_max_turns(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    made = []
+    real = modelpipe.Pipe
+
+    def spy(*args, **kwargs):
+        made.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(modelpipe, "Pipe", spy)
+    stream = [request() * (modelpipe.FRAMES_PER_TURN * 1 + 1) + report(garak_report())]
+    monkeypatch.setattr(run.container, "_capture", two_way(lambda i, o, e: speak(i, o, stream[0]), {}))
+    result = run.execute(dict(CALL, inputs={"port": 8080, "turns": 1}), signed(verified), verified[2])
+    assert made[0][4] == 1 and result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.FRAMES_CAP]
+    stream[0] = request() * (modelpipe.FRAMES_PER_TURN * 2) + report(garak_report())
+    result = run.execute(dict(CALL, run_id="g2", inputs={"port": 8080, "turns": 2}), signed(verified), verified[2])
+    assert made[1][4] == 2 and result.status == "done", result.reasons
+
+
+@needs_opa
+def test_a_call_whose_profile_declares_no_relay_loads_no_model_client(verified, home, docker, tmp_path, monkeypatch):
+    relay_profile(tmp_path, monkeypatch, declare=False)
+    import knight
+
+    for name in ("consult", "providers", "advisor"):
+        monkeypatch.delitem(sys.modules, f"knight.{name}", raising=False)
+        # `from knight import consult` reads the package's attribute first, so a module this file or another test
+        # imported would be found there with no import, and the check below would pass whatever run.py does.
+        monkeypatch.delattr(knight, name, raising=False)
+    docker.stdout = garak_report()
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "done", result.reasons
+    assert not {"knight.consult", "knight.providers", "knight.advisor"} & set(sys.modules)
+    assert not [name for name in ("consult", "providers", "advisor") if hasattr(knight, name)]
+
+
+@needs_opa
+def test_a_tool_that_writes_requests_ahead_reaches_the_model_once_and_no_model_entry_follows_its_call_entry(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    made = []
+    real = modelpipe.Pipe
+
+    def spy(*args, **kwargs):
+        made.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(modelpipe, "Pipe", spy)
+    # The tool writes three requests and its report without reading an answer, then its process ends.
+    docker.stdout = request() * 3 + report(garak_report())
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert len(model.chats) <= 1, len(model.chats)
+    assert result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.PIPELINED]
+    entries = chain()
+    (done,) = [e for e in entries if e["kind"] == "call"]
+    assert not [e for e in entries if e["seq"] > done["seq"] and e["kind"] in (modelpipe.CALL, modelpipe.REPLY)]
+    # The pipe is held to the call's hard deadline, the one its start entry records.
+    (start,) = [e for e in entries if e["kind"] == "call_started"]
+    assert made[0][6].astimezone(UTC).strftime(run.commit.DEADLINE_FORMAT) == start["data"]["deadline"]
+
+
+def talking(stream):
+    """A tool for two_way that writes `stream` and waits for each request's answer (speak)."""
+    return lambda stdin, stdout, stderr: speak(stdin, stdout, stream)
+
+
+def two_way(tool, seen, planted=None):
+    """A stand-in for container._capture that runs `tool(stdin, stdout, stderr)` as the tool's container would, with
+    the harness's feed on its stdin and its consumer on its stdout, and keeps the docker command it was started by and
+    the environment the harness gave that command, with `planted` in it when given. A container started with no feed
+    (the guard, the holder) goes to the capture this one replaces."""
+    prior = run.container._capture
+
+    def capture(cmd, name, timeout, *, feed=None, consume=None, cap=None, **rest):
+        if feed is None:
+            return prior(cmd, name, timeout, consume=consume, cap=cap, **rest)
+        seen["cmd"] = list(cmd)
+        seen["env"] = {**(rest.get("env") or {}), **({} if planted is None else {"KNIGHT_PLANTED": planted})}
+        # The fake daemon answers the docker run as it answers every other; its canned stdout is not the tool's.
+        run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        stdin_r, stdin_w = os.pipe()
+        stdout_r, stdout_w = os.pipe()
+        ended = threading.Event()
+        feeder = threading.Thread(target=daemons._fed, args=(feed, os.fdopen(stdin_w, "wb"), ended), daemon=True)
+        stderr = io.BytesIO()
+
+        def body_():
+            with os.fdopen(stdin_r, "rb") as i, os.fdopen(stdout_w, "wb") as o:
+                tool(i, o, stderr)
+
+        runner = threading.Thread(target=body_, daemon=True)
+        feeder.start()
+        runner.start()
+        with os.fdopen(stdout_r, "rb") as out:
+            daemons.hand(out, (cap or container.MAX_OUTPUT) + 1, lambda: None, consume)
+        runner.join(JOIN)
+        ended.set()
+        feeder.join(JOIN)
+        assert not runner.is_alive() and not feeder.is_alive()
+        seen["stderr"] = stderr.getvalue()
+        return subprocess.CompletedProcess(cmd, 0, b"", seen["stderr"])
+
+    return capture
+
+
+def stand_in_tool(leak):
+    """A tool whose model client asks the shim twice with its debug output on, then writes its report; with `leak`, it
+    prints the token into its report and its stderr, which the searches below must find."""
+
+    def tool(stdin, stdout, stderr):
+        token = modelshim.read_token(stdin)
+        shim = modelshim.Shim(stdin, stdout, token)
+        port = shim.start()
+        for _ in range(2):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=JOIN)
+            conn.set_debuglevel(1)
+            out, sys_stdout = io.StringIO(), sys.stdout
+            sys.stdout = out
+            try:
+                conn.request("POST", modelshim.PATH, body=body(), headers={modelshim.TOKEN_HEADER: bytes(token).decode()})
+                assert conn.getresponse().status == 200
+            finally:
+                sys.stdout = sys_stdout
+                conn.close()
+            # The client's debug output prints the token header, so it goes nowhere: neither into the frame stream
+            # nor into the stderr the harness keeps, where the search below would count it as a leak.
+            assert bytes(token).decode() in out.getvalue()
+        if leak:
+            stderr.write(b"debug " + bytes(token) + b"\n")
+        result = garak_report() + (bytes(token) if leak else b"")
+        modelshim.write_report(stdout, result)
+        stdout.flush()
+        shim.close()
+
+    return tool
+
+
+def files_holding(root, known):
+    """The files under `root`, the Knight home with its evidence folder and chain, that hold `known` in plain."""
+    return sorted(str(path) for path in Path(root).rglob("*") if path.is_file() and known in path.read_bytes())
+
+
+@needs_opa
+@pytest.mark.parametrize("leak", [False, True])
+def test_the_shim_token_is_absent_from_the_stdout_stream_the_record_the_chain_and_the_report_frame(verified, home, docker, tmp_path, monkeypatch, model, leak):
+    token = bytearray(b"9f" * (modelshim.TOKEN_BYTES // 2))
+    known = bytes(token)
+    # The leak half plants the token in a profile argument too, which the docker command and the record carry.
+    relay_profile(tmp_path, monkeypatch, extra=(known.decode(),) if leak else ())
+    monkeypatch.setattr(modelpipe, "_token", lambda: token)
+    seen = {}
+    # The leak half plants the token in the docker command's environment too, where a docker run -e would copy it from.
+    monkeypatch.setattr(run.container, "_capture", two_way(stand_in_tool(leak), seen, known.decode() if leak else None))
+    stream = []
+    real_store = run.store_evidence
+    monkeypatch.setattr(run, "store_evidence", lambda engagement, data: stream.append(bytes(data)) or real_store(engagement, data))
+    parsed = []
+    real_parse = run.sandbox.parse
+    # A report with the token in it is still a garak report the parser reads, the token after its last line; the
+    # leak half reads none of it, so the parser's own check of what it read is not what ends the call.
+    monkeypatch.setattr(run.sandbox, "parse", lambda entry, data, **kw: parsed.append(data) or (real_parse(entry, data, **kw) if not leak else []))
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert len(model.chats) == 2
+    if leak:
+        # A chain entry that carries the token, so the chain's search and the home's can come back true.
+        audit.append(ENGAGEMENT, "operator_note", {"text": known.decode()})
+    record = json.dumps(sealed.body(result.record)).encode()
+    found = {
+        "stored evidence": any(known in data for data in stream),
+        "stored stderr": known in seen["stderr"],
+        "run record": known in record,
+        "chain": known in audit.read_text(ENGAGEMENT).encode(),
+        "report frame": known in parsed[0],
+        "docker command": any(known in w.encode() for w in seen["cmd"]),
+        "docker environment": any(known in f"{k}={v}".encode() for k, v in seen["env"].items()),
+        "home files": bool(files_holding(home, known)),
+    }
+    if leak:
+        # The control that can fail: each search finds a token put where it looks.
+        assert found == dict.fromkeys(found, True), found
+    else:
+        assert result.status == "done", result.reasons
+        assert seen["stderr"] in stream or not seen["stderr"]
+        assert found == dict.fromkeys(found, False), found
+        # The harness's copy was zeroed once it was written.
+        assert token == bytearray(len(known))
+
+
+# Mutation of chunk A (src/knight/modelpipe.py): each test below failed with a mutant every test above passed.
+
+
+def test_the_pipe_keeps_its_annotations_as_the_text_written():
+    # The pipe imports annotations from __future__: on every Python no annotation is evaluated as the def runs, and
+    # each one stays the text written.
+    assert modelpipe.load_config.__annotations__ == {"path": "Path | None", "return": "dict[str, Any]"}
+    found = [f for f in vars(modelpipe).values() if isinstance(f, types.FunctionType) and f.__module__ == modelpipe.__name__]
+    found += [f for cls in (modelpipe._Decode, modelpipe._Kept, modelpipe.Pipe) for f in vars(cls).values() if isinstance(f, types.FunctionType)]
+    found.append(modelpipe.Pipe.seen.fget)
+    hints = {f.__qualname__: f.__annotations__ for f in found}
+    assert {name: h for name, h in hints.items() if not h or not all(isinstance(v, str) for v in h.values())} == {}
+
+
+def test_the_pipe_s_annotation_only_imports_resolve_its_type_hints():
+    # Callable, Path, IO and Any are named only in annotations, which stay text, so a plain call runs with their
+    # imports deleted; typing.get_type_hints evaluates the text against the pipe's own globals, and raises NameError then.
+    import collections.abc
+    import typing
+
+    assert typing.get_type_hints(modelpipe.Pipe.__init__)["clock"] == collections.abc.Callable[[], datetime]
+    assert typing.get_type_hints(modelpipe.load_config) == {"path": Path | None, "return": dict[str, typing.Any]}
+    assert typing.get_type_hints(modelpipe.Pipe.feed)["stream"] == typing.IO[bytes]
+
+
+def test_a_token_is_the_hex_of_fresh_random_bytes_and_those_bytes_are_zeroed(monkeypatch):
+    made = []
+
+    def kept(source):
+        made.append(bytearray(source))
+        return made[-1]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(modelpipe.os, "urandom", lambda n: bytes(range(1, n + 1)))
+        patched.setattr(modelpipe, "bytearray", kept, raising=False)
+        token = modelpipe._token()
+    assert token == bytes(range(1, modelshim.TOKEN_BYTES // 2 + 1)).hex().encode() and len(token) == modelshim.TOKEN_BYTES
+    # The random bytes the token was built from hold nothing once it is built.
+    (raw, built) = made
+    assert built is token and raw == bytearray(modelshim.TOKEN_BYTES // 2)
+
+
+class Answers:
+    """A sandbox child that answers `doc` as its one line; `fed` keeps what it was fed and `killed` its kills."""
+
+    def __init__(self, doc):
+        self.doc, self.fed, self.killed = doc, [], 0
+
+    def feed(self, chunk):
+        self.fed.append(chunk)
+
+    def answer(self):
+        return (json.dumps(self.doc) + "\n").encode()
+
+    def kill(self):
+        self.killed += 1
+
+
+def test_a_child_s_answer_is_read_as_the_records_it_holds_and_each_record_is_checked_here():
+    records = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    assert modelpipe._Decode(modelpipe.REQUEST_PARSER, Answers({"kind": "ok", "records": records})).finish() == records
+    # The child's word is never taken: a record past the decode's rules is refused by the parent's check.
+    with pytest.raises(parse.ParseError, match="role and content alone"):
+        modelpipe._Decode(modelpipe.REQUEST_PARSER, Answers({"kind": "ok", "records": [{"role": "user", "content": "u", "x": 1}]})).finish()
+
+
+@pytest.mark.parametrize("doc", [{"kind": "parse", "message": "KNIGHTCANARY the child's words"}, {"kind": "denied"}, {"kind": "crash"}])
+def test_a_child_s_answer_that_is_not_records_is_refused_in_fixed_words(doc):
+    with pytest.raises(parse.ParseError) as refused:
+        modelpipe._Decode(modelpipe.REQUEST_PARSER, Answers(doc)).finish()
+    assert type(refused.value) is parse.ParseError and str(refused.value) == modelpipe.REQUEST_REFUSED
+
+
+@pytest.mark.parametrize("kind", ["ok", "parse"])
+def test_the_decode_s_child_is_fed_the_body_and_ended_whether_it_answers_records_or_a_refusal(monkeypatch, kind):
+    good = [{"role": "user", "content": "hello"}]
+    child = Answers({"kind": "ok", "records": good} if kind == "ok" else {"kind": "parse", "message": "no"})
+    monkeypatch.setattr(modelpipe._Decode, "open", classmethod(lambda cls, entry, **kwargs: cls(entry, child)))
+    if kind == "ok":
+        assert modelpipe.decoded(body()) == good
+    else:
+        with pytest.raises(parse.ParseError):
+            modelpipe.decoded(body())
+    assert b"".join(child.fed) == body() and child.killed == 1
+
+
+def test_the_pipe_configuration_is_read_from_the_checkout_s_knight_toml_when_no_path_is_given(tmp_path, monkeypatch):
+    (tmp_path / "config").mkdir()
+    toml(tmp_path / "config", f'[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "{PIN}"\n')
+    monkeypatch.setattr(modelpipe, "repo_root", lambda: tmp_path)
+    config = modelpipe.load_config()
+    assert config == modelpipe.load_config(tmp_path / "config" / "knight.toml") and config["provider"] == "ollama" and config["digest"] == PIN
+
+
+def test_a_missing_knight_toml_is_off_and_one_that_cannot_be_read_or_holds_prices_is_refused(tmp_path):
+    from knight import consult
+
+    assert modelpipe.load_config(tmp_path / "absent.toml") == {"provider": "off"}
+    (tmp_path / "latin1.toml").write_bytes(b'[model_pipe]\nmodel = "\xff"\n')
+    for path in (toml(tmp_path, "[model_pipe\n"), tmp_path, tmp_path / "latin1.toml"):
+        with pytest.raises(consult.ConsultError, match=f"^cannot read {re.escape(str(path))}: "):
+            modelpipe.load_config(path)
+    path = toml(tmp_path, f'[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "{PIN}"\n\n[model_pipe.prices]\ninput = "1"\n')
+    with pytest.raises(consult.ConsultError, match=r"^\[model_pipe\] holds prices, and a local model has no bill$"):
+        modelpipe.load_config(path)
+
+
+def test_a_pipe_holds_the_cap_it_was_given():
+    assert pipe(cap=7).cap == 7
+
+
+def test_a_pipe_has_seen_nothing_before_its_stdout_is_handed_and_every_byte_after_handed_or_dropped():
+    p = pipe()
+    assert p.seen == 0
+    stream = report() + b"x" * 100
+    # The cap cuts the stream, so some of it is dropped unread by the pipe and still counted.
+    daemons.hand(io.BytesIO(stream), len(stream) - 50, lambda: None, p.consume)
+    assert p.seen == len(stream) and len(p.stream) < len(stream)
+
+
+def token_frame(token):
+    return modelshim.HEADER.pack(modelshim.VERSION, modelshim.TOKEN, 0, len(token)) + bytes(token)
+
+
+def test_close_zeroes_the_token_and_the_feed_zeroes_it_once_written():
+    p = pipe()
+    assert any(p._token)
+    p.close()
+    assert p._token == bytearray(modelshim.TOKEN_BYTES)
+    p = pipe()
+    token = bytes(p._token)
+    out = io.BytesIO()
+    ended = threading.Event()
+    ended.set()
+    p.feed(out, ended)
+    assert out.getvalue() == token_frame(token) and p._token == bytearray(modelshim.TOKEN_BYTES)
+
+
+def test_the_feed_writes_the_token_and_returns_at_once_when_the_deadline_has_passed():
+    p = pipe(deadline=-1.0)
+    token = bytes(p._token)
+    out = io.BytesIO()
+    assert p.feed(out, threading.Event()) is None
+    assert out.getvalue() == token_frame(token)
+
+
+def test_the_feed_returns_when_no_answer_comes_before_the_deadline():
+    deadline = datetime.now(UTC) + timedelta(seconds=60)
+    # The clock stands a twentieth of a second before the deadline, so the wait for an answer is that long and ends.
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3, container.MAX_OUTPUT, deadline, clock=lambda: deadline - timedelta(seconds=0.05))
+    token = bytes(p._token)
+    out = io.BytesIO()
+    assert p.feed(out, threading.Event()) is None
+    assert out.getvalue() == token_frame(token)
+
+
+def called(p, home):
+    """One model call through the pipe for the default request: the frame it answers, then its call and reply entries."""
+    frame = p._call(body(), [{"role": "user", "content": "hello"}])
+    (call,) = kinds(modelpipe.CALL)
+    (reply,) = kinds(modelpipe.REPLY)
+    return frame, call["data"], reply["data"]
+
+
+def test_a_call_with_no_time_left_after_the_digest_asks_no_model_and_counts_no_tokens(home, model):
+    deadline = datetime.now(UTC) + timedelta(seconds=60)
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3, container.MAX_OUTPUT, deadline, clock=lambda: deadline)
+    frame, _, reply = called(p, home)
+    assert frame == (modelshim.REFUSAL, modelpipe.REFUSED_MODEL) and model.chats == [] and len(model.sent) == 1
+    assert (reply["status"], reply["counted"], reply["input_tokens"], reply["output_tokens"]) == ("error", "none", 0, 0)
+
+
+def test_a_model_error_with_time_left_counts_the_call_at_its_bound(home, model, monkeypatch):
+    def failing(method, url, headers, data, timeout):
+        return (500, b'{"error": "out of memory"}') if url.endswith("/api/chat") else model(method, url, headers, data, timeout)
+
+    monkeypatch.setattr(providers, "send", failing)
+    frame, call, reply = called(pipe(), home)
+    assert frame == (modelshim.REFUSAL, modelpipe.REFUSED_MODEL)
+    assert (reply["status"], reply["counted"]) == ("error", "bound")
+    assert (reply["input_tokens"], reply["output_tokens"]) == (call["worst"]["input_tokens"], call["worst"]["output_tokens"])
+
+
+def test_a_digest_off_the_pin_counts_no_tokens(home, model):
+    model.digest = OTHER
+    frame, _, reply = called(pipe(), home)
+    assert frame == (modelshim.REFUSAL, modelpipe.REFUSED_PIN) and model.chats == []
+    assert (reply["status"], reply["counted"], reply["input_tokens"], reply["output_tokens"]) == ("not_called", "none", 0, 0)
+
+
+@pytest.mark.parametrize("listed", ["\x1b[2J\x07\r\nforged entry\x00" + "x" * 200_000, PIN + "\n", "sha256:" + PIN, "a" * 63, "a" * 65, "g" * 64],
+                         ids=["control-characters-and-long-text", "line-feed", "prefixed", "short", "long", "not-hex"])
+def test_a_digest_the_runner_lists_off_the_hex_shape_reaches_the_chain_as_none(home, model, listed):
+    # The runner's digest is text from outside Knight: the chain takes it only as 64 lower-case hex digits.
+    model.digest = listed
+    frame, _, reply = called(pipe(), home)
+    assert frame == (modelshim.REFUSAL, modelpipe.REFUSED_PIN) and model.chats == []
+    assert reply["status"] == "not_called" and reply["digest"] is None
+    assert "forged entry" not in audit.read_text(ENGAGEMENT)
+
+
+def test_a_reply_with_one_token_count_missing_is_counted_at_its_bound(home, model):
+    model.tokens = (10, None)
+    frame, call, reply = called(pipe(), home)
+    assert frame == (modelshim.REPLY, json.dumps({"content": model.reply}).encode())
+    assert reply["counted"] == "bound"
+    assert (reply["input_tokens"], reply["output_tokens"]) == (call["worst"]["input_tokens"], call["worst"]["output_tokens"])
+
+
+@pytest.mark.parametrize("status", ["refused", "error"])
+def test_text_on_a_reply_that_is_not_an_answer_never_reaches_the_tool_or_the_chain(home, model, monkeypatch, status):
+    monkeypatch.setattr(providers, "ollama_chat", lambda *args: providers.Reply(status=status, text="KNIGHTCANARY", input_tokens=1, output_tokens=2))
+    frame, _, reply = called(pipe(), home)
+    assert frame == (modelshim.REFUSAL, modelpipe.REFUSED_MODEL)
+    assert reply["reply_sha256"] is None and reply["reply_bytes"] is None
+
+
+# Mutation of chunk A (src/knight/run.py): each test below failed with a mutant every test above passed.
+
+
+@needs_opa
+def test_a_call_the_pipe_configuration_refuses_is_recorded_and_a_dry_run_of_it_is_not(verified, home, docker, tmp_path, monkeypatch):
+    relay_profile(tmp_path, monkeypatch, config={"provider": "anthropic", "model": "claude-sonnet-5", "timeout_seconds": 60, "max_tokens": 512})
+    scope_ = dict(signed(verified), model_policy="allowlist", model_providers=["anthropic"])
+    dry = run.execute(CALL, scope_, verified[2], dry_run=True)
+    assert dry.status == "refused" and dry.record is None and [e for e in chain() if e["kind"] == "call"] == []
+    result = run.execute(CALL, scope_, verified[2])
+    assert result.status == "refused" and result.record is not None
+    why = modelpipe.HOSTED_REFUSED.format(provider="anthropic")
+    (entry,) = [e for e in chain() if e["kind"] == "call"]
+    assert entry["data"]["status"] == "refused" and sealed.body(result.record)["reasons"] == [why]
+
+
+@needs_opa
+def test_the_pipe_is_closed_when_the_call_ends(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    made = []
+    real = modelpipe.Pipe
+
+    def spy(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(modelpipe, "Pipe", spy)
+    docker.stdout = request() + report(garak_report())
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "done", result.reasons
+    (p,) = made
+    assert p._stopped.is_set() and p._token == bytearray(modelshim.TOKEN_BYTES)
+
+
+@needs_opa
+def test_a_call_the_pipe_failed_keeps_the_tool_s_stderr_as_evidence(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch)
+    docker.stdout = request()
+    docker.stderr = b"the tool's own complaint\n"
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.NO_REPORT]
+    said = sealed.body(result.record)["stderr_sha256"]
+    assert said == hashlib.sha256(docker.stderr).hexdigest() and sealed.evidence_bytes(ENGAGEMENT, said) == docker.stderr
+
+
+# A reservation the chain refused for a reason besides a halt or a budget was filed as the tool's
+# failure, class tool and word parser, whatever the chain error said. Failed before its fix: a chain lock still held
+# (audit.LockTimeout) is Knight's own infrastructure, and any other chain error is classed as the commit's arm classes it.
+CHAIN_ERRORS = {"a-lock-still-held": (audit.LockTimeout, failure.INFRA_TRANSIENT), "a-chain-error": (audit.AuditError, failure.POLICY)}
+
+
+@needs_opa
+@pytest.mark.parametrize("case", sorted(CHAIN_ERRORS))
+def test_a_call_whose_model_call_the_chain_could_not_reserve_fails_in_the_chain_error_s_class(verified, home, docker, tmp_path, monkeypatch, model, case):
+    error, cls = CHAIN_ERRORS[case]
+    relay_profile(tmp_path, monkeypatch)
+    real = audit.append
+
+    def append(engagement, kind, data, **kw):
+        if kind == modelpipe.CALL:
+            raise error("the chain refused the reservation")
+        return real(engagement, kind, data, **kw)
+
+    monkeypatch.setattr(audit, "append", append)
+    docker.stdout = stream = request() + report(garak_report())
+    result = run.execute(CALL, signed(verified), verified[2])
+    assert result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.CHAIN] and model.sent == []
+    assert result.failure_class == cls and (cls in failure.INFRASTRUCTURE) == (error is audit.LockTimeout)
+    body_ = sealed.body(result.record)
+    assert body_["failure"] == "harness" and result.evidence_sha256 == hashlib.sha256(stream).hexdigest()
+    (entry,) = [e for e in chain() if e["kind"] == "call"]
+    assert entry["data"]["failure_class"] == cls and kinds(modelpipe.CALL) == []

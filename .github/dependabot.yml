@@ -42,6 +42,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # PyRIT's lock file, compiled from requirements.in and overrides.txt with hashes (pyrit/README.md).
+  - package-ecosystem: pip
+    directory: /pyrit
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # naabu is built from source against this module file (naabu/Dockerfile).
   - package-ecosystem: gomod
     directory: /naabu
@@ -73,6 +79,7 @@ updates:
       - /agent-probe
       - /agent-scan
       - /broker
+      - /canary
       - /crawler
       - /egress
       - /garak
@@ -93,6 +100,7 @@ updates:
       - /nuclei
       - /oast
       - /osint
+      - /pyrit
       - /replay
       - /zap
       - /zap-active

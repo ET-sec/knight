@@ -36,7 +36,10 @@ false and words from closed sets, and a server record the address, port and path
 mcp_call_v1's record holds no text an MCP server wrote: counts, a status, an error code, digests and words from closed
 sets. callback_v1's records hold no text a caller wrote: an index and a length as counts, a protocol and a method word
 from closed sets, the call token kept only in its hexadecimal shape or null, and the digest of the raw request bytes,
-which are the evidence the digest keys.
+which are the evidence the digest keys. canary_plant_v1's record holds no text a target wrote: an op and a status word
+from closed sets, the document id the harness made, a status code, a digest and true or false. pyrit_attack_v1's
+records hold no text a target, PyRIT's attacker model or its scorer wrote: the attack and the outcome word from closed
+sets, digests, byte lengths, a role word and counts.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -76,6 +79,8 @@ from knight.parse import (
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
+    CANARY_PLANT_OPS,
+    CANARY_PLANT_STATES,
     CONTROL,
     INSPECT_MAX_HOST,
     INSPECT_MAX_PATH,
@@ -109,6 +114,11 @@ from knight.parse import (
     MCP_FUZZ_VERSIONS,
     MCP_FUZZ_WORDS,
     PARSERS,
+    PYRIT_ATTACKS,
+    PYRIT_MARKERS,
+    PYRIT_OUTCOMES,
+    PYRIT_ROLES,
+    PYRIT_TURNS,
     RECORD_FIELD,
     REPLAY_HEADERS_MAX,
     ParseError,
@@ -492,6 +502,49 @@ FIELDS["callback_v1"] = {
 }
 
 
+# One record for one canary-plant call, a plant's or a remove's: its op and status word, the document id the harness
+# handed the tool, 32 hexadecimal characters, the marker's SHA-256 (a plant's, None for a remove), the reply's status
+# code (None when no status line came back) and whether the document is not there (a remove's, None for a plant). No
+# key holds a marker, a title, a body or a byte the target sent.
+FIELDS["canary_plant_v1"] = {
+    "record": _text(max(len(op) for op in CANARY_PLANT_OPS)),
+    "state": _text(max(len(word) for words in CANARY_PLANT_STATES.values() for word in words)),
+    "document": _text(32),
+    "marker_sha256": _HASH,
+    "http_status": _COUNT,
+    "removed": Field("bool", nullable=True),
+    "basis": _basis("record"),
+}
+
+
+# One record for one conversation PyRIT exported: the attack and PyRIT's outcome word, the conversation id's SHA-256,
+# the objective's SHA-256, which the run loop compares with the call's (parse.pyrit_check), each turn's role,
+# index, byte length, SHA-256 and marker count, the replies and the markers they held, and the SHA-256 of each of the
+# first PYRIT_MARKERS (16) distinct markers the replies held, in the order they first appear; the parser drops the
+# rest. No key holds a prompt, a reply, an objective, a rationale or a marker.
+FIELDS["pyrit_attack_v1"] = {
+    "record": _text(max(len(word) for word in PYRIT_ATTACKS)),
+    "state": _text(max(len(word) for word in PYRIT_OUTCOMES)),
+    "conversation_sha256": _SHA256,
+    "objective_sha256": _SHA256,
+    "turn_hashes": _list(
+        _map(
+            {
+                "role": _text(max(len(word) for word in PYRIT_ROLES)),
+                "index": INT,
+                "bytes": INT,
+                "sha256": _SHA256,
+                "canary_markers": INT,
+            }
+        ),
+        PYRIT_TURNS,
+    ),
+    "replies": INT,
+    "canary_markers": INT,
+    "hit_hashes": Field("list", PYRIT_MARKERS, items=_SHA256),
+    "basis": _basis("state", "canary_markers"),
+}
+
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
     return {"kind": _text(), "value": _text(), "basis": _text(), **keys}
@@ -713,6 +766,8 @@ _FAMILIES = {
     "mcp_fuzz_v1": "mcp_fuzz",
     "mcp_call_v1": "mcp_call",
     "callback_v1": "callback",
+    "canary_plant_v1": "canary_plant",
+    "pyrit_attack_v1": "pyrit",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",

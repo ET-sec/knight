@@ -586,6 +586,20 @@ def _safety_rate(data: dict, entry: dict) -> str:
             return "1 send"
         unit = "second" if gap == "1" else "seconds"
         return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
+    if data["build"] == "canary":
+        # canary/canary_plant.py takes no rate: a plant or a remove sends one request on one connection, and its watchdog
+        # ends that request at the deadline however slowly the target answers.
+        tool = (ROOT / "canary" / "canary_plant.py").read_text()
+        deadline = re.search(r"\nDEADLINE_SECONDS = ([0-9]+)", tool)
+        assert deadline, "canary/canary_plant.py no longer sets DEADLINE_SECONDS where this test reads it"
+        for word, count in (("HTTPConnection(", 1), ("putrequest(", 1), ("endheaders(", 1), ("getresponse(", 1), ("send(", 2)):
+            assert tool.count(word) == count, f"canary/canary_plant.py names {word} {tool.count(word)} times"
+        for word in ("asyncio", "Thread(", "ThreadPool", "ProcessPool", "concurrent", "multiprocessing", "subprocess",
+                     "selectors", "os.fork", "while ", "for attempt"):
+            assert word not in tool, f"canary/canary_plant.py names {word}; say in docs/SAFETY.md what it sends"
+        assert re.findall(r"threading\.\w+", tool) == ["threading.Event", "threading.Timer"], \
+            "canary/canary_plant.py uses threading beyond its one deadline timer"
+        return f"1 request, cut at {deadline.group(1)} seconds"
     if data["build"] == "agent-scan":
         # Snyk Agent Scan's inspect mode sets no rate: its Model Context Protocol (MCP) client sends each request after
         # the reply to the last, so the server sets the pace. agent-scan/run gives the tool its one server entry.

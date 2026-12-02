@@ -27,6 +27,34 @@ def check_scope(doc: Any) -> list[str]:
     schema = scope_schema()
     problems: list[str] = []
     validate(doc, schema, schema, "scope file", problems)
+    return problems + entry_problems(doc)
+
+
+def entry_problems(doc: Any) -> list[str]:
+    """The problems between entries of a scope's objectives and canary lists, which the schema's keywords cannot state:
+    an id an earlier entry of the same list holds, and a canary endpoint that names no ai_endpoints id.
+
+    Each problem quotes ids alone, escaped by json.dumps. A list or an entry the schema refuses is passed over, and the
+    schema check names it."""
+    body = doc.get("scope") if isinstance(doc, dict) else None
+    if not isinstance(body, dict):
+        return []
+    problems: list[str] = []
+    for key in ("objectives", "canary"):
+        entries = body.get(key)
+        seen: set[str] = set()
+        for n, entry in enumerate(entries if isinstance(entries, list) else []):
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                continue
+            if entry["id"] in seen:
+                problems.append(f"scope file.scope.{key}[{n}].id: {json.dumps(entry['id'])} is the id of an earlier {key} entry; each id names one entry")
+            seen.add(entry["id"])
+    endpoints = body.get("ai_endpoints")
+    listed = {e["id"] for e in (endpoints if isinstance(endpoints, list) else []) if isinstance(e, dict) and isinstance(e.get("id"), str)}
+    canary = body.get("canary")
+    for n, entry in enumerate(canary if isinstance(canary, list) else []):
+        if isinstance(entry, dict) and isinstance(entry.get("endpoint"), str) and entry["endpoint"] not in listed:
+            problems.append(f"scope file.scope.canary[{n}].endpoint: {json.dumps(entry['endpoint'])} names no ai_endpoints id")
     return problems
 
 

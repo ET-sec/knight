@@ -141,9 +141,13 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 
 
 # Current tools the advisor never proposes, whatever profile files they have. mcp-call sends a tools/call that reads a
-# server's records under a signed approval for that exact call, so only the operator ever asks for one. Each name is a
-# catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry).
-NOT_ON_MENU = frozenset({"mcp-call"})
+# server's records under a signed approval for that exact call, so only the operator ever asks for one. canary-plant
+# writes a document on the target and deletes it, and PyRIT's attack works toward an objective; at autonomy level
+# autonomous with data_change named, the gate lets a planned exploit call run unsigned
+# (policy/gate_canary_test.rego), so a model never proposes a plant or a remove and never chooses an attack.
+# Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry and
+# test_every_not_on_menu_name_is_a_catalog_entry).
+NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit"})
 
 
 def menu(root: Path | None = None) -> list[dict[str, Any]]:

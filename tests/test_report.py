@@ -994,6 +994,29 @@ def test_a_chain_with_the_mcp_call_field_still_builds_renders_and_lints_under_re
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
 
 
+# M5 PR2 2.2b (row 42): the plant and remove call entries carry a pairing field (plants, removes) and a plant's start
+# entry its document id (plant_doc), each composed only for those calls, so a chain with no plant keeps every entry's
+# shape and both chains MAIN_RENDERS holds render main's bytes. The test passes before and after 2.2b for that reason:
+# no call entry or start entry of these chains is a plant's or a remove's.
+@pytest.mark.parametrize("chain", ["one-entry", "three-entries"])
+def test_a_call_entry_with_no_plant_keeps_its_bytes_and_the_four_main_renders_do_not_move(home, signed, monkeypatch, frozen_table, chain):
+    held_clock(monkeypatch)
+    main_call_entries(monkeypatch)
+    if chain == "one-entry":
+        verified_csp()
+    else:
+        three_and_after()
+    entries = call_entries()
+    assert entries and not [d for d in entries if {"plants", "removes"} & set(d)]
+    assert not [d for d in started_entries() if "plant_doc" in d]
+    report = importlib.import_module("knight.report")
+    old = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/1")
+    for tier, model in (("full", old), ("sanitized", report.sanitize(old, ENGAGEMENT))):
+        name = f"report-1-{chain}-{tier}.md"
+        assert name in MAIN_RENDERS
+        assert report.render(model, tier) == (GOLDEN / name).read_bytes(), name
+
+
 # A fuzz candidate reached sections 6 and 10 through the mcp-scan
 # inventory printer, so its line read "tool name SHA-256 , signals none, description SHA-256 none" and said knight verify
 # had taken no second inventory of it, and the sanitized tier withheld its title though Knight writes it. The record here
@@ -3309,7 +3332,7 @@ def golden(name: str, raw: bytes) -> None:
 
 
 # The criteria table as it stood at 95cd4598, byte for byte, kept beside the knight.report/1 fixtures it was rendered
-# under. Main's renders print its SHA-256, so the two tests that compare them read this table in place of the live one.
+# under. Main's renders print its SHA-256, so the three tests that compare them read this table in place of the live one.
 FROZEN_TABLE = GOLDEN / "verification-95cd4598.yaml"
 FROZEN_SHA256 = "375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737"
 
@@ -5700,3 +5723,558 @@ def test_a_confirmed_probe_the_tester_rejected_is_listed_in_section_6_as_any_rej
     six = probe_section(full, 6)
     assert "Dropped:" in six and f["id"] in six and "rejected" in six and "Blind probes" not in full
     assert "zzcbpath" not in clean and "zzcbparam" not in clean
+
+
+# --- section 9: each canary plant that started and its remove -----------------
+# Section 9 reads every plant from the chain alone: a plant's call_started entry carries the document id the harness
+# made (plant_doc), its call entry its outcome, and a remove's call entry the plant it deletes (removes). A plant with
+# no finished remove is printed "planted, not removed", with its start entry, its endpoint id, its document id and its
+# outcome in fixed words. The helpers write those entries the way the run loop and knight reconcile write them. Each
+# test below failed before 2.2c: section 9 knew no plant at all.
+PLANT_CALL_ID, REMOVE_CALL_ID = test_run.PLANT_ID, "9" * 32
+# What the run loop records of a tool it killed at its timeout (container.RunError), the one reason of that call.
+PLANT_DEADLINE = "tool did not finish in 120 seconds and was killed"
+
+
+def plant_doc(call_id: str = PLANT_CALL_ID, port: int | None = 8080) -> dict:
+    """The plant_doc of the plant `call_id` as the run loop makes it, with the call's port unless `port` is None."""
+    return {"document": run.plant_document(ENGAGEMENT, "note-1", call_id), "canary": "note-1", "endpoint": "assistant",
+            **({} if port is None else {"port": port})}
+
+
+def canary_start(call_id: str = PLANT_CALL_ID, profile: str = "plant", run_id: str = "p1", address: str | None = APPROVED,
+                 port: int | None = 8080, daemon: dict | None = None) -> dict:
+    """The call_started entry of a canary-plant call as the commit writes it: a plant's carries its plant_doc, at `port`,
+    and the start names `address` as the commit names the call's resolved address, unless `address` is None, and the
+    daemon the call ran on as the commit records it, `daemon`, when one is given."""
+    sealed.key(ENGAGEMENT)
+    data = {"call_id": call_id, "run_id": run_id, "lane": "ai", "tool": "canary-plant", "profile": profile, "target": SCAN["target"],
+            **({} if address is None else {"address": address}), **({} if daemon is None else {"daemon": daemon}),
+            **({"plant_doc": plant_doc(call_id, port)} if profile == "plant" else {})}
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, data)
+
+
+def canary_outcome(start: dict, status: str, *, reasons=(), failure_class=None, reason_code=None, failure=None, removes=None,
+                   port=..., said=None) -> dict:
+    """The call entry and run record of the canary-plant call started at `start`, through the run loop's composer, with
+    the pairing field the run loop gives a call that started: `plants` for a plant, `removes` naming the plant start
+    `removes` for a remove, at `port` or, when none is given, at the plant's port, and with the tool's status word
+    `said` when one is given (a pairing field written before the status word was added holds none). Its entry."""
+    sealed.key(ENGAGEMENT)
+    data = start["data"]
+    call = {"engagement": ENGAGEMENT, "run_id": data["run_id"], "lane": "ai", "tool": "canary-plant", "profile": data["profile"],
+            "target": SCAN["target"], "resolved_address": APPROVED}
+    result = run.Result(status, call, reasons=list(reasons), failure_class=failure_class)
+    result.reason_code = reason_code
+    extra: dict = {"call_id": data["call_id"], "start_entry": start["seq"]}
+    if "plant_doc" in data:
+        extra["plants"] = {**data["plant_doc"], "marker_sha256": test_run.PLANT_MARKER_SHA if status == "done" else None}
+    if removes is not None:
+        held = removes["data"]["plant_doc"]
+        sent = held.get("port") if port is ... else port
+        extra["removes"] = {"call_id": removes["data"]["call_id"], "start_entry": removes["seq"], "document": held["document"],
+                            **({} if sent is None else {"port": sent}), **({} if said is None else {"status": said})}
+    if failure is not None:
+        extra["failure"] = failure
+    run.write_record(result, extra)
+    return last_call()
+
+
+def finished_plant(**kw) -> tuple[dict, dict]:
+    """A plant that started and finished, its start made by canary_start with `kw`: its start entry and its call entry."""
+    start = canary_start(**kw)
+    return start, canary_outcome(start, "done")
+
+
+def removed_by(plant: dict, status: str = "done", address: str | None = APPROVED, **kw) -> dict:
+    """A remove naming the plant started at `plant`, started at `address` and recorded with `status`: its call entry."""
+    return canary_outcome(canary_start(REMOVE_CALL_ID, "remove", "p2", address=address), status, removes=plant, **kw)
+
+
+def plant_ended(how: str) -> tuple[dict, dict | None]:
+    """A plant that started and ended `how`, as the run loop or knight reconcile records it: its start and outcome entries."""
+    from knight import reconcile
+
+    start = canary_start()
+    if how == "finished":
+        return start, canary_outcome(start, "done")
+    if how == "failed":
+        # The target refused the plant (the tool exited 1).
+        return start, canary_outcome(start, "failed", reasons=["the tool exited 1"], failure_class="tool", failure="tool_exit")
+    if how == "deadline":
+        return start, canary_outcome(start, "failed", reasons=[PLANT_DEADLINE], failure_class="tool", failure="knight_timeout")
+    if how == "halt":
+        return start, canary_outcome(start, "halted", reasons=["engagement lab-001 is halted"], failure_class="policy")
+    if how == "parser":
+        return start, canary_outcome(start, "failed", reasons=["parser refused the output"], failure_class="target_caused",
+                                     reason_code=run.PARSER_REFUSED, failure="parser")
+    if how == "abandoned":
+        # The process died after its commit; its daemon lists none of its containers, so reconcile closes the start.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(reconcile, "_remove", lambda recorded, call_id: (None, []))
+            reconcile.reconcile(ENGAGEMENT)
+        return start, last_call()
+    assert how == "unknown"
+    return start, None
+
+
+PLANT_OUTCOMES = {"finished": "finished", "failed": "failed", "deadline": "ended at its deadline", "halt": "ended by a halt",
+                  "parser": "refused by the parser", "abandoned": "abandoned", "unknown": "unknown outcome"}
+
+
+def plant_tiers(signed, renderer: str | None = None) -> tuple[bytes, bytes]:
+    """The full and the sanitized tier at the head, each also written and linted clean; the two renders. `renderer`
+    names the version to render, the default renderer when none."""
+    report = importlib.import_module("knight.report")
+    named = {} if renderer is None else {"renderer": renderer}
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), **named)
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+    for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    return full, clean
+
+
+def plant_rows(raw: bytes) -> list[tuple[str, str]]:
+    return rows_with(raw, 9, "Canary plant started at audit chain entry")
+
+
+def not_removed(start: dict, outcome: str, tail: str = "") -> str:
+    return (f"Canary plant started at audit chain entry {start['seq']}, endpoint assistant, document {plant_doc()['document']}: "
+            f"{outcome}; planted, not removed{tail}.")
+
+
+def test_section_9_prints_planted_not_removed_when_the_engagement_was_halted_before_the_remove(home, signed, monkeypatch):
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    start, done = finished_plant()
+    audit.halt(ENGAGEMENT, "the test is over", "tester")
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, "finished")
+        assert seqs_of(raw, row[1]) == {start["seq"], done["seq"]} and index_rows(raw)[row[1]][1] == "`call`"
+        assert done["data"]["record_sha256"] in index_rows(raw)[row[1]][4]
+
+
+def test_section_9_prints_planted_not_removed_when_the_approval_for_the_remove_expired(home, signed):
+    start, done = finished_plant()
+    # The remove's approval expired, so it was refused before it started: no start, and no pairing field.
+    refused = refused_call(reasons=("the approval expired at 2026-10-20T00:15:00Z",), failure_class="policy", run_id="p2", lane="ai",
+                           tool="canary-plant", profile="remove")
+    assert refused["data"]["start_entry"] is None and "removes" not in refused["data"]
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, "finished")
+        assert refused["seq"] not in seqs_of(raw, row[1])
+
+
+def test_section_9_prints_planted_not_removed_when_the_remove_call_failed(home, signed):
+    start, done = finished_plant()
+    failed = removed_by(start, "failed", reasons=["the tool exited 1"], failure_class="tool", failure="tool_exit")
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, "finished", f"; its remove at audit chain entry {failed['seq']} failed")
+        assert seqs_of(raw, row[1]) == {start["seq"], done["seq"], failed["seq"]}
+
+
+def test_section_9_pairs_a_finished_remove_with_its_plant_and_prints_no_warning(home, signed):
+    start, done = finished_plant()
+    removed = removed_by(start)
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == (f"Canary plant started at audit chain entry {start['seq']}, endpoint assistant, document "
+                          f"{plant_doc()['document']}: finished; removed by the call at audit chain entry {removed['seq']}.")
+        assert seqs_of(raw, row[1]) == {start["seq"], done["seq"], removed["seq"]}
+        assert {done["data"]["record_sha256"], removed["data"]["record_sha256"]} <= set(SHA.findall(index_rows(raw)[row[1]][4]))
+        assert "not removed" not in section(raw, 9)
+
+
+def remove_at_another_address() -> tuple[dict, dict]:
+    """A plant at the approved address that finished, and a remove naming it that finished at another address: the
+    plant's start and the remove's call entry."""
+    start = canary_start(address=APPROVED)
+    canary_outcome(start, "done")
+    return start, canary_outcome(canary_start(REMOVE_CALL_ID, "remove", "p2", address="172.18.0.3"), "done", removes=start)
+
+
+def remove_at_another_port() -> tuple[dict, dict]:
+    """A plant at the approved address and port 8080 that finished, and a remove naming it that finished at the same
+    address on port 8081: the plant's start and the remove's call entry."""
+    start = canary_start(address=APPROVED)
+    canary_outcome(start, "done")
+    return start, canary_outcome(canary_start(REMOVE_CALL_ID, "remove", "p2", address=APPROVED), "done", removes=start, port=8081)
+
+
+def remove_before_the_plant_ended() -> tuple[dict, dict]:
+    """A remove naming a plant that started before the plant's call entry was written, then finished: the plant's start
+    and the remove's call entry."""
+    start = canary_start()
+    removed = canary_outcome(canary_start(REMOVE_CALL_ID, "remove", "p2"), "done", removes=start)
+    canary_outcome(start, "done")
+    return start, removed
+
+
+REMOVE_CASES = {"elsewhere": remove_at_another_address, "port": remove_at_another_port, "early": remove_before_the_plant_ended}
+
+
+@pytest.mark.parametrize("how", ["finished", "failed", "deadline", "halt", "parser"])
+def test_section_9_never_counts_a_remove_that_found_no_document_as_a_removal_whatever_the_plant_word(home, signed, how):
+    # Failed before its fix: a remove whose status word was gone (404 or 410) removed any plant,
+    # so a plant whose own PUT was answered 2xx read removed while the document stayed on the target. The four cases
+    # other than finished failed before the fix: gone still removed a plant that did
+    # not finish, though its write may have landed (a target that answers after the deadline, or 5xx after storing).
+    start, ended = plant_ended(how)
+    assert ended is not None
+    gone = removed_by(start, said="gone")
+    assert gone["data"]["removes"]["status"] == "gone"
+    (p,) = report_module().plants(audit.entries(ENGAGEMENT))
+    assert p.word == PLANT_OUTCOMES[how] and p.removed is None
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, PLANT_OUTCOMES[how], f"; its remove at audit chain entry {gone['seq']} found no document (404 or 410)")
+        assert seqs_of(raw, row[1]) == {start["seq"], ended["seq"], gone["seq"]}
+    # A later remove whose word is removed removes the plant.
+    later = removed_by(start, said="removed")
+    (p,) = report_module().plants(audit.entries(ENGAGEMENT))
+    assert p.removed is not None and p.removed["seq"] == later["seq"]
+
+
+@pytest.mark.parametrize(("case", "words"), [("elsewhere", "finished at another address or port than the plant's"),
+                                             ("port", "finished at another address or port than the plant's"),
+                                             ("early", "finished but started before the plant's call ended")])
+def test_section_9_counts_no_remove_that_reached_another_address_or_started_before_its_plant_ended(home, signed, case, words):
+    # Failed before its fix: any finished remove that named the plant counted as its remove, one that
+    # reached another host or ran while the plant could still write its document too. The port case failed before its
+    # fix: a remove at the plant's address on another port counted, though it reached no document.
+    start, removed = REMOVE_CASES[case]()
+    assert [p.removed for p in report_module().plants(audit.entries(ENGAGEMENT))] == [None]
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, "finished", f"; its remove at audit chain entry {removed['seq']} {words}")
+
+
+def report_module():
+    return importlib.import_module("knight.report")
+
+
+@pytest.mark.parametrize("how", ["deadline", "halt"])
+def test_section_9_lists_a_plant_that_ended_at_its_deadline_or_by_a_halt_as_planted_not_removed(home, signed, how):
+    start, ended = plant_ended(how)
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, PLANT_OUTCOMES[how])
+        assert seqs_of(raw, row[1]) == {start["seq"], ended["seq"]}
+
+
+@pytest.mark.parametrize("how", ["abandoned", "unknown"])
+def test_section_9_lists_a_plant_left_abandoned_or_of_unknown_outcome_after_a_crash_as_planted_not_removed(home, signed, how):
+    start, ended = plant_ended(how)
+    if how == "abandoned":
+        assert ended["data"]["status"] == "abandoned" and ended["data"]["start_entry"] == start["seq"] and "plants" not in ended["data"]
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, PLANT_OUTCOMES[how])
+        assert seqs_of(raw, row[1]) == {start["seq"], *([] if ended is None else [ended["seq"]])}
+
+
+def test_section_9_pairs_a_remove_with_a_plant_whose_start_a_halt_closed_with_no_call_entry(home, signed, keys, monkeypatch):
+    # Failed before its fix: a remove was early unless it started after the plant's call entry, so a plant
+    # whose run died and whose start a halt closed, with no call entry, was never removed, whatever remove finished.
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    start = canary_start()
+    audit.halt(ENGAGEMENT, "the plant's run died", "tester")
+    assert audit.open_starts(audit.entries(ENGAGEMENT)) == []
+    verified = scope.verify(*signed)
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    removed = removed_by(start)
+    (plant,) = report_module().plants(audit.entries(ENGAGEMENT))
+    assert plant.outcome is None and plant.removed == removed
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == (f"Canary plant started at audit chain entry {start['seq']}, endpoint assistant, document "
+                          f"{plant_doc()['document']}: unknown outcome; removed by the call at audit chain entry {removed['seq']}.")
+
+
+# Each way besides a call entry that report.closing_entry closes a plant's start, as audit.open_starts closes one: a
+# slot_release knight reconcile writes once it confirms the kill of a call left unstopped, a halt whose sweep reached
+# the daemon the start recorded, and the halt_incomplete a halt writes when that daemon now answers with another id.
+# The daemon the plant's start records, in the shape the commit records it (commit.entry_data).
+PLANT_DAEMON = {k: conftest.TEST_IDENTITY[k] for k in ("name", "host", "id")}
+# The plant's outcome in fixed words after each way: reconcile's abandoned entry, or no outcome entry at all.
+CLOSED_WORDS = {"slot_release": "abandoned", "halt": "unknown outcome", "halt_incomplete": "unknown outcome"}
+
+
+def sweep_answering(monkeypatch, daemon_id: str) -> None:
+    """audit.sweep as it reports the plant's daemon socket answering every docker ps, drop and kill with the id
+    `daemon_id`, one row in the shape audit.sweep gives, so audit.halt writes its halt, and any halt_incomplete, itself."""
+    from knight import container, daemons
+
+    row = {"name": PLANT_DAEMON["name"], "host": PLANT_DAEMON["host"], "reached": True, "id": daemon_id, "guards_dropped": [], "killed": [],
+           "error": None}
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(row)])
+    # The stopped pass after a sweep (audit._sweep_stopped) asks each daemon a row names for its stopped leftovers, so
+    # the socket answers it too, with none left, as tests/conftest.py idle_daemons has it; without this the pass meets
+    # no daemon at that socket, clears reached, and the halt is written halt_incomplete (the fold onto main 0e932769).
+    monkeypatch.setattr(container.Docker, "labelled_stopped", lambda self, engagement, lane=None: daemons.Labelled({}))
+
+
+def plant_closed_by(how: str, signed, keys, monkeypatch, *, remove_first: bool = False) -> tuple[dict, dict, dict]:
+    """A plant whose start the entry `how` closed, written by the writer Knight writes it with, and a remove naming the
+    plant that finished, written after that entry and any resume, or, with `remove_first`, before it: the plant's start,
+    the remove's call entry and the closing entry."""
+    from knight import reconcile
+
+    if how == "slot_release":
+        start = canary_start()
+        # The plant's process died after its commit and its daemon did not answer: reconcile abandons it unstopped.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(reconcile, "_remove", lambda recorded, call_id: ("the daemon did not answer", []))
+            reconcile.reconcile(ENGAGEMENT)
+        assert last_call()["data"]["unstopped"] is True and audit.open_starts(audit.entries(ENGAGEMENT)) == [start]
+        removed = removed_by(start) if remove_first else None
+        # The daemon answers and lists none of its containers: reconcile releases the slot, which closes the start.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(reconcile, "_remove", lambda recorded, call_id: (None, []))
+            reconcile.reconcile(ENGAGEMENT)
+        closing = audit.entries(ENGAGEMENT)[-1]
+    else:
+        start = canary_start(daemon=PLANT_DAEMON)
+        sweep_answering(monkeypatch, PLANT_DAEMON["id"] if how == "halt" else "a-new-daemon")
+        removed = removed_by(start) if remove_first else None
+        audit.halt(ENGAGEMENT, "the plant's run died", "tester")
+        closing = audit.entries(ENGAGEMENT)[-1]
+        verified = scope.verify(*signed)
+        audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    assert closing["kind"] == how and audit.open_starts(audit.entries(ENGAGEMENT)) == []
+    if how == "halt":
+        assert audit.reached_by(closing["data"], PLANT_DAEMON)
+    if how == "halt_incomplete":
+        (halt,) = [e for e in audit.entries(ENGAGEMENT) if e["seq"] == closing["data"]["halt_entry"]]
+        assert audit.replaced(closing["data"]) == {start["seq"]} and not audit.reached_by(halt["data"], PLANT_DAEMON)
+    return start, removed if removed is not None else removed_by(start), closing
+
+
+@pytest.mark.parametrize("how", ["slot_release", "halt", "halt_incomplete"])
+def test_section_9_pairs_a_remove_after_the_slot_release_halt_or_halt_incomplete_that_closed_its_plants_start(home, signed, keys, monkeypatch, how):
+    # closing_entry's slot_release, halt and halt_incomplete branches had no test that failed without
+    # them. Without its branch nothing closes the plant's start, so the remove read as started before the plant ended.
+    start, removed, closing = plant_closed_by(how, signed, keys, monkeypatch)
+    (plant,) = report_module().plants(audit.entries(ENGAGEMENT))
+    assert plant.removed == removed and plant.closed == closing["seq"]
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == (f"Canary plant started at audit chain entry {start['seq']}, endpoint assistant, document "
+                          f"{plant_doc()['document']}: {CLOSED_WORDS[how]}; removed by the call at audit chain entry {removed['seq']}.")
+        assert "not removed" not in section(raw, 9)
+
+
+@pytest.mark.parametrize("how", ["slot_release", "halt", "halt_incomplete"])
+def test_section_9_counts_no_remove_that_started_before_the_slot_release_halt_or_halt_incomplete_that_closed_its_plant(home, signed, keys, monkeypatch, how):
+    # A remove that started before the entry that closed the plant's start ran while the plant could
+    # still write its document, so it is early and leaves the plant planted, not removed.
+    start, removed, closing = plant_closed_by(how, signed, keys, monkeypatch, remove_first=True)
+    assert removed["seq"] < closing["seq"]
+    (plant,) = report_module().plants(audit.entries(ENGAGEMENT))
+    assert plant.removed is None and plant.closed == closing["seq"]
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, CLOSED_WORDS[how], f"; its remove at audit chain entry {removed['seq']} finished but started "
+                                                               "before the plant's call ended")
+
+
+def test_section_9_lists_a_plant_the_parser_refused_as_planted_not_removed(home, signed):
+    start, ended = plant_ended("parser")
+    for raw in plant_tiers(signed):
+        (row,) = plant_rows(raw)
+        assert row[0] == not_removed(start, PLANT_OUTCOMES["parser"])
+        assert seqs_of(raw, row[1]) == {start["seq"], ended["seq"]}
+
+
+def plant_chain(monkeypatch) -> None:
+    """The render fixture's chain with a plant (2.2c): the verified_csp chain of the one-entry pair, then a plant that
+    finished and was removed, and one ended by a halt and never removed, under the held clock. It is the chain the
+    knight.report/4 pair was recorded from at 2.2c, before a plant's start carried its port and before these starts named
+    an address: the render reads neither."""
+    held_clock(monkeypatch)
+    verified_csp()
+    start, _done = finished_plant(port=None, address=None)
+    removed_by(start, address=None)
+    other = canary_start("8" * 32, run_id="p3", port=None, address=None)
+    canary_outcome(other, "halted", reasons=["engagement lab-001 is halted"], failure_class="policy")
+
+
+def test_a_chain_with_a_plant_renders_its_section_9_golden_pair(home, signed, monkeypatch, frozen_table):
+    # The knight.report/4 pair with a plant, as recorded at 2.2c on the feature branch, rendered with the renderer named
+    # as knight.report/4. The default renderer moved to knight.report/5 and fixes moved the live web criteria table,
+    # whose hash the replay entry of this chain records (table_sha256), so the pair reads the
+    # frozen table it was recorded under. It is not a MAIN_RENDERS pair, so no knight.report/1 fixture moves.
+    plant_chain(monkeypatch)
+    full, clean = plant_tiers(signed, renderer="knight.report/4")
+    assert len(plant_rows(full)) == 2 and len(plant_rows(clean)) == 2
+    golden("report-4-plant-full.md", full)
+    golden("report-4-plant-sanitized.md", clean)
+
+
+def test_a_chain_with_a_plant_renders_its_section_9_golden_pair_under_the_default_renderer(home, signed, monkeypatch):
+    # The same chain under the default renderer, knight.report/5, and the live criteria table.
+    report = importlib.import_module("knight.report")
+    assert report.RENDERER == "knight.report/5"
+    plant_chain(monkeypatch)
+    full, clean = plant_tiers(signed)
+    assert len(plant_rows(full)) == 2 and len(plant_rows(clean)) == 2
+    golden("report-5-plant-full.md", full)
+    golden("report-5-plant-sanitized.md", clean)
+
+
+# Mutation of chunk A (src/knight/report.py): each test below failed with a mutant every other test passed. Section 9's
+# plant reading takes the chain's entries alone, so these hand it the entries themselves, each with its seq and hash.
+PLANT_ADDRESS, PLANT_PORT, PLANT_DOCUMENT = "192.0.2.10", 8080, "d" * 64
+
+
+def chain_of(*entries: tuple[str, dict]) -> list[dict]:
+    """The chain entries of `entries`, each a kind and its data, numbered from 1 in order, each with a hash."""
+    return [{"seq": n, "kind": kind, "data": data, "hash": f"{n:064x}"} for n, (kind, data) in enumerate(entries, 1)]
+
+
+def plant_start(call_id: str = PLANT_CALL_ID, **data) -> tuple[str, dict]:
+    return audit.CALL_STARTED, {"call_id": call_id, "address": PLANT_ADDRESS, **data,
+                                "plant_doc": {"document": PLANT_DOCUMENT, "endpoint": "assistant", "port": PLANT_PORT}}
+
+
+def remove_call(own: int, plant: int, status: str = "done") -> tuple[str, dict]:
+    """The call entry of a remove started at entry `own` that names the plant started at entry `plant`."""
+    return "call", {"call_id": REMOVE_CALL_ID, "start_entry": own, "status": status,
+                    "removes": {"call_id": PLANT_CALL_ID, "start_entry": plant, "port": PLANT_PORT}}
+
+
+def plant_line(word: str, rest: str) -> str:
+    return f"Canary plant started at audit chain entry 1, endpoint assistant, document {PLANT_DOCUMENT}: {word}; {rest}."
+
+
+def test_report_s_annotation_only_imports_resolve_its_type_hints():
+    # Under future annotations Callable, Iterable and Mapping are named only in annotations, which stay text, so the
+    # module runs with their import deleted; typing.get_type_hints evaluates the text against report's own globals.
+    import collections.abc
+    import typing
+
+    report = report_module()
+    assert typing.get_type_hints(report.plants)["failures"] == collections.abc.Mapping[int, typing.Any] | None
+    assert typing.get_type_hints(report.Plant)["failures"] == collections.abc.Mapping[int, typing.Any]
+    assert typing.get_type_hints(report._Chain.claim)["seqs"] == collections.abc.Iterable[int]
+
+
+# A canary-plant call's outcome data, the run record's failure word if one was read, and the words section 9 gives it.
+PLANT_OUTCOME_WORDS = {
+    "no-outcome-entry": (None, None, "unknown outcome"),
+    "stopped-at-the-window-end": ({"status": "done", "cause": credential.WINDOW_CLOSED}, None, "ended at its deadline"),
+    "failed-with-the-timeout-word": ({"status": "failed"}, "knight_timeout", "ended at its deadline"),
+    "failed-with-another-word": ({"status": "failed"}, "tool_exit", "failed"),
+    "a-tool-failure-killed-at-its-deadline": ({"status": "failed", "failure_class": "tool", "reasons": [PLANT_DEADLINE]}, None,
+                                              "ended at its deadline"),
+    "a-tool-failure-of-another-reason": ({"status": "failed", "failure_class": "tool", "reasons": ["the tool exited 1"]}, None, "failed"),
+    "a-policy-failure-in-the-timeout-s-words": ({"status": "failed", "failure_class": "policy", "reasons": [PLANT_DEADLINE]}, None,
+                                                "failed"),
+    "a-tool-failure-with-no-reasons": ({"status": "failed", "failure_class": "tool"}, None, "failed"),
+    "finished": ({"status": "done"}, None, "finished"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(PLANT_OUTCOME_WORDS))
+def test_a_plant_s_outcome_reads_in_its_fixed_words(case):
+    # Only a tool failure whose one reason opens as a kill at the timeout ended at its deadline when no run record was
+    # read; a failure of another class in those words, or of the tool with another reason, failed.
+    data, word, said = PLANT_OUTCOME_WORDS[case]
+    assert report_module().plant_outcome(data, word) == said
+
+
+def test_a_plant_is_frozen():
+    (plant,) = report_module().plants(chain_of(plant_start()))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        plant.removed = {"seq": 2}  # type: ignore[misc]
+
+
+def test_a_halt_before_a_plant_started_does_not_close_its_start():
+    # A halt that reached the plant's daemon before the plant started, as before a resume, closes no later start, nor
+    # does the start close itself; the halt after it does.
+    daemon = {"name": "default", "host": "unix:///var/run/docker.sock", "id": "daemon-1"}
+    halt = ("halt", {"daemons": [{"id": "daemon-1", "reached": True}]})
+    entries = chain_of(halt, plant_start(daemon=daemon), halt)
+    report = report_module()
+    assert report.closing_entry(entries, entries[1]) == 3
+    assert report.closing_entry(entries[:2], entries[1]) is None
+
+
+def test_a_plant_s_outcome_is_its_call_entry_whatever_else_names_its_start_first():
+    # Only a call entry gives a plant its outcome: a slot release naming the plant's start ahead of it is no outcome.
+    entries = chain_of(plant_start(), (audit.SLOT_RELEASE, {"start_entry": 1}), ("call", {"start_entry": 1, "status": "done"}))
+    (plant,) = report_module().plants(entries)
+    assert plant.outcome == entries[2] and plant.word == "finished"
+
+
+# An entry of the kind each closing_entry branch reads, for a start other than the plant's (entry 9): a slot release
+# naming it, and a halt_incomplete reporting it on a daemon that answers with another id.
+OTHER_STARTS_CLOSERS = {
+    "slot_release": (audit.SLOT_RELEASE, {"start_entry": 9}),
+    "halt_incomplete": (audit.HALT_INCOMPLETE, {"daemons": [{"reported_id": "a-new-daemon", "entries": [9]}]}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(OTHER_STARTS_CLOSERS))
+def test_a_slot_release_or_halt_incomplete_for_another_start_does_not_close_a_plant_s_start(case):
+    # closing_entry reads a slot_release only when it names the plant's start, and a halt_incomplete
+    # only when it reports that start replaced. Without either filter the entry for another start closed the plant's
+    # start, so a remove that started after it and before the plant's own call entry paired as a remove.
+    entries = chain_of(plant_start(), OTHER_STARTS_CLOSERS[case], (audit.CALL_STARTED, {"call_id": REMOVE_CALL_ID, "address": PLANT_ADDRESS}),
+                       remove_call(3, 1), ("call", {"start_entry": 1, "status": "done"}))
+    report = report_module()
+    assert report.closing_entry(entries, entries[0]) == 5
+    (plant,) = report.plants(entries)
+    assert plant.closed == 5 and plant.removes == (entries[3],) and plant.removed is None
+    assert report.plant_lines(entries) == [plant_line("finished", f"planted, not removed; its remove at audit chain entry 4 {report.REMOVE_EARLY}")]
+
+
+def test_only_a_call_started_entry_starts_a_plant():
+    # An entry of another kind is no plant's start, whatever its data carries.
+    _, data = plant_start()
+    entries = chain_of(plant_start(), ("call", {**data, "start_entry": 1, "status": "done"}))
+    assert [p.start for p in report_module().plants(entries)] == [entries[0]]
+
+
+def test_a_remove_whose_start_entry_is_no_call_start_finished_elsewhere():
+    # A remove's start is the call_started entry its start_entry names; an entry of another kind there, whatever
+    # address it carries, is no start, so the remove finished elsewhere and the plant stays planted.
+    entries = chain_of(plant_start(), ("call", {"start_entry": 1, "status": "done"}), ("osint_query", {"address": PLANT_ADDRESS}),
+                       remove_call(3, 1))
+    report = report_module()
+    (plant,) = report.plants(entries)
+    assert plant.removed is None and plant.removes == (entries[3],)
+    assert report.plant_lines(entries) == [plant_line("finished", f"planted, not removed; its remove at audit chain entry 4 {report.REMOVE_ELSEWHERE}")]
+
+
+# The signed statement of an engagement_closed entry that keeps no plant of the chain, by test id.
+UNKEPT = {"keeps-another-plant": json.dumps({"keeps_planted": ["8" * 32]}), "not-json": "not json"}
+
+
+@pytest.mark.parametrize("case", sorted(UNKEPT))
+def test_a_close_that_does_not_name_a_plant_does_not_keep_it(case):
+    # A close keeps a plant only when its signed statement names it; one that names another, or that is no JSON, keeps
+    # none, so the plant reads as planted, not removed.
+    entries = chain_of(plant_start(), ("call", {"start_entry": 1, "status": "done"}), (audit.CLOSED, {"statement": UNKEPT[case]}))
+    report = report_module()
+    (plant,) = report.plants(entries)
+    assert plant.kept is None and plant.removed is None
+    assert report.plant_lines(entries) == [plant_line("finished", report.NOT_REMOVED)]
+
+
+def test_a_removed_plant_the_close_names_is_not_kept():
+    # A plant a remove took off is removed, whatever the close's statement names.
+    entries = chain_of(plant_start(), ("call", {"start_entry": 1, "status": "done"}), (audit.CALL_STARTED, {"address": PLANT_ADDRESS}),
+                       remove_call(3, 1), (audit.CLOSED, {"statement": json.dumps({"keeps_planted": [PLANT_CALL_ID]})}))
+    report = report_module()
+    (plant,) = report.plants(entries)
+    assert plant.removed == entries[3] and plant.kept is None
+    assert report.plant_lines(entries) == [plant_line("finished", "removed by the call at audit chain entry 4")]
+
+
+def test_plant_lines_of_no_chain_is_no_line():
+    assert report_module().plant_lines([]) == []

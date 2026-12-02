@@ -786,7 +786,7 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
     second = make(tmp_path, keys, fake, limits={"model_calls_max": 1})
     rec = second["recorded"]["advisor"]
     assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"]
-    assert rec["reason"] == "model_calls_max 1 is used up: the audit chain records 1 advisor calls for this engagement"
+    assert rec["reason"] == "model_calls_max 1 is used up: the audit chain records 1 model calls for this engagement"
     assert second["advisor"] == "off" and len(second["candidates"]) == 2
     assert [e["kind"] for e in audit.read("lab-001")].count("advisor_call") == 1
     # The time shown is when this plan asked and found the total reached, never claimed as when it was reached
@@ -823,7 +823,7 @@ def test_counted_usage_that_reaches_a_total_cap_refuses_every_later_plan(tmp_pat
         fake = Fake()
         rec = make(tmp_path, keys, fake, limits={"tokens_max": cap}, config={**GEMMA, "max_tokens": max_tokens})["recorded"]["advisor"]
         assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"]
-        assert rec["reason"] == f"tokens_max {cap} is used up: the audit chain counts {cap} tokens for this engagement's advisor calls"
+        assert rec["reason"] == f"tokens_max {cap} is used up: the audit chain counts {cap} tokens for this engagement's model calls"
         assert "the advisor is off for every later plan of this engagement" in "\n".join(advisor.lines(rec))
 
 

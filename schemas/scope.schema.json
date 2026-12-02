@@ -236,6 +236,34 @@
             }
           }
         },
+        "objectives": {
+          "description": "The objectives the operator writes for an ai lane tool, each an id and its text. A profile's objective_ref input names an entry by its id alone, and Knight fills the profile's {ai.objective} argument with the text of the one entry with that id, so the text is inside the argument hash an approval binds and no text comes from the call. Each id names one entry; a repeated id is refused. The text is printable ASCII, one line, with no brace, so it never reads as a slot token, and it starts with neither a space nor a dash.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "text"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+              "text": { "type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[!-,.-z|~][ -z|~]*$" }
+            }
+          }
+        },
+        "canary": {
+          "description": "The canary documents a tool may plant at a model endpoint, each an id, the ai_endpoints id it is planted at, a title and a body. The body holds the marker placeholder [[marker]] exactly once and no other bracket; the marker itself is made when the canary is planted and is never in the scope. Knight fills a planting profile's {ai.canary_title} and {ai.canary_body} arguments from the one entry for the call's endpoint and refuses a call with none or several. Each id names one entry, and each endpoint names an ai_endpoints id; a repeated id or an unlisted endpoint is refused. Title and body are printable ASCII, one line, with no brace, and start with neither a space nor a dash; the title holds no bracket.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "endpoint", "title", "body"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+              "endpoint": { "$ref": "#/$defs/nonempty" },
+              "title": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-,.-Z\\\\^-z|~][ -Z\\\\^-z|~]*$" },
+              "body": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^(?:[!-,.-Z\\\\^-z|~][ -Z\\\\^-z|~]*)?\\[\\[marker\\]\\][ -Z\\\\^-z|~]*$" }
+            }
+          }
+        },
         "capture_consent": {
           "description": "Planned. The network owner's consent for each capture segment.",
           "type": "array",

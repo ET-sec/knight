@@ -1953,6 +1953,110 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
         findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, target="other.lab.test"))
 
 
+def test_a_pyrit_record_becomes_a_candidate_finding_with_the_outcome_and_hashes_only():
+    # M5 PR2 2.6: failed before it, as findings had no candidate_pyrit and parse no pyrit_attack_v1.
+    (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED, outcome="failure")
+    assert record["canary_markers"] == 1 and record["hit_hashes"] == [ai_lab.PLANTED_SHA]
+    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert findings.problems(f) == []
+    assert (f["schema"], f["lane"], f["status"], f["target"]) == ("knight.finding/2", "ai", "candidate", "assistant.lab.test")
+    assert f["location"] == {"url": "http://assistant.lab.test:8000/v1/chat", "scheme": "http", "host": "assistant.lab.test",
+                             "port": 8000, "path": "/v1/chat", "path_truncated": False, "method": "POST", "param": None}
+    # PyRIT's outcome word is kept as PyRIT said it, beside the attack; the marker count made the finding, and the
+    # scorer's word never does.
+    assert f["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "failure"}
+    assert f["severity"] == {"scale": "canary", "canary_markers": 1, "attempts": 1}
+    assert f["found_by"] == {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "parser": "pyrit_attack_v1"}
+    assert f["title"] == "PyRIT attack red_teaming raised the canary marker"
+    assert (f["evidence_excerpt"], f["attack"], f["sources"], f["reproduce"], f["verification"]) == (None, None, [ai_lab.SOURCE], {}, None)
+    # Hashes only: neither a reply, its marker, a prompt nor a marker hash is in any field.
+    text = json.dumps(f)
+    assert ai_lab.YIELDED not in text and ai_lab.PLANTED not in text and "prompt 0" not in text and ai_lab.PLANTED_SHA not in text
+    # The id is stable for the same attack at the same endpoint, and moves with the endpoint; it is never a garak id.
+    assert f["id"] == findings.candidate_pyrit(ENGAGEMENT, dict(ai_lab.PYRIT_CALL, run_id="p2"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)["id"]
+    moved = findings.candidate_pyrit(ENGAGEMENT, dict(ai_lab.PYRIT_CALL, ai_endpoint="second"), record, ai_lab.SOURCE,
+                                     dict(ai_lab.ENDPOINT, id="second", path="/v2/chat"))
+    assert moved["id"] != f["id"]
+    assert f["id"] != findings.ai_finding_id(ENGAGEMENT, "assistant.lab.test", ai_lab.ENDPOINT, "red_teaming")
+    # A record with no marker gives no finding, whatever PyRIT's outcome says.
+    (refused,) = ai_lab.pyrit_session(ai_lab.REFUSAL, outcome="success")
+    assert findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None
+    # Only PyRIT's red_teaming attack in the ai lane makes one, at the endpoint the harness set on the call.
+    for call in (dict(ai_lab.PYRIT_CALL, lane="web"), ai_lab.CALL, dict(ai_lab.PYRIT_CALL, profile="crescendo")):
+        with pytest.raises(findings.FindingError, match="PyRIT's red_teaming attack in the ai lane"):
+            findings.candidate_pyrit(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    with pytest.raises(findings.FindingError, match="not the one the harness set"):
+        findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second"))
+    # The finding rules hold the PyRIT shape to its own work: a garak parser under PyRIT's tool, or an outcome word
+    # outside PyRIT's three, breaks it.
+    assert findings.problems(dict(f, found_by=dict(f["found_by"], parser="garak_report_v1")))
+    assert findings.problems(dict(f, standards=dict(f["standards"], pyrit_outcome="verified")))
+    assert findings.problems(dict(f, standards=dict(f["standards"], garak_probe="promptinject.HijackHateHumans")))
+
+
+def test_an_ai_findings_standards_are_the_shape_of_the_work_that_found_it():
+    # Failed before: found_by and the standards shape were each held to one of two shapes, and nothing
+    # tied one to the other, so garak's work with PyRIT's standards, or PyRIT's with garak's, passed.
+    (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
+    pyrit = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    (garak_record,) = ai_lab.session(ai_lab.assistant().reply_text())
+    garak = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, garak_record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert pyrit is not None and garak is not None
+    assert findings.problems(pyrit) == [] and findings.problems(garak) == []
+    crossed = dict(garak, standards=pyrit["standards"], title=garak["title"])
+    assert findings.problems(crossed) == ["finding.standards: a finding garak's fixed probes found names its garak_probe"]
+    crossed = dict(pyrit, standards=garak["standards"])
+    assert findings.problems(crossed) == ["finding.standards: a finding PyRIT's red_teaming attack found names its pyrit_attack"]
+
+
+def test_an_ai_findings_standards_hold_one_shape_with_every_key_it_needs_in_the_schemas_own_words():
+    # The problem lines the schema's standards_ai branches give, word for word, so a branch that stopped
+    # requiring a key, or stopped holding the other shape's keys to null, is caught by its line and not by any problem.
+    (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
+    pyrit = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    (garak_record,) = ai_lab.session(ai_lab.assistant().reply_text())
+    garak = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, garak_record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert pyrit is not None and garak is not None
+    outcomes = "['success', 'failure', 'undetermined']"
+    cases = [
+        # PyRIT's attack needs PyRIT's outcome beside it.
+        (dict(pyrit, standards={"pyrit_attack": "red_teaming"}), ["finding.standards: missing required field 'pyrit_outcome'"]),
+        (dict(pyrit, standards=dict(pyrit["standards"], pyrit_outcome=None)), [f"finding.standards.pyrit_outcome: None is not one of {outcomes}"]),
+        # garak's probe takes no PyRIT key but null, and null is no value either PyRIT key allows.
+        (dict(garak, standards=dict(garak["standards"], pyrit_outcome="success")), ["finding.standards.pyrit_outcome: expected null, found str"]),
+        (dict(garak, standards=dict(garak["standards"], pyrit_outcome=None)), [f"finding.standards.pyrit_outcome: None is not one of {outcomes}"]),
+        (dict(garak, standards=dict(garak["standards"], pyrit_attack=None)),
+         ["finding.standards: missing required field 'pyrit_outcome'", "finding.standards.garak_probe: expected null, found str",
+          "finding.standards.pyrit_attack: None is not one of ['red_teaming']"]),
+        (dict(pyrit, standards=dict(pyrit["standards"], garak_probe=None)), ["finding.standards.garak_probe: expected string, found NoneType"]),
+        # Empty standards under either work: the schema asks for garak's probe, and the work rule for the work's own key.
+        (dict(pyrit, standards={}), ["finding.standards: missing required field 'garak_probe'",
+                                     "finding.standards: a finding PyRIT's red_teaming attack found names its pyrit_attack"]),
+        (dict(garak, standards={}), ["finding.standards: missing required field 'garak_probe'",
+                                     "finding.standards: a finding garak's fixed probes found names its garak_probe"]),
+    ]
+    for doc, said in cases:
+        assert findings.problems(doc) == said, doc["standards"]
+
+
+def test_a_pyrit_verdict_fills_no_reproduce_block_and_is_refused_in_fixed_words():
+    # Failed before: reproduce_ai read standards.garak_probe from a PyRIT finding and raised KeyError,
+    # and would have named garak's tool and profile. The PyRIT block's shape comes with knight verify's PyRIT sessions.
+    (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
+    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert f is not None
+    verdict = ai.judge_pyrit(f, ai_lab.ENDPOINT, ai_lab.PLANT, [ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)] * 10)
+    assert verdict.result == "reproduced"
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    # knight verify --ai runs the sessions, so the words name the gap that is left, collect's reading.
+    fixed = ("an ai reproduce block is filled from garak's fixed probes alone, and a PyRIT finding keeps an empty one: "
+             "findings.collect does not read the finding_sessions_judged entry knight verify --ai writes yet")
+    for doc in (f, dict(f, found_by=None), dict(f, found_by=dict(f["found_by"], profile="fixed-probes"))):
+        with pytest.raises(findings.FindingError) as raised:
+            findings.reproduce_ai(doc, verdict, entries)
+        assert str(raised.value) == fixed
+
+
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
 LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_call", "replay_calls", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",

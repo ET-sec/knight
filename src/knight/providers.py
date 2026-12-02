@@ -1,4 +1,7 @@
-"""The advisor's two model clients: Ollama's chat endpoint and Anthropic's Messages API.
+"""Knight's two model clients: Ollama's chat endpoint and Anthropic's Messages API.
+
+Two users call them: the advisor's calls (consult.py), and a tool's model pipe
+calls (modelpipe.py), which reach Ollama alone.
 
 Decision 0005 asks for each hosted provider's official software development
 kit (SDK) behind a small Knight adapter, and one OpenAI-compatible adapter for
@@ -8,9 +11,10 @@ trust decision 0005 is about, so both adapters here speak HTTP through the
 Python standard library instead. Each one normalizes the same three things the
 SDK adapters would: the reply text, refusal detection and usage accounting.
 
-- Ollama is reached at its native `/api/chat`, which takes `format` (the
-  proposal schema, so the runner constrains the reply to it) and `think`
-  (off). Its OpenAI-compatible endpoint takes neither in the same form.
+- Ollama is reached at its native `/api/chat`, which takes `format` and
+  `think` (off). `format` is sent only when the advisor gives its proposal
+  schema, so the runner constrains the reply to it; a model pipe call sends
+  none. Its OpenAI-compatible endpoint takes neither in the same form.
 - Anthropic is reached at `https://api.anthropic.com/v1/messages` with an API
   key from the environment and nothing else: no Claude.ai sign-in, no server
   side fallback to another model, no retry. Each model is asked in the shape
@@ -280,16 +284,18 @@ def _failed(status: int, raw: bytes, unbilled: Mapping[int, str] = MappingProxyT
 # --- Ollama -----------------------------------------------------------------------
 
 
-def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schema: dict[str, Any], max_tokens: int, timeout: float, transport: Send | None = None) -> Reply:
-    """One call to Ollama's /api/chat with the proposal schema as `format` and thinking off."""
-    body = {
+def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schema: dict[str, Any] | None, max_tokens: int, timeout: float, transport: Send | None = None) -> Reply:
+    """One call to Ollama's /api/chat with thinking off, and with `schema` as `format` when one is given: the advisor
+    gives its proposal schema, and a tool's model pipe (modelpipe.py) gives none, so its reply is plain text."""
+    body: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": False,
         "think": False,
-        "format": schema,
         "options": {"temperature": 0, "num_predict": max_tokens},
     }
+    if schema is not None:
+        body["format"] = schema
     try:
         status, raw = (transport or send)("POST", base_url + "/api/chat", {"Content-Type": "application/json"}, json.dumps(body).encode(), timeout)
     except ProviderError as exc:

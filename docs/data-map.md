@@ -574,7 +574,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Holds: nothing kept
 - Cap: nothing kept
 - Lifetime: nothing kept
-- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/sandbox.py` `parse`
+- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/modelpipe.py` `decoded`, `src/knight/sandbox.py` `parse`
 
 ### seccomp-copy
 

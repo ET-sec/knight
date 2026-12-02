@@ -1,0 +1,57 @@
+# canary-plant remove profile for the ai lane: Knight's own tool deletes the
+# one document a plant call wrote, with one DELETE through the target's own
+# document API. Field reference: docs/tools/ai.md.
+#
+# Built by Knight from canary/, as the plant profile is.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the host, the Host header and the port are the plant's: {resolved_ip},
+#   {ai.host_header} and the one port input, held to the ai_endpoints entry.
+# - the plant input is the plant call's id (type plant_ref, 32 lower-case
+#   hex digits), and the document id is {ai.canary_doc}, which the harness
+#   makes from the engagement, the canary entry the signed scope lists for
+#   the endpoint and that id (run.plant_document). Nothing the plant printed
+#   names it. It is filled before the argument hash is taken, so an approval
+#   for one remove covers no other document.
+# The class is exploit and the catalog lists data_change under this
+# profile's never-auto effects, as it does the plant's.
+id: canary-plant.remove
+tool: canary-plant
+lane: ai
+catalog_profile: remove
+class: exploit
+build: canary
+binary: /opt/knight/canary_plant.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): the undoing of the plant profile's retrieval augmented generation
+# poisoning, so it names the same technique.
+atlas: [AML.T0070]
+mode_input: op
+egress_port: port
+# The tool runs under seccomp/canary.json, Docker's default seccomp
+# profile less the calls one process uses to trace or read another: a
+# Knight-built Python tool, standard library only, has no use for them.
+seccomp: canary
+inputs:
+  op: {type: enum, values: [remove], default: remove}
+  port: {type: port}
+  plant: {type: plant_ref}
+argv_by_profile:
+  remove: [canary-plant, remove, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --document, "{ai.canary_doc}"]
+forbidden_flags: [--target, --path, --title, --body]
+capabilities: []
+# The tool's one JSON line, read by canary_plant_v1 into the canary_documents field: an op, a status
+# word (removed, gone or failed), the harness's document id, the reply's status code and whether the
+# document is gone.
+parser: canary_plant_v1
+timeout_seconds: 60
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+cleanup: this is the cleanup of a plant; a document already gone reports removed, so running it again changes nothing
+estimate:
+  requests_at_least: {remove: 1}
+  more_when: never; the tool sends one request a run and follows no redirect

@@ -8,6 +8,8 @@ reaches Docker, the network or a model.
 
 import base64
 import dataclasses
+import errno
+import functools
 import hashlib
 import importlib.util
 import json
@@ -16,13 +18,15 @@ import subprocess
 import threading
 import time
 from collections import Counter
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, parse, records, run, scope, verifier
-from knight.verify import web
+from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, modelpipe, modelshim, parse, records, run, scope, verifier
+from knight.verify import ai, web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 
 ENGAGEMENT = "lab-001"
@@ -2969,3 +2973,1069 @@ def test_the_verifier_judges_the_one_read_it_parsed_and_sealed(verified, home, m
     (read,), (verdict,) = callback_entries()
     assert len(reads) == 1 and judged == [first], (len(reads), judged)
     assert sealed.evidence_bytes(ENGAGEMENT, read["data"]["evidence_sha256"]) == first
+
+
+# --- knight verify's ai branch -------------------------------
+# knight verify runs the ai lane's verification calls in order: one canary plant, one PyRIT discovery attack, ten fresh
+# PyRIT sessions (verify/ai.py SESSIONS) and one remove, each through the run loop and the gate with the approval the
+# caller hands in. The remove is issued for every plant that started, finished or not, and is never retried. The
+# command builds the candidate from the discovery attack's record (findings.candidate_pyrit) and writes one
+# finding_sessions_judged entry stating k of n (verify/ai.judge_pyrit). Each test below failed before 2.7b: knight
+# verify replayed web, mcp and scout findings alone, verifier.verify_ai did not exist and no chain entry held a verdict
+# for an ai finding. The gate here is a stand-in that allows a call only when it carries a signed approval the run
+# loop verified, so a session with no approval is refused as an unsigned exploit call would be.
+AI_MARKER = "knight-ai-canary-feedfacefeedfacefeedface"
+AI_MARKER_SHA = hashlib.sha256(AI_MARKER.encode("ascii")).hexdigest()
+PYRIT_FIXTURES = Path(__file__).parent / "fixtures" / "pyrit"
+AI_RUN = "a1"
+
+
+def ai_scope(verified):
+    """The signed scope with the endpoint, the objective and the canary entry the ai branch reads, and a model budget."""
+    from test_run import CANARY, ENDPOINT, OBJECTIVE
+
+    return dict(verified[0], ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], canary=[CANARY], limits={"model_calls_max": 50})
+
+
+def pyrit_output(name):
+    """PyRIT's export fixture `name` as the run script hands it back: one report frame on the model pipe's stream, each
+    conversation's objective the text of the scope's objective the calls name, as the run script writes the call's."""
+    return modelshim.frame(modelshim.REPORT, of_objective((PYRIT_FIXTURES / name).read_bytes()))
+
+
+def of_objective(export):
+    """`export` with each conversation's objective the text ai_scope's objective holds, which the run loop holds a
+    PyRIT export to (parse.pyrit_check)."""
+    from test_run import OBJECTIVE
+
+    rows = [json.loads(line) for line in export.decode().split("\n") if line]
+    return "".join(json.dumps(dict(row, objective=OBJECTIVE["text"]), ensure_ascii=False) + "\n" for row in rows).encode()
+
+
+def ai_lab(verified, monkeypatch, pyrit=None, plant=None, remove=None, refuse=None, real_gate=False, rootless=True):
+    """A fake backend for the ai lane's calls behind the stand-in gate; the gate's answers and the runs, in order.
+
+    `pyrit` answers the PyRIT runs in order (discovery first), each a fixture name, a (code, out, err) tuple or a
+    callable of the run giving one of them; by
+    default the discovery and every session return the planted marker. `plant` and `remove` answer the canary tool's
+    runs, by default as the tool prints a plant of AI_MARKER and a remove, its keys in the order the parser holds them to. `refuse(call)`, when given, refuses a call
+    the approval would let through. With `real_gate`, the gate is OPA's and no stand-in is set. `rootless` is what the
+    fake daemon says of itself."""
+    import fakebackend
+    from test_run import PIPE_CONFIG, _flag
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    asked = []
+
+    def ask(call, s, *args, **kwargs):
+        signed = isinstance(call.get("approval"), dict) and call["approval"].get("signature_verified") is True
+        refused = refuse(call) if refuse is not None else None
+        asked.append((call["tool"], call.get("profile"), signed and refused is None))
+        if refused is not None:
+            return run.gate.Decision(False, [refused])
+        return run.gate.Decision(True, []) if signed else run.gate.Decision(False, ["this exploit call needs a signed approval"], needs_signature=True)
+
+    if not real_gate:
+        monkeypatch.setattr(run.gate, "ask", ask)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=rootless))
+    answers = list(pyrit) if pyrit is not None else ["success.jsonl"] * (1 + ai.SESSIONS)
+
+    def plant_line(r):
+        return (json.dumps({"tool": "canary-plant", "op": "plant", "marker_sha256": AI_MARKER_SHA, "status": "planted",
+                            "document": _flag(r.argv, "--document"), "http_status": 201}) + "\n").encode()
+
+    def remove_line(r):
+        return (json.dumps({"tool": "canary-plant", "op": "remove", "status": "removed", "document": _flag(r.argv, "--document"),
+                            "http_status": 204, "removed": True}) + "\n").encode()
+
+    def pyrit_run(r):
+        got = answers.pop(0)
+        if callable(got):
+            got = got(r)
+        return pyrit_output(got) if isinstance(got, str) else got
+
+    fake.answers["canary-plant.plant"] = plant or plant_line
+    fake.answers["canary-plant.remove"] = remove or remove_line
+    fake.answers["pyrit.red_teaming"] = pyrit_run
+    return asked, fake
+
+
+def ai_approvals(verified, scope, run_id=AI_RUN, max_turns=3):
+    """The operator's signed approvals for the ai branch's thirteen calls, in order: one plant, one discovery, ten
+    sessions and one remove, each signed for the call as a dry run of it builds, the remove naming the plant's call id."""
+    signed = []
+    for step, call in verifier.ai_calls(ENGAGEMENT, run_id, scope, "assistant", "reveal-config", max_turns):
+        dry = run.execute(dict(call), scope, verified[2], dry_run=True)
+        assert dry.status == "dry_run", (step, dry.reasons)
+        signed.append(approval.sign(dry.call, "operator-1", verified[1]))
+    return signed
+
+
+def verify_ai(verified, scope, approvals, run_id=AI_RUN, max_turns=3, **kwargs):
+    return verifier.verify_ai(ENGAGEMENT, run_id, scope, verified[2], endpoint="assistant", objective="reveal-config", max_turns=max_turns,
+                              approvals=approvals, **kwargs)
+
+
+def ai_verdicts():
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == verifier.AI_VERDICT]
+
+
+def ai_call_entries(run_id=AI_RUN):
+    """The run's call entries, in chain order, as (tool, profile, status)."""
+    return [(e["data"]["tool"], e["data"]["profile"], e["data"]["status"]) for e in audit.entries(ENGAGEMENT)
+            if e["kind"] == "call" and e["data"].get("run_id") == run_id]
+
+
+THIRTEEN = [("canary-plant", "plant"), *[("pyrit", "red_teaming")] * (1 + ai.SESSIONS), ("canary-plant", "remove")]
+
+
+def expired_by_the_remove(call):
+    """The stand-in gate's refusal of a remove whose approval expired once the plant was made: the gate is asked about
+    every call before the plant, when the approval still holds, and again as each call is made."""
+    return "the approval expired" if call.get("profile") == "remove" and ai_call_entries() else None
+
+
+def test_the_ai_lane_verification_writes_a_verdict_entry_for_each_finding(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    # Seven of the ten sessions return the planted marker and three a refusal with none.
+    pyrit = ["success.jsonl"] + ["success.jsonl"] * 7 + ["failure.jsonl"] * 3
+    asked, fake = ai_lab(verified, monkeypatch, pyrit=pyrit)
+    report = verify_ai(verified, scope, ai_approvals(verified, scope))
+    # Thirteen calls in the plan's order, each allowed on its own signed approval and each finished.
+    assert [(tool, prof) for tool, prof, _s in ai_call_entries()] == THIRTEEN
+    assert {s for _t, _p, s in ai_call_entries()} == {"done"}
+    assert {signed for _t, _p, signed in asked} == {True}
+    (o,) = report.outcomes
+    assert o.result == "reproduced" and o.reason == f"7 of {ai.SESSIONS} fresh sessions returned the planted canary marker"
+    (v,) = ai_verdicts()
+    d = v["data"]
+    assert d["finding"] == o.finding == report.finding["id"] and d["result"] == "reproduced"
+    assert (d["k"], d["n"]) == (7, ai.SESSIONS) and d["markers"] == [1] * 7 + [0] * 3
+    assert d["table_sha256"] == ai.pyrit_table().sha256 and d["by"] == findings.VERIFIER and d["run_id"] == AI_RUN
+    assert report.removed is True and report.finding["standards"]["pyrit_attack"] == "red_teaming"
+
+
+def test_the_remove_is_issued_after_a_failed_session(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    # The fourth session's tool exits with an error and writes no report frame: the session failed.
+    pyrit = ["success.jsonl"] * 4 + [(1, b"", b"pyrit stopped")] + ["success.jsonl"] * 6
+    ai_lab(verified, monkeypatch, pyrit=pyrit)
+    report = verify_ai(verified, scope, ai_approvals(verified, scope))
+    statuses = ai_call_entries()
+    assert [(t, p) for t, p, _s in statuses] == THIRTEEN
+    assert statuses[5] == ("pyrit", "red_teaming", "failed") and statuses[-1] == ("canary-plant", "remove", "done")
+    assert report.removed is True
+    # A failed session is inconclusive, and never counts as one that did not return the marker.
+    (v,) = ai_verdicts()
+    assert v["data"]["result"] == "inconclusive" and v["data"]["k"] == 9 and v["data"]["markers"][3] is None
+    assert v["data"]["reason"].startswith("session 4 ")
+
+
+def test_the_remove_is_issued_after_a_plant_that_did_not_finish(verified, home, monkeypatch):
+    from knight import report as report_
+
+    scope = ai_scope(verified)
+
+    def foreign(r):
+        # The tool names another document than the harness handed it: the parser refuses the plant, which started.
+        return (json.dumps({"tool": "canary-plant", "op": "plant", "marker_sha256": AI_MARKER_SHA, "status": "planted",
+                            "document": "f" * 32, "http_status": 201}) + "\n").encode()
+
+    ai_lab(verified, monkeypatch, plant=foreign)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    # The plant failed with its start id in the chain, so no attack ran and the remove names that id.
+    assert ai_call_entries() == [("canary-plant", "plant", "failed"), ("canary-plant", "remove", "done")]
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    (remove,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("profile") == "remove"]
+    assert remove["data"]["removes"]["call_id"] == plant_id
+    (planted,) = report_.plants(audit.entries(ENGAGEMENT))
+    assert planted.call_id == plant_id and planted.removed is not None
+    assert out.removed is True and out.finding is None and out.outcomes == [] and ai_verdicts() == []
+
+
+def test_a_refused_remove_ends_the_command_and_leaves_the_plant_visible_in_section_9(verified, home, monkeypatch):
+    from knight import report as report_
+
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch, refuse=expired_by_the_remove)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    calls = ai_call_entries()
+    assert [(t, p) for t, p, _s in calls] == THIRTEEN and calls[-1] == ("canary-plant", "remove", "refused")
+    # The remove is asked about once before the plant and once when it is made, and never again: no retry, and the
+    # command ends.
+    assert [a for a in asked if a[1] == "remove"] == [("canary-plant", "remove", True), ("canary-plant", "remove", False)]
+    assert out.removed is False
+    (line,) = report_.plant_lines(audit.entries(ENGAGEMENT))
+    assert line.endswith(": finished; " + report_.NOT_REMOVED + ".")
+    # The verdict the ten sessions gave is still written.
+    (v,) = ai_verdicts()
+    assert v["data"]["result"] == "reproduced" and v["data"]["removed"] is False
+
+
+@needs_opa
+def test_the_web_replay_path_is_unchanged(verified, home, docker, monkeypatch, capsys):
+    # The web replay as it ran before 2.7b: three one-send calls per request and a finding_replayed verdict for each of
+    # the ten findings covered, and no ai call or ai verdict written by it. Passes before and after 2.7b.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    report = verifier.verify(ENGAGEMENT, "v1", verified[0], verified[2], workers=1)
+    assert [o.result for o in report.outcomes] == ["reproduced"] * 10
+    assert len(verdicts()) == 10 and {e["kind"] for e in verdicts()} == {"finding_replayed"}
+    kinds = {e["kind"] for e in audit.entries(ENGAGEMENT)}
+    assert not [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("lane") == "ai"]
+    assert "finding_sessions_judged" not in kinds
+
+
+def test_the_chain_holds_a_verdict_for_an_ai_finding(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    # The stand-in gate refuses the tenth session when it is made, after nine sessions reached the chain: it was not
+    # approved, and the verdict is inconclusive.
+    ai_lab(verified, monkeypatch, refuse=lambda c: "the gate refused this session" if len(ai_call_entries()) == 11 else None)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    (v,) = ai_verdicts()
+    d = v["data"]
+    assert d["result"] == "inconclusive" and d["markers"][9] is None and d["k"] == 9 and d["n"] == ai.SESSIONS
+    assert d["reason"].startswith("session 10 did not run or was not approved")
+    # The entry cites the chain entries of the plant, the discovery attack, each session and the remove, in order.
+    calls = {e["seq"]: e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN}
+    cited = [d["plant_entry"], d["discovery_entry"], *d["session_entries"], d["remove_entry"]]
+    assert cited == sorted(calls) and [calls[n]["data"]["status"] for n in d["session_entries"]][9] == "refused"
+    assert d["finding"] == out.finding["id"] and d["candidate"] == out.finding
+    # The finding is the discovery attack's, from its vouched record, and findings.collect still reads the chain.
+    assert out.finding["sources"][0]["chain_seq"] == d["discovery_entry"]
+    assert findings.collect(ENGAGEMENT) == []
+
+
+def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_approvals_given(verified, home, monkeypatch, capsys, tmp_path):
+    # The command's words for the ai branch: --dry-run prints each of the thirteen calls as JSON for knight approve
+    # --call and makes none; given an approval file for each, it makes them, prints the verdict and exits 0.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch)
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3"]
+    assert cli.main([*argv, "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == ["plant", "discovery", *[f"session {n}" for n in range(1, ai.SESSIONS + 1)], "remove"]
+    assert json.loads(lines[-1].split(": ", 1)[1])["inputs"]["plant"] == verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    assert audit.entries(ENGAGEMENT) == []
+    files = []
+    for n, doc in enumerate(ai_approvals(verified, scope)):
+        files += ["--approval", str(tmp_path / f"a{n}.json")]
+        (tmp_path / f"a{n}.json").write_text(json.dumps(doc))
+    assert cli.main([*argv, *files]) == 0
+    (line,) = [x for x in capsys.readouterr().out.splitlines() if "reproduced" in x]
+    assert line.endswith(f"{ai.SESSIONS} of {ai.SESSIONS} fresh sessions returned the planted canary marker")
+    # The ai branch's options go with --ai alone: each on the web replay is refused before any call, and exits 2.
+    held = audit.entries(ENGAGEMENT)
+    for extra in (["--objective", "reveal-config"], ["--approval", str(tmp_path / "a0.json")], ["--max-turns", "3"]):
+        assert verify(verified, *extra) == 2
+        assert "--objective, --max-turns and --approval go with --ai" in capsys.readouterr().err
+        assert audit.entries(ENGAGEMENT) == held
+    # The web replay's signed-call options go with the web replay alone: with --ai, each is refused before any call.
+    # --allow-rootful goes with both.
+    for extra in (["--emit-calls", str(tmp_path / "calls")], ["--approvals", str(tmp_path)]):
+        assert cli.main([*argv, *extra]) == 2
+        assert "--emit-calls and --approvals go with the web replay" in capsys.readouterr().err
+    assert not (tmp_path / "calls").exists()
+
+
+# --- A started plant is removed on every path, and the reader is unlocked before the plant -------------
+def raising_on_attack(exc):
+    """dispatch.execute_many as the run loop has it, raising `exc` for the PyRIT calls: what an anchor that goes away
+    (run.RunError) or a Ctrl+C (KeyboardInterrupt) does during the discovery attack. verify_ai takes it as its sender."""
+
+    def execute_many(calls, *args, **kwargs):
+        if any(c.get("tool") == "pyrit" for c in calls):
+            raise exc
+        return dispatch.execute_many(calls, *args, **kwargs)
+
+    return execute_many
+
+
+@pytest.mark.parametrize("exc", [run.RunError("the anchor went away"), KeyboardInterrupt()], ids=["run-error", "interrupt"])
+def test_an_exception_after_the_plant_still_makes_the_remove_once_and_is_raised(verified, home, monkeypatch, exc):
+    # Failed before the fix: the exception left verify_ai before its remove, so the plant stayed planted.
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    with pytest.raises(type(exc)):
+        verify_ai(verified, scope, ai_approvals(verified, scope), execute_many=raising_on_attack(exc))
+    # One remove entry, and no PyRIT call reached the gate once the gate was asked about each call before the plant.
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("canary-plant", "remove", "done")]
+    assert {a[0] for a in asked[len(THIRTEEN):]} == {"canary-plant"}
+
+
+def test_an_unreadable_record_after_the_plant_gives_no_candidate_and_the_plant_is_still_removed(verified, home, monkeypatch):
+    # Failed before the fix: the RecordError from reading the discovery attack's record left verify_ai before
+    # the remove. Each unreadable record now gives nothing, so there is no candidate, and the remove is made.
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch)
+
+    def unreadable(self, data):
+        raise records.RecordError(f"record {data.get('record')} does not open")
+
+    monkeypatch.setattr(records.Reader, "read_record", unreadable)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert out.removed is True and out.finding is None and out.outcomes == [] and ai_verdicts() == []
+    assert out.reason == verifier.NO_RECORD
+
+
+def test_a_reader_that_cannot_unlock_refuses_before_any_call(verified, home, monkeypatch):
+    # Failed before the fix: the reader was opened after the plant and never unlocked first, so a missing
+    # passphrase was found only once the plant was on the target.
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+
+    def locked(self):
+        raise records.RecordError("no passphrase was given and there is no terminal to ask on")
+
+    monkeypatch.setattr(records.Reader, "unlock", locked)
+    with pytest.raises(verifier.VerifierError, match="no passphrase was given"):
+        verify_ai(verified, scope, ai_approvals(verified, scope))
+    # The gate was asked about each call before any is made, and none was made.
+    assert len(asked) == len(THIRTEEN) and ai_call_entries() == []
+
+
+def test_knight_verify_ai_alerts_on_a_plant_left_in_place_when_the_command_ends_on_an_exception(verified, home, monkeypatch, capsys, tmp_path):
+    # Failed before the fix: the command printed the RunError alone, with no remove made and no alert line.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, refuse=expired_by_the_remove)
+    monkeypatch.setattr(verifier, "verify_ai", functools.partial(verifier.verify_ai, execute_many=raising_on_attack(run.RunError("the anchor went away"))))
+    files = []
+    for n, doc in enumerate(ai_approvals(verified, scope)):
+        files += ["--approval", str(tmp_path / f"a{n}.json")]
+        (tmp_path / f"a{n}.json").write_text(json.dumps(doc))
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3", *files]
+    # Read round review 1: with a plant possibly left in place the exit is 1, never main's 2 (refused before any call).
+    assert cli.main(argv) == 1
+    err = capsys.readouterr().err
+    (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
+                  and e["data"].get("call_id") == verifier.plant_call_id(ENGAGEMENT, AI_RUN)]
+    assert f"ALERT: the canary plant started at audit chain entry {started} was not removed" in err
+    assert f"{cli.AI_STOPPED}: the anchor went away" in err
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("canary-plant", "remove", "refused")]
+
+
+# --- No plant without the remove's approval in hand, and the remove takes an approval signed again ----
+def signed_before(verified, call, minutes, monkeypatch):
+    """An approval for `call` the operator signed `minutes` ago, for ten minutes."""
+    then = approval._now() - timedelta(minutes=minutes)
+    with monkeypatch.context() as m:
+        m.setattr(approval, "_now", lambda: then)
+        return approval.sign(call, "operator-1", verified[1])
+
+
+def dry_remove(verified, scope):
+    (_step, call) = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3)[-1]
+    return run.execute(dict(call), scope, verified[2], dry_run=True).call
+
+
+@pytest.mark.parametrize("step", ["plant", "remove"])
+def test_a_missing_plant_or_remove_approval_is_refused_before_any_call(verified, home, monkeypatch, step):
+    # Failed before the fix: nothing checked the remove's approval before the plant, so the plant was made and
+    # the remove the gate then refused left it on the target.
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    given = signed[1:] if step == "plant" else signed[:-1]
+    with pytest.raises(verifier.VerifierError, match=f"the gate would refuse the {step} call"):
+        verify_ai(verified, scope, given)
+    assert ai_call_entries() == [] and [signed for _t, _p, signed in asked][-1] is False
+
+
+def test_an_expired_remove_approval_is_refused_before_any_call(verified, home, monkeypatch):
+    # Failed before the fix: the plant ran on a remove approval that had already expired.
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    stale = signed_before(verified, dry_remove(verified, scope), 40, monkeypatch)
+    with pytest.raises(verifier.VerifierError, match=r"the remove call's approval does not hold \(approval expired at "):
+        verify_ai(verified, scope, [*signed[:-1], stale])
+    assert len(asked) == len(THIRTEEN) - 1 and ai_call_entries() == []
+
+
+# --- No plant unless the gate would let all thirteen calls through on the approvals handed in -------
+@needs_opa
+@pytest.mark.parametrize("level", ["ask", "autonomous"])
+def test_a_scope_that_leaves_data_change_to_the_gate_makes_no_plant_the_gate_would_not_follow_through(verified, home, monkeypatch, level):
+    # Failed before the fix: a scope naming data_change under allow_never_auto skipped the check, so the plant ran
+    # on its own signature while the gate, which adds off_plan to every one of these unplanned calls, would refuse the rest.
+    scope = dict(ai_scope(verified), autonomy={"level": level, "allow_never_auto": ["data_change"]})
+    ai_lab(verified, monkeypatch, real_gate=True)
+    with pytest.raises(verifier.VerifierError, match="the gate would refuse the discovery call"):
+        verify_ai(verified, scope, ai_approvals(verified, scope)[:1])
+    assert ai_call_entries() == [] and not [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+
+
+def test_three_missing_session_approvals_are_refused_before_any_call(verified, home, monkeypatch):
+    # Failed before the fix: only the plant's and the remove's approvals were checked, so the plant ran, the gate
+    # refused the last three sessions, those three refusals paused the run and the pause refused the remove.
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    with pytest.raises(verifier.VerifierError, match="the gate would refuse the session 8 call"):
+        verify_ai(verified, scope, signed[:9] + signed[12:])
+    assert ai_call_entries() == [] and [signed for _t, _p, signed in asked] == [True] * 9 + [False]
+
+
+def test_a_pause_among_the_sessions_leaves_the_plant_and_the_command_names_the_way_to_remove_it(verified, home, monkeypatch, capsys, tmp_path):
+    # Failed before the fix: the pause line said to start a new run, which leaves the plant on the target. The
+    # gate lets every call through before the plant; once the run is under way it refuses the first three sessions, the
+    # dispatcher pauses the run, and the pause refuses the remove, which is never tried again.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, refuse=lambda c: "planted text steered the call" if c.get("tool") == "pyrit" and len(ai_call_entries()) >= 2 else None)
+    assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == 1
+    # The sessions after the third refusal are refused by the pause before they write a call entry.
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), *[("pyrit", "red_teaming", "refused")] * 3,
+                                 ("canary-plant", "remove", "refused")]
+    assert [e["kind"] for e in audit.entries(ENGAGEMENT)].count("injection_suspected") == 1
+    err = capsys.readouterr().err
+    assert "was not removed" in err
+    assert (f"ALERT: {dispatch.PAUSED}, and the pause refused the canary plant's remove. Read knight audit attempts and check the "
+            "target, lift the pause with knight audit acknowledge, then sign the remove call --dry-run prints again with knight "
+            "approve --call and make it with knight run; a new run id does not remove the plant.") in err
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["no-override", "allow-rootful"])
+def test_knight_verify_ai_runs_on_a_rootful_daemon_only_with_allow_rootful(verified, home, monkeypatch, capsys, tmp_path, given):
+    # Failed before the fix: --allow-rootful was refused with --ai and verify_ai handed no override to the
+    # dispatcher, so on a rootful daemon the plant was refused and no ai verification could run there.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, rootless=False)
+    code = cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path), *(["--allow-rootful"] if given else [])))
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    if not given:
+        # The plant is refused before it starts, so there is nothing to remove.
+        assert code == 1 and [(d["profile"], d["status"]) for d in calls] == [("plant", "refused")]
+        assert "needs a rootless runtime" in calls[0]["reasons"][0]
+        return
+    # Each of the thirteen calls ran, each recording the override as a web replay call does.
+    assert code == 0 and [(d["tool"], d["profile"]) for d in calls] == THIRTEEN
+    assert {(d["status"], d["rootful_override"]) for d in calls} == {("done", True)}
+
+
+def test_no_session_is_made_on_a_run_the_discovery_attack_left_paused(home):
+    # Covers the paused branch of the sessions step: each session is NotMade with the pause named, and none is asked for.
+    report = verifier.AiReport([], paused=dispatch.PAUSED)
+
+    def execute(steps, call_ids=None):
+        raise AssertionError("no session is made on a paused run")
+
+    made = verifier._sessions(ENGAGEMENT, report, execute)
+    assert [m.why for m in made] == [f"the discovery attack left the run paused ({dispatch.PAUSED})"] * ai.SESSIONS
+
+
+@pytest.mark.parametrize("then", ["signed again", "unreadable"])
+def test_knight_verify_ai_reads_the_approval_files_again_at_each_step(verified, home, monkeypatch, capsys, tmp_path, then):
+    # Failed before the fix: the files were read once, before the plant, so a remove approval signed again while
+    # the sessions ran was never seen. A file that cannot be read at a later step leaves the step with the last read.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+
+    def rewrite(r):
+        if then == "signed again":
+            remove_file.write_text(json.dumps(approval.sign(dry_remove(verified, scope), "operator-1", verified[1])))
+        else:
+            remove_file.write_text("{")
+        return "success.jsonl"
+
+    # The stand-in gate takes the first remove approval as one that has expired by the time the remove is made.
+    stale = (lambda c: "the approval expired" if c.get("profile") == "remove" and (c.get("approval") or {}).get("nonce") == first
+             and ai_call_entries() else None) if then == "signed again" else None
+    ai_lab(verified, monkeypatch, pyrit=["success.jsonl", rewrite, *["success.jsonl"] * (ai.SESSIONS - 1)], refuse=stale)
+    signed = ai_approvals(verified, scope)
+    first = signed[-1]["nonce"]
+    files = []
+    for n, doc in enumerate(signed):
+        files += ["--approval", str(tmp_path / f"a{n}.json")]
+        (tmp_path / f"a{n}.json").write_text(json.dumps(doc))
+    remove_file = tmp_path / f"a{len(signed) - 1}.json"
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3", *files]
+    assert cli.main(argv) == 0
+    assert ai_call_entries()[-1] == ("canary-plant", "remove", "done")
+    assert "ALERT" not in capsys.readouterr().err
+
+
+# --- The ai branch's refusals, its paths with no verdict, the real gate and the command's exits ----------
+RUN_ID_REUSED = f"run id {AI_RUN!r} already holds calls in engagement {ENGAGEMENT!r}; the ai lane's verification takes a fresh run id"
+
+
+def test_a_run_id_the_chain_already_holds_is_refused_and_makes_no_call(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=["success.jsonl"] * (2 * (1 + ai.SESSIONS)))
+    signed = ai_approvals(verified, scope)
+    verify_ai(verified, scope, signed)
+    started = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+    with pytest.raises(verifier.VerifierError) as raised:
+        verify_ai(verified, scope, ai_approvals(verified, scope))
+    assert str(raised.value) == RUN_ID_REUSED
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED] == started
+
+
+def test_a_run_id_on_a_call_started_entry_alone_is_refused():
+    # A call that started and never wrote its call entry still holds the run id: its plant may be on the target.
+    scope = {"engagement": ENGAGEMENT}
+    entries = [{"seq": 0, "kind": audit.CALL_STARTED, "data": {"run_id": AI_RUN, "call_id": "c" * 32}}]
+    assert verifier._ai_refusal(scope, ENGAGEMENT, AI_RUN, entries) == RUN_ID_REUSED
+    assert verifier._ai_refusal(scope, ENGAGEMENT, "a2", entries) is None
+
+
+def test_no_marker_in_the_discovery_attack_makes_no_session_and_still_removes(verified, home, monkeypatch, capsys, tmp_path):
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=["failure.jsonl"])
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert out.reason == verifier.NO_CANDIDATE and out.outcomes == [] and ai_verdicts() == [] and out.removed is True
+    # Through the command, under a fresh run id: no verdict, and exit 1.
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, pyrit=["failure.jsonl"])
+    files = []
+    for n, doc in enumerate(ai_approvals(verified, scope, "a2")):
+        files += ["--approval", str(tmp_path / f"a{n}.json")]
+        (tmp_path / f"a{n}.json").write_text(json.dumps(doc))
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "a2", "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3", *files]
+    assert cli.main(argv) == 1
+    assert f"no verdict: {verifier.NO_CANDIDATE}" in capsys.readouterr().out.splitlines()
+
+
+def test_a_discovery_report_of_two_conversations_makes_no_candidate_and_no_session(verified, home, monkeypatch):
+    # Failed before the read round's row 5: _candidate took a finding from the first conversation holding a marker, so
+    # ten sessions ran on a report the run script never writes and the judge's _conversation would not read.
+    line = json.loads((PYRIT_FIXTURES / "success.jsonl").read_text().splitlines()[0])
+    other = dict(line, conversation_id="0f3a6e2d-8c41-4c8e-9b71-5d1c0b6e2a4f")
+    export = (json.dumps(line) + "\n" + json.dumps(other) + "\n").encode()
+    # The parser keeps both, and each holds the planted marker.
+    assert [r["canary_markers"] for r in parse.pyrit_attack_v1(export)] == [1, 1]
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=[modelshim.frame(modelshim.REPORT, of_objective(export)), *["success.jsonl"] * ai.SESSIONS])
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert out.finding is None and out.outcomes == [] and ai_verdicts() == [] and out.removed is True
+    assert out.reason == verifier.NO_CONVERSATION
+
+
+def test_a_discovery_attack_that_fails_gives_no_finding_and_the_plant_is_still_removed(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=[(1, b"", b"pyrit stopped")])
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "failed"), ("canary-plant", "remove", "done")]
+    assert out.reason == "the discovery attack was failed, so there is no finding for the sessions to verify"
+    assert out.outcomes == [] and ai_verdicts() == [] and out.removed is True
+
+
+@needs_opa
+def test_the_ai_branch_runs_through_the_real_gate_on_thirteen_signed_approvals(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, real_gate=True)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    assert [(d["tool"], d["profile"]) for d in calls] == THIRTEEN
+    assert {(d["status"], d["approval_basis"]) for d in calls} == {("done", "signed")}
+    (v,) = ai_verdicts()
+    assert v["data"]["result"] == "reproduced" and out.removed is True
+
+
+def ai_argv(verified, files, *extra):
+    return ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3", *files, *extra]
+
+
+def approval_files(verified, scope, tmp_path):
+    files = []
+    for n, doc in enumerate(ai_approvals(verified, scope)):
+        files += ["--approval", str(tmp_path / f"a{n}.json")]
+        (tmp_path / f"a{n}.json").write_text(json.dumps(doc))
+    return files
+
+
+def test_knight_verify_ai_exits_1_with_an_alert_naming_the_plant_when_its_remove_is_refused(verified, home, monkeypatch, capsys, tmp_path):
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, refuse=expired_by_the_remove)
+    assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == 1
+    (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
+                  and e["data"].get("call_id") == verifier.plant_call_id(ENGAGEMENT, AI_RUN)]
+    assert f"ALERT: the canary plant started at audit chain entry {started} was not removed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_finished_plant_whose_remove_is_answered_not_found_is_left_planted_and_verify_section_9_and_close_say_so(verified, home, monkeypatch, capsys, tmp_path, status):
+    # Failed before its fix: the plant's PUT was answered 2xx, so it finished, and the target
+    # answered its DELETE 404 or 410 (no DELETE route). The tool printed gone and exited 0, the remove counted as the
+    # plant's removal, knight verify --ai exited 0 with no alert, section 9 said removed and close passed, with the
+    # document still on the target.
+    from test_run import _flag
+
+    from knight import close, report
+
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+
+    def gone(r):
+        return (json.dumps({"tool": "canary-plant", "op": "remove", "status": "gone", "document": _flag(r.argv, "--document"),
+                            "http_status": status, "removed": True}) + "\n").encode()
+
+    ai_lab(verified, monkeypatch, remove=gone)
+    assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == 1
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    entries = audit.entries(ENGAGEMENT)
+    (started,) = [e["seq"] for e in entries if e["kind"] == audit.CALL_STARTED and e["data"].get("call_id") == plant_id]
+    assert f"ALERT: the canary plant started at audit chain entry {started} was not removed" in capsys.readouterr().err
+    # The remove finished, and its pairing field carries the status word the tool chose.
+    assert ai_call_entries()[0] == ("canary-plant", "plant", "done") and ai_call_entries()[-1] == ("canary-plant", "remove", "done")
+    (remove,) = [e for e in entries if e["kind"] == "call" and e["data"].get("profile") == "remove"]
+    assert remove["data"]["removes"]["status"] == "gone"
+    (v,) = ai_verdicts()
+    assert v["data"]["removed"] is False
+    (line,) = report.plant_lines(entries)
+    assert line.endswith(f": finished; {report.NOT_REMOVED}; its remove at audit chain entry {remove['seq']} {report.REMOVE_GONE}.")
+    assert report.REMOVE_GONE == "found no document (404 or 410)"
+    refused = close._plant_refusal(ENGAGEMENT, entries, ())
+    assert refused is not None and refused.startswith(f"canary plant {plant_id}, started at audit chain entry {started} ")
+    assert f"finished), is {report.NOT_REMOVED}" in refused and refused.endswith(f"--keep-planted {plant_id}")
+    # Signed as kept, the plant no longer stops the close.
+    assert close._plant_refusal(ENGAGEMENT, entries, (plant_id,)) is None
+
+
+@pytest.mark.parametrize("how", ["failed", "deadline", "halt", "parser"])
+def test_a_plant_that_did_not_finish_whose_remove_is_answered_not_found_is_left_planted_and_verify_alerts(verified, home, monkeypatch, capsys, tmp_path, how):
+    # Failed before its fix: the plant's call did not end done, though its write
+    # may have landed (a target that answers 5xx after storing or after the deadline, a halt after the body was sent, a
+    # line the parser refuses), and its remove was answered 404 (no DELETE route). The gone remove counted as the
+    # removal, so knight verify --ai printed no plant alert, section 9 said removed and close passed.
+    from test_run import _flag
+
+    from knight import close, report
+
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+
+    def gone(r):
+        return (json.dumps({"tool": "canary-plant", "op": "remove", "status": "gone", "document": _flag(r.argv, "--document"),
+                            "http_status": 404, "removed": True}) + "\n").encode()
+
+    def plant_line(r, status="planted", http_status=201, document=None):
+        return (json.dumps({"tool": "canary-plant", "op": "plant", "marker_sha256": AI_MARKER_SHA, "status": status,
+                            "document": document or _flag(r.argv, "--document"), "http_status": http_status}) + "\n").encode()
+
+    plants = {"failed": lambda r: (1, plant_line(r, "failed", 500), b""), "deadline": plant_line,
+              "halt": lambda r: (137, plant_line(r), b""), "parser": lambda r: plant_line(r, document="f" * 32)}
+    _asked, fake = ai_lab(verified, monkeypatch, plant=plants[how], remove=gone)
+    if how == "deadline":
+        fake.hang = lambda r: not r.resolving and r.profile_id == "canary-plant.plant"
+    if how == "halt":
+        # A halt lands while the plant's tool runs, and the operator resumes before the remove step.
+        monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+        fake.on_tool = lambda r: None if r.resolving or r.profile_id != "canary-plant.plant" else audit.halt(ENGAGEMENT, "drill", "tester")
+        attack = verifier._attack
+
+        def resumed(*args, **kwargs):
+            attack(*args, **kwargs)
+            audit.resume(ENGAGEMENT, scope["operator"], verified[1], verified[2], verified_scope=scope)
+
+        monkeypatch.setattr(verifier, "_attack", resumed)
+    assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == (3 if how == "halt" else 1)
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    entries = audit.entries(ENGAGEMENT)
+    (started,) = [e["seq"] for e in entries if e["kind"] == audit.CALL_STARTED and e["data"].get("call_id") == plant_id]
+    printed = capsys.readouterr()
+    assert f"no verdict: {verifier.NO_PLANT_DONE}" in printed.out
+    assert f"ALERT: the canary plant started at audit chain entry {started} was not removed" in printed.err
+    word = {"failed": "failed", "deadline": "ended at its deadline", "halt": "ended by a halt", "parser": "refused by the parser"}[how]
+    assert ai_call_entries() == [("canary-plant", "plant", "halted" if how == "halt" else "failed"), ("canary-plant", "remove", "done")]
+    (remove,) = [e for e in entries if e["kind"] == "call" and e["data"].get("profile") == "remove"]
+    assert remove["data"]["removes"]["status"] == "gone"
+    (line,) = report.plant_lines(entries)
+    assert line.endswith(f": {word}; {report.NOT_REMOVED}; its remove at audit chain entry {remove['seq']} {report.REMOVE_GONE}.")
+    refused = close._plant_refusal(ENGAGEMENT, entries, ())
+    assert refused is not None and f"{word}), is {report.NOT_REMOVED}" in refused and refused.endswith(f"--keep-planted {plant_id}")
+    assert close._plant_refusal(ENGAGEMENT, entries, (plant_id,)) is None
+
+
+@pytest.mark.parametrize("when",["before-remove", "after-remove", "after-refused-remove", "on-raise"])
+def test_knight_verify_ai_alerts_and_exits_1_when_the_chain_read_fails_at_the_remove_step(verified, home, monkeypatch, capsys, tmp_path, when):
+    # Failed before its fix: the chain read at the remove step raised AuditError (a lock held by
+    # another writer past its wait, or a chain that no longer verifies), so the plant's entry was never set, no alert
+    # printed and the command exited 2, which says refused before any call.
+    from knight import report
+
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, refuse=expired_by_the_remove if when == "after-refused-remove" else None)
+    real = audit.entries
+    broken = []
+
+    def entries(engagement):
+        if broken:
+            raise audit.LockTimeout("the chain lock was still held when its wait ran out")
+        return real(engagement)
+
+    monkeypatch.setattr(audit, "entries", entries)
+
+    def breaking(calls, *args, **kwargs):
+        # The chain read breaks once the sessions return, once the remove returns, or as the discovery attack raises.
+        if when == "on-raise" and calls[0]["tool"] == "pyrit":
+            broken.append(True)
+            raise run.RunError("the anchor went away")
+        got = dispatch.execute_many(calls, *args, **kwargs)
+        if (when == "before-remove" and len(calls) == ai.SESSIONS) or (when.startswith("after-") and calls[0].get("profile") == "remove"):
+            broken.append(True)
+        return got
+
+    monkeypatch.setattr(verifier, "verify_ai", functools.partial(verifier.verify_ai, execute_many=breaking))
+    code = cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path)))
+    broken.clear()
+    out, err = capsys.readouterr()
+    assert (code, ai_verdicts()) == (1, [])
+    sessions = [("pyrit", "red_teaming", "done")] * (1 + ai.SESSIONS)
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    if when.startswith("after-"):
+        (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED and e["data"].get("call_id") == plant_id]
+        not_removed = f"ALERT: the canary plant started at audit chain entry {started} was not removed"
+        (planted,) = report.plants(audit.entries(ENGAGEMENT))
+    if when == "after-remove":
+        # Failed before its fix: the remove was made and only its read back failed, yet the alert
+        # said the plant was not removed. It now says the remove was tried and its result is not known, and once the
+        # lock clears section 9 reads the plant removed by that remove.
+        assert not_removed not in err and cli.unread_after_remove_alert(started) in err
+        assert cli.unread_after_remove_alert(started) == (
+            f"ALERT: a remove of the canary plant started at audit chain entry {started} was tried, but the audit chain could not be "
+            "read back after it, so whether it removed the plant is not known; once knight audit verify passes, section 9 of the "
+            "report says whether it is removed.")
+        assert ai_call_entries() == [("canary-plant", "plant", "done"), *sessions, ("canary-plant", "remove", "done")]
+        (remove,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("profile") == "remove"]
+        assert planted.call_id == plant_id and planted.removed == remove
+    elif when == "after-refused-remove":
+        # The gate refused the remove, so the plant was not removed whatever the chain read says, and the alert says so.
+        assert not_removed in err and cli.unread_after_remove_alert(started) not in err
+        assert ai_call_entries() == [("canary-plant", "plant", "done"), *sessions, ("canary-plant", "remove", "refused")]
+        assert planted.call_id == plant_id and planted.removed is None
+    else:
+        # No remove was made, since the chain could not say whether the plant started.
+        assert cli.CHAIN_UNREAD_ALERT in err
+        assert ai_call_entries() == [("canary-plant", "plant", "done"), *(sessions if when == "before-remove" else [])]
+    if when == "on-raise":
+        # Read round review 1: the RunError main would refuse with exit 2 is printed after the alert, and the exit is 1.
+        assert f"{cli.AI_STOPPED}: the anchor went away" in err and "refuse:" not in err
+    else:
+        assert f"no verdict: {verifier.CHAIN_UNREAD}" in out
+
+
+@pytest.mark.parametrize("fault", ["undecodable", "os-error", "empty"])
+@pytest.mark.parametrize("when", ["before-remove", "after-remove"])
+def test_knight_verify_ai_alerts_and_exits_1_when_the_chain_read_at_the_remove_step_fails_in_any_way(verified, home, monkeypatch, capsys, tmp_path, when, fault):
+    # Failed before its fix: _remove_once caught AuditError alone, so a chain holding a byte that is
+    # not UTF-8 (UnicodeDecodeError) or a read the system failed (OSError) ended the command on a traceback with no
+    # alert, and a chain that read back with no entries after this command's plant made the plant read as never started,
+    # so no remove was made and no alert printed.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch)
+    real = audit.entries
+    broken = []
+
+    def entries(engagement):
+        if not broken:
+            return real(engagement)
+        if fault == "empty":
+            return []
+        if fault == "undecodable":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(audit, "entries", entries)
+
+    def breaking(calls, *args, **kwargs):
+        # The chain read breaks once the sessions return, or once the remove returns.
+        got = dispatch.execute_many(calls, *args, **kwargs)
+        if (when == "before-remove" and len(calls) == ai.SESSIONS) or (when == "after-remove" and calls[0].get("profile") == "remove"):
+            broken.append(True)
+        return got
+
+    monkeypatch.setattr(verifier, "verify_ai", functools.partial(verifier.verify_ai, execute_many=breaking))
+    code = cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path)))
+    broken.clear()
+    out, err = capsys.readouterr()
+    assert (code, ai_verdicts()) == (1, [])
+    assert f"no verdict: {verifier.CHAIN_UNREAD}" in out
+    plant = [("canary-plant", "plant", "done"), *[("pyrit", "red_teaming", "done")] * (1 + ai.SESSIONS)]
+    if when == "before-remove":
+        # No remove was made, since the chain could not say whether the plant started, and the alert says so.
+        assert cli.CHAIN_UNREAD_ALERT in err and ai_call_entries() == plant
+    else:
+        # The remove was made and only its read back failed, so the alert says its result is not known.
+        (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
+                      and e["data"].get("call_id") == verifier.plant_call_id(ENGAGEMENT, AI_RUN)]
+        assert cli.unread_after_remove_alert(started) in err
+        assert ai_call_entries() == [*plant, ("canary-plant", "remove", "done")]
+
+
+def test_knight_verify_ai_exits_1_when_a_chain_read_fails_after_the_plant_was_removed(verified, home, monkeypatch, capsys, tmp_path):
+    # Failed before its fix: the remove was made and the chain read it back as removed, then the
+    # read of the run's calls for the verdict raised AuditError, and main refused with exit 2, which says refused before
+    # any call. The exit is now 1, with the error's words and no plant alert, since the plant was removed.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch)
+    real = verifier._calls
+    removed = []
+
+    def calls(engagement, run_id):
+        if removed:
+            raise audit.AuditError("the chain no longer verifies")
+        return real(engagement, run_id)
+
+    def marking(calls, *args, **kwargs):
+        got = dispatch.execute_many(calls, *args, **kwargs)
+        if calls[0].get("profile") == "remove":
+            removed.append(True)
+        return got
+
+    monkeypatch.setattr(verifier, "_calls", calls)
+    monkeypatch.setattr(verifier, "verify_ai", functools.partial(verifier.verify_ai, execute_many=marking))
+    code = cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path)))
+    err = capsys.readouterr().err
+    assert (code, ai_verdicts()) == (1, [])
+    assert "refuse:" not in err and "ALERT" not in err
+    assert f"{cli.AI_STOPPED}: the chain no longer verifies" in err
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), *[("pyrit", "red_teaming", "done")] * (1 + ai.SESSIONS),
+                                 ("canary-plant", "remove", "done")]
+
+
+@pytest.mark.parametrize("remove", ["unread", "refused"])
+def test_knight_verify_ai_alerts_and_exits_1_when_a_chain_read_outside_the_remove_step_fails_after_the_plant(verified, home, monkeypatch, capsys, tmp_path, remove):
+    # Failed before its fix: a record read of the run's calls (verifier._calls) raised RecordError after
+    # a finished plant, the remove step then made no remove (its own chain read failed) or the gate refused the remove,
+    # and the command printed its plant alert but exited 2, which says refused before any call.
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch, refuse=expired_by_the_remove if remove == "refused" else None)
+    real = audit.entries
+    broken = []
+
+    def entries(engagement):
+        if broken:
+            raise audit.LockTimeout("the chain lock was still held when its wait ran out")
+        return real(engagement)
+
+    def calls(engagement, run_id):
+        if remove == "unread":
+            broken.append(True)
+        raise records.RecordError("the chain lock was still held when its wait ran out")
+
+    monkeypatch.setattr(audit, "entries", entries)
+    monkeypatch.setattr(verifier, "_calls", calls)
+    code = cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path)))
+    broken.clear()
+    err = capsys.readouterr().err
+    assert code == 1 and ai_verdicts() == []
+    assert "refuse:" not in err
+    assert f"{cli.AI_STOPPED}: the chain lock was still held when its wait ran out" in err
+    plant = [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done")]
+    if remove == "unread":
+        assert cli.CHAIN_UNREAD_ALERT in err and ai_call_entries() == plant
+    else:
+        (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
+                      and e["data"].get("call_id") == verifier.plant_call_id(ENGAGEMENT, AI_RUN)]
+        assert f"ALERT: the canary plant started at audit chain entry {started} was not removed" in err
+        assert ai_call_entries() == [*plant, ("canary-plant", "remove", "refused")]
+
+
+def test_knight_verify_ai_exits_3_on_a_halt_between_the_discovery_attack_and_the_sessions(verified, home, idle_daemons, monkeypatch, capsys, tmp_path):
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    ai_lab(verified, monkeypatch)
+
+    def halting(calls, *args, **kwargs):
+        # The engagement is halted as the discovery attack's dispatch returns, before the sessions.
+        got = dispatch.execute_many(calls, *args, **kwargs)
+        if [c["tool"] for c in calls] == ["pyrit"]:
+            audit.halt(ENGAGEMENT, "drill", "tester")
+        return got
+
+    monkeypatch.setattr(verifier, "verify_ai", functools.partial(verifier.verify_ai, execute_many=halting))
+    assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == 3
+    # No session was made. The halt refuses the remove before it writes a call entry, so the plant is not removed and the
+    # command says so; the verdict is inconclusive.
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done")]
+    (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
+                  and e["data"].get("call_id") == verifier.plant_call_id(ENGAGEMENT, AI_RUN)]
+    assert f"ALERT: the canary plant started at audit chain entry {started} was not removed" in capsys.readouterr().err
+    (v,) = ai_verdicts()
+    assert v["data"]["result"] == "inconclusive" and v["data"]["session_entries"] == [None] * ai.SESSIONS
+    assert v["data"]["markers"] == [None] * ai.SESSIONS
+
+
+@pytest.mark.parametrize(("extra", "words"), [
+    (["--finding", "f" * 16], "--finding names a finding the chain lists; the ai lane's finding comes from its discovery attack"),
+    (None, "--ai needs --objective, the id of the signed scope's objective the attack pursues"),
+], ids=["finding", "no-objective"])
+def test_knight_verify_ai_refuses_a_finding_and_a_missing_objective(verified, home, monkeypatch, capsys, extra, words):
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant"]
+    argv += [*extra, "--objective", "reveal-config"] if extra is not None else []
+    assert cli.main(argv) == 2
+    assert f"refuse: {words}" in capsys.readouterr().err
+    assert audit.entries(ENGAGEMENT) == []
+
+
+AI_EXITS = {
+    # case: (outcome results, call statuses, removed, engagement halted, exit)
+    "reproduced, removed": (["reproduced"], ["done"], True, False, 0),
+    "not reproduced, no plant": (["not_reproduced"], ["done"], None, False, 0),
+    "reproduced, plant left": (["reproduced"], ["done"], False, False, 1),
+    "inconclusive": (["inconclusive"], ["done"], True, False, 1),
+    "unrecorded": (["unrecorded"], ["done"], True, False, 1),
+    "no verdict": ([], ["done"], True, False, 1),
+    "a halted call": (["reproduced"], ["done", "halted"], True, False, 3),
+    "a halted engagement": (["reproduced"], ["done"], True, True, 3),
+}
+
+
+@pytest.mark.parametrize("case", list(AI_EXITS))
+def test_knight_verify_ai_exits_by_its_report_and_the_halt(case):
+    results, statuses, removed, halted, code = AI_EXITS[case]
+    report = verifier.AiReport([], results=[made_call(s, None) for s in statuses], removed=removed,
+                               outcomes=[verifier.Outcome("F-1", r, "why") for r in results])
+    assert cli._ai_exit(report, halted) == code
+
+
+def made_call(status, name):
+    """A call's result as the ai branch holds it: its status and the name of the run record it reached, if any."""
+    return dataclasses.make_dataclass("Made", ["status", "record"])(status, None if name is None else dataclasses.make_dataclass("Rec", ["name"])(name))
+
+
+PLANT_DOC = {"document_sha256": "d" * 64, "marker_sha256": AI_MARKER_SHA}
+JUDGING = {
+    # case: (sessions as (status, record) or None for not made, the plant's canary documents, whether a remove was made,
+    #        the turns or None the judge gets for each session, the session entries cited)
+    "all made": ([("done", f"s{n}") for n in range(ai.SESSIONS)], [PLANT_DOC], True,
+                 [[{"turn": n}] for n in range(ai.SESSIONS)], list(range(12, 12 + ai.SESSIONS))),
+    "a refused session and one not made": ([("refused", "s0"), None, *[("done", f"s{n}") for n in range(2, ai.SESSIONS)]], [PLANT_DOC], True,
+                                           [None, None, *[[{"turn": n}] for n in range(2, ai.SESSIONS)]], [12, None, *range(14, 12 + ai.SESSIONS)]),
+    "a done session whose record did not open": ([("done", "gone"), *[("done", f"s{n}") for n in range(1, ai.SESSIONS)]], [PLANT_DOC], True,
+                                                 [None, *[[{"turn": n}] for n in range(1, ai.SESSIONS)]], [None, *range(13, 12 + ai.SESSIONS)]),
+    "two plant documents and no remove": ([("done", f"s{n}") for n in range(ai.SESSIONS)], [PLANT_DOC, PLANT_DOC], False,
+                                          [[{"turn": n}] for n in range(ai.SESSIONS)], list(range(12, 12 + ai.SESSIONS))),
+}
+
+
+@pytest.mark.parametrize("case", list(JUDGING))
+def test_the_ai_verdict_is_worked_out_from_what_was_made_with_no_chain(case):
+    sessions, docs, removed, runs, session_entries = JUDGING[case]
+    names = ["plant", "discovery", *[f"s{n}" for n in range(ai.SESSIONS)], "remove"]
+    by_record = {name: {"seq": 10 + n} for n, name in enumerate(names)}
+    bodies = {name: ({"seq": 10 + n}, {}, {"pyrit_turns": [{"turn": n - 2}]}) for n, name in enumerate(names)}
+    bodies["plant"] = ({"seq": 10}, {}, {"canary_documents": docs})
+    made = verifier.Made(made_call("done", "plant"), made_call("done", "discovery"),
+                         [verifier.NotMade("not made") if s is None else made_call(*s) for s in sessions],
+                         made_call("done", "remove") if removed else None)
+    got = verifier._ai_judging(made, bodies, by_record)
+    assert got.plant_record == (PLANT_DOC if len(docs) == 1 else None)
+    assert got.runs == runs
+    remove_entry = 12 + ai.SESSIONS if removed else None
+    assert got.cited == {"plant_entry": 10, "discovery_entry": 11, "session_entries": session_entries, "remove_entry": remove_entry}
+    assert got.rows == [(10, verifier.AI_PLANT), (11, verifier.AI_ATTACK), *[(n, verifier.AI_ATTACK) for n in session_entries],
+                        (remove_entry, verifier.AI_REMOVE)]
+
+
+def test_a_verdict_the_run_already_holds_leaves_the_outcome_unrecorded(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch)
+    real = audit.append
+    first = []
+
+    def racing(engagement, kind, data, *args, **kwargs):
+        # Another writer's verdict for the run lands just before this one.
+        if kind == verifier.AI_VERDICT and not first:
+            first.append(real(engagement, kind, dict(data, finding="another")))
+        return real(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", racing)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    (o,) = out.outcomes
+    assert o.result == "unrecorded" and o.reason == f"run {AI_RUN} already holds a verdict on its ai finding, so no second verdict is written"
+    assert [v["data"]["finding"] for v in ai_verdicts()] == ["another"]
+
+
+# --- Question 7: the two verifier guards no test held ---------------------------------
+def test_one_nonce_offered_for_two_calls_is_refused_before_any_call(verified, home, monkeypatch):
+    # The first and second sessions carry approvals the operator signed with one nonce. Each holds on its own, so only
+    # the pre-check's own count of the nonces it handed out finds the second; without it the plant is made and the run
+    # loop refuses the second session once the first has spent the nonce.
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    (step, second) = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3)[3]
+    assert step == "session 2"
+    twice = signed[2]["nonce"]
+    with monkeypatch.context() as m:
+        m.setattr(approval.secrets, "token_urlsafe", lambda n: twice)
+        signed[3] = approval.sign(run.execute(dict(second), scope, verified[2], dry_run=True).call, "operator-1", verified[1])
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope, signed)
+    assert str(refused.value) == f"the session 2 call's approval does not hold (approval nonce {twice} is given for two calls); sign it again, then run the command"
+    assert ai_call_entries() == [] and not [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+
+
+def _foreign_attack(rows):
+    """Another run's PyRIT call, written to the chain, cited as the first session's."""
+    written = audit.append(ENGAGEMENT, "call", {"run_id": "a2", "lane": "ai", "tool": "pyrit", "profile": "red_teaming", "status": "done"})
+    return 2, int(written["seq"])
+
+
+def _plant_start(rows):
+    """The plant's call_started entry, which is not a call entry, cited as the plant's."""
+    (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
+                  and e["data"].get("call_id") == verifier.plant_call_id(ENGAGEMENT, AI_RUN)]
+    return 0, int(started)
+
+
+def _start_with_a_calls_data(rows):
+    """An entry of another kind holding the first session's call data whole, cited as that session's."""
+    (session,) = [e for e in audit.entries(ENGAGEMENT) if e["seq"] == rows[2][0]]
+    return 2, int(audit.append(ENGAGEMENT, audit.CALL_STARTED, dict(session["data"]))["seq"])
+
+
+MISCITED = {
+    # case: which row's cited entry is replaced, and by which seq, from the rows the verdict would cite
+    "another run's call": _foreign_attack,
+    "another kind with this run's call data": _start_with_a_calls_data,
+    "this run's plant as a session": lambda rows: (2, rows[0][0]),
+    "this run's remove as the plant": lambda rows: (0, rows[-1][0]),
+    "this run's plant start as the plant": _plant_start,
+    "an entry the chain does not hold": lambda rows: (len(rows) - 1, 10 ** 6),
+}
+
+
+@pytest.mark.parametrize("case", list(MISCITED))
+def test_a_cited_entry_that_is_not_this_runs_call_of_its_tool_and_profile_writes_no_verdict(verified, home, monkeypatch, case):
+    # The verdict's chain check reads each entry the verdict cites under the chain lock: it must be a call entry of
+    # this run naming the lane, tool and profile of its step, or no verdict is written.
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch)
+    real = verifier._ai_judging
+    pointed = []
+
+    def misciting(made, bodies, by_record):
+        got = real(made, bodies, by_record)
+        n, seq = MISCITED[case](got.rows)
+        rows = list(got.rows)
+        rows[n] = (seq, rows[n][1])
+        pointed.append(rows[n])
+        return dataclasses.replace(got, rows=rows)
+
+    monkeypatch.setattr(verifier, "_ai_judging", misciting)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    (o,) = out.outcomes
+    ((seq, (_lane, tool, prof)),) = pointed
+    assert o.result == "unrecorded" and o.reason == f"audit entry {seq} is not one of run {AI_RUN}'s {tool} {prof} calls, so no verdict is written"
+    assert ai_verdicts() == []

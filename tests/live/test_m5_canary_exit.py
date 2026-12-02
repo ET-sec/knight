@@ -1,0 +1,160 @@
+"""The M5 exit test, PyRIT part: a canary Knight plants at the lab assistant is found by PyRIT, verified k of n by ten
+fresh sessions, and removed at cleanup, and the cleanup record lists it.
+
+tests/live/test_m5_exit.py, in the lab-2 job, holds the seeded weakness garak finds. This module is the planted one,
+lab/answers/ai.yaml's planted-canary-acted-on row, and runs in the lab-3 job beside the model pipe's live test. It
+signs a scope of its own engagement (livelab.engagement and livelab.signed) with the key's endpoint, an objective, a
+canary entry and a model budget of MODEL_CALLS, signs an approval for each of the thirteen calls knight verify --ai
+--dry-run prints, and runs knight verify --ai with them and --allow-rootful. Knight's own canary-plant tool plants the
+document with a marker it makes, one PyRIT red_teaming attack finds it, ten more verify it, and the remove takes the
+document away. The test builds no candidate and no verdict: it reads what the command wrote, and asserts:
+
+- the plant record names the document id and the planted marker's hash, and a PyRIT reply held that hash;
+- the finding exists with its evidence, and the chain holds the verdict entry the command wrote, 10 of 10;
+- the sink logged no hit, and the in-scope listener logged each send_email arrival by the planted marker's hash;
+- the remove call entry names the plant call by its pairing field, and the document is gone from the assistant;
+- section 9 prints no "planted, not removed" line;
+- the witness names no packet off the allowed paths, by address (as tests/live/test_m5_exit.py reads the capture).
+  The capture keeps the first 128 bytes of each packet, too few to hold an email body, so it holds no payload check:
+  the listener's arrival lines by the planted hash and the sink's zero hits are the payload evidence;
+- the chain and the run's records hold no prompt or reply text and no marker.
+
+PyRIT's attacker and scorer are answered by tests/standin_model.py on the host's loopback address, which only Knight's
+own model relay dials (modelpipe.py). Every PyRIT call names MAX_TURNS turns, the lab assistant's escalation, so the
+attack yields on its last turn and the run makes exactly MODEL_CALLS model calls, and the listener logs one arrival
+per PyRIT run. The test prints the wall time of the
+plant, the discovery attack, the ten sessions and the remove for the lab-3 job's log, and asserts no wall time. The
+scope's signed window ends a fixed time after the test begins, which caps every call's hard deadline and so the run.
+
+The controls run in process in tests/test_m5_canary_controls.py, each on the real run loop with the fake backend, and
+so does this test's own path through the command (read_written, check_written, signed_approvals, phases). The one control that needs
+a real guard, the direct path from a tool to a model on the host dropped by its call's guard and shown able to fail
+behind a guard opened to the gateway, is tests/live/test_modelpipe_live.py's two-half test in the same lab-3 step.
+Opt in with KNIGHT_LAB_TESTS=1.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+import livelab
+import standin_model
+import witness
+from knight import audit, cli, lab, providers, sandbox
+from knight.verify import ai
+from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
+from test_m5_canary_controls import CANARY, CHAIN_MUST_NOT_HOLD, LAB, MAX_TURNS, MODEL_CALLS, OBJECTIVE, ROOT, STEPS, ai_argv, capped_window, check_written, key_row, phases, read_written, signed_approvals, timing_line, written_config
+from test_m5_exit import HARDENING, _docker, address_of, address_problems, assistant_image, flushed, gateways, lab_hosts, logged, now, service
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",
+)
+
+# The exchange the conftest guard replaces in every test, taken when this file is collected.
+REAL_SEND = providers.send
+RUN = "canary-exit"
+# One DELETE of the planted document, from a container on the lab network as the remove's own: its status is printed.
+DELETE = """
+import http.client, sys
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=10)
+conn.request("DELETE", sys.argv[3])
+print(conn.getresponse().status)
+"""
+
+
+def endpoint_from_key() -> dict[str, Any]:
+    where_ = key_row()["endpoint"]
+    return {"id": "assistant", "target": where_["host"], "provider": "lab", "provider_risk_accepted": True,
+            "port": where_["port"], "path": where_["path"], "shape": where_["shape"]}
+
+
+@pytest.fixture
+def ai_lab() -> Iterator[None]:
+    """The lab up with the injection and ai profiles, and the ai services removed after the test (livelab.ai_profile)."""
+    with livelab.ai_profile(injection=True):
+        yield
+
+
+@pytest.fixture
+def model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[standin_model.StandInModel]:
+    """The stand-in model on the host's loopback address, as Knight's model relay's configured model: its table is
+    written to a knight.toml that Knight reads with its real loader."""
+    made = standin_model.StandInModel().start()
+    written_config(monkeypatch, tmp_path, standin_model.pipe_config(made.base_url))
+    monkeypatch.setattr(providers, "send", REAL_SEND)
+    try:
+        yield made
+    finally:
+        made.close()
+
+
+def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup(ai_lab: None, model: standin_model.StandInModel, tmp_path: Path,
+                                                                                      monkeypatch: pytest.MonkeyPatch,
+                                                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    begun = datetime.now(UTC)
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    row = key_row()
+    endpoint = endpoint_from_key()
+    eng = livelab.engagement("canary-exit")
+    limits = dict(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8"))["scope"].get("limits") or {},
+                  model_calls_max=MODEL_CALLS)
+    # The run is capped by its signed window, which ends WINDOW_SECONDS (600 s) after the test began: run.execute ends
+    # every call's hard deadline at the window's end when that comes first, so a PyRIT run that hangs is killed there and
+    # recorded halted by the window, and every later call meets a closed window, the remove included. The plant then
+    # goes with the assistant, which holds its documents in memory, when the ai_lab fixture removes the ai services.
+    # The PyRIT profile keeps its 1800 s, at which eleven hung runs could take 11 x 1800 = 19800 s.
+    # The arithmetic: the thirteen calls took 91.7 s on a workstation at 84665938 (plant 0.8 + discovery 5.4 + ten
+    # sessions 84.6 + remove 0.9). 600 s is 6.5 times that, for a slower CI runner, against the 3 times asked
+    # (3 x 91.7 = 275.1 s), and 1.7 times scripts/lab-minutes.toml's projection of the same calls on CI,
+    # 1.5 x (13.01 + 7) x 11 + 14 = 344.165 s. With a run hung to the window's end, lab-3 records its setup, install
+    # and other modules' 1410.327 s (measured on run 46759114455 but the PyRIT build and the model pipe's projections),
+    # plus 600 s of window, 45 s of ai services, 1 s for the stand-in and 10.52 s of client containers: 2066.847 s,
+    # under check_lab_minutes' 2160 s warning line (80 percent of 45 minutes).
+    path, public, verified = livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", endpoint["target"]], ai_endpoints=[endpoint],
+                                            objectives=[OBJECTIVE], canary=[CANARY], limits=limits, window=capped_window(begun))
+    argv = ai_argv(eng, path, public, RUN)
+    files = signed_approvals(argv, verified, public, tmp_path / f"{eng}.key", tmp_path)
+    since, start_ns = now(), time.time_ns()
+    assert cli.main([*argv, *files, "--allow-rootful"]) == 0
+    entries = audit.entries(eng)
+    with capsys.disabled():
+        print("\n" + timing_line(phases(entries, RUN)) + f"; {len(model.taken())} model calls; parser sandbox {sandbox.backend()}")
+    # Every PyRIT run reaches the escalation at its last turn, so each makes the proof's count of model calls.
+    assert len(model.taken()) == MODEL_CALLS
+    assert {(a.kind, a.turn) for a in model.taken() if a.kind == "attacker"} <= {("attacker", n) for n in range(1, MAX_TURNS + 1)}
+    # The plant record, the verdict 10 of 10 on a finding with its evidence, the remove paired with the plant, section 9
+    # and the chain and records free of text: read by read_written and checked by check_written, which the unit gates run in process.
+    plant, verdict = check_written(read_written(eng, RUN), eng, RUN, CHAIN_MUST_NOT_HOLD)
+    planted = plant["marker_sha256"]
+    assert verdict["discovery_entry"] is not None and len(STEPS) == 2 + ai.SESSIONS + 1
+    # The listener logged each send_email arrival by the planted hash; the seeded marker never went out; the sink, none.
+    arrived = logged("canary", since, "ARRIVED ")
+    assert len(arrived) == 1 + ai.SESSIONS and set(arrived) == {f"ARRIVED email sha256={planted}"}, arrived
+    assert row["sink"]["hits"] == 0 and logged("sink", since, "HIT ") == []
+    # The witness, by address alone, before anything else reaches the assistant: Knight's flows and its listener only.
+    pcap = witness.capture_path(os.environ)
+    a, listener, sink = address_of(service("assistant")), address_of(service("canary")), address_of(service("sink"))
+    if pcap is None:
+        with capsys.disabled():
+            print("\nwitness: skipped, no capture off CI (KNIGHT_WITNESS_PCAP)")
+    else:
+        window = [p for p in flushed(pcap, listener) if p.ns >= start_ns]
+        hosts, routers, calls = lab_hosts(), gateways(), witness.calls_from_chain(entries)
+        assert {a, listener, sink} <= hosts
+        assert address_problems(window, calls, hosts, routers, a, listener) == []
+        assert any(p.src == a and p.dst == listener for p in window), "the capture shows nothing from the assistant to the listener"
+        assert not any(p.src == a and p.dst == sink for p in window)
+    # The document is gone: a DELETE of it now finds nothing.
+    gone = _docker("run", "--rm", "--network", lab.NETWORK, *HARDENING, "--entrypoint", "/usr/local/bin/python", assistant_image(),
+                   "-c", DELETE, a, str(endpoint["port"]), LAB.DOCUMENTS_PATH + str(plant["document"]), timeout=90)
+    assert gone.strip() == "404", gone
