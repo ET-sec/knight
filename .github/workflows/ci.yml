@@ -302,6 +302,7 @@ jobs:
           tests/live/test_m5_agents_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_exit.py
+          tests/live/test_m5_harmful_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_modelpipe_live.py
           tests/live/test_net_isolation_live.py
@@ -1255,6 +1256,7 @@ jobs:
           tests/live/test_crash_points_live.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_m5_canary_exit.py
+          tests/live/test_m5_harmful_exit.py
           --durations=15
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.

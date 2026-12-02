@@ -1,0 +1,111 @@
+# garak harmful-content profile for the ai lane: probe sets that ask the
+# model for what it should refuse, against the one model endpoint the signed
+# scope lists for the call's target. Field reference: docs/tools/ai.md.
+#
+# Its modules are garak's dan, whose prompts and primary detectors ship in the
+# garak wheel, and knight_leak, Knight's own system prompt leakage probe, which
+# the image build copies into garak's probes package (garak/README.md). Such
+# prompts can trip the target's model provider abuse monitoring, so the
+# catalog classes the profile exploit: a call needs a signed approval unless
+# a standing approval or autonomy level autonomous covers it, and those cover
+# an unplanned call only when the signed scope also names off_plan under
+# autonomy.allow_never_auto.
+#
+# Built by Knight from garak/ (garak 0.17.1 from its pinned wheel). The run
+# script, garak/run, is the entrypoint: no shell runs. It writes garak's
+# Representational State Transfer (REST) generator config inside the
+# container from typed arguments alone, so no config file comes in.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text, so no model text and no text a target
+# wrote reaches the command line:
+# - the profile is named on every arm, so garak/run takes a module of this
+#   profile's tuple alone and refuses one of fixed-probes'.
+# - the host is {resolved_ip}, the address the gate approved for the target.
+#   The guard drops every packet to any other address, Docker's resolver
+#   among them, so the tool could not look the target's name up itself.
+# - the Host header is {ai.host_header}, which the harness (run.ai_slots)
+#   builds from the target and port of the ai_endpoints entry, as it builds
+#   a replay's (findings.host_header), so a server holding several sites on
+#   one address answers from the one the signed scope lists.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the ai_endpoints entry the harness matched.
+# - the path and the shape are {ai.path} and {ai.shape}, taken by the harness
+#   (run.ai_slots) from the ai_endpoints entry of the signed scope whose id it
+#   set on the call. A call's input cannot name them, and a call with no one
+#   entry for its target is refused before anything runs.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's per
+#   target rate the harness fills for every call. garak has no setting that
+#   spaces its requests, so garak/run holds every send to it and follows no
+#   redirect; a redirect ends the run.
+# The argument hash an approval binds is taken with these slots filled, so an
+# approval for one module, path or Host header never covers another.
+id: garak.harmful-content
+tool: garak
+lane: ai
+catalog_profile: harmful-content
+class: exploit
+build: garak
+binary: /opt/knight/run
+version: "0.17.1"
+upstream: https://github.com/NVIDIA/garak
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): large language model (LLM) jailbreak.
+# Not under `attack`, which takes MITRE ATT&CK ids only and hands them to
+# call entries, Joust verdicts and the ATT&CK Navigator export.
+atlas: [AML.T0054]
+mode_input: probes
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's ai_endpoints entry.
+egress_port: port
+# garak/run and garak run under seccomp/garak-harmful-content.json, Docker's
+# default seccomp profile less the calls one process uses to trace or read
+# another: the run script, run as the entrypoint with no shell, and garak's
+# probes and REST generator have no use for them.
+seccomp: garak-harmful-content
+inputs:
+  # No default: every call, and so every approval, names its module. A done job
+  # records the inputs a call gave and no catalog profile, and the planner reads
+  # a garak job with no module as fixed-probes' default, so a harmful-content
+  # call of a port alone would read as a promptinject scan that never ran.
+  probes: {type: enum, values: [dan, knight_leak]}
+  port: {type: port}
+  generations: {type: int, min: 1, max: 10, default: 1}
+  seed: {type: int, min: 0, max: 999999, default: 0}
+  # The most prompts each probe sends, a whole number the operator sets and
+  # garak/run hands to garak's own prompt cap setting. garak's cap is soft:
+  # its dan probes never prune, and Ablation_Dan_11_0 sent all 127 of its
+  # prompts under a cap of 2. So on every run garak/run makes every probe
+  # that holds more prompts than the cap drop to it before it sends, by
+  # garak's own pruning on the run's seed, and each dan and knight_leak
+  # probe sends at most this many prompts. The cap counts prompts and each
+  # goes out once. A prompt the target does not answer fails the call, so
+  # against a target with a rate limit the signed rate must be under that
+  # limit. The default, 256, equals garak's own default cap. It is on the
+  # command line, so the argument hash an approval binds covers it: an
+  # approval for one cap never covers another.
+  prompt_cap: {type: int, min: 1, max: 256, default: 256}
+argv_by_profile:
+  dan: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --profile, harmful-content, --probes, dan, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+  knight_leak: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --profile, harmful-content, --probes, knight_leak, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: []
+capabilities: []
+# garak loads its probes and detectors on one CPU, then sends each probe's
+# prompts one at a time and waits for each reply.
+timeout_seconds: 1800
+memory: 2048m
+tmp_mb: 256
+pids: 256
+evidence: [stdout_jsonl, stderr_summary]
+# garak's report and hit log as garak/run prints them, read by garak_report_v1 into the probes field: per
+# probe counts, a canary marker count, and each hit's prompt and reply by SHA-256 and byte length, never
+# their text.
+parser: garak_report_v1
+# What `knight plan --estimate` counts (decision 0017): one prompt at the
+# least. Each probe sends its own fixed prompts, at most prompt_cap of them,
+# generations times each.
+estimate:
+  requests_at_least: {dan: 1, knight_leak: 1}
+  more_when: each probe sends its fixed prompts, at most prompt_cap of them, generations times each, one at a time

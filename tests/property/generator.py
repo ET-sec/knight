@@ -142,6 +142,8 @@ SINGLE_PORT = {
     ("agent-probe", "fingerprint"),
     # The ai profiles of canary-plant and PyRIT, each reaching the one port of its endpoint.
     ("canary-plant", "plant"), ("canary-plant", "remove"), ("pyrit", "red_teaming"),
+    # garak's harmful-content profile, reaching the one port of its endpoint as fixed-probes does.
+    ("garak", "harmful-content"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

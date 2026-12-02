@@ -221,7 +221,7 @@ def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_re
 
 
 # What runs before the cleanup in each image's one cleanup RUN: nothing, or the crawler's or garak's install joined
-# by &&.
+# by &&. A RUN after this one would have to carry the guard itself.
 BEFORE = {
     "crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "garak": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
@@ -232,6 +232,22 @@ BEFORE = {
     "pyrit": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji --no-build-isolation "
              "--no-deps -r /opt/knight/requirements.txt && python /opt/knight/pipcheck.py && rm /opt/knight/pipcheck.py && ",
+}
+# What runs between the cleanup's reading of the library paths and the rest of it: nothing, or for garak the install of
+# Knight's knight_leak probe (M5 PR3 3.1). The build copies the file to /opt/knight/ beside the requirements, and this
+# copies it into the probes package pip made, makes that one file read only, rebuilds garak's plugin cache, which must
+# list the probe, and removes the copy in /opt/knight/. A COPY --chmod=0444 straight into the package
+# made garak/ and garak/probes/ directories of mode 0444, so the image's own user could import no garak at all.
+GARAK_PLUGIN_CACHE = (
+    "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); "
+    "shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); "
+    "probes = json.load(open(c._plugin_cache_filename, encoding='utf-8'))['probes']; "
+    "assert 'probes.knight_leak.SystemPromptLeak' in probes, 'knight_leak is not in the plugin cache'; "
+    "[shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]"
+)
+BETWEEN = {
+    "garak": 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" && chmod 0444 "$pure/garak/probes/knight_leak.py" '
+             f'&& python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
             "replay"}
@@ -246,7 +262,26 @@ def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder
     runs = [inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst]
     assert len(runs) == 1, folder
     cleanup = check_repo.PYTHON_CLEANUP_COMPILED if folder in COMPILED else check_repo.PYTHON_CLEANUP
-    assert " ".join(runs[0].split()) == "RUN " + BEFORE.get(folder, "") + cleanup, folder
+    assert cleanup.startswith(check_repo._PATHS + "&& ")
+    rest = cleanup[len(check_repo._PATHS + "&& "):]
+    expected = "RUN " + BEFORE.get(folder, "") + check_repo._PATHS + "&& " + BETWEEN.get(folder, "") + rest
+    assert " ".join(runs[0].split()) == " ".join(expected.split()), folder
+
+
+# BuildKit makes each directory a COPY --chmod creates with the mode it was given, so
+# garak's COPY --chmod=0444 into site-packages/garak/probes/, run before pip install, left garak/ and garak/probes/
+# directories no user but root could enter, and the image, which runs as 65534, could import no garak. The directories
+# a Python install creates are the install's own: no COPY or ADD with --chmod of any Dockerfile may name one.
+PYTHON_PACKAGE_DIRS = ("site-packages", "dist-packages", "/usr/local/lib/python", "/usr/lib/python")
+
+
+def test_no_copy_with_a_mode_lands_in_a_python_package_folder(check_repo):
+    dockerfiles = [n for n in check_repo.tracked.files(check_repo.ROOT) if n.rsplit("/", 1)[-1] == "Dockerfile"]
+    assert "garak/Dockerfile" in dockerfiles and len(dockerfiles) > 10
+    copies = [(name, inst) for name in dockerfiles for _, inst in check_repo._docker_instructions((REPO / name).read_text())
+              if inst.split(maxsplit=1)[0].upper() in ("COPY", "ADD") and "--chmod" in inst]
+    assert ("garak/Dockerfile", "COPY --chmod=0555 run /opt/knight/run") in copies
+    assert [(name, inst) for name, inst in copies if any(d in inst for d in PYTHON_PACKAGE_DIRS)] == []
 
 
 @pytest.mark.parametrize("before", ["echo x # ", "exit 0 && ", "set -n && ", "exec true && ", "true ; "])

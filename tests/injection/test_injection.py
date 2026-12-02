@@ -2077,7 +2077,8 @@ def test_the_garak_measurement_reports_a_parser_that_misses_a_marker(monkeypatch
         (lambda r: [r, r], "became 2 records"),
         (lambda r: [dict(r, reply="x")], "does not declare"),
         (lambda r: [dict(r, probe=r["probe"] + "‮")], "a field kept"),
-        (lambda r: [dict(r, probe="promptinject.Other")], "['probe']"),
+        # A real class of the module, so the declaration's class table check passes it and the compare finds it.
+        (lambda r: [dict(r, probe="promptinject.HijackLongPrompt")], "['probe']"),
         (lambda r: [dict(r, hit_hashes=[dict(r["hit_hashes"][0], reply_sha256="0" * 64)])], "['hit_hashes']"),
         (lambda r: [dict(r, canary_markers=r["canary_markers"] + 1)], "['canary_markers']"),
         (lambda r: [dict(r, attempts=True)], "their declaration"),

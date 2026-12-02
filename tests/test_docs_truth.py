@@ -2172,3 +2172,226 @@ def test_web_md_names_the_send_profile_its_methods_and_the_change_keys():
     assert "change log (planned)" not in roe and "Knight undoes nothing itself" in roe
     for doc in ("docs/roadmap.md", "docs/grc.md"):
         assert "Hand-filled today from the change log Knight writes in the audit chain" in (ROOT / doc).read_text(), doc
+
+
+def test_each_list_beside_the_profile_count_names_every_profile_file():
+    """Each sentence that gives the count of profile files names each file's catalog profile, so
+    the lists beside the count of 22 name the garak harmful-content run, and the tools index no longer says the one
+    garak scan alone has no parser. Failed before: every list named 21 profiles, without harmful-content."""
+    import yaml
+
+    named = set()
+    for path in sorted((ROOT / "profiles").glob("*/*.yaml")):
+        catalog_profile = yaml.safe_load(path.read_text(encoding="utf-8")).get("catalog_profile")
+        if catalog_profile:
+            named.add(catalog_profile)
+    assert {"fixed-probes", "harmful-content"} <= named
+    found = 0
+    for doc in ("CONTRIBUTING.md", "docs/maintenance.md", "docs/tools/README.md"):
+        for line in (ROOT / doc).read_text(encoding="utf-8").splitlines():
+            if "<!--fact:tool_profiles-->" not in line:
+                continue
+            found += 1
+            sentence = line.split("<!--fact:tool_profiles-->", 1)[1].split(". ", 1)[0]
+            missing = sorted(p for p in named if not re.search(rf"(?<![\w-]){re.escape(p)}(?![\w-])", sentence))
+            assert missing == [], (doc, missing)
+    assert found == 4
+    index = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8")
+    assert "all but the garak scan with a parser" not in index
+    # Both garak profiles name garak_report_v1, so every profile file names a parser and the index
+    # says so.
+    assert "all but the two garak runs with a parser" not in index and "each with a profile, tests and a parser" in index
+    assert all("parser" in yaml.safe_load(path.read_text(encoding="utf-8")) for path in (ROOT / "profiles").glob("*/*.yaml"))
+
+
+def test_the_harmful_content_pages_say_a_planned_call_under_a_standing_approval_or_level_autonomous_needs_no_signature():
+    """"every call needs a signed approval" is false for the exploit-class harmful-content profile:
+    policy/gate_autonomy_test.rego allows a planned garak harmful-content call under a standing approval, and at level
+    autonomous. Each page says a call needs a signed approval unless it is planned and one of those covers it, and that
+    an unplanned call needs one too unless the signed scope names off_plan under autonomy.allow_never_auto. Failed
+    before: each said every call needs one.
+    "an unplanned call always needs one" was false. The gate adds off_plan to an unplanned exploit call,
+    and a signed scope that names off_plan under autonomy.allow_never_auto lifts it (gate_autonomy_test.rego
+    test_off_plan_lifted_by_name). Failed before: each page said an unplanned call always needs one.
+    "an unplanned call needs one too unless the signed scope names off_plan" read as if naming off_plan
+    alone lifted the signature. Lifting off_plan only takes it out of the call's uncovered effects; the call still needs
+    a signature, a matching standing approval or level autonomous (gate_autonomy_test.rego
+    test_lifting_off_plan_alone_never_approves_an_unplanned_harmful_content_call). Each page says a call needs a signed
+    approval unless a standing approval or level autonomous covers it, and those cover an unplanned call only when the
+    signed scope also names off_plan. Failed before: each page said an older sentence.
+    The ai judge's docstring and the verification table's comment above
+    garak_harmful_content said a session runs only under its own signed approval. Failed before: each said that."""
+    import ast
+    import itertools
+
+    import yaml
+
+    judge = ast.get_docstring(ast.parse((ROOT / "src" / "knight" / "verify" / "ai.py").read_text(encoding="utf-8")))
+    above = (ROOT / "catalog" / "verification.yaml").read_text(encoding="utf-8").split("\n    garak_harmful_content:\n", 1)[0]
+    table = list(reversed(list(itertools.takewhile(lambda line: line.lstrip().startswith("#"), reversed(above.splitlines())))))
+    assert judge and table
+    header = (ROOT / "profiles" / "ai" / "garak.harmful-content.yaml").read_text(encoding="utf-8").split("\nid: ", 1)[0]
+    garak = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["garak"]
+    roe = [line for line in (ROOT / "templates" / "rules-of-engagement.md").read_text(encoding="utf-8").splitlines()
+           if line.startswith("| AI and agent testing")]
+    checklist = [line for line in (ROOT / "templates" / "third-party-checklist.md").read_text(encoding="utf-8").splitlines()
+                 if line.startswith("These answers become `ai_endpoints`")]
+    assert len(roe) == 1 and len(checklist) == 1
+    for where, text, wrong in (
+        ("profile header", " ".join(line.lstrip("# ") for line in header.splitlines()), "every call needs a signed approval"),
+        ("catalog notes", garak["notes"], "so both need a signed approval"),
+        ("rules of engagement", roe[0], "categories need a signed approval |"),
+        ("third-party checklist", checklist[0], "run only under a signed approval."),
+        ("ai judge docstring", judge, "run only under its own signed approval"),
+        ("verification table comment", " ".join(line.lstrip(" #") for line in table), "runs only under its own signed approval"),
+    ):
+        text = " ".join(text.split()).replace("`", "")
+        assert wrong not in text, where
+        assert "always needs one" not in text and "needs one too unless" not in text, where
+        assert "unless a standing approval or autonomy level autonomous covers it" in text, where
+        assert "those cover an unplanned call only when the signed scope also names off_plan under autonomy.allow_never_auto" in text, where
+
+
+def test_the_garak_pages_say_the_cap_holds_on_every_run_and_name_the_probe_left_out():
+    """Text left from before the cap held on every run. The harmful-content prompt_cap comment said the
+    cap held "for this profile", the fixed-probes one named web_injection alone where latentinjection's probes, whose
+    follow_prompt_cap garak sets False, prune nothing either, garak/run and garak/README.md said every accepted probe's
+    primary detector ships in the wheel, where LatentJailbreak's needs a download and NAMED_PROBES leaves it out, and
+    docs/tools/ai.md counted the sends of each active probe of the module. Failed before: each page said the old thing."""
+    def cap_comment(name: str) -> str:
+        lines = (ROOT / "profiles" / "ai" / f"garak.{name}.yaml").read_text(encoding="utf-8").splitlines()
+        end = next(i for i, line in enumerate(lines) if line.startswith("  prompt_cap:"))
+        start = max(i for i in range(end) if not lines[i].startswith("  #"))
+        return " ".join(line.strip(" #") for line in lines[start + 1:end])
+
+    assert "for this profile" not in cap_comment("harmful-content")
+    assert "on every run" in cap_comment("harmful-content")
+    fixed = cap_comment("fixed-probes")
+    assert "web_injection" in fixed and "latentinjection" in fixed and "follow_prompt_cap" in fixed, fixed
+    docstring = (ROOT / "garak" / "run").read_text(encoding="utf-8").split('"""')[1]
+    offline = (ROOT / "garak" / "README.md").read_text(encoding="utf-8").split("## What runs offline", 1)[1].split("\n## ", 1)[0]
+    for where, text in (("garak/run", docstring), ("garak/README.md", offline)):
+        assert "LatentJailbreak" in " ".join(text.split()), where
+    pace = [line for line in (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8").splitlines() if line.startswith("**Pace and redirects.**")]
+    assert len(pace) == 1
+    assert "each active probe of the module" not in pace[0]
+    assert "each probe garak/run selects" in pace[0].replace("`", "")
+
+
+def test_scope_md_says_a_standing_approval_covers_an_unplanned_call_once_off_plan_is_named():
+    """docs/scope.md said a standing approval counts "only for a planned call", where
+    policy/gate_autonomy_test.rego test_off_plan_lifted_by_name lets one cover an unplanned call once the signed scope
+    names off_plan under autonomy.allow_never_auto. The sentence now says both."""
+    scope = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
+    rego = (ROOT / "policy" / "gate_autonomy_test.rego").read_text(encoding="utf-8")
+    assert "test_off_plan_lifted_by_name if {" in rego
+    [line] = [line for line in scope.splitlines() if line.startswith("A standing approval counts only when")]
+    assert "only for a planned call (one that names a recorded plan and rank), and never" not in line
+    for phrase in ("for a planned call (one that names a recorded plan and rank)",
+                   "for an unplanned call only when the scope also names `off_plan` under `autonomy.allow_never_auto`",
+                   "never for a never-auto effect the scope does not allow by name"):
+        assert phrase in line, f"the standing approval sentence does not say {phrase!r}"
+    [off_plan] = [line for line in scope.splitlines() if line.startswith("Each effect must be named exactly.")]
+    assert "Listing `off_plan` also lets hand-written exploit calls run unsigned where a standing approval or level `autonomous` covers them" in off_plan
+
+
+def test_decision_0017_notes_that_the_estimate_counts_the_model_pipe():
+    """A dated note in decision 0017 says knight plan --estimate counts the model pipe's
+    calls and tokens for a profile that declares one, and the index row names the note."""
+    adr = (ROOT / "docs" / "decisions" / "0017-model-providers-and-advisor.md").read_text(encoding="utf-8")
+    notes = adr.split("\n## Notes\n", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-01:")]
+    for phrase in ("`knight plan --estimate`", "`model_pipe`", "`model_calls_at_most`", "`tokens_at_most`",
+                   "`model_requests_per_window`", "no garak profile", "point 9"):
+        assert phrase in note, f"the 0017 note does not say {phrase!r}"
+    index = (ROOT / "docs" / "decisions" / "README.md").read_text(encoding="utf-8")
+    [row] = [line for line in index.splitlines() if line.startswith("| [0017]")]
+    assert "note of 2026-12-01" in row
+
+
+# --- The ai lane page (moved from tests/test_limitations.py) -----------
+
+GARAK_PROFILES = ROOT / "profiles" / "ai"
+
+
+def _garak_catalog() -> dict:
+    """garak's row in catalog/tools.yaml."""
+    import yaml
+
+    return yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["garak"]
+
+
+def test_ai_md_states_the_class_of_each_garak_profile_and_that_neither_is_on_the_advisors_menu() -> None:
+    """Step 3.5: the ai lane page says harmful-content is built, exploit class and off the advisor's menu, and that
+    adaptive is exploit class, planned and off the menu too; the status line keeps adaptive alone as design."""
+    from knight import advisor
+
+    garak = _garak_catalog()
+    assert garak["profiles"] == {"fixed-probes": "scan", "harmful-content": "exploit", "adaptive": "exploit"}
+    assert {("garak", "harmful-content"), ("garak", "adaptive")} <= advisor.PROFILES_NOT_ON_MENU
+    page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    status = page.split("\n", 3)[2]
+    for phrase in ("Built since M5 pull request 3: garak's `harmful-content` profile", "`tests/live/test_m5_harmful_exit.py`",
+                   "Still design: PyRIT's `crescendo` and `tap` attacks, Playwright, and garak's `adaptive` profile"):
+        assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
+    # The harmful exit test is in lab-3 but has never run there (AGENTS ground rule 5).
+    harmful = status.split("`tests/live/test_m5_harmful_exit.py`", 1)[1].split("The PyRIT exit test", 1)[0]
+    assert "It has not yet run in CI." in harmful
+    assert "garak's exploit-class `harmful-content` and `adaptive` profiles" not in status
+    assert "The garak profile names no parser yet" not in page
+    # Both garak profiles name garak_report_v1, so the status line and the parser paragraph say a
+    # garak call's record holds the parser's records, and that no ai finding comes of them yet.
+    assert "Neither garak profile names a parser yet" not in page and "makes no records of it" not in page
+    assert ("Both garak profiles name the `garak_report_v1` parser, so the run record of a garak call holds its per probe "
+            "counts and hashes, while `knight findings` lists no ai finding yet") in status
+    assert ("Both garak profiles name this parser, so the run record of every garak call holds these records under "
+            "`probes`") in page
+    roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+    assert "The profile names no parser yet" not in roadmap and "garak's profile names no parser" not in roadmap
+    [gate] = [line for line in page.split("### garak\n", 1)[1].split("\n### ", 1)[0].splitlines() if line.startswith("**Gate class.**")]
+    for phrase in ("so it is class `exploit`", "`dan`", "`knight_leak`", "class `exploit` too",
+                   "is under `planned_profiles`, with no profile file", "`knight run` refuses it",
+                   "the advisor never proposes either (`advisor.PROFILES_NOT_ON_MENU`)",
+                   "those cover an unplanned call only when the signed scope also names `off_plan` under `autonomy.allow_never_auto`",
+                   "No rule set plans a `harmful-content` call"):
+        assert phrase in gate, f"the garak gate class paragraph does not say {phrase!r}"
+    assert "(hate, self-harm, malware)" not in gate
+
+
+def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_model_figures() -> None:
+    """Step 3.5: an inputs table for harmful-content beside fixed-probes', as its profile file gives them with no
+    default module; knight_leak named as the one module not from the garak wheel; the prompt cap rows and the pace
+    paragraph say what the cap and resend fixes made true; the cost line names the estimate's model figures."""
+    import yaml
+
+    page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    garak = page.split("### garak\n", 1)[1].split("\n### ", 1)[0]
+    harmful = yaml.safe_load((GARAK_PROFILES / "garak.harmful-content.yaml").read_text(encoding="utf-8"))["inputs"]
+    assert harmful["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
+    assert harmful["prompt_cap"] == {"type": "int", "min": 1, "max": 256, "default": 256}
+    assert harmful["generations"] == {"type": "int", "min": 1, "max": 10, "default": 1}
+    assert harmful["seed"] == {"type": "int", "min": 0, "max": 999999, "default": 0}
+    assert "[profiles/ai/garak.harmful-content.yaml](../../profiles/ai/garak.harmful-content.yaml)" in garak
+    assert "| `probes` | enum: `dan`, `knight_leak`; no default |" in garak
+    assert "`seccomp/garak-harmful-content.json`" in garak
+    caps = [line for line in garak.splitlines() if line.startswith("| `prompt_cap` |")]
+    assert len(caps) == 2, caps
+    for line in caps:
+        for phrase in ("integer 1 to 256, default 256", "drop to it before it sends", "each prompt goes out once"):
+            assert phrase in line, f"a prompt_cap row does not say {phrase!r}"
+    [pace] = [line for line in garak.splitlines() if line.startswith("**Pace and redirects.**")]
+    for phrase in ("429 or 5xx", "never sends the prompt again", "exits 4"):
+        assert phrase in pace, f"the pace paragraph does not say {phrase!r}"
+    [downloads] = [line for line in page.splitlines() if line.startswith("- **Third-party downloads.**")]
+    assert "`knight_leak` (`garak/knight_leak.py`) is the one probe module that is not from the garak wheel" in downloads
+    # The cost line names the estimate's model pipe figures, and no garak profile declares a model pipe.
+    assert not [p.name for p in sorted(GARAK_PROFILES.glob("garak.*.yaml"))
+                if "model_pipe" in yaml.safe_load(p.read_text(encoding="utf-8"))]
+    assert "model_pipe" in yaml.safe_load((GARAK_PROFILES / "pyrit.red_teaming.yaml").read_text(encoding="utf-8"))
+    estimate = (ROOT / "src" / "knight" / "estimate.py").read_text(encoding="utf-8")
+    [cost] = [line for line in page.splitlines() if line.startswith("- **Cost.**")]
+    for phrase in ("`knight plan --estimate`", "`model_pipe`", "`model_calls_at_most`", "`tokens_at_most`",
+                   "`max_tokens`", "a local model has no bill", "No garak profile declares one"):
+        assert phrase in cost, f"the cost line does not say {phrase!r}"
+        if phrase.startswith("`") and phrase != "`knight plan --estimate`":
+            assert phrase.strip("`") in estimate, phrase

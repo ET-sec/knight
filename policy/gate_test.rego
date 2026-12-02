@@ -738,14 +738,18 @@ test_reason_capture if {
 # --- garak profiles ----------------------------------------------------------
 
 # garak is endpoint_bound, so each call names the signed scope's model endpoint for its target (gate_ai_test.rego
-# holds the rule itself). fixed-probes is single_port and reaches that endpoint's port.
+# holds the rule itself). fixed-probes and harmful-content are single_port and reach that endpoint's port.
 garak_scope := object.union(scope, {"ai_endpoints": [{"id": "assistant", "target": "juice-shop", "provider": "lab", "provider_risk_accepted": true, "port": 8080, "path": "/v1/chat", "shape": "rest_json"}]})
 
 garak := object.union(recon, {"lane": "ai", "tool": "garak", "ai_endpoint": "assistant"})
 
 test_garak_fixed_probes_run_without_approval if allowed_with(object.union(garak, {"profile": "fixed-probes", "egress_port": 8080}), garak_scope)
 
-test_garak_harmful_content_needs_approval if not allowed_with(object.union(garak, {"profile": "harmful-content"}), garak_scope)
+# The exploit sentence is the call's one reason, so the test fails when harmful-content
+# leaves the catalog's single_port and its egress_port is refused as well.
+test_garak_harmful_content_needs_approval if {
+	reasons_with(object.union(garak, {"profile": "harmful-content", "egress_port": 8080}), garak_scope) == {"\"garak\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"}
+}
 
 test_garak_adaptive_needs_approval if not allowed_with(object.union(garak, {"profile": "adaptive"}), garak_scope)
 
@@ -756,7 +760,7 @@ test_garak_harmful_content_with_standing_approval_allowed if {
 		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}],
 		"autonomy": {"level": "standing"},
 	})
-	allowed_with(object.union(garak, {"profile": "harmful-content", "planned": true, "exec_sha256": "eee"}), s)
+	allowed_with(object.union(garak, {"profile": "harmful-content", "egress_port": 8080, "planned": true, "exec_sha256": "eee"}), s)
 }
 
 # --- address forms -----------------------------------------------------------

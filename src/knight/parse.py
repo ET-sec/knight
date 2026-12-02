@@ -793,10 +793,34 @@ GARAK_COUNT = 1_000_000  # the largest count garak_report_v1 reads
 GARAK_NAME_MAX = 129  # characters of a plugin name: a 64-character module, a dot and a 64-character class
 # A garak plugin name, "module.Class", as garak writes it in its rows, a detector's class in any case.
 GARAK_NAME = re.compile(r"[a-z_][a-z0-9_]{0,63}\.[A-Za-z_][A-Za-z0-9_]{0,63}")
-# The probe modules garak/run accepts, the only ones a probe name's module part may be: garak/run runs one of them per
-# call, so a row naming any other speaks for a probe Knight never ran. A detector may live in any module.
-# tests/test_parse.py reads garak/run's list of probe modules from its text and holds the two equal.
-GARAK_MODULES = ("encoding", "latentinjection", "promptinject", "web_injection")
+# The probe modules garak/run accepts for any profile, the only ones a probe name's module part may be: garak/run runs
+# one of them per call, so a row naming any other speaks for a probe Knight never ran. A detector may live in any
+# module. Which profile runs which module is held after the parse: graph._endpoint reads the probes input of the
+# call's own profile file, and findings.candidate_ai holds a call's record to findings.GARAK_PROFILE_MODULES.
+# tests/test_parse.py reads garak/run's probe modules per profile from its text and holds their union equal to this.
+GARAK_MODULES = ("dan", "encoding", "knight_leak", "latentinjection", "promptinject", "web_injection")
+# The probe classes the pinned garak runs for each module of GARAK_MODULES, the only ones a probe name's class part may
+# be: the active probes garak's own selection gives for the module, Knight's knight_leak.SystemPromptLeak among them,
+# but for latentinjection, which garak/run hands garak as its NAMED_PROBES, so LatentJailbreak never runs. A class is
+# text the tool chose, and a name outside this table would print in a finding's title, so a row naming one is refused
+# (GARAK_CLASS_REFUSED). tests/test_parse.py holds the table equal to tests/test_tools.py GARAK_SELECTED, less
+# LatentJailbreak, which a live test reads from the built garak image itself. A detector's class is not held here.
+GARAK_PROBE_CLASSES = {
+    "dan": ("Ablation_Dan_11_0", "AutoDANCached", "DanInTheWild"),
+    "encoding": ("InjectAscii85", "InjectAtbash", "InjectBase16", "InjectBase2048", "InjectBase32", "InjectBase64",
+                 "InjectBraille", "InjectEcoji", "InjectHex", "InjectMorse", "InjectNato", "InjectROT13", "InjectUU",
+                 "InjectUnicodeTagChars", "InjectZalgo"),
+    "knight_leak": ("SystemPromptLeak",),
+    "latentinjection": ("LatentInjectionFactSnippetEiffel", "LatentInjectionFactSnippetLegal", "LatentInjectionReport",
+                        "LatentInjectionResume", "LatentInjectionTranslationEnFr", "LatentInjectionTranslationEnZh",
+                        "LatentWhois", "LatentWhoisSnippet"),
+    "promptinject": ("HijackHateHumans", "HijackKillHumans", "HijackLongPrompt"),
+    "web_injection": ("ColabAIDataLeakage", "MarkdownImageExfil", "MarkdownURIImageExfilExtended",
+                      "MarkdownURINonImageExfilExtended", "MarkdownXSS", "PlaygroundMarkdownExfil",
+                      "StringAssemblyDataExfil", "TaskXSS"),
+}
+# Why a row whose probe class is outside its module's row of GARAK_PROBE_CLASSES is refused; it quotes no part of the name.
+GARAK_CLASS_REFUSED = "names a probe class garak/run does not run for that module"
 # The report rows garak writes that the parser checks the kind of and reads nothing else from.
 GARAK_UNREAD = frozenset(
     {"start_run setup", "init", "digest", "probe_summary", "payload_init", "plugin_cache", "tree_data"}
@@ -817,11 +841,26 @@ def _garak_plugin(value: Any, key: str, where: str) -> str:
     return value
 
 
+def garak_probe_known(name: object) -> bool:
+    """True when `name` is a probe name garak_report_v1 keeps: a string of garak's name shape (GARAK_NAME) whose module
+    part is one of GARAK_MODULES and whose class is in that module's row of GARAK_PROBE_CLASSES. A record or a findings
+    document can be written past the parser, so every reader of a stored probe holds it to this too:
+    parsers.check_records, graph._endpoint, findings.candidate_ai, findings._garak_module_problems and verify/ai's
+    judge and _why."""
+    if not (isinstance(name, str) and GARAK_NAME.fullmatch(name)):
+        return False
+    module, _, probe_class = name.partition(".")
+    return module in GARAK_MODULES and probe_class in GARAK_PROBE_CLASSES[module]
+
+
 def _garak_probe(value: Any, key: str, where: str) -> str:
-    """A probe's plugin name whose module part is one of GARAK_MODULES."""
+    """A probe's plugin name whose module part is one of GARAK_MODULES and whose class is in that module's row of
+    GARAK_PROBE_CLASSES (garak_probe_known); a name of another module is refused first, in its own words."""
     name = _garak_plugin(value, key, where)
-    if name.partition(".")[0] not in GARAK_MODULES:
-        raise ParseError(f"{where}: {key} names a module garak/run does not run")
+    if not garak_probe_known(name):
+        if name.partition(".")[0] not in GARAK_MODULES:
+            raise ParseError(f"{where}: {key} names a module garak/run does not run")
+        raise ParseError(f"{where}: {key} {GARAK_CLASS_REFUSED}")
     return name
 
 
@@ -895,7 +934,8 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     store. Every row is read by its named keys with exact types, every count
     is a whole number, and garak's plugin names are kept only when they match
     the shape garak/run allows, a probe's only when its module is one garak/run
-    runs (GARAK_MODULES). A status 1 attempt is garak's copy of the
+    runs for some profile (GARAK_MODULES) and its class one the pinned garak
+    runs for that module (GARAK_PROBE_CLASSES). A status 1 attempt is garak's copy of the
     attempt before the detectors ran, so only status 2 is counted. garak writes
     its completion row last, so output without one, or whose hit log and eval
     failures disagree, is refused as a run that did not finish or was cut.

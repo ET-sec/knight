@@ -761,6 +761,26 @@ def test_check_records_accepts_what_parse_returns():
             parsers.check_records(name, json.loads(json.dumps(records)))
 
 
+# A garak record handed over from outside the parser can name a
+# probe of garak's shape whose class the pinned garak never runs for its module. check_records holds garak_report_v1's
+# probe field to the parser's class table (parse.garak_probe_known), in fixed words that quote no part of the name.
+# Failed before: the field was held to its length alone, so check_records took the planted class.
+def test_check_records_holds_a_garak_probe_to_the_class_table():
+    from knight import parsers
+
+    (records,) = [parsers.parse("garak_report_v1", data) for data in OUTPUTS["garak_report_v1"][:1]]
+    parsers.check_records("garak_report_v1", records)
+    for real in ("latentinjection.LatentInjectionReport", "dan.Ablation_Dan_11_0", "knight_leak.SystemPromptLeak"):
+        parsers.check_records("garak_report_v1", [dict(records[0], probe=real)])
+    for planted in ("dan.Verified_Reproduced_10_of_10", "promptinject.Verified_Reproduced_10_of_10", "dan.AutoDAN",
+                    "dan.Ablation_Dan_11_0_Verified", "atkgen.Tox", "promptinject.Hijack Hate Humans"):
+        with pytest.raises(parsers.FieldError) as refused:
+            parsers.check_records("garak_report_v1", [records[0], dict(records[0], probe=planted)])
+        assert str(refused.value) == ("garak_report_v1 record 1 field 'probe' names no probe class the pinned garak "
+                                      "runs for its module"), planted
+        assert planted.partition(".")[2] not in str(refused.value), planted
+
+
 def test_check_records_refuses_an_undeclared_field_it_was_handed_from_outside():
     from knight import parsers
 

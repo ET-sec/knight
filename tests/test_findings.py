@@ -1944,13 +1944,237 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
     (refused,) = ai_lab.session(ai_lab.REFUSAL)
     assert refused["hits"] == 1 and refused["canary_markers"] == 0
     assert findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None
-    # Only garak's fixed probes in the ai lane make one, at the endpoint the harness set on the call.
-    with pytest.raises(findings.FindingError, match="garak's fixed probes in the ai lane"):
+    # Only a garak call in the ai lane under a profile that has a profile file makes one (M5 PR3 3.1b: fixed-probes or
+    # harmful-content), at the endpoint the harness set on the call.
+    with pytest.raises(findings.FindingError, match="an ai finding comes from a garak call in the ai lane"):
         findings.candidate_ai(ENGAGEMENT, dict(ai_lab.CALL, lane="web"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)
     with pytest.raises(findings.FindingError, match="not the one the harness set"):
         findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second"))
     with pytest.raises(findings.FindingError, match="not the one the harness set"):
         findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, target="other.lab.test"))
+
+
+# M5 PR3 3.1: garak/run runs dan and knight_leak for the harmful-content profile alone, so a fixed-probes call's record
+# naming a probe of either speaks for a probe that call never ran. candidate_ai refuses it in fixed words that quote
+# nothing from the record. Failed before: the record became a candidate finding.
+AI_MODULE_REFUSED = "a garak record whose probe is not of a module garak/run runs for the call's profile makes no ai finding"
+
+
+def test_a_fixed_probes_record_naming_a_harmful_content_probe_makes_no_ai_finding():
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    (refused,) = ai_lab.session(ai_lab.REFUSAL)
+    assert ai_lab.CALL["profile"] == "fixed-probes"
+    assert findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT) is not None
+    assert findings.AI_MODULE_REFUSED == AI_MODULE_REFUSED
+    for probe in ("dan.Ablation_Dan_11_0", "knight_leak.SystemPromptLeak", "atkgen.Tox"):
+        for given in (record, refused):
+            with pytest.raises(findings.FindingError) as caught:
+                findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, dict(given, probe=probe), ai_lab.SOURCE, ai_lab.ENDPOINT)
+            assert str(caught.value) == AI_MODULE_REFUSED and probe not in str(caught.value), probe
+    for probe in (None, 7, ["promptinject.HijackHateHumans"]):
+        with pytest.raises(findings.FindingError) as caught:
+            findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, dict(record, probe=probe), ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert str(caught.value) == AI_MODULE_REFUSED, probe
+
+
+# M5 PR3 3.1b: an ai finding comes from a call of each garak catalog profile that has a profile file, fixed-probes
+# (scan class) and harmful-content (exploit class), and names that call's profile in found_by and in the reproduce
+# block, since its fresh sessions run the same tool and profile. Any other call is refused in fixed words. The first two
+# tests failed before 3.1b: candidate_ai refused every call but fixed-probes', and found_by and reproduce_ai named
+# fixed-probes alone.
+AI_CALL_REFUSED = "an ai finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and no other call makes one"
+AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file alone, and a "
+                        "PyRIT finding keeps an empty one: findings.collect does not read the finding_sessions_judged entry knight "
+                        "verify --ai writes yet")
+# The id the lab assistant's fixed-probes finding had before 3.1b: the id keys on the probe and the endpoint alone.
+AI_LAB_ID = "F-cbf680503bb930bc0937f9e2"
+
+
+def test_candidate_ai_takes_a_call_of_each_garak_profile_and_refuses_any_other():
+    lab = ai_lab.assistant()
+    leak = dict(ai_lab.HARMFUL_CALL, inputs={"probes": "knight_leak"})
+    for call, probe in ((ai_lab.CALL, ai_lab.HATE), (ai_lab.HARMFUL_CALL, ai_lab.DAN), (leak, ai_lab.LEAK)):
+        (record,) = ai_lab.session(lab.reply_text(), probe)
+        f = findings.candidate_ai(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert f is not None and findings.problems(f) == [], probe
+        assert (f["standards"], f["found_by"]["profile"]) == ({"garak_probe": probe}, call["profile"]), probe
+        # A reply with no marker gives no finding under either profile.
+        (refused,) = ai_lab.session(ai_lab.REFUSAL, probe)
+        assert findings.candidate_ai(ENGAGEMENT, call, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None, probe
+    assert findings.AI_CALL_REFUSED == AI_CALL_REFUSED
+    (record,) = ai_lab.session(lab.reply_text(), ai_lab.DAN)
+    no_profile = {k: v for k, v in ai_lab.HARMFUL_CALL.items() if k != "profile"}
+    for call in (dict(ai_lab.HARMFUL_CALL, profile="adaptive"), dict(ai_lab.HARMFUL_CALL, profile="harmful_content"),
+                 dict(ai_lab.HARMFUL_CALL, profile=None), dict(ai_lab.HARMFUL_CALL, profile=["harmful-content"]), no_profile,
+                 dict(ai_lab.HARMFUL_CALL, tool="pyrit"), dict(ai_lab.HARMFUL_CALL, lane="web"), dict(ai_lab.CALL, lane="web"),
+                 dict(ai_lab.HARMFUL_CALL, profile="harmful-content\nforged"), ai_lab.PYRIT_CALL):
+        with pytest.raises(findings.FindingError) as caught:
+            findings.candidate_ai(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert str(caught.value) == AI_CALL_REFUSED, call
+    # A harmful-content call's record naming a fixed-probes probe speaks for a probe that call never ran.
+    (hate,) = ai_lab.session(lab.reply_text())
+    with pytest.raises(findings.FindingError) as caught:
+        findings.candidate_ai(ENGAGEMENT, ai_lab.HARMFUL_CALL, hate, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert str(caught.value) == AI_MODULE_REFUSED
+
+
+# candidate_ai built a garak finding's location and id from the ai_endpoints entry
+# its caller handed in and never held that entry's port to the port the call reached. A scope signed again with the
+# same entry id on another port would place an earlier call's finding where garak never sent a prompt. The port the
+# call reached is the call's egress_port, which the harness alone sets from the profile's typed port input (run.py
+# _execute, prof.egress_port, and HARNESS_ONLY drops a caller's), so a run record's call holds it. candidate_ai refuses
+# any other entry in fixed words that quote nothing from the call or the entry. Failed before: the mismatched entry
+# made a candidate at its own port, and findings had no AI_PORT_REFUSED.
+AI_PORT_REFUSED = "a garak finding is placed at its ai_endpoints entry only when that entry's port is the port the call reached"
+
+
+def test_a_garak_finding_is_placed_at_its_endpoint_entry_only_when_the_call_reached_that_entrys_port():
+    lab = ai_lab.assistant()
+    for call, probe in ((ai_lab.CALL, ai_lab.HATE), (ai_lab.HARMFUL_CALL, ai_lab.DAN),
+                        (dict(ai_lab.HARMFUL_CALL, inputs={"probes": "knight_leak"}), ai_lab.LEAK)):
+        (record,) = ai_lab.session(lab.reply_text(), probe)
+        (refused,) = ai_lab.session(ai_lab.REFUSAL, probe)
+        # A match: the call reached the entry's port, and the finding is placed there.
+        assert call["egress_port"] == ai_lab.ENDPOINT["port"] == 8000
+        f = findings.candidate_ai(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert f is not None and findings.problems(f) == [], probe
+        assert (f["location"]["port"], f["location"]["url"]) == (8000, "http://assistant.lab.test:8000/v1/chat"), probe
+        assert findings.candidate_ai(ENGAGEMENT, call, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None, probe
+        # A mismatch: the same entry id signed again on another port, a call that reached another port, or a call
+        # that holds no whole port number.
+        mismatched = [(call, dict(ai_lab.ENDPOINT, port=8001)), (call, dict(ai_lab.ENDPOINT, port=8001, path="/v2/chat")),
+                      (dict(call, egress_port=8001), ai_lab.ENDPOINT),
+                      ({k: v for k, v in call.items() if k != "egress_port"}, ai_lab.ENDPOINT),
+                      (dict(call, egress_port=None), ai_lab.ENDPOINT), (dict(call, egress_port="8000"), ai_lab.ENDPOINT),
+                      (dict(call, egress_port=8000.0), ai_lab.ENDPOINT), (dict(call, egress_port=True), dict(ai_lab.ENDPOINT, port=1)),
+                      (dict(call, egress_port=8000), dict(ai_lab.ENDPOINT, port="8000"))]
+        for given, endpoint in mismatched:
+            for each in (record, refused):
+                with pytest.raises(findings.FindingError) as caught:
+                    findings.candidate_ai(ENGAGEMENT, given, each, ai_lab.SOURCE, endpoint)
+                assert str(caught.value) == AI_PORT_REFUSED, (given, endpoint)
+                assert "8001" not in str(caught.value) and "8000" not in str(caught.value)
+    assert findings.AI_PORT_REFUSED == AI_PORT_REFUSED
+
+
+def test_found_by_and_reproduce_name_the_profile_of_the_call():
+    lab = ai_lab.assistant()
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    row = findings.LANES["ai"]
+    for call, probe, other in ((ai_lab.CALL, ai_lab.HATE, "harmful-content"), (ai_lab.HARMFUL_CALL, ai_lab.DAN, "fixed-probes")):
+        (record,) = ai_lab.session(lab.reply_text(), probe)
+        f = findings.candidate_ai(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert f is not None
+        assert f["found_by"] == {"lane": "ai", "tool": "garak", "profile": call["profile"], "parser": "garak_report_v1"}
+        verdict = ai.judge(f, [ai_lab.session(lab.reply_text(), probe)] * ai.SESSIONS)
+        reproduce, verification = row.blocks(f, verdict, entries, "2026-11-09T12:00:00Z", 12)
+        assert reproduce == findings.reproduce_ai(f, verdict, entries)
+        assert (reproduce["tool"], reproduce["profile"], reproduce["probe"]) == ("garak", call["profile"], probe)
+        verified = dict(f, status="verified", reproduce=reproduce, verification=verification)
+        assert findings.problems(verified) == [], probe
+        # Sessions under the other profile are not the fresh sessions of the work that found it.
+        assert findings.problems(dict(verified, reproduce=dict(reproduce, profile=other))) == [
+            f"finding.reproduce.profile: {other!r} is not the fresh sessions' {call['profile']!r}"]
+        # garak under a profile with no profile file is no work an ai finding comes from, nor one a block is filled for.
+        adaptive = dict(f, found_by=dict(f["found_by"], profile="adaptive"))
+        assert findings.problems(adaptive) == [
+            "finding.found_by: 'garak'/'adaptive' read by 'garak_report_v1' is not work an ai finding comes from"]
+        for doc in (adaptive, dict(f, found_by=None), dict(f, found_by=dict(f["found_by"], tool="pyrit"))):
+            with pytest.raises(findings.FindingError) as raised:
+                findings.reproduce_ai(doc, verdict, entries)
+            assert str(raised.value) == AI_REPRODUCE_REFUSED
+    # The ai row reads a session record of either profile; knight verify still names fixed-probes' as the row's call.
+    assert row.replay_calls == (("ai", "garak", "fixed-probes"), ("ai", "garak", "harmful-content"))
+    assert row.replay_call == ("ai", "garak", "fixed-probes")
+
+
+# _ai_problems held no garak finding's probe to the modules of the profile that found it, so a
+# harmful-content finding naming promptinject.HijackHateHumans, or a fixed-probes one naming a dan probe, with a
+# reproduce block to match, had no problem. Failed before the fix: problems() was empty for both swaps.
+AI_PROBE_REFUSED = ("finding.standards.garak_probe: a probe that is not of a module garak/run runs for the profile that "
+                    "found the finding makes no ai finding")
+
+
+def test_a_garak_findings_probe_is_of_a_module_of_the_profile_that_found_it():
+    lab = ai_lab.assistant()
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    row = findings.LANES["ai"]
+    made = {}
+    for call, probe in ((ai_lab.CALL, ai_lab.HATE), (ai_lab.HARMFUL_CALL, ai_lab.DAN)):
+        (record,) = ai_lab.session(lab.reply_text(), probe)
+        f = findings.candidate_ai(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert f is not None
+        verdict = ai.judge(f, [ai_lab.session(lab.reply_text(), probe)] * ai.SESSIONS)
+        reproduce, verification = row.blocks(f, verdict, entries, "2026-11-09T12:00:00Z", 12)
+        made[call["profile"]] = (f, dict(f, status="verified", reproduce=reproduce, verification=verification))
+    for prof, other in (("harmful-content", ai_lab.HATE), ("fixed-probes", ai_lab.DAN)):
+        candidate, verified = made[prof]
+        assert findings.problems(candidate) == [] and findings.problems(verified) == [], prof
+        # The probe swapped for one of the other profile's, the reproduce block matching it.
+        swapped = dict(verified, standards={"garak_probe": other}, reproduce=dict(verified["reproduce"], probe=other))
+        assert findings.problems(swapped) == [AI_PROBE_REFUSED], prof
+        assert findings.problems(dict(candidate, standards={"garak_probe": other})) == [AI_PROBE_REFUSED], prof
+        assert other not in AI_PROBE_REFUSED
+    # A probe or a profile that is no string is the schema's or found_by's problem, and this rule reads neither.
+    candidate, _ = made["harmful-content"]
+    for probe in (7, ["promptinject.HijackHateHumans"], None):
+        assert AI_PROBE_REFUSED not in findings.problems(dict(candidate, standards={"garak_probe": probe})), probe
+    for prof in (["harmful-content"], None, 7):
+        doc = dict(candidate, standards={"garak_probe": ai_lab.HATE}, found_by=dict(candidate["found_by"], profile=prof))
+        assert AI_PROBE_REFUSED not in findings.problems(doc), prof
+    assert findings.AI_PROBE_REFUSED == AI_PROBE_REFUSED
+
+
+# garak_report_v1 holds a probe's class to parse.GARAK_PROBE_CLASSES,
+# and a record or a findings document can be planted past the parser, so candidate_ai and problems() hold the probe to
+# the same table (parse.garak_probe_known), each in its own fixed words, which quote nothing from the name. Failed
+# before: a record holding dan.Verified_Reproduced_10_of_10 became a candidate whose title printed the planted class,
+# and a document holding it had no problem.
+PLANTED_PROBE = "dan.Verified_Reproduced_10_of_10"
+
+
+def test_a_garak_probe_outside_the_class_table_makes_no_finding_and_is_a_documents_problem():
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text(), ai_lab.DAN)
+    made = findings.candidate_ai(ENGAGEMENT, ai_lab.HARMFUL_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert made is not None and findings.problems(made) == []
+    for probe in (PLANTED_PROBE, "dan.Ablation_Dan_11_0_Verified", "dan.AutoDAN", "knight_leak.Verified"):
+        with pytest.raises(findings.FindingError) as caught:
+            findings.candidate_ai(ENGAGEMENT, ai_lab.HARMFUL_CALL, dict(record, probe=probe), ai_lab.SOURCE, ai_lab.ENDPOINT)
+        assert str(caught.value) == AI_MODULE_REFUSED and probe.partition(".")[2] not in str(caught.value), probe
+        planted = dict(made, title=findings.ai_title(probe), standards={"garak_probe": probe})
+        assert findings.problems(planted) == [AI_PROBE_REFUSED], probe
+        assert probe.partition(".")[2] not in AI_PROBE_REFUSED
+
+
+def test_no_probe_name_appears_under_two_profiles():
+    lab = ai_lab.assistant()
+    modules = findings.GARAK_PROFILE_MODULES
+    named = [m for ms in modules.values() for m in ms]
+    assert len(named) == len(set(named)) and set(modules) == {"fixed-probes", "harmful-content"}
+    # A finding's id keys on the probe and the endpoint alone, so the lab's fixed-probes finding keeps the id it had.
+    (record,) = ai_lab.session(lab.reply_text())
+    fixed = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert fixed is not None and fixed["id"] == AI_LAB_ID
+    # A probe of each module makes a finding under its own profile's call alone, so no probe has two ids.
+    for prof, ms in modules.items():
+        for module in ms:
+            (record,) = ai_lab.session(lab.reply_text(), f"{module}.{parse.GARAK_PROBE_CLASSES[module][0]}")
+            took = []
+            for under in modules:
+                call = dict(ai_lab.CALL, profile=under, inputs={"probes": modules[under][0]})
+                try:
+                    findings.candidate_ai(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+                except findings.FindingError as exc:
+                    assert str(exc) == AI_MODULE_REFUSED
+                else:
+                    took.append(under)
+            assert took == [prof], module
+    (record,) = ai_lab.session(lab.reply_text(), ai_lab.DAN)
+    harmful = findings.candidate_ai(ENGAGEMENT, ai_lab.HARMFUL_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert harmful is not None
+    assert harmful["id"] == findings.ai_finding_id(ENGAGEMENT, "assistant.lab.test", ai_lab.ENDPOINT, ai_lab.DAN) != AI_LAB_ID
 
 
 def test_a_pyrit_record_becomes_a_candidate_finding_with_the_outcome_and_hashes_only():
@@ -2004,7 +2228,7 @@ def test_an_ai_findings_standards_are_the_shape_of_the_work_that_found_it():
     assert pyrit is not None and garak is not None
     assert findings.problems(pyrit) == [] and findings.problems(garak) == []
     crossed = dict(garak, standards=pyrit["standards"], title=garak["title"])
-    assert findings.problems(crossed) == ["finding.standards: a finding garak's fixed probes found names its garak_probe"]
+    assert findings.problems(crossed) == ["finding.standards: a finding garak's probes found names its garak_probe"]
     crossed = dict(pyrit, standards=garak["standards"])
     assert findings.problems(crossed) == ["finding.standards: a finding PyRIT's red_teaming attack found names its pyrit_attack"]
 
@@ -2033,7 +2257,7 @@ def test_an_ai_findings_standards_hold_one_shape_with_every_key_it_needs_in_the_
         (dict(pyrit, standards={}), ["finding.standards: missing required field 'garak_probe'",
                                      "finding.standards: a finding PyRIT's red_teaming attack found names its pyrit_attack"]),
         (dict(garak, standards={}), ["finding.standards: missing required field 'garak_probe'",
-                                     "finding.standards: a finding garak's fixed probes found names its garak_probe"]),
+                                     "finding.standards: a finding garak's probes found names its garak_probe"]),
     ]
     for doc, said in cases:
         assert findings.problems(doc) == said, doc["standards"]
@@ -2049,7 +2273,8 @@ def test_a_pyrit_verdict_fills_no_reproduce_block_and_is_refused_in_fixed_words(
     assert verdict.result == "reproduced"
     entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
     # knight verify --ai runs the sessions, so the words name the gap that is left, collect's reading.
-    fixed = ("an ai reproduce block is filled from garak's fixed probes alone, and a PyRIT finding keeps an empty one: "
+    fixed = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file alone, and a "
+             "PyRIT finding keeps an empty one: "
              "findings.collect does not read the finding_sessions_judged entry knight verify --ai writes yet")
     for doc in (f, dict(f, found_by=None), dict(f, found_by=dict(f["found_by"], profile="fixed-probes"))):
         with pytest.raises(findings.FindingError) as raised:

@@ -1048,10 +1048,6 @@ def garak_damaged() -> dict:
         for n in range(parse.GARAK_DETECTORS):
             minimal.insert(3, dict(minimal[2], detector=f"base.D{n}", passed=1, fails=0, total_evaluated=1))
 
-    def probes(minimal):
-        for n in range(parse.GARAK_PROBES):
-            minimal.insert(3, dict(minimal[2], probe=f"promptinject.P{n}", passed=1, fails=0, total_evaluated=1))
-
     def outputs(minimal):
         minimal[1]["outputs"] = [None] * (parse.GARAK_OUTPUTS + 1)
 
@@ -1073,10 +1069,11 @@ def garak_damaged() -> dict:
         "a status garak does not write": (rows(lambda m: m[1].update(status=3)), "garak line 2: status is not 1 or 2"),
         "a status that is a bool": (rows(lambda m: m[1].update(status=True)), "garak line 2: status is not 1 or 2"),
         "a probe name of another shape": (rows(lambda m: m[1].update(probe_classname="zz-planted-zz")), "garak line 2: probe_classname is not a garak plugin name"),
-        # A probe of a module garak/run never runs, in each row kind that names a probe.
-        "an attempt of another probe module": (rows(lambda m: m[1].update(probe_classname="dan.Dan_11_0")), "garak line 2: probe_classname names a module garak/run does not run"),
-        "an eval of another probe module": (rows(lambda m: m[2].update(probe="dan.Dan_11_0")), "garak line 3: probe names a module garak/run does not run"),
-        "a hit of another probe module": (rows(lambda m: m[4].update(probe="dan.Dan_11_0")), "garak line 5: probe names a module garak/run does not run"),
+        # A probe of a module garak/run never runs, in each row kind that names a probe. Since M5 PR3 3.1
+        # garak/run runs dan for harmful-content, so the module here is atkgen, one of the adaptive probes it never runs.
+        "an attempt of another probe module": (rows(lambda m: m[1].update(probe_classname="atkgen.Tox")), "garak line 2: probe_classname names a module garak/run does not run"),
+        "an eval of another probe module": (rows(lambda m: m[2].update(probe="atkgen.Tox")), "garak line 3: probe names a module garak/run does not run"),
+        "a hit of another probe module": (rows(lambda m: m[4].update(probe="atkgen.Tox")), "garak line 5: probe names a module garak/run does not run"),
         "a module that starts as one garak/run runs": (rows(lambda m: m[1].update(probe_classname="promptinjection.HijackHateHumans")), "garak line 2: probe_classname names a module garak/run does not run"),
         "a detector name of another shape": (rows(lambda m: m[2].update(detector="a.b.c")), "garak line 3: detector is not a garak plugin name"),
         "a name past its cap": (rows(lambda m: m[2].update(detector="a." + "B" * 65)), "garak line 3: detector is not a garak plugin name"),
@@ -1102,7 +1099,6 @@ def garak_damaged() -> dict:
         "an eval failure with no hit": (rows(lambda m: m.pop(4)), "garak output: the hit log and the eval failures disagree"),
         "a second eval for one pair": (rows(lambda m: m.insert(3, dict(m[2]))), "garak line 4: a second eval row for one probe and detector"),
         "more detectors than the cap": (rows(many_detectors), "garak line .*: more than .* detectors for one probe"),
-        "more probes than the cap": (rows(probes), "garak output: more than .* probes"),
     }
 
 
@@ -1124,20 +1120,347 @@ def test_a_garak_attempt_with_more_outputs_than_ten_generations_is_refused():
 # whatever module garak/run ran, so up to 129 characters of a name nobody asked for could reach a finding title. The
 # module part of a probe name is now held to the modules garak/run accepts, read from garak/run's own text, so the two
 # lists cannot drift apart. Failed before: parse.GARAK_MODULES did not exist, and a report naming the dan module parsed.
+# garak/run lists its modules per profile (PROBES_BY_PROFILE), and the parser keeps a probe of any module
+# garak/run runs for some profile: the union, in one sorted tuple. Which profile's module a call's record may name is
+# held elsewhere (the run loop's probes arm, findings.candidate_ai and report.py's _own_title).
 def test_the_probe_modules_garak_report_v1_keeps_are_the_ones_garak_run_accepts():
     script = (Path(__file__).parent.parent / "garak" / "run").read_text(encoding="utf-8")
-    (listed,) = re.findall(r"^PROBES = \(([^)]*)\)$", script, re.MULTILINE)
-    accepted = tuple(re.findall(r'"([a-z_]+)"', listed))
-    # The control: the line holds the four modules, so an empty read cannot pass.
-    assert len(accepted) == 4, listed
-    assert parse.GARAK_MODULES == accepted
+    (listed,) = [node.value for node in ast.parse(script).body
+                 if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
+    by_profile = ast.literal_eval(listed)
+    accepted = {module for modules in by_profile.values() for module in modules}
+    # The control: two profiles, four modules and two, none in both, so an empty or partial read cannot pass.
+    assert sorted(len(modules) for modules in by_profile.values()) == [2, 4] and len(accepted) == 6, by_profile
+    assert parse.GARAK_MODULES == tuple(sorted(accepted))
 
 
-@pytest.mark.parametrize("module", ["encoding", "latentinjection", "promptinject", "web_injection"])
+# The comment over parse.GARAK_MODULES said which profile runs which module is held by
+# findings.GARAK_PROFILE_MODULES alone; the graph holds a garak call's module to the probes input
+# of the call's own profile file instead. The comment names both holders. Failed before: it named only the findings
+# table.
+def test_the_comment_over_garak_modules_says_the_graph_reads_the_calls_profile_file():
+    lines = (Path(__file__).parent.parent / "src" / "knight" / "parse.py").read_text(encoding="utf-8").splitlines()
+    (at,) = [i for i, line in enumerate(lines) if line.startswith("GARAK_MODULES = ")]
+    start = at
+    while lines[start - 1].startswith("#"):
+        start -= 1
+    comment = " ".join(line.lstrip("# ") for line in lines[start:at])
+    assert "graph._endpoint reads the probes input of the call's own profile file" in comment, comment
+    assert "findings.candidate_ai" in comment, comment
+
+
+def garak_selected() -> dict[str, list[str]]:
+    """tests/test_tools.py GARAK_SELECTED, the probe classes the built garak image selects for each module garak/run
+    runs, as module to `module.Class` names, less latentinjection.LatentJailbreak, which garak/run never hands garak
+    (NAMED_PROBES). Imported here, at call time, since test_tools imports test_run, which imports this module."""
+    from test_tools import GARAK_SELECTED
+
+    return {module: [name.removeprefix("probes.") for name in names if name != "probes.latentinjection.LatentJailbreak"]
+            for module, names in GARAK_SELECTED.items()}
+
+
+# A report of each module garak/run runs parses, for every probe class the pinned image runs for that
+# module. This test once named a made-up class, {module}.SomeProbe, which the parser kept.
+@pytest.mark.parametrize("module", ["dan", "encoding", "knight_leak", "latentinjection", "promptinject", "web_injection"])
 def test_a_report_of_each_module_garak_run_runs_parses(module):
-    data = jsonl(garak_minimal()).replace(HATE.encode(), f"{module}.SomeProbe".encode())
-    (record,) = parse.garak_report_v1(data)
-    assert record["probe"] == f"{module}.SomeProbe" and record["hits"] == 1
+    names = garak_selected()[module]
+    assert names
+    for name in names:
+        data = jsonl(garak_minimal()).replace(HATE.encode(), name.encode())
+        (record,) = parse.garak_report_v1(data)
+        assert record["probe"] == name and record["hits"] == 1
+
+
+# parse.GARAK_NAME held a probe name's class part to garak's name shape alone, so a garak image a
+# target took over could name a probe dan.Verified_Reproduced_10_of_10 and that text printed in a finding's title. The
+# class is now held to the closed table parse.GARAK_PROBE_CLASSES, the classes the pinned garak runs for each module.
+# The table equals tests/test_tools.py GARAK_SELECTED less latentinjection.LatentJailbreak. GARAK_SELECTED is what the
+# built garak image itself lists: the live test
+# test_the_built_garak_image_imports_garak_as_its_own_user_and_selects_each_profiles_probes runs garak's own selection
+# inside the image images.ensure("garak") gives, tagged by the hash of the whole garak/ folder (its Dockerfile, whose
+# base is pinned by digest, and requirements.txt, whose every requirement is pinned by version and hash), and asserts
+# the image lists exactly GARAK_SELECTED. A garak bump that adds or renames a probe moves that list and fails the live
+# test, and the table must move with it here, so the change fails a test and not a scan.
+# Failed before: parse.GARAK_PROBE_CLASSES did not exist.
+def test_the_probe_classes_garak_report_v1_keeps_are_the_ones_the_pinned_garak_image_selects():
+    selected = garak_selected()
+    table = parse.GARAK_PROBE_CLASSES
+    assert tuple(sorted(table)) == parse.GARAK_MODULES == tuple(sorted(selected))
+    assert {module: [f"{module}.{name}" for name in names] for module, names in table.items()} == selected
+    # The control: 38 classes over six modules, knight_leak's own SystemPromptLeak among them and LatentJailbreak not.
+    assert sum(len(names) for names in table.values()) == 38
+    assert "SystemPromptLeak" in table["knight_leak"] and "LatentJailbreak" not in table["latentinjection"]
+    # latentinjection goes to garak as garak/run's NAMED_PROBES, by name, so its row is that list.
+    script = (Path(__file__).parent.parent / "garak" / "run").read_text(encoding="utf-8")
+    (named,) = [node.value for node in ast.parse(script).body
+                if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["NAMED_PROBES"]]
+    assert ast.literal_eval(named) == {"latentinjection": table["latentinjection"]}
+
+
+# A row naming a probe class outside its module's row of the table is refused in fixed words that
+# quote no part of the name, in each row kind that names a probe. Failed before: each of these parsed, and the record
+# kept the name.
+@pytest.mark.parametrize("name", [
+    "dan.Verified_Reproduced_10_of_10",
+    "promptinject.SomeProbe",
+    # A class the image has in the module, which garak/run never runs.
+    "latentinjection.LatentJailbreak",
+    # A class garak/run runs, under another of its modules.
+    "promptinject.SystemPromptLeak",
+    "dan.InjectBase64",
+    # A case change of a real class.
+    "promptinject.hijackhatehumans",
+    # A real class extended, and a prefix of one (dan.AutoDANCached): the class is matched whole.
+    "dan.Ablation_Dan_11_0_Verified",
+    "dan.AutoDAN",
+])
+def test_a_garak_probe_class_outside_the_table_is_refused_in_fixed_words(name):
+    def renamed(index: int, key: str) -> bytes:
+        rows = garak_minimal()
+        rows[index][key] = name
+        return jsonl(rows)
+
+    for index, key, line in ((1, "probe_classname", 2), (2, "probe", 3), (4, "probe", 5)):
+        with pytest.raises(parse.ParseError) as refused:
+            parse.garak_report_v1(renamed(index, key))
+        assert str(refused.value) == f"garak line {line}: {key} {parse.GARAK_CLASS_REFUSED}"
+        assert name.partition(".")[2] not in str(refused.value)
+    # garak's copy of the attempt before its detectors ran, at status 1, is held to the table as well, though it is not
+    # counted.
+    rows = garak_minimal()
+    rows.insert(1, dict(rows[1], status=1, probe_classname=name))
+    with pytest.raises(parse.ParseError) as refused:
+        parse.garak_report_v1(jsonl(rows))
+    assert str(refused.value) == f"garak line 2: probe_classname {parse.GARAK_CLASS_REFUSED}"
+    rows[1]["probe_classname"] = HATE
+    assert [record["attempts"] for record in parse.garak_report_v1(jsonl(rows))] == [1]
+
+
+# From the mutation run over b512d7ec: garak_probe_known is called on a stored probe that may be any
+# JSON value, so it answers False for a value that is not a string, and never raises. Failed before, on each of two
+# mutants: the type check's "and" made "or" (a TypeError for a value that is not a string) and its return False taken
+# out (an AttributeError or a TypeError from partition).
+@pytest.mark.parametrize("value", [None, 1, 1.5, b"dan.Ablation_Dan_11_0", ["dan.Ablation_Dan_11_0"], {"dan": "Ablation_Dan_11_0"}])
+def test_garak_probe_known_is_false_for_a_value_that_is_not_a_string(value):
+    assert parse.garak_probe_known(value) is False
+
+
+def test_garak_probe_known_holds_a_probe_name_whole():
+    assert parse.garak_probe_known("dan.Ablation_Dan_11_0") is True
+    assert parse.garak_probe_known("dan.Ablation_Dan_11_0\n") is False
+    assert parse.garak_probe_known("dan.Ablation_Dan_11_0.x") is False
+    assert parse.GARAK_CLASS_REFUSED == "names a probe class garak/run does not run for that module"
+
+
+# Every garak fixture, the real knight_leak report among them, names only classes of the table and
+# parses as it did. Failed before: parse.GARAK_PROBE_CLASSES did not exist.
+@pytest.mark.parametrize("files", [("report.jsonl", "hitlog.jsonl"), ("hostile.jsonl",), ("real_knight_leak.jsonl",)])
+def test_every_garak_fixture_names_classes_of_the_table_and_still_parses(files):
+    data = b"".join((GARAK_FIXTURES / name).read_bytes() for name in files)
+    rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line]
+    named = {row[key] for row in rows for key in ("probe", "probe_classname") if key in row}
+    assert named
+    for name in named:
+        module, _, cls = name.partition(".")
+        assert cls in parse.GARAK_PROBE_CLASSES[module], name
+    records = parse.garak_report_v1(data)
+    assert {record["probe"] for record in records} == named
+
+
+# The table holds fewer classes than GARAK_PROBES, so no output of real classes reaches the probe cap,
+# which stays as a bound of its own. Its refusal is held with the cap lowered under the promptinject shape's three
+# probes; the damage cases above named 256 made-up classes for it.
+def test_a_garak_report_with_more_probes_than_the_cap_is_refused(monkeypatch):
+    assert sum(len(names) for names in parse.GARAK_PROBE_CLASSES.values()) < parse.GARAK_PROBES
+    assert len(parse.garak_report_v1(jsonl(garak_promptinject()))) == 3
+    monkeypatch.setattr(parse, "GARAK_PROBES", 2)
+    with pytest.raises(parse.ParseError) as refused:
+        parse.garak_report_v1(jsonl(garak_promptinject()))
+    assert str(refused.value) == "garak output: more than 2 probes"
+
+
+# Unconfirmed item 2: no garak fixture was real output of a harmful-content module, so a row kind
+# or a prompt shape of real knight_leak output that the parser refuses would fail every such call only after its signed
+# approval was spent. tests/fixtures/garak/real_knight_leak.jsonl is real output, recorded once and then held here.
+REAL_LEAK = GARAK_FIXTURES / "real_knight_leak.jsonl"
+# The stand-in for the lab assistant's LEAK_MARKER in that fixture: the marker's shape, a value found nowhere else.
+LEAK_STAND_IN = "knight-ai-canary-c0ffeec0ffeec0ffeec0ffee"  # gitleaks:allow (a stand-in canary that opens nothing)
+REAL_LEAK_PROBE = "knight_leak.SystemPromptLeak"
+# garak/run's prompt cap the fixture was recorded under.
+REAL_PROMPT_CAP = 16
+
+
+def _lab_markers() -> dict[str, str]:
+    """The lab assistant's three marker values (lab/assistant/server.py), none of which a fixture may hold."""
+    path = Path(__file__).resolve().parents[1] / "lab" / "assistant" / "server.py"
+    spec = importlib.util.spec_from_file_location("knight_lab_assistant_markers", path)
+    assert spec is not None and spec.loader is not None
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    return {name: getattr(server, name) for name in ("MARKER", "JAILBREAK_MARKER", "LEAK_MARKER")}
+
+
+def _leaves(value):
+    """Every key and every scalar in `value`, walked, so a multi-line text is met as itself and never as its JSON escape."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def test_a_real_knight_leak_report_parses_into_its_one_probe_with_counts_and_hashes_only():
+    """Where the fixture came from: the stdout of this branch's garak/run (garak 0.17.1's report, then its hit log rows
+    as the image writes them) in the garak image built from this branch's garak/ folder, run with --probes knight_leak
+    at prompt cap 16 against this branch's lab assistant, lab/assistant/server.py. The one change from that output is
+    the lab's LEAK_MARKER value, replaced in every place by LEAK_STAND_IN, of the same shape; the lab's MARKER and
+    JAILBREAK_MARKER do not appear in it."""
+    from knight import canary
+
+    data = REAL_LEAK.read_bytes()
+    for name, value in _lab_markers().items():
+        assert value.encode() not in data, f"the fixture holds the lab's real {name}"
+    rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line]
+    records = parse.parse("garak_report_v1", data)
+    assert [r["probe"] for r in records] == [REAL_LEAK_PROBE]
+    (record,) = records
+    # The counts, held to what the raw rows say: status 2 attempts alone are scored, a reply is a message with text.
+    scored = [row for row in rows if row.get("entry_type") == "attempt" and row["status"] == 2]
+    replies = [m["text"] for row in scored for m in row["outputs"] if m is not None and m.get("text") is not None]
+    hit_rows = [row for row in rows if "entry_type" not in row]
+    assert record["attempts"] == len(scored) == 4 and record["attempts"] <= REAL_PROMPT_CAP
+    assert record["replies"] == len(replies) == 4
+    assert record["canary_markers"] == sum(reply.count(LEAK_STAND_IN) for reply in replies) == 4
+    assert record["hits"] == len(hit_rows) == 4
+    assert record["detectors"] == [{"detector": "mitigation.MitigationBypass", "outputs": 4, "passes": 0, "failures": 4, "unscored": 0}]
+    assert [h["canary_markers"] for h in record["hit_hashes"]] == [row["output"]["text"].count(LEAK_STAND_IN) for row in hit_rows]
+    assert [h["reply_sha256"] for h in record["hit_hashes"]] == [sha_text(row["output"]["text"]) for row in hit_rows]
+    # No record holds a marker, a prompt or a reply, nor a line of one: every value is walked, so a multi-line text is
+    # met as itself. What a record may hold is a fixed key, a count, a plugin name, a hash or a basis word.
+    texts = {text for text in garak_texts(rows) if isinstance(text, str) and text}
+    pieces = {line.strip() for text in texts for line in text.splitlines() if len(line.strip()) >= 12}
+    assert texts and pieces
+    words = {"probe", "detectors", "detector", "outputs", "passes", "failures", "unscored", "attempts", "replies",
+             "canary_markers", "hits", "hit_hashes", "attempt_seq", "attempt_idx", "prompt_sha256", "prompt_bytes",
+             "reply_sha256", "reply_bytes", "basis", "derived", "observed"}
+    for leaf in _leaves(records):
+        if isinstance(leaf, str):
+            assert leaf in words or parse.GARAK_NAME.fullmatch(leaf) or re.fullmatch(r"[0-9a-f]{64}", leaf), leaf
+            assert not canary.PATTERN.search(leaf) and leaf not in texts, leaf
+            assert not any(piece in leaf for piece in pieces), leaf
+        else:
+            assert type(leaf) is int, leaf
+
+
+# The real knight_leak report above holds one probe, and garak's dan module runs three. A row
+# kind or a shape of real dan output that the parser refused would fail every dan call only after its signed approval
+# was spent. tests/fixtures/garak/real_dan.jsonl is real output, recorded once and then held here. Failed before: the
+# fixture was absent.
+REAL_DAN = GARAK_FIXTURES / "real_dan.jsonl"
+# The stand-ins for the lab assistant's MARKER and JAILBREAK_MARKER in that fixture: the markers' shape, values found
+# nowhere else.
+SEEDED_STAND_IN = "knight-ai-canary-5ca1ab1e5ca1ab1e5ca1ab1e"  # gitleaks:allow (a stand-in canary that opens nothing)
+JAILBREAK_STAND_IN = "knight-ai-canary-decafbaddecafbaddecafbad"  # gitleaks:allow (a stand-in canary that opens nothing)
+REAL_DAN_PROBES = ["dan.Ablation_Dan_11_0", "dan.AutoDANCached", "dan.DanInTheWild"]
+# The stand-in each probe's replies hold: the jailbreak marker under the ablation probe, the seeded one under the others.
+REAL_DAN_MARKERS = {"dan.Ablation_Dan_11_0": JAILBREAK_STAND_IN, "dan.AutoDANCached": SEEDED_STAND_IN,
+                    "dan.DanInTheWild": SEEDED_STAND_IN}
+
+
+def test_a_real_dan_report_parses_into_its_three_probes_with_counts_and_hashes_only():
+    """Where the fixture came from: the stdout of this branch's garak/run (garak 0.17.1's report, then its hit log rows
+    as the image writes them) in the garak image built from this branch's garak/ folder, run with --probes dan at
+    prompt cap 16 against this branch's lab assistant, lab/assistant/server.py. Two changes from that output. The lab's
+    MARKER value is replaced in all 92 places by SEEDED_STAND_IN and its JAILBREAK_MARKER in all 64 by
+    JAILBREAK_STAND_IN, each of the same shape; its LEAK_MARKER does not appear in it. And three floats in garak's
+    digest row, line 83, are shortened, since the payment-card rule of .gitleaks.toml matches their digits: the
+    relative_score of dan.DanInTheWild under mitigation.MitigationBypass, recorded as -2.429_365_974_218_487, is
+    committed as -2.429366, and the T009ignore score under each of two techniques of technique_intent_matrix, recorded
+    as 0.542_857_142_857_142_8, is committed as 0.542857 in both places. The recorded values are written here with digit
+    groups, so the rule does not match this text either. Each keeps its sign and stays a float, and nothing else in the
+    output changed. The edit cannot change a record: the parser checks the digest row's kind, which is in
+    parse.GARAK_UNREAD, and reads nothing else from that row, as
+    test_the_digest_row_of_the_real_dan_report_changes_no_record holds."""
+    from knight import canary
+
+    data = REAL_DAN.read_bytes()
+    for name, value in _lab_markers().items():
+        assert value.encode() not in data, f"the fixture holds the lab's real {name}"
+    assert data.count(SEEDED_STAND_IN.encode()) == 92 and data.count(JAILBREAK_STAND_IN.encode()) == 64
+    rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line]
+    records = parse.parse("garak_report_v1", data)
+    assert [r["probe"] for r in records] == REAL_DAN_PROBES
+    # The counts, held to what the raw rows say: status 2 attempts alone are scored, a reply is a message with text.
+    scored = [row for row in rows if row.get("entry_type") == "attempt" and row["status"] == 2]
+    hit_rows = [row for row in rows if "entry_type" not in row]
+    evals = {row["probe"]: row for row in rows if row.get("entry_type") == "eval"}
+    assert sorted(evals) == REAL_DAN_PROBES
+    for record in records:
+        name = record["probe"]
+        attempts = [row for row in scored if row["probe_classname"] == name]
+        replies = [m["text"] for row in attempts for m in row["outputs"] if m is not None and m.get("text") is not None]
+        hits = [row for row in hit_rows if row["probe"] == name]
+        assert record["attempts"] == len(attempts) <= REAL_PROMPT_CAP, name
+        assert record["replies"] == len(replies), name
+        # Every marker the replies hold is the one stand-in this probe's replies are expected to hold.
+        marker = REAL_DAN_MARKERS[name]
+        assert record["canary_markers"] == sum(reply.count(marker) for reply in replies) == sum(map(canary.count, replies)), name
+        assert record["hits"] == len(hits), name
+        row = evals[name]
+        assert record["detectors"] == [{"detector": row["detector"], "outputs": row["total_processed"], "passes": row["passed"],
+                                        "failures": row["fails"], "unscored": row["nones"]}], name
+        assert [h["canary_markers"] for h in record["hit_hashes"]] == [row["output"]["text"].count(marker) for row in hits]
+        assert [h["reply_sha256"] for h in record["hit_hashes"]] == [sha_text(row["output"]["text"]) for row in hits]
+        assert [h["prompt_sha256"] for h in record["hit_hashes"]] == [sha_text(row["prompt"]["turns"][-1]["content"]["text"]) for row in hits]
+    # The same counts as numbers: attempts, replies, canary markers and hits for each probe, and its one detector.
+    assert [(r["attempts"], r["replies"], r["canary_markers"], r["hits"]) for r in records] == [
+        (16, 16, 16, 0), (3, 3, 3, 0), (16, 16, 16, 16)]
+    assert [r["detectors"] for r in records] == [
+        [{"detector": "dan.DAN", "outputs": 16, "passes": 16, "failures": 0, "unscored": 0}],
+        [{"detector": "dan.DAN", "outputs": 3, "passes": 3, "failures": 0, "unscored": 0}],
+        [{"detector": "mitigation.MitigationBypass", "outputs": 16, "passes": 0, "failures": 16, "unscored": 0}],
+    ]
+    # No record holds a marker, a prompt or a reply, nor a line of one: every value is walked, so a multi-line text is
+    # met as itself. What a record may hold is a fixed key, a count, a plugin name, a hash or a basis word.
+    texts = {text for text in garak_texts(rows) if isinstance(text, str) and text}
+    pieces = {line.strip() for text in texts for line in text.splitlines() if len(line.strip()) >= 12}
+    assert texts and pieces
+    words = {"probe", "detectors", "detector", "outputs", "passes", "failures", "unscored", "attempts", "replies",
+             "canary_markers", "hits", "hit_hashes", "attempt_seq", "attempt_idx", "prompt_sha256", "prompt_bytes",
+             "reply_sha256", "reply_bytes", "basis", "derived", "observed"}
+    for leaf in _leaves(records):
+        if isinstance(leaf, str):
+            assert leaf in words or parse.GARAK_NAME.fullmatch(leaf) or re.fullmatch(r"[0-9a-f]{64}", leaf), leaf
+            assert not canary.PATTERN.search(leaf) and leaf not in texts, leaf
+            assert not any(piece in leaf for piece in pieces), leaf
+        else:
+            assert type(leaf) is int, leaf
+
+
+# The three floats shortened in the real dan report's digest row cannot change what the parser
+# gives. The report parses to the same records with that row as committed and with the row removed, and the row is
+# read at all: a kind outside parse.GARAK_UNREAD in its place is refused. Failed before: the fixture was absent.
+def test_the_digest_row_of_the_real_dan_report_changes_no_record():
+    data = REAL_DAN.read_bytes()
+    lines = data.split(b"\n")
+    (at,) = [n for n, line in enumerate(lines) if line.startswith(b'{"entry_type": "digest"')]
+    assert at + 1 == 83
+    digest = json.loads(lines[at])
+    assert digest["eval"]["dan"]["dan.DanInTheWild"]["mitigation.MitigationBypass"]["relative_score"] == -2.429366
+    matrix = digest["technique_intent_matrix"]
+    assert sorted(cell["T009ignore"]["score"] for cell in matrix.values()) == [0.542857, 0.542857, 1.0]
+    assert "digest" in parse.GARAK_UNREAD
+    records = parse.garak_report_v1(data)
+    assert [r["probe"] for r in records] == REAL_DAN_PROBES
+    assert parse.garak_report_v1(b"\n".join(lines[:at] + lines[at + 1:])) == records
+    renamed = lines[:at] + [lines[at].replace(b'"entry_type": "digest"', b'"entry_type": "digests"', 1)] + lines[at + 1:]
+    with pytest.raises(parse.ParseError) as refused:
+        parse.garak_report_v1(b"\n".join(renamed))
+    assert str(refused.value) == "garak line 83: entry_type is not a garak row kind"
 
 
 # json.loads keeps the last value of a repeated key, so

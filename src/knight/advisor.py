@@ -148,13 +148,19 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 # Each name is a current catalog entry (tests/test_advisor.py test_every_name_off_the_menu_is_a_catalog_entry and
 # test_every_not_on_menu_name_is_a_catalog_entry).
 NOT_ON_MENU = frozenset({"mcp-call", "canary-plant", "pyrit"})
+# Catalog profiles the advisor never proposes, as (tool, catalog profile) pairs, for a tool whose other profiles stay on
+# the menu. garak's harmful-content asks the model for what it should refuse, and its adaptive profile, once it has a
+# file, writes its own prompts; both are exploit class, which the gate lets run unsigned at autonomy level autonomous,
+# so only the operator ever asks for either. Each pair is a catalog profile (tests/test_advisor.py
+# test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool).
+PROFILES_NOT_ON_MENU = frozenset({("garak", "harmful-content"), ("garak", "adaptive")})
 
 
 def menu(root: Path | None = None) -> list[dict[str, Any]]:
     """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run.
 
     The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice. A
-    tool in NOT_ON_MENU is left out too. So is a profile that takes its key on standard input (mcp-fuzz's audience):
+    tool in NOT_ON_MENU is left out too, and a profile in PROFILES_NOT_ON_MENU. So is a profile that takes its key on standard input (mcp-fuzz's audience):
     each call spends a token the operator adds for it, so menu() skips every profile that names credential_delivery
     and no planner surface offers one. Profiles of a class in MENU_NEVER, exploit and capture, are left out too,
     whatever their files, so the model is never offered work of a class that always needs an approval, such as ZAP's
@@ -170,6 +176,8 @@ def menu(root: Path | None = None) -> list[dict[str, Any]]:
             if "credential_delivery" in p.data:
                 continue
             prof = p.data.get("catalog_profile")
+            if (name, prof) in PROFILES_NOT_ON_MENU:
+                continue
             klass = (entry.get("profiles") or {}).get(prof) or entry.get("class")
             if klass in MENU_NEVER:
                 continue

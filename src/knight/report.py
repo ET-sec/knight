@@ -2590,13 +2590,18 @@ def _knights_title(f: dict[str, Any]) -> bool:
 
 def _own_title(f: dict[str, Any]) -> str | None:
     """The title Knight writes for ai or mcp finding `f` (findings.ai_title, findings.mcp_title), rebuilt from its own
-    fields, or None when those fields are not ones the parser keeps: a probe garak/run runs, a tool name of the pattern
-    or no name and a name hash, or one of the fuzz types (findings.MCP_FUZZ_TITLES)."""
+    fields, or None when those fields are not ones the parser keeps: a probe garak/run runs for the garak profile the
+    finding's found_by names (findings.GARAK_PROFILE_MODULES), a tool name of the pattern or no name and a name hash,
+    or one of the fuzz types (findings.MCP_FUZZ_TITLES)."""
     held = f.get("standards")
     standards: dict[str, Any] = held if isinstance(held, dict) else {}
     if f.get("lane") == "ai":
         probe = standards.get("garak_probe")
-        if isinstance(probe, str) and parse.GARAK_NAME.fullmatch(probe) and probe.partition(".")[0] in parse.GARAK_MODULES:
+        found_by = f.get("found_by")
+        by = found_by if isinstance(found_by, dict) else {}
+        prof = by.get("profile")
+        modules = findings.GARAK_PROFILE_MODULES.get(prof, ()) if by.get("tool") == "garak" and isinstance(prof, str) else ()
+        if isinstance(probe, str) and parse.GARAK_NAME.fullmatch(probe) and probe.partition(".")[0] in modules:
             return findings.ai_title(probe)
     elif f.get("lane") == "mcp":
         if standards.get("type") in findings.MCP_FUZZ_TYPES:

@@ -21,7 +21,9 @@ setup_seconds = 38
 # which knight tools install has built in every lab job since M5 pull request 2 added it to the catalog: 1.5 x its
 # 133 s cold build measured on a workstation (2026-11-30). A PROJECTION, not a CI measurement; replaced with the
 # measured number after this job's first run with it.
-install_seconds = 483.5
+# Plus 12 s: part 3's garak image adds its knight_leak probe layer, about 8 s measured on a workstation (2026-11-30),
+# times 1.5, a projection. 483.5 + 12 = 495.5.
+install_seconds = 495.5
 
 [lab.modules]
 "tests/test_lab.py" = 37.316
@@ -55,7 +57,9 @@ setup_seconds = 31
 # which knight tools install has built in every lab job since M5 pull request 2 added it to the catalog: 1.5 x its
 # 133 s cold build measured on a workstation (2026-11-30). A PROJECTION, not a CI measurement; replaced with the
 # measured number after this job's first run with it.
-install_seconds = 394.5
+# Plus 12 s: part 3's garak image adds its knight_leak probe layer, about 8 s measured on a workstation (2026-11-30),
+# times 1.5, a projection. 394.5 + 12 = 406.5.
+install_seconds = 406.5
 
 [lab-2.modules]
 "tests/test_audit.py" = 34.949
@@ -98,7 +102,9 @@ setup_seconds = 69.05
 # in every lab job since M5 pull request 2 added it to the catalog: 1.5 x its 133 s cold build measured on a
 # workstation (2026-11-30). The PyRIT share is a PROJECTION, not a CI measurement; replaced with the measured number
 # after this job's first run with it.
-install_seconds = 639.55
+# Plus 12 s: part 3's garak image adds its knight_leak probe layer, about 8 s measured on a workstation (2026-11-30),
+# times 1.5, a projection. 639.55 + 12 = 651.55.
+install_seconds = 651.55
 
 [lab-3.modules]
 # Measured on run 46759114455: 518.952 s less the install's 440.05 s, which the module's first test paid.
@@ -124,9 +130,16 @@ install_seconds = 639.55
 # that proof does not hold: 1.5 x (13.01 + 7) x 11 = 330.165 s. The plant and the remove at 7 s each, 14 s; the
 # stand-in model's start on the host, 1 s; the ai profile's lab assistant, listener and sink started and removed, 45 s;
 # two client containers (the capture's flush sentinel and the DELETE that finds the document gone) at 5.26 s each,
-# 10.52 s. 330.165 + 14 + 1 + 45 + 10.52 = 400.685, so lab-3 comes to 1410.327 + 400.685 = 1811.012 s, under 2160.
+# 10.52 s. 330.165 + 14 + 1 + 45 + 10.52 = 400.685.
 # Replaced by the measured number after lab-3's first run with this module. The PyRIT profile's timeout_seconds is
 # still the 1800 s placeholder, so a run that hangs is cut by the job's 45 minute timeout before its own deadline: the
 # worst case is the whole job timed out with the plant left for the recovery LIMITATIONS.md gives for a failed
 # cleanup. The profile takes its measured timeout, with its exec_sha256 row recorded again, after this job's first run.
 "tests/live/test_m5_canary_exit.py" = 400.685
+# A PROJECTION, not a CI measurement: one signed garak harmful-content scan for each of
+# the two new weaknesses, dan and knight_leak. Each call is 1.5 x (12.2 s, the measured run of the image against the
+# lab assistant at prompt cap 16, + 7 s for the call's guard and container start) = 28.8 s, so two calls are 57.6 s;
+# the ai profile's services started and removed, 45 s; the capture's flush sentinel, 10 s. 57.6 + 45 + 10 = 112.6.
+# lab-3's modules now sum to 1215.012 s, so with its setup and install the job comes to 69.05 + 651.55 + 1215.012 =
+# 1935.612 s, under 2160. Replaced by the measured number after lab-3's first run with this module.
+"tests/live/test_m5_harmful_exit.py" = 112.6

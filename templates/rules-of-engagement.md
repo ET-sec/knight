@@ -72,7 +72,7 @@ These values become the `limits` block in the scope file. Knight reads `requests
 | Web application active testing | [yes / no] | Yes, exploit class | `web/exploit` | |
 | Replaying a finding's recorded request to verify it | [yes / no] | No | `web/verify` | |
 | Identity and token testing against live services | [yes / no] | Yes, exploit class | `identity/scan`, `identity/analyze`, `identity/exploit` | |
-| AI and agent testing (prompt injection with canary content) | [yes / no] | Depends on tool profile | `ai/scan`, `ai/exploit`, `mcp/scan`, `mcp/exploit` | Probe sets that request harmful content categories need a signed approval |
+| AI and agent testing (prompt injection with canary content) | [yes / no] | Depends on tool profile | `ai/scan`, `ai/exploit`, `mcp/scan`, `mcp/exploit` | Probe sets that request harmful content categories need a signed approval unless a standing approval or autonomy level `autonomous` covers it; those cover an unplanned call only when the signed scope also names `off_plan` under `autonomy.allow_never_auto` |
 | Known vulnerability checks and exploit modules | [yes / no] | Depends on tool profile | `infra/scan`, `infra/exploit` | nuclei `detect` is scan class; nuclei `default-logins` and `kev-verify` and Metasploit `check` are exploit class. Check-only modules by default |
 | Offline analysis of pipeline definitions and binaries | [yes / no] | No | `cicd/analyze`, `re/analyze` | |
 | Endpoint technique emulation on designated test hosts | [yes / no] | Yes | `emulate/analyze`, `emulate/exploit` | Designated hosts: [list] |

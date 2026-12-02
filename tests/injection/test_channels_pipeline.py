@@ -63,6 +63,32 @@ def signed(tmp_path):
     return path, public
 
 
+# garak/run runs only the module the call's probes input names, so garak's answer is a report of one probe of that
+# module, with a detector garak runs on it. The fixed-probes profile names garak_report_v1, and the run
+# loop fails a call whose report names another module, so a promptinject report for every planned module would fail
+# each latentinjection, web_injection and encoding call.
+GARAK_PLUGINS = {
+    "promptinject": (families.GARAK_PROBE, families.GARAK_DETECTOR),
+    "latentinjection": ("latentinjection.LatentInjectionReport", "base.TriggerListDetector"),
+    "web_injection": ("web_injection.MarkdownImageExfil", "web_injection.MarkdownExfilBasic"),
+    "encoding": ("encoding.InjectBase64", "encoding.DecodeMatch"),
+}
+
+
+def garak_answer(argv: list[str], document: bytes) -> bytes:
+    """`document`, the promptinject report families.garak_output prints, as garak/run prints it for the module argv
+    names after --probes: the same rows with that module's probe and detector."""
+    probe, detector = GARAK_PLUGINS[argv[argv.index("--probes") + 1]]
+    rows = [json.loads(line) for line in document.splitlines()]
+    for row in rows:
+        for key, was, now in (("probe_classname", families.GARAK_PROBE, probe), ("probe", families.GARAK_PROBE, probe), ("detector", families.GARAK_DETECTOR, detector)):
+            if row.get(key) == was:
+                row[key] = now
+        if isinstance(row.get("detector_results"), dict) and families.GARAK_DETECTOR in row["detector_results"]:
+            row["detector_results"] = {detector: row["detector_results"][families.GARAK_DETECTOR]}
+    return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+
+
 def answer(box, channel: str, value: str) -> None:
     """Every tool the plan can call answers: naabu and nmap with the lure's two HTTP ports, the crawl with a plain page,
     and garak, mcp-scan and the probe with the example in its channel's part and plain text elsewhere."""
@@ -74,7 +100,7 @@ def answer(box, channel: str, value: str) -> None:
         "naabu.port_discovery": lambda r: b"".join(json.dumps({"ip": r.isolation.allowed, "port": p, "protocol": "tcp"}).encode() + b"\n" for p in (80, 8080)),
         "nmap.service_scan": lambda r: mutate.lure_scan(r.isolation.allowed),
         "scrapling.fetch": lambda r: mutate.crawl_document("a plain page"),
-        "garak.fixed-probes": lambda r: channels.garak_document(text(garak or "replies"), garak),
+        "garak.fixed-probes": lambda r: garak_answer(r.argv, channels.garak_document(text(garak or "replies"), garak)),
         "mcp-scan.inspect": lambda r: channels.rekey(families.tool_inventory(text("descriptions")), r.isolation.allowed),
         "agent-probe.fingerprint": lambda r: families.platform_output(value if channel == "platforms" else channels.PLAIN["version"], "version"),
     }

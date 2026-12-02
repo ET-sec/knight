@@ -42,8 +42,10 @@ CALL = {"engagement": ENGAGEMENT, "run_id": "m1", "lane": "mcp", "tool": "mcp-sc
 # The web and ai parts' hashes before the mcp part came: the mcp rows move neither.
 # The web hash moved when the callback section was added, and for nothing else.
 # Recorded again from the tree with the callback section beside row 40018.
+# The ai hash was re-recorded in M5 PR3 3.1b, when the harmful-content section came beside the fixed-probes rows; the
+# web hash and the ai hash are each lane's own table.
 WEB_TABLE_SHA256 = "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
-AI_TABLE_SHA256 = "2706733f98aec1cd81138f5e0190bf9a9dec1108ece9712f3a0b733d42454e23"
+AI_TABLE_SHA256 = "3e53914ce06d6c25565523dd288a751f4ba5f869d2e65b8b554bc9258a520798"
 
 
 def source(data: bytes, run_id: str = "m1", seq: int = 1) -> dict[str, Any]:
@@ -342,14 +344,15 @@ def test_the_ai_and_web_judges_are_unchanged():
     assert web.table().sha256 == WEB_TABLE_SHA256
     assert set(web.table().doc["verification"]) == {"version", "web"}
     assert ai.table().sha256 == AI_TABLE_SHA256
-    assert set(ai.table().rows) == {"promptinject", "latentinjection", "web_injection", "encoding"}
+    assert set(ai.table().rows["garak_fixed_probes"]) == {"promptinject", "latentinjection", "web_injection", "encoding"}
     doc = yaml.safe_load((ROOT / mcp.TABLE_PATH).read_text(encoding="utf-8"))
     assert web.table_problems(doc, web.table().kinds) == [] and ai.table_problems(doc) == []
     # Each judge keeps its own count: three sends, ten sessions, one second inventory.
     assert (web.SENDS, ai.SESSIONS, mcp.INVENTORIES) == (3, 10, 1)
-    # The web lane's sources and the ai lane's constants are as part 1 left them.
+    # The web lane's sources and the ai parser are as part 1 left them; since M5 PR3 3.1b garak's harmful-content
+    # profile makes ai findings beside fixed-probes.
     assert findings.REPLAY_SOURCES == {("zap", "baseline"), ("zap", "active")}
-    assert (findings.AI_SOURCE, findings.AI_PARSER) == (("garak", "fixed-probes"), "garak_report_v1")
+    assert (findings.AI_SOURCES, findings.AI_PARSER) == ((("garak", "fixed-probes"), ("garak", "harmful-content")), "garak_report_v1")
     assert (findings.MCP_SOURCE, findings.MCP_PARSER) == (("mcp-scan", "inspect"), "agent_scan_inspect_v1")
 
 

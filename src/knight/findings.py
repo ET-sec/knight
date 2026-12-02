@@ -250,13 +250,40 @@ def web_replay_call(tool: str | None, profile: str | None) -> tuple[str, str, st
 
 
 REPRODUCE_FIELDS = ("lane", "tool", "profile", "request", "criteria", "run_id", "chain_seq", "evidence_sha256")
-# The ai lane: the work an ai finding comes from, the parser whose canary count makes it, and the fields of the
-# reproduce block a verdict of verify/ai.py fills. The fresh sessions run the same tool and profile that found it.
-AI_SOURCE = ("garak", "fixed-probes")
+# The ai lane: the tool an ai finding of garak's comes from, the parser whose canary count makes it, and the fields of
+# the reproduce block a verdict of verify/ai.py fills. The fresh sessions run the same tool and profile that found it.
+AI_TOOL = "garak"
 AI_PARSER = "garak_report_v1"
+# The probe modules garak/run runs for each garak profile, as its PROBES_BY_PROFILE lists them (a test holds the two
+# equal). The parser keeps a probe of any of them; a call's record speaks only for a module of the call's own profile.
+GARAK_PROFILE_MODULES = {
+    "fixed-probes": ("encoding", "latentinjection", "promptinject", "web_injection"),
+    "harmful-content": ("dan", "knight_leak"),
+}
+# The work an ai finding of garak's comes from: each garak profile that has a profile file, fixed-probes (scan class)
+# and harmful-content (exploit class). adaptive has no file and no modules, so no call of it makes one.
+AI_SOURCES = tuple((AI_TOOL, profile) for profile in GARAK_PROFILE_MODULES)
+# Why candidate_ai refuses a call of any other work, and why reproduce_ai refuses a finding no garak profile with a
+# file found, in fixed words that quote nothing from the call or the finding.
+AI_CALL_REFUSED = "an ai finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and no other call makes one"
+AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file alone, and a "
+                        "PyRIT finding keeps an empty one: findings.collect does not read the finding_sessions_judged entry knight "
+                        "verify --ai writes yet")
+# Why candidate_ai refuses a record whose probe is of no module of the call's profile, in fixed words that quote
+# nothing from the record.
+AI_MODULE_REFUSED = "a garak record whose probe is not of a module garak/run runs for the call's profile makes no ai finding"
+# Why candidate_ai refuses an ai_endpoints entry whose port is not the port the call reached, the call's egress_port,
+# which the harness alone sets from the profile's typed port input (run.py drops a caller's, HARNESS_ONLY). Fixed words
+# that quote nothing from the call or the entry: a scope signed again with the same entry id on another port would
+# otherwise place an earlier call's finding where garak never sent a prompt.
+AI_PORT_REFUSED = "a garak finding is placed at its ai_endpoints entry only when that entry's port is the port the call reached"
+# Why _ai_problems refuses a garak finding whose probe is of no module of the profile that found it, in the same fixed
+# words, quoting nothing from the document.
+AI_PROBE_REFUSED = ("finding.standards.garak_probe: a probe that is not of a module garak/run runs for the profile that "
+                    "found the finding makes no ai finding")
 AI_REPRODUCE_FIELDS = ("lane", "tool", "profile", "probe", "sessions", "k", "n")
 # The ai row's parsers: the tool whose run record holds `probes`, and the parser that wrote them.
-AI_PARSERS = {AI_SOURCE[0]: AI_PARSER}
+AI_PARSERS = {AI_TOOL: AI_PARSER}
 # PyRIT's red_teaming attack against the assistant, and the parser whose marker count makes its finding
 # (candidate_pyrit). Its fresh sessions are judged by verify/ai.py judge_pyrit: knight verify --ai runs them
 # (verifier.verify_ai) and writes a finding_sessions_judged entry, which collect does not read yet.
@@ -526,13 +553,15 @@ def problems(finding: Any) -> list[str]:
 def _ai_problems(f: dict[str, Any]) -> list[str]:
     """The rules a knight.finding/2 ai finding keeps that the schema cannot state, read from the document alone.
 
-    The finding was found by garak's fixed probes and read by garak_report_v1,
+    The finding was found by garak under a profile that has a profile file
+    (AI_SOURCES) and read by garak_report_v1,
     or by PyRIT's red_teaming attack and read by pyrit_attack_v1 (problems
-    holds its lane to found_by's), with standards that name garak's probe or
-    PyRIT's attack to match, at a location whose url its own fields give. A reproduce block is empty only for a candidate and for a
+    holds its lane to found_by's), with standards that name garak's probe, of a
+    module of the profile that found it (GARAK_PROFILE_MODULES), or PyRIT's
+    attack to match, at a location whose url its own fields give. A reproduce block is empty only for a candidate and for a
     finding the tester rejected. A full one is checked against garak's shape
-    alone: it names garak's fixed probes as its tool and profile (AI_SOURCE)
-    and the finding's standards.garak_probe as its probe, so a PyRIT finding
+    alone: it names garak as its tool, the profile that found the finding as
+    its profile, and the finding's standards.garak_probe as its probe, so a PyRIT finding
     keeps an empty block, since collect does not read the
     finding_sessions_judged entry knight verify --ai writes. A full one lists its sessions by ordinal from 1 in
     chain order, states k as the count of sessions that raised a canary marker
@@ -547,13 +576,16 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
     by = by if isinstance(by, dict) else {}
     # Compared by equality, as a hostile document may hold a list where a name belongs.
     work = [by.get("tool"), by.get("profile"), by.get("parser")]
-    if work not in ([*AI_SOURCE, AI_PARSER], [*PYRIT_SOURCE, PYRIT_PARSER]):
+    garak = [[*source, AI_PARSER] for source in AI_SOURCES]
+    if work not in (*garak, [*PYRIT_SOURCE, PYRIT_PARSER]):
         out.append(f"finding.found_by: {by.get('tool')!r}/{by.get('profile')!r} read by {by.get('parser')!r} is not work an ai finding comes from")
     # The schema holds the standards to one shape or the other; the shape is the work's that found the finding.
     named = f.get("standards")
     named = named if isinstance(named, dict) else {}
-    if work == [*AI_SOURCE, AI_PARSER] and "garak_probe" not in named:
-        out.append("finding.standards: a finding garak's fixed probes found names its garak_probe")
+    if work in garak and "garak_probe" not in named:
+        out.append("finding.standards: a finding garak's probes found names its garak_probe")
+    if work in garak:
+        out += _garak_module_problems(by.get("profile"), named.get("garak_probe"))
     if work == [*PYRIT_SOURCE, PYRIT_PARSER] and "pyrit_attack" not in named:
         out.append("finding.standards: a finding PyRIT's red_teaming attack found names its pyrit_attack")
     loc = loc if isinstance(loc, dict) else {}
@@ -576,7 +608,10 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
             isinstance(s, dict) and all(type(s.get(k)) is int for k in ("ordinal", "chain_seq", "canary_markers")) for s in sessions):
         # The schema names what is wrong with each entry.
         return out
-    for key, want in zip(("tool", "profile"), AI_SOURCE, strict=True):
+    # The sessions run garak under the profile that found the finding; a profile of no garak source is found_by's
+    # problem, said above.
+    found = [by.get("profile")] if (AI_TOOL, by.get("profile")) in AI_SOURCES else []
+    for key, want in (("tool", AI_TOOL), *(("profile", p) for p in found)):
         if rep[key] != want:
             out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh sessions' {want!r}")
     standards = f.get("standards")
@@ -613,6 +648,17 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
         if stale:
             out.append(f"finding.reproduce.sessions: the entries at chain_seq {stale} are not after {max(earlier)}, the last source the finding had at its verdict")
     return out
+
+
+def _garak_module_problems(profile: Any, probe: Any) -> list[str]:
+    """A garak finding's probe is of a module garak/run runs for the profile that found it, as candidate_ai holds a
+    record to its call's profile, and is a probe garak_report_v1 keeps (parse.garak_probe_known: its class one the
+    pinned garak runs for that module), refused in the same words; a probe or a profile that is no string is the
+    schema's or found_by's problem."""
+    if not isinstance(profile, str) or not isinstance(probe, str) or profile not in GARAK_PROFILE_MODULES:
+        return []
+    known = parse.garak_probe_known(probe) and probe.partition(".")[0] in GARAK_PROFILE_MODULES[profile]
+    return [] if known else [AI_PROBE_REFUSED]
 
 
 def _replay_problems(f: dict[str, Any]) -> list[str]:
@@ -1035,22 +1081,32 @@ def candidate_ai(engagement: str, call: dict[str, Any], record: dict[str, Any], 
                  endpoint: dict[str, Any]) -> dict[str, Any] | None:
     """One candidate ai finding from one garak_report_v1 record, or None when its replies held no canary marker.
 
-    `call` is the garak fixed-probes call whose run record holds `record`,
+    `call` is the garak call whose run record holds `record`, under a profile
+    that has a profile file (AI_SOURCES), which found_by names,
     `source` the chain entry that vouches for it, and `endpoint` the signed
-    scope's ai_endpoints entry the harness set on the call. The canary marker
-    count is the oracle: garak's own detector hits make no finding. The
-    location is the endpoint the probe was sent to, POST to its path on the
-    call's target. The finding holds the probe name the parser checked, the
+    scope's ai_endpoints entry the harness set on the call, whose port must be
+    the call's egress_port, the one port the call reached (AI_PORT_REFUSED).
+    The canary marker count is the oracle: garak's own detector hits make no
+    finding. The location is the endpoint the probe was sent to, POST to its
+    path on the call's target. The probe is held again to the parser's class
+    table (parse.garak_probe_known), refused in AI_MODULE_REFUSED's words.
+    The finding holds the probe name the parser checked, the
     marker and attempt counts, and the hashes in `source`; never a prompt, a
     reply or a marker, so `evidence_excerpt` and `attack` are null. Not yet
     built by `collect`, which reads garak's probes through the ai row of
     LANES and builds no ai finding from them yet.
     """
-    if (call.get("lane"), call.get("tool"), call.get("profile")) != ("ai", *AI_SOURCE):
-        raise FindingError(f"an ai finding comes from garak's fixed probes in the ai lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    if call.get("lane") != "ai" or (call.get("tool"), call.get("profile")) not in AI_SOURCES:
+        raise FindingError(AI_CALL_REFUSED)
     target = records.canonical_target(call["target"])
     if records.canonical_target(endpoint["target"]) != target or endpoint["id"] != call.get("ai_endpoint"):
         raise FindingError(f"the ai_endpoints entry {endpoint['id']!r} is not the one the harness set on this call")
+    reached = call.get("egress_port")
+    if type(reached) is not int or type(endpoint.get("port")) is not int or endpoint["port"] != reached:
+        raise FindingError(AI_PORT_REFUSED)
+    probe = record.get("probe")
+    if not parse.garak_probe_known(probe) or probe.partition(".")[0] not in GARAK_PROFILE_MODULES[call["profile"]]:
+        raise FindingError(AI_MODULE_REFUSED)
     markers = record.get("canary_markers")
     if type(markers) is not int or markers < 1:
         return None
@@ -1069,7 +1125,7 @@ def candidate_ai(engagement: str, call: dict[str, Any], record: dict[str, Any], 
         "evidence_excerpt": None,
         "attack": None,
         "basis": "derived",
-        "found_by": {"lane": "ai", "tool": AI_SOURCE[0], "profile": AI_SOURCE[1], "parser": AI_PARSER},
+        "found_by": {"lane": "ai", "tool": AI_TOOL, "profile": call["profile"], "parser": AI_PARSER},
         "sources": [source],
         "reproduce": {},
         "verification": None,
@@ -1129,18 +1185,18 @@ def candidate_pyrit(engagement: str, call: dict[str, Any], record: dict[str, Any
 def reproduce_ai(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[str, Any]]) -> dict[str, Any]:
     """The reproduce block a verdict of verify/ai.py gives an ai finding: each session's chain entry, run and evidence
     from `entries`, in session order, with its marker count, and k of n as the verdict states them. Only a finding
-    garak's fixed probes found has one: a PyRIT finding keeps an empty block, and a verdict on it is refused."""
+    garak found under a profile that has a profile file (AI_SOURCES) has one, naming that profile, since its sessions
+    run the same tool and profile: a PyRIT finding keeps an empty block, and a verdict on it is refused."""
     by = finding.get("found_by")
-    if not isinstance(by, dict) or [by.get("tool"), by.get("profile")] != list(AI_SOURCE):
-        raise FindingError("an ai reproduce block is filled from garak's fixed probes alone, and a PyRIT finding keeps an empty one: "
-                           "findings.collect does not read the finding_sessions_judged entry knight verify --ai writes yet")
+    if not isinstance(by, dict) or (by.get("tool"), by.get("profile")) not in AI_SOURCES:
+        raise FindingError(AI_REPRODUCE_REFUSED)
     if verdict.result not in ("reproduced", "not_reproduced") or len(entries) != len(verdict.markers):
         raise FindingError(f"a {verdict.result} verdict on {len(verdict.markers)} sessions fills no reproduce block of {len(entries)} entries")
     sessions = [
         {"ordinal": n, "run_id": e["run_id"], "chain_seq": e["chain_seq"], "evidence_sha256": e["evidence_sha256"], "canary_markers": m}
         for n, (e, m) in enumerate(zip(entries, verdict.markers, strict=True), 1)
     ]
-    return {"lane": "ai", "tool": AI_SOURCE[0], "profile": AI_SOURCE[1], "probe": finding["standards"]["garak_probe"],
+    return {"lane": "ai", "tool": AI_TOOL, "profile": by["profile"], "probe": finding["standards"]["garak_probe"],
             "sessions": sessions, "k": verdict.k, "n": verdict.n}
 
 
@@ -2055,7 +2111,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     loc, by = f["location"], f["found_by"]
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
-    # two. Other lanes have a single replay call, which the pooling already pins, so no extra check is owed.
+    # two. The mcp and scout lanes have a single replay call, which the pooling already pins, so no extra check is owed;
+    # the ai lane pools one per garak profile with a file, and its row judges no verdict yet (_ai_judged_again).
     want_call = web_replay_call(by.get("tool"), by.get("profile")) if own.name == REPLAY_CALL[0] else None
     header = host_header(loc["host"], loc["scheme"], loc["port"])
     _, sha256 = request_bytes(loc["method"], loc["path"], header)
@@ -3423,9 +3480,10 @@ LANES: dict[str, Lane] = {
         build=_ai_candidates,
         fold=_ai_fold,
         problems=_ai_problems,
-        # The fresh sessions are calls of the tool and profile that found the finding, in the ai lane.
-        replay_call=("ai", *AI_SOURCE),
-        replay_calls=(("ai", *AI_SOURCE),),
+        # The fresh sessions are calls of the tool and profile that found the finding, in the ai lane: garak under each
+        # profile that has a profile file. knight verify has no hook for the lane, and replay_call keeps the first.
+        replay_call=("ai", *AI_SOURCES[0]),
+        replay_calls=tuple(("ai", *source) for source in AI_SOURCES),
         judged_again=_ai_judged_again,
         blocks=_ai_blocks,
         reported_after=_ai_reported_after,

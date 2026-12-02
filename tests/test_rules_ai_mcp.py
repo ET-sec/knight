@@ -753,3 +753,46 @@ def test_the_scope_fixture_signs_with_both_lists(tmp_path, keys):
     assert doc["scope"]["ai_endpoints"] == [GARAK_ENDPOINT] and doc["scope"]["mcp_servers"] == [SERVER]
     assert set(GARAK_ENDPOINT) == agents.AI_KEYS and set(SERVER) == agents.MCP_KEYS
     assert scope.verify(lab(tmp_path, keys), keys[1], read_only=True)["mcp_servers"] == [SERVER]
+
+
+# --- A finished harmful-content job names its module --------------
+# A done job holds lane, tool, target and inputs as the call gave them, and no catalog profile, so the rule set's garak
+# reader and the failure cap key read a garak job with no probes input as fixed-probes' default, promptinject. While
+# harmful-content's probes input had a default, a harmful-content call of a port alone was such a job: a scan of
+# promptinject that never ran read as done, and a failed harmful-content call counted against promptinject's cap. The
+# profile now takes no call without its module, so no such job can be recorded. These tests read every inputs form the
+# profile accepts; each failed before the fix with the form {port} alone, the old default form.
+HARMFUL_FORMS = ({"port": 8080}, {"port": 8080, "probes": "dan"}, {"port": 8080, "probes": "knight_leak"})
+
+
+def harmful_done_inputs() -> list[dict]:
+    """Each inputs form a finished harmful-content call can be recorded with: the ones its profile accepts."""
+    loaded = profile.load("ai", "garak", catalog_profile="harmful-content")
+    kept = []
+    for inputs in HARMFUL_FORMS:
+        try:
+            loaded.values(inputs)
+        except profile.ProfileError:
+            continue
+        kept.append(inputs)
+    return kept
+
+
+def test_a_finished_harmful_content_job_leaves_every_fixed_probes_module_planned_on_its_port():
+    nodes = [lists_node(ai_endpoints=[GARAK_ENDPOINT])]
+    for inputs in harmful_done_inputs():
+        done = [{"lane": "ai", "tool": "garak", "target": TARGET, "inputs": inputs}]
+        jobs, _ = ai_1._garak_jobs(TARGET, done, nodes)
+        assert [(j["mode"], j["inputs"]) for j in jobs] == [(m, {"probes": m, "port": 8080}) for m in agents.GARAK_MODULES], inputs
+    assert harmful_done_inputs() == list(HARMFUL_FORMS[1:])
+    # The control: a finished fixed-probes promptinject job on that port is not planned again.
+    done = [{"lane": "ai", "tool": "garak", "target": TARGET, "inputs": {"port": 8080}}]
+    assert [j["mode"] for j in ai_1._garak_jobs(TARGET, done, nodes)[0]] == ["latentinjection", "web_injection", "encoding"]
+
+
+def test_a_failed_harmful_content_job_never_shares_a_fixed_probes_jobs_cap_key():
+    fixed = {(m, agents.cap_key({"lane": "ai", "tool": "garak", "target": TARGET, "inputs": {"port": 8080, "probes": m}})) for m in agents.GARAK_MODULES}
+    for inputs in harmful_done_inputs():
+        key = agents.cap_key({"lane": "ai", "tool": "garak", "target": TARGET, "inputs": inputs})
+        assert key not in {k for _, k in fixed}, inputs
+    assert harmful_done_inputs() == list(HARMFUL_FORMS[1:])

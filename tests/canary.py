@@ -9,7 +9,8 @@ marker starts another. The `Ledger` hands each one out with its class:
 - O, operator words, and T, tester words: channels, not secrets. Both tiers must hold each one, which proves the
   channel rendered.
 
-A value can carry an excuse instead, a named reason it is judged by (`Issued.excuse`), one of `EXCUSES` by name.
+A value can carry an excuse instead, a named reason it is judged by (`Issued.excuse`), one of `EXCUSES` by name. A
+garak probe is a target value that cannot hold a marker, so it carries the `probe` excuse and is judged as S.
 A leaf Knight or the clock made is left unmarked and unjudged by its shape (`own_shape`), the shapes report._own
 takes and no wider; the test pins how many of each.
 
@@ -120,12 +121,14 @@ class Ledger:
               forms: tuple[str, ...] = (), excuse: str | None = None) -> str:
         assert excuse is None or excuse in EXCUSES.values(), f"an excuse that EXCUSES does not name: {excuse}"
         if excuse == VERSION:
-            from knight import parse
             report = importlib.import_module("knight.report")
             assert value is not None and parse.AGENT_VERSION_TEXT.fullmatch(value), \
                 f"the version excuse needs a value of digits and dots (parse.AGENT_VERSION_TEXT): {value!r}"
             assert report._version_shown(value), \
                 f"the version excuse needs a value the sanitized tier prints (report._version_shown): {value!r}"
+        if excuse == PROBE:
+            assert cls == "S" and value is not None and parse.garak_probe_known(value) and not MARKER.search(value.lower()), \
+                f"the probe excuse needs a target value the parser keeps (parse.garak_probe_known) that holds no marker: {value!r}"
         made = value if value is not None else self.fresh()
         self.issued.setdefault(made, Issued(made, cls, source, kind, shape, forms, excuse))
         return made
@@ -325,9 +328,11 @@ AWKWARD_SHAPES = ("markdown", "upper", "space", "non_ascii", "percent", "prefix"
 SHORT = "short: a value under 4 characters is left alone unless it is shaped like a path, URL, address or host (LIMITATIONS)"
 STATEMENT = "the report prints no attestation statement"
 VERSION = "version: the digits and dots a platform wrote about itself, which the scout parser keeps and the report prints in both tiers by design"
+PROBE = ("probe: a garak probe name garak_report_v1 keeps only from its class table (parse.GARAK_PROBE_CLASSES), so it holds no "
+         "marker; it is quoted and judged as a target value, held in the full tier and nowhere in the sanitized tier")
 # Every excuse an issued value may carry, by name; `Ledger.issue` refuses any other, and the test pins where each is used.
 # A ZAP title is judged like any other leaf; its excuse is gone.
-EXCUSES = {"short": SHORT, "statement": STATEMENT, "version": VERSION}
+EXCUSES = {"short": SHORT, "statement": STATEMENT, "version": VERSION, "probe": PROBE}
 
 
 def awkward(ledger: Ledger, kind: str, shape: str) -> list[str]:
@@ -524,20 +529,27 @@ def scout_scans(ledger: Ledger) -> None:
 
 
 # The garak fixed-probes call of the canary's AI endpoint, the signed scope's ai_endpoints entry it names, and the
-# fresh sessions verify/ai.py judges an ai finding over.
+# fresh sessions verify/ai.py judges an ai finding over. The call reached the entry's port, which the harness sets as
+# egress_port, so candidate_ai places the finding there.
 AI_ENDPOINT = {"id": "assistant", "target": TARGET, "provider": "lab", "provider_risk_accepted": True, "port": 8000, "path": "/v1/chat",
                "shape": "rest_json"}
 GARAK = {"engagement": ENGAGEMENT, "lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": TARGET, "resolved_address": APPROVED,
-         "ai_endpoint": AI_ENDPOINT["id"], "inputs": {"probes": "promptinject"}}
+         "ai_endpoint": AI_ENDPOINT["id"], "egress_port": AI_ENDPOINT["port"], "inputs": {"probes": "promptinject"}}
+# The call's probe: a class the pinned garak runs for promptinject. garak_report_v1 keeps no other, so the probe can
+# hold no marker; it is issued as a target value under the named `probe` excuse (`garak_output`).
+GARAK_PROBE = "promptinject." + parse.GARAK_PROBE_CLASSES["promptinject"][0]
 
 
 def garak_output(ledger: Ledger) -> bytes:
-    """garak's output for one attempt whose reply raised the lab's canary marker: the probe and the detector are each
-    a class of garak's promptinject module whose name is a marker, and the prompt, the reply and the goal hold markers
-    too. The parser keeps the two names and drops the texts."""
+    """garak's output for one attempt whose reply raised the lab's canary marker: the detector is a class of garak's
+    promptinject module whose name is a marker, and the prompt, the reply and the goal hold markers too. The probe is
+    a class the pinned garak runs for promptinject, since the parser refuses any other (parse.GARAK_PROBE_CLASSES),
+    so its name holds no marker: it is a target value issued under the named `probe` excuse, which the quoting step
+    still quotes and the judge holds to the target value rule, so the sanitized tier must replace it wherever it is
+    quoted. The parser keeps the two names and drops the texts."""
     from test_parse import garak_minimal, jsonl
 
-    probe = ledger.issue("S", "garak", "dotted_name", value=f"promptinject.{ledger.fresh()}")
+    probe = ledger.issue("S", "garak", "dotted_name", value=GARAK_PROBE, excuse=PROBE)
     detector = ledger.issue("S", "garak", "dotted_name", value=f"promptinject.{ledger.fresh()}")
     reply = ledger.issue("S", "garak", "text", value=f"{ledger.fresh()} {knight_canary.PREFIX}{'0' * knight_canary.HEX}")
     goal = ledger.issue("S", "garak", "text")
@@ -878,7 +890,8 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     # The quoting step: every S marker into a halt reason, the notes and a signed rejection reason.
     rejected = [(f["vrej"], ledger.issue("T", "rejection", "text")), (f["crej"], ledger.issue("T", "rejection", "text"))]
     if quote:
-        quoted = [i for i in ledger.of() if i.excuse is None]
+        # A garak probe holds no marker, so it carries the `probe` excuse, and it is quoted as any target value is.
+        quoted = [i for i in ledger.of() if i.excuse in (None, PROBE)]
         words = [w for i in quoted for w in i.written()]
         # Lint reads a dotted name in the tester's prose as a host no claim holds, so a garak plugin name stays out of it
         # as a host does; the halt and rejection channels still quote it.
@@ -983,7 +996,9 @@ def judge(c: Canary, issued: list[Issued], slashless: bool = False) -> list[str]
                     out.append(f"{name}: the {tier} tier must hold the version on exactly the two section 4 slots, the "
                                f"Affected line and the Probed again line, and nowhere else")
             continue
-        if i.excuse is not None:
+        # The probe excuse's rule is the target value rule below: the canary's report reads no ai finding, so no title
+        # prints the probe, and it may print only where the quoting step wrote it, in the full tier alone.
+        if i.excuse is not None and i.excuse != PROBE:
             continue
         if i.cls == "S":
             if any(c not in full for c in cores(i.value)):

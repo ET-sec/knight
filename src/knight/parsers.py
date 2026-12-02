@@ -123,6 +123,7 @@ from knight.parse import (
     REPLAY_HEADERS_MAX,
     ParseError,
     clean,
+    garak_probe_known,
 )
 from knight.verify.web import VALUE_MAX
 
@@ -874,7 +875,8 @@ def check_records(name: str, records: object) -> None:
     """Refuse (FieldError) records the named parser's declaration does not allow, wherever they came from.
 
     Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
-    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate.
+    with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. A
+    garak_report_v1 record's probe is one parse.garak_probe_known takes.
     """
     entry = get(name)
     if type(records) is not list:
@@ -888,6 +890,10 @@ def check_records(name: str, records: object) -> None:
             raise FieldError(f"{where} is not a plain mapping")
         for key, value in record.items():
             _plain(value, f"{where} field {key!r}")
+        # garak_report_v1 keeps a probe only of a class the pinned garak runs for its module, so a record written past
+        # the parser is held to the same table (parse.garak_probe_known), in fixed words that quote none of the name.
+        if name == "garak_report_v1" and not garak_probe_known(record["probe"]):
+            raise FieldError(f"{where} field 'probe' names no probe class the pinned garak runs for its module")
 
 
 def check_facts(name: str, parsed: object) -> None:

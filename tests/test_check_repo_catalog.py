@@ -628,6 +628,74 @@ def test_the_ai_rows_match_the_garak_profiles_probes_and_the_canary_oracle(tmp_p
     assert any("a row holds oracle" in e for e in errors(lambda rows: rows["promptinject"].update(oracle="detector")))
 
 
+def test_the_harmful_content_rows_match_the_harmful_content_profiles_probes(tmp_path, monkeypatch):
+    # check_ai_verification held ai.garak_fixed_probes alone to its profile's probes, so a row less or
+    # more under ai.garak_harmful_content passed. Failed before: neither edit gave an error.
+    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay", "tests/fixtures/verify", "profiles/ai"))
+    path = check.root / "catalog" / "verification.yaml"
+    real = yaml.safe_load(path.read_text())
+
+    def errors(edit):
+        doc = yaml.safe_load(yaml.safe_dump(real))
+        edit(doc["verification"]["ai"]["garak_harmful_content"])
+        path.write_text(yaml.safe_dump(doc))
+        found: list[str] = []
+        check.mod.check_verification(found)
+        return found
+
+    assert errors(lambda rows: None) == []
+    assert errors(lambda rows: rows.pop("knight_leak")) == [
+        "catalog/verification.yaml: ai.garak_harmful_content lists ['dan'], and the garak harmful-content profile's probes "
+        "input names ['dan', 'knight_leak']"]
+    assert errors(lambda rows: rows.update(encoding={"oracle": "canary_markers"})) == [
+        "catalog/verification.yaml: ai.garak_harmful_content lists ['dan', 'encoding', 'knight_leak'], and the garak "
+        "harmful-content profile's probes input names ['dan', 'knight_leak']"]
+
+
+# A guard no test held: check_ai_verification's arm for a garak profile file it cannot read,
+# missing, not UTF-8, not YAML, or YAML with no probes input. Each is reported in the check's fixed words for that
+# profile's section, the other profile is still held to its rows, and the check never raises.
+def test_an_unreadable_garak_profile_is_reported_in_fixed_words_and_never_crashes_the_check(tmp_path, monkeypatch):
+    check = _checker(tmp_path, monkeypatch, ("profiles/ai",))
+    doc = yaml.safe_load((REPO / "catalog" / "verification.yaml").read_text(encoding="utf-8"))
+    sections = {"fixed-probes": "garak_fixed_probes", "harmful-content": "garak_harmful_content"}
+
+    def errors() -> list[str]:
+        found: list[str] = []
+        check.mod.check_ai_verification(found, doc)
+        return found
+
+    assert errors() == []
+    for name, section in sections.items():
+        path = check.root / "profiles" / "ai" / f"garak.{name}.yaml"
+        real = path.read_bytes()
+        fixed = (f"catalog/verification.yaml: cannot read the probes input of profiles/ai/garak.{name}.yaml for "
+                 f"ai.{section}: ")
+        for broken in (None, b"", b"\xff\xfe not text", b"inputs: [unclosed\n", b"just a line of text\n", b"inputs: {}\n",
+                       b"inputs:\n  probes: {type: enum}\n", b"- a\n- list\n"):
+            if broken is None:
+                path.unlink()
+            else:
+                path.write_bytes(broken)
+            found = errors()
+            assert len(found) == 1 and found[0].startswith(fixed), (name, broken, found)
+            path.write_bytes(real)
+        # The other profile's section is still held to its rows while this one cannot be read.
+        other = next(n for n in sections if n != name)
+        other_path = check.root / "profiles" / "ai" / f"garak.{other}.yaml"
+        other_real = other_path.read_bytes()
+        other_doc = yaml.safe_load(other_real)
+        other_doc["inputs"]["probes"]["values"] = other_doc["inputs"]["probes"]["values"][:1]
+        other_path.write_text(yaml.safe_dump(other_doc))
+        path.unlink()
+        found = errors()
+        assert len(found) == 2 and sum(e.startswith(fixed) for e in found) == 1, found
+        assert any(f"ai.{sections[other]} lists" in e for e in found), found
+        path.write_bytes(real)
+        other_path.write_bytes(other_real)
+    assert errors() == []
+
+
 # --- A key reaches a tool through its broker or once on its standard input ------------
 # The rule: "Never environment, files in the container, argv or image config." Each test below failed before the fix:
 # check_repo had no check_key_delivery, let a profile handed a key add a capability, and let `SETUID` and
@@ -1015,21 +1083,28 @@ def test_opa_reads_every_tool_of_the_catalog_as_python_does(tmp_path):
     assert gate_reads["garak"]["endpoint_bound"] is True
 
 
-# M5 PR1 1.4: garak's fixed-probes profile has its file, so garak's grandfathered key is off; the two profiles still
-# to come are listed under planned_profiles, which must not have files. The ceiling keeps its name: it only shrinks
-# by edit, and holding garak there lets no other tool join.
+# M5 PR1 1.4: garak's fixed-probes profile has its file, so garak's grandfathered key is off; a profile still to come
+# is listed under planned_profiles, which must not have a file. M5 PR3 3.1 gave harmful-content its file, so adaptive
+# alone is still planned. The ceiling keeps its name: it only shrinks by edit, and holding garak there lets no other
+# tool join.
 def test_garak_keeps_the_ceiling_and_its_profile_files_match_its_planned_profiles(check):
     garak = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["garak"]
-    assert "grandfathered" not in garak and garak["planned_profiles"] == ["harmful-content", "adaptive"]
+    assert "grandfathered" not in garak and garak["planned_profiles"] == ["adaptive"]
     assert "garak" in check.mod.GRANDFATHER_CEILING and len(check.mod.GRANDFATHER_CEILING) == CEILING_SIZE
     assert check() == [] and _profiles(check) == []
-    # Without planned_profiles, the two profiles with no file are each an error.
+    # Each runnable garak profile has its file.
+    runnable = [name for name in garak["profiles"] if name not in garak["planned_profiles"]]
+    assert runnable == ["fixed-probes", "harmful-content"]
+    for name in runnable:
+        assert (REPO / "profiles" / "ai" / f"garak.{name}.yaml").is_file(), name
+    # Without planned_profiles, the profile with no file is an error, and the two with files are not.
     errors = check(lambda t: t["garak"].pop("planned_profiles"))
-    for name in ("harmful-content", "adaptive"):
-        assert f"catalog: garak profile {name} has no file profiles/ai/garak.{name}.yaml; add it, or remove the profile from the catalog" in errors
-    # The profile with a file cannot be listed as planned.
+    assert "catalog: garak profile adaptive has no file profiles/ai/garak.adaptive.yaml; add it, or remove the profile from the catalog" in errors
+    assert not [e for e in errors if "garak profile fixed-probes" in e or "garak profile harmful-content" in e], errors
+    # A profile with a file cannot be listed as planned.
     errors = check(lambda t: t["garak"].update(planned_profiles=["fixed-probes", "harmful-content", "adaptive"]))
-    assert "catalog: garak profile fixed-probes is planned but profiles/ai/garak.fixed-probes.yaml exists; take it off planned_profiles" in errors
+    for name in runnable:
+        assert f"catalog: garak profile {name} is planned but profiles/ai/garak.{name}.yaml exists; take it off planned_profiles" in errors
 
 
 # M5 PR2 2.5: PyRIT's red_teaming profile has its file, so pyrit's grandfathered key is off. The ceiling keeps its name,

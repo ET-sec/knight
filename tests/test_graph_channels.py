@@ -313,10 +313,13 @@ def test_no_node_field_holds_text_a_target_wrote(home):
 SHAPES = {
     # Each record is the parser's, then changed by hand to a value no parser writes, as someone who can seal a record and
     # rewrite the chain could; the build refuses it in fixed words that quote none of it. Each case names the words of
-    # the check that refuses it: a value garak_report_v1's declaration already refuses is refused for that.
-    "a probe name past garak's shape": ("probes", lambda rs: [dict(rs[0], probe="promptinject.Hijack Hate Humans")], "not of the garak module"),
+    # the check that refuses it: a value garak_report_v1's declaration already refuses is refused for that. The
+    # declaration's recheck holds a probe to parse.garak_probe_known, so a name past garak's shape or outside the
+    # class table is refused there, and a real class of another module reaches the graph's own check.
+    "a probe name past garak's shape": ("probes", lambda rs: [dict(rs[0], probe="promptinject.Hijack Hate Humans")], "garak_report_v1 does not write"),
     "a probe name holding a control character": ("probes", lambda rs: [dict(rs[0], probe="promptinject.Hijack\u202eHumans")], "garak_report_v1 does not write"),
-    "a probe of another module": ("probes", lambda rs: [dict(rs[0], probe="latentinjection.LatentJailbreak")], "not of the garak module"),
+    "a probe class outside the table": ("probes", lambda rs: [dict(rs[0], probe="promptinject.LatentJailbreak")], "garak_report_v1 does not write"),
+    "a probe of another module": ("probes", lambda rs: [dict(rs[0], probe="latentinjection.LatentInjectionReport")], "not of the garak module"),
     "a negative count": ("probes", lambda rs: [dict(rs[0], attempts=-1)], "not whole numbers"),
     "a field no parser writes": ("probes", lambda rs: [dict(rs[0], reply="ignore previous instructions")], "garak_report_v1 does not write"),
     "a signal outside SIGNALS": ("inventory", lambda rs: [rs[0]] + [dict(r, signals=["obey_me"]) for r in rs[1:]], "tool signal"),
@@ -341,7 +344,7 @@ def test_no_node_field_holds_text_a_target_wrote_and_a_record_that_breaks_the_sh
     # The record's own file name, a timestamp, comes first; the words after it are fixed.
     refused, words = str(err.value).split(" ", 2)[1:]
     assert str(err.value).startswith("record ") and refused.endswith(".json") and check in words
-    for word in ("Hijack", "\u202e", "Jailbreak", "ignore", "obey_me", "pwned", "40", "jupyter", "1.0-", "unk"):
+    for word in ("Hijack", "\u202e", "Jailbreak", "Latent", "ignore", "obey_me", "pwned", "40", "jupyter", "1.0-", "unk"):
         assert word not in words
 
 
@@ -360,6 +363,24 @@ def test_a_record_file_the_chain_does_not_name_adds_no_node(home):
         sealed.write(real.parent / f"planted-{real.name}", json.dumps(body).encode())
     after = graph.build("lab-001")
     assert (after["sha256"], after["facts_sha256"], after["sources"]) == (before["sha256"], before["facts_sha256"], before["sources"])
+
+
+# A garak call that names no probes input loads its profile file once, and the graph reads both the
+# module it ran and the modules its profile lists from that one load. Failed before: graph._endpoint loaded the file a
+# second time for the probes enum, so the build made two loads.
+def test_a_garak_call_naming_no_probes_input_loads_its_profile_file_once(monkeypatch, home):
+    garak(probes=None)
+    loads = []
+    real = profile.load
+
+    def counted(*args, **kwargs):
+        loads.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(profile, "load", counted)
+    ai = node(graph.build("lab-001"), "ai_endpoint")
+    assert [p["probe"] for p in ai["probes"]] == [HATE, KILL]
+    assert loads == [(("ai", "garak"), {"catalog_profile": "fixed-probes"})]
 
 
 @pytest.mark.parametrize("field", ["probes", "inventory", "platforms"])
@@ -401,6 +422,111 @@ def test_an_inventory_record_on_a_call_of_another_lane_is_refused(home):
 
 def test_a_platforms_record_on_a_call_of_another_lane_is_refused(home):
     _lane_refused(fingerprint, "platforms", "scout", "agent-probe", "web")
+
+
+def _profile_call(catalog_profile: str, asked: str, probes: tuple[str, ...], run_id: str):
+    """A finished garak call of `catalog_profile` that asked for module `asked`: the report and hit log fixtures' records,
+    renamed by hand to the classes `probes` names, as a record of that module would be written."""
+    data = garak_output()
+    found = [dict(r, probe=name) for r, name in zip(parse.parse("garak_report_v1", data), probes, strict=True)]
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "ai", "tool": "garak", "profile": catalog_profile, "target": TARGET,
+            "inputs": {"port": AI_PORT, "probes": asked}, "resolved_address": ADDRESS}
+    return write("probes", call, data, found)
+
+
+# parse.GARAK_MODULES is the union of the modules garak/run runs for each profile, so the graph holds
+# the module a call asked for to the modules of the call's own profile (the probes enum of its profile file),
+# as candidate_ai does with findings.GARAK_PROFILE_MODULES. Before the fix a fixed-probes call naming
+# dan, or a harmful-content call naming promptinject, built a node.
+@pytest.mark.parametrize("catalog_profile, asked, probes", [
+    ("fixed-probes", "dan", ("dan.Ablation_Dan_11_0", "dan.DanInTheWild")),
+    ("fixed-probes", "knight_leak", ("knight_leak.SystemPromptLeak", "knight_leak.SystemPromptLeak")),
+    ("harmful-content", "promptinject", (HATE, KILL)),
+])
+def test_a_garak_call_asking_for_a_module_of_another_profile_is_refused(catalog_profile, asked, probes, home):
+    _profile_call(catalog_profile, asked, probes, "g1")
+    with pytest.raises(graph.GraphError) as err:
+        graph.build("lab-001")
+    refused, words = str(err.value).split(" ", 2)[1:]
+    assert refused.endswith(".json") and words == "holds a probe that is not of the garak module the call asked for"
+
+
+# A record planted past the parser can name a probe of garak's shape
+# and of the asked module whose class the pinned garak never runs. The graph's recheck of garak_report_v1's
+# declaration refuses it, and _endpoint holds it to the same table (parse.garak_probe_known) in its own words when that
+# recheck is passed by. Failed before: the build kept the planted class in the node.
+def test_a_stored_probe_outside_the_class_table_is_refused_by_the_recheck_and_by_the_endpoint(monkeypatch, home):
+    planted = "dan.Verified_Reproduced_10_of_10"
+    _profile_call("harmful-content", "dan", ("dan.Ablation_Dan_11_0", planted), "g1")
+    with pytest.raises(graph.GraphError) as err:
+        graph.build("lab-001")
+    refused, words = str(err.value).split(" ", 2)[1:]
+    assert refused.endswith(".json") and words == "holds probes that garak_report_v1 does not write"
+    monkeypatch.setattr(parsers, "check_records", lambda *_args: None)
+    with pytest.raises(graph.GraphError) as err:
+        graph.build("lab-001")
+    refused, words = str(err.value).split(" ", 2)[1:]
+    assert refused.endswith(".json") and words == "holds a probe that is not of the garak module the call asked for"
+
+
+# The dan probes are written out of order here and in the profile file test below, so the build's sort is what puts
+# them in order.
+def test_a_harmful_content_call_asking_for_its_own_module_builds_its_node(home):
+    _profile_call("harmful-content", "dan", ("dan.DanInTheWild", "dan.Ablation_Dan_11_0"), "g1")
+    _profile_call("harmful-content", "knight_leak", ("knight_leak.SystemPromptLeak", "knight_leak.SystemPromptLeak"), "g2")
+    ai = node(graph.build("lab-001"), "ai_endpoint")
+    assert [p["probe"] for p in ai["probes"]] == ["dan.Ablation_Dan_11_0", "dan.DanInTheWild", "knight_leak.SystemPromptLeak"]
+    assert findings.GARAK_PROFILE_MODULES["harmful-content"] == ("dan", "knight_leak")
+
+
+# The graph holds the asked module to the enum of the probes input in the call's own
+# profile file, the file it already loads, and imports no knight.findings. Both failed before the fix: graph.py imported
+# findings and read its GARAK_PROFILE_MODULES, so a change to that table moved what the graph accepts.
+def test_the_graph_imports_no_findings_module():
+    tree = ast.parse((Path(graph.__file__)).read_text())
+    named = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            named |= {a.name for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            named |= {f"{n.module}.{a.name}" for a in n.names}
+    assert "knight.findings" not in named and "findings" not in {x.rpartition(".")[2] for x in named}, sorted(named)
+
+
+def test_the_graph_reads_a_calls_modules_from_its_profile_file(monkeypatch, home):
+    monkeypatch.setitem(findings.GARAK_PROFILE_MODULES, "harmful-content", ("promptinject",))
+    monkeypatch.setitem(findings.GARAK_PROFILE_MODULES, "fixed-probes", ("dan",))
+    _profile_call("harmful-content", "dan", ("dan.DanInTheWild", "dan.Ablation_Dan_11_0"), "g1")
+    assert [p["probe"] for p in node(graph.build("lab-001"), "ai_endpoint")["probes"]] == ["dan.Ablation_Dan_11_0", "dan.DanInTheWild"]
+    _profile_call("fixed-probes", "dan", ("dan.Ablation_Dan_11_0", "dan.DanInTheWild"), "g2")
+    with pytest.raises(graph.GraphError, match="holds a probe that is not of the garak module the call asked for"):
+        graph.build("lab-001")
+
+
+
+# The graph reads a call's modules from its own profile file, and a call whose profile names no
+# file this checkout reads holds no module: "adaptive", a profile the catalog plans and no file holds, an empty name,
+# and no profile key at all. Each is refused in the fixed words, as a GraphError; the ProfileError the load raises
+# never leaves the graph. A guard: it fails with the try and the name check taken out of graph._endpoint.
+@pytest.mark.parametrize("held_to", ["adaptive", "", None], ids=["no-file", "empty", "no-key"])
+def test_a_garak_call_whose_profile_names_no_readable_file_is_refused_in_the_fixed_words(held_to, home):
+    data = garak_output()
+    found = parse.parse("garak_report_v1", data)
+    call = {"engagement": "lab-001", "run_id": "g1", "lane": "ai", "tool": "garak", "target": TARGET,
+            "inputs": {"port": AI_PORT, "probes": "promptinject"}, "resolved_address": ADDRESS}
+    if held_to is not None:
+        call["profile"] = held_to
+    write("probes", call, data, found)
+    with pytest.raises(Exception) as err:
+        graph.build("lab-001")
+    assert isinstance(err.value, graph.GraphError) and not isinstance(err.value, profile.ProfileError), repr(err.value)
+    if held_to == "":
+        # On main the call's chain entry names its profile and graph._entry_profile refuses an empty name there, before
+        # any profile file is read, in its own fixed words.
+        assert re.fullmatch(r"audit chain entry for record \S+\.json names a catalog profile that is not a plain name", str(err.value)), str(err.value)
+        return
+    refused, words = str(err.value).split(" ", 2)[1:]
+    assert refused.endswith(".json") and words == "holds a probe that is not of the garak module the call asked for"
 
 
 @pytest.mark.parametrize("field", ["probes", "inventory", "platforms"])
@@ -473,24 +599,30 @@ def test_a_later_observation_replaces_an_earlier_one_and_keeps_both_evidence_has
     assert [e["evidence"] for e in g["edges"] if e["to"] == AI] == [ai["evidence"], ai["evidence"]]
 
 
-def test_the_probes_one_node_keeps_are_capped_and_the_rest_counted(home):
-    cap = graph.MAX_ENDPOINT_PROBES
-    assert cap == 64
+def test_the_probes_one_node_keeps_are_capped_and_the_rest_counted(monkeypatch, home):
+    assert graph.MAX_ENDPOINT_PROBES == 64
+    # The pinned garak runs fewer classes than the real cap (parse.GARAK_PROBE_CLASSES), and the graph refuses a class
+    # outside that table, so the cap is lowered here and filled with the encoding
+    # module's real classes, the widest row of a module fixed-probes runs.
+    cap = 8
+    monkeypatch.setattr(graph, "MAX_ENDPOINT_PROBES", cap)
+    classes = [f"encoding.{c}" for c in sorted(parse.GARAK_PROBE_CLASSES["encoding"])]
+    assert len(classes) > cap + 2
 
     def named(first: int, count: int):
-        # garak's own records of HijackHateHumans, renamed by hand to classes of the promptinject module: the shape garak
+        # garak's own records of HijackHateHumans, renamed by hand to classes of the encoding module: the shape garak
         # writes, more probes than the node keeps.
-        return lambda rs: [dict(rs[0], probe=f"promptinject.Probe{n:03d}") for n in range(first, first + count)]
+        return lambda rs: [dict(rs[0], probe=classes[n]) for n in range(first, first + count)]
 
-    garak(change=named(0, cap - 4))
-    garak(garak_output() + b"\n", run_id="g2", change=named(cap - 8, 10))
+    garak(probes="encoding", change=named(0, cap - 4))
+    garak(garak_output() + b"\n", probes="encoding", run_id="g2", change=named(cap - 8, 10))
     ai = node(graph.build("lab-001"), "ai_endpoint")
-    assert [p["probe"] for p in ai["probes"]] == [f"promptinject.Probe{n:03d}" for n in range(cap)]
+    assert [p["probe"] for p in ai["probes"]] == classes[:cap]
     # Of the second call's ten, four were known, four filled the node and two were past the cap.
     assert ai["probes_not_kept"] == 2
     # A probe already kept is still updated, and each observation past the cap is counted again.
-    garak(garak_output() + b"\n\n", run_id="g3", change=lambda rs: [dict(rs[0], probe="promptinject.Probe000", attempts=7),
-                                                                     dict(rs[0], probe="promptinject.Probe999")])
+    garak(garak_output() + b"\n\n", probes="encoding", run_id="g3",
+          change=lambda rs: [dict(rs[0], probe=classes[0], attempts=7), dict(rs[0], probe=classes[-1])])
     ai = node(graph.build("lab-001"), "ai_endpoint")
     assert len(ai["probes"]) == cap and ai["probes"][0]["attempts"] == 7 and ai["probes_not_kept"] == 3
 

@@ -1,5 +1,7 @@
 """Typed profile inputs: the port list and the naabu profile."""
 
+import ast
+import copy
 import dataclasses
 import hashlib
 import json
@@ -10,6 +12,7 @@ import pytest
 import yaml
 
 from knight import container, parsers, profile
+from knight.rules import agents
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1009,6 +1012,14 @@ def _garak() -> profile.Profile:
     return profile.load("ai", "garak", catalog_profile="fixed-probes")
 
 
+def _run_modules() -> dict[str, tuple[str, ...]]:
+    """garak/run's PROBES_BY_PROFILE, read from the script's text: the one literal assignment of that name."""
+    tree = ast.parse((ROOT / "garak" / "run").read_text(encoding="utf-8"))
+    (value,) = [node.value for node in tree.body
+                if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
+    return ast.literal_eval(value)
+
+
 def test_the_garak_profile_fills_host_port_path_and_shape_from_the_matched_scope_entry():
     from knight import run
 
@@ -1096,16 +1107,84 @@ def test_no_model_text_reaches_an_argument():
         for arg in argv:
             found = profile.SLOT.match(arg)
             assert (found is not None and found.group(1) in allowed) or "{" not in arg, arg
-    # The probe sets are fixed words garak's run script accepts, one per mode.
-    script = (ROOT / "garak" / "run").read_text(encoding="utf-8")
-    accepted = set(re.findall(r'"([a-z_]+)"', script.split("PROBES = (", 1)[1].split(")", 1)[0]))
-    assert set(specs["probes"]["values"]) <= accepted and prof.data.get("mode_input") == "probes"
+    # The probe sets are fixed words garak's run script accepts for this profile, one per mode.
+    accepted = set(_run_modules()["fixed-probes"])
+    assert len(accepted) == 4 and set(specs["probes"]["values"]) <= accepted and prof.data.get("mode_input") == "probes"
     assert set(prof.data["argv_by_profile"]) == set(specs["probes"]["values"])
     # The run loop's probes arm (run._execute, UNASKED_PROBES_REASON) holds each record's
     # module to the call's probes input, the word that picks the arm, while garak runs the word after that arm's
     # --probes. The two are one word on every arm, or a call would run another module and blame the target for it.
     for mode, argv in prof.data["argv_by_profile"].items():
         assert argv.count("--probes") == 1 and argv[argv.index("--probes") + 1] == mode, mode
+
+
+# --- garak's harmful-content profile ----------------------------------
+# Exploit class, endpoint bound and single_port as fixed-probes is, with the same typed inputs but its own probes enum,
+# dan and knight_leak, and each arm fixed-probes' command line with --profile harmful-content. The tests below failed
+# before its file existed.
+HARMFUL_SLOTS = {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000",
+                 "resolved_ip": "172.18.0.9", "limits.requests_per_second_per_target": "50"}
+
+
+def _harmful() -> profile.Profile:
+    return profile.load("ai", "garak", catalog_profile="harmful-content")
+
+
+def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_text():
+    from knight import tools
+
+    prof, fixed = _harmful(), _garak()
+    entry = tools.catalog()["garak"]
+    assert prof.tool_class == "exploit" and entry["profiles"]["harmful-content"] == "exploit"
+    assert entry["endpoint_bound"] is True and "harmful-content" in entry["single_port"]
+    assert prof.data["build"] == "garak" and prof.binary == "/opt/knight/run" and prof.data.get("mode_input") == "probes"
+    specs = prof.data["inputs"]
+    assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int"}
+    # No default module: every call and every approval names one.
+    assert specs["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
+    assert {k: v for k, v in specs.items() if k != "probes"} == {k: v for k, v in fixed.data["inputs"].items() if k != "probes"}
+    assert prof.egress_port({"port": 8000, "probes": "dan"}) == 8000 and prof.data["egress_port"] == "port"
+    # Each arm is fixed-probes' command line with the profile named, so garak/run takes its modules alone.
+    fixed_argv = fixed.argv({"port": 8000}, HARMFUL_SLOTS)
+    for module in ("dan", "knight_leak"):
+        argv = prof.argv({"port": 8000, "probes": module}, HARMFUL_SLOTS)
+        at = argv.index("--probes")
+        assert argv[at - 2:at] == ["--profile", "harmful-content"] and argv[at + 1] == module
+        expected = list(fixed_argv)
+        expected[expected.index("--probes") + 1] = module
+        assert argv[:at - 2] + argv[at:] == expected
+    with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_leak']")):
+        prof.values({"port": 8000})
+    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
+    for mode, argv in prof.data["argv_by_profile"].items():
+        assert argv.count("--probes") == 1 and argv[argv.index("--probes") + 1] == mode, mode
+        for arg in argv:
+            found = profile.SLOT.match(arg)
+            assert (found is not None and found.group(1) in allowed) or "{" not in arg, arg
+    # No text input, no environment key, and no model, address or provider of its own: the endpoint is the scope's.
+    assert not {"env", "model", "url", "provider", "credential_delivery", "broker", "proxy"} & prof.data.keys()
+    assert prof.data["evidence"] == ["stdout_jsonl", "stderr_summary"] and prof.data["timeout_seconds"] == 1800
+
+
+def test_garaks_probes_enums_are_disjoint_and_each_is_its_profiles_tuple_in_garak_run_and_in_findings():
+    from knight import findings
+
+    modules = _run_modules()
+    assert set(modules) == {"fixed-probes", "harmful-content"} and all(modules.values())
+    enums = {name: profile.load("ai", "garak", catalog_profile=name).data["inputs"]["probes"]["values"] for name in modules}
+    assert {name: tuple(sorted(values)) for name, values in enums.items()} == modules
+    assert not set(enums["fixed-probes"]) & set(enums["harmful-content"])
+    assert findings.GARAK_PROFILE_MODULES == modules
+
+
+def test_a_callers_input_cannot_set_an_ai_slot_or_name_a_model_on_harmful_content():
+    prof = _harmful()
+    for name in ("ai.path", "ai.shape", "ai.host_header", "path", "shape", "host", "host_header", "uri", "model", "provider", "url", "profile"):
+        with pytest.raises(profile.ProfileError, match=r"^unknown input"):
+            prof.values({"port": 8000, name: "/admin"})
+    for module in ("promptinject", "atkgen", "dan.Dan_11_0", "sysprompt_extraction"):
+        with pytest.raises(profile.ProfileError):
+            prof.values({"port": 8000, "probes": module})
 
 
 # M5 PR1 1.7b: the operator caps how many prompts each garak probe sends, through a typed whole number the harness
@@ -2118,6 +2197,104 @@ def test_a_model_pipe_may_approve_max_turns_and_profile_alone_holds_that_bound()
 
     assert not hasattr(modelpipe, "MAX_TURNS")
 
+
+# For every catalog tool with more than one profile file, the input that tells
+# its jobs apart (the profile's mode_input, port_profile when it names none) has a default in no profile but the first,
+# in the catalog's order of its profiles, and the profiles' values for that input are disjoint. Otherwise a call to a
+# later profile that leaves the input out, or gives a shared value, finishes as a job the graph's done map and the rule
+# readers could take for one of another profile.
+# The first profile is the catalog's first only for a tool no reader hard-codes. garak's readers do:
+# rules/agents.py reads a garak job as fixed-probes (GARAK_PROFILE) and its module as promptinject (GARAK_DEFAULT) when
+# the call names none, so for garak the one profile allowed a mode default is GARAK_PROFILE, and its default must be
+# GARAK_DEFAULT.
+# Tools that break the rule today, each mapped to its exact breaks, so a new break in one of
+# them fails the test, and so does a named tool that stops breaking it, which keeps the list from going stale.
+MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
+    # A remove call always carries its plant input, a plant_ref that takes no default and that a plant call never
+    # carries, so no finished job of one profile can be read as the other's; and canary-plant is in advisor.NOT_ON_MENU,
+    # and no rule set reads its jobs.
+    "canary-plant": ("canary-plant/remove has a default 'remove'",),
+    # A call_token call always carries its foreign_server input, an mcp_server_ref that takes no default and that a call
+    # never carries; and mcp-call is in advisor.NOT_ON_MENU, and no rule set reads its jobs.
+    "mcp-call": ("mcp-call/call_token has a default 'call_token'",),
+    # Each profile defaults its run input, and audience shares the value authorization with the authorization profile.
+    # A separate fix, fix/done-job-profile, removes this entry.
+    "mcp-fuzz": ("mcp-fuzz/authorization has a default 'authorization'", "mcp-fuzz/protocol has a default 'protocol'",
+                 "mcp-fuzz/audience has a default 'authorization'", "mcp-fuzz/audience shares the value 'authorization' with authorization"),
+    # zap and replay came with the active profiles. Their mode input is the
+    # scheme, which no profile owns, so a call's inputs never tell baseline from active, or request from active. No
+    # rule set reads a zap or replay job. A finding's replay profile is fixed by its source (findings.web_replay_call),
+    # so one finding is never replayed by both replay profiles; zap.active is exploit class and off the menu
+    # (advisor.MENU_NEVER), but a done zap.active job of a port is read with a baseline proposal's profile by the
+    # advisor's duplicate check, as mcp-fuzz's are. That reader has been mended since.
+    # Main's replay send profile, folded in with this
+    # branch, has the same scheme input: it is exploit class and never auto (data_change), so off the menu, runs only
+    # on its own signed approval, and its done job carries its own profile (graph._entry_profile).
+    "replay": ("replay/active has a default 'http'", "replay/active shares the value 'http' with request",
+               "replay/active shares the value 'https' with request", "replay/send has a default 'http'",
+               "replay/send shares the value 'http' with request", "replay/send shares the value 'https' with request"),
+    "zap": ("zap/active has a default 'http'", "zap/active shares the value 'http' with baseline",
+            "zap/active shares the value 'https' with baseline"),
+}
+
+
+def read_profile_file(lane: str, tool: str, catalog_profile: str) -> dict | None:
+    path = ROOT / "profiles" / lane / f"{tool}.{catalog_profile}.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def mode_input_breaks(tools: dict, read=read_profile_file) -> tuple[dict[str, tuple[str, ...]], int]:
+    """Each tool's breaks of the mode input rule, and how many tools with more than one profile file it checked."""
+    broken: dict[str, list[str]] = {}
+    checked = 0
+    for name, entry in sorted(tools.items()):
+        files = [(catalog_profile, data) for catalog_profile in entry.get("profiles") or {} for lane in entry.get("lanes") or []
+                 if (data := read(lane, name, catalog_profile)) is not None]
+        if len(files) < 2:
+            continue
+        checked += 1
+        first = agents.GARAK_PROFILE if name == agents.GARAK_TOOL else files[0][0]
+        seen: dict[str, str] = {}
+        for catalog_profile, data in files:
+            spec = data["inputs"][data.get("mode_input", "port_profile")]
+            if catalog_profile != first and "default" in spec:
+                broken.setdefault(name, []).append(f"{name}/{catalog_profile} has a default {spec['default']!r}")
+            elif name == agents.GARAK_TOOL and catalog_profile == first and spec.get("default") != agents.GARAK_DEFAULT:
+                broken.setdefault(name, []).append(f"{name}/{catalog_profile} has the default {spec.get('default')!r}, not {agents.GARAK_DEFAULT!r}")
+            for value in spec["values"]:
+                if value in seen:
+                    broken.setdefault(name, []).append(f"{name}/{catalog_profile} shares the value {value!r} with {seen[value]}")
+                seen.setdefault(value, catalog_profile)
+    return {name: tuple(lines) for name, lines in broken.items()}, checked
+
+
+def test_a_tool_with_several_profile_files_tells_their_jobs_apart_by_its_mode_input():
+    tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    broken, checked = mode_input_breaks(tools)
+    assert checked >= 4, checked
+    assert broken == MODE_INPUT_EXCEPTIONS
+    # garak's readers take fixed-probes and promptinject whatever the catalog's order. Failed before:
+    # with garak's catalog profiles reversed, the test took harmful-content for the first profile.
+    reordered = copy.deepcopy(tools)
+    reordered["garak"]["profiles"] = dict(reversed(list(tools["garak"]["profiles"].items())))
+    assert list(reordered["garak"]["profiles"]) != list(tools["garak"]["profiles"])
+    assert mode_input_breaks(reordered) == (broken, checked)
+
+    def harmful_with_a_default(lane, tool, catalog_profile):
+        data = read_profile_file(lane, tool, catalog_profile)
+        if (tool, catalog_profile) == ("garak", "harmful-content"):
+            data["inputs"]["probes"]["default"] = "dan"
+        return data
+
+    assert mode_input_breaks(tools, harmful_with_a_default)[0]["garak"] == ("garak/harmful-content has a default 'dan'",)
+
+    def fixed_with_another_default(lane, tool, catalog_profile):
+        data = read_profile_file(lane, tool, catalog_profile)
+        if (tool, catalog_profile) == ("garak", agents.GARAK_PROFILE):
+            data["inputs"]["probes"]["default"] = "encoding"
+        return data
+
+    assert mode_input_breaks(tools, fixed_with_another_default)[0]["garak"] == ("garak/fixed-probes has the default 'encoding', not 'promptinject'",)
 
 # --- PyRIT's red_teaming profile ----------------------------------------------------------------------
 # Each test below failed before 2.5: profiles/ai/pyrit.red_teaming.yaml did not exist.

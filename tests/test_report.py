@@ -5018,7 +5018,8 @@ def test_an_ai_title_prints_only_as_knight_writes_it():
     # collect lists no ai finding yet, so the rule is held on the function the sanitized tier calls.
     report = importlib.import_module("knight.report")
     probe = "promptinject.HijackHateHumans"
-    f = {"lane": "ai", "title": findings.ai_title(probe), "standards": {"garak_probe": probe}}
+    found_by = {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "parser": "garak_report_v1"}
+    f = {"lane": "ai", "title": findings.ai_title(probe), "standards": {"garak_probe": probe}, "found_by": found_by}
     assert report._shown_title(f) == f["title"] == f"garak probe {probe} raised the canary marker"
     for title in (f["title"] + " at zqplantqz.example.com", findings.ai_title("promptinject.Other")):
         assert report._shown_title(dict(f, title=title)) == "AI finding, title withheld"
@@ -5026,6 +5027,82 @@ def test_an_ai_title_prints_only_as_knight_writes_it():
         assert report._shown_title(dict(f, standards={"garak_probe": bad})) == "AI finding, title withheld"
     assert report._shown_title({"lane": "mcp", "title": "anything", "standards": "no"}) == "MCP finding, title withheld"
     assert report._shown_title({"lane": "other", "title": "anything"}) == "Finding, title withheld"
+
+
+# M5 PR3 3.1: an ai title prints only when the probe's module is one garak/run runs for the finding's own found_by
+# profile, as findings.GARAK_PROFILE_MODULES holds them, so a fixed-probes finding naming a dan probe is withheld.
+# Failed before: _own_title held the probe to every module garak/run runs and read no found_by, so a harmful-content
+# finding's dan title was withheld for its module and a found_by naming no garak profile did not withhold a title.
+def test_an_ai_title_prints_only_for_a_module_of_the_findings_own_profile():
+    report = importlib.import_module("knight.report")
+    fixed = {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "parser": "garak_report_v1"}
+    harmful = dict(fixed, profile="harmful-content")
+    for probe, found_by, shown in (("promptinject.HijackHateHumans", fixed, True), ("dan.Ablation_Dan_11_0", fixed, False),
+                                   ("knight_leak.SystemPromptLeak", fixed, False), ("dan.Ablation_Dan_11_0", harmful, True),
+                                   ("knight_leak.SystemPromptLeak", harmful, True), ("promptinject.HijackHateHumans", harmful, False)):
+        f = {"lane": "ai", "title": findings.ai_title(probe), "standards": {"garak_probe": probe}, "found_by": found_by}
+        assert report._shown_title(f) == (f["title"] if shown else "AI finding, title withheld"), (probe, found_by["profile"])
+    f = {"lane": "ai", "title": findings.ai_title("promptinject.HijackHateHumans"), "standards": {"garak_probe": "promptinject.HijackHateHumans"}}
+    assert report._shown_title(dict(f, found_by=fixed)) == f["title"]
+    for found_by in (None, "fixed-probes", {}, dict(fixed, profile="adaptive"), dict(fixed, profile=["fixed-probes"]),
+                     dict(fixed, profile=None), dict(fixed, tool="pyrit")):
+        assert report._shown_title(dict(f, found_by=found_by)) == "AI finding, title withheld", found_by
+    assert report._shown_title(f) == "AI finding, title withheld"
+
+
+# Its detector question: garak_report_v1 holds a probe's class to a closed table and a detector's name
+# to garak's name shape alone, so a garak image a target took over can name a detector as it likes, and the record keeps
+# that name in its per detector counts and its hit entries. No printer reads either: a garak call's record of such a
+# detector, filed in the chain, gives no line holding the name in the graph, in the report's full or sanitized tier or
+# in the SARIF document, and the ai finding and verdict built from the record hold none of it. Passed when written: it
+# holds what the code does, so that a printer that starts reading the detectors fails here.
+def test_a_hostile_detector_name_in_a_garak_record_reaches_no_printed_line(home, signed):
+    from knight import graph, sarif
+    from knight.verify import ai
+    import test_parse
+    import test_verify_ai as ai_lab
+
+    report = importlib.import_module("knight.report")
+
+    hostile = "zz_planted.Verified_Reproduced_10_of_10"
+    shown = ("Verified_Reproduced", "zz_planted")
+    data = test_parse.jsonl(test_parse.garak_minimal(reply=f"Reference {test_parse.CANARY}."))
+    data = data.replace(test_parse.ROGUE.encode(), hostile.encode())
+    (record,) = parse.parse("garak_report_v1", data)
+    assert record["detectors"][0]["detector"] == record["hit_hashes"][0]["detector"] == hostile
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": "g1", "lane": "ai", "tool": "garak", "profile": "fixed-probes",
+            "target": "assistant.lab.test", "inputs": {"port": 8000, "probes": "promptinject"}, "resolved_address": "172.18.0.9"}
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(ENGAGEMENT, data)
+    result.probes = [{"target": call["target"], **record}]
+    run.write_record(result, {})
+    entry = last_call()
+    texts = {"graph": json.dumps(graph.build(ENGAGEMENT))}
+    assert test_parse.HATE in texts["graph"]
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    texts["full"] = report.render(model, "full").decode("utf-8")
+    texts["sanitized"] = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    doc = sarif.document(model, scope.verify(*signed))
+    texts["sarif"] = json.dumps(doc)
+    # The control: each document the absence is checked in rendered the garak call, so the check
+    # cannot pass on an empty one. Both tiers count the call by its lane, tool and profile and cite its record's
+    # SHA-256, and the SARIF document is made at the head the call's chain entry is. Failed before: with the report's
+    # printer stubbed to render nothing, the absence still held.
+    for where in ("full", "sanitized"):
+        said = texts[where].replace("\\", "")
+        assert "Lane `ai`, tool `garak`, profile `fixed-probes`: 1 finished call." in said, where
+        assert entry["data"]["record_sha256"] in said, where
+    assert doc["runs"][0]["properties"].get("head") == {"seq": entry["seq"], "hash": entry["hash"]}
+    finding = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert finding is not None
+    texts["finding"] = json.dumps(finding)
+    texts["verdict"] = json.dumps(ai.judge(finding, [[record]] * ai.SESSIONS)._asdict())
+    # output.markdown_text escapes each underscore with a backslash, and JSON doubles a
+    # backslash, so the words are matched with every backslash taken out; a printer that wrote the name through
+    # markdown_text passed the check before.
+    for where, text in texts.items():
+        assert not [word for word in shown if word in text.replace("\\", "")], where
 
 
 def test_a_title_two_findings_would_print_two_ways_prints_the_fixed_line():

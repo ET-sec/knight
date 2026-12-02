@@ -24,8 +24,9 @@ lifted(l, effects) := object.union(scope, {"autonomy": {"level": l, "allow_never
 
 planned_exploit := object.union(exploit, {"planned": true})
 
-# garak is endpoint_bound, so its calls carry the harness's endpoint id and its scopes list that endpoint.
-garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": "harmful-content", "planned": true, "exec_sha256": "eee", "ai_endpoint": "assistant"})
+# garak is endpoint_bound, so its calls carry the harness's endpoint id and its scopes list that endpoint; its
+# harmful-content profile is single_port, so the call carries that endpoint's port as egress_port.
+garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": "harmful-content", "planned": true, "exec_sha256": "eee", "ai_endpoint": "assistant", "egress_port": 8080})
 
 garak_standing := object.union(level("standing"), {"ai_endpoints": garak_scope.ai_endpoints, "standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}]})
 
@@ -82,6 +83,69 @@ test_autonomous_runs_planned_exploit_work if {
 test_autonomous_prefers_a_matching_standing_approval_as_basis if {
 	s := object.union(garak_standing, {"autonomy": {"level": "autonomous"}})
 	basis_with(garak_harmful, s) == "standing"
+}
+
+# garak's harmful-content profile has no never-auto effect of its own: planned, it runs unsigned only at the
+# autonomous level or with a standing approval, and unplanned it carries off_plan and needs a signature at every level.
+# A scope that names off_plan under autonomy.allow_never_auto, which garak_at does not, lets a matching standing approval
+# or level autonomous cover an unplanned call too (test_off_plan_lifted_by_name); naming it alone covers nothing
+# (test_lifting_off_plan_alone_never_approves_an_unplanned_harmful_content_call).
+garak_at(l) := object.union(level(l), {"ai_endpoints": garak_scope.ai_endpoints})
+
+harmful_exploit := "\"garak\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+
+harmful_off_plan := "\"garak\" has never-auto effects [\"off_plan\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope"
+
+effects_with(i, s) := e if e := gate.call_effects with input as i with data.scope as s with time.now_ns as noon
+
+test_a_planned_harmful_content_call_has_no_never_auto_effect if {
+	every l in ["ask", "standing", "autonomous"] {
+		count(effects_with(garak_harmful, garak_at(l))) == 0
+	}
+	effects_with(object.remove(garak_harmful, ["planned"]), garak_at("ask")) == {"off_plan"}
+}
+
+test_a_planned_harmful_content_call_runs_unsigned_only_at_autonomous_or_with_a_standing_approval if {
+	allowed_with(garak_harmful, garak_at("autonomous"))
+	basis_with(garak_harmful, garak_at("autonomous")) == "autonomous"
+	allowed_with(garak_harmful, garak_standing)
+	basis_with(garak_harmful, garak_standing) == "standing"
+	not allowed_with(garak_harmful, garak_at("ask"))
+	reasons_with(garak_harmful, garak_at("ask")) == {harmful_exploit}
+	not allowed_with(garak_harmful, garak_at("standing"))
+	reasons_with(garak_harmful, garak_at("standing")) == {harmful_exploit}
+}
+
+# Lifting off_plan only takes it out of the call's uncovered effects. The call still needs a signature,
+# a matching standing approval or level autonomous, so at level ask, and at standing with no matching entry, it is
+# refused for being exploit class.
+test_lifting_off_plan_alone_never_approves_an_unplanned_harmful_content_call if {
+	call := object.remove(garak_harmful, ["planned"])
+	ask := object.union(garak_at("ask"), {"autonomy": {"allow_never_auto": ["off_plan"]}})
+	not allowed_with(call, ask)
+	reasons_with(call, ask) == {harmful_exploit}
+	standing := object.union(garak_at("standing"), {"autonomy": {"allow_never_auto": ["off_plan"]}})
+	count(object.get(standing, "standing_approvals", [])) == 0
+	not allowed_with(call, standing)
+	reasons_with(call, standing) == {harmful_exploit}
+}
+
+test_an_unplanned_harmful_content_call_needs_a_signature_at_every_level_when_off_plan_is_not_lifted if {
+	allowed_with(garak_harmful, garak_at("autonomous"))
+	call := object.remove(garak_harmful, ["planned"])
+	every l in ["ask", "standing", "autonomous"] {
+		not allowed_with(call, garak_at(l))
+	}
+	not allowed_with(call, garak_standing)
+	reasons_with(call, garak_at("ask")) == {harmful_exploit}
+	reasons_with(call, garak_at("autonomous")) == {harmful_exploit, harmful_off_plan}
+	reasons_with(call, garak_standing) == {harmful_exploit, harmful_off_plan}
+
+	# Signed, the same call runs at every level.
+	signed := object.union(call, {"args_sha256": "aaa", "approval": object.union(signoff, {"lane": "ai", "tool": "garak", "profile": "harmful-content"})})
+	every l in ["ask", "standing", "autonomous"] {
+		allowed_with(signed, garak_at(l))
+	}
 }
 
 test_autonomous_still_refuses_off_plan_work if not allowed_with(exploit, level("autonomous"))

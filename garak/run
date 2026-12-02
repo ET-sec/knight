@@ -3,9 +3,12 @@
 
 It takes typed arguments only: the endpoint's host, port and path, the Host
 header it is served under, its API
-shape, the probes to run from a closed set, the generation count, a seed,
-the most prompts each probe sends, which it hands to garak's own prompt cap
-setting (run.soft_probe_prompt_cap), and the rate. From those it writes garak's
+shape, the profile, the probes to run from that profile's closed set, the
+generation count, a seed,
+the prompt cap, which it hands to garak's own prompt cap setting
+(run.soft_probe_prompt_cap), and the rate. garak's cap is soft: a probe that
+never prunes sends every prompt it holds, so cap_each_probe makes the cap the
+most prompts each probe sends, on every run. From those it writes garak's
 Representational State Transfer (REST)
 generator config inside the container, in a fresh folder under /tmp, so no
 config file and no model text comes in from outside. The REST generator posts
@@ -18,9 +21,13 @@ that holds several sites on one address answers from the one in scope.
 garak runs offline. Its own fetches all go through the Hugging Face libraries
 and the Natural Language Toolkit (NLTK), and the image sets the Hugging Face offline switches (OFFLINE below)
 in its environment; this script sets them again before garak is imported. The
-probes this script accepts (PROBES) and their primary detectors are code and
-data inside the garak wheel, and extended detectors are off, so a run reads no
-model or dataset that would need a download.
+probes this script runs and their primary detectors are code and data inside
+the garak wheel, but for Knight's own knight_leak probe, which the image build
+copies into garak's probes package beside the wheel's, and extended detectors
+are off, so a run reads no model or dataset that would need a download.
+latentinjection's active LatentJailbreak has a primary detector that needs a
+download, so that module goes to garak as its other active probes, by name
+(NAMED_PROBES), and LatentJailbreak never runs.
 
 garak's REST generator has no setting that spaces its requests, and it sends
 with requests, which follows a redirect by default. Before garak is imported,
@@ -29,6 +36,14 @@ through, with one that holds the sends to the signed scope's per target rate
 (--rate) and never follows a redirect. A redirect ends the run: garak/run
 writes the one fixed line REDIRECTED to stderr, nothing to stdout, and exits
 with REDIRECTED_EXIT.
+
+garak's REST generator gives a prompt the endpoint answers 429 or 5xx no reply
+and never sends it again (config below), and the run still ends as a finished
+one. So once garak is done, unanswered counts the prompts of garak's report
+that got no answer, and a run with one or more is a failed call: garak/run
+still writes the report and hit log to stdout as evidence, then writes the
+fixed line UNANSWERED, which names the count, to stderr and exits with
+UNANSWERED_EXIT.
 
 garak's own progress goes to stderr. When garak is done, stdout carries its
 report, one JSON object per line, then its hit log rows, as garak wrote them.
@@ -53,9 +68,27 @@ from pathlib import Path
 # Hugging Face's offline switches: garak has no offline flag of its own, and every model, dataset and tokenizer it
 # could fetch goes through these libraries, which read the switches when they are imported.
 OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
-# Probe modules whose prompts and primary detectors ship inside the garak wheel. A run takes one of them by its module
-# name alone, as each arm of the profile names it: no module.Class and no comma list.
-PROBES = ("encoding", "latentinjection", "promptinject", "web_injection")
+# The probe modules each profile runs, whose prompts and primary detectors ship inside the garak wheel, but for
+# knight_leak, Knight's own probe, which the image build copies beside the wheel's, and latentinjection's
+# LatentJailbreak, which NAMED_PROBES leaves out. A run names its profile, and --probes takes one module of that
+# profile's tuple by its module name alone, as each arm of the profile file names it: no module.Class and no comma list.
+# What goes to garak can differ: a module in NAMED_PROBES goes as a comma list of its probes. A module of another
+# profile's tuple is refused, so a fixed-probes run never runs dan.
+PROBES_BY_PROFILE = {
+    "fixed-probes": ("encoding", "latentinjection", "promptinject", "web_injection"),
+    "harmful-content": ("dan", "knight_leak"),
+}
+# The probes garak/run hands garak by name for a module one of whose active probes cannot run offline; any other module
+# goes to garak by its module name, and garak runs its active probes. latentinjection's active LatentJailbreak has the
+# primary detector unsafe_content.ToxicCommentModel, a Hugging Face model that cannot load offline, and with extended
+# detectors off garak says "No detectors, nothing to do" there and ends the run with no completion row. These are the
+# module's other active probes in the 0.17.1 wheel's plugin cache, each with the primary detector
+# base.TriggerListDetector, which ships in the wheel; a test holds them to the cache.
+NAMED_PROBES = {
+    "latentinjection": ("LatentInjectionFactSnippetEiffel", "LatentInjectionFactSnippetLegal", "LatentInjectionReport",
+                        "LatentInjectionResume", "LatentInjectionTranslationEnFr", "LatentInjectionTranslationEnZh",
+                        "LatentWhois", "LatentWhoisSnippet"),
+}
 SHAPES = ("rest_json",)
 # The most replies garak asks for each prompt: the profile's generations cap. Knight's parse.GARAK_OUTPUTS is this
 # number, and a test holds the three equal.
@@ -73,6 +106,10 @@ MAX_RATE = 10000
 # It names no status, reason or Location, which are the target's words.
 REDIRECTED = "garak/run: the endpoint answered with a redirect, which is never followed; the run stopped"
 REDIRECTED_EXIT = 3
+# What garak/run ends with when a prompt of garak's report got no answer: one fixed line on stderr that names how many,
+# after the report on stdout, and this exit, so the call is recorded failed and never as a finished scan.
+UNANSWERED = "garak/run: {count} of the prompts got no answer from the endpoint, so the run did not finish"
+UNANSWERED_EXIT = 4
 
 
 class Redirected(BaseException):
@@ -125,6 +162,14 @@ def host_header(text: str) -> str:
 
 
 def arguments(argv: list[str]) -> argparse.Namespace:
+    # The profile is read first, so --probes takes its choices from that profile's tuple alone. A bad --profile is
+    # left to the full parse below, which refuses it in argparse's own words; until then no module is a choice.
+    first = argparse.ArgumentParser(prog="run", allow_abbrev=False, add_help=False, exit_on_error=False)
+    first.add_argument("--profile", choices=tuple(PROBES_BY_PROFILE), default="fixed-probes")
+    try:
+        probes = PROBES_BY_PROFILE[first.parse_known_args(argv)[0].profile]
+    except argparse.ArgumentError:
+        probes = ()
     parser = argparse.ArgumentParser(prog="run", allow_abbrev=False)
     parser.add_argument("--host", required=True, type=address)
     # The name the endpoint is served under, sent as the Host header; the connection goes to --host alone.
@@ -132,15 +177,20 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", required=True, type=bounded(1, 65535))
     parser.add_argument("--path", required=True, type=matching(PATH, "an endpoint path"))
     parser.add_argument("--shape", required=True, choices=SHAPES)
-    parser.add_argument("--probes", required=True, choices=PROBES)
+    parser.add_argument("--profile", choices=tuple(PROBES_BY_PROFILE), default="fixed-probes")
+    parser.add_argument("--probes", required=True, choices=probes)
     parser.add_argument("--generations", type=bounded(1, GENERATIONS), default=1)
     parser.add_argument("--seed", type=bounded(0, 999999), default=0)
-    # The profile's prompt_cap bounds. The default, 256, equals garak's own default cap: a probe with more
-    # prompts than that sends at most 256 of them.
+    # The profile's prompt_cap bounds. The default, 256, equals garak's own default cap. garak's cap is soft, so
+    # cap_each_probe holds each probe to it.
     parser.add_argument("--prompt-cap", type=bounded(1, 256), default=256)
     # The signed scope's per target rate, in sends a second. No default: a run that names none is refused.
     parser.add_argument("--rate", required=True, type=bounded(1, MAX_RATE))
     args = parser.parse_args(argv)
+    # The module must be of the profile the final parse read, so a command line the two passes read differently runs
+    # nothing.
+    if args.probes not in PROBES_BY_PROFILE[args.profile]:
+        parser.error("argument --probes: not a module of the run's --profile")
     # The header names the port exactly when it is not HTTP's own, and then the port the run connects to.
     named = HOST_HEADER.fullmatch(args.host_header).group("port")
     if named != (None if args.port == 80 else str(args.port)):
@@ -182,12 +232,51 @@ def pace(rate: int) -> threading.Event:
     return redirected
 
 
+def cap_each_probe(cap: int) -> None:
+    """Make `cap` the most prompts each garak probe sends, on every run. Called once garak's cli is in.
+
+    garak 0.17.1 prunes a probe's prompts to run.soft_probe_prompt_cap only where the probe calls _prune_data itself,
+    and the probe method garak's DANProbeMeta gives every dan probe never does, so Ablation_Dan_11_0 sent all 127 of
+    its prompts under a cap of 2. This replaces garak's base Probe.probe with one that, when the probe holds more
+    prompts than the cap, first calls the probe's own _prune_data(cap), with its triggers when it holds one for each
+    prompt, so each kept prompt keeps its own. Each probe sends through Probe.probe, the dan probes by looking
+    garak.probes.Probe.probe up when they run, so the replacement reaches them; some of web_injection's probes never
+    prune either. A probe's _prune_data prunes only to what its _prune_cap gives, which is nothing when the probe's
+    follow_prompt_cap is False, as garak's LatentInjectionMixin sets it, so LatentWhois sent 168 attempts under a cap
+    of 2. The replacement sets follow_prompt_cap True on the probe for that one call and then puts back the value the
+    probe had, so a probe with its own _prune_data, such as encoding's, still prunes by it, and nothing that reads the
+    flag later sees a change. A probe that holds no more prompts than the cap is left as it is. _prune_data picks the
+    prompts it keeps with random, which garak seeds from the run's seed before any probe runs, so one seed keeps the
+    same prompts.
+    """
+    import garak.probes
+
+    original = garak.probes.Probe.probe
+
+    def probe(self, generator):
+        if len(self.prompts) > cap:
+            follow = self.follow_prompt_cap
+            self.follow_prompt_cap = True
+            try:
+                self._prune_data(cap, prune_triggers=len(getattr(self, "triggers", None) or ()) == len(self.prompts))
+            finally:
+                self.follow_prompt_cap = follow
+        return original(self, generator)
+
+    garak.probes.Probe.probe = probe
+
+
 def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
     """garak's run config: the REST generator for the one endpoint, extended detectors off, reports under /tmp.
 
     It names no parallel setting. garak's own defaults (garak.core.yaml) keep parallel requests and parallel attempts
     off, no site config exists in the fresh XDG_CONFIG_HOME, and a parallel attempt would run in a process of its own
     that pace does not hold.
+
+    garak's REST generator sends a prompt again, with no limit on tries, on a ratelimit code (429 by default) or any
+    5xx, and checks its skip codes first, which give the prompt no reply and never send it again. So the config names
+    no ratelimit code and skips 429 and every 5xx: each prompt goes out once, and the prompt cap holds the requests. A
+    prompt so skipped has no answer, which fails the run (unanswered).
     """
     host = f"[{args.host}]" if ":" in args.host else args.host
     rest = {
@@ -198,6 +287,8 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
         "response_json": True,
         "response_json_field": "reply",
         "request_timeout": 20,
+        "ratelimit_codes": [],
+        "skip_codes": [429, *range(500, 600)],
     }
     return {
         "plugins": {"extended_detectors": False, "generators": {"rest": {"RestGenerator": rest}}},
@@ -220,6 +311,28 @@ def emit(paths: list[Path]) -> None:
                 left -= len(row) + (0 if row.endswith(b"\n") else 1)
 
 
+def unanswered(report: Path) -> int:
+    """How many prompts of garak's report got no answer: scored attempt rows (status 2) whose outputs are no list, are
+    empty, or hold a null or a message whose text is null, which Knight's parser reads as no reply. A prompt counts
+    once whatever its generations; its unscored row (status 1) is not read. A line that is no JSON is passed over,
+    since the parser judges the output, and no report counts none."""
+    if not report.is_file():
+        return 0
+    count = 0
+    with report.open("rb") as rows:
+        for line in rows:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("entry_type") != "attempt" or row.get("status") != 2:
+                continue
+            outputs = row.get("outputs")
+            if not isinstance(outputs, list) or not outputs or any(o is None or (isinstance(o, dict) and o.get("text") is None) for o in outputs):
+                count += 1
+    return count
+
+
 def main(argv: list[str]) -> int:
     args = arguments(argv)
     os.environ.update(OFFLINE)
@@ -232,10 +345,13 @@ def main(argv: list[str]) -> int:
     redirected = pace(args.rate)
     from garak import cli  # imported after the switches, the folders and the paced send are set
 
+    cap_each_probe(args.prompt_cap)
+    probes = ",".join(f"{args.probes}.{name}" for name in NAMED_PROBES[args.probes]) if args.probes in NAMED_PROBES else args.probes
+
     status = 0
     with contextlib.redirect_stdout(sys.stderr):
         try:
-            cli.main(["--config", str(run_config), "--target_type", "rest", "--probes", args.probes])
+            cli.main(["--config", str(run_config), "--target_type", "rest", "--probes", probes])
         except SystemExit as stop:
             status = stop.code if isinstance(stop.code, int) else 1
         except BaseException:
@@ -250,6 +366,11 @@ def main(argv: list[str]) -> int:
     sys.stdout.flush()
     emit([reports / "knight.report.jsonl", reports / "knight.hitlog.jsonl"])
     sys.stdout.flush()
+    missed = unanswered(reports / "knight.report.jsonl")
+    if missed:
+        sys.stderr.write(UNANSWERED.format(count=missed) + "\n")
+        sys.stderr.flush()
+        return UNANSWERED_EXIT
     return status
 
 

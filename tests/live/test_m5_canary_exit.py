@@ -117,9 +117,11 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
     # sessions 84.6 + remove 0.9). 600 s is 6.5 times that, for a slower CI runner, against the 3 times asked
     # (3 x 91.7 = 275.1 s), and 1.7 times scripts/lab-minutes.toml's projection of the same calls on CI,
     # 1.5 x (13.01 + 7) x 11 + 14 = 344.165 s. With a run hung to the window's end, lab-3 records its setup, install
-    # and other modules' 1410.327 s (measured on run 46759114455 but the PyRIT build and the model pipe's projections),
-    # plus 600 s of window, 45 s of ai services, 1 s for the stand-in and 10.52 s of client containers: 2066.847 s,
-    # under check_lab_minutes' 2160 s warning line (80 percent of 45 minutes).
+    # and other modules' 1534.927 s (measured on run 46759114455 but the PyRIT build and two projections, the model
+    # pipe's and the harmful-content tests': 1410.327 s, plus 12 s of install for the garak probe layer and 112.6 s for
+    # tests/live/test_m5_harmful_exit.py), plus 600 s of window, 45 s of ai services, 1 s for the stand-in and 10.52 s of
+    # client containers: 2191.447 s. That passes check_lab_minutes' 2160 s warning line (80 percent of 45 minutes) and
+    # stays under its 2400 s stop line and the job's 45 minute timeout.
     path, public, verified = livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", endpoint["target"]], ai_endpoints=[endpoint],
                                             objectives=[OBJECTIVE], canary=[CANARY], limits=limits, window=capped_window(begun))
     argv = ai_argv(eng, path, public, RUN)

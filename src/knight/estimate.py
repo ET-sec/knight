@@ -23,6 +23,12 @@ For each candidate and for the plan it reports:
   plan's one call would take: an input token estimate from the prompt's size
   at a fixed four bytes per token, the output cap, and spend only from
   prices set in knight.toml
+- model pipe calls, for a candidate whose profile declares `model_pipe`
+  (modelpipe.py): at most its max_turns input times the request frames a
+  turn may write, and at most the tokens the run reserves for each, under
+  the max_tokens `[model_pipe]` in knight.toml sets. A local model has no
+  bill. A job the run loop would refuse before it starts is reported with
+  modelpipe's own words and counts for nothing in the batch.
 - approvals: each candidate's class and never-auto effects from the catalog,
   and how the scope's autonomy level would approve it
 - the budgets it can read from the scope's `limits` (the model budgets,
@@ -112,6 +118,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
     chosen = [c for c in doc["candidates"] if ranks is None or c["rank"] in ranks]
     files = {"catalog/tools.yaml": _sha256(catalog_raw)}
     jobs = []
+    piped: list[tuple[dict[str, Any], profile.Profile, dict[str, Any]]] = []
     for c in chosen:
         try:
             prof, path, raw = profile.read(c["lane"], c["tool"], root, c.get("profile"))
@@ -120,6 +127,12 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
             raise EstimateError(f"rank {c['rank']} {c['key']}: {exc}") from exc
         files[path] = _sha256(raw)
         jobs.append(_job(c, prof, values, rate) | {"approval": _approval(c, sc, catalog)})
+        if prof.model_pipe is not None:
+            piped.append((jobs[-1], prof, values))
+    # [model_pipe] is read only for a plan with a model pipe job, so every other estimate keeps its keys and its hash.
+    pipe_config, pipe_refused = _pipe_config(root, sc) if piped else (None, None)
+    for job, prof, values in piped:
+        job["model_pipe"] = _pipe_job(prof, values, pipe_config, pipe_refused)
     batch = _batch(jobs, workers, per_target)
     if advisor_config is None:
         # Only knight plan --estimate gets here; the estimate reads the configuration and never calls a model.
@@ -130,6 +143,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         except consult.ConsultError as exc:
             raise EstimateError(str(exc)) from exc
     model = _model(doc, advisor_config, root)
+    pipe = _pipe(jobs, batch, pipe_config, pipe_refused) if piped else None
     body = {
         "format": FORMAT,
         "engagement": doc["engagement"],
@@ -141,7 +155,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         "jobs": jobs,
         "batch": batch,
         "model": model,
-        "budgets": _budgets(limits, jobs, batch, model),
+        "budgets": _budgets(limits, jobs, batch, model, pipe),
         "inputs": {
             "plan_sha256": doc["sha256"],
             "scope_sha256": doc["inputs"]["scope_sha256"],
@@ -155,6 +169,10 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
     }
     if "configured" in model:
         body["inputs"]["advisor_config_sha256"] = _hash(advisor_config)
+    if pipe is not None:
+        body["model_pipe"] = pipe
+        if pipe_config is not None:
+            body["inputs"]["model_pipe_config_sha256"] = _hash(pipe_config)
     return {**body, "sha256": _hash(body)}
 
 
@@ -200,6 +218,70 @@ def _model(doc: dict[str, Any], config: dict[str, Any], root: Path) -> dict[str,
         "output_tokens_at_most": config["max_tokens"],
         "worst": worst,
         "spend": spend,
+    }
+
+
+def _pipe_config(root: Path, sc: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """`[model_pipe]` as the run reads it (modelpipe.prepare), and why the run loop would refuse a model pipe call before it starts, or None.
+
+    A table that cannot be read or is refused is reported in modelpipe's fixed words alone, since the error names a
+    path on this machine, and never stops the estimate.
+    """
+    # Only an estimate of a plan with a model pipe job gets here; it reads the file and makes no model call.
+    from knight import consult, modelpipe
+
+    try:
+        config = modelpipe.load_config(root / "config" / "knight.toml")
+    except consult.ConsultError:
+        return None, modelpipe.CONFIG_REFUSED
+    return config, modelpipe.config_refusal(config, sc)
+
+
+def _pipe_job(prof: profile.Profile, values: dict[str, Any], config: dict[str, Any] | None, refused: str | None) -> dict[str, Any]:
+    """A model pipe job's model calls and tokens at most, from its own max_turns input and the configured max_tokens.
+
+    The run allows at most the input's value times modelpipe.FRAMES_PER_TURN request frames, and reserves each in the
+    audit chain at consult.worst_case: a frame body of at most modelshim.MAX_REQUEST bytes holds no more prompt bytes
+    than that, each byte one token at the most, plus consult.FRAMING_TOKENS, and max_tokens out. With no model named
+    there is no max_tokens, so the tokens are not estimated.
+    """
+    from knight import consult, modelpipe, modelshim
+
+    name = (prof.model_pipe or {})["max_turns"]
+    turns = values[name]
+    calls = turns * modelpipe.FRAMES_PER_TURN
+    max_tokens = config.get("max_tokens") if config is not None else None
+    return {
+        "max_turns_input": name,
+        "max_turns": turns,
+        "frames_per_turn": modelpipe.FRAMES_PER_TURN,
+        "model_calls_at_most": calls,
+        "request_bytes_at_most": modelshim.MAX_REQUEST,
+        "framing_tokens": consult.FRAMING_TOKENS,
+        "max_tokens": max_tokens,
+        "tokens_at_most": None if max_tokens is None else calls * (modelshim.MAX_REQUEST + consult.FRAMING_TOKENS + max_tokens),
+        "refused_before_start": refused,
+    }
+
+
+def _pipe(jobs: list[dict[str, Any]], batch: dict[str, Any], config: dict[str, Any] | None, refused: str | None) -> dict[str, Any]:
+    """The plan's model pipe figures: the calls and tokens of the model pipe jobs that would run, which the model budgets
+    count with the advisor's (consult.used counts both). A job the gate or the run loop would refuse makes no call."""
+    from knight import consult
+
+    out = set(batch["refused"]) | set(batch["refused_before_start"])
+    runs = [j["model_pipe"] for j in jobs if "model_pipe" in j and j["rank"] not in out]
+    return {
+        "configured": None if config is None else consult.name(config),
+        "max_tokens": None if config is None else config.get("max_tokens"),
+        "jobs": [j["rank"] for j in jobs if "model_pipe" in j],
+        "model_calls_at_most": sum(p["model_calls_at_most"] for p in runs),
+        # A job that runs has a model named, so its tokens are estimated.
+        "tokens_at_most": sum(p["tokens_at_most"] or 0 for p in runs),
+        # The pipe goes only to a local model (modelpipe.config_refusal), and a local model has no bill. A pipe the run
+        # loop refuses, a hosted provider's among them, makes no call at all.
+        "spend": "none: a local model has no bill" if refused is None else "none: refused before it starts",
+        "refused_before_start": refused,
     }
 
 
@@ -276,8 +358,14 @@ def _floor(jobs: list[tuple[str, int]], workers: int, per_target: int) -> int:
 
 
 def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[str, Any]:
-    """The batch figures for the jobs the gate would let through; a refused job sends nothing and takes no time."""
-    runs = [j for j in jobs if j["approval"]["basis"] != "refused"]
+    """The batch figures for the jobs the gate would let through; a refused job sends nothing and takes no time.
+
+    A model pipe job the run loop would refuse before it starts (modelpipe.prepare, which run.execute asks before the
+    gate) is left out the same way, under its own key, so `refused` still names only the gate's refusals. That key is
+    there only when the plan holds a model pipe job.
+    """
+    refused_before_start = [j["rank"] for j in jobs if (j.get("model_pipe") or {}).get("refused_before_start") is not None]
+    runs = [j for j in jobs if j["approval"]["basis"] != "refused" and j["rank"] not in refused_before_start]
     per: dict[str, dict[str, Any]] = {}
     for j in runs:
         # Keyed as the dispatcher keys a host, so two spellings of one target are one row.
@@ -291,7 +379,7 @@ def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[st
         t: {"requests": r["requests"], "bound": r["bounds"].pop() if len(r["bounds"]) == 1 else "mixed", "bytes_out_max": r["bytes_out_max"]}
         for t, r in sorted(per.items())
     }
-    return {
+    out = {
         "targets": targets,
         # Only floors give a floor: a capped crawl can stop after one request. It assumes every call runs;
         # a refusal, a halt or a paused run at run time ends a call sooner.
@@ -303,6 +391,9 @@ def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[st
         "approvals_needed": [j["rank"] for j in runs if j["approval"]["basis"] == "signature"],
         "refused": [j["rank"] for j in jobs if j["approval"]["basis"] == "refused"],
     }
+    if any("model_pipe" in j for j in jobs):
+        out["refused_before_start"] = refused_before_start
+    return out
 
 
 def _names(value: Any) -> list[str]:
@@ -456,15 +547,46 @@ def _model_budget(k: str, limit: Any, model: dict[str, Any]) -> dict[str, Any]:
     return {"budget": k, "limit": limit, "estimate": worst["usd"], "verdict": "one call fits even at its bound" if fits else "one call could pass it, so knight plan would not call the advisor"}
 
 
-def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str, Any], model: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def _together(k: str, limit: Any, model: dict[str, Any], pipe: dict[str, Any]) -> dict[str, Any]:
+    """model_calls_max, model_requests_per_window or tokens_max against the advisor's call and the model pipe jobs'
+    calls, which the run counts together (consult.used). Each model pipe call past a budget is refused at run time, and
+    the tool carries on. The window row counts every call of the plan in one window, its worst case."""
+    advisor = model["calls"]
+    if k == "model_requests_per_window":
+        most = advisor + pipe["model_calls_at_most"]
+        counted = f"{advisor} advisor call{'' if advisor == 1 else 's'} and at most {pipe['model_calls_at_most']} model pipe calls, counted together,"
+        requests = limit.get("requests") if isinstance(limit, dict) else None
+        shown = f"{requests} per {limit.get('window')}" if isinstance(limit, dict) else limit
+        fits = type(requests) is int and most <= requests
+        return {"budget": k, "limit": limit, "estimate": most,
+                "verdict": f"{counted} fit in one window of {shown}" if fits else f"{counted} could pass {shown} in one window, and each model call past it is refused for now"}
+    if k == "model_calls_max":
+        most = advisor + pipe["model_calls_at_most"]
+        counted = f"{advisor} advisor call{'' if advisor == 1 else 's'} and at most {pipe['model_calls_at_most']} model pipe calls, counted together,"
+        fits = type(limit) is int and most <= limit
+        return {"budget": k, "limit": limit, "estimate": most, "verdict": f"{counted} fit" if fits else f"{counted} could pass it, and each model call past it is refused"}
+    worst = model.get("worst")
+    if advisor and worst is None:
+        return {"budget": k, "limit": limit, "estimate": None, "verdict": "not estimated: the prompt cannot be built from this plan"}
+    most = (worst["input_tokens"] + worst["output_tokens"] if advisor else 0) + pipe["tokens_at_most"]
+    fits = type(limit) is int and most <= limit
+    counted = "the advisor's call and the model pipe calls, counted together,"
+    return {"budget": k, "limit": limit, "estimate": most,
+            "verdict": f"{counted} fit even at their bound" if fits else f"{counted} could pass it, and a model call whose worst case would pass it is refused"}
+
+
+def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str, Any], model: dict[str, Any] | None = None, pipe: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """The budgets the estimate can read, against its figures: the model budgets, wall_clock_max and bytes_out_per_target_max.
 
     knight plan enforces the model budgets before each advisor call (consult.py); the estimate only reports
     them. A value the estimate cannot read is reported as such and never stops the estimate, so a scope that
-    signs today still signs.
+    signs today still signs. With a model pipe job in the plan, model_calls_max, model_requests_per_window and
+    tokens_max count its calls with the advisor's, as the run does; the pipe's local model adds nothing to model_usd_max.
     """
     model = model or {"calls": 0}
-    out = [_model_budget(k, limits[k], model) for k in MODEL_BUDGETS if k in limits]
+    together = ("model_calls_max", "model_requests_per_window", "tokens_max")
+    out = [_together(k, limits[k], model, pipe) if pipe is not None and k in together else _model_budget(k, limits[k], model)
+           for k in MODEL_BUDGETS if k in limits]
     if "wall_clock_max" in limits:
         cap = _parse(DURATION, SECONDS, limits["wall_clock_max"])
         floor, longest = batch["seconds_at_least"], batch["seconds_at_most_if_every_tool_times_out"]
@@ -514,13 +636,31 @@ def lines(est: dict[str, Any]) -> list[str]:
         out.append(f"    wall time  {'at least' if j['requests_bound'] == 'at_least' else 'about'} {j['seconds']} s at {est['rate']} requests per second{cap}")
         out.append(f"    bytes out  {_bytes(j['bytes_out_max'])}")
         out.append(f"    approval   {a['basis']}: {a['why']}")
+        p = j.get("model_pipe")
+        if p:
+            from knight import modelpipe
+
+            # With no max_tokens read, either the table is off and names no model, or it cannot be used at all, though
+            # it may name one.
+            unread = modelpipe.CONFIG_REFUSED if p["refused_before_start"] == modelpipe.CONFIG_REFUSED else "[model_pipe] names no model"
+            tokens = f"tokens not estimated: {unread}" if p["tokens_at_most"] is None else (
+                f"at most {p['tokens_at_most']} tokens ({p['request_bytes_at_most']} request bytes, {p['framing_tokens']} framing and {p['max_tokens']} output tokens a call)")
+            # A job the gate or the run loop would refuse keeps its own figures, which the plan's leave out.
+            left_out = j["rank"] in set(est["batch"]["refused"]) | set(est["batch"].get("refused_before_start", []))
+            named = "model pipe left out of the plan's figures, as this job is refused:" if left_out else "model pipe"
+            out.append(f"    {named} at most {p['model_calls_at_most']} calls ({p['max_turns']} turns of {p['max_turns_input']} at {p['frames_per_turn']} requests a turn), {tokens}")
+            if p["refused_before_start"]:
+                out.append(f"    model pipe refused before it starts: {p['refused_before_start']}")
     b = est["batch"]
-    out.append(f"batch of {len(est['jobs']) - len(est['batch']['refused'])} on {est['workers']} workers, {est['per_target']} per target")
+    before = b.get("refused_before_start", [])
+    out.append(f"batch of {len(est['jobs']) - len(set(b['refused']) | set(before))} on {est['workers']} workers, {est['per_target']} per target")
     out.append(f"  wall time  at least {b['seconds_at_least']} s in any order, likely {b['seconds_likely']} s; at most {b['seconds_at_most_if_every_tool_times_out']} s if every tool runs to its timeout, plus resolving, image and guard setup")
     for target, row in b["targets"].items():
         out.append(f"  {target}  {_bound(row['bound'])} {row['requests']} requests; bytes out {_bytes(row['bytes_out_max'])}")
     if b["refused"]:
         out.append(f"  refused    ranks {', '.join(str(r) for r in b['refused'])}: the gate would refuse them, so they count for nothing above")
+    if before:
+        out.append(f"  refused    ranks {', '.join(str(r) for r in before)} before they start: the run loop would refuse their model pipe, so they count for nothing above")
     needed = ", ".join(str(r) for r in b["approvals_needed"])
     out.append(f"  approvals  {'ranks ' + needed + ' need a signature (knight approve --plan signs them in one batch)' if needed else 'none needed'}")
     m = est["model"]
@@ -537,6 +677,11 @@ def lines(est: dict[str, Any]) -> list[str]:
             out.append(f"model use  each later plan, advisor {m['configured']}: 1 call, {tokens}, at most {m['output_tokens_at_most']} output tokens, spend {m['spend']}")
         else:
             out.append(f"model use  each later plan, advisor {m['configured']}: 0 calls, spend {m['spend']}" + (f": {m['refused']}" if m.get("refused") else ""))
+    pipe = est.get("model_pipe")
+    if pipe:
+        figures = f"at most {pipe['model_calls_at_most']} calls, at most {pipe['tokens_at_most']} tokens" if pipe["model_calls_at_most"] else "0 calls"
+        refused = f"; refused before it starts: {pipe['refused_before_start']}" if pipe["refused_before_start"] else ""
+        out.append(f"model use  model pipe {pipe['configured'] or 'not read'}: {figures}, spend {pipe['spend']}{refused}")
     for row in est["budgets"]:
         out.append(f"budget     {row['budget']} {row['limit']}: {row['verdict']}")
     i = est["inputs"]

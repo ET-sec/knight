@@ -513,24 +513,46 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
     return True
 
 
+def _profile_modules(held: profile.Profile | None) -> tuple[str, ...]:
+    """The modules the probes input of a call's profile file lists, or none when no file was read or its probes input
+    is no enum."""
+    spec = held.data["inputs"].get("probes") if held is not None else None
+    return tuple(spec["values"]) if isinstance(spec, dict) and spec.get("type") == "enum" else ()
+
+
 def _endpoint(kept: list[dict[str, Any]], call: dict[str, Any], job: dict[str, Any], name: str, where: dict[str, Any], evidence: str,
               nodes: dict[str, Any]) -> None:
-    """A garak call's probes as its ai endpoint: each probe's name in garak's own shape, of the module the call asked
-    for, and its counts. A later observation of a probe replaces the earlier one; past MAX_ENDPOINT_PROBES a new probe
-    is counted and not kept. The node holds the probes by name until the build sorts them."""
+    """A garak call's probes as its ai endpoint: each probe's name, one garak_report_v1 keeps (parse.garak_probe_known,
+    so its class is one the pinned garak runs for its module), of the module the call asked for, a module the probes
+    input of the call's own profile file lists, and its counts. A call whose profile names no
+    profile file this checkout reads holds no module. A later observation of a probe replaces the earlier one; past MAX_ENDPOINT_PROBES a new
+    probe is counted and not kept. The node holds the probes by name until the build sorts them."""
     asked = job["inputs"].get("probes")
+    held_to = call.get("profile")
+    held: profile.Profile | None = None
     if asked is None:
-        # The call named no module, so it ran the profile's default one.
+        # The call named no module, so it ran the profile's default one; a call that names no profile ran the tool's
+        # default profile, which is loaded here only.
         try:
-            asked = profile.load(job["lane"], job["tool"], catalog_profile=call.get("profile") or None).values(job["inputs"]).get("probes")
+            held = profile.load(job["lane"], job["tool"], catalog_profile=held_to or None)
+            asked = held.values(job["inputs"]).get("probes")
         except profile.ProfileError as exc:
             raise GraphError(f"record {name} holds probes from a call whose inputs its profile, as this checkout holds it, does not read") from exc
     node_id = f"ai:{job['target']}@{where['address']}:{where['port']}"
     node = nodes.setdefault(node_id, {"id": node_id, "kind": "ai_endpoint", **where, "probes": {}, "probes_not_kept": 0, "evidence": []})
     node["evidence"] = sorted({*node["evidence"], evidence})
+    # The modules come only from the profile file the call names; the load above is reused when it read that file.
+    if not (isinstance(held_to, str) and held_to):
+        held = None
+    elif held is None:
+        try:
+            held = profile.load(job["lane"], job["tool"], catalog_profile=held_to)
+        except profile.ProfileError:
+            held = None
+    modules = _profile_modules(held)
     for r in kept:
         probe = r["probe"]
-        if asked not in parse.GARAK_MODULES or not parse.GARAK_NAME.fullmatch(probe) or probe.partition(".")[0] != asked:
+        if asked not in parse.GARAK_MODULES or asked not in modules or not parse.garak_probe_known(probe) or probe.partition(".")[0] != asked:
             raise GraphError(f"record {name} holds a probe that is not of the garak module the call asked for")
         counts = {k: r[k] for k in PROBE_COUNTS}
         if not all(type(v) is int and v >= 0 for v in counts.values()):

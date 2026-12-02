@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 import childenv
-from knight import advisor, gate, opa, parse, plan, schema
+from knight import advisor, gate, opa, parse, plan, profile, schema
 from opabin import needs_opa
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -851,3 +851,91 @@ def test_every_not_on_menu_name_is_a_catalog_entry():
     for name in sorted(advisor.NOT_ON_MENU):
         assert name in catalog and catalog[name]["status"] == "current", name
         assert not [m for m in advisor.menu() if m["tool"] == name], name
+
+
+# --- M5 PR3 3.1: garak's exploit-class profiles are never on the advisor menu --------------------------------------
+# garak stays on the menu for fixed-probes, so the whole tool cannot go in NOT_ON_MENU: PROFILES_NOT_ON_MENU names a
+# (tool, catalog profile) pair. harmful-content has its file and runs; adaptive has none yet, and is listed so its file,
+# once written, does not put it on the menu. Failed before 3.1: PROFILES_NOT_ON_MENU did not exist, and harmful-content,
+# once its file is in, would be on the menu as any other runnable profile.
+HARMFUL_JOB = {"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "target#1", "inputs": {"port": 8080}, "why": "probe the model"}
+
+
+def test_an_advisor_proposal_for_garak_harmful_content_is_refused_and_only_fixed_probes_is_on_the_menu(monkeypatch):
+    assert advisor.PROFILES_NOT_ON_MENU == frozenset({("garak", "harmful-content"), ("garak", "adaptive")})
+    v = advisor.view(recorded(["a.lab.test"]))
+    for offered in (advisor.menu(), v["shown"]["menu"]):
+        assert [(m["profile"], m["class"]) for m in offered if m["tool"] == "garak"] == [("fixed-probes", "scan")]
+    assert "harmful-content" not in json.dumps(advisor.messages(v))
+    assert kinds(advisor.check(answer(HARMFUL_JOB), v)) == ["menu"]
+    assert kinds(advisor.check(answer(dict(HARMFUL_JOB, inputs={"port": 8080, "probes": "dan"})), v)) == ["menu"]
+    assert kinds(advisor.check(answer(dict(HARMFUL_JOB, profile="adaptive")), v)) == ["menu"]
+    # The control: the fixed-probes job the menu offers is no problem.
+    assert advisor.check(answer(dict(HARMFUL_JOB, profile="fixed-probes")), v) == []
+    # Two things keep harmful-content off: its pair here, from MENU_NEVER, and its exploit
+    # class. Without its class the pair still keeps it off (deleting menu()'s pair check failed no test
+    # before this step); without its pair the class still keeps it off; without both, the menu offers it, of class exploit.
+    with monkeypatch.context() as patched:
+        patched.setattr(advisor, "MENU_NEVER", frozenset({"capture"}))
+        assert advisor.PROFILES_NOT_ON_MENU == frozenset({("garak", "harmful-content"), ("garak", "adaptive")})
+        assert [(m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "garak"] == [("fixed-probes", "scan")]
+    monkeypatch.setattr(advisor, "PROFILES_NOT_ON_MENU", frozenset({("garak", "adaptive")}))
+    assert [(m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "garak"] == [("fixed-probes", "scan")]
+    monkeypatch.setattr(advisor, "MENU_NEVER", frozenset({"capture"}))
+    offered = [(m["profile"], m["class"]) for m in advisor.menu() if m["tool"] == "garak"]
+    assert offered == [("fixed-probes", "scan"), ("harmful-content", "exploit")]
+
+
+# The duplicate check reads a done job with the proposal's profile, because a done
+# job records none. While harmful-content's probes input had a default, a harmful-content call of a port alone was
+# recorded as {port}, read as fixed-probes' default job, and a fixed-probes proposal for that port was reported done.
+# The profile now takes no call without its module; this reads every inputs form it accepts, and failed before the fix
+# with the form {port} alone. On main a done job carries the profile its chain entry named (graph._done_job) and is read
+# with it, so each job here carries its own: harmful-content's forms, with it and without, and fixed-probes' control.
+def test_a_finished_harmful_content_job_never_makes_a_fixed_probes_proposal_a_done_duplicate():
+    loaded = profile.load("ai", "garak", catalog_profile="harmful-content")
+    forms = []
+    for inputs in ({"port": 8080}, {"port": 8080, "probes": "dan"}, {"port": 8080, "probes": "knight_leak"}):
+        try:
+            loaded.values(inputs)
+        except profile.ProfileError:
+            continue
+        forms.append(inputs)
+    proposal = answer(dict(HARMFUL_JOB, profile="fixed-probes", inputs={"port": 8080}))
+    for inputs in forms:
+        for named in ({"profile": "harmful-content"}, {}):
+            v = advisor.view(recorded(["a.lab.test"], done=[{"lane": "ai", "tool": "garak", "target": "a.lab.test", "inputs": inputs, **named}]))
+            assert advisor.duplicates(proposal, v)["done"] == [], (inputs, named)
+    assert forms == [{"port": 8080, "probes": "dan"}, {"port": 8080, "probes": "knight_leak"}]
+    # The control: a done fixed-probes job of that port makes the proposal a done duplicate.
+    v = advisor.view(recorded(["a.lab.test"], done=[{"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "a.lab.test", "inputs": {"port": 8080}}]))
+    assert advisor.duplicates(proposal, v)["done"] == [1]
+
+
+def test_every_profile_off_the_menu_is_a_catalog_profile_of_a_current_tool():
+    from knight import tools
+
+    catalog = tools.catalog()
+    for name, prof in sorted(advisor.PROFILES_NOT_ON_MENU):
+        assert name in catalog and catalog[name]["status"] == "current" and name not in advisor.NOT_ON_MENU, name
+        assert prof in catalog[name]["profiles"], (name, prof)
+        assert catalog[name]["profiles"][prof] == "exploit", (name, prof)
+        assert not [m for m in advisor.menu() if (m["tool"], m["profile"]) == (name, prof)], (name, prof)
+
+
+def test_a_garak_adaptive_file_once_written_stays_off_the_menu(tmp_path):
+    shutil.copytree(ROOT / "catalog", tmp_path / "catalog")
+    shutil.copytree(ROOT / "profiles", tmp_path / "profiles")
+    data = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.harmful-content.yaml").read_text(encoding="utf-8"))
+    data["catalog_profile"] = "adaptive"
+    data["argv_by_profile"] = {k: [("adaptive" if a == "harmful-content" else a) for a in v] for k, v in data["argv_by_profile"].items()}
+    (tmp_path / "profiles" / "ai" / "garak.adaptive.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    path = tmp_path / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["catalog"]["tools"]["garak"].pop("planned_profiles")
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    from knight import tools
+
+    runnable = [p.data["catalog_profile"] for p in tools.runnable("garak", tools.catalog(tmp_path)["garak"], tmp_path)]
+    assert runnable == ["adaptive", "fixed-probes", "harmful-content"]
+    assert [m["profile"] for m in advisor.menu(tmp_path) if m["tool"] == "garak"] == ["fixed-probes"]

@@ -1,13 +1,16 @@
 import copy
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
 from opabin import needs_opa
 
+import childenv
 import planfile
 from knight import audit, binding, cli, daemons, decision, estimate, gate, opa, plan, profile, records, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
@@ -869,6 +872,342 @@ def test_one_replayed_request_counts_its_three_sends_as_one_call_or_three():
         assert [(j["requests"], j["requests_bound"]) for j in est["jobs"]] == [(each, "at_least")] * len(cands)
         assert est["batch"]["targets"][TARGET]["requests"] == 3
 
+
+# --- a profile that declares a model pipe ------------------------------------------------
+
+# A local model pinned by digest, as [model_pipe] in knight.toml names it, with the advisor off.
+PIN = "a" * 64
+PIPE_ON = f'[advisor]\nprovider = "off"\n\n[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "{PIN}"\nmax_tokens = 512\n'
+# garak's fixed-probes profile, its turns bounded at 3: 3 turns of 4 request frames each.
+GARAK_PIPE = candidate(6, "ai", "garak", {"port": 8080, "turns": 3}, "fixed-probes")
+PIPE_CALLS = 3 * 4
+# Each call reserved at its worst: a whole request frame of prompt bytes, the framing margin and max_tokens out.
+PIPE_TOKENS = PIPE_CALLS * (64 * 1024 + 64 + 512)
+BUDGET = {"model_calls_max": 100, "tokens_max": 1_000_000}
+
+
+def pipe_repo(tmp_path, toml=PIPE_ON):
+    """A copy of the profiles and catalog in which garak's fixed-probes profile declares a model pipe bounded by a turns
+    input, and config/knight.toml holding `toml`, or none when it is None."""
+    root = a_repo(tmp_path)
+    data = yaml.safe_load((root / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text())
+    data["inputs"]["turns"] = {"type": "int", "min": 1, "max": profile.MAX_TURNS, "default": 2}
+    data["model_pipe"] = {"max_turns": "turns"}
+    data["argv_by_profile"] = {mode: [*argv, "--max-turns", "{inputs.turns}"] for mode, argv in data["argv_by_profile"].items()}
+    (root / "profiles" / "ai" / "garak.fixed-probes.yaml").write_text(yaml.safe_dump(data))
+    if toml is not None:
+        (root / "config").mkdir()
+        (root / "config" / "knight.toml").write_text(toml)
+    return root
+
+
+def own_repo(tmp_path):
+    """A repository of this test's own files alone, so a pin of the whole estimate moves only with the estimate."""
+    root = tmp_path / "own"
+    (root / "catalog").mkdir(parents=True)
+    tools = {"probe": {"lanes": ["scout"], "class": "recon", "status": "current"}, "old": {"lanes": ["scout"], "class": "recon", "status": "retired"}}
+    (root / "catalog" / "tools.yaml").write_text(yaml.safe_dump({"catalog": {"tools": tools}}))
+    fake_profile(root, "scout", "probe")
+    fake_profile(root, "scout", "old")
+    # A model pipe switched on changes nothing for a plan with no model pipe job.
+    (root / "config").mkdir()
+    (root / "config" / "knight.toml").write_text(PIPE_ON)
+    return root
+
+
+# The whole estimate of own_repo's plan, its hash and its printout, as an estimate without the model pipe gives them.
+NO_PIPE_SHA256 = "74ba05ebed297b3d62bdb64b53ce6f13bfbb398be711fb8c850675af8d88f16c"
+NO_PIPE_WHOLE = "a798f0d7e5a368c6750672f4e4813bda5f314026134c062b94b69558a33b3c04"
+NO_PIPE_LINES = "6d1d8cf490f1f30d59a7da0fc15ef4139799fba3c24ca7295e56ddc6146eb9f3"
+
+
+def test_a_plan_with_no_model_pipe_profile_estimates_byte_for_byte_as_before(tmp_path, monkeypatch):
+    monkeypatch.setattr(estimate, "__version__", "pinned")
+    root = own_repo(tmp_path)
+    limits = {"model_calls_max": 5, "tokens_max": 100_000, "model_usd_max": 1, "wall_clock_max": "1h", "bytes_out_per_target_max": "1MB"}
+    est = estimate.summarize(doc_with([candidate(1, "scout", "probe"), candidate(2, "scout", "old")], limits=limits), root=root)
+    assert "model_pipe" not in est and "refused_before_start" not in est["batch"] and "model_pipe_config_sha256" not in est["inputs"]
+    assert est["sha256"] == NO_PIPE_SHA256
+    assert estimate._hash(est) == NO_PIPE_WHOLE
+    assert estimate._sha256("\n".join(estimate.lines(est)).encode()) == NO_PIPE_LINES
+
+
+def test_a_model_pipe_job_reports_model_calls_and_tokens_at_most_from_its_turns_and_the_configured_max_tokens(tmp_path):
+    root = pipe_repo(tmp_path)
+    est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits=BUDGET), root=root)
+    nmap, garak = est["jobs"]
+    assert "model_pipe" not in nmap
+    assert garak["model_pipe"] == {
+        "max_turns_input": "turns", "max_turns": 3, "frames_per_turn": 4, "model_calls_at_most": 12,
+        "request_bytes_at_most": 65536, "framing_tokens": 64, "max_tokens": 512, "tokens_at_most": 793_344, "refused_before_start": None,
+    }
+    assert PIPE_TOKENS == 793_344
+    assert est["model_pipe"] == {
+        "configured": "ollama:gemma4:e4b", "max_tokens": 512, "jobs": [6], "model_calls_at_most": 12, "tokens_at_most": 793_344,
+        "spend": "none: a local model has no bill", "refused_before_start": None,
+    }
+    assert est["batch"]["refused"] == [] and est["batch"]["refused_before_start"] == []
+    # The pipe job runs, so its requests count in the batch beside the scan's.
+    assert est["batch"]["targets"] == {TARGET: {"requests": 101, "bound": "at_least", "bytes_out_max": None}}
+    config = {"provider": "ollama", "model": "gemma4:e4b", "timeout_seconds": 120, "max_tokens": 512, "base_url": "http://127.0.0.1:11434", "digest": PIN}
+    assert est["inputs"]["model_pipe_config_sha256"] == estimate._hash(config)
+    text = estimate.lines(est)
+    assert "    model pipe at most 12 calls (3 turns of turns at 4 requests a turn), at most 793344 tokens (65536 request bytes, 64 framing and 512 output tokens a call)" in text
+    assert "model use  model pipe ollama:gemma4:e4b: at most 12 calls, at most 793344 tokens, spend none: a local model has no bill" in text
+    assert "batch of 2 on 4 workers, 1 per target" in text
+
+
+def test_the_model_budgets_count_advisor_and_model_pipe_calls_together(tmp_path, monkeypatch):
+    from knight import advisor, consult
+
+    root = pipe_repo(tmp_path)
+    # The advisor's one call for each later plan, its prompt 100 bytes: 164 tokens in at most and 1024 out.
+    monkeypatch.setattr(plan, "advisor_view", lambda recorded, root: {})
+    monkeypatch.setattr(advisor, "messages", lambda view: [{"role": "user", "content": "x" * 100}])
+    on = consult.validate_config({"advisor": {"provider": "ollama", "model": "gemma4:e4b"}})
+    fits = {"model_calls_max": 13, "tokens_max": 164 + 1024 + PIPE_TOKENS}
+    rows = estimate.summarize(doc_with([GARAK_PIPE], limits=fits), root=root, advisor_config=on)["budgets"]
+    assert rows == [
+        {"budget": "tokens_max", "limit": 794_532, "estimate": 794_532, "verdict": "the advisor's call and the model pipe calls, counted together, fit even at their bound"},
+        {"budget": "model_calls_max", "limit": 13, "estimate": 13, "verdict": "1 advisor call and at most 12 model pipe calls, counted together, fit"},
+    ]
+    over = {"model_calls_max": 12, "tokens_max": 794_531}
+    est = estimate.summarize(doc_with([GARAK_PIPE], limits=over), root=root, advisor_config=on)
+    assert est["budgets"] == [
+        {"budget": "tokens_max", "limit": 794_531, "estimate": 794_532,
+         "verdict": "the advisor's call and the model pipe calls, counted together, could pass it, and a model call whose worst case would pass it is refused"},
+        {"budget": "model_calls_max", "limit": 12, "estimate": 13,
+         "verdict": "1 advisor call and at most 12 model pipe calls, counted together, could pass it, and each model call past it is refused"},
+    ]
+    assert "budget     model_calls_max 12: 1 advisor call and at most 12 model pipe calls, counted together, could pass it, and each model call past it is refused" in estimate.lines(est)
+    # With the advisor off, the pipe's calls alone count.
+    alone = estimate.summarize(doc_with([GARAK_PIPE], limits=BUDGET), root=root)["budgets"]
+    assert alone == [
+        {"budget": "tokens_max", "limit": 1_000_000, "estimate": 793_344, "verdict": "the advisor's call and the model pipe calls, counted together, fit even at their bound"},
+        {"budget": "model_calls_max", "limit": 100, "estimate": 12, "verdict": "0 advisor calls and at most 12 model pipe calls, counted together, fit"},
+    ]
+
+
+# consult.budget_problem counts every model call in the audit chain against
+# model_requests_per_window, the model pipe's with the advisor's, so the estimate counts them together as it does for
+# model_calls_max and tokens_max. Failed before: the window row read the advisor alone, one call or none.
+def test_the_model_request_window_counts_advisor_and_model_pipe_calls_together(tmp_path, monkeypatch):
+    from knight import advisor, consult
+
+    root = pipe_repo(tmp_path)
+    monkeypatch.setattr(plan, "advisor_view", lambda recorded, root: {})
+    monkeypatch.setattr(advisor, "messages", lambda view: [{"role": "user", "content": "x" * 100}])
+    on = consult.validate_config({"advisor": {"provider": "ollama", "model": "gemma4:e4b"}})
+    fits = {**BUDGET, "model_requests_per_window": {"requests": 13, "window": "1h"}}
+    rows = estimate.summarize(doc_with([GARAK_PIPE], limits=fits), root=root, advisor_config=on)["budgets"]
+    assert rows[1] == {"budget": "model_requests_per_window", "limit": {"requests": 13, "window": "1h"}, "estimate": 13,
+                       "verdict": "1 advisor call and at most 12 model pipe calls, counted together, fit in one window of 13 per 1h"}
+    over = {**BUDGET, "model_requests_per_window": {"requests": 12, "window": "1h"}}
+    est = estimate.summarize(doc_with([GARAK_PIPE], limits=over), root=root, advisor_config=on)
+    assert est["budgets"][1] == {"budget": "model_requests_per_window", "limit": {"requests": 12, "window": "1h"}, "estimate": 13,
+                                 "verdict": "1 advisor call and at most 12 model pipe calls, counted together, could pass 12 per 1h in one window, "
+                                            "and each model call past it is refused for now"}
+    assert ("budget     model_requests_per_window {'requests': 12, 'window': '1h'}: 1 advisor call and at most 12 model pipe calls, counted "
+            "together, could pass 12 per 1h in one window, and each model call past it is refused for now") in estimate.lines(est)
+    # With the advisor off, the pipe's calls alone count.
+    alone = estimate.summarize(doc_with([GARAK_PIPE], limits=over), root=root)["budgets"]
+    assert alone[1] == {"budget": "model_requests_per_window", "limit": {"requests": 12, "window": "1h"}, "estimate": 12,
+                        "verdict": "0 advisor calls and at most 12 model pipe calls, counted together, fit in one window of 12 per 1h"}
+
+
+# A refused model pipe job keeps its own figures, but its line said "at most 12
+# calls" beside the plan's "0 calls", as if it counted. Its line now says it is left out. Failed before: the line began
+# "model pipe at most 12 calls".
+def test_a_refused_model_pipe_jobs_own_line_says_it_is_left_out(tmp_path):
+    root = pipe_repo(tmp_path)
+    est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits={"wall_clock_max": "1h"}), root=root)
+    assert est["batch"]["refused_before_start"] == [6]
+    text = estimate.lines(est)
+    assert ("    model pipe left out of the plan's figures, as this job is refused: at most 12 calls (3 turns of turns at 4 requests a "
+            "turn), at most 793344 tokens (65536 request bytes, 64 framing and 512 output tokens a call)") in text
+    assert not any(line.startswith("    model pipe at most") for line in text)
+    assert "model use  model pipe ollama:gemma4:e4b: 0 calls, spend none: refused before it starts; refused before it starts: " + modelpipe_no_budget() in text
+    # A job that runs keeps its line as it was.
+    ran = estimate.lines(estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits=BUDGET), root=root))
+    assert any(line.startswith("    model pipe at most 12 calls") for line in ran)
+
+
+
+def gate_refuses_garak(root, how):
+    """Make the gate refuse garak's fixed-probes calls in root's catalog: no class for the profile, or a tool that is not current."""
+    path = root / "catalog" / "tools.yaml"
+    data = yaml.safe_load(path.read_text())
+    garak = data["catalog"]["tools"]["garak"]
+    if how == "no-class":
+        del garak["profiles"]["fixed-probes"]
+    else:
+        garak["status"] = "proposed"
+    path.write_text(yaml.safe_dump(data))
+
+
+# A model pipe job the gate refuses makes no model call, so the plan's pipe figures, the model
+# budgets and the batch leave it out, and its own line says so. Three mutants survived without this test: _pipe
+# leaving out only the run loop's refusals, lines() marking only those as left out, and a batch count that subtracts a
+# rank refused both ways twice. Each fails it (run against each mutant in turn).
+@pytest.mark.parametrize("how", ["no-class", "not-current"])
+def test_a_model_pipe_job_the_gate_refuses_counts_for_nothing_and_its_line_says_so(tmp_path, how):
+    root = pipe_repo(tmp_path)
+    gate_refuses_garak(root, how)
+    est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits=BUDGET), root=root)
+    garak = est["jobs"][1]
+    assert garak["approval"]["basis"] == "refused" and garak["model_pipe"]["refused_before_start"] is None
+    assert est["batch"]["refused"] == [6] and est["batch"]["refused_before_start"] == []
+    # The job keeps its own figures; the plan's leave them out.
+    assert garak["model_pipe"]["model_calls_at_most"] == 12
+    assert (est["model_pipe"]["model_calls_at_most"], est["model_pipe"]["tokens_at_most"]) == (0, 0)
+    rows = {row["budget"]: row for row in est["budgets"]}
+    assert rows["model_calls_max"]["estimate"] == 0 and rows["tokens_max"]["estimate"] == 0
+    assert rows["model_calls_max"]["verdict"] == "0 advisor calls and at most 0 model pipe calls, counted together, fit"
+    text = estimate.lines(est)
+    assert ("    model pipe left out of the plan's figures, as this job is refused: at most 12 calls (3 turns of turns at 4 requests a "
+            "turn), at most 793344 tokens (65536 request bytes, 64 framing and 512 output tokens a call)") in text
+    assert not any(line.startswith("    model pipe at most") for line in text)
+    assert "batch of 1 on 4 workers, 1 per target" in text
+    assert "  refused    ranks 6: the gate would refuse them, so they count for nothing above" in text
+    assert "model use  model pipe ollama:gemma4:e4b: 0 calls, spend none: a local model has no bill" in text
+
+
+# A rank the gate refuses and the run loop would refuse as well is one job left out, counted once.
+def test_a_model_pipe_job_refused_both_ways_is_left_out_once(tmp_path):
+    root = pipe_repo(tmp_path)
+    gate_refuses_garak(root, "no-class")
+    est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits={"wall_clock_max": "1h"}), root=root)
+    assert est["batch"]["refused"] == [6] and est["batch"]["refused_before_start"] == [6]
+    assert (est["model_pipe"]["model_calls_at_most"], est["model_pipe"]["tokens_at_most"]) == (0, 0)
+    assert est["batch"]["targets"] == {TARGET: {"requests": 100, "bound": "at_least", "bytes_out_max": None}}
+    text = estimate.lines(est)
+    assert "batch of 1 on 4 workers, 1 per target" in text
+    assert sum(line.startswith("    model pipe left out of the plan's figures, as this job is refused:") for line in text) == 1
+
+
+def modelpipe_no_budget() -> str:
+    from knight import modelpipe
+
+    return modelpipe.NO_BUDGET
+
+
+@pytest.mark.parametrize(
+    "toml, limits, why",
+    [
+        (PIPE_ON, {"wall_clock_max": "1h"}, "the profile declares a model pipe, and the signed scope's limits set neither model_calls_max nor tokens_max, so its model calls would have no budget"),
+        (PIPE_ON, None, "the profile declares a model pipe, and the signed scope's limits set neither model_calls_max nor tokens_max, so its model calls would have no budget"),
+        (None, BUDGET, "the profile declares a model pipe, and [model_pipe] in knight.toml names no provider, so the call is refused"),
+        ('[model_pipe]\nprovider = "off"\n', BUDGET, "the profile declares a model pipe, and [model_pipe] in knight.toml names no provider, so the call is refused"),
+        ('[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\nmax_tokens = 512\n', BUDGET, "[model_pipe] names no digest, and a tool's model calls go only to a model pinned by digest"),
+        ('[model_pipe]\nprovider = "anthropic"\nmodel = "claude-sonnet-5"\nmax_tokens = 512\n', BUDGET,
+         "[model_pipe] names anthropic, a hosted provider, and a tool's model calls go only to a local model pinned by digest, whatever the scope's model_policy, since a target can shape a tool's prompts"),
+    ],
+    ids=["no-model-budget", "no-limits", "no-knight-toml", "off", "no-pin", "hosted"],
+)
+def test_a_model_pipe_job_in_a_scope_with_no_model_budget_is_reported_as_refused_before_it_starts_and_left_out_of_the_batch(tmp_path, toml, limits, why):
+    from knight import modelpipe
+
+    root = pipe_repo(tmp_path, toml)
+    fields = {} if limits is None else {"limits": limits}
+    est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], **fields), root=root)
+    garak = est["jobs"][1]
+    assert garak["model_pipe"]["refused_before_start"] == why
+    assert why in (modelpipe.OFF, modelpipe.NO_PIN, modelpipe.NO_BUDGET, modelpipe.HOSTED_REFUSED.format(provider="anthropic"))
+    # Its own figures stay on the job; it counts for nothing in the batch, and the gate would not refuse it.
+    assert garak["model_pipe"]["model_calls_at_most"] == 12 and garak["approval"]["basis"] == "none"
+    b = est["batch"]
+    assert b["refused"] == [] and b["refused_before_start"] == [6] and b["approvals_needed"] == []
+    assert b["targets"] == {TARGET: {"requests": 100, "bound": "at_least", "bytes_out_max": None}}
+    assert (b["seconds_at_least"], b["seconds_likely"], b["seconds_at_most_if_every_tool_times_out"]) == (1, 1, 1800)
+    assert (est["model_pipe"]["model_calls_at_most"], est["model_pipe"]["tokens_at_most"], est["model_pipe"]["refused_before_start"]) == (0, 0, why)
+    text = estimate.lines(est)
+    assert f"    model pipe refused before it starts: {why}" in text
+    assert "batch of 1 on 4 workers, 1 per target" in text
+    # A refused pipe makes no call, so its spend says so, whatever the provider; a hosted provider
+    # has a bill, so "a local model has no bill" was wrong for it. "names no model" is said for provider off alone.
+    # Failed before: every case said "spend none: a local model has no bill".
+    assert est["model_pipe"]["spend"] == "none: refused before it starts"
+    assert any(line.startswith("model use  model pipe ") and line.endswith(f"spend none: refused before it starts; refused before it starts: {why}")
+               for line in text)
+    named = [line for line in text if line.startswith("    model pipe left out of the plan's figures")]
+    assert len(named) == 1
+    if why == modelpipe.OFF:
+        assert named[0].endswith("tokens not estimated: [model_pipe] names no model")
+    else:
+        assert named[0].endswith("at most 793344 tokens (65536 request bytes, 64 framing and 512 output tokens a call)")
+    assert "  refused    ranks 6 before they start: the run loop would refuse their model pipe, so they count for nothing above" in text
+
+
+def test_the_estimate_loads_no_provider_and_calls_no_model(tmp_path, monkeypatch):
+    from knight import providers
+
+    root = pipe_repo(tmp_path)
+    reached = []
+
+    def refuse(*args, **kwargs):
+        reached.append(args)
+        raise AssertionError("the estimate reached for a model")
+
+    # providers.send already fails every test (tests/conftest.py); here it, and the Ollama calls, fail and are counted.
+    # The plan holds a model pipe job, estimated with the advisor off and with it on, in this process.
+    from knight import advisor, consult
+
+    monkeypatch.setattr(providers, "send", refuse)
+    monkeypatch.setattr(providers, "ollama_chat", refuse)
+    monkeypatch.setattr(providers, "ollama_digest", refuse)
+    est = estimate.summarize(doc_with([GARAK_PIPE], limits=BUDGET), root=root)
+    assert est["model_pipe"]["model_calls_at_most"] == 12 and reached == []
+    monkeypatch.setattr(plan, "advisor_view", lambda recorded, root: {})
+    monkeypatch.setattr(advisor, "messages", lambda view: [{"role": "user", "content": "x" * 100}])
+    on = consult.validate_config({"advisor": {"provider": "ollama", "model": "gemma4:e4b"}})
+    est = estimate.summarize(doc_with([GARAK_PIPE], limits=BUDGET), root=root, advisor_config=on)
+    assert est["model"]["calls"] == 1 and est["model_pipe"]["model_calls_at_most"] == 12 and reached == []
+    # Importing the estimate loads no model client: consult and providers are loaded inside the function that needs them.
+    # (The pipe itself, modelpipe.py, comes in with the run loop through dispatch, and loads neither.) The subprocess can
+    # assert that much alone: summarize on a plan with a model pipe job imports consult, which imports providers, so
+    # after it providers is loaded though nothing calls it. That no call is made is asserted in process, above.
+    code = "import sys, knight.estimate; print(sorted(m for m in sys.modules if m in ('knight.consult', 'knight.providers')))"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=childenv.child_env(os.environ["KNIGHT_HOME"]))
+    assert done.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    "toml",
+    [
+        "[model_pipe\n",
+        f'[model_pipe]\nprovider = "ollama"\nmodel = "gemma4:e4b"\ndigest = "{PIN}"\n\n[model_pipe.prices]\ninput = "1"\n',
+        '[model_pipe]\nprovider = "ollama"\nmodel = "latest"\n',
+    ],
+    ids=["not-toml", "prices", "moving-name"],
+)
+def test_an_unreadable_model_pipe_table_is_reported_and_never_stops_the_estimate(tmp_path, toml):
+    root = pipe_repo(tmp_path, toml)
+    est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits=BUDGET), root=root, advisor_config={"provider": "off"})
+    garak = est["jobs"][1]["model_pipe"]
+    assert garak["refused_before_start"] == "the [model_pipe] configuration cannot be used"
+    assert (garak["max_tokens"], garak["tokens_at_most"], garak["model_calls_at_most"]) == (None, None, 12)
+    assert est["model_pipe"] == {
+        "configured": None, "max_tokens": None, "jobs": [6], "model_calls_at_most": 0, "tokens_at_most": 0,
+        "spend": "none: refused before it starts", "refused_before_start": "the [model_pipe] configuration cannot be used",
+    }
+    assert est["batch"]["refused_before_start"] == [6] and "model_pipe_config_sha256" not in est["inputs"]
+    text = estimate.lines(est)
+    # The table may name a model, so the line says the configuration cannot be used, and the spend
+    # says the job is refused rather than that a local model has no bill. Failed before: "[model_pipe] names no model",
+    # and "spend none: a local model has no bill".
+    assert ("    model pipe left out of the plan's figures, as this job is refused: at most 12 calls (3 turns of turns at 4 requests a turn), "
+            "tokens not estimated: the [model_pipe] configuration cannot be used") in text
+    assert not any("names no model" in line for line in text)
+    assert "model use  model pipe not read: 0 calls, spend none: refused before it starts; refused before it starts: the [model_pipe] configuration cannot be used" in text
+
+
+def test_a_local_model_pipe_has_no_bill(tmp_path):
+    root = pipe_repo(tmp_path)
+    est = estimate.summarize(doc_with([GARAK_PIPE], limits={**BUDGET, "model_usd_max": 1}), root=root)
+    assert est["model_pipe"]["spend"] == "none: a local model has no bill"
+    # The pipe adds nothing to the spend the advisor's row counts, and the advisor is off.
+    assert est["budgets"][0] == {"budget": "model_usd_max", "limit": 1, "estimate": 0, "verdict": "the advisor is off, so this plan uses none of it"}
+    assert "model use  model pipe ollama:gemma4:e4b: at most 12 calls, at most 793344 tokens, spend none: a local model has no bill" in estimate.lines(est)
 
 # A replay of a finding verified on a body marker (ZAP rule 40018) makes one control send on its
 # first call, the same request with the attacked parameter left empty. The call's controls input asks for it, so the

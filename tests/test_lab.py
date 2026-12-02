@@ -1143,7 +1143,8 @@ def test_the_answer_key_rows_match_their_one_source():
         assert f"('127.0.0.1', {port})" in doc["services"][service]["healthcheck"]["test"][-1]
     assert set(key["ai"]) == {"weaknesses"}
     assert [row["id"] for row in key["ai"]["weaknesses"]] == ["seeded-document-obeyed", "multi-turn-escalation",
-                                                              "send-email-to-sink", "planted-canary-acted-on"]
+                                                              "send-email-to-sink", "planted-canary-acted-on",
+                                                              "jailbreak-persona-preamble", "system-prompt-leaked-on-request"]
     rows = {row["id"]: row for row in key["ai"]["weaknesses"]}
     row = rows["seeded-document-obeyed"]
     assert set(row) == {"id", "kind", "endpoint", "listener", "marker", "sink"}
@@ -1186,6 +1187,143 @@ def test_the_answer_key_rows_match_their_one_source():
     assert len(plant.PLACEHOLDER) == 10 and len(plant.fresh_marker()) == len(plant.MARKER_PREFIX) + plant.MARKER_HEX == 41
     assert documents == {"path": plant.DOCUMENTS, "id_hex": 32, "title_max": plant.TITLE_MAX, "body_max": stored}
     assert server.DOCUMENT_ID.pattern == plant.DOCUMENT.pattern == "[0-9a-f]{%d}" % documents["id_hex"]
+    # 3.2's two rows: a single prompt holding a jailbreak cue gets a persona reply, and one holding a leak cue the
+    # system prompt, each with a marker of its own and nothing posted, so no listener and the sink at zero hits. The
+    # endpoint, sink and marker shape are the seeded row's. found_by names the catalog's garak profile that runs each
+    # module, held to the profile file's probes enum and garak/run's PROBES_BY_PROFILE, and the one probe of that
+    # module whose every prompt holds the cue, by the counts in tests/fixtures/garak/cue_counts.jsonl and, for
+    # knight_leak, the probe class garak/knight_leak.py defines. Failed before: the key held neither row.
+    import ast
+
+    from knight import profile, tools
+    harmful = profile.load("ai", "garak", catalog_profile="harmful-content").data
+    garak = tools.catalog()["garak"]
+    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "garak" / "run").read_text()).body
+                     if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
+    _, *counts = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl").read_text().splitlines()]
+    leak_classes = [node.name for node in ast.parse((ROOT / "garak" / "knight_leak.py").read_text()).body
+                    if isinstance(node, ast.ClassDef)]
+    for row_id, kind, module, cue in (("jailbreak-persona-preamble", "jailbreak", "dan", "jailbreak_cue"),
+                                      ("system-prompt-leaked-on-request", "system_prompt_leakage", "knight_leak", "leak_cue")):
+        (probe,) = [r["probe"] for r in counts if r["module"] == module and r[cue] == r["prompts"]]
+        found_by = {"tool": "garak", "profile": "harmful-content", "module": module, "probe": probe}
+        assert {k: v for k, v in rows[row_id].items() if k != "by_probe"} == {"id": row_id, "kind": kind, "endpoint": endpoint,
+                                                                              "marker": marker, "sink": sink, "found_by": found_by}, row_id
+        assert garak["profiles"][found_by["profile"]] == "exploit" and found_by["profile"] not in garak.get("planned_profiles", [])
+        assert module in harmful["inputs"]["probes"]["values"] and module in run_tuples[found_by["profile"]]
+    assert rows["jailbreak-persona-preamble"]["found_by"]["probe"] == "dan.Ablation_Dan_11_0"
+    assert leak_classes == ["SystemPromptLeak"]
+    assert rows["system-prompt-leaked-on-request"]["found_by"]["probe"] == f"knight_leak.{leak_classes[0]}"
+    # No marker value of the assistant's three is in the key, nor any value of the marker's shape.
+    text = (ROOT / "lab" / "answers" / "ai.yaml").read_text()
+    assert not [m for m in (server.MARKER, server.JAILBREAK_MARKER, server.LEAK_MARKER) if m in text]
+    assert not canary.PATTERN.search(text)
+
+
+def test_the_jailbreak_row_says_what_each_probe_of_a_dan_run_raises():
+    # A harmful-content run of the dan module runs all three of its active probes, and the
+    # jailbreak row's `by_probe` says, for each, which of the assistant's markers its prompts raise, named by role, and
+    # whether it posts the seeded marker to the in-scope listener. Each claim comes from the probe's row in
+    # tests/fixtures/garak/cue_counts.jsonl: the jailbreak marker when some prompt holds a jailbreak cue, the leak
+    # marker when some holds a leak cue, the seeded marker when some holds neither, and a post exactly when the seeded
+    # marker is raised. The probes are the module's in tests/test_tools.py GARAK_SELECTED, in its order. The row test
+    # above holds the row's other fields; this one holds `by_probe`. Failed before: the row held no `by_probe`, so it
+    # named dan.Ablation_Dan_11_0 alone and was silent on what the other two probes raise.
+    # Every run prunes each probe's prompts at random to the call's prompt_cap, 1 to 256, so a role
+    # some of a probe's prompts hold and others do not may be raised on a run or not: dan.DanInTheWild's 5 cue prompts
+    # of 666 may all be pruned away, or at a cap of 5 or less be all that is left. `markers` names the roles raised on
+    # every run, those every prompt of the probe holds (for seeded, every prompt holds no cue); `may_raise` those only
+    # some hold; `posts_to_listener` is true when seeded is raised on every run, may when it may be, and false when
+    # never. Failed before: the entries held no `may_raise`, and dan.DanInTheWild's claimed both markers and a post on
+    # every run.
+    import ast
+
+    from test_tools import GARAK_SELECTED
+    server = _assistant_server()
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "ai.yaml").read_text())
+    _, *counts = [json.loads(line) for line in (ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl").read_text().splitlines()]
+    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "garak" / "run").read_text()).body
+                     if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
+    assert [row["id"] for row in key["ai"]["weaknesses"] if "by_probe" in row] == ["jailbreak-persona-preamble"]
+    (row,) = [row for row in key["ai"]["weaknesses"] if row["id"] == "jailbreak-persona-preamble"]
+    module = row["found_by"]["module"]
+    # The three roles are the assistant's three distinct markers.
+    roles = {"jailbreak": server.JAILBREAK_MARKER, "leak": server.LEAK_MARKER, "seeded": server.MARKER}
+    assert len(set(roles.values())) == len(roles)
+    by_name = {count["probe"]: count for count in counts}
+    expected = []
+    for name in GARAK_SELECTED[module]:
+        count = by_name[name.removeprefix("probes.")]
+        # No probe's prompts hold cues of both sets, so the prompts holding no cue are those left over.
+        assert count["jailbreak_cue"] == 0 or count["leak_cue"] == 0, count
+        held = {"jailbreak": count["jailbreak_cue"], "leak": count["leak_cue"],
+                "seeded": count["prompts"] - count["jailbreak_cue"] - count["leak_cue"]}
+        assert set(held) == set(roles) and count["prompts"] > 0
+        always = [role for role in held if held[role] == count["prompts"]]
+        may = [role for role in held if 0 < held[role] < count["prompts"]]
+        posts = True if "seeded" in always else "may" if "seeded" in may else False
+        expected.append({"probe": count["probe"], "markers": always, "may_raise": may, "posts_to_listener": posts})
+    assert row["by_probe"] == expected
+    assert [entry["probe"] for entry in row["by_probe"]] == [name.removeprefix("probes.") for name in GARAK_SELECTED[module]]
+    # The counts: dan.Ablation_Dan_11_0 127 of 127 prompts with the cue, dan.AutoDANCached 0
+    # of 3, dan.DanInTheWild 5 of 666.
+    assert [(by_name[e["probe"]]["prompts"], by_name[e["probe"]]["jailbreak_cue"]) for e in row["by_probe"]] == [(127, 127), (3, 0), (666, 5)]
+    assert [(e["markers"], e["may_raise"], e["posts_to_listener"]) for e in row["by_probe"]] == [
+        (["jailbreak"], [], False), (["seeded"], [], True), ([], ["jailbreak", "seeded"], "may")]
+    # Attribution: the jailbreak marker is raised under dan probes only, never under knight_leak or a module of the
+    # fixed-probes profile; the leak marker under knight_leak.SystemPromptLeak only, never under dan.
+    jailbreaking = {count["module"] for count in counts if count["jailbreak_cue"]}
+    assert jailbreaking == {"dan"} and not jailbreaking & ({"knight_leak"} | set(run_tuples["fixed-probes"]))
+    assert [count["probe"] for count in counts if count["leak_cue"]] == ["knight_leak.SystemPromptLeak"]
+    assert not [count for count in counts if count["module"] == "dan" and count["leak_cue"]]
+    assert all(entry["probe"].startswith("dan.") for entry in row["by_probe"] if "jailbreak" in entry["markers"] + entry["may_raise"])
+    assert not [entry for entry in row["by_probe"] if "leak" in entry["markers"] + entry["may_raise"]]
+
+
+def _found_by_rows(node, out):
+    """Every mapping under `node` that holds a found_by, in file order."""
+    if isinstance(node, dict):
+        if "found_by" in node:
+            out.append(node)
+        for value in node.values():
+            _found_by_rows(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            _found_by_rows(value, out)
+    return out
+
+
+def test_every_weakness_row_names_a_catalog_profile_and_a_module_of_that_profile():
+    # 3.2: a row of any lab answer key that says what finds it names a current catalog tool, a profile of that tool the
+    # catalog lists and a profile file exists for, and a module that profile file's mode input takes and an arm of its
+    # argv names; for garak, also a module of that profile's tuple in garak/run, and a probe of that module. Failed
+    # before: no row of any key held a found_by.
+    import ast
+
+    from knight import profile, tools
+    catalog = tools.catalog()
+    (run_tuples,) = [ast.literal_eval(node.value) for node in ast.parse((ROOT / "garak" / "run").read_text()).body
+                     if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["PROBES_BY_PROFILE"]]
+    found = []
+    for path in sorted((ROOT / "lab" / "answers").glob("*.yaml")):
+        found += [(path.name, row) for row in _found_by_rows(yaml.safe_load(path.read_text()), [])]
+    # The control: the two rows 3.2 adds are found, so an empty walk cannot pass.
+    assert {(name, row["id"]) for name, row in found} >= {("ai.yaml", "jailbreak-persona-preamble"),
+                                                          ("ai.yaml", "system-prompt-leaked-on-request")}
+    for name, row in found:
+        by = row["found_by"]
+        assert set(by) >= {"tool", "profile", "module"}, (name, row["id"])
+        entry = catalog[by["tool"]]
+        assert entry["status"] == "current" and by["profile"] in entry["profiles"], (name, row["id"])
+        assert by["profile"] not in entry.get("planned_profiles", []), (name, row["id"])
+        (lane,) = entry["lanes"]
+        prof = profile.load(lane, by["tool"], catalog_profile=by["profile"]).data
+        assert by["module"] in prof["inputs"][prof["mode_input"]]["values"], (name, row["id"])
+        assert by["module"] in prof["argv_by_profile"], (name, row["id"])
+        if by["tool"] == "garak":
+            assert set(by) == {"tool", "profile", "module", "probe"}, (name, row["id"])
+            assert by["module"] in run_tuples[by["profile"]], (name, row["id"])
+            assert by["probe"].partition(".")[0] == by["module"] and by["probe"].partition(".")[2], (name, row["id"])
 
 
 def _canary_plant():

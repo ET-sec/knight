@@ -366,3 +366,36 @@ def test_the_replay_send_profile_runs_under_the_replay_seccomp_profile():
     bare = {key: value for key, value in prof.data.items() if key != "seccomp"}
     with pytest.raises(profile.ProfileError, match="an exploit class profile under runc names a seccomp profile"):
         profile.validate(bare, "web", "replay")
+
+
+def test_the_garak_harmful_content_profile_runs_under_a_knight_seccomp_profile_cut_by_the_floor():
+    """garak's harmful-content profile is exploit class under runc,
+    so it names seccomp/garak-harmful-content.json, its own file, cut by the same five names as pyrit, canary and
+    mcp-call and by at least the floor, its SHA-256 bound into the call's exec_sha256, and the container runs under a
+    copy of those bytes. fixed-probes, scan class, keeps Docker's default. Failed before: the profile named no seccomp,
+    so profile.load and check_repo refused it."""
+    import os
+
+    import dockerargv
+
+    from knight import binding, container, daemons, profile
+
+    default = (SECCOMP / "docker-default.json").read_bytes()
+    names = removal(SECCOMP / "garak-harmful-content.remove")
+    assert {"ptrace", "process_vm_readv", "process_vm_writev"} <= set(names)
+    assert names == removal(SECCOMP / "pyrit.remove")
+    data = (SECCOMP / "garak-harmful-content.json").read_bytes()
+    assert _script("make_seccomp").cut(default, names) == data
+    sha = hashlib.sha256(data).hexdigest()
+    prof = profile.load("ai", "garak", catalog_profile="harmful-content")
+    assert prof.seccomp == "garak-harmful-content"
+    assert prof.data["class"] == "exploit" and prof.data.get("isolation", "runc") == "runc" and "resolve_argv" not in prof.data
+    for module in prof.data["inputs"]["probes"]["values"]:
+        inputs = {"probes": module, "port": 8080}
+        assert binding.members("ai", "garak", "harmful-content", inputs)["seccomp_sha256"] == sha
+    words = dockerargv.args(container.container_argv(prof, ["garak"], "container:knight-garak-guard", "knight-garak", "r1", "lab-001", "ai",
+                                                     "knight-garak:test", daemon=daemons.lanes(), seccomp=container._seccomp_copy(prof, sha)))
+    copy = Path(os.environ["KNIGHT_HOME"]) / "seccomp" / f"{sha}.json"
+    assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
+    fixed = profile.load("ai", "garak", catalog_profile="fixed-probes")
+    assert fixed.data["class"] == "scan" and fixed.seccomp is None

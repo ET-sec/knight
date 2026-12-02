@@ -779,15 +779,21 @@ def _garak_name(module: str, kind: str, n: int) -> str:
     return module * 64 + "." + f"{kind}{n:03d}".ljust(64, "x")
 
 
+def _garak_probes() -> list[str]:
+    """Every probe name the parser keeps: each class of parse.GARAK_PROBE_CLASSES under its module."""
+    return [f"{module}.{name}" for module, names in parse.GARAK_PROBE_CLASSES.items() for name in names]
+
+
 def _widest_garak():
-    """garak output whose records are the widest the parser writes: every probe, detector and kept hit at its cap."""
+    """garak output whose records are the widest the parser writes: every probe the parser keeps, and every detector and
+    kept hit at its cap."""
     detectors = [_garak_name("d", "D", d) for d in range(parse.GARAK_DETECTORS)]
     per_detector = parse.MAX_ITEMS // parse.GARAK_DETECTORS
     passed = parse.GARAK_COUNT - per_detector
     rows, hits = [{"entry_type": "start_run setup"}], []
-    for p in range(parse.GARAK_PROBES):
-        # A probe's module is one garak/run runs, so the widest probe name has the longest of them.
-        probe = max(parse.GARAK_MODULES, key=len) + "." + f"P{p:03d}".ljust(64, "x")
+    # A probe's class is one the pinned garak runs for its module, fewer than GARAK_PROBES, so every
+    # one of them is the most probes, and the longest names, a report can hold.
+    for probe in _garak_probes():
         for detector in detectors:
             rows.append({"entry_type": "eval", "probe": probe, "detector": detector, "passed": passed, "fails": per_detector,
                          "nones": 0, "total_evaluated": parse.GARAK_COUNT, "total_processed": parse.GARAK_COUNT})
@@ -800,16 +806,16 @@ def _widest_garak():
 
 
 def test_the_widest_garak_report_answers_under_the_wire_cap(sandbox):
-    # Each record's size is bound by the parser's caps: GARAK_PROBES records, GARAK_DETECTORS detectors and MAX_ITEMS
-    # hit hashes each, every name at its longest. The answer the child writes for them must fit under the wire cap.
+    # Each record's size is bound by the parser's caps: one record for each probe the parser keeps (the classes of
+    # parse.GARAK_PROBE_CLASSES, fewer than GARAK_PROBES), GARAK_DETECTORS detectors and MAX_ITEMS hit hashes each, every
+    # detector name at its longest. The answer the child writes for them must fit under the wire cap.
     data = _widest_garak()
     expected = parsers.parse("garak_report_v1", data)
     answer = len(sandbox.parserchild._line({"kind": "ok", "records": expected}))
     # The control: the output is within the input cap, and every record is at every cap.
-    assert len(data) <= parse.MAX_INPUT and len(expected) == parse.GARAK_PROBES
-    assert {(len(r["detectors"]), len(r["hit_hashes"]), len(r["probe"])) for r in expected} == {
-        (parse.GARAK_DETECTORS, parse.MAX_ITEMS, len(max(parse.GARAK_MODULES, key=len)) + 65)
-    }
+    assert len(data) <= parse.MAX_INPUT and sorted(r["probe"] for r in expected) == sorted(_garak_probes())
+    assert len(expected) < parse.GARAK_PROBES
+    assert {(len(r["detectors"]), len(r["hit_hashes"])) for r in expected} == {(parse.GARAK_DETECTORS, parse.MAX_ITEMS)}
     # Every detector name is at the longest the parser keeps.
     assert {len(d["detector"]) for r in expected for d in r["detectors"]} == {parse.GARAK_NAME_MAX}
     assert answer <= sandbox.MAX_WIRE, answer

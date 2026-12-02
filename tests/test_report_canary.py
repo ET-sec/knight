@@ -149,9 +149,15 @@ def test_the_full_tier_never_reads_hidden(made):
 # agent_platform_v1, the platform id flowise, the finding type scout.exposed_agent_platform, the second probe's verdict
 # reason, and, as the test's own rendered words, the finding's title, its origin url and the run ids ap1 and ap2. The
 # version 3.1.4 is not among them: it is a marked value under the version excuse, not an excused leaf. The count and the
-# SHA-256 are measured from the merged canary output.
-EXCUSED_COUNT = 500
-EXCUSED_SHA256 = "4d56b2d79356cc4bc4fc2dad1f7b16543c6a2567a6e31f137894758c3b9ca796"
+# SHA-256 are measured from the merged canary output. 500 -> 501, the field name egress_port: the canary's garak call
+# now carries the port it reached, as the harness sets it on a real call, since candidate_ai places a finding at its
+# endpoint entry only when that entry's port is the call's egress_port. 501 -> 502, the probe promptinject.HijackHateHumans
+# (canary.GARAK_PROBE): garak_report_v1 keeps only a class the pinned garak runs for its module, so
+# the canary's garak probe is a real class, the test's own word, and no longer a marker. 502 -> 501, the same probe:
+# it is issued again as a target value, under the probe excuse, so a leaf that holds it is
+# the ledger's and no longer an excused word, and the list is again the one pinned before 61349fc9.
+EXCUSED_COUNT = 501
+EXCUSED_SHA256 = "dad5c3e2ba4416ceeeee884e44ca2a2d76cb50454c2ad4dc6788a5dff7980f8b"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -162,8 +168,10 @@ EXCUSED_SHA256 = "4d56b2d79356cc4bc4fc2dad1f7b16543c6a2567a6e31f137894758c3b9ca7
 # (candidate 8) are gone. 5 -> 6, the scout version excuse: the agent platform's version is the one target value the
 # report prints in both tiers by design, so the canary issues it as a marked value under the named "version" excuse.
 # The value is now part of the pinned tuple, so the pin holds the version the judge watches.
-EXCUSES_COUNT = 6
-EXCUSES_SHA256 = "7850de59aa522fd7fe15f1038e95543cbee64eb17e150d7f69944f4e6d98d604"
+# 6 -> 7, the probe excuse: the garak probe promptinject.HijackHateHumans is a target value
+# that holds no marker, quoted and judged by the target value rule under the named "probe" excuse.
+EXCUSES_COUNT = 7
+EXCUSES_SHA256 = "e9ff70919273b85305b7391f99316719dc11028efb8cef58e6ded7fd70757698"
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
 # fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
 # judged, so a new one changes these counts, and its commit says why.
@@ -223,6 +231,37 @@ def test_the_judge_pins_the_scout_version_to_its_two_section_4_lines():
     one_line = f"- Affected: {slot}, {slot}\n- Probed again: the platform was gone\n".encode()
     problems = canary.judge(canary_of(good, one_line), issued)
     assert len(problems) == 1 and "sanitized" in problems[0] and "Probed again line" in problems[0], problems
+
+
+# Commit 61349fc9 made the garak probe a real class, so it can hold no marker, and named it the
+# test's own word, which the judge never looks for. It is issued again as a target value, under the named probe excuse:
+# the quoting step quotes it into the halt, notes and rejection channels, the full tier holds it and the sanitized tier
+# must hold it nowhere. Failed before: no issued value carried the probe, so a sanitized tier that printed it passed.
+def test_the_garak_probe_is_a_target_value_the_sanitized_tier_replaces(made):
+    issued = [i for i in made.ledger.issued.values() if i.excuse == canary.PROBE]
+    assert [(i.cls, i.source, i.value) for i in issued] == [("S", "garak", canary.GARAK_PROBE)]
+    assert canary.GARAK_PROBE not in canary.own()
+    assert canary.GARAK_PROBE.lower() in canary.searched(made.full)
+    assert canary.judge(made, issued) == []
+
+
+def test_the_judge_fails_a_garak_probe_the_sanitized_tier_prints():
+    # The probe rule on a synthetic Canary: a sanitized tier that prints the probe raw is named, and so is a full tier
+    # that holds it nowhere, which would mean no channel quoted it.
+    ledger = canary.Ledger()
+    ledger.issue("S", "garak", "dotted_name", value=canary.GARAK_PROBE, excuse=canary.PROBE)
+    issued = list(ledger.issued.values())
+
+    def canary_of(full: bytes, san: bytes) -> canary.Canary:
+        return canary.Canary(ledger=ledger, full=full, sanitized=san, walked=[("r", "a", canary.GARAK_PROBE)], read=[], lint={},
+                             full_without_hidden=b"", found=[], entries=[], bodies=[], clean_hidden=0, hidden=(), table=0)
+
+    quoted, replaced = f"Halted: {canary.GARAK_PROBE}\n".encode(), b"Halted: H-0123abcd\n"
+    assert canary.judge(canary_of(quoted, replaced), issued) == []
+    problems = canary.judge(canary_of(quoted, quoted), issued)
+    assert len(problems) == 1 and "the sanitized tier holds it" in problems[0] and canary.GARAK_PROBE not in problems[0], problems
+    problems = canary.judge(canary_of(replaced, replaced), issued)
+    assert len(problems) == 1 and "the full tier does not hold it" in problems[0], problems
 
 
 def excused_and_uncovered(c):

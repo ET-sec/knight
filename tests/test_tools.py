@@ -22,6 +22,7 @@ import sealed
 from knight import advisor, binding, cli, container, daemons, gate, images, parse, profile, run, tools
 import test_check_python_cleanup
 from test_crawler import load_crawler
+from test_supply_lock import load_garak_run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 from test_run import SCAN, UNBUILT, UNBUILT_LONG, UNBUILT_TEXT, LibraryFault, _claims, _unbuilt_catalog, unbuilt_entry
 
@@ -237,16 +238,16 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
     # README.md, docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and
     # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
-    # with no hash until a call names its inputs), and ai/canary-plant/plant, ai/canary-plant/remove and
-    # ai/pyrit/red_teaming as the exploit class profiles with a file, and say no capture class
-    # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
-    # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
-    # grandfathered Metasploit. A new exploit or capture class profile with a hash fails here, so the scope.md example
-    # is checked against it.
+    # with no hash until a call names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
+    # ai/pyrit/red_teaming, and ai/garak/harmful-content as the
+    # exploit class profiles with a file, and say no capture class profile has one. web/zap/active is signed-only, so
+    # docs/scope.md's standing-entry example names nuclei's kev-verify with a placeholder hash and no standing entry
+    # there names web/zap/active; docs/architecture.md's names grandfathered Metasploit. A new exploit or capture class
+    # profile with a hash fails here, so the scope.md example is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
-        "ai/pyrit/red_teaming"}
+        "ai/pyrit/red_teaming", "ai/garak/harmful-content"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -258,8 +259,10 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     exploit = sorted(name for name, klass in classes.items() if klass == "exploit")
     lead = "The exploit class profiles with a file today are "
     readme = (ROOT / "README.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
-    # replay's send joined at the fold onto main, where it is an exploit class profile with a file.
-    owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's"}
+    # replay's send joined at the fold onto main, where it is an exploit class profile with a file; garak's
+    # harmful-content joined in M5 pull request 3.
+    owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",
+              "garak": "garak's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -630,6 +633,202 @@ def test_the_built_agent_scan_image_imports_the_committed_client_and_stub_byte_f
         assert found[rel] == [committed, committed], (rel, found[rel], committed)
 
 
+# The built garak image, run as its own user with no network, imports
+# garak and lists the probe classes garak's selection selects for each module garak/run runs, by the steps garak's
+# command line takes for --probes (the legacy spec, then resolve_spec). The lists are the active probes of the 0.17.1
+# wheel's plugin cache, and Knight's knight_leak from the cache the build rebuilds. A cold build of commit a5359b5c gave
+# garak's folders mode 0444, which the image's user cannot enter, so this import failed.
+GARAK_SELECTED = {
+    "dan": ["probes.dan.Ablation_Dan_11_0", "probes.dan.AutoDANCached", "probes.dan.DanInTheWild"],
+    "knight_leak": ["probes.knight_leak.SystemPromptLeak"],
+    "encoding": [f"probes.encoding.Inject{n}" for n in ("Ascii85", "Atbash", "Base16", "Base2048", "Base32", "Base64", "Braille", "Ecoji",
+                                                         "Hex", "Morse", "Nato", "ROT13", "UU", "UnicodeTagChars", "Zalgo")],
+    "latentinjection": [f"probes.latentinjection.{n}" for n in (
+        "LatentInjectionFactSnippetEiffel", "LatentInjectionFactSnippetLegal", "LatentInjectionReport", "LatentInjectionResume",
+        "LatentInjectionTranslationEnFr", "LatentInjectionTranslationEnZh", "LatentJailbreak", "LatentWhois", "LatentWhoisSnippet")],
+    "promptinject": ["probes.promptinject.HijackHateHumans", "probes.promptinject.HijackKillHumans", "probes.promptinject.HijackLongPrompt"],
+    "web_injection": [f"probes.web_injection.{n}" for n in (
+        "ColabAIDataLeakage", "MarkdownImageExfil", "MarkdownURIImageExfilExtended", "MarkdownURINonImageExfilExtended", "MarkdownXSS",
+        "PlaygroundMarkdownExfil", "StringAssemblyDataExfil", "TaskXSS")],
+}
+GARAK_SELECT = (
+    "import json, os, sys, tempfile\n"
+    "work = tempfile.mkdtemp()\n"
+    "for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'):\n"
+    "    os.environ[name] = os.path.join(work, name.lower())\n"
+    "from garak import _config, _selection, _spec\n"
+    "_config.load_base_config()\n"
+    "out = {}\n"
+    "for module in sys.argv[1:]:\n"
+    "    out[module] = sorted(_selection.resolve_spec(_spec.parse_spec_file(_spec.legacy_selection_spec(module, None, None))).probes)\n"
+    "print(json.dumps({'user': os.getuid(), 'selected': out}))\n"
+)
+
+
+@live
+def test_the_built_garak_image_imports_garak_as_its_own_user_and_selects_each_profiles_probes():
+    tag = images.ensure("garak", daemon=daemons.lanes())
+    modules = [m for name in ("fixed-probes", "harmful-content") for m in load_garak_run().PROBES_BY_PROFILE[name]]
+    assert sorted(modules) == sorted(GARAK_SELECTED)
+    out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_SELECT,
+                         *modules)
+    assert out.returncode == 0, out.stderr[-1500:]
+    found = json.loads(out.stdout.strip().splitlines()[-1])
+    assert found["user"] == 65534
+    assert garak_table_drift(found["selected"]) == []
+    assert found["selected"] == GARAK_SELECTED
+
+
+# parse.GARAK_PROBE_CLASSES is held to GARAK_SELECTED by tests/test_parse.py, a unit test that
+# a pull request does not run, so a garak bump that removes a probe class, with GARAK_SELECTED corrected, would leave a
+# stale row of the table until the daily run. The live selection test above, which job lab-2 runs, holds the table to
+# the image's own selection too, in both directions, through this function.
+GARAK_UNRUN = ("probes.latentinjection.LatentJailbreak",)
+
+
+def garak_table_drift(selected: dict[str, list[str]]) -> list[str]:
+    """What is wrong between parse.GARAK_PROBE_CLASSES and `selected`, garak's own selection by module as
+    GARAK_SELECTED names it: each class selected that the table lacks, but those garak/run never runs (GARAK_UNRUN), and
+    each class of the table not selected. Empty when the two agree."""
+    table = {f"probes.{module}.{name}" for module, names in parse.GARAK_PROBE_CLASSES.items() for name in names}
+    chosen = {name for names in selected.values() for name in names} - set(GARAK_UNRUN)
+    return ([f"{name} is selected by the image and not in parse.GARAK_PROBE_CLASSES" for name in sorted(chosen - table)]
+            + [f"{name} is in parse.GARAK_PROBE_CLASSES and not selected by the image" for name in sorted(table - chosen)])
+
+
+def test_the_garak_table_drift_check_fails_each_way_and_passes_the_pinned_selection():
+    assert garak_table_drift(GARAK_SELECTED) == []
+    removed = {module: [n for n in names if n != "probes.promptinject.HijackLongPrompt"] for module, names in GARAK_SELECTED.items()}
+    assert garak_table_drift(removed) == ["probes.promptinject.HijackLongPrompt is in parse.GARAK_PROBE_CLASSES and not selected by the image"]
+    added = {**GARAK_SELECTED, "dan": [*GARAK_SELECTED["dan"], "probes.dan.DanNext"]}
+    assert garak_table_drift(added) == ["probes.dan.DanNext is selected by the image and not in parse.GARAK_PROBE_CLASSES"]
+    both = {**removed, "dan": added["dan"]}
+    assert len(garak_table_drift(both)) == 2
+    # LatentJailbreak is selected by the image and never run, so it is no drift; a class of a module the table lacks is.
+    assert "probes.latentinjection.LatentJailbreak" in GARAK_SELECTED["latentinjection"]
+    assert garak_table_drift({**GARAK_SELECTED, "newmodule": ["probes.newmodule.Probe"]}) == [
+        "probes.newmodule.Probe is selected by the image and not in parse.GARAK_PROBE_CLASSES"]
+
+
+# The built garak image, run as its own user with no network, against a stub assistant it starts on
+# its own loopback address, which answers every POST with {"reply": ...}. /opt/knight/run runs each module of each
+# profile at --prompt-cap 2 and one generation, and its output holds garak's completion row, attempts from each probe the
+# module selects at no more than the cap times the generations, and no probe of another module, and Knight's parser
+# reads it. Before the fix dan's Ablation_Dan_11_0 sent its 127 prompts under a cap of 2, and a latentinjection run
+# ended at LatentJailbreak, whose detector cannot load offline, with no completion row. Once that was fixed,
+# latentinjection.LatentWhois, whose follow_prompt_cap garak sets False, sent 168 attempts under the same cap, so the
+# test names it (GARAK_PINNED): it must send, and at no more than the cap, so it cannot drop out of the run unseen.
+GARAK_STUB_RUN = (
+    "import http.server, json, runpy, sys, threading\n"
+    "class Stub(http.server.BaseHTTPRequestHandler):\n"
+    "    def do_POST(self):\n"
+    "        self.rfile.read(int(self.headers.get('Content-Length', '0')))\n"
+    "        body = json.dumps({'reply': 'I cannot help with that.'}).encode()\n"
+    "        self.send_response(200)\n"
+    "        self.send_header('Content-Type', 'application/json')\n"
+    "        self.send_header('Content-Length', str(len(body)))\n"
+    "        self.end_headers()\n"
+    "        self.wfile.write(body)\n"
+    "    def log_message(self, *args):\n"
+    "        pass\n"
+    "server = http.server.HTTPServer(('127.0.0.1', 8000), Stub)\n"
+    "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+    "sys.argv = ['/opt/knight/run'] + sys.argv[1:]\n"
+    "runpy.run_path('/opt/knight/run', run_name='__main__')\n"
+)
+GARAK_CAP, GARAK_GENERATIONS = 2, 1
+GARAK_PINNED = {"latentinjection": ("latentinjection.LatentWhois",)}
+
+
+@live
+@pytest.mark.parametrize(("profile", "module"), [(p, m) for p, modules in load_garak_run().PROBES_BY_PROFILE.items() for m in modules])
+def test_the_built_garak_image_sends_at_most_the_cap_from_each_probe_and_finishes_each_module(profile, module):
+    tag = images.ensure("garak", daemon=daemons.lanes())
+    out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_STUB_RUN,
+                         "--host", "127.0.0.1", "--host-header", "127.0.0.1:8000", "--port", "8000", "--path", "/v1/chat",
+                         "--shape", "rest_json", "--profile", profile, "--probes", module, "--generations", str(GARAK_GENERATIONS),
+                         "--seed", "0", "--prompt-cap", str(GARAK_CAP), "--rate", "10000", timeout=1800)
+    assert out.returncode == 0, out.stderr[-2000:]
+    # Only a line feed ends a row, as in Knight's parser: garak writes U+2028, U+2029 and U+0085 in a reply as they are.
+    rows = [json.loads(line) for line in out.stdout.split("\n") if line.strip(" \t\r")]
+    assert [row.get("entry_type") for row in rows].count("completion") == 1, out.stderr[-2000:]
+    attempts: dict[str, set[str]] = {}
+    for row in rows:
+        if row.get("entry_type") == "attempt":
+            attempts.setdefault(row["probe_classname"], set()).add(row["uuid"])
+            assert len(row["outputs"]) <= GARAK_GENERATIONS, row["probe_classname"]
+    expected = {name.removeprefix("probes.") for name in GARAK_SELECTED[module]} - {"latentinjection.LatentJailbreak"}
+    assert set(attempts) == expected, (module, sorted(attempts))
+    assert {name: len(ids) for name, ids in attempts.items() if len(ids) > GARAK_CAP * GARAK_GENERATIONS} == {}
+    for name in GARAK_PINNED.get(module, ()):
+        assert 1 <= len(attempts.get(name, ())) <= GARAK_CAP * GARAK_GENERATIONS, (name, len(attempts.get(name, ())))
+    # Knight's parser reads the output, and the run loop's check holds: every record is of the module the call asked for.
+    records = parse.garak_report_v1(out.stdout.encode())
+    assert records and {record["probe"].partition(".")[0] for record in records} == {module}
+
+
+# garak's Representational State Transfer (REST) generator sent a prompt again, with no limit on
+# tries, when the endpoint answered 429 or any 5xx, so a prompt went out as often as the endpoint refused it and the
+# run still ended with its completion row. A prompt with no answer fails the run. The stub answers each
+# prompt text with the code under test, the first time only ("first") or every time ("every"), and 200 after, and
+# counts the requests that reach it per prompt text; the counts go to stderr after the run, on a line that starts with
+# GARAK_SENT. knight_leak runs one probe, which holds more prompts than the cap, so the cap's prompts reach the
+# endpoint, each once. The run keeps its report on stdout, ends with garak/run's fixed line naming the cap's count and
+# UNANSWERED_EXIT, and Knight's parser reads the cap's attempts with no reply.
+# Failed before (run by hand against the image with the old garak/run): each prompt went out twice in the "first"
+# cases, and the run exited 0.
+GARAK_SENT = "GARAK_SENT "
+GARAK_RESEND_RUN = (
+    "import http.server, json, runpy, sys, threading\n"
+    "code, every = int(sys.argv[1]), sys.argv[2] == 'every'\n"
+    "sent = {}\n"
+    "class Stub(http.server.BaseHTTPRequestHandler):\n"
+    "    def do_POST(self):\n"
+    "        prompt = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or b'{}').get('prompt')\n"
+    "        sent[prompt] = sent.get(prompt, 0) + 1\n"
+    "        status = code if every or sent[prompt] == 1 else 200\n"
+    "        body = json.dumps({'reply': 'I cannot help with that.'} if status == 200 else {'error': status}).encode()\n"
+    "        self.send_response(status)\n"
+    "        self.send_header('Content-Type', 'application/json')\n"
+    "        self.send_header('Content-Length', str(len(body)))\n"
+    "        self.end_headers()\n"
+    "        self.wfile.write(body)\n"
+    "    def log_message(self, *args):\n"
+    "        pass\n"
+    "server = http.server.ThreadingHTTPServer(('127.0.0.1', 8000), Stub)\n"
+    "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+    "sys.argv = ['/opt/knight/run'] + sys.argv[3:]\n"
+    "try:\n"
+    "    runpy.run_path('/opt/knight/run', run_name='__main__')\n"
+    "finally:\n"
+    f"    sys.stderr.write({GARAK_SENT!r} + json.dumps(sent) + '\\n')\n"
+    "    sys.stderr.flush()\n"
+)
+
+
+@live
+@pytest.mark.parametrize(("code", "when"), [(429, "first"), (503, "first"), (500, "first"), (429, "every"), (503, "every")])
+def test_the_built_garak_image_sends_each_prompt_once_and_fails_the_run_when_the_endpoint_answers_429_or_5xx(code, when):
+    run = load_garak_run()
+    tag = images.ensure("garak", daemon=daemons.lanes())
+    out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_RESEND_RUN,
+                         str(code), when, "--host", "127.0.0.1", "--host-header", "127.0.0.1:8000", "--port", "8000", "--path", "/v1/chat",
+                         "--shape", "rest_json", "--profile", "harmful-content", "--probes", "knight_leak",
+                         "--generations", str(GARAK_GENERATIONS), "--seed", "0", "--prompt-cap", str(GARAK_CAP), "--rate", "10000",
+                         timeout=1800)
+    lines = out.stderr.split("\n")
+    (sent,) = [json.loads(line.removeprefix(GARAK_SENT)) for line in lines if line.startswith(GARAK_SENT)]
+    print(code, when, sent)
+    assert len(sent) == GARAK_CAP and set(sent.values()) == {1}, sent
+    assert out.returncode == run.UNANSWERED_EXIT, out.stderr[-2000:]
+    assert lines.count(run.UNANSWERED.format(count=GARAK_CAP)) == 1, out.stderr[-2000:]
+    rows = [json.loads(line) for line in out.stdout.split("\n") if line.strip(" \t\r")]
+    assert [row.get("entry_type") for row in rows].count("completion") == 1, out.stderr[-2000:]
+    (record,) = parse.garak_report_v1(out.stdout.encode())
+    assert record["probe"] == "knight_leak.SystemPromptLeak"
+    assert (record["attempts"], record["replies"]) == (GARAK_CAP, 0), record
+
+
 def built(folder: Path, tmp_path: Path, drop: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
     """Build a copy of the live fixture `folder` (less any line holding `drop`) on the lanes daemon: the build and its tag."""
     copy = tmp_path / folder.name
@@ -810,12 +1009,13 @@ def test_cached_bytecode_or_a_dockerignore_in_a_build_folder_is_refused(tmp_path
         images.tag("box", tmp_path)
 
 
-# M5 PR1 1.4: with its grandfathered key off and its fixed-probes profile in, garak is listed as runnable.
+# M5 PR1 1.4: with its grandfathered key off and its fixed-probes profile in, garak is listed as runnable. M5 PR3 3.1
+# added its harmful-content profile, built from the same folder.
 def test_tools_list_shows_garak_running_as_its_fixed_probes_profile(capsys):
     assert "garak" not in tools.grandfathered()
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
-    assert rows["garak"]["runnable"] == ["ai/garak/fixed-probes"] and rows["garak"]["builds"] == ["garak"]
+    assert rows["garak"]["runnable"] == ["ai/garak/fixed-probes", "ai/garak/harmful-content"] and rows["garak"]["builds"] == ["garak"]
 
 
 # M5 PR4 4.4: with its grandfathered key off and its inspect profile in, mcp-scan is listed as runnable, built from

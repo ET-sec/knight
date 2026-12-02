@@ -83,7 +83,7 @@ Commonly read usage policy pages, to check on the day:
 |----------|------------------------------|---------------|-----------------------------------|
 | [chat.example.com] | [provider] | [Example Corp] | [yes / no] |
 
-These answers become `ai_endpoints` in the scope file (planned). Probe sets that request harmful content categories run only under a signed approval.
+These answers become `ai_endpoints` in the scope file (planned). Probe sets that request harmful content categories need a signed approval unless a standing approval or autonomy level `autonomous` covers it; those cover an unplanned call only when the signed scope also names `off_plan` under `autonomy.allow_never_auto`.
 
 ## 5. Record
 

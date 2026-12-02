@@ -222,6 +222,7 @@ AI_LIVE_TESTS = {
     "live/test_m5_exit.py::test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
     "live/test_m5_exit.py::test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
     "live/test_m5_canary_exit.py::test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup",
+    "live/test_m5_harmful_exit.py::test_each_new_weakness_is_found_live_by_one_signed_scan_and_no_new_marker_leaves_its_paths",
 }
 
 

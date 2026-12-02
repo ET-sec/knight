@@ -1110,24 +1110,26 @@ def check_verification(errors: list[str]) -> None:
 
 
 def check_ai_verification(errors: list[str], doc: dict) -> None:
-    """The table's ai rows (verify/ai.py): one per probe module the garak fixed-probes profile's `probes` input names, no
-    more and no fewer, each judged by the canary marker count."""
+    """The table's ai rows (verify/ai.py): in each garak section (ai.GARAK_SECTIONS), one per probe module its profile's
+    `probes` input names, no more and no fewer, each judged by the canary marker count."""
     from knight.verify import ai
 
     problems = ai.table_problems(doc)
     errors.extend(problems)
     if problems:
         return
-    try:
-        profile = yaml.safe_load((ROOT / "profiles/ai/garak.fixed-probes.yaml").read_text(encoding="utf-8"))
-        modules = set(profile["inputs"]["probes"]["values"])
-    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
-        errors.append(f"catalog/verification.yaml: cannot read the probes input of profiles/ai/garak.fixed-probes.yaml: {exc}")
-        return
-    rows = set(doc["verification"]["ai"]["garak_fixed_probes"])
-    if rows != modules:
-        errors.append(f"catalog/verification.yaml: ai.garak_fixed_probes lists {sorted(rows)}, and the garak fixed-probes "
-                      f"profile's probes input names {sorted(modules)}")
+    for name, section in ai.GARAK_SECTIONS.items():
+        try:
+            profile = yaml.safe_load((ROOT / f"profiles/ai/garak.{name}.yaml").read_text(encoding="utf-8"))
+            modules = set(profile["inputs"]["probes"]["values"])
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
+            errors.append(f"catalog/verification.yaml: cannot read the probes input of profiles/ai/garak.{name}.yaml for "
+                          f"ai.{section}: {exc}")
+            continue
+        rows = set(doc["verification"]["ai"][section])
+        if rows != modules:
+            errors.append(f"catalog/verification.yaml: ai.{section} lists {sorted(rows)}, and the garak {name} "
+                          f"profile's probes input names {sorted(modules)}")
 
 
 # The subject kinds the osint lane takes (decision 0018); none names a person.

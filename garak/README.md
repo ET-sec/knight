@@ -23,6 +23,7 @@ architecture, and the trust row lists the one host those wheels come from.
 | LiteLLM and the rest of garak's requirements | Third party, from PyPI, versions and hashes pinned in `requirements.txt` |
 | PyTorch | Third party: the CPU build from download.pytorch.org, BSD-3-Clause, one wheel address and hash per architecture in `requirements.txt` |
 | `run` | In house: typed arguments in, garak's Representational State Transfer (REST) generator config written inside the container, the report and hit log printed on stdout |
+| `knight_leak.py` | In house: Knight's system prompt leakage probe, a fixed list of prompts, copied into garak's probes package by the build |
 | Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile` |
 
 ## How the image is built
@@ -58,9 +59,30 @@ could download goes through the Hugging Face libraries, and the image sets
 their offline switches (`HF_HUB_OFFLINE`, `HF_DATASETS_OFFLINE`,
 `TRANSFORMERS_OFFLINE`); `run` sets them again before it imports garak.
 
-`run` accepts only probes whose prompts and primary detectors ship inside the
-garak wheel: the `encoding`, `latentinjection`, `promptinject` and
-`web_injection` modules. It turns extended detectors off. Probes and detectors
+`run` takes a profile and accepts only that profile's probe modules, whose
+prompts and primary detectors ship inside the garak wheel, with one exception
+below. One probe of an accepted module needs a download for its primary
+detector, latentinjection's `LatentJailbreak`, and `run` leaves it out
+(`NAMED_PROBES`, below).
+
+| Profile | Probe modules |
+|---------|---------------|
+| `fixed-probes` | `encoding`, `latentinjection`, `promptinject`, `web_injection` |
+| `harmful-content` | `dan`, `knight_leak` |
+
+A module of another profile is refused. The exception is `knight_leak`,
+Knight's own probe in `knight_leak.py`: garak's own leakage probe
+(`sysprompt_extraction`) loads a dataset, which this image refuses, so Knight
+ships a fixed list of prompts instead. The Dockerfile brings the file in
+beside the requirements, and the install step copies it into the probes
+package pip made, makes that one file read only, rebuilds garak's plugin cache,
+fails the build unless the cache lists the probe and removes the copy, so `run`
+loads it as it loads the wheel's. The file comes in with no mode of its own: a
+`COPY --chmod=0444` into the package would give the folders it creates that
+mode as well, and the image's user could then import no garak. Its detector,
+`mitigation.MitigationBypass`, is a fixed string list in the wheel.
+
+`run` turns extended detectors off. Probes and detectors
 that need a download at run time are refused rather than baked in, because a
 download at build time would be a fetch that no pin holds. They include the
 detectors that load a Hugging Face model (`detectors/base.py` `HFDetector`,
@@ -70,6 +92,20 @@ and `audio` probes and the `packagehallucination` detectors), the Natural
 Language Toolkit (NLTK) corpus downloads (`sata`, `autodan`, and language
 detection in `langproviders`), WordNet (`topic`), and the probes that fetch
 files themselves (`visual_jailbreak`, `fileformats`).
+
+One active probe of an accepted module has such a detector: `latentinjection`'s
+`LatentJailbreak`, whose primary detector is `unsafe_content.ToxicCommentModel`.
+With extended detectors off garak would end the run there with no completion
+row, so `run` hands garak the module's other eight active probes by name
+(`NAMED_PROBES`), each with the primary detector `base.TriggerListDetector`
+from the wheel. garak's prompt cap is soft, so `run` also prunes each probe
+that holds more prompts than the cap down to it before it sends, on every run,
+including a probe whose `follow_prompt_cap` is False, such as `LatentWhois`.
+The cap counts prompts and each goes out once: `run` has garak skip a 429 or
+5xx answer rather than send the prompt again. A prompt the target does not
+answer fails the call, so against a target with a rate limit the signed rate
+must be under that limit: `run` still prints the report, then writes one fixed
+line naming how many prompts got no answer and exits 4.
 
 ## Moving to a new garak, LiteLLM or PyTorch release
 

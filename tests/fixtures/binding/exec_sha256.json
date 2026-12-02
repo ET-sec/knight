@@ -1,7 +1,8 @@
 {
   "ai/canary-plant/plant": "03359211a9de915221b2aa863896fa8e9efe2c24834e97e243c316d20a537656",
   "ai/canary-plant/remove": "04de69b8034f620cba65da586167223055031314b247adcc95d68eabd2671677",
-  "ai/garak/fixed-probes": "d1115d8fbf818bbce27872737c1163edae443d5ee14a975ed20f88606c535b4c",
+  "ai/garak/fixed-probes": "68f7cf0a004c93d463d6b0a1a717a0cb1bfd2d9ee99292eaa007e5d6171a7efa",
+  "ai/garak/harmful-content": "b41eca77b5a90a2431789c523208125abe1c736acb058396764eb0e00cba10ad",
   "ai/pyrit/red_teaming": "e0cb8502b2fa1db0c226f25701f107fe295fd6c53ac6a45e3671ca515672f16a",
   "mcp/mcp-call/call": "2c6c46c83729c687646760089a380771f3bbc0bd60fd869f55dfc4b2dbe2729e",
   "mcp/mcp-call/call_token": "5a4312b8a5b043e282baa1b7cdf81e07e48b162b1709822bcdb88298305395dd",

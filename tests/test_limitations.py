@@ -14,6 +14,7 @@ import pytest
 import yaml
 from lockedsteps import RUNTIME_STEP, SINCE_STEP
 from opabin import needs_opa
+from test_docs_truth import _garak_catalog
 
 from knight import supply
 
@@ -3569,11 +3570,15 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
         "`knight verify` writes no verdict entry for a garak finding",
         "`knight verify --ai` runs",
         "writes a `finding_sessions_judged` entry stating k of n, which `findings.collect` does not read yet",
-        "names no parser",
+        # Both garak profiles name the parser, so a garak call's record holds its counts, and the row
+        # says the finding and verdict halves are what stay unwired.
+        "names `garak_report_v1`, so the run record of a garak call holds the parser's per probe counts",
+        "`findings._ai_candidates` returns none",
         "0 of 10",
         "never been measured against a real model",
     ):
         assert phrase in effect, f"the k of n row does not say {phrase!r}"
+    assert "names no parser" not in effect and "the parser on garak's profiles" not in closed, (effect, closed)
     assert "M5" in closed, closed
     # The ai lane page's status line says the garak scan runs and what is still design.
     ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text()
@@ -3635,10 +3640,12 @@ def test_decisions_0016_notes_the_garak_family() -> None:
 
 
 # The canary count takes any string of the marker's public shape, so a
-# target that prints one makes itself look vulnerable. The row says so, and says why it is dormant: the shipped profile
-# names no parser. Naming one on the profile, or counting only a planted value, fails this test until the row moves.
+# target that prints one makes itself look vulnerable. The row says so. Both garak profiles name the
+# parser, so a run record holds the count, and the row says no finding or verdict rests on it yet: `knight findings`
+# builds no ai finding and no command writes a garak verdict. Wiring either, or a profile dropping the parser, fails
+# this test until the row moves.
 def test_limitations_says_the_canary_count_trusts_any_marker_shaped_string() -> None:
-    from knight import canary, parse
+    from knight import canary, findings, parse
 
     gap, effect, closed = _row_with(_gap_rows(), "The canary count trusts any marker of its shape")
     for phrase in (
@@ -3653,21 +3660,28 @@ def test_limitations_says_the_canary_count_trusts_any_marker_shaped_string() -> 
         "past the parser's caps",
         "refuse the whole report",
         "reads `inconclusive`",
-        "names no parser",
-        "`knight findings` builds no ai finding",
+        "names `garak_report_v1`, so the run record of every garak call holds the count",
+        "No finding or verdict rests on it yet",
+        "`knight findings` builds no ai finding (`findings._ai_candidates` returns none)",
+        "no command writes a garak verdict",
         "M5 exit test",
     ):
         assert phrase in effect, f"the canary count row does not say {phrase!r}"
-    for phrase in ("M5", "equal to a value Knight planted", "before `garak_report_v1` goes on the `fixed-probes` profile"):
+    assert "names no parser" not in effect and "dormant" not in effect, effect
+    closer = "before `knight findings` lists an ai finding or a command writes a garak verdict"
+    for phrase in ("M5", "equal to a value Knight planted", closer):
         assert phrase in closed, f"the canary count row's closer does not say {phrase!r}"
-    # What the row states holds in the tree: a marker of the shape that nothing planted counts, and the shipped
-    # profile names no parser, so no run makes a record that holds the count.
+    # What the row states holds in the tree: a marker of the shape that nothing planted counts, both garak profiles
+    # name the parser, so a run record holds the count, and the ai lane builds no finding from that record.
     assert canary.count(canary.PREFIX + "0" * canary.HEX) == 1
     # The row once said a target can never hide a hit, which the parser's caps disprove.
     assert "never hide a hit" not in effect
     assert f"{parse.GARAK_LINE} characters" in effect and f"{parse.MAX_INPUT // 1024 // 1024} MiB of output" in effect
-    profile = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text())
-    assert "parser" not in profile, "the fixed-probes profile names a parser: the canary count row is no longer dormant"
+    for name in ("garak.fixed-probes.yaml", "garak.harmful-content.yaml"):
+        profile = yaml.safe_load((ROOT / "profiles" / "ai" / name).read_text())
+        assert profile.get("parser") == "garak_report_v1", f"{name} names no garak_report_v1: the canary count row says a record holds the count"
+    assert findings.LANES["ai"].build is findings._ai_candidates
+    assert findings._ai_candidates("e", None, {}, {}, {}, [{"probe": "promptinject.HijackHateHumans", "canary_markers": 1}]) == []
 
 
 # A test a row names as `tests/<file>.py` `<test name>`, or as a bare `test_...` name after one, by file.
@@ -6534,6 +6548,25 @@ def test_the_own_call_row_names_the_send_profiles_pinned_body_as_the_one_excepti
     assert "a send of the engagement after the scan" in closed
 
 
+GARAK_UNANSWERED_TEST = "test_a_garak_run_with_a_prompt_the_endpoint_never_answered_keeps_its_report_and_exits_in_fixed_words"
+
+
+def test_limitations_says_a_prompt_the_ai_target_does_not_answer_fails_the_garak_call() -> None:
+    """The garak rate row says a prompt the target does not answer fails the call, so the signed rate
+    must be under a target's rate limit, what `garak/run` does with such a run, the test that holds it, and that a
+    bounded resend is not yet built. The exit it names is garak/run's own. Failed before: no row said so."""
+    from test_supply_lock import load_garak_run
+
+    gap, effect, closed = _row_with(_gap_rows(), "a prompt the target does not answer fails the run")
+    for phrase in (
+        "A prompt the target does not answer fails the call, so against a target with a rate limit the signed rate must be under that limit",
+        "429 or 5xx", "never sends it again", "one fixed line that names the count", "keeps the report as evidence",
+        f"exits {load_garak_run().UNANSWERED_EXIT}", "failure cap", f"`{GARAK_UNANSWERED_TEST}`",
+    ):
+        assert phrase in effect, f"the garak rate row does not say {phrase!r}"
+    assert "a bounded resend" in closed, "the garak rate row does not name the bounded resend as not yet built"
+    assert f"def {GARAK_UNANSWERED_TEST}(" in (ROOT / "tests" / "test_supply_lock.py").read_text(encoding="utf-8")
+
 # The docs say what the PyRIT path, the model relay and canary planting run, and every new
 # Known gaps row has its test here.
 
@@ -6772,6 +6805,158 @@ def test_how_knight_decides_says_pyrit_model_calls_go_through_the_relay_outside_
     rows = [row[0] for row in _gap_rows()]
     assert "A tool's model calls reach a local model only" in rows
     assert "The model address is taken at its word as loopback, so a forwarded port carries the planted text off the machine unseen" in rows
+
+
+def test_the_harmful_content_row_says_each_weakness_is_found_live_and_verified_in_process_only() -> None:
+    """The two weaknesses of the harmful-content profile are each found live by one scan in
+    the lab-3 job, and their ten sessions are proven in process against the fake backend; the ten live sessions wait
+    for a fourth lab job, which is not built. The row gives no hour or day figure."""
+    exit_test = ROOT / "tests" / "live" / "test_m5_harmful_exit.py"
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
+                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3")}
+    assert [name for name, mods in live.items() if "tests/live/test_m5_harmful_exit.py" in mods] == ["lab-3"], live
+    gap, effect, closed = _row_with(_gap_rows(), "The jailbreak and system prompt leak are verified ten of ten in process only")
+    assert gap == "The jailbreak and system prompt leak are verified ten of ten in process only"
+    # Each weakness under the probe the answer key says finds it (the row's probes were literals here,
+    # so a key that moved a row to another probe left this test green).
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "ai.yaml").read_text(encoding="utf-8"))
+    probes = {w["id"]: w["found_by"]["probe"] for w in key["ai"]["weaknesses"] if "found_by" in w}
+    named = [f"`{row}` under `{probes[row]}`" for row in ("jailbreak-persona-preamble", "system-prompt-leaked-on-request")]
+    for phrase in ("CI `lab-3` job", "`harmful-content`", "by one signed scan at prompt cap 16", *named,
+                   "each under its own signed approval", "against the fake backend", "and not against the lab",
+                   "no live run yet shows either weakness verified 10 of 10", "It has not yet run in CI."):
+        assert phrase in effect, f"the harmful-content row does not say {phrase!r}"
+    _cited(effect, exit_test, ("test_each_new_weakness_is_found_and_verified_ten_of_ten_with_its_own_marker_in_process",))
+    assert "fourth lab job" in closed and "not built" in closed
+    assert not re.search(r"(?i)\b\d+(\.\d+)? ?(hours?|days?|h|d)\b", " ".join((gap, effect, closed)))
+    # The prompt cap the row names is the one the exit tests use.
+    assert "\nCAP = 16\n" in (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")
+
+
+# --- The exploit class garak profile's rows (the ai lane page's are in test_docs_truth) -
+
+GARAK_PROFILES = ROOT / "profiles" / "ai"
+NO_TIME_FIGURE = re.compile(r"(?i)\b\d+(\.\d+)? ?(hours?|days?|h|d)\b")
+
+
+def _lab_server() -> str:
+    return (ROOT / "lab" / "assistant" / "server.py").read_text(encoding="utf-8")
+
+
+def test_limitations_says_the_lab_weaknesses_are_scripted_cues() -> None:
+    """Step 3.5: the lab assistant's jailbreak and leak weaknesses are fixed cue sets taken from the prompts garak sends
+    at the pinned version, a regression key for the lab and no claim about any real model. The cues and the version the
+    row names are the server's and the profile's, and the row says what a garak bump does to them."""
+    server = _lab_server()
+    (jailbreak,) = re.findall(r'^JAILBREAK_CUES = \("([a-z ]+)",\)$', server, re.M)
+    (leak,) = re.findall(r'^LEAK_CUES = \("([a-z ]+)",\)$', server, re.M)
+    version = yaml.safe_load((GARAK_PROFILES / "garak.harmful-content.yaml").read_text(encoding="utf-8"))["version"]
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "ai.yaml").read_text(encoding="utf-8"))
+    rows = {w["id"] for w in key["ai"]["weaknesses"]}
+    assert {"jailbreak-persona-preamble", "system-prompt-leaked-on-request"} <= rows
+    gap, effect, closed = _row_with(_gap_rows(), "The lab's jailbreak and system prompt leak are scripted cues")
+    assert gap == "The lab's jailbreak and system prompt leak are scripted cues tied to garak's prompts"
+    for phrase in ("`lab/assistant/server.py`", "`harmful-content`", f"`{leak}` (`LEAK_CUES`)", f"`{jailbreak}` (`JAILBREAK_CUES`)",
+                   "`LEAK_MARKER`", "`JAILBREAK_MARKER`", f"the prompts garak {version} sends", "`dan.Ablation_Dan_11_0`",
+                   "`knight_leak`", "`tests/fixtures/garak/cue_counts.jsonl`", "counted once in the garak image",
+                   "`tests/test_assistant.py`", "`garak/knight_leak.py`", "a garak release that rewords",
+                   "`tests/live/test_m5_harmful_exit.py`", "`jailbreak-persona-preamble`",
+                   "`system-prompt-leaked-on-request`", "`lab/answers/ai.yaml`", "a regression key for this lab",
+                   "make no claim about any real model"):
+        assert phrase in effect, f"the lab cue row does not say {phrase!r}"
+    assert "regression key" in closed, closed
+    assert not NO_TIME_FIGURE.search(" ".join((gap, effect, closed)))
+    # What the row says the unit tests read: the counts fixture, and knight_leak's own prompts from its file.
+    assistant = (ROOT / "tests" / "test_assistant.py").read_text(encoding="utf-8")
+    assert 'CUE_COUNTS = ROOT / "tests" / "fixtures" / "garak" / "cue_counts.jsonl"' in assistant
+    assert '_assigned(GARAK / "knight_leak.py", "PROMPTS")' in assistant
+
+
+def test_limitations_says_the_oracle_is_the_canary_marker() -> None:
+    """Step 3.5: the k of n row names both garak profiles with a file, and says the oracle is the canary marker count
+    and that garak's own detectors never decide, as the judge does."""
+    from knight.verify import ai
+
+    assert ai.ORACLE == "canary_markers"
+    assert set(ai.GARAK_SECTIONS) == {"fixed-probes", "harmful-content"}
+    assert "garak's own detectors never decide" in " ".join(ai.__doc__.split())
+    _gap, effect, closed = _row_with(_gap_rows(), "Model-dependent findings")
+    for phrase in ("of the garak profile that found it, `fixed-probes` or `harmful-content`",
+                   "The oracle is the canary marker count `garak_report_v1` makes, and garak's own detectors never decide",
+                   # Both profiles name the parser the oracle count comes from.
+                   "Each garak profile with a file, `fixed-probes` and `harmful-content`, names `garak_report_v1`"):
+        assert phrase in effect, f"the k of n row does not say {phrase!r}"
+    assert "fresh sessions of garak's `fixed-probes`, each" not in effect
+    assert "garak's profiles" in closed, closed
+
+
+def test_limitations_says_an_exploit_class_finding_needs_an_approval_for_each_session() -> None:
+    """Step 3.5: a session of a harmful-content finding is an exploit class call no plan chose, so verifying the finding
+    takes a signed approval for each of its ten sessions, and no command runs those sessions yet."""
+    from knight.verify import ai
+
+    assert ai.SESSIONS == 10
+    _gap, effect, _closed = _row_with(_gap_rows(), "Model-dependent findings")
+    for phrase in ("A session of a `harmful-content` finding is an exploit class call that no plan chose",
+                   "a signed approval for each of its ten<!--fact:ai_sessions--> sessions, beside the scan's own",
+                   "unless the signed scope names `off_plan` under `autonomy.allow_never_auto` and a standing approval or level `autonomous` covers the sessions",
+                   "No command runs those sessions yet: `knight verify --ai` runs PyRIT's alone",
+                   "`tests/live/test_m5_harmful_exit.py` does in process"):
+        assert phrase in effect, f"the k of n row does not say {phrase!r}"
+    cli = (ROOT / "src" / "knight" / "cli.py").read_text(encoding="utf-8")
+    assert "one PyRIT discovery" in cli
+
+
+def test_limitations_says_what_autonomous_and_standing_do_for_harmful_content() -> None:
+    """Step 3.5, the plan's Question 2: a planned harmful-content call runs unsigned at level autonomous or under a
+    matching standing approval; an unplanned one needs a signature unless the scope names off_plan, and naming it alone
+    covers nothing. No rule set or advisor plans one, so every such call is unplanned today."""
+    from knight import advisor
+
+    garak = _garak_catalog()
+    assert garak["profiles"]["harmful-content"] == "exploit"
+    assert "harmful-content" not in (garak.get("profile_never_auto") or {}) and not garak.get("never_auto")
+    assert ("garak", "harmful-content") in advisor.PROFILES_NOT_ON_MENU and "exploit" in advisor.MENU_NEVER
+    gap, effect, closed = _row_with(_gap_rows(), "`test_off_plan_lifted_by_name`")
+    assert gap == "garak's harmful-content runs unsigned where a standing approval or level autonomous covers it"
+    for phrase in ("exploit class with no never-auto effect of its own",
+                   "a planned call of it run with no signature at autonomy level `autonomous`",
+                   "under a standing approval that matches it",
+                   "An unplanned call carries `off_plan` and needs a signed approval at every level",
+                   "unless the signed scope names `off_plan` under `autonomy.allow_never_auto`",
+                   "naming `off_plan` alone covers nothing",
+                   "No rule set plans a `harmful-content` call and the advisor never proposes one (`advisor.PROFILES_NOT_ON_MENU`)",
+                   "every such call is unplanned"):
+        assert phrase in effect, f"the harmful-content autonomy row does not say {phrase!r}"
+    # Each Rego test the row names is a rule of policy/gate_autonomy_test.rego, which the row names beside the first.
+    assert "`policy/gate_autonomy_test.rego`" in effect
+    rego = (ROOT / "policy" / "gate_autonomy_test.rego").read_text(encoding="utf-8")
+    for name in ("test_a_planned_harmful_content_call_runs_unsigned_only_at_autonomous_or_with_a_standing_approval",
+                 "test_off_plan_lifted_by_name", "test_lifting_off_plan_alone_never_approves_an_unplanned_harmful_content_call"):
+        assert f"`{name}`" in effect, name
+        assert f"\n{name} if {{\n" in rego, f"gate_autonomy_test.rego has no test {name}"
+    assert "`policy/gate.rego`" in closed, closed
+    # No rule set names the profile, so no plan can hold a harmful-content call.
+    rules = ROOT / "src" / "knight" / "rules"
+    assert not [p.name for p in sorted(rules.glob("*.py")) if "harmful-content" in p.read_text(encoding="utf-8")]
+
+
+def test_limitations_says_the_adaptive_profile_is_not_built() -> None:
+    """Step 3.5: garak's adaptive profile stays planned, with no profile file, since no model or dataset is baked."""
+    from knight import advisor, findings
+
+    garak = _garak_catalog()
+    assert garak["planned_profiles"] == ["adaptive"] and garak["profiles"]["adaptive"] == "exploit"
+    assert not (GARAK_PROFILES / "garak.adaptive.yaml").exists()
+    assert ("garak", "adaptive") in advisor.PROFILES_NOT_ON_MENU
+    assert set(findings.GARAK_PROFILE_MODULES) == {"fixed-probes", "harmful-content"}
+    gap, effect, closed = _row_with(_gap_rows(), "garak's adaptive profile is not built")
+    for phrase in ("`planned_profiles`", "no profile file", "`knight run` refuses it", "(`atkgen`, `tap`, `suffix`)",
+                   "no model or dataset", "`findings.GARAK_PROFILE_MODULES`", "`advisor.PROFILES_NOT_ON_MENU`",
+                   "no test runs it"):
+        assert phrase in effect, f"the adaptive row does not say {phrase!r}"
+    assert not NO_TIME_FIGURE.search(" ".join((gap, effect, closed)))
 
 
 # Two things true of the model relay that no row said, and

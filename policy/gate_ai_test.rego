@@ -25,7 +25,8 @@ ai_scope := object.union(g.scope, {"ai_endpoints": [endpoint]})
 
 probe := object.union(g.recon, {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "egress_port": 8080, "ai_endpoint": "assistant"})
 
-harmful := object.union(object.remove(probe, ["egress_port"]), {"profile": "harmful-content"})
+# harmful-content is single_port too, so its call carries the endpoint's port as egress_port, as fixed-probes' does.
+harmful := object.union(probe, {"profile": "harmful-content"})
 
 allowed(i, s) if gate.allow with input as i with data.scope as s with time.now_ns as g.noon
 
@@ -49,7 +50,7 @@ test_garak_with_a_listed_endpoint_is_allowed if {
 	allowed(probe, ai_scope)
 	count(reasons(probe, ai_scope)) == 0
 	data.catalog.tools.garak.endpoint_bound == true
-	data.catalog.tools.garak.single_port == ["fixed-probes"]
+	data.catalog.tools.garak.single_port == ["fixed-probes", "harmful-content"]
 }
 
 test_garak_without_an_endpoint_id_is_denied if {
@@ -129,8 +130,8 @@ test_needs_signature_follows_the_endpoint_rule if {
 	not allowed(harmful, ai_scope)
 	plannable(harmful, ai_scope)
 
-	# It reaches the whole address, so it carries no egress_port and the entry's port is not compared.
-	plannable(harmful, object.union(g.scope, {"ai_endpoints": [object.union(endpoint, {"port": 9999})]}))
+	# It reaches one port, so an entry listening on another port than the call's egress_port is never plannable.
+	not plannable(harmful, object.union(g.scope, {"ai_endpoints": [object.union(endpoint, {"port": 9999})]}))
 
 	# An endpoint the scope does not list, or no endpoint id, is never plannable.
 	not plannable(object.union(harmful, {"ai_endpoint": "other"}), ai_scope)
@@ -154,4 +155,62 @@ test_endpoint_bound_reads_only_in_the_ai_lane if {
 	call := object.union(g.recon, {"tool": "playwright"})
 	gate.allow with input as object.union(call, {"lane": "web"}) with data.scope as g.scope with time.now_ns as g.noon with data.catalog.tools as tools
 	not gate.allow with input as object.union(call, {"lane": "ai"}) with data.scope as g.scope with time.now_ns as g.noon with data.catalog.tools as tools
+}
+
+# --- harmful-content --------------------------------------------------------
+
+# garak's harmful-content profile is exploit class and single_port. With no approval it is denied for the exploit
+# sentence alone and can be planned and signed; an approval binds this profile, the arguments and what runs, and never
+# lifts an endpoint rule. Each refusal test holds that the same call is allowed before the one change it makes.
+exploit_reason := "\"garak\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+
+harmful_call := object.union(harmful, {"args_sha256": "aaa", "exec_sha256": "eee"})
+
+harmful_approval := object.union(g.signoff, {"lane": "ai", "tool": "garak", "profile": "harmful-content"})
+
+signed_harmful := object.union(harmful_call, {"approval": harmful_approval})
+
+test_harmful_content_without_an_approval_is_denied_for_the_exploit_sentence_alone if {
+	allowed(signed_harmful, ai_scope)
+	not allowed(harmful_call, ai_scope)
+	reasons(harmful_call, ai_scope) == {exploit_reason}
+	plannable(harmful_call, ai_scope)
+}
+
+test_harmful_content_with_a_matching_signed_approval_is_allowed if {
+	allowed(signed_harmful, ai_scope)
+	count(reasons(signed_harmful, ai_scope)) == 0
+	data.catalog.tools.garak.profiles["harmful-content"] == "exploit"
+}
+
+test_an_approval_for_another_garak_profile_or_hash_never_covers_harmful_content if {
+	allowed(signed_harmful, ai_scope)
+	every a in [
+		object.union(harmful_approval, {"profile": "fixed-probes"}),
+		object.union(harmful_approval, {"profile": "adaptive"}),
+		object.union(harmful_approval, {"args_sha256": "bbb"}),
+		object.union(harmful_approval, {"exec_sha256": "fff"}),
+	] {
+		not allowed(object.union(harmful_call, {"approval": a}), ai_scope)
+		reasons(object.union(harmful_call, {"approval": a}), ai_scope) == {exploit_reason}
+	}
+}
+
+test_an_approval_does_not_lift_an_unlisted_endpoint_or_an_unaccepted_provider_risk if {
+	allowed(signed_harmful, ai_scope)
+	not allowed(signed_harmful, g.scope)
+	reasons(signed_harmful, g.scope) == {unlisted("assistant")}
+	not allowed(object.union(signed_harmful, {"ai_endpoint": "other"}), ai_scope)
+	reasons(object.union(signed_harmful, {"ai_endpoint": "other"}), ai_scope) == {unlisted("other")}
+	refused := object.union(g.scope, {"ai_endpoints": [object.union(endpoint, {"provider_risk_accepted": false})]})
+	not allowed(signed_harmful, refused)
+	reasons(signed_harmful, refused) == {risk_not_accepted("assistant")}
+}
+
+test_harmful_content_is_single_port_and_a_call_without_egress_port_is_denied_for_it if {
+	"harmful-content" in data.catalog.tools.garak.single_port
+	allowed(signed_harmful, ai_scope)
+	portless := object.remove(signed_harmful, ["egress_port"])
+	not allowed(portless, ai_scope)
+	reasons(portless, ai_scope) == {"profile \"harmful-content\" of \"garak\" reaches one port, and the call carries no egress_port from 1 to 65535 for the egress guard"}
 }

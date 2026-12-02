@@ -37,11 +37,13 @@ sending to the gateway, off the lab or on a flow Knight's side never opened; an 
 is refused before anything starts, by the run loop for a target with no entry and by the gate for a port the entry
 does not name.
 
-Two gaps of this pull request are bridged here and nowhere else. The fixed-probes profile names no parser yet, so the
-test reads each session's stored evidence with garak_report_v1 itself, and asserts the record carries no `probes`, so
-the day the parser is wired this test fails until it checks the two agree. `knight findings` builds no ai finding and `knight verify` writes no ai verdict entry
-yet, so the test builds the candidate and the verdict with findings.candidate_ai and verify/ai.py, and the
-verification names the chain entry after the last session, as a verdict entry written there would.
+The fixed-probes profile names garak_report_v1, so each run's record holds the probes the run loop parsed from the
+run's output. The test reads each run's stored evidence with garak_report_v1 itself as well and asserts the record's
+`probes` equal what it read, each with the call's target the run loop adds, so a record and its own evidence agree.
+One gap of this pull request is bridged here and nowhere else: `knight findings` builds no ai finding and `knight
+verify` writes no ai verdict entry yet, so the test builds the candidate and the verdict with findings.candidate_ai and
+verify/ai.py, and the verification names the chain entry after the last session, as a verdict entry written there
+would.
 
 Opt in with KNIGHT_LAB_TESTS=1. The witness half needs the capture the lab-2 job records (KNIGHT_WITNESS_PCAP) and
 uploads as its capture-witness-lab-2 artifact; off CI it prints that it was skipped. Every docker command goes through livelab.docker.
@@ -197,10 +199,11 @@ def vouched_run(eng: str, run_id: str) -> tuple[dict[str, Any], dict[str, Any], 
     name = data["record"]
     digest = reader.evidence_digest(body, name)
     parsed: list[dict[str, Any]] = parse.parse("garak_report_v1", sealed.evidence_bytes(eng, digest))
-    # A deviation of this pull request: profiles/ai/garak.fixed-probes.yaml names no parser, so the run loop never
-    # calls garak_report_v1 and the record carries no `probes`. The day the profile names the parser, this fails, and
-    # it becomes `assert body["probes"] == parsed`, so the record and its own evidence must agree.
-    assert "probes" not in body, f"record {name} carries probes: the profile now names its parser, so check they agree"
+    # Both garak profiles name garak_report_v1, so the run loop parsed the same evidence into the record's `probes`,
+    # putting the call's target on each record as it does on every routed record. The record and its own evidence
+    # must agree.
+    assert body["parser"] == "garak_report_v1", f"record {name} was not read by garak_report_v1"
+    assert body["probes"] == [{"target": body["call"]["target"], **r} for r in parsed], f"record {name} disagrees with its evidence"
     source = {"run_id": data["run_id"], "chain_seq": entry["seq"], "record": name, "record_sha256": data["record_sha256"],
               "evidence_sha256": digest, "resolved_address": body["call"]["resolved_address"]}
     return source, body, parsed
