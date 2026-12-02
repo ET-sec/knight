@@ -510,17 +510,26 @@ def test_a_request_line_that_is_not_three_words_gets_no_reply_and_no_line(tmp_pa
     # image's 3.15.2, the versions run, as is any other line that is not three words: no reply, no line, the connection
     # closed. Python 3.12's base handler took the first as a GET and wrote a line; the base handler answered the other
     # two with a 400.
+    assert _sent_then_closed(tmp_path, line.encode()) == (b"", "")
+
+
+def _sent_then_closed(tmp_path, data: bytes) -> tuple[bytes, str]:
+    """Send `data` to a fresh listener on one connection, close the write side, and give what came back before the
+    listener closed and the log it wrote once every handler finished."""
     import socket
 
     oast = listener()
     server, log, port = served(oast, tmp_path)
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
-            conn.sendall(line.encode())
-            conn.shutdown(socket.SHUT_WR)
-            assert _read_to_end(conn) == b""
+            try:
+                conn.sendall(data)
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # the listener closed on bytes it will never read, which resets the connection
+            got = _read_to_end(conn)
         _ended(server)
-        assert log.getvalue() == ""
+        return got, log.getvalue()
     finally:
         server.shutdown()
         server.server_close()
@@ -540,6 +549,7 @@ def test_a_request_line_that_is_not_three_words_after_a_kept_alive_request_ends_
             while not reply.endswith(b"\r\n\r\n"):
                 reply += conn.recv(1)
             assert reply.startswith(b"HTTP/1.1 200 ") and b"Content-Length: 0\r\n" in reply, reply
+            assert b"Connection: close" not in reply, reply
             conn.sendall(f"GET /x\r\nGET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             assert _read_to_end(conn) == b""
         _ended(server)
@@ -652,6 +662,367 @@ def test_a_normal_callback_with_a_token_still_writes_its_one_line(tmp_path, monk
         server.server_close()
     (line,) = [json.loads(line) for line in log.getvalue().splitlines()]
     assert (line["index"], line["method"], line["token"]) == (0, "GET", TOKEN), line
+
+
+@pytest.mark.parametrize("sent", [
+    f"GET /{TOKEN} HTTP/1.1",
+    f"GET /{TOKEN} HTTP/1.",
+    f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n",
+    f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\n",
+    f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
+], ids=["request-line-cut-before-its-line-feed", "version-cut-short-gets-no-400", "head-with-no-blank-line",
+        "head-with-no-blank-line-gets-no-100-continue", "body-shorter-than-its-length"])
+def test_a_request_a_close_cut_short_gets_no_reply_and_no_line(tmp_path, sent):
+    # A caller that closes its own write side before its request
+    # is whole (a request line with no line feed, a head with no blank line after it, a body shorter than its declared
+    # length) got a 200 and a line, or the base handler's 400 or interim 100, though the listener says it records only
+    # what it read whole. It now gets nothing. The first case is refused twice over: the line feed check, and the head
+    # read that then meets the end of the stream; the second shows the line feed check alone, with no 400 before it.
+    assert _sent_then_closed(tmp_path, sent.encode()) == (b"", "")
+
+
+SMUGGLED = "GET /beefbeef-beef-beef-beef-beefbeefbeef HTTP/1.1\r\nHost: x\r\n\r\n"  # a whole request sent as a body
+
+
+def _smuggled_at_the_cap(oast) -> bytes:
+    """A POST whose declared body runs past the 64 KiB the listener reads, with the bytes up to exactly where the
+    listener's read of the body stops, so a listener that kept the connection open would read what follows as the next
+    request. The head is counted as sent, as the listener counts it."""
+    head = b"POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: 999999\r\n\r\n"
+    return head + b"a" * (oast.MAX_REQUEST - len(head))
+
+
+@pytest.mark.parametrize("first,method", [
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\n\r\n", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: -5\r\n\r\n", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\nabc", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: 3abc\r\n\r\nabc", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: 3, 3\r\n\r\nabc", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n", "POST"),
+    ("past the cap", "POST"),
+    (f"GET /cb HTTP/1.1\r\nContent-Type: multipart/mixed; boundary=x\r\n--x--\r\nContent-Length: {len(SMUGGLED)}\r\n\r\n", "GET"),
+    (f"GET /cb HTTP/1.1\r\n Content-Length: {len(SMUGGLED)}\r\nHost: x\r\n\r\n", "GET"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nTRANSFER-ENCODING: chunked\r\ncontent-length: 0\r\n\r\n", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: 3 \r\n\r\nabc", "POST"),
+    ("POST /cb HTTP/1.1\r\nHost: x\r\nContent-Length: " + "9" * 5000 + "\r\n\r\n", "POST"),
+    (f"GET /cb HTTP/1.1\r\nHost: x\r\nX-A: a\rContent-Length: {len(SMUGGLED)}\r\n\r\n", "GET"),
+], ids=["transfer-encoding", "transfer-encoding-and-a-length", "no-content-length", "negative-length", "length-not-a-number",
+        "length-with-a-sign", "length-with-a-tail", "length-listed-twice-in-one-field", "two-lengths", "body-past-the-cap",
+        "length-in-a-line-the-email-package-takes-as-a-multipart-epilogue", "length-in-a-first-line-that-is-a-continuation",
+        "field-names-in-other-cases", "length-with-trailing-space", "length-of-5000-digits",
+        "length-after-a-bare-carriage-return-in-a-line"])
+def test_bytes_the_listener_did_not_read_as_a_body_are_never_read_as_a_next_request(tmp_path, first, method):
+    # After a request whose body the listener did not read to its end by one plain declared
+    # length, or whose head holds a line that is not a plain field, the bytes that follow were parsed as a next request on
+    # the kept-alive connection, so a token that was only ever in a body was recorded as a callback. Each such request
+    # still writes its one line, its reply says Connection: close, and its connection is closed.
+    oast = listener()
+    lead = _smuggled_at_the_cap(oast) if first == "past the cap" else first.encode()
+    got, log = _sent_then_closed(tmp_path, lead + SMUGGLED.encode())
+    assert got.count(b"HTTP/1.1 200 ") <= 1, got
+    assert not got or b"\r\nConnection: close\r\n" in got, got
+    lines = [json.loads(line) for line in log.splitlines()]
+    assert [(line["index"], line["method"], line["token"]) for line in lines] == [(0, method, None)], lines
+    if first == "past the cap":
+        # The read stopped exactly where the smuggled request begins: what was kept is the cap's length of the POST.
+        kept = (tmp_path / "raw" / lines[0]["interaction_sha256"]).read_bytes()
+        assert kept == lead and len(kept) == oast.MAX_REQUEST
+
+
+@pytest.mark.parametrize("pair", [
+    f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n" + SMUGGLED,
+    f"HEAD /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n" + SMUGGLED,
+    f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc" + SMUGGLED,
+    f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc" + SMUGGLED,
+    f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\nContent-Type: message/http\r\nContent-Length: 3\r\n\r\nabc" + SMUGGLED,
+    f"GET /{TOKEN} HTTP/1.1\nHost: x\n\n" + SMUGGLED.replace("\r\n", "\n"),
+    f"GET /{TOKEN} HTTP/1.1\r\nX-A: {'a' * 40000}\r\n\r\n" + SMUGGLED.replace("Host: x", f"X-A: {'a' * 40000}"),
+    f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\ncontent-length:  \t3\r\n\r\nabc" + SMUGGLED,
+], ids=["get-then-get", "head-then-get", "post-with-its-body-then-get", "post-after-100-continue-then-get",
+        "post-of-a-message-type-then-get", "bare-line-feeds", "two-heads-each-under-64-kib-past-it-together",
+        "lower-case-length-with-space-and-tab-before-its-digits"])
+def test_a_request_read_whole_keeps_its_connection_for_the_next(tmp_path, pair):
+    # The control: a request whose every byte was read as itself leaves its connection open, so
+    # the request after it on the same connection is a real one and writes its own line.
+    got, log = _sent_then_closed(tmp_path, pair.encode())
+    assert got.count(b"HTTP/1.1 200 ") == 2 and b"Connection: close" not in got, got
+    tokens = [json.loads(line)["token"] for line in log.splitlines()]
+    assert tokens == [TOKEN, "beefbeef-beef-beef-beef-beefbeefbeef"], tokens
+
+
+@pytest.mark.parametrize("field,kept_alive", [(b"X-\xe9: a", False), (b"X-A: a\x0bb:c", True)],
+                         ids=["name-outside-ascii", "value-with-a-vertical-tab"])
+def test_a_head_the_email_package_cannot_write_back_still_records_the_callback(tmp_path, field, kept_alive):
+    # The email package cannot write a head back to bytes
+    # when a header name holds a byte outside ASCII, or a value holds a vertical tab its folding splits on, so the
+    # handler raised before its line and a real callback was lost. The raw bytes are now the head as it was sent, never
+    # the package's rewrite, and the callback is recorded. The listener frames the body by its own reading of the head
+    # as sent, so the Content-Length after the odd line frames the body in both cases, and the request sent
+    # as that body is read as the body, never as a next request. A name outside the field characters is not a plain
+    # field, so its connection is then closed; a vertical tab in a value leaves the field plain and the connection open.
+    import hashlib
+
+    head = f"GET /{TOKEN} HTTP/1.1\r\n".encode() + field + b"\r\nHost: x\r\n" + f"Content-Length: {len(SMUGGLED)}\r\n\r\n".encode()
+    got, log = _sent_then_closed(tmp_path, head + SMUGGLED.encode())
+    assert got.startswith(b"HTTP/1.1 200 ") and (b"\r\nConnection: close\r\n" in got) is not kept_alive, got
+    (line,) = [json.loads(line) for line in log.splitlines()]
+    assert (line["index"], line["token"]) == (0, TOKEN), line
+    kept = (tmp_path / "raw" / line["interaction_sha256"]).read_bytes()
+    assert kept == head + SMUGGLED.encode(), kept
+    assert hashlib.sha256(kept).hexdigest() == line["interaction_sha256"]
+
+
+def test_the_reaper_marks_a_socket_before_the_handler_reads_what_its_shut_cut(tmp_path, monkeypatch):
+    # The reaper's own mark had no test that failed without it, since past its deadline a socket
+    # is expired by the clock as well. The handler of a body the reaper cut reads the mark at its check: the reaper set it
+    # under the deadlines lock before the shut that ended the handler's read.
+    import socket
+    import time
+
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+    # The deadline is moved to 0.3 s once the head is read, so a slow start of this test cannot let the reaper shut the
+    # connection before the request arrives (the connection's own 10 s deadline runs from its start).
+    real_read = oast._Handler._read
+
+    def read(self):
+        with server._deadlines_lock:
+            server._deadlines[self.connection] = time.monotonic() + 0.3
+        return real_read(self)
+
+    monkeypatch.setattr(oast._Handler, "_read", read)
+    marked = []
+    real_expired = server.expired
+
+    def expired(sock):
+        with server._deadlines_lock:
+            marked.append(sock in server._cut)
+        return real_expired(sock)
+
+    server.expired = expired
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(f"POST /{TOKEN} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc".encode())
+            assert _read_to_end(conn) == b""
+        _ended(server)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert marked == [True]
+    assert log.getvalue() == ""
+
+
+def test_closing_the_server_ends_its_reaper(tmp_path, monkeypatch):
+    # Every server a test started left its reaper reading the clock for the
+    # rest of the process, so tests/test_lab.py's test_up_net_fails_when_juice_shop_never_becomes_healthy, which swaps
+    # the clock for a counted one, ran out of it when it followed this module on one worker.
+    # server_close waits for the reaper, so it reads the clock no more once the close returns: with the reaper held in
+    # its read of the clock (a gate only the reaper's thread meets), the close does not return until that read ends.
+    import threading
+    import time
+    import types
+
+    oast = listener()
+    gate, held = threading.Event(), threading.Event()
+    reaper: list[threading.Thread] = []
+
+    def monotonic():
+        if reaper and threading.current_thread() is reaper[0]:
+            held.set()
+            assert gate.wait(10)
+        return time.monotonic()
+
+    monkeypatch.setattr(oast, "time", types.SimpleNamespace(monotonic=monotonic, sleep=time.sleep))
+    server, log, port = served(oast, tmp_path)
+    reaper.append(server._reaper)
+    assert server._reaper.is_alive()
+    closing = threading.Thread(target=server.server_close)
+    try:
+        server.shutdown()
+        assert held.wait(5), "the reaper never read the clock"
+        closing.start()
+        closing.join(0.5)
+        assert closing.is_alive() and server._reaper.is_alive()
+    finally:
+        gate.set()
+        if closing.is_alive():
+            closing.join(5)
+        else:
+            server.server_close()  # a test that failed before the close still ends the reaper
+    assert not closing.is_alive() and not server._reaper.is_alive()
+
+
+def test_a_request_already_read_when_the_server_closes_writes_no_line(tmp_path, monkeypatch):
+    # The close marks every watched connection as well as shutting it, so a handler that had read
+    # its whole request before the close, and was still making its record, writes no line after it.
+    import socket
+    import threading
+    import time
+
+    oast = listener()
+    making, release = threading.Event(), threading.Event()
+    real_record = oast.record
+
+    def record(index, raw_method, target, raw):
+        making.set()
+        assert release.wait(10)
+        return real_record(index, raw_method, target, raw)
+
+    monkeypatch.setattr(oast, "record", record)
+    server, log, port = served(oast, tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+            try:
+                conn.sendall(f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                assert making.wait(5), "the request never reached its record"
+                server.shutdown()
+                server.server_close()
+            finally:
+                release.set()
+            assert _read_to_end(conn) == b""
+        until = time.monotonic() + 5
+        while server._deadlines and time.monotonic() < until:
+            time.sleep(0.01)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert log.getvalue() == ""
+
+
+def test_a_connection_watched_after_the_close_began_is_cut_at_once(tmp_path):
+    # A handler that starts after server_close swept the watched connections would get a
+    # fresh deadline, no mark and no reaper. watch() now marks and shuts such a connection at once.
+    import socket
+
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+    server.shutdown()
+    server.server_close()
+    left, right = socket.socketpair()
+    try:
+        right.settimeout(3)
+        server.watch(left)
+        assert left in server._cut and server.expired(left)
+        assert right.recv(1) == b""
+        server.unwatch(left)
+    finally:
+        left.close()
+        right.close()
+
+
+@pytest.mark.parametrize("lines,reply", [([b"X-A: " + b"a" * 30000] * 3, b""), ([b"X-A: " + b"a" * 70000], b"HTTP/1.1 431 ")],
+                         ids=["head-past-64-kib-in-all", "one-head-line-past-64-kib"])
+def test_a_head_past_64_kib_is_read_no_further_and_writes_no_line(tmp_path, lines, reply):
+    # The reader keeps the head as sent, so a head of 100 lines of 64 KiB was a
+    # copy of some 6.4 MiB per connection beside the email package's, under a 128 MB container limit. A head past 64 KiB
+    # in all is read no further and refused as cut short, with no reply and no line; one line past 64 KiB is the base
+    # handler's, which answers its fixed 431, and writes no line either.
+    head = f"GET /{TOKEN} HTTP/1.1\r\n".encode() + b"".join(line + b"\r\n" for line in lines) + b"Host: x\r\n\r\n"
+    got, log = _sent_then_closed(tmp_path, head)
+    assert got.startswith(reply) and (reply or got == b""), got
+    assert log == ""
+
+
+@pytest.mark.parametrize("total", [65533, 65534, 65535, 65536, 65537])
+def test_a_head_at_the_64_kib_boundary_leaves_the_next_request_readable(tmp_path, total):
+    # The reader's count of a head was reset only once the next request
+    # line had been read, so a whole head of 65536 or 65537 bytes left the count at the cap and the next request line
+    # read as the end of the stream: one line, a 200 with no Connection: close, then a silent drop. The count now starts
+    # again when a request ends, so either both requests write their lines, or the first one's reply closes the
+    # connection and says so.
+    field = b"X-A: " + b"a" * (total - 9) + b"\r\n"
+    head = f"GET /{TOKEN} HTTP/1.1\r\n".encode() + field + b"\r\n"
+    assert len(field) + 2 == total
+    got, log = _sent_then_closed(tmp_path, head + SMUGGLED.encode())
+    tokens = [json.loads(line)["token"] for line in log.splitlines()]
+    told = b"\r\nConnection: close\r\n" in got
+    assert (tokens == [TOKEN, "beefbeef-beef-beef-beef-beefbeefbeef"] and got.count(b"HTTP/1.1 200 ") == 2 and not told) or (
+        tokens == [TOKEN] and got.count(b"HTTP/1.1 200 ") == 1 and told), (tokens, got)
+
+
+@pytest.mark.parametrize("byte", [0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85], ids=["vt", "ff", "fs", "gs", "rs", "nel"])
+def test_a_line_break_the_email_package_might_take_in_a_value_never_hides_a_length(tmp_path, byte):
+    # The unconfirmed item 3: the framing decision rested on the email package reading each plain field line
+    # as one field. If a Python's package split a value on one of these bytes, the Content-Length after it would be lost
+    # and the body read as a next request. The framing is now taken from the head lines as sent, with the listener's own
+    # match, so the body of this GET is read as its body on any Python, and its token is never recorded.
+    head = f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\nX-A: a".encode() + bytes([byte]) + f"foo\r\nContent-Length: {len(SMUGGLED)}\r\n\r\n".encode()
+    got, log = _sent_then_closed(tmp_path, head + SMUGGLED.encode())
+    tokens = [json.loads(line)["token"] for line in log.splitlines()]
+    assert tokens == [TOKEN] and got.count(b"HTTP/1.1 200 ") == 1, (tokens, got)
+
+
+def test_a_head_past_the_cap_reads_no_body_and_closes_the_connection(tmp_path):
+    # A request line of some 60 KiB and a head of some 6 KiB pass MAX_REQUEST together, so no byte of
+    # the body is read (the read is max(0, ...) of a negative room), the request still writes its line, and the
+    # connection is closed, so the declared body is never read as a next request.
+    head = (f"POST /{TOKEN}/{'a' * 60000} HTTP/1.1\r\nHost: x\r\nX-B: {'b' * 6000}\r\nContent-Length: 3\r\n\r\nabc").encode()
+    got, log = _sent_then_closed(tmp_path, head + SMUGGLED.encode())
+    assert got.count(b"HTTP/1.1 200 ") == 1 and b"\r\nConnection: close\r\n" in got, got
+    assert [json.loads(line)["token"] for line in log.splitlines()] == [TOKEN]
+
+
+def test_the_reaper_shuts_a_late_socket_while_it_holds_the_deadlines_lock(tmp_path):
+    # A handler that reads the mark must see every shut made before its read, so the reaper marks and
+    # shuts under one hold of the lock. A stand-in socket past its deadline records whether the lock was held at its shut.
+    import time
+
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+
+    class Late:
+        held = None
+
+        def shutdown(self, how):
+            Late.held = server._deadlines_lock.locked()
+
+    late = Late()
+    try:
+        with server._deadlines_lock:
+            server._deadlines[late] = time.monotonic() - 1
+        until = time.monotonic() + 5
+        while Late.held is None and time.monotonic() < until:
+            time.sleep(0.01)
+        server.unwatch(late)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert Late.held is True
+
+
+def test_closing_the_server_shuts_every_watched_connection(tmp_path):
+    # server_close ended the reaper while handlers still ran, so a request
+    # finished after the close still wrote its line, and a trickling caller kept its handler past its deadline. The close
+    # now marks and shuts every watched connection: the request finished after it writes no line, and the caller sees
+    # its connection end at the close.
+    import socket
+    import time
+
+    oast = listener()
+    server, log, port = served(oast, tmp_path)
+    conn = socket.create_connection(("127.0.0.1", port), timeout=3)
+    try:
+        conn.sendall(f"GET /{TOKEN} HTTP/1.1\r\nHost: x\r\n".encode())
+        until = time.monotonic() + 5
+        while not server._deadlines and time.monotonic() < until:
+            time.sleep(0.01)
+        server.shutdown()
+        closed_at = time.monotonic()
+        server.server_close()
+        try:
+            conn.sendall(b"\r\n")
+        except OSError:
+            pass  # the connection is already shut
+        assert _read_to_end(conn) == b"" and time.monotonic() - closed_at < 2
+        _ended(server)
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+    assert log.getvalue() == ""
 
 
 def test_the_raw_store_has_a_total_cap_past_which_lines_are_still_written_and_raw_bytes_are_not_kept(tmp_path, monkeypatch):

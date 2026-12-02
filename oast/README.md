@@ -35,11 +35,18 @@ small listener of Knight's own, is what is built.
 ## What it records
 
 `listener.py` answers every request it records with a fixed empty 200 and
-writes one line per interaction. It records a request whose line is three words
-and that it read whole inside its total deadline; any other request line, and a
-request its deadline cut, get no line. Each line holds only closed, fixed fields: the interaction's index,
-the protocol word (`http`), the method word from a closed set (anything else is
-`other`), the call token the request carried in its path if one is there (a
+writes one line per interaction. It records a request with one of seven methods
+(`GET`, `POST`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `PATCH`) whose line is three
+words and whose head, and body as far as it reads one, came inside its
+connection's total deadline. It writes no line for any other method (the base
+handler answers 501), any other request line, a request its deadline cut, or one a
+close cut short: a request line with no line feed, a head with no blank line after
+it, or a body shorter than the part of one plain `Content-Length` it reads.
+A request whose body it did not read to its end by one plain
+`Content-Length`, or whose head holds a line that is not a plain field, still gets
+its line, and then the connection is closed, so no byte of that body is read as a
+next request. Each line holds only closed, fixed fields: the interaction's index,
+the protocol word (`http`), the method word from a closed set, the call token the request carried in its path if one is there (a
 UUID of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, else null), the SHA-256 of the raw
 request bytes, and the request's length. The record holds no header, path tail
 or body the caller controls. `src/knight/parse.py`'s `callback_v1` reads these

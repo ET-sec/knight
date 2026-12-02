@@ -12,7 +12,7 @@ copies in as `listener.py`, so what the lab records is byte for byte what the
 parser (`src/knight/parse.py` callback_v1) and the verifier read. It answers
 every request it records with a fixed empty 200 and writes one closed record
 line per interaction (a request line that is not three words, or a request its
-deadline cut, gets no line), keeping the raw bytes under their own hash. It never reaches out.
+deadline or a close cut short, or a method outside the seven it answers, gets no line), keeping the raw bytes under their own hash. It never reaches out.
 It writes those bytes to its own writable layer and nowhere else, so, alone
 among the lab services, it runs without a read-only root; it drops every
 capability and keeps no-new-privileges like the rest. The record lines go to a

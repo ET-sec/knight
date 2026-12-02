@@ -5,10 +5,11 @@
 It runs on the lab network inside knight-net and waits for the lab
 application to call back when a blind weakness is reached. It never reaches out:
 it only accepts connections and records what arrived. For every request it
-records, one whose request line is three words and that it read whole inside its
-total deadline, it keeps a fixed, closed record and nothing the caller wrote: the interaction's index,
-the protocol word (http), the method word from a closed set (anything else is
-"other"), the call token the request carried in its path if one is there (a UUID
+records, one with one of the seven methods it answers, whose request line is three
+words and whose head and body, as far as it reads a body, came whole inside its
+connection's total deadline, it keeps a fixed, closed record
+and nothing the caller wrote: the interaction's index, the protocol word (http),
+the method word from a closed set, the call token the request carried in its path if one is there (a UUID
 of 8-4-4-4-12 lowercase hexadecimal characters joined by hyphens, else null), the SHA-256 of the raw
 request bytes, and the request's length. The raw bytes are written under their
 own hash inside this container and nowhere else. The lines are appended to a
@@ -36,9 +37,17 @@ import time
 
 # The protocol this listener speaks today. A closed set, so a record never holds a word the caller chose.
 PROTOS = ("http",)
-# The HTTP methods kept as themselves; any other method a caller sends is recorded as the closed word "other", so no
-# method text the caller invented reaches a record.
+# The HTTP methods kept as themselves; method_word gives any other the closed word "other", so no method text the
+# caller invented reaches a record. The handler answers only these seven: any other method, lower case included, gets
+# the base handler's 501 and no line, so "other" is never written today.
 METHODS = ("GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "other")
+# One header field line as the listener frames it: a field name of token characters, a colon, a value on one line. A
+# head with any other line (folded, nameless, a name outside these characters) is read whole but never shares its
+# connection with a next request, since what the email package made of it may hide a length.
+FIELD = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*\r?\n")
+# A Content-Length value the listener frames a body by, as sent after the field's colon: spaces or tabs, then one plain
+# non-negative integer of at most 18 digits (so int() never meets its own digit limit), then the line's end.
+LENGTH = re.compile(rb"[ \t]*([0-9]{1,18})\r?\n")
 # A call token: a canonical UUID, eight, four, four, four and twelve lowercase hexadecimal characters joined by four
 # hyphens, the one shape ZAP's callback service plants in each OAST call and the lab fixture echoes in
 # the path of its callback. The first such UUID in the path is the token; a request with none is
@@ -129,7 +138,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     """One interaction per request. It answers a fixed 200 with no body and writes one record line, so a caller learns
     nothing from the reply and the record holds nothing the caller wrote but the token's hexadecimal shape. A request
     whose line is not three words, or one the reaper shut or past its total deadline when it is checked just ahead of
-    the write, gets no reply and no line."""
+    the write, gets no reply and no line, as does one a close cut short: a request line with no line feed,
+    a head with no blank line after it, or a body shorter than the part of one plain Content-Length the listener reads,
+    and one whose head passes 64 KiB in all; a head line over 64 KiB, or more than 100 head lines, gets the base
+    handler's 431 and no line. A request whose body the listener did not read to its end by one plain Content-Length, or whose head holds a line
+    that is not a plain field, still writes its line, and then its connection is closed."""
 
     protocol_version = "HTTP/1.1"
     # socketserver sets this on the connection's socket, and the base handler ends a request that times out.
@@ -137,6 +150,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
+        self.rfile = _Reader(self.rfile)  # type: ignore[assignment]
         self.server.watch(self.connection)  # type: ignore[attr-defined]
 
     def finish(self) -> None:
@@ -153,41 +167,119 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         with GET as an HTTP/0.9 GET, and what it does then rests on the Python version: on 3.12.16 it wrote a line for
         such a request, a trickled line the reaper cut to "GET /s" included (main's unit run 46729480395), and on the
         image's 3.15.2 it raised before the write. Deciding here gives the same result on both, the versions this was
-        run on. A line over 64 KiB never reaches this: the base handler answers it 414 first, and it writes no line."""
+        run on. A line over 64 KiB never reaches this: the base handler answers it 414 first, and it writes no line.
+
+        A request a close cut short is refused the same way: a request line with no line feed, before the
+        base handler could answer a cut version with a 400, and, once the base handler has read the head, a head that
+        the end of the stream ended instead of a blank line. Either close may be the caller's or the reaper's. A cut head
+        that asks for Expect: 100-continue is refused in handle_expect_100, before the base handler's interim 100. A
+        head past MAX_REQUEST in all is read no further and refused the same way (_Reader). A head line over 64 KiB, or
+        more than 100 head lines, gets the base handler's fixed 431 instead, and no line."""
         words = str(self.raw_requestline, "iso-8859-1").rstrip("\r\n").split()
-        if len(words) != 3:
+        if len(words) != 3 or not self.raw_requestline.endswith(b"\n"):
             self.close_connection = True
             return False
-        return super().parse_request()
+        self.rfile.start()  # type: ignore[attr-defined]
+        if not super().parse_request():
+            return False
+        return self._head_whole()
+
+    def _head_whole(self) -> bool:
+        """Whether the head the base handler just read ended with its blank line; if not, the connection is closed."""
+        if self.rfile.lines[-1:] in ([b"\r\n"], [b"\n"]):  # type: ignore[attr-defined]
+            return True
+        self.close_connection = True
+        return False
+
+    def handle_expect_100(self) -> bool:
+        """Send the interim 100 only for a head that ended whole: the base handler sends it while it parses."""
+        return self._head_whole() and super().handle_expect_100()
 
     def _seen(self) -> None:
-        raw = self._raw()
+        raw, whole, keep_alive = self._read()
         # The record is made first, with no index: the server gives the index as it writes the line.
         line = record(0, self.command, self.path.encode("latin-1", "replace"), raw)
         # A request the reaper shut, or one past its total deadline, writes no line and gets no reply: the
-        # bytes read after a shut are what was cut, and a request is only kept inside its deadline.
-        if self.server.expired(self.connection):  # type: ignore[attr-defined]
+        # bytes read after a shut are what was cut, and a request is only kept inside its deadline. A body a close cut
+        # short is not whole and is refused the same way.
+        if self.server.expired(self.connection) or not whole:  # type: ignore[attr-defined]
             self.close_connection = True
             return
         self.server.write(line, raw)
         self.send_response(200)
         self.send_header("Content-Length", "0")
+        if not keep_alive:
+            # Bytes the listener did not read as this request's body are never read as a next request.
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
 
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_OPTIONS = do_PATCH = _seen
 
-    def _raw(self) -> bytes:
-        """The request line, headers and body as bytes, up to MAX_REQUEST; the body is read by its declared length,
-        capped, so a caller cannot make the listener read without bound."""
-        head = f"{self.command} {self.path} {self.request_version}\r\n".encode("latin-1", "replace")
-        head += bytes(self.headers).encode("latin-1", "replace") if isinstance(self.headers, str) else self.headers.as_bytes()
-        length = 0
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = 0
-        body = self.rfile.read(max(0, min(length, MAX_REQUEST - len(head)))) if length > 0 else b""
-        return (head + body)[:MAX_REQUEST]
+    def _read(self) -> tuple[bytes, bool, bool]:
+        """Read the body and give the request's raw bytes (its line, head and body, up to MAX_REQUEST) and two answers.
+        The body is read by one plain declared length, capped, so a caller cannot make the listener read
+        without bound.
+
+        Whole: the body is as long as the read asked for, the part of the declared length under the cap. Keep alive:
+        every byte after the head that belongs to this request was read as its body, so the connection may carry a
+        next one: no Transfer-Encoding; at most one Content-Length, a plain non-negative integer, and no body past the
+        cap; a request with no Content-Length is a GET or a HEAD; and every head line is a plain field (FIELD).
+
+        The framing is taken from the head lines as sent, never from the email package's reading of them:
+        a Content-Length or Transfer-Encoding field is a line whose name before the colon is that word in any case, and
+        only one Content-Length line that LENGTH takes whole frames a body. On 3.12.16, 3.14.4 and the image's 3.15.2 the
+        package read every plain field line as one field, so this changes nothing there; it keeps the framing from
+        resting on that. A head that is not all plain fields reads differently, and still closes: a length the package
+        lost after an odd name now frames the body, and a length the package found after a bare carriage return inside
+        a line (the package splits there, the listener does not) frames none. The reader's count starts again as the request ends, so a head near the cap leaves the next
+        request line readable."""
+        # The head as it was sent, its request line and every head line the reader gave, never the email package's
+        # rewrite of it: that raised on a header name outside ASCII, or a value holding a vertical tab, and the callback
+        # was lost.
+        lines: list[bytes] = self.rfile.lines  # type: ignore[attr-defined]
+        head = self.raw_requestline + b"".join(lines)
+        named = [line.partition(b":") for line in lines[:-1]]
+        lengths = [value for name, _, value in named if name.lower() == b"content-length"]
+        chunked = any(name.lower() == b"transfer-encoding" for name, _, _ in named)
+        plain = LENGTH.fullmatch(lengths[0]) if len(lengths) == 1 else None
+        length = int(plain.group(1)) if plain else 0
+        want = max(0, min(length, MAX_REQUEST - len(head)))
+        body = self.rfile.read(want)
+        fields = all(FIELD.fullmatch(line) for line in lines[:-1])
+        keep_alive = (not chunked and want == length and fields
+                      and (plain is not None or (not lengths and self.command in ("GET", "HEAD"))))
+        self.rfile.start()  # type: ignore[attr-defined]
+        return (head + body)[:MAX_REQUEST], len(body) == want, keep_alive
+
+
+class _Reader:
+    """A connection's reader that keeps the lines it gave since the handler last started a head. The base
+    handler reads a head up to a blank line or the end of the stream alike, so its last line tells a head that ended
+    whole from one a close cut short, and its lines are the head as sent, before the email package parses them.
+    Everything else is the wrapped reader's. Once the lines of one head pass MAX_REQUEST in all, it reads no further
+    and gives the end of the stream, so the head is refused as cut short. It starts again when a request ends and when
+    its head begins, so what it holds of one request is at most the request line (up to 64 KiB, kept by the base
+    handler too), MAX_REQUEST of head lines and one more line of up to 64 KiB, not the base handler's 100 lines of
+    64 KiB."""
+
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+        self.lines: list[bytes] = []
+        self.size = 0
+
+    def start(self) -> None:
+        """Begin a head: forget the lines of the last one."""
+        self.lines, self.size = [], 0
+
+    def readline(self, *args: int) -> bytes:
+        line: bytes = b"" if self.size >= MAX_REQUEST else self._inner.readline(*args)  # type: ignore[attr-defined]
+        self.lines.append(line)
+        self.size += len(line)
+        return line
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -216,8 +308,32 @@ class _Server(http.server.ThreadingHTTPServer):
         # The sockets the reaper shut, marked under the deadlines lock as it shuts them, so their handlers write no line.
         self._cut: set[socket.socket] = set()
         self._deadlines_lock = threading.Lock()
+        # Set by server_close, so the reaper ends with its server: a reaper left running reads the clock for
+        # the rest of the process, and a test that swaps the clock out then finds it used up.
+        self._closed = threading.Event()
+        self._reaper: threading.Thread | None = None
         super().__init__(address, _Handler)
-        threading.Thread(target=self._reap, daemon=True).start()
+        self._reaper = threading.Thread(target=self._reap, daemon=True)
+        self._reaper.start()
+
+    def server_close(self) -> None:
+        """Close the socket and end the reaper, waiting for it, so it reads the clock no more once this returns, then mark
+        and shut every connection still watched, as the reaper would, and watch() does the same for a handler that
+        starts later: a handler still reading, or making its record, writes no line once the close has run, and a
+        trickling caller is cut at the close. A handler already past its check of the mark, inside its
+        write, still writes that one line, as it would past the reaper's shut. The base server also calls this when the
+        bind fails, before the reaper exists."""
+        self._closed.set()
+        if self._reaper is not None:
+            self._reaper.join()
+        with self._deadlines_lock:
+            for sock in self._deadlines:
+                self._cut.add(sock)
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        super().server_close()
 
     def process_request(self, request: object, client_address: object) -> None:
         """Hand the connection to a handler thread while fewer than MAX_HANDLERS run; past that, close it unread."""
@@ -237,9 +353,18 @@ class _Server(http.server.ThreadingHTTPServer):
             self._handlers.release()
 
     def watch(self, sock: socket.socket) -> None:
-        """Give one request its total deadline, REQUEST_SECONDS from now."""
+        """Give one connection its total deadline, REQUEST_SECONDS from now. It runs once, as the connection's handler
+        starts, so every request a kept-alive connection carries shares that one deadline. A connection whose handler
+        starts after server_close began is marked and shut at once, since neither the close's sweep nor the reaper will
+        reach it: the close sets its flag before it takes this lock, so every watch is either swept or sees the flag."""
         with self._deadlines_lock:
             self._deadlines[sock] = time.monotonic() + REQUEST_SECONDS
+            if self._closed.is_set():
+                self._cut.add(sock)
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def unwatch(self, sock: socket.socket) -> None:
         with self._deadlines_lock:
@@ -257,10 +382,9 @@ class _Server(http.server.ThreadingHTTPServer):
 
     def _reap(self) -> None:
         """Shut the socket of every request past its total deadline, so its handler's read ends and its thread is freed.
-        Each is marked and shut under the deadlines lock, so a handler that reads the mark sees every shut made before its read, and a socket
-        its handler has unwatched is never shut."""
-        while True:
-            time.sleep(REAPER_SECONDS)
+        Each is marked and shut under the deadlines lock, so a handler that reads the mark sees every shut made before
+        its read, and a socket its handler has unwatched is never shut. It ends once the server is closed."""
+        while not self._closed.wait(REAPER_SECONDS):
             now = time.monotonic()
             with self._deadlines_lock:
                 for sock, deadline in self._deadlines.items():

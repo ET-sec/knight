@@ -2572,16 +2572,30 @@ def test_limitations_says_a_lab_host_can_flood_or_stall_the_callback_listener() 
     assert ("The listener also closes with no reply and no line a callback sent as HTTP/0.9, a request line with no version, and any "
             "other request whose line is not three words, save a line over 64 KiB, which the base handler answers with a fixed 414 and "
             "no line; and it closes with no line, and no reply past any interim 100 Continue the caller asked for, a request the reaper "
-            "shut or whose total deadline had passed when the listener checked it just ahead of the write. A callback "
-            "closed that way is never recorded") in effect
-    assert "records every well-formed request it is sent" in effect and "records every request it is sent" not in effect
+            "shut or whose total deadline had passed when the listener checked it just ahead of the write, or one a close "
+            "cut short: a request line with no line feed, a head with no blank line after it, or a body shorter than the part of one "
+            "plain declared length the listener reads, up to its 64 KiB cap. A head past 64 KiB in all is read no further "
+            "and closed the same way; a head line over 64 KiB, or more than 100 head lines, gets the base handler's fixed 431 and no "
+            "line. A callback with a method outside those seven, "
+            "lower case included, gets the base handler's 501 and no line. A callback closed that way is never recorded") in effect
+    # Slow connections block real callbacks, and a blocked callback is lost, never invented.
+    assert ("Each slow connection holds its handler for the deadline's length, 10 seconds and the reaper's next pass, and the host "
+            "can open it again at once, so 32 slow connections block every real callback for that long and again each time they are "
+            "opened anew; a blocked callback is missed, never invented") in effect
+    assert "records every well-formed request it is sent with one of the seven methods it answers" in effect
+    assert "gives each connection 10 seconds in all (`REQUEST_SECONDS`), from its start and for every request it carries" in effect
     from knight import parse
 
     assert parse.CALLBACK_MAX_INPUT == 4 * 1024 * 1024
     listener = (ROOT / "oast" / "listener.py").read_text(encoding="utf-8")
     assert "MAX_REQUEST = 64 * 1024" in listener and "TIMEOUT_SECONDS = 5" in listener
     assert "RAW_TOTAL_MAX = 16 * 1024 * 1024" in listener and "MAX_HANDLERS = 32" in listener and "REQUEST_SECONDS = 10" in listener
-    assert "if len(words) != 3:" in listener and "if self.server.expired(self.connection):" in listener and "self._cut.add(sock)" in listener
+    assert "self.server.expired(self.connection)" in listener and "self._cut.add(sock)" in listener
+    assert "if len(words) != 3 or not self.raw_requestline.endswith(b\"\\n\"):" in listener and "len(body) == want, keep_alive" in listener
+    assert "if self.rfile.lines[-1:] in ([b\"\\r\\n\"], [b\"\\n\"]):" in listener and "return self._head_whole()" in listener
+    assert "b\"\" if self.size >= MAX_REQUEST else self._inner.readline(*args)" in listener
+    do = re.search(r"\n    (do_GET = .*= _seen)\n", listener)
+    assert do and do.group(1) == "do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_OPTIONS = do_PATCH = _seen", do
     compose = yaml.safe_load((ROOT / "lab" / "compose.yaml").read_text(encoding="utf-8"))["services"]["oast-listener"]
     assert compose["pids_limit"] == 64 and compose["read_only"] is False
     lab_py = (ROOT / "src" / "knight" / "lab.py").read_text(encoding="utf-8")
