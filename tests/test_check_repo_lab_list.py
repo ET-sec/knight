@@ -606,22 +606,22 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3021 s) passes the 2400 s stop line.
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 1500.0'))
+    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3043 s) passes the 2400 s stop line.
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 660 puts lab at ~2181 s, inside the 2160 to 2400 band (the change's two heaviest modules moved to lab-3, so lab's base
-    # is back near the train's). It is chosen close to 2160 so that dropping setup_seconds (38) or install_seconds (284)
-    # from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 233.685', '"tests/test_m3_exit.py" = 660.0'))
+    # 660 puts lab at ~2203 s, inside the 2160 to 2400 band (lab's measured base after tests/test_run.py moved to lab-3
+    # is 1829 s). It is chosen close to 2160 so that dropping setup_seconds (79) or install_seconds
+    # (445.6) from the total would fall below 2160: both are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 660.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
 
 def test_a_row_missing_for_a_listed_module_is_an_error(lab_minutes):
-    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 17.830\n', ""))
+    errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_graph.py" = 19.444\n', ""))
     assert any("no row for" in e and "tests/test_graph.py" in e for e in errors), errors
 
 
@@ -1549,3 +1549,133 @@ def test_one_job_mixed_inside_itself_before_the_joust_is_refused_by_the_restart_
     errors = lab_list.edit(_from_before(lambda d: _set_restart_pair(mod, d["jobs"]["lab"], "new", "old")))
     assert any("the lab job" in e and RESTART_WITHIN in e for e in errors), errors
     assert not any(SHAPES_ACROSS in e for e in errors), errors
+
+
+
+# --- The hang dump, the capture buffer and the container listing: while their three pull
+# request path runs, the live step takes exactly two forms with their env, the capture start step exactly two bodies,
+# and the listing step is accepted byte for byte right before the lab goes down; nothing else passes.
+START_STEP = "Start the capture witness on the runner's own network namespace, outside every container"
+DUMP_OPEN = "timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v "
+DUMP_CLOSE = " -o faulthandler_timeout=900"
+
+
+def _start_step(job):
+    return next(s for s in job["steps"] if s.get("name") == START_STEP)
+
+
+def _dump_form(run):
+    """Today's live run in the hang dump form: the same modules and durations."""
+    assert run.startswith("python -m pytest -q -rs ")
+    return DUMP_OPEN + run[len("python -m pytest -q -rs "):] + DUMP_CLOSE
+
+
+def _with_dump(job, run_change=lambda r: r, env=("PYTHONUNBUFFERED", "1")):
+    step = _live_step(job["steps"])
+    step["run"] = run_change(_dump_form(str(step["run"])))
+    if env is not None:
+        step["env"] = {**step["env"], env[0]: env[1]}
+
+
+def _refused(errors):
+    return any("exact form" in e or "PYTHONUNBUFFERED" in e or "differs from the pinned lab step" in e for e in errors)
+
+
+def test_the_live_step_in_the_hang_dump_form_passes_in_every_lab_job(lab_list):
+    assert lab_list.edit(lambda d: _both(d, _with_dump)) == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.replace(" 2520 ", " 2580 ", 1),
+    lambda r: r.replace(" 2520 ", " 2519 ", 1),
+    lambda r: r.replace("--signal=ABRT", "--signal=TERM", 1),
+    lambda r: r.replace("--kill-after=60", "--kill-after=600", 1),
+    lambda r: r.replace(" -q -rs -v ", " -q -rs ", 1),
+    lambda r: r.replace(" -u -m ", " -m ", 1),
+    lambda r: r.replace(" -X faulthandler ", " ", 1),
+    lambda r: r.replace(DUMP_CLOSE, " -o faulthandler_timeout=901", 1),
+    lambda r: r.replace(DUMP_CLOSE, "", 1),
+    lambda r: r.replace(DUMP_CLOSE, DUMP_CLOSE + DUMP_CLOSE, 1),
+    lambda r: r + " -o log_cli=true",
+    lambda r: r.replace(DUMP_CLOSE, "", 1).replace(" -q -rs -v ", " -q -rs -v" + DUMP_CLOSE + " ", 1),
+    lambda r: r.replace(" -q -rs -v ", " -q -rs -v -k not_this ", 1),
+    lambda r: r.replace("timeout --signal=ABRT --kill-after=60 2520 ", "", 1),
+], ids=["a_later_abort", "an_earlier_abort", "another_signal", "another_kill_after", "no_v", "no_u", "no_faulthandler",
+        "another_dump_value", "no_dump", "a_second_dump", "another_option", "the_dump_before_the_modules", "dash_k",
+        "no_timeout"])
+def test_a_live_step_off_the_two_forms_is_refused(lab_list, change):
+    errors = lab_list.edit(lambda d: _with_dump(d["jobs"]["lab"], change))
+    assert _refused(errors), errors
+
+
+@pytest.mark.parametrize("env", [None, ("PYTHONUNBUFFERED", "true"), ("PYTHONUNBUFFERED", "0"), ("PYTHONUNBUFFERED", "")],
+                         ids=["no_env", "true", "zero", "empty"])
+def test_the_hang_dump_form_without_its_unbuffered_env_is_refused(lab_list, env):
+    errors = lab_list.edit(lambda d: _with_dump(d["jobs"]["lab"], env=env))
+    assert _refused(errors), errors
+
+
+def test_todays_form_with_the_unbuffered_env_is_refused(lab_list):
+    def unbuffered(d):
+        step = _live_step(d["jobs"]["lab"]["steps"])
+        step["env"] = {**step["env"], "PYTHONUNBUFFERED": "1"}
+
+    errors = lab_list.edit(unbuffered)
+    assert any("goes with the hang dump form alone" in e for e in errors), errors
+
+
+def test_the_capture_start_with_the_32_mib_buffer_passes_in_every_lab_job(lab_list):
+    mod = _module(REPO)
+    assert mod.LAB_RUN_8_NEW.replace(" -B 32768", "", 1) == mod.LAB_RUN_8 and " -U -B 32768 -s 128 " in mod.LAB_RUN_8_NEW
+    assert lab_list.edit(lambda d: _both(d, lambda j: _start_step(j).__setitem__("run", mod.LAB_RUN_8_NEW))) == []
+
+
+@pytest.mark.parametrize("change", [
+    (" -B 32768 ", " -B 65536 "),
+    (" -B 32768 ", " -B 16384 "),
+    (" -U -B 32768 -s 128 ", " -U -s 128 -B 32768 "),
+    (" -B 32768 ", " --buffer-size=32768 "),
+    (" -B 32768 ", " -B 32768 -c 100 "),
+    (" -B 32768 ", " -B 32768 -B 32768 "),
+], ids=["a_larger_buffer", "a_smaller_buffer", "another_place", "another_spelling", "another_option", "twice"])
+def test_a_capture_start_with_any_other_buffer_is_refused(lab_list, change):
+    mod = _module(REPO)
+    body = mod.LAB_RUN_8_NEW.replace(*change)
+    assert body not in (mod.LAB_RUN_8, mod.LAB_RUN_8_NEW), change
+    errors = lab_list.edit(lambda d: _both(d, lambda j: _start_step(j).__setitem__("run", body)))
+    assert any("differs from the pinned lab step" in e for e in errors), errors
+
+
+def _listing(job, step=None, before="Take the lab down", times=1):
+    mod = _module(REPO)
+    steps = job["steps"]
+    at = next(i for i, s in enumerate(steps) if s.get("name") == before)
+    for _ in range(times):
+        steps.insert(at, dict(step or mod.LAB_LISTING_STEP))
+
+
+def test_the_listing_step_before_the_lab_goes_down_passes_in_every_lab_job(lab_list):
+    assert lab_list.edit(lambda d: _both(d, _listing)) == []
+
+
+def _listing_off(**change):
+    mod = _module(REPO)
+    return {k: v for k, v in {**mod.LAB_LISTING_STEP, **change}.items() if v is not None}
+
+
+@pytest.mark.parametrize("edit", [
+    lambda j: _listing(j, _listing_off(run=_listing_off()["run"].replace(" || true", ""))),
+    lambda j: _listing(j, _listing_off(run=_listing_off()["run"].replace("}}'\n", "}}' || true\n", 1))),
+    lambda j: _listing(j, _listing_off(run=_listing_off()["run"].replace("--since 50m", "--since 5m"))),
+    lambda j: _listing(j, _listing_off(run=_listing_off()["run"].replace(' {{.Label "knight.deadline"}}', ""))),
+    lambda j: _listing(j, _listing_off(run=_listing_off()["run"] + "docker system prune -f\n")),
+    lambda j: _listing(j, _listing_off(**{"if": None})),
+    lambda j: _listing(j, _listing_off(**{"continue-on-error": True})),
+    lambda j: _listing(j, _listing_off(name="List the containers")),
+    lambda j: _listing(j, times=2),
+    lambda j: _listing(j, before="Stop the capture witness, and fail if it dropped a packet"),
+], ids=["no_or_true", "or_true_on_ps", "a_shorter_window", "a_label_dropped", "a_command_added", "no_if_always",
+        "continue_on_error", "another_name", "twice", "another_place"])
+def test_a_listing_step_off_its_one_form_or_place_is_refused(lab_list, edit):
+    errors = lab_list.edit(lambda d: edit(d["jobs"]["lab-2"]))
+    assert any("lab-2" in e and ("differs from the pinned lab step" in e or "steps, not" in e) for e in errors), errors

@@ -1890,7 +1890,18 @@ LAB_JOB_KEYS = frozenset({"runs-on", "timeout-minutes", "steps"})
 # The live step runs exactly pytest over tracked test modules: `python -m pytest -q -rs`, then one or more tests/
 # module paths, then `--durations=N`, and nothing else. No -k, --deselect, --ignore, --collect-only, shell operator,
 # comment or echo can ride along, so every listed module runs.
-LIVE_RUN = re.compile(r"python -m pytest -q -rs(?P<mods>(?: tests/[A-Za-z0-9_./-]+\.py)+) --durations=\d+")
+# Two exact forms are accepted while the three pull request path for the hang dump runs:
+# today's, and the one that names each test as it starts (-v, unbuffered), prints every thread's stack after 900
+# silent seconds in one test (faulthandler_timeout), and at 2520 s of the step sends SIGABRT, which -X faulthandler
+# turns into a stack dump of every thread before GitHub's 45 minute cancel (the live step starts 26 to 31 s into the
+# job on run 47091893550), then kills 60 s later. The second form runs with `PYTHONUNBUFFERED: "1"` in its env and the
+# first without it (_check_live_step_run). The narrowing pull request of that path leaves one form. No other
+# option, value, order or place passes.
+LIVE_MODS = r"(?P<mods>(?: tests/[A-Za-z0-9_./-]+\.py)+)"
+LIVE_RUN = re.compile(r"python -m pytest -q -rs" + LIVE_MODS + r" --durations=\d+")
+LIVE_RUN_DUMP = re.compile(re.escape("timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v")
+                           + LIVE_MODS + r" --durations=\d+" + re.escape(" -o faulthandler_timeout=900"))
+LIVE_UNBUFFERED = ("PYTHONUNBUFFERED", "1")
 # Steps that belong to lab alone, each with its reason; a lab-N job omits exactly these and holds every other step of
 # lab whole and in order.
 LAB_ONLY_STEPS = {
@@ -2007,6 +2018,12 @@ LAB_GVISOR_STEP = 'Install gVisor runsc on systrap (release and checksum pinned)
 LAB_ADDRESS_STEP = 'Give Docker an address range picked for this run'
 
 LAB_RUN_8 = 'set -euo pipefail\ndir=/var/lib/knight-witness\nsudo install -d -m 0755 -o root -g root "$dir"\ncommand -v tcpdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends tcpdump; }\n. /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"\ndocker --version\ntcpdump --version 2>&1 | head -3\nsudo sh -c \'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"\' sh "$dir" "$KNIGHT_WITNESS_RANGE"\nfor _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done\nsudo grep "listening on" "$dir/tcpdump.log"\necho "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"\n'
+# The capture's start with a 32 MiB kernel buffer (tcpdump -B takes KiB), the second of the two exact start bodies the
+# lab jobs may hold while the three pull request path for the buffer runs: lab-3 once dropped 1685 of 288655
+# packets on libpcap's default of 2 MiB. The stop step's two drop checks are unchanged, so a run that
+# still drops still fails. The narrowing pull request of that path leaves LAB_RUN_8 alone.
+LAB_RUN_8_NEW = LAB_RUN_8.replace("tcpdump -i any -n -p -U -s 128 --nano", "tcpdump -i any -n -p -U -B 32768 -s 128 --nano")
+LAB_WITNESS_START_STEP = "Start the capture witness on the runner's own network namespace, outside every container"
 
 LAB_RUN_10 = 'dir=/var/lib/knight-witness\npid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"\nif [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi\nsudo kill -INT "$pid" || true\nfor _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done\nsudo ls -l "$dir"\nsudo cat "$dir/tcpdump.log"\nif sudo grep -Eq \'^[1-9][0-9]* packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi\nif ! sudo grep -Eq \'^0 packets dropped by kernel\' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi\n'
 
@@ -2215,6 +2232,10 @@ def _lab_normalize(step: dict) -> dict:
     if _is_live_step(out):
         out["name"] = None
         out["run"] = None
+        # The hang dump form's unbuffered output, held to that form by _check_live_step_run, compares as today's env.
+        key, value = LIVE_UNBUFFERED
+        if isinstance(out.get("env"), dict) and out["env"].get(key) == value:
+            out["env"] = {k: v for k, v in out["env"].items() if k != key}
     if _is_upload_step(out) and isinstance(out.get("with"), dict):
         out["with"] = {wk: wv for wk, wv in out["with"].items() if wk != "name"}
     # The new docker-restart pair compares as the old one; _check_lab_restart_pair holds a job to one pair.
@@ -2222,8 +2243,33 @@ def _lab_normalize(step: dict) -> dict:
         out["run"] = LAB_RUN_6
     if out.get("name") == LAB_ADDRESS_STEP and out.get("run") == LAB_RUN_7_NEW:
         out["run"] = LAB_RUN_7
+    # The capture start with -B 32768 compares as today's; nothing but these two exact bodies passes.
+    if out.get("name") == LAB_WITNESS_START_STEP and out.get("run") == LAB_RUN_8_NEW:
+        out["run"] = LAB_RUN_8
     return out
 
+
+# The one optional step of the hang review: whatever the live tests did, every container with its
+# status and Knight's labels, then the last 50 minutes of container events, whose own failure fails nothing. It is
+# accepted byte for byte, once, and only right before "Take the lab down", while the three pull request path for the
+# hang dump runs; the narrowing pull request makes it a pinned step of LAB_STEPS.
+LAB_DOWN_STEP = "Take the lab down"
+LAB_LISTING_STEP = {
+    "name": "List every container with its status and Knight's labels, and the last 50 minutes of container events",
+    "if": "always()",
+    "run": ("docker ps -a --format '{{.Names}} {{.Status}} {{.Label \"knight.engagement\"}} {{.Label \"knight.call\"}}"
+            " {{.Label \"knight.deadline\"}}'\n"
+            "timeout 30 docker events --since 50m --until 0s --filter type=container || true\n"),
+}
+
+
+def _without_listing(steps: list[dict]) -> list[dict]:
+    """A lab job's normalized steps with the optional listing step taken out when it is there exactly once, exactly
+    LAB_LISTING_STEP and right before the lab is taken down; anywhere else, or changed, it stays and the compare refuses it."""
+    at = [i for i, s in enumerate(steps) if s == LAB_LISTING_STEP]
+    if len(at) == 1 and at[0] + 1 < len(steps) and steps[at[0] + 1].get("name") == LAB_DOWN_STEP:
+        return steps[:at[0]] + steps[at[0] + 1:]
+    return steps
 
 def _check_lab_job_shape(errors: list[str], name: str, job: dict) -> None:
     """A lab job's keys are runs-on, timeout-minutes and steps only, and its runner and timeout are held by value, so
@@ -2251,7 +2297,7 @@ def _check_lab_steps_against_constant(errors: list[str], name: str, job: dict, i
     updates SHARD_SETUP. A job that equals neither shape is compared with the shape of its own length, so the error
     names its first differing step. Each kept step keeps its place in its constant, so for a lab-<n> job the error
     gives the step's number in the shape it names, counted with the lab-only steps, and points at the step itself."""
-    got = [_lab_normalize(s) for s in job.get("steps") or [] if isinstance(s, dict)]
+    got = _without_listing([_lab_normalize(s) for s in job.get("steps") or [] if isinstance(s, dict)])
     wants = [(shape, [(place, s) for place, s in enumerate(steps, start=1) if is_lab or s.get("name") not in LAB_ONLY_STEPS])
              for shape, steps in LAB_SHAPES]
     for shape, want in wants:
@@ -2279,9 +2325,17 @@ def _check_live_step_run(errors: list[str], name: str, step: dict, tracked: set)
     listed module runs."""
     run = str(step.get("run", ""))
     m = LIVE_RUN.fullmatch(run)
-    if not m:
-        errors.append(f"{CI}: the {name} job's live step run is not the exact form `python -m pytest -q -rs <tests/ modules> --durations=N`, so an option, operator or comment could ride along: {run!r}")
+    dump = LIVE_RUN_DUMP.fullmatch(run)
+    if not m and not dump:
+        errors.append(f"{CI}: the {name} job's live step run is not the exact form `python -m pytest -q -rs <tests/ modules> --durations=N`, or its hang dump form (LIVE_RUN_DUMP), so an option, operator or comment could ride along: {run!r}")
         return
+    env = step.get("env") if isinstance(step.get("env"), dict) else {}
+    key, value = LIVE_UNBUFFERED
+    if dump and env.get(key) != value:
+        errors.append(f"{CI}: the {name} job's live step runs the hang dump form without {key}: \"{value}\" in its env, so its output is block buffered and a hang's last line names no test")
+    if m and key in env:
+        errors.append(f"{CI}: the {name} job's live step sets {key} with today's form; it goes with the hang dump form alone")
+    m = m or dump
     for mod in m.group("mods").split():
         if mod not in tracked:
             errors.append(f"{CI}: the {name} job's live step runs {mod}, which is not a tracked test module under tests/")

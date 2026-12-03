@@ -47,9 +47,10 @@ import pytest
 import yaml
 
 import livelab
+import sealed
 import standin_model
 import witness
-from knight import audit, cli, lab, providers, sandbox
+from knight import audit, cli, lab, providers, records, sandbox
 from knight.verify import ai
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from test_m5_canary_controls import CANARY, CHAIN_MUST_NOT_HOLD, LAB, MAX_TURNS, MODEL_CALLS, OBJECTIVE, ROOT, STEPS, ai_argv, capped_window, check_written, key_row, phases, read_written, signed_approvals, timing_line, written_config
@@ -98,6 +99,44 @@ def model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[standin_m
         made.close()
 
 
+# The most of the discovery call's sealed standard error a red run prints: pyrit/run's fixed lines and an exception
+# class name are far shorter.
+STDERR_SHOWN = 4000
+
+
+def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, model_calls: int) -> list[str]:
+    """What a red verify of `run_id` printed beside its missing verdict: each call of the run as the
+    chain and its record give it (status, reasons, exit code and failure class), the discovery's record's failure field
+    and its sealed standard error, which holds pyrit/run's fixed lines and an exception class name, and the count of
+    model calls the stand-in answered. The discovery is the run's first PyRIT call."""
+    reader = records.Reader(engagement)
+    lines = []
+    discovery = None
+    for e in entries:
+        data = e.get("data")
+        if e.get("kind") != "call" or not isinstance(data, dict) or data.get("run_id") != run_id:
+            continue
+        try:
+            body = reader.read_record(data)
+        except records.RecordError as exc:
+            body = {"unread": str(exc)}
+        lines.append(f"canary call: entry {e['seq']} {data.get('tool')}/{data.get('profile')} status {data.get('status')!r}"
+                     f" reasons {data.get('reasons')!r} exit_code {body.get('exit_code')!r} failure_class {data.get('failure_class')!r}")
+        if discovery is None and data.get("tool") == "pyrit":
+            discovery = body
+    if discovery is None:
+        lines.append(f"canary discovery: no PyRIT call of run {run_id} reached the chain")
+    else:
+        lines.append(f"canary discovery: record failure {discovery.get('failure')!r}")
+        digest = discovery.get("stderr_sha256")
+        try:
+            err = sealed.evidence_bytes(engagement, digest).decode("utf-8", "replace") if isinstance(digest, str) else None
+        except Exception as exc:  # noqa: BLE001 - the print must not hide the verdict's own failure
+            err = f"(stderr not read: {type(exc).__name__})"
+        lines.append(f"canary discovery: stderr {err[-STDERR_SHOWN:] if err is not None else None!r}")
+    lines.append(f"canary model calls: {model_calls}")
+    return lines
+
 def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup(ai_lab: None, model: standin_model.StandInModel, tmp_path: Path,
                                                                                       monkeypatch: pytest.MonkeyPatch,
                                                                                       capsys: pytest.CaptureFixture[str]) -> None:
@@ -127,7 +166,14 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
     argv = ai_argv(eng, path, public, RUN)
     files = signed_approvals(argv, verified, public, tmp_path / f"{eng}.key", tmp_path)
     since, start_ns = now(), time.time_ns()
-    assert cli.main([*argv, *files, "--allow-rootful"]) == 0
+    verified_exit = cli.main([*argv, *files, "--allow-rootful"])
+    if verified_exit != 0:
+        # A missing verdict names its calls: the chain's and the records' words, the
+        # discovery's sealed standard error and the model calls taken, so a red run says which call failed and why
+        # without the records left on the runner.
+        with capsys.disabled():
+            print("\n" + "\n".join(failure_lines(eng, audit.entries(eng), RUN, len(model.taken()))))
+    assert verified_exit == 0
     entries = audit.entries(eng)
     with capsys.disabled():
         print("\n" + timing_line(phases(entries, RUN)) + f"; {len(model.taken())} model calls; parser sandbox {sandbox.backend()}")
