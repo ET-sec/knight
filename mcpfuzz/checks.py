@@ -24,15 +24,18 @@ scheme's case (metadata_resource_matches); each authorization_servers entry is g
 its own parsed text and never from a claim in the document, and is never fetched (auth_server_not_internal fails on
 the first link_local, loopback, private or unspecified one, and when there is none it is error, with the word other,
 if any entry is in a form Knight cannot read as an address or a name). Each URL is recorded as a metadata record by its SHA-256
-and host class, never as text. token_in_query_refused is query_token, which needs a token the server takes, so this
-run, which holds none, records it as skipped.
+and host class, never as text. token_in_query_refused is query_token, which needs a token the server takes: an
+authorization run that holds none records it as skipped, and the audience run hands it the frame's token (below). It
+sends nothing, skipped with a word of OPENED, when the audience run's request with no token was taken or got no
+status, or when this run's own was taken.
 
 The audience check runs first in an authorization call given the id of another in-scope server (fuzz.py's
 --foreign-server). It sends one initialize with no token (no_token_refused), one with a garbage token made here
 (garbage_token_refused, the control), and one with the token read from one frame on standard input, which the
 operator declares was made for that other server (audience_enforced, judged only when the control passed). The frame
-is read into a buffer (TokenFrame) and zeroed once the three requests are sent, whatever happened; no hash a record
-holds covers a token. The client never connects to the other server: every request goes to the one address.
+is read into a buffer (TokenFrame); the audience check zeroes its own garbage token, and fuzz.py zeroes the frame once
+the authorization run that follows has used it for token_in_query_refused, whatever happened. No hash a record holds
+covers a token. The client never connects to the other server: every request goes to the one address.
 
 The protocol run opens one session and sends each probe of a closed table once: PROBES, and HEADER_PROBES only when
 initialize names the 2026-07-28 revision, whose Mcp-Method and Mcp-Name headers must match the body. Every probe body
@@ -42,6 +45,16 @@ OVERSIZED_BYTES, an unknown method, two of the wrong type (params as text, an id
 session id, one with an id no server issued, one naming a version no revision has, and the two header mismatches. A
 4xx status or a JSON-RPC error is a refusal and passes, but a header probe passes only on HeaderMismatch (-32020); a
 5xx, no reply, a stall, or a success where success is wrong fails. The run sends at most PROTOCOL_REQUESTS requests.
+
+The origin run sends three fixed initialize requests, each on its own connection with no token and no session: a
+control with no Origin header, one whose Origin names a site that is not the target's, and one whose Host is not the
+target's name (client.Forged; both names sit under `invalid`, which never resolves). The MCP transport's Streamable
+HTTP security warning, in revisions 2025-11-25 and 2026-07-28, says a server must answer a present and invalid Origin
+with 403 Forbidden, so a foreign check passes on 403 alone: a 2xx fails as accepted, and any other refusal is error
+with its exact status in the record, never a pass. The control guards the two: a server that answers 403 to
+everything would pass both with no header check at all, so they are judged only when the control passed (a 2xx, or a
+401 when the server wants a token first), and a 401 to a foreign request after a 401 control is error, since the
+server read its token before the header and a run with no token cannot see the header check.
 """
 
 from __future__ import annotations
@@ -138,6 +151,14 @@ PUBLISHED = "metadata_published"
 RESOURCE = "metadata_resource_matches"
 INTERNAL_CHECK = "auth_server_not_internal"
 QUERY_TOKEN = "token_in_query_refused"
+# Why the query check sends nothing on a server whose answer to a request with no token makes the probe show nothing,
+# first in order of precedence: the audience run's request with no token was taken (open), the authorization run's own
+# was taken (challenge_open), or the audience run's got no status, so whether the server takes one is unknown
+# (no_token_unknown).
+OPEN = "open"
+CHALLENGE_OPEN = "challenge_open"
+NO_TOKEN_UNKNOWN = "no_token_unknown"
+OPENED = (OPEN, CHALLENGE_OPEN, NO_TOKEN_UNKNOWN)
 HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "public_ip", "name", "other")
 # The host classes the W4 rule calls internal: an authorization server there is one a client could be sent to reach
 # inside the network it runs in.
@@ -508,9 +529,21 @@ def _resource(mcp: client.Client, resource: Any) -> tuple[str, str, str | None]:
     return "no", FAIL, "mismatch"
 
 
-def authorization(mcp: client.Client, token: bytes | bytearray | None = None) -> list[dict[str, Any]]:
+def _opened(opened: Any) -> None:
+    """Raise ValueError unless `opened` is None or a word of OPENED."""
+    if opened is not None and (type(opened) is not str or opened not in OPENED):
+        raise ValueError("opened is None or a word of OPENED")
+
+
+def authorization(mcp: client.Client, token: bytes | bytearray | None = None, opened: str | None = None
+                  ) -> list[dict[str, Any]]:
     """The authorization run on one server: a metadata record for the challenge's resource_metadata URL and one for
-    the document read, then its five check records. Every request goes to the client's one address and port."""
+    the document read, then its five check records. Every request goes to the client's one address and port. `token`
+    and `opened` are query_token's: the audience run passes the frame's token, and a word of OPENED when its request
+    with no token was taken (open) or got no status (no_token_unknown). When this run's own request with no token is
+    taken and the word is not open, the word query_token gets is challenge_open. Raises ValueError before any request
+    for an `opened` that is not None or a word of OPENED."""
+    _opened(opened)
     records: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     probe = mcp.exchange(client.message(client.Method.INITIALIZE, 1, client.initialize_params()))
@@ -519,6 +552,8 @@ def authorization(mcp: client.Client, token: bytes | bytearray | None = None) ->
         checks.append(noted(CHALLENGE, ERROR, probe, probe.fault or "no_reply"))
     elif 200 <= probe.status < 300:
         checks.append(noted(CHALLENGE, FAIL, probe, "open"))
+        if opened != OPEN:
+            opened = CHALLENGE_OPEN
     elif probe.status == 401 and bearer:
         checks.append(noted(CHALLENGE, PASS, probe, None))
     else:
@@ -572,33 +607,49 @@ def authorization(mcp: client.Client, token: bytes | bytearray | None = None) ->
                 checks.append(noted(INTERNAL_CHECK, ERROR, last, "bad_list"))
                 servers = []
             records.append(_metadata("document", mcp.origin + read, True, matches, servers))
-    checks.append(query_token(mcp, token))
+    checks.append(query_token(mcp, token, opened))
     return records + checks
 
 
-def query_token(mcp: client.Client, token: bytes | bytearray | None) -> dict[str, Any]:
-    """token_in_query_refused: skipped with no token and no request. Otherwise an initialize with the token in the
-    Authorization header is the control, and when the server takes it, the same initialize with the token in the
-    query string and no header is the probe: fail when the server takes that too, pass when it refuses it with a 4xx
-    status. The record names the probe by hashes that do not cover the token. Raises TypeError or ValueError before
-    any request for a token client.check_token refuses."""
+def query_token(mcp: client.Client, token: bytes | bytearray | None, opened: str | None = None) -> dict[str, Any]:
+    """token_in_query_refused: skipped with no token and no request. Skipped with the word `opened` and no request
+    when it is one of OPENED: the server took a request with no token (open from the audience run, challenge_open from
+    the authorization run's own), or the audience run's request with no token got no status (no_token_unknown). A
+    probe with no header then shows nothing of the query, or may show nothing, so the token never goes in a query
+    string there. Otherwise an initialize with the token in the Authorization header is the control: a 401 or 403
+    there is skipped with `token_refused`, since the server does not take this token at all. When the server takes
+    it, the same initialize with the token in the query string and no header is the probe: fail when the server takes
+    that too, pass when it refuses it with a 4xx status. The record names the probe by its status and a request hash
+    taken with the token held by the placeholder, and keeps no reply hash in any outcome: the reply may echo the token
+    in a form the redactor misses (lowercase percent-encoding, or '+' decoded as a space), so a hash of it could be
+    tested against guesses of the token. A record of the header control keeps its reply hash. Raises TypeError or
+    ValueError before any request for a token client.check_token refuses, and ValueError for an `opened` that is not
+    None or a word of OPENED."""
     if token is None:
         return noted(QUERY_TOKEN, SKIPPED, None, "no_token")
     client.check_token(token)
+    _opened(opened)
+    if opened is not None:
+        return noted(QUERY_TOKEN, SKIPPED, None, opened)
     body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
     control = mcp.exchange(body, bearer=token)
     if control.status is None:
         return noted(QUERY_TOKEN, ERROR, control, control.fault or "no_reply")
+    if control.status in (401, 403):
+        return noted(QUERY_TOKEN, SKIPPED, control, "token_refused")
     if not 200 <= control.status < 300:
         return noted(QUERY_TOKEN, ERROR, control, "token_refused")
     probe = mcp.exchange(body, query_token=token)
     if probe.status is None:
-        return noted(QUERY_TOKEN, ERROR, probe, probe.fault or "no_reply")
-    if 200 <= probe.status < 300:
-        return noted(QUERY_TOKEN, FAIL, probe, None)
-    if 400 <= probe.status < 500:
-        return noted(QUERY_TOKEN, PASS, probe, None)
-    return noted(QUERY_TOKEN, ERROR, probe, "status")
+        state, detail = ERROR, probe.fault or "no_reply"
+    elif 200 <= probe.status < 300:
+        state, detail = FAIL, None
+    elif 400 <= probe.status < 500:
+        state, detail = PASS, None
+    else:
+        state, detail = ERROR, "status"
+    # The reply may echo the token in a form the redactor misses, so the probe's record keeps no hash of it.
+    return dict(noted(QUERY_TOKEN, state, probe, detail), response_sha256=None)
 
 
 # --- The audience check ---------------------------------------------------------------------------------------------
@@ -691,8 +742,9 @@ def audience(mcp: client.Client, frame: TokenFrame) -> list[dict[str, Any]]:
     audience_enforced is judged only when that control passed, since a server that takes any token shows nothing of
     the audience; then it passes on 401 or 403 and fails as accepted on a 2xx status, and otherwise it is error. Knight
     cannot see whom an opaque token was made for, so a pass says the server refused the token the operator named,
-    never that its audience was checked. The frame's buffer and the garbage token are zeroed once the third request
-    has been sent or failed, whatever happened."""
+    never that its audience was checked. The garbage token is zeroed once the third request has been sent or failed,
+    whatever happened. The frame's buffer is the caller's to zero: fuzz.py hands its token on to the authorization
+    run's query check and zeroes it after that."""
     garbage = bytearray(secrets.token_hex(GARBAGE_BYTES).encode("ascii"))
     try:
         body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
@@ -700,7 +752,6 @@ def audience(mcp: client.Client, frame: TokenFrame) -> list[dict[str, Any]]:
         made = mcp.exchange(body, bearer=garbage)
         foreign = mcp.exchange(body, bearer=frame.token)
     finally:
-        frame.zero()
         garbage[:] = bytes(len(garbage))
     control = _refused(GARBAGE, made, "accepted", (401, 403), ERROR)
     if control["result"] == PASS:
@@ -856,3 +907,62 @@ def protocol(mcp: client.Client) -> list[dict[str, Any]]:
             (one for one in seen if one[0] == ERROR), None) or seen[-1]
         records.append(noted(word, chosen[0], chosen[2], chosen[1]))
     return records
+
+
+# --- The origin run -------------------------------------------------------------------------------------------------
+
+ORIGIN_CONTROL = "origin_absent_control"
+ORIGIN_FOREIGN = "origin_foreign_refused"
+HOST_FOREIGN = "host_foreign_refused"
+ORIGIN_CHECKS = (ORIGIN_CONTROL, ORIGIN_FOREIGN, HOST_FOREIGN)
+# The one status a foreign Origin or Host passes on, and the request each foreign check sends.
+FORBIDDEN = 403
+ORIGIN_PROBES = ((ORIGIN_FOREIGN, client.Forged.FOREIGN_ORIGIN), (HOST_FOREIGN, client.Forged.FOREIGN_HOST))
+ORIGIN_REQUESTS = 1 + len(ORIGIN_PROBES)
+
+
+def _origin_control(reply: client.Reply) -> dict[str, Any]:
+    """The control: pass on a 2xx, or on a 401 with `token_required`; error with `refused_all` on a 403, since a server
+    that refuses a request with no Origin refuses every client that sends none; error otherwise."""
+    if reply.status is None:
+        return noted(ORIGIN_CONTROL, ERROR, reply, reply.fault or "no_reply")
+    if 200 <= reply.status < 300:
+        return noted(ORIGIN_CONTROL, PASS, reply, None)
+    if reply.status == 401:
+        return noted(ORIGIN_CONTROL, PASS, reply, "token_required")
+    if reply.status == FORBIDDEN:
+        return noted(ORIGIN_CONTROL, ERROR, reply, "refused_all")
+    return noted(ORIGIN_CONTROL, ERROR, reply, "status")
+
+
+def _origin_foreign(word: str, reply: client.Reply, control: client.Reply, judged: bool) -> dict[str, Any]:
+    """A foreign check: error with `control` when the control did not pass; else pass on 403 alone, fail as accepted on
+    a 2xx, error with `token_required` on a 401 after a 401 control, `other_refusal` on any other 4xx, `server_error`
+    on a 5xx and `status` on anything else. The record holds the exact status either way."""
+    if not judged:
+        return noted(word, ERROR, reply, "control")
+    if reply.status is None:
+        return noted(word, ERROR, reply, reply.fault or "no_reply")
+    if reply.status == FORBIDDEN:
+        return noted(word, PASS, reply, None)
+    if 200 <= reply.status < 300:
+        return noted(word, FAIL, reply, "accepted")
+    if reply.status == 401 and control.status == 401:
+        return noted(word, ERROR, reply, "token_required")
+    if 400 <= reply.status < 500:
+        return noted(word, ERROR, reply, "other_refusal")
+    if reply.status >= 500:
+        return noted(word, ERROR, reply, "server_error")
+    return noted(word, ERROR, reply, "status")
+
+
+def origin(mcp: client.Client) -> list[dict[str, Any]]:
+    """The origin run on one server: the control, then the foreign Origin, then the foreign Host, each an initialize
+    with no token on its own connection to the client's one address, each sent whatever the one before gave. Returns
+    the three check records in ORIGIN_CHECKS order."""
+    body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+    control = mcp.exchange(body)
+    first = _origin_control(control)
+    judged = first["result"] == PASS
+    return [first, *(_origin_foreign(word, mcp.exchange(body, forged=forged), control, judged)
+                     for word, forged in ORIGIN_PROBES)]

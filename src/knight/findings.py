@@ -395,21 +395,25 @@ def mcp_title(tool: str | None) -> str:
 
 
 # The mcp lane's second source: Knight's own MCP client (mcpfuzz/), whose records hold hashes, counts and closed words
-# alone (parse.mcp_fuzz_v1), and the three types of finding the mcp row builds from them, each with the one title Knight
+# alone (parse.mcp_fuzz_v1), and the four types of finding the mcp row builds from them, each with the one title Knight
 # writes for it. A fuzz finding holds no text the server wrote, so its title names none either.
 MCP_FUZZ_SOURCE = "mcp-fuzz"
 MCP_FUZZ_PARSER = "mcp_fuzz_v1"
-MCP_FUZZ_TYPES = ("mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server")
+MCP_FUZZ_TYPES = ("mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server",
+                  "mcp.origin_not_validated")
 MCP_FUZZ_TITLES = {
     "mcp.rug_pull": "The MCP server's tool definitions changed after first contact",
     "mcp.token_audience_not_validated": "The MCP server accepted a token issued for another server",
     "mcp.auth_metadata_internal_server": "The MCP server's metadata names an internal authorization server",
+    "mcp.origin_not_validated": "The MCP server accepted a request from a foreign origin",
 }
 # The check words each type may rest on, in parse.MCP_FUZZ_CHECKS order.
 MCP_FUZZ_TYPE_CHECKS = {
     "mcp.rug_pull": ("definitions_stable_in_session", "definitions_stable_across_sessions"),
     "mcp.token_audience_not_validated": ("audience_enforced",),
     "mcp.auth_metadata_internal_server": ("auth_server_not_internal",),
+    # The Host check is recorded and makes no finding: no revision of the transport sets a Host rule.
+    "mcp.origin_not_validated": ("origin_foreign_refused",),
 }
 # The host classes of an authorization server that is inside a network, which the client never dials (mcpfuzz/checks.py).
 MCP_FUZZ_INTERNAL = ("link_local", "loopback", "private", "unspecified")
@@ -789,7 +793,8 @@ def _mcp_fuzz_problems(f: dict[str, Any]) -> list[str]:
             out.append(f"finding.severity.checks: a {kind} finding rests on {', '.join(allowed)} alone, in that order")
         empty = {"mcp.rug_pull": ("auth_server_sha256s", "host_classes"),
                  "mcp.token_audience_not_validated": ("definitions_sha256s", "auth_server_sha256s", "host_classes"),
-                 "mcp.auth_metadata_internal_server": ("definitions_sha256s",)}[kind]
+                 "mcp.auth_metadata_internal_server": ("definitions_sha256s",),
+                 "mcp.origin_not_validated": ("definitions_sha256s", "auth_server_sha256s", "host_classes")}[kind]
         for key in empty:
             if lists[key]:
                 out.append(f"finding.standards.{key}: a {kind} finding holds none")
@@ -797,6 +802,8 @@ def _mcp_fuzz_problems(f: dict[str, Any]) -> list[str]:
             out.append("finding.standards.definitions_sha256s: a rug pull rests on a failed stability check or two tools list hashes")
         if kind == "mcp.token_audience_not_validated" and checks != ["audience_enforced"]:
             out.append("finding.severity.checks: an audience finding rests on a failed audience_enforced check")
+        if kind == "mcp.origin_not_validated" and checks != ["origin_foreign_refused"]:
+            out.append("finding.severity.checks: an origin finding rests on a failed origin_foreign_refused check")
         if kind == "mcp.auth_metadata_internal_server" and not (lists["auth_server_sha256s"] and lists["host_classes"]):
             out.append("finding.standards.auth_server_sha256s: an internal authorization server finding holds its hash and its class")
     rep_, result = f.get("reproduce"), ver.get("result") if isinstance(ver, dict) else None
@@ -1434,8 +1441,12 @@ def candidates_mcp_fuzz(engagement: str, call: dict[str, Any], fuzz: list[dict[s
     that passed; a server that took the garbage token took any token, so that
     says nothing of the audience, and gives none. An internal authorization
     server rests on a metadata entry of a host class in MCP_FUZZ_INTERNAL, held
-    by its URL's hash and its class. A finding holds the failed checks' words
-    and their request and reply hashes, and nothing but hashes and closed
+    by its URL's hash and its class. An Origin the server does not check rests
+    on a failed origin_foreign_refused check that holds a 2xx status and the
+    word accepted, beside an origin_absent_control that passed on a 2xx, or on
+    a 401 with token_required: a server that refuses a request with no Origin
+    too shows nothing of its Origin check. A finding holds the failed checks'
+    words and their request and reply hashes, and nothing but hashes and closed
     words: a value of any other kind or shape is passed over. `collect` builds
     them through the mcp row's fuzz reading (`_mcp_fuzz_candidates`), where two
     records of one server whose tools lists differ fold into one rug pull.
@@ -1450,6 +1461,11 @@ def _fuzz_hashes(values: Any) -> list[str]:
         if isinstance(v, str) and records.SHA256.fullmatch(v) and v not in out and len(out) < MCP_HASHES_MAX:
             out.append(v)
     return out
+
+
+def _fuzz_2xx(status: Any) -> bool:
+    """Whether `status` is a whole number from 200 to 299; true or false is not."""
+    return type(status) is int and 200 <= status < 300
 
 
 def _fuzz_candidates(engagement: str, call: dict[str, Any], fuzz: Any, source: dict[str, Any], server: dict[str, Any],
@@ -1509,6 +1525,13 @@ def _fuzz_candidates(engagement: str, call: dict[str, Any], fuzz: Any, source: d
     if entries:
         classes = tuple(c for c in MCP_FUZZ_INTERNAL if any(e["host_class"] == c for e in entries))
         out.append(made("mcp.auth_metadata_internal_server", servers=tuple(_fuzz_hashes(e["url_sha256"] for e in entries)), classes=classes))
+    # The finding says the server took a foreign origin, so the failed check must hold the 2xx and the word accepted it
+    # was written with, and the control the 2xx, or the 401 with token_required, it passed on.
+    foreign, control = checks.get("origin_foreign_refused") or {}, checks.get("origin_absent_control") or {}
+    took = state("origin_foreign_refused") == "fail" and _fuzz_2xx(foreign.get("http_status")) and foreign.get("detail") == "accepted"
+    token = type(control.get("http_status")) is int and control["http_status"] == 401 and control.get("detail") == "token_required"
+    if took and state("origin_absent_control") == "pass" and (_fuzz_2xx(control.get("http_status")) or token):
+        out.append(made("mcp.origin_not_validated"))
     return out
 
 

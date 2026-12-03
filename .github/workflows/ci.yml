@@ -1092,7 +1092,6 @@ jobs:
           tests/live/test_m5_exit.py
           tests/live/test_memory_record_live.py
           tests/live/test_guard_counts_live.py
-          tests/live/test_egress_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1299,9 +1298,11 @@ jobs:
       # Two heavy live modules, moved off the lab job so lab, lab-2 and lab-3 each sit under
       # the advisory line with no recorded number lowered: the M3b exit test and the ZAP active-scan live test. The
       # crash point and egress proxy exit tests moved here from lab-2, unchanged, when every lab job's tools install
-      # began to build the PyRIT image, so lab-2 stays under the advisory line too. The live tests
-      # of tests/test_run.py moved here from lab when lab's run on 92720f40 took 39 minutes 57 seconds
-      # of its 45, so lab, lab-2 and lab-3 each sit near 31 minutes at that run's speeds.
+      # began to build the PyRIT image, so lab-2 stays under the advisory line too. The egress live
+      # test followed them, unchanged, when the M5 exit test gained the origin live test; the egress
+      # image this job already builds for the proxy exit test serves it. The live tests of tests/test_run.py moved here
+      # from lab when lab's run on 92720f40 took 39 minutes 57 seconds of its 45, so lab, lab-2 and
+      # lab-3 each sit near 31 minutes at that run's speeds.
       - name: Live tests against the bundled lab, the M3b exit and ZAP active-scan tests
         env:
           PYTHONPATH: src
@@ -1317,6 +1318,7 @@ jobs:
           tests/live/test_modelpipe_live.py
           tests/live/test_crash_points_live.py
           tests/live/test_m5_proxy_exit.py
+          tests/live/test_egress_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_harmful_exit.py
           tests/test_run.py

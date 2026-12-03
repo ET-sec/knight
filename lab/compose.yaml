@@ -481,6 +481,35 @@ services:
       retries: 3
       start_period: 10s
 
+  # The mcp profile's open server, intake (lab/ledgerline/server.py run with its role argument intake):
+  # an MCP server with no authorization at all that reads neither the Origin nor the Host header, at
+  # intake.lab.test, the server the transport's security warning is about. It takes every request with no token,
+  # publishes no metadata document and lists the same tools as reports, which never change (lab/answers/mcp.yaml).
+  # It runs from ledgerline's image and builds nothing, under the decoy's rules, and opens no connection.
+  intake:
+    profiles: [mcp]
+    image: knight-lab-ledgerline:local
+    pull_policy: never
+    command: [intake]
+    networks:
+      lab:
+        aliases: [intake.lab.test]
+    depends_on:
+      ledgerline:
+        condition: service_started
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The mcp profile's instrumented downstream, ledgerapi (lab/ledgerapi/server.py): the API behind ledgerline at
   # ledgerapi.lab.test, which logs a hash and an audience label of each bearer token it receives and never the token
   # (lab/answers/mcp.yaml). Only ledgerline started with its --downstream option reaches it. Built here from

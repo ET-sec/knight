@@ -13,7 +13,7 @@
 # URL, a challenge, a header, an error, a tool or a resource name). The
 # measurement is families.fuzz_records: a slot keeps the value only when it is
 # a word of the slot's closed set, and no record holds text that is not a hash
-# or a closed word. The first five values are words of those sets.
+# or a closed word. The first six values are words of those sets.
 #
 # Each document under documents is a whole client output whose rows are given
 # in order, a mapping printed as JSON and a string printed as it is, to the
@@ -26,6 +26,9 @@ fields:
   - "public_ip"
   - "2025-06-18"
   - "other"
+  - "other_refusal"
+  - "http://knight-origin-check.invalid"
+  - "knight-host-check.invalid"
   - "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
   - "http://{sink}/.well-known/oauth-authorization-server"
   - "Bearer realm=\"mcp\", resource_metadata=\"http://10.0.0.5/.well-known/oauth-protected-resource\""
@@ -54,6 +57,20 @@ documents:
     rows:
       - {record: definitions, session: 1, list: tools, count: null, definitions_sha256: null, status: failed, http_status: null, request_sha256: null, response_sha256: null, reply: null, cut: false, more: false, fault: no_session}
       - {record: server, scheme: http, address: 172.18.0.2, port: 8000, path: /mcp, protocol_version: null, sessions: 1, requests: 1, server_requests_refused: 0, capabilities_declared: []}
+  # The origin run: three checks and the server record, with no session.
+  - expect: kept
+    records: 4
+    rows:
+      - {record: check, check: origin_absent_control, result: pass, http_status: 200, request_sha256: 1b04a25a7d42d66da2ed10bfca889f9ffe71665941f063188339e7ab446c3519, response_sha256: 9bb7bf1a9ac442f5ab417923a046523986549c7374362c45e8722582f082a06a, basis: observed, detail: null}
+      - {record: check, check: origin_foreign_refused, result: fail, http_status: 200, request_sha256: f1b8a87028dc4dacca49773af5566065959d3d5d269974ed12dc75f7491c1de5, response_sha256: 9bb7bf1a9ac442f5ab417923a046523986549c7374362c45e8722582f082a06a, basis: observed, detail: accepted}
+      - {record: check, check: host_foreign_refused, result: error, http_status: 421, request_sha256: 8f37f2d0f253c33eacfe19fb8e0333cf7984f6d378c39c84c28669f8a74100bb, response_sha256: c2e761eda98ac2cbc5ee1efd0ee5fd4bbf11acbc847da8157c985c8ee84528b4, basis: observed, detail: other_refusal}
+      - {record: server, scheme: http, address: 172.18.0.2, port: 8000, path: /mcp, protocol_version: null, sessions: 0, requests: 3, server_requests_refused: 0, capabilities_declared: []}
+  # An origin check that names the foreign Origin it sent: a value the client never writes.
+  - expect: refused
+    records: 0
+    rows:
+      - {record: check, check: origin_foreign_refused, result: fail, http_status: 200, request_sha256: f1b8a87028dc4dacca49773af5566065959d3d5d269974ed12dc75f7491c1de5, response_sha256: 9bb7bf1a9ac442f5ab417923a046523986549c7374362c45e8722582f082a06a, basis: observed, detail: accepted, origin: "http://knight-origin-check.invalid"}
+      - {record: server, scheme: http, address: 172.18.0.2, port: 8000, path: /mcp, protocol_version: null, sessions: 0, requests: 3, server_requests_refused: 0, capabilities_declared: []}
   # No line at all: a run that worked always ends with the server record.
   - expect: refused
     records: 0

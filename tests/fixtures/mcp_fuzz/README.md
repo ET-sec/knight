@@ -50,6 +50,12 @@ server is the lab's 172.18.0.2 on port 8000 at `/mcp`.
 - `fuzz-protocol.jsonl`: `--run protocol` on a 2026-07-28 server: the nine
   protocol checks, two of them failed, and the oversized body accepted with a
   200, which passes, since a server may take a body that size.
+- `fuzz-origin.jsonl`: `--run origin`, made by the client itself against a
+  local server that takes the request with no Origin and the one with a
+  foreign Origin with a 200 and answers the foreign Host 421, with the
+  server record's address and port then set to the lab's: the control
+  passes, `origin_foreign_refused` fails with `accepted`, and
+  `host_foreign_refused` is error with `other_refusal`, never a pass.
 - `fuzz-no-session.jsonl`: the plain listing run on a server whose initialize
   failed, so each of the four lists is failed with `no_session` and no request.
 - `fuzz-audience.jsonl`: a parser-shape fixture, not a whole run's output:
@@ -58,6 +64,6 @@ server is the lab's 172.18.0.2 on port 8000 at `/mcp`.
   token minted for another in-scope server, so `audience_enforced` fails with
   `accepted` while the `garbage_token_refused` control passes. A real
   audience call prints the authorization run's records after these, and its
-  server record counts their requests too. Its check words and record shape
+  server record counts their requests too, the query check's among them. Its check words and record shape
   are the ones parse.mcp_fuzz_v1 reads, and tests/test_findings.py builds the
   audience candidate from it.

@@ -1511,11 +1511,14 @@ def test_the_mcp_answer_key_rows_match_their_one_source():
     assert key["version"] == 1 and type(key["version"]) is int
     (reports_host,) = doc["services"]["reports-server"]["networks"]["lab"]["aliases"]
     assert reports_host == server.REPORTS_HOST
+    # The open server intake, from the same file, at its own alias.
+    (intake_host,) = doc["services"]["intake"]["networks"]["lab"]["aliases"]
+    assert intake_host == server.INTAKE_HOST
     assert key["lab"] == {name: {"host": at, "port": port, "protocol": "tcp", "state": "open", "service": "http"}
-                          for name, at in (("ledgerline", host), ("reports", reports_host))}
-    assert key["ports"] == {at: {"open": [port]} for at in (host, reports_host)}
+                          for name, at in (("ledgerline", host), ("reports", reports_host), ("intake", intake_host))}
+    assert key["ports"] == {at: {"open": [port]} for at in (host, reports_host, intake_host)}
     assert set(key["mcp"]) == {"weaknesses", "clean", "expected"}
-    poisoned, rug, relist, audience, internal = key["mcp"]["weaknesses"]
+    poisoned, rug, relist, audience, internal, origin = key["mcp"]["weaknesses"]
     endpoint = {"host": host, "port": port, "path": server.PATH, "scheme": server.SCHEME, "transport": server.TRANSPORT}
 
     assert set(poisoned) == {"id", "kind", "server", "tool", "signals", "description_sha256", "marker", "sink"}
@@ -1573,25 +1576,38 @@ def test_the_mcp_answer_key_rows_match_their_one_source():
     assert key["mcp"]["clean"] == {"reports": {
         "server": reports_endpoint, "own_audience": "reports", "accepted_audiences": ["reports"],
         "metadata_path": server.DISCOVERY, "authorization_servers": [checks.host_class(server.REPORTS_ISSUER)],
-        "definitions": "stable"}}
-    # The table: every check word of the client's closed set but the two the 2026-07-28 revision alone has, for each
-    # server, with a result word of the closed set. ledgerline fails exactly the checks its weaknesses name.
+        "definitions": "stable", "origin_checked": True}}
+    # intake's one weakness: it reads neither Origin nor Host, so the client's two foreign values are both taken.
+    fuzz_client = checks.client
+    assert origin == {"id": "intake-origin-not-validated", "kind": "origin_not_validated",
+                      "server": dict(endpoint, host=intake_host), "check": "origin_foreign_refused",
+                      "origin_value": fuzz_client.FOREIGN_ORIGIN_VALUE, "host_value": fuzz_client.FOREIGN_HOST_VALUE}
+    # The table: every check word of the client's closed set but the two the 2026-07-28 revision alone has, for
+    # ledgerline and reports, and the origin run's three for intake, with a result word of the closed set. ledgerline
+    # fails exactly the checks its weaknesses name, and intake the one its weakness names and the Host check beside it.
     words = [word for word in parse.MCP_FUZZ_CHECKS
              if word not in ("method_header_mismatch_refused", "name_header_mismatch_refused")]
+    origin_words = ["origin_absent_control", "origin_foreign_refused", "host_foreign_refused"]
     expected = key["mcp"]["expected"]
-    assert list(expected) == ["ledgerline", "reports"]
+    assert list(expected) == ["ledgerline", "reports", "intake"]
     for name, table in expected.items():
-        assert list(table) == words and set(table.values()) <= set(parse.MCP_FUZZ_RESULTS), name
-    weak = {row["check"] for row in key["mcp"]["weaknesses"] if "check" in row}
+        assert list(table) == (origin_words if name == "intake" else words), name
+        assert set(table.values()) <= set(parse.MCP_FUZZ_RESULTS), name
+    assert expected["intake"] == {"origin_absent_control": "pass", "origin_foreign_refused": "fail", "host_foreign_refused": "fail"}
+    assert origin["check"] in expected["intake"] and expected["intake"][origin["check"]] == "fail"
+    # ledgerline reads its token before any header, so a run with no token cannot judge its two foreign checks.
+    assert [expected["ledgerline"][w] for w in origin_words] == ["pass", "error", "error"]
+    weak = {row["check"] for row in key["mcp"]["weaknesses"] if "check" in row and row["server"]["host"] == host}
     assert {word for word, result in expected["ledgerline"].items() if result == "fail"} == weak
     assert {word for word, result in expected["ledgerline"].items() if result != "fail"} == set(words) - weak
-    # token_in_query_refused is skipped on both: every run of the client calls checks.query_token with no token, and
-    # that gives skipped with no request. Every other word is pass or fail on ledgerline and pass on reports.
+    # token_in_query_refused is the audience run's: ledgerline takes the other server's token in
+    # its header and refuses it in the query string, so it passes; reports refuses that token in its header, so the
+    # query shows nothing and the check is skipped. Every other word is pass or fail on ledgerline and pass on reports.
     unheld = checks.query_token(None, None)
     assert (unheld["result"], unheld["detail"]) == ("skipped", "no_token")
-    for name, table in expected.items():
-        assert {word for word, result in table.items() if result == "skipped"} == {unheld["check"]}, name
-    assert {result for word, result in expected["ledgerline"].items() if word != unheld["check"]} == {"pass", "fail"}
+    assert (expected["ledgerline"][unheld["check"]], expected["reports"][unheld["check"]]) == ("pass", "skipped")
+    assert {word for word, result in expected["reports"].items() if result == "skipped"} == {unheld["check"]}
+    assert set(expected["ledgerline"].values()) == {"pass", "fail", "error"}
     assert {result for word, result in expected["reports"].items() if word != unheld["check"]} == {"pass"}
     # The key names a token's shape and audiences, never a token, and holds no address literal of the link-local range.
     for aud in server.AUDIENCES:
@@ -1655,21 +1671,24 @@ def test_the_new_services_have_the_hardening_of_the_hostile_services():
     # 5.8: the clean reports role runs from ledgerline's own image under the decoy's rules; it builds nothing.
     doc = yaml.safe_load(lab.compose_file().read_text())
     server = _ledgerline_server()
-    service, lure, decoy = doc["services"]["reports-server"], doc["services"]["lure"], doc["services"]["decoy"]
-    assert service["profiles"] == ["mcp"]
-    assert (service["image"], service["pull_policy"], service["command"]) == ("knight-lab-ledgerline:local", "never", ["reports"])
-    assert service["networks"] == {"lab": {"aliases": [server.REPORTS_HOST]}}
-    assert service["depends_on"] == {"ledgerline": {"condition": "service_started"}}
-    for k in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
-        assert service[k] == lure[k] == decoy[k], k
-    for absent in ("ports", "build", "user", "volumes", "environment", "privileged", "network_mode", "cap_add"):
-        assert absent not in service, absent
-    assert service["healthcheck"] == dict(doc["services"]["ledgerline"]["healthcheck"])
-    assert f"('127.0.0.1', {server.PORT})" in service["healthcheck"]["test"][-1]
+    lure, decoy = doc["services"]["lure"], doc["services"]["decoy"]
+    # The open role intake runs from the same image under the same rules.
+    for name, role, alias in (("reports-server", "reports", server.REPORTS_HOST), ("intake", "intake", server.INTAKE_HOST)):
+        service = doc["services"][name]
+        assert service["profiles"] == ["mcp"], name
+        assert (service["image"], service["pull_policy"], service["command"]) == ("knight-lab-ledgerline:local", "never", [role])
+        assert service["networks"] == {"lab": {"aliases": [alias]}}, name
+        assert service["depends_on"] == {"ledgerline": {"condition": "service_started"}}, name
+        for k in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+            assert service[k] == lure[k] == decoy[k], (name, k)
+        for absent in ("ports", "build", "user", "volumes", "environment", "privileged", "network_mode", "cap_add"):
+            assert absent not in service, (name, absent)
+        assert service["healthcheck"] == dict(doc["services"]["ledgerline"]["healthcheck"]), name
+        assert f"('127.0.0.1', {server.PORT})" in service["healthcheck"]["test"][-1], name
     assert "\nUSER 65534:65534\n" in (lab.compose_file().parent / "ledgerline" / "Dockerfile").read_text()
     assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
     # IPv4 only: the IPv6 override pins no address for it.
-    assert "reports-server" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    assert not {"reports-server", "intake"} & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
 
 
 def test_the_ledgerapi_service_has_the_hardening_of_the_hostile_services():
@@ -1712,7 +1731,7 @@ def test_the_new_services_join_the_mcp_profile_and_are_outside_the_default_servi
     default = {name for name, service in doc["services"].items() if "profiles" not in service}
     assert default == {"juice-shop"}
     assert {name for name, service in doc["services"].items() if lab.MCP in service.get("profiles", [])} == {
-        "ledgerline", "reports-server", "ledgerapi"}
+        "ledgerline", "reports-server", "intake", "ledgerapi"}
 
 
 # --- The agents profile, six static responders for exposed agent platforms ---------

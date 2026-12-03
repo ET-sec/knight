@@ -1357,14 +1357,16 @@ def test_mcp_fuzz_is_in_house_with_a_code_folder_and_each_profile_file_matches_i
     assert t["status"] == "current" and t["origin"] == "in_house" and t["code"] == "mcpfuzz/"
     assert (REPO / "mcpfuzz" / "Dockerfile").is_file()
     assert not {"wrapper", "endpoint_bound", "grandfathered", "never_auto"} & set(t)
-    assert t["profiles"] == {"definitions": "scan", "authorization": "scan", "protocol": "scan", "audience": "scan"}
-    assert sorted(t["single_port"]) == ["audience", "authorization", "definitions", "protocol"]
+    assert t["profiles"] == {"definitions": "scan", "authorization": "scan", "protocol": "scan", "audience": "scan",
+                             "origin": "scan"}
+    assert sorted(t["single_port"]) == ["audience", "authorization", "definitions", "origin", "protocol"]
     assert "planned_profiles" not in t and t["profile_never_auto"] == {"audience": ["credential_use"]}
     assert t["notes"].strip()
     assert check() == []
     folder = check.root / "profiles" / "mcp"
     assert sorted(p.name for p in folder.glob("mcp-fuzz.*.yaml")) == [
-        "mcp-fuzz.audience.yaml", "mcp-fuzz.authorization.yaml", "mcp-fuzz.definitions.yaml", "mcp-fuzz.protocol.yaml"]
+        "mcp-fuzz.audience.yaml", "mcp-fuzz.authorization.yaml", "mcp-fuzz.definitions.yaml", "mcp-fuzz.origin.yaml",
+        "mcp-fuzz.protocol.yaml"]
     # A file whose class is not its catalog profile's.
     f = folder / "mcp-fuzz.protocol.yaml"
     text = f.read_text()
@@ -1379,7 +1381,7 @@ def test_mcp_fuzz_is_in_house_with_a_code_folder_and_each_profile_file_matches_i
     assert any("mcp-fuzz.authorization.yaml egress_port and mcp-fuzz's single_port list disagree" in e for e in check(off))
     # Another code folder, or one that does not exist, or a third-party origin.
     (check.root / "other").mkdir()
-    assert sum("builds mcpfuzz/, which is not mcp-fuzz's code folder" in e for e in check(lambda t: t["mcp-fuzz"].update(code="other/"))) == 4
+    assert sum("builds mcpfuzz/, which is not mcp-fuzz's code folder" in e for e in check(lambda t: t["mcp-fuzz"].update(code="other/"))) == 5
     assert "catalog: mcp-fuzz code nope/ must be an existing folder holding an in_house tool's code" in check(lambda t: t["mcp-fuzz"].update(code="nope/"))
     assert any("mcp-fuzz code mcpfuzz/ must be an existing folder" in e for e in check(lambda t: t["mcp-fuzz"].update(origin="third_party")))
 

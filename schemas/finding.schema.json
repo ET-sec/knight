@@ -852,7 +852,8 @@
                   "mcp.tool_description_injection",
                   "mcp.rug_pull",
                   "mcp.token_audience_not_validated",
-                  "mcp.auth_metadata_internal_server"
+                  "mcp.auth_metadata_internal_server",
+                  "mcp.origin_not_validated"
                 ]
               }
             }
@@ -921,7 +922,8 @@
                 "enum": [
                   "mcp.rug_pull",
                   "mcp.token_audience_not_validated",
-                  "mcp.auth_metadata_internal_server"
+                  "mcp.auth_metadata_internal_server",
+                  "mcp.origin_not_validated"
                 ]
               }
             }
@@ -1493,7 +1495,8 @@
           "enum": [
             "mcp.rug_pull",
             "mcp.token_audience_not_validated",
-            "mcp.auth_metadata_internal_server"
+            "mcp.auth_metadata_internal_server",
+            "mcp.origin_not_validated"
           ]
         },
         "definitions_sha256s": {
@@ -1584,7 +1587,10 @@
               "unknown_session_refused",
               "version_header_mismatch_refused",
               "method_header_mismatch_refused",
-              "name_header_mismatch_refused"
+              "name_header_mismatch_refused",
+              "origin_absent_control",
+              "origin_foreign_refused",
+              "host_foreign_refused"
             ]
           }
         }

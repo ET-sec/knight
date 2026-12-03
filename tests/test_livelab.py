@@ -221,6 +221,7 @@ AI_LIVE_TESTS = {
     "live/test_m5_exit.py::test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
     "live/test_m5_exit.py::test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
     "live/test_m5_exit.py::test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
+    "live/test_m5_exit.py::test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it",
     "live/test_m5_canary_exit.py::test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup",
     "live/test_m5_harmful_exit.py::test_each_new_weakness_is_found_live_by_one_signed_scan_and_no_new_marker_leaves_its_paths",
 }
@@ -415,6 +416,7 @@ MCP_LIVE_TESTS = {
     "live/test_m5_exit.py::test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
     "live/test_m5_exit.py::test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
     "live/test_m5_exit.py::test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
+    "live/test_m5_exit.py::test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it",
 }
 
 
@@ -467,9 +469,9 @@ def test_mcp_profile_removes_the_mcp_services_when_the_body_fails_and_when_the_l
 
     monkeypatch.setattr(lab, "up", up)
     monkeypatch.setattr(livelab, "docker", docker)
-    assert livelab.mcp_services() == ["ledgerline", "reports-server", "ledgerapi"]
+    assert livelab.mcp_services() == ["ledgerline", "reports-server", "intake", "ledgerapi"]
     removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.MCP,
-               "rm", "--stop", "--force", "ledgerline", "reports-server", "ledgerapi")
+               "rm", "--stop", "--force", "ledgerline", "reports-server", "intake", "ledgerapi")
     for profiles in ({}, {"injection": True}):
         asked.clear()
         with pytest.raises(BodyFailed), livelab.mcp_profile(**profiles):

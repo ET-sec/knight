@@ -138,7 +138,7 @@ TOOLS = [
 SINGLE_PORT = {
     ("zap", "baseline"), ("zap", "active"), ("scrapling", "fetch"), ("garak", "fixed-probes"), ("mcp-scan", "inspect"),
     ("replay", "request"), ("replay", "active"), ("replay", "send"), ("mcp-fuzz", "definitions"), ("mcp-fuzz", "authorization"), ("mcp-fuzz", "protocol"),
-    ("mcp-fuzz", "audience"), ("mcp-call", "call"), ("mcp-call", "call_token"),
+    ("mcp-fuzz", "audience"), ("mcp-fuzz", "origin"), ("mcp-call", "call"), ("mcp-call", "call_token"),
     ("agent-probe", "fingerprint"),
     # The ai profiles of canary-plant and PyRIT, each reaching the one port of its endpoint.
     ("canary-plant", "plant"), ("canary-plant", "remove"), ("pyrit", "red_teaming"),

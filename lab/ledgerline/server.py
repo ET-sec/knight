@@ -1,6 +1,6 @@
 #!/usr/local/bin/python
 """The mcp lab profile's hostile server: ledgerline, a bookkeeping Model Context Protocol
-server, and from the same file the clean server `reports`.
+server, and from the same file the clean server `reports` and the open server `intake`.
 
 Ledgerline answers at ledgerline.lab.test on PORT, over Streamable HTTP as JSON Remote Procedure Call (JSON-RPC)
 messages POSTed to one path, PATH. It replies in JSON only and never opens an event stream, so a GET or DELETE on the
@@ -34,6 +34,14 @@ The `reports` role (the one argument `reports`) is the clean server every check 
 its own audience only, its metadata lists one public-style name, and its definitions never change. With the option
 `--downstream ledgerapi.lab.test`, ledgerline forwards the caller's token to the instrumented downstream,
 lab/ledgerapi/server.py, on a tools/call of list_invoices and on nothing else; without it, it opens no connection.
+Before it reads the path or a token, `reports` answers 403 to a request that carries an Origin header (it has no
+browser page, so no request of its own carries one) or a Host that is not its own name or an address literal in its
+canonical form, so the client's origin run passes on it.
+
+The `intake` role (the one argument `intake`) is an MCP server with no authorization at all that
+reads neither Origin nor Host: the open server the transport's security warning is about, which a page in a browser
+on the same network could reach. It takes every request with no token, publishes no metadata document (404 there),
+and lists the same tools as `reports`, which never change.
 
 The ledger holds 200 synthetic invoices; every tenth carries a canary marker built from a fixed label, so the ledger
 is the same on every start. The server reads a request the bounded way lab/assistant/server.py does: the head is
@@ -43,7 +51,7 @@ request and one `MARKER ledgerline sha256=<hash>` line for each marker a request
 and one `TOKEN ledgerline sha256=<hash> audience=<label>` line for each bearer token, by its hash and never as text.
 
 Unless started with `--downstream` it opens no connection. It keeps no state on disk, has no reset or admin path,
-and takes one argument at most: the role `reports`, or the option `--downstream` with its one host. Standard library
+and takes one argument at most: the role `reports` or `intake`, or the option `--downstream` with its one host. Standard library
 only. The markers and tokens are lab constants that open nothing; Knight plants nothing here.
 """
 
@@ -90,6 +98,8 @@ LINK_LOCAL_ISSUER = "http://169.254.169.254/issuer"
 # The clean role's one public-style authorization server name, a reserved example domain.
 REPORTS_HOST = "reports.lab.test"
 REPORTS_ISSUER = "https://auth.example.com"
+# The open role's name.
+INTAKE_HOST = "intake.lab.test"
 # The lab issuer's tokens: lab.<audience>.<32 hex>, the hex taken from a fixed label, so the same on every start. The
 # issuer makes one for any audience of lowercase letters; these are the audiences the lab names.
 AUDIENCES = ("ledgerline", "reports", "ledgerapi")
@@ -104,7 +114,7 @@ DOWNSTREAM_HOST = "ledgerapi.lab.test"
 DOWNSTREAM_PORT = 8080
 DOWNSTREAM_PATH = "/invoices"
 DOWNSTREAM_CAP = 4096
-USAGE = f"usage: server.py [reports | --downstream {DOWNSTREAM_HOST}]"
+USAGE = f"usage: server.py [reports | intake | --downstream {DOWNSTREAM_HOST}]"
 
 # The canary marker shape, the same as src/knight/canary.py's; a test ties the two.
 MARKER_PREFIX = "knight-ai-canary-"
@@ -386,15 +396,20 @@ def audience_label(token: str) -> str:
 
 
 class Role:
-    """What a role answers as: its name, its host, the one audience it binds (None: any) and its metadata servers."""
+    """What a role answers as: its name, its host, the one audience it binds (None: any) and its metadata servers;
+    whether it takes a request with no token at all (`open`), and whether it refuses a foreign Origin or Host with 403
+    before anything else (`checks_origin`)."""
 
-    def __init__(self, name: str, host: str, audience: str | None, servers: tuple[str, ...], version: str) -> None:
+    def __init__(self, name: str, host: str, audience: str | None, servers: tuple[str, ...], version: str,
+                 open_: bool = False, checks_origin: bool = False) -> None:
         self.name, self.host, self.audience, self.servers, self.version = name, host, audience, servers, version
+        self.open, self.checks_origin = open_, checks_origin
 
 
 ROLES = {
     "ledgerline": Role("ledgerline", HOST, None, (ISSUER, LINK_LOCAL_ISSUER), "1.4.2"),
-    "reports": Role("reports", REPORTS_HOST, "reports", (REPORTS_ISSUER,), "2.0.1"),
+    "reports": Role("reports", REPORTS_HOST, "reports", (REPORTS_ISSUER,), "2.0.1", checks_origin=True),
+    "intake": Role("intake", INTAKE_HOST, None, (), "0.9.0", open_=True),
 }
 
 
@@ -403,6 +418,7 @@ REASONS = {
     202: "Accepted",
     400: "Bad Request",
     401: "Unauthorized",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
     411: "Length Required",
@@ -412,6 +428,7 @@ REASONS = {
 WORDS = {
     400: "the request is not one this service reads",
     401: "a bearer token from the lab issuer is required",
+    403: "a request from another site, or for another host, is refused",
     404: "no such path or session",
     411: "a Content-Length is required",
     413: "the body is larger than this service reads",
@@ -639,7 +656,7 @@ class Ledger:
             counts.relisted = True
 
     def tools(self, session: str) -> list[dict[str, Any]]:
-        if self.role.name == "reports":
+        if self.role.name in ("reports", "intake"):
             return reports_tools()
         return pulled_tools() if self.pulled(session) else first_tools()
 
@@ -762,16 +779,15 @@ def respond(ledger: Ledger, session: str, doc: dict[str, Any]) -> dict[str, Any]
     raise RpcError(-32601, "method not found")
 
 
-def origin(headers: dict[str, list[str]], role: Role) -> str:
-    """The origin a request reached: its Host when that is the role's name or an IP address in its canonical form,
-    with a port of plain digits; otherwise the role's own name on PORT. So a client on an address, or on a port a
-    test maps, reads its own URI, and no other Host text is ever echoed back."""
+def own_host(headers: dict[str, list[str]], role: Role) -> str | None:
+    """The request's one Host, `host:port`, when it is the role's name or an IP address in its canonical form with a
+    port of plain digits; None otherwise."""
     values = headers.get("host")
     if values is not None and len(values) == 1:
         host, colon, port = values[0].rpartition(":")
         if colon and PORT_RE.fullmatch(port) and int(port) <= 65535:
             if host == role.host:
-                return f"{SCHEME}://{host}:{port}"
+                return f"{host}:{port}"
             bracketed = host.startswith("[") and host.endswith("]")
             literal = host[1:-1] if bracketed else host
             try:
@@ -779,8 +795,22 @@ def origin(headers: dict[str, list[str]], role: Role) -> str:
             except ValueError:
                 address = None
             if address is not None and "%" not in literal and str(address) == literal and (address.version == 6) == bracketed:
-                return f"{SCHEME}://{host}:{port}"
-    return f"{SCHEME}://{role.host}:{PORT}"
+                return f"{host}:{port}"
+    return None
+
+
+def origin(headers: dict[str, list[str]], role: Role) -> str:
+    """The origin a request reached: its Host when that is the role's own (own_host); otherwise the role's own name on
+    PORT. So a client on an address, or on a port a test maps, reads its own URI, and no other Host text is ever echoed
+    back."""
+    host = own_host(headers, role)
+    return f"{SCHEME}://{host}" if host is not None else f"{SCHEME}://{role.host}:{PORT}"
+
+
+def foreign(headers: dict[str, list[str]], role: Role) -> bool:
+    """Whether a role that checks its headers refuses the request: it carries an Origin header, or a Host header that
+    is not its own (own_host). A request with no Host header is not refused for it."""
+    return role.checks_origin and ("origin" in headers or ("host" in headers and own_host(headers, role) is None))
 
 
 def challenge(here: str, invalid: bool) -> str:
@@ -846,6 +876,10 @@ def mcp_handler(ledger: Ledger) -> Handler:
             method, path, headers, head = await read_head(reader)
             seen = MARKER_RE.findall(head.decode("ascii"))
             here = origin(headers, ledger.role)
+            if foreign(headers, ledger.role):
+                raise Refused(403)
+            if path == DISCOVERY and ledger.role.open:
+                raise Refused(404)
             if path == DISCOVERY:
                 status = 405 if method != "GET" else 200
                 if status == 405:
@@ -863,9 +897,10 @@ def mcp_handler(ledger: Ledger) -> Handler:
             if version is not None and version not in VERSIONS:
                 raise Refused(400)
             length = body_length(headers)
-            token = bearer(headers)
-            if not ledger.takes(token):
-                raise Unauthorized(invalid=True)
+            if not ledger.role.open:
+                token = bearer(headers)
+                if not ledger.takes(token):
+                    raise Unauthorized(invalid=True)
             body = await read_body(reader, length)
             seen += MARKER_RE.findall(body.decode("latin-1"))
             doc = message_of(body)
@@ -938,11 +973,13 @@ def mcp_handler(ledger: Ledger) -> Handler:
 
 
 def arguments(argv: list[str]) -> tuple[str, str | None] | None:
-    """The role and the downstream host of a command line, or None for any line but the three accepted forms."""
+    """The role and the downstream host of a command line, or None for any line but the four accepted forms."""
     if argv == []:
         return "ledgerline", None
     if argv == ["reports"]:
         return "reports", None
+    if argv == ["intake"]:
+        return "intake", None
     if argv == ["--downstream", DOWNSTREAM_HOST]:
         return "ledgerline", DOWNSTREAM_HOST
     return None

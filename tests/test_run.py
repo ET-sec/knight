@@ -12673,7 +12673,8 @@ def test_the_fuzz_kind_table_names_each_shipped_profile_and_holds_its_fixtures_k
         assert printed == set(kinds), name
     assert run.FUZZ_KINDS == {"audience": ("check", "metadata", "server"),
                               "definitions": ("definitions", "check", "server"),
-                              "authorization": ("check", "metadata", "server"), "protocol": ("check", "server")}
+                              "authorization": ("check", "metadata", "server"), "protocol": ("check", "server"),
+                              "origin": ("check", "server")}
 
 
 # --- A signed scope routes its engagement's web calls to knight-net ------------------------------

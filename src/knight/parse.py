@@ -2393,18 +2393,26 @@ MCP_FUZZ_CHECKS = (
     "version_header_mismatch_refused",
     "method_header_mismatch_refused",
     "name_header_mismatch_refused",
+    "origin_absent_control",
+    "origin_foreign_refused",
+    "host_foreign_refused",
 )
 MCP_FUZZ_HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "public_ip", "name", "other")
 # A check's detail and a listing's fault: the client's closed words for why a check came out as it did or a request
 # gave nothing to read.
 MCP_FUZZ_WORDS = (
-    "accepted", "bad_list", "budget", "changed", "connect_failed", "cut", "deadline", "link_local", "loopback",
-    "mismatch", "missing", "name", "no_challenge", "no_document", "no_reply", "no_result", "no_session",
-    "no_session_id", "no_token", "not_fetched", "not_found", "not_header_mismatch", "not_http", "not_json",
-    "not_object", "older_revision", "open", "other", "private", "reset", "rpc_error", "send_failed",
-    "server_error", "session_id", "short", "sse", "status", "timeout", "token_refused", "too_many", "unspecified",
-    "version",
+    "accepted", "bad_list", "budget", "challenge_open", "changed", "connect_failed", "control", "cut", "deadline",
+    "link_local", "loopback", "mismatch", "missing", "name", "no_challenge", "no_document", "no_reply", "no_result",
+    "no_session", "no_session_id", "no_token", "no_token_unknown", "not_fetched", "not_found", "not_header_mismatch",
+    "not_http", "not_json", "not_object", "older_revision", "open", "other", "other_refusal", "private", "refused_all",
+    "reset", "rpc_error", "send_failed", "server_error", "session_id", "short", "sse", "status", "timeout",
+    "token_refused", "token_required", "too_many", "unspecified", "version",
 )
+# The origin run's three checks, and the faults the client gives a request that got no status line. The origin run
+# writes each check's result, status and detail only in the combinations _fuzz_origin_written takes.
+MCP_FUZZ_ORIGIN_CHECKS = ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused")
+MCP_FUZZ_NO_STATUS = ("budget", "connect_failed", "cut", "deadline", "no_reply", "not_http", "reset", "send_failed",
+                      "timeout")
 # The protocol revisions the client names, and the word it writes for any other a server answered with.
 MCP_FUZZ_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "other")
 MCP_FUZZ_LISTS = ("tools", "resources", "resource_templates", "prompts")
@@ -2536,15 +2544,47 @@ def _fuzz_definitions(line: dict[str, Any], at: str) -> dict[str, Any]:
     return record
 
 
+def _fuzz_origin_written(check: str, state: str, status: int | None, detail: str | None) -> bool:
+    """Whether the origin run (mcpfuzz/checks.py _origin_control and _origin_foreign) writes this result, status and
+    detail for `check`. Any of the three is error with the client's fault word when no status came. The control passes
+    on a 2xx, or on a 401 with token_required, and is error with refused_all on a 403 and with status on any other. A
+    foreign check is error with control, whatever the status, when the control did not pass; otherwise it passes on a
+    403, fails as accepted on a 2xx, and is error with token_required on a 401, other_refusal on any other 4xx or a
+    401, server_error on a 5xx and status on anything else. Whether a foreign token_required follows a 401 control is
+    a fact of two records, which findings reads."""
+    foreign = check != "origin_absent_control"
+    if foreign and (state, detail) == ("error", "control"):
+        return True
+    if status is None:
+        return state == "error" and detail in MCP_FUZZ_NO_STATUS
+    ok = 200 <= status < 300
+    if not foreign:
+        written = (("pass", None) if ok else ("pass", "token_required") if status == 401
+                   else ("error", "refused_all") if status == 403 else ("error", "status"))
+        return (state, detail) == written
+    if status == 403:
+        return (state, detail) == ("pass", None)
+    if ok:
+        return (state, detail) == ("fail", "accepted")
+    if status == 401 and (state, detail) == ("error", "token_required"):
+        return True
+    word = "other_refusal" if 400 <= status < 500 else "server_error" if status >= 500 else "status"
+    return (state, detail) == ("error", word)
+
+
 def _fuzz_check(line: dict[str, Any], at: str) -> dict[str, Any]:
     if line["basis"] != "observed" or type(line["basis"]) is not str:
         raise ParseError(f"{at}: basis is not observed")
-    return {
+    record = {
         "check": _fuzz_word(line["check"], MCP_FUZZ_CHECKS, False, f"{at}: check"),
         "state": _fuzz_word(line["result"], MCP_FUZZ_RESULTS, False, f"{at}: result"),
         **_fuzz_exchange(line, at),
         "detail": _fuzz_word(line["detail"], MCP_FUZZ_WORDS, True, f"{at}: detail"),
     }
+    if record["check"] in MCP_FUZZ_ORIGIN_CHECKS and not _fuzz_origin_written(
+            record["check"], record["state"], record["http_status"], record["detail"]):
+        raise ParseError(f"{at}: result, http_status and detail are not a combination the origin run writes")
+    return record
 
 
 def _fuzz_metadata(line: dict[str, Any], at: str) -> dict[str, Any]:
@@ -2596,9 +2636,10 @@ def mcp_fuzz_v1(data: bytes) -> list[dict[str, Any]]:
     must hold exactly its kind's keys in the client's order, each of its type and set: a word outside its set, a hash
     that is not 64 lowercase hexadecimal characters, a whole number out of its range or written as a float, a key
     repeated, a listing whose status disagrees with its count, hash and fault, a session past the server's, an
-    authorization server marked fetched or past the count, a capability declared, a check word given twice, a blank
-    line, a carriage return, more than MCP_FUZZ_LINES lines, or a server record that is not the last line and the
-    only one, refuses the whole output. A refusal names a line and a key, never a value.
+    authorization server marked fetched or past the count, a capability declared, a check word given twice, an origin
+    check whose result, status and detail are not a combination the origin run writes, a blank line, a carriage
+    return, more than MCP_FUZZ_LINES lines, or a server record that is not the last line and the only one, refuses
+    the whole output. A refusal names a line and a key, never a value.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"{MCP_FUZZ} is larger than {MAX_INPUT} bytes")

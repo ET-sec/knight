@@ -6,8 +6,8 @@ import data.knight.gate
 import data.knight.gate_mcp_test as m
 import data.knight.gate_test as g
 
-# mcp-fuzz is Knight's own list-only Model Context Protocol (MCP) client. Its definitions, authorization and
-# protocol profiles are scan class and reach one port: the port of the mcp_servers entry the harness matched, whose
+# mcp-fuzz is Knight's own list-only Model Context Protocol (MCP) client. Its definitions, authorization, protocol
+# and origin profiles are scan class and reach one port: the port of the mcp_servers entry the harness matched, whose
 # id it set on the call. The audience profile is scan class too, with credential_use as a never-auto effect, and it
 # has its profile file, so the gate keeps it to a signed call unless the signed scope names
 # credential_use under autonomy.allow_never_auto, which lifts the effect for every tool that carries it. The lane
@@ -15,7 +15,7 @@ import data.knight.gate_test as g
 # call is allowed before the one change it makes.
 fuzz(profile) := object.union(g.recon, {"lane": "mcp", "tool": "mcp-fuzz", "profile": profile, "egress_port": 8080, "mcp_server": "ledgerline"})
 
-listed := ["definitions", "authorization", "protocol"]
+listed := ["definitions", "authorization", "protocol", "origin"]
 
 # The audience call as the harness would build it, with the hashes an approval binds.
 audience := object.union(fuzz("audience"), {"args_sha256": "aaa", "exec_sha256": "eee"})
@@ -32,8 +32,8 @@ proposed := object.union(data.catalog.tools, {"mcp-fuzz": object.union(data.cata
 test_each_listed_fuzz_profile_is_allowed_with_a_listed_server if {
 	tool := data.catalog.tools["mcp-fuzz"]
 	tool.status == "current"
-	tool.profiles == {"definitions": "scan", "authorization": "scan", "protocol": "scan", "audience": "scan"}
-	{p | some p in tool.single_port} == {"definitions", "authorization", "protocol", "audience"}
+	tool.profiles == {"definitions": "scan", "authorization": "scan", "protocol": "scan", "audience": "scan", "origin": "scan"}
+	{p | some p in tool.single_port} == {"definitions", "authorization", "protocol", "audience", "origin"}
 	not "endpoint_bound" in object.keys(tool)
 	every profile in listed {
 		m.allowed(fuzz(profile), m.mcp_scope)
@@ -90,7 +90,7 @@ test_mcp_fuzz_is_refused_while_its_status_is_proposed if {
 	not m.allowed_under(signed, m.mcp_scope, proposed)
 }
 
-test_the_definitions_authorization_and_protocol_profiles_need_no_signature if {
+test_the_profiles_that_take_no_token_need_no_signature if {
 	not "never_auto" in object.keys(data.catalog.tools["mcp-fuzz"])
 	every profile in listed {
 		not profile in object.keys(data.catalog.tools["mcp-fuzz"].profile_never_auto)

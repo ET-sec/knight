@@ -5466,15 +5466,23 @@ def test_limitations_says_what_the_fuzz_harness_does_not_test() -> None:
 
 def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_that_event_streams_are_not_read() -> None:
     """Row 12: the 2026-07-28 header checks never ran against the lab, the query-token check has no lab weakness and
-    no run gives it a token, a reply in the event-stream form is recorded and never read, and a protocol check holds a
+    only the audience run gives it a token, a reply in the event-stream form is recorded and never read, and a protocol check holds a
     server to refusing, not to the exact code."""
     client = FUZZ_CLIENT.read_text(encoding="utf-8")
     checks = FUZZ_CHECKS.read_text(encoding="utf-8")
     assert '\nPROTOCOL_VERSION = "2025-11-25"\n' in client and '\nHEADER_REVISION = "2026-07-28"\n' in checks
     assert "\nHEADER_MISMATCH = -32020\n" in checks
     assert 'return noted(QUERY_TOKEN, SKIPPED, None, "no_token")' in checks
-    # fuzz.py hands the authorization run no token on any path, so the query-token check is skipped every time.
-    assert "checks.authorization(mcp, None)" in (ROOT / "mcpfuzz" / "fuzz.py").read_text(encoding="utf-8")
+    assert 'return noted(QUERY_TOKEN, SKIPPED, control, "token_refused")' in checks
+    assert 'return noted(QUERY_TOKEN, SKIPPED, None, opened)' in checks
+    assert '\nOPENED = (OPEN, CHALLENGE_OPEN, NO_TOKEN_UNKNOWN)\n' in checks
+    assert 'OPEN = "open"' in checks and 'CHALLENGE_OPEN = "challenge_open"' in checks
+    assert 'NO_TOKEN_UNKNOWN = "no_token_unknown"' in checks
+    # fuzz.py hands the authorization run the frame's token only on the audience run, which alone reads a frame.
+    fuzz = (ROOT / "mcpfuzz" / "fuzz.py").read_text(encoding="utf-8")
+    assert "token, opened = None, None" in fuzz and "token = frame.token" in fuzz
+    assert 'r["http_status"] is None for r in bare' in fuzz
+    assert "checks.authorization(mcp, token, opened)" in fuzz
     assert 'return "sse"' in client and 'return ERROR, "sse"' in checks
 
     gap, effect, closed = _row_with(_gap_rows(), "Some MCP fuzz checks have never met the weakness they look for")
@@ -5483,8 +5491,12 @@ def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_that_ev
                    "The client asks for 2025-11-25 (`client.PROTOCOL_VERSION`)",
                    "have not run against the lab, in process or live",
                    "`skipped` with `older_revision`",
-                   "`token_in_query_refused` needs a token the server takes, and no run gives the client one",
-                   "`skipped` with `no_token` on every run", "the lab has no query-token weakness",
+                   "`token_in_query_refused` needs a token the server takes, and only the `audience` run gives the client one",
+                   "`skipped` with `token_refused`", "`skipped` with `open` and sends nothing",
+                   "or with `challenge_open` when the audience run's request with no token was refused and the "
+                   "`authorization` run's own was taken",
+                   "got no status (a timeout, a reset, a failed connection) it is `skipped` with `no_token_unknown`",
+                   "gives `skipped` with `no_token` on every run", "The lab has no query-token weakness",
                    "their failing evidence is a stand-in server in the unit tests",
                    "(`text/event-stream`) is recorded as form `sse` and never read",
                    "a server that answers everything as a stream is not judged",
@@ -5493,7 +5505,9 @@ def test_limitations_says_which_fuzz_checks_never_met_their_weakness_and_that_ev
         assert phrase in effect, phrase
     _cited(effect, FUZZ_TESTS, (
         "test_the_2026_07_28_header_probes_run_only_when_initialize_names_that_revision_and_fail_a_stand_in_that_ignores_a_mismatch",
-        "test_the_query_token_check_is_skipped_with_no_token_and_fails_a_stand_in_that_accepts_a_token_in_the_query"))
+        "test_the_query_token_check_is_skipped_with_no_token_and_fails_a_stand_in_that_accepts_a_token_in_the_query",
+        "test_the_audience_run_sends_the_query_probe_with_the_frame_token_when_the_server_takes_it_in_the_header",
+        "test_the_query_probe_is_not_sent_when_a_request_with_no_token_was_taken_or_got_no_status"))
     assert closed == "Not yet scheduled; the owner decides", closed
 
 
@@ -5531,10 +5545,10 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
     mcp = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8").splitlines()
     mcp_rows = [mcp[2], next(line for line in mcp if line.startswith("| `audience` |"))]
     assert mcp_rows[0].startswith("Status: "), mcp_rows[0]
-    # Step 5 of adding a tool names the three profiles that need no signature, so the audience
-    # profile, built since M5-key-route, is not among them.
+    # Step 5 of adding a tool names the profiles that need no signature, so the audience profile,
+    # built since M5-key-route, is not among them; the origin profile joined them later.
     step = next(line for line in mcp if line.startswith("5. Add policy tests in a file of their own"))
-    assert ("the `definitions`, `authorization` and `protocol` profiles are each allowed against a server the signed "
+    assert ("the `definitions`, `authorization`, `protocol` and `origin` profiles are each allowed against a server the signed "
             "scope lists and need no signature") in step, step
     assert "each built profile" not in step
     # The threat page's tool row and the paragraph under its table say the same.
@@ -5566,7 +5580,7 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
     assert "or a signed scope that names credential_use" not in comment
     _cited(effect, FUZZ_TESTS, (
         "test_the_audience_check_sends_no_token_then_a_garbage_token_then_the_foreign_token_and_records_three_pairs_of_hashes",
-        "test_the_token_buffer_is_zeroed_after_the_third_request_on_every_path"))
+        "test_the_token_buffer_is_zeroed_once_the_run_ends_on_every_path"))
     assert closed == "Not yet scheduled; the owner decides", closed
 
 
@@ -5930,7 +5944,7 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
     # The skip reason names call_token once, as a row of the token table, and never as what the runs wait on.
     assert "audience and call_token" in key_route
     assert key_route.count("call_token") == 1, key_route
-    gap, effect, closed = _row_with(_gap_rows(), "Live, the MCP exit test finds W4 and W3 alone")
+    gap, effect, closed = _row_with(_gap_rows(), "Live, the MCP exit test finds W4, W3 and intake's open origin alone")
     for phrase in ("`tests/live/test_m5_exit.py`", "which needs no token",
                    "no packet to a link-local or sink address",
                    "cannot see an address inside the tool's namespace, loopback among them",
@@ -5951,7 +5965,9 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
     _cited(effect, EXIT_TEST, ("test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
                                "test_the_rug_pull_is_found_by_listing_alone_and_reports_keeps_its_definitions",
                                "test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
-                               "test_every_check_passes_on_the_clean_reports_server"))
+                               "test_every_check_passes_on_the_clean_reports_server",
+                               "test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it"))
+    assert "intake, which takes requests with no token, takes both foreign requests" in effect
     _cited(effect, FUZZ_TESTS, ("test_the_client_dials_only_the_approved_address",))
     # The row and its closing column state the rule and the planned fix in words anybody can follow.
     for text in (effect, closed):
@@ -5965,10 +5981,12 @@ def test_limitations_says_fuzz_findings_are_unverified_candidates_and_the_two_ha
     W3 are part 6's and W4 has none, and the fuzz hash and the mcp-scan hash read the same bytes."""
     from knight import findings
 
-    assert set(findings.MCP_FUZZ_TYPES) == {"mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server"}
+    assert set(findings.MCP_FUZZ_TYPES) == {"mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server",
+                                            "mcp.origin_not_validated"}
     assert "was not found by mcp-scan's inspect, so no second inventory can judge it" in (ROOT / "src" / "knight" / "findings.py").read_text(encoding="utf-8")
     gap, effect, closed = _row_with(_gap_rows(), "MCP fuzz findings are candidates that nothing verifies")
-    for phrase in ("`mcp.rug_pull`, `mcp.token_audience_not_validated` or `mcp.auth_metadata_internal_server` (`findings.MCP_FUZZ_TYPES`)",
+    for phrase in ("`mcp.rug_pull`, `mcp.token_audience_not_validated`, `mcp.auth_metadata_internal_server` or "
+                   "`mcp.origin_not_validated` (`findings.MCP_FUZZ_TYPES`)",
                    "`knight verify` replays none of them",
                    "A rug pull is also made when two mcp-fuzz records of the same server hold whole tools lists with "
                    "different hashes",
@@ -5976,6 +5994,8 @@ def test_limitations_says_fuzz_findings_are_unverified_candidates_and_the_two_ha
                    "Verdicts for the first two, W2 and W3, come with the replay client in the pull request after "
                    "M5-key-route",
                    "W4 has no verdict",
+                   "An `mcp.origin_not_validated` finding is found and not verified: it stays a candidate, since no fuzz "
+                   "finding has a verdict path yet",
                    "two readings of the same bytes by two tools Knight ships",
                    "one observation and not a second source"):
         assert phrase in effect, phrase
@@ -7056,3 +7076,31 @@ def test_known_gaps_says_a_report_rendered_under_report_5_or_earlier_names_the_a
                    "`knight.report/5` or an earlier renderer", "No advisor model was called.", "`knight verify --ai`"):
         assert phrase in effect, f"the model use row does not say {phrase!r}"
     assert closed.startswith("Render the report under `knight.report/6`"), closed
+
+
+def test_limitations_says_a_token_less_origin_run_cannot_judge_a_server_that_checks_its_token_first() -> None:
+    """The origin run sends no token, so a server that answers 401 before it reads the
+    Origin header shows nothing of it, and the row says so with the words the client writes and the lab server that
+    shows it. Failed before: no such row."""
+    _gap, effect, closed = _row_with(_gap_rows(), "A token-less origin run cannot judge a server that checks its token before the Origin header")
+    for phrase in ("The `origin` profile sends no token", "`origin_absent_control` passes with `token_required`",
+                   "`error` with `token_required`, never a pass or a fail", "ledgerline in the lab is such a server",
+                   "`error` with `refused_all`", "`error` with `control`"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, (
+        "test_the_origin_run_passes_only_on_403_and_records_the_exact_status_of_each_other_answer",
+        "test_the_origin_run_on_each_lab_role_in_process_gives_the_answer_key_and_the_exact_statuses"))
+    assert closed == "Not yet scheduled; the owner decides", closed
+
+
+def test_limitations_says_the_query_probe_s_record_keeps_no_reply_hash() -> None:
+    """The reply to the query probe may echo the token in a form the redactor misses, so the
+    probe's record keeps no reply hash, and a row says why with the test that holds it. Failed before: no such row."""
+    _gap, effect, closed = _row_with(_gap_rows(), "The MCP query probe's record keeps no hash of the reply")
+    for phrase in ("`token_in_query_refused`", "lowercase", "'+' as a space", "`response_sha256` null in every outcome",
+                   "The header control's record keeps its reply hash"):
+        assert phrase in effect, phrase
+    _cited(effect, FUZZ_TESTS, ("test_the_query_probe_s_record_keeps_no_reply_hash_whatever_the_probe_got",))
+    assert closed == "Not yet scheduled; the owner decides", closed
+    source = (ROOT / "mcpfuzz" / "checks.py").read_text(encoding="utf-8")
+    assert "return dict(noted(QUERY_TOKEN, state, probe, detail), response_sha256=None)" in source

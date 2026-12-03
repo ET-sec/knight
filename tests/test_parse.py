@@ -4712,7 +4712,8 @@ def test_an_agent_probe_refusal_never_quotes_the_input(data):
 # --- mcp_fuzz_v1 reads the output of Knight's own MCP fuzz client --------------------------------------
 # Each test below failed before its fix: knight.parse had no mcp_fuzz_v1, so every call raised AttributeError.
 FUZZ_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_fuzz"
-FUZZ_OUTPUTS = ("fuzz-definitions.jsonl", "fuzz-authorization.jsonl", "fuzz-protocol.jsonl", "fuzz-no-session.jsonl")
+FUZZ_OUTPUTS = ("fuzz-definitions.jsonl", "fuzz-authorization.jsonl", "fuzz-protocol.jsonl", "fuzz-no-session.jsonl",
+                "fuzz-origin.jsonl")
 # The closed sets, written out here so a parser whose own table drifted is caught (decision 6 and the 5.5 header words).
 FUZZ_CHECKS = (
     "definitions_stable_in_session",
@@ -4734,6 +4735,9 @@ FUZZ_CHECKS = (
     "version_header_mismatch_refused",
     "method_header_mismatch_refused",
     "name_header_mismatch_refused",
+    "origin_absent_control",
+    "origin_foreign_refused",
+    "host_foreign_refused",
 )
 FUZZ_HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "public_ip", "name", "other")
 FUZZ_MARKER = "knightfuzzmarker7f3a"
@@ -4766,10 +4770,10 @@ def _fuzz_refused(data: bytes) -> str:
 def test_a_recorded_style_fuzz_output_gives_server_definitions_check_and_metadata_records_with_hashes_and_closed_words_only():
     from knight import parsers
 
-    # The closed words the four fixtures hold, and the server's own address, path and scheme, which the client wrote
+    # The closed words the five fixtures hold, and the server's own address, path and scheme, which the client wrote
     # from its checked arguments.
     words = {*FUZZ_CHECKS, *FUZZ_HOST_CLASSES, "changed", "rpc_error", "no_token", "accepted", "server_error",
-             "not_header_mismatch", "no_session", "server", "definitions", "check", "metadata",
+             "not_header_mismatch", "no_session", "other_refusal", "server", "definitions", "check", "metadata",
              "observed", "pass", "fail", "error", "skipped", "ok", "failed", "json", "sse", "empty", "other", "tools",
              "resources", "resource_templates", "prompts", "challenge", "document", "yes", "no", "unknown", "http",
              "2025-11-25", "2026-07-28", "172.18.0.2", "/mcp"}
@@ -4811,10 +4815,15 @@ def test_a_recorded_style_fuzz_output_gives_server_definitions_check_and_metadat
 def test_each_check_word_and_each_host_class_is_a_closed_set_and_a_word_outside_it_is_refused():
     assert parse.MCP_FUZZ_CHECKS == FUZZ_CHECKS and parse.MCP_FUZZ_HOST_CLASSES == FUZZ_HOST_CLASSES
     # The protocol output's first record is a check record, the authorization output's second a document record.
+    # An origin check word comes with the result, status and detail the origin fixture gives it, since the parser takes
+    # an origin check only in a combination the origin run writes.
+    origin = {r["check"]: r for r in fuzz_rows("fuzz-origin.jsonl") if r.get("check") in parse.MCP_FUZZ_ORIGIN_CHECKS}
     for word in FUZZ_CHECKS:
         rows = fuzz_rows("fuzz-protocol.jsonl")
         rows = [r for r in rows if r.get("check") != word]
         rows[0] = dict(rows[0], check=word)
+        if word in origin:
+            rows[0].update({key: origin[word][key] for key in ("result", "http_status", "detail")})
         assert parse.mcp_fuzz_v1(fuzz_output(rows))[0]["check"] == word
     for word in FUZZ_HOST_CLASSES:
         rows = fuzz_rows("fuzz-authorization.jsonl")
@@ -6025,3 +6034,44 @@ def test_no_two_tests_in_this_module_share_a_name():
     names = collections.Counter(node.name for node in tree.body
                                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"))
     assert sorted(name for name, count in names.items() if count > 1) == []
+
+
+def test_the_origin_run_s_checks_and_its_four_detail_words_are_in_the_closed_sets():
+    # The origin run writes three checks and four detail words of its own (mcpfuzz/checks.py).
+    # Failed before: parse.MCP_FUZZ_CHECKS and MCP_FUZZ_WORDS held none of them, so the origin fixture was refused.
+    # Each word on a check and with a status the origin run writes it with.
+    for n, (state, status, word) in ((2, ("error", 421, "control")), (2, ("error", 421, "other_refusal")),
+                                     (0, ("error", 403, "refused_all")), (1, ("error", 401, "token_required"))):
+        assert word in parse.MCP_FUZZ_WORDS, word
+        rows = fuzz_rows("fuzz-origin.jsonl")
+        rows[n] = dict(rows[n], result=state, http_status=status, detail=word)
+        assert parse.mcp_fuzz_v1(fuzz_output(rows))[n]["detail"] == word
+    records = parse.mcp_fuzz_v1((FUZZ_FIXTURES / "fuzz-origin.jsonl").read_bytes())
+    assert [(r["check"], r["state"], r["http_status"], r["detail"]) for r in records[:3]] == [
+        ("origin_absent_control", "pass", 200, None), ("origin_foreign_refused", "fail", 200, "accepted"),
+        ("host_foreign_refused", "error", 421, "other_refusal")]
+    # No foreign value the client sent reaches a record: the request hash covers it, and nothing else names it.
+    said = json.dumps(records)
+    assert "invalid" not in said and "Origin" not in said and "Host" not in said
+
+
+def test_an_origin_line_the_client_never_writes_is_refused_without_its_values():
+    # A forged origin_foreign_refused line that fails with status 403 claims a foreign origin was
+    # taken where the server refused it, and checks.py never writes it. Failed before: the parser read each field alone,
+    # so the line parsed and findings made mcp.origin_not_validated of it.
+    refusal = f"{parse.MCP_FUZZ} line 2: result, http_status and detail are not a combination the origin run writes"
+    for detail in ("accepted", "control", None):
+        rows = fuzz_rows("fuzz-origin.jsonl")
+        rows[1] = dict(rows[1], result="fail", http_status=403, detail=detail)
+        with pytest.raises(parse.ParseError) as caught:
+            parse.mcp_fuzz_v1(fuzz_output(rows))
+        assert str(caught.value) == refusal and "403" not in str(caught.value)
+    # A failed foreign check names accepted and a 2xx; a passing control names a 2xx, or a 401 with token_required.
+    for n, changed in ((1, {"detail": None}), (1, {"http_status": 404}), (1, {"http_status": None}),
+                       (0, {"http_status": 401}), (0, {"http_status": 403}), (0, {"detail": "token_required"}),
+                       (2, {"detail": "refused_all"}), (2, {"result": "skipped", "http_status": None})):
+        rows = fuzz_rows("fuzz-origin.jsonl")
+        rows[n] = dict(rows[n], **changed)
+        with pytest.raises(parse.ParseError) as caught:
+            parse.mcp_fuzz_v1(fuzz_output(rows))
+        assert str(caught.value) == refusal.replace("line 2", f"line {n + 1}"), changed

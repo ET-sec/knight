@@ -180,7 +180,8 @@ def _verbs(parser: argparse.ArgumentParser) -> set[str]:
 
 def test_no_mcp_fuzz_profile_or_output_reaches_joust_the_navigator_layer_the_activity_log_or_a_dry_run(mods, standin, capsys):
     paths = sorted((ROOT / "profiles" / "mcp").glob("mcp-fuzz.*.yaml"))
-    assert [p.name for p in paths] == ["mcp-fuzz.audience.yaml", "mcp-fuzz.authorization.yaml", "mcp-fuzz.definitions.yaml", "mcp-fuzz.protocol.yaml"]
+    assert [p.name for p in paths] == ["mcp-fuzz.audience.yaml", "mcp-fuzz.authorization.yaml", "mcp-fuzz.definitions.yaml",
+                                       "mcp-fuzz.origin.yaml", "mcp-fuzz.protocol.yaml"]
     for path in paths:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert "attack" not in data and data["atlas"] and data["capabilities"] == []
@@ -200,7 +201,7 @@ def test_no_mcp_fuzz_profile_or_output_reaches_joust_the_navigator_layer_the_act
     # since M5-key-route it is runnable, but it takes its key on standard input, which no planner surface offers.
     offered = [m for m in advisor.menu() if m["tool"] == "mcp-fuzz"]
     assert [(m["lane"], m["profile"], m["class"]) for m in offered] == [
-        ("mcp", "authorization", "scan"), ("mcp", "definitions", "scan"), ("mcp", "protocol", "scan")]
+        ("mcp", "authorization", "scan"), ("mcp", "definitions", "scan"), ("mcp", "origin", "scan"), ("mcp", "protocol", "scan")]
     for item in offered:
         assert set(item) == {"lane", "tool", "profile", "class", "inputs"}
         assert {spec["type"] for spec in item["inputs"].values()} <= {"enum", "port", "int"}

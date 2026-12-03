@@ -22,6 +22,12 @@ MAX_BODY, the ceiling on what any request carries, and every header the caller m
 id and the protocol version must be plain, and the only other headers are the two of EXTRA_HEADERS with plain values,
 so no caller can break a request line or add a header of its own.
 
+The origin run's two forged requests are the one exception, and a closed one: `forged` takes a member of Forged and
+nothing else. FOREIGN_ORIGIN adds one Origin header naming FOREIGN_ORIGIN_VALUE, and FOREIGN_HOST writes
+FOREIGN_HOST_VALUE as the value of the one Host header. Both are constants here, under the top-level name `invalid`,
+which RFC 2606 section 2 and RFC 6761 section 6.4 reserve so that it never resolves; the client never looks either up,
+since it dials the one address it was given.
+
 Nothing a server sends is printed or kept past the call that read it: a caller gets status codes, counts, SHA-256
 hashes and closed words. fuzz.py is the entry that prints them.
 """
@@ -52,6 +58,13 @@ class Method(enum.Enum):
 
 METHODS = Method
 NOTIFICATIONS = frozenset({Method.INITIALIZED})
+
+
+class Forged(enum.Enum):
+    """The closed set of forged headers a request may carry: an Origin of a foreign site, or a foreign Host."""
+
+    FOREIGN_ORIGIN = "origin"
+    FOREIGN_HOST = "host"
 # Each list method, the word a record names its list by, and the key its result holds the items under.
 LISTS = {
     Method.TOOLS_LIST: ("tools", "tools"),
@@ -77,6 +90,10 @@ MAX_BODY = 64 * 1024
 EXTRA_HEADERS = ("Mcp-Method", "Mcp-Name")
 HEADER_VALUE = re.compile(r"[A-Za-z0-9/._-]{1,64}")
 VERSION_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# The origin run's fixed foreign values (Forged): a site that is not the target's, as a browser would name it in an
+# Origin header, and a host name that is not the target's. Both sit under `invalid`, which never resolves.
+FOREIGN_ORIGIN_VALUE = "http://knight-origin-check.invalid"
+FOREIGN_HOST_VALUE = "knight-host-check.invalid"
 # The well-known path of a protected resource metadata document (RFC 9728 section 3), and the most one may read.
 WELL_KNOWN = "/.well-known/oauth-protected-resource"
 MAX_METADATA = 64 * 1024
@@ -454,12 +471,14 @@ class Client:
 
     def exchange(self, body: bytes, session: str | None = None, version: str | None = None, *,
                  bearer: bytes | bytearray | None = None, query_token: bytes | bytearray | None = None,
-                 headers: tuple[tuple[str, str], ...] = (), answer: bool = False) -> Reply:
+                 headers: tuple[tuple[str, str], ...] = (), answer: bool = False, forged: Forged | None = None) -> Reply:
         """POST one JSON-RPC body on a new connection to the one address, and read the reply within the bounds. A
         token given as `bearer` goes in the Authorization header, one given as `query_token` in the query string
         under QUERY_KEY; either is checked first, and no hash the Reply holds covers it. `headers` adds each of
-        EXTRA_HEADERS at most once. Raises ValueError before any connection for a body past MAX_BODY, a session id
-        or version that is not plain, or a header outside EXTRA_HEADERS or with a value that is not plain."""
+        EXTRA_HEADERS at most once. `forged`, a member of Forged, adds the one Origin header FOREIGN_ORIGIN_VALUE or
+        writes FOREIGN_HOST_VALUE as the one Host header's value. Raises ValueError before any connection for a body
+        past MAX_BODY, a session id or version that is not plain, or a header outside EXTRA_HEADERS or with a value
+        that is not plain, and TypeError for a `forged` that is not None or a member of Forged."""
         if type(body) is not bytes or len(body) > MAX_BODY:
             raise ValueError("a body is bytes of at most MAX_BODY")
         if session is not None and (type(session) is not str or SESSION_ID.fullmatch(session) is None):
@@ -471,8 +490,11 @@ class Client:
                 name in EXTRA_HEADERS and type(value) is str and HEADER_VALUE.fullmatch(value) is not None
                 for name, value in headers):
             raise ValueError("a header is one of EXTRA_HEADERS, once, with a plain value")
+        if forged is not None and not isinstance(forged, Forged):
+            raise TypeError("a forged header is a member of Forged")
         if bearer is not None and query_token is not None:
             raise ValueError("a token goes in the header or the query, not both")
+        host = FOREIGN_HOST_VALUE if forged is Forged.FOREIGN_HOST else self._host
         token = bearer if bearer is not None else query_token
         if token is not None:
             check_token(token)
@@ -482,7 +504,7 @@ class Client:
             parts: list[bytes | bytearray] = [b"POST " + self.path.encode("ascii")]
             if query is not None:
                 parts += [b"?" + QUERY_KEY + b"=", query]
-            head = [f" HTTP/1.1\r\nHost: {self._host}", f"User-Agent: {USER_AGENT}",
+            head = [f" HTTP/1.1\r\nHost: {host}", f"User-Agent: {USER_AGENT}",
                     "Accept: application/json, text/event-stream", "Content-Type: application/json",
                     f"Content-Length: {len(body)}", "Connection: close"]
             if session is not None:
@@ -490,6 +512,8 @@ class Client:
             if version is not None:
                 head.append(f"MCP-Protocol-Version: {version}")
             head += [f"{name}: {value}" for name, value in headers]
+            if forged is Forged.FOREIGN_ORIGIN:
+                head.append(f"Origin: {FOREIGN_ORIGIN_VALUE}")
             parts.append("\r\n".join(head).encode("ascii"))
             if header is not None:
                 parts += [b"\r\nAuthorization: Bearer ", header]

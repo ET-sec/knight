@@ -4675,11 +4675,13 @@ def test_a_rejection_naming_an_unknown_finding_raises_when_no_record_is_capped(h
 FUZZ_FIXTURES = ROOT / "tests" / "fixtures" / "mcp_fuzz"
 # The address the call resolved to, which the server record the client writes names (inspect_scan's).
 FUZZ_ADDRESS = "172.18.0.12"
-FUZZ_TYPES = ("mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server")
+FUZZ_TYPES = ("mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server",
+              "mcp.origin_not_validated")
 FUZZ_TITLES = {
     "mcp.rug_pull": "The MCP server's tool definitions changed after first contact",
     "mcp.token_audience_not_validated": "The MCP server accepted a token issued for another server",
     "mcp.auth_metadata_internal_server": "The MCP server's metadata names an internal authorization server",
+    "mcp.origin_not_validated": "The MCP server accepted a request from a foreign origin",
 }
 LEDGERLINE = {"id": "ledgerline", "port": 8000, "path": "/mcp"}
 
@@ -4721,13 +4723,14 @@ def clean_definitions(sha, tag, path="/mcp"):
                       check("definitions_stable_across_sessions", "pass", f"{tag} across"), server_line(2, path))
 
 
-def fuzz_scan(run_id="f1", data=None, profile="definitions", origin=MCP_ORIGIN):
+def fuzz_scan(run_id="f1", data=None, profile="definitions", origin=MCP_ORIGIN, past=None):
     """A finished mcp-fuzz run of ledgerline that printed `data`, fuzz-definitions.jsonl by default: its record written
-    with the origin the run loop gives it (none when `origin` is None) and its call entry appended, as inspect_scan does."""
+    with the origin the run loop gives it (none when `origin` is None) and its call entry appended, as inspect_scan does.
+    `past` maps a check word to fields set on its parsed record before the record is written, past the parser."""
     data = fuzz_bytes("fuzz-definitions.jsonl") if data is None else data
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, data)
-    fuzz = [{"target": mcp_lab.CALL["target"], **r} for r in parse.mcp_fuzz_v1(data)]
+    fuzz = [{"target": mcp_lab.CALL["target"], **r, **(past or {}).get(r.get("check"), {})} for r in parse.mcp_fuzz_v1(data)]
     call = dict(mcp_lab.CALL, run_id=run_id, tool="mcp-fuzz", profile=profile, resolved_address=FUZZ_ADDRESS)
     run.write_record(run.Result("done", call, evidence_sha256=ev, fuzz=fuzz), {} if origin is None else {"origin": dict(origin)})
     return last_call()
@@ -4882,6 +4885,79 @@ def test_an_internal_host_class_in_the_metadata_makes_the_auth_server_candidate_
     assert findings.collect(ENGAGEMENT) == [f]
 
 
+def origin_output(**shapes):
+    """The origin run's output, fuzz-origin.jsonl, with the result, status and detail given by check word in place of
+    its own, each a combination mcpfuzz/checks.py writes."""
+    rows = [json.loads(line) for line in fuzz_bytes("fuzz-origin.jsonl").splitlines()]
+    for row in rows:
+        if row.get("check") in shapes:
+            row["result"], row["http_status"], row["detail"] = shapes[row["check"]]
+    return fuzz_lines(*rows)
+
+
+def test_a_failed_origin_foreign_refused_check_with_a_passing_control_makes_an_origin_candidate_and_nothing_else_does(home):
+    # A server that took a request whose Origin names a foreign site broke the transport's
+    # must-answer-403 rule. Failed before: findings knew no mcp.origin_not_validated, so the origin run made no finding.
+    entry = fuzz_scan("f1", fuzz_bytes("fuzz-origin.jsonl"), profile="origin")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f == fuzz_candidate("mcp.origin_not_validated", entry, profile="origin",
+                               requests=["f1b8a87028dc4dacca49773af5566065959d3d5d269974ed12dc75f7491c1de5"],
+                               responses=["9bb7bf1a9ac442f5ab417923a046523986549c7374362c45e8722582f082a06a"],
+                               checks=["origin_foreign_refused"])
+    assert findings.problems(f) == [] and only_hashes_and_closed_words(f) == []
+    # The control did not pass: a server that refuses everything, or one whose control could not run, shows nothing of
+    # its Origin check, so a failed foreign check beside it is no finding. The parser refuses a control that fails or
+    # is skipped, which checks.py never writes, so those two are written past it.
+    for n, control in enumerate((("error", 403, "refused_all"), ("error", None, "timeout")), 2):
+        path = f"/o{n}"
+        data = origin_output(origin_absent_control=control).replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", data, profile="origin", origin=dict(MCP_ORIGIN, path=path))
+    for n, control in enumerate(("fail", "skipped"), 9):
+        path = f"/o{n}"
+        data = fuzz_bytes("fuzz-origin.jsonl").replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", data, profile="origin", origin=dict(MCP_ORIGIN, path=path),
+                  past={"origin_absent_control": {"state": control}})
+    # A foreign Origin refused 403, or a check that could not judge, is none; and a failed Host check alone is none,
+    # since no revision sets a Host rule.
+    for n, states in enumerate(({"origin_foreign_refused": ("pass", 403, None)},
+                                {"origin_foreign_refused": ("error", 421, "other_refusal")},
+                                {"origin_foreign_refused": ("pass", 403, None), "host_foreign_refused": ("fail", 200, "accepted")}), 5):
+        path = f"/o{n}"
+        data = origin_output(**states).replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", data, profile="origin", origin=dict(MCP_ORIGIN, path=path))
+    assert findings.collect(ENGAGEMENT) == [f]
+    assert findings.MCP_FUZZ_TYPE_CHECKS["mcp.origin_not_validated"] == ("origin_foreign_refused",)
+
+
+def test_an_origin_candidate_rests_on_a_2xx_accepted_foreign_check_beside_a_2xx_or_token_required_control(home):
+    # The finding says the server accepted a foreign origin, so it needs the failed foreign check's
+    # 2xx and its detail accepted, and a control that passed on a 2xx or on a 401 with token_required. Each record
+    # below is written past the parser, as a tampered output read by a parser that let it through would be. Failed
+    # before: _fuzz_candidates read the two states alone, so the forged line with status 403 made a finding.
+    forged = ({"origin_foreign_refused": {"state": "fail", "http_status": 403, "detail": "control"}},
+              {"origin_foreign_refused": {"state": "fail", "http_status": 403, "detail": "accepted"}},
+              {"origin_foreign_refused": {"state": "fail", "http_status": 200, "detail": None}},
+              {"origin_foreign_refused": {"state": "fail", "http_status": None, "detail": "accepted"}},
+              {"origin_foreign_refused": {"state": "fail", "http_status": "200", "detail": "accepted"}},
+              {"origin_absent_control": {"http_status": 401, "detail": None}},
+              {"origin_absent_control": {"http_status": 403, "detail": None}},
+              {"origin_absent_control": {"http_status": None, "detail": None}},
+              {"origin_absent_control": {"http_status": True, "detail": None}})
+    for n, past in enumerate(forged, 1):
+        path = f"/x{n}"
+        data = fuzz_bytes("fuzz-origin.jsonl").replace(b'"path":"/mcp"', f'"path":"{path}"'.encode())
+        fuzz_scan(f"f{n}", data, profile="origin", origin=dict(MCP_ORIGIN, path=path), past=past)
+    assert findings.collect(ENGAGEMENT) == []
+    # A 401 control with token_required, and any 2xx on both, holds the finding.
+    data = origin_output(origin_absent_control=("pass", 401, "token_required"), origin_foreign_refused=("fail", 204, "accepted"))
+    entry = fuzz_scan("f20", data, profile="origin")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f == fuzz_candidate("mcp.origin_not_validated", entry, profile="origin",
+                               requests=["f1b8a87028dc4dacca49773af5566065959d3d5d269974ed12dc75f7491c1de5"],
+                               responses=["9bb7bf1a9ac442f5ab417923a046523986549c7374362c45e8722582f082a06a"],
+                               checks=["origin_foreign_refused"])
+
+
 def test_a_fuzz_record_with_no_usable_origin_gives_no_finding_and_stops_no_listing(home):
     inspect_scan()
     (held,) = findings.collect(ENGAGEMENT)
@@ -4999,7 +5075,7 @@ def test_an_id_of_a_fuzz_candidate_never_equals_an_id_of_another_lane_or_an_inve
     web_ids = {findings.finding_id(ENGAGEMENT, target, {"scheme": "http", "port": 8000, "method": method, "path": "/mcp", "param": None,
                                                         "plugin_id": 10038, "alert_ref": "10038"}) for method in ("GET", "POST")}
     ai_ids = {findings.ai_finding_id(ENGAGEMENT, target, {"id": "ledgerline", "scheme": "http", "port": 8000, "path": "/mcp"}, "latentinjection.LatentJailbreak")}
-    assert len(fuzz_ids) == 6 and len(mcp_ids) == len(tools) and len(web_ids) == 2 and len(ai_ids) == 1
+    assert len(fuzz_ids) == 8 and len(mcp_ids) == len(tools) and len(web_ids) == 2 and len(ai_ids) == 1
     assert not fuzz_ids & (mcp_ids | web_ids | ai_ids)
     # The key names the lane and the fuzz kind, so no other lane's key hashes to a fuzz id.
     key = {"engagement": ENGAGEMENT, "lane": "mcp", "kind": "fuzz", "target": target, "server": "ledgerline", "port": 8000, "path": "/mcp",

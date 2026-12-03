@@ -136,14 +136,15 @@ def built(name: str) -> dict:
     return f
 
 
-def test_the_three_fuzz_types_validate_and_a_finding_that_carries_a_url_or_a_token_field_is_refused():
+def test_the_four_fuzz_types_validate_and_a_finding_that_carries_a_url_or_a_token_field_is_refused():
     schema = findings.finding_schema()
     fuzz = schema["$defs"]["standards_mcp_fuzz"]
     assert fuzz["properties"]["type"]["enum"] == list(findings.MCP_FUZZ_TYPES) == [
-        "mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server"]
+        "mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server", "mcp.origin_not_validated"]
     assert schema["$defs"]["severity_mcp_fuzz"]["properties"]["checks"]["items"]["enum"] == list(parse.MCP_FUZZ_CHECKS)
     assert fuzz["properties"]["host_classes"]["items"]["enum"] == list(parse.MCP_FUZZ_HOST_CLASSES[:4])
-    made = {name: built(name) for name in ("fuzz-definitions.jsonl", "fuzz-audience.jsonl", "fuzz-authorization.jsonl")}
+    made = {name: built(name) for name in ("fuzz-definitions.jsonl", "fuzz-audience.jsonl", "fuzz-authorization.jsonl",
+                                           "fuzz-origin.jsonl")}
     assert [f["standards"]["type"] for f in made.values()] == list(findings.MCP_FUZZ_TYPES)
     for f in made.values():
         assert findings.problems(f) == []
@@ -243,3 +244,23 @@ def test_the_garak_and_pyrit_verdicts_still_meet_the_schema_alone():
 
     for doc in (ai_verified(), pyrit_judged(), pyrit_judged(3), pyrit_judged(0)):
         assert errors(doc) == [], doc["found_by"]
+
+
+def test_an_origin_finding_rests_on_origin_foreign_refused_alone_and_holds_no_other_hash_list():
+    # The origin rules of _mcp_fuzz_problems, each by its exact message.
+    f = built("fuzz-origin.jsonl")
+    assert f["severity"]["checks"] == ["origin_foreign_refused"] and findings.problems(f) == []
+    rests = "finding.severity.checks: an origin finding rests on a failed origin_foreign_refused check"
+    order = "finding.severity.checks: a mcp.origin_not_validated finding rests on origin_foreign_refused alone, in that order"
+    for checks, wants in (([], [rests]), (["host_foreign_refused"], [order, rests]),
+                          (["origin_foreign_refused", "host_foreign_refused"], [order, rests])):
+        doc = copy.deepcopy(f)
+        doc["severity"]["checks"] = checks
+        assert [p for p in findings.problems(doc) if p.startswith("finding.severity.checks")] == wants, checks
+    for key in ("definitions_sha256s", "auth_server_sha256s"):
+        doc = copy.deepcopy(f)
+        doc["standards"][key] = ["a" * 64]
+        assert f"finding.standards.{key}: a mcp.origin_not_validated finding holds none" in findings.problems(doc), key
+    doc = copy.deepcopy(f)
+    doc["standards"]["host_classes"] = ["link_local"]
+    assert "finding.standards.host_classes: a mcp.origin_not_validated finding holds none" in findings.problems(doc)

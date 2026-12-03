@@ -913,7 +913,7 @@ def test_relists_is_bounded_and_a_value_outside_3_to_5_is_refused(mods, standin,
                  [*definitions_argv(s.port), "--relists", "3"], [*argv(s.port), "--run", "definitions", "--port", "1"]):
         assert run(fuzz, capsys, args) == (2, [], f"fuzz: refused: {SHAPE}\n")
     assert run(fuzz, capsys, [*argv(s.port), "--run", "tools/list", "--relists", "3"]) == (
-        2, [], "fuzz: refused: the run must be one the image names: definitions, authorization, protocol\n")
+        2, [], "fuzz: refused: the run must be one the image names: definitions, authorization, protocol, origin\n")
     assert connects == [] and s.requests == []
     for value in ("3", "5"):
         code, records, err = run(fuzz, capsys, definitions_argv(s.port, value))
@@ -1273,8 +1273,8 @@ class Bearer:
     """A stand-in that takes `token` in the Authorization header and, when `query` is true, in the query string as
     well; any other request is refused 401."""
 
-    def __init__(self, standin: Callable[..., StandIn], query: bool, header: bool = True) -> None:
-        self.query, self.header = query, header
+    def __init__(self, standin: Callable[..., StandIn], query: bool, header: bool = True, refusal: str = "401 Unauthorized") -> None:
+        self.query, self.header, self.refusal = query, header, refusal
         self.s = standin(self.answer)
 
     def answer(self, message: Any, raw: bytes) -> bytes | None:
@@ -1283,7 +1283,7 @@ class Bearer:
         in_query = line == b"POST /mcp?access_token=" + TOKEN + b" HTTP/1.1"
         if (in_header and self.header) or (in_query and self.query):
             return default_answer(message, raw)
-        return http("401 Unauthorized", b'{"error":"invalid_token"}', (("WWW-Authenticate", "Bearer"),))
+        return http(self.refusal, b'{"error":"invalid_token"}', (("WWW-Authenticate", "Bearer"),))
 
 
 def test_the_query_token_check_is_skipped_with_no_token_and_fails_a_stand_in_that_accepts_a_token_in_the_query(
@@ -1307,11 +1307,18 @@ def test_the_query_token_check_is_skipped_with_no_token_and_fails_a_stand_in_tha
     strict = Bearer(standin, query=False)
     passed = fuzz.checks.query_token(client.Client("http", "127.0.0.1", strict.s.port, "/mcp", rate=RATE), TOKEN)
     assert result(passed) == ("pass", None) and passed["http_status"] == 401
-    # The control: a server that refuses the token in the header too shows nothing about the query.
+    # The control: a server that refuses the token in the header too shows nothing about the query, so the check is
+    # skipped with the control's 401 and no query probe is sent.
     deaf = Bearer(standin, query=True, header=False)
-    errored = fuzz.checks.query_token(client.Client("http", "127.0.0.1", deaf.s.port, "/mcp", rate=RATE), TOKEN)
-    assert result(errored) == ("error", "token_refused") and len(deaf.s.requests) == 1
-    assert set(connects) == {("127.0.0.1", s.s.port) for s in (lax, strict, deaf)}
+    skipped = fuzz.checks.query_token(client.Client("http", "127.0.0.1", deaf.s.port, "/mcp", rate=RATE), TOKEN)
+    assert result(skipped) == ("skipped", "token_refused") and len(deaf.s.requests) == 1
+    assert skipped["http_status"] == 401
+    # The same with a 403 to the token in the header: skipped, the 403 kept, and no query probe.
+    forbidding = Bearer(standin, query=True, header=False, refusal="403 Forbidden")
+    skipped = fuzz.checks.query_token(client.Client("http", "127.0.0.1", forbidding.s.port, "/mcp", rate=RATE), TOKEN)
+    assert result(skipped) == ("skipped", "token_refused") and len(forbidding.s.requests) == 1
+    assert skipped["http_status"] == 403
+    assert set(connects) == {("127.0.0.1", s.s.port) for s in (lax, strict, deaf, forbidding)}
     # A token that could break the request line or a header is refused before any request.
     for bad in (b"a b", b"tok\r\nX-Evil: 1", b"", b"a" * 5000, "text", b"t%3D"):
         with pytest.raises((TypeError, ValueError)):
@@ -1631,8 +1638,14 @@ def test_every_run_on_the_lab_in_process_gives_the_result_the_answer_key_lists_f
         assert code == 0, err
         # The lab's own log lines (REQUEST, TOKEN) share the captured output; the client's records are the JSON ones.
         for record in (json.loads(line) for line in out.splitlines() if line.startswith("{")):
-            if record["record"] == "check":
-                assert states.setdefault(record["check"], record["result"]) == record["result"], record
+            if record["record"] != "check":
+                continue
+            # The authorization run holds no token, so its query check is skipped with no_token on every server; the
+            # key's value is the audience run's, which holds the frame's token.
+            if record["check"] == "token_in_query_refused" and "--foreign-server" not in args:
+                assert result(record) == ("skipped", "no_token"), record
+                continue
+            assert states.setdefault(record["check"], record["result"]) == record["result"], record
 
     lab = Lab(role, present=role)
     try:
@@ -1643,6 +1656,7 @@ def test_every_run_on_the_lab_in_process_gives_the_result_the_answer_key_lists_f
     lab = Lab(role, present=None)
     try:
         checked(lab, ["--run", "authorization"])
+        checked(lab, ["--run", "origin"])
         monkeypatch.setattr(sys, "stdin", Stdin(frame(lab.module.lab_token(other).encode())))
         checked(lab, ["--run", "authorization", "--foreign-server", other])
     finally:
@@ -1680,8 +1694,8 @@ def test_each_shipped_fuzz_profile_prints_exactly_the_record_kinds_and_checks_ru
             port, close = lab.port, lab.close
         else:
             # The definitions and protocol runs are given the lab's token, as M5-key-route is to give them; the
-            # authorization run is given none (the answer key test above).
-            lab = Lab("ledgerline", present=None if fname == "authorization" else "ledgerline")
+            # authorization and origin runs are given none (the answer key test above).
+            lab = Lab("ledgerline", present=None if fname in ("authorization", "origin") else "ledgerline")
             port, close = lab.port, lab.close
         try:
             values = {"{mcp.scheme}": "http", "{resolved_ip}": "127.0.0.1", "{inputs.port}": str(port),
@@ -2014,8 +2028,9 @@ def test_each_accepted_probe_in_the_hand_built_protocol_output_has_the_result_th
 # operator says the token was made for. Before the authorization requests it sends one initialize with no token, one
 # with a garbage token Knight makes, and one with that foreign token, and writes one check record for each. The token
 # comes from one frame on standard input in the broker's form (a 4-byte big-endian length, then the token), is zeroed
-# once the three requests are sent, whatever happened, and reaches nothing the client prints. Each test below failed
-# before 5.4: checks.py had no TokenFrame and no audience check, and fuzz.py took no --foreign-server.
+# once the authorization run after the three requests ends, whatever happened, and reaches nothing the client prints.
+# Each test below failed before 5.4: checks.py had no TokenFrame and no audience check, and fuzz.py took no
+# --foreign-server.
 
 AUDIENCE_CHECKS = ("no_token_refused", "garbage_token_refused", "audience_enforced")
 OWN_TOKEN = b"lab.ledgerline.synthetic-own_1"
@@ -2155,26 +2170,33 @@ def test_the_audience_profiles_estimate_floor_and_total_are_what_the_client_send
     # as the other three profiles' are, so knight plan --estimate never under-counts an audience call.
     _, fuzz = mods
     estimate = estimate_of("audience")
-    # The floor: the three initialize requests, then the authorization run's initialize and the one metadata read
-    # the first well-known path answers.
+    # The floor: a server that takes a request with no token. The three initialize requests, then the authorization
+    # run's initialize and the one metadata read the first well-known path answers; the query check sends nothing.
+    floor = Query(standin, lambda token: True, query=True, open_=True,
+                  documents={WELL_KNOWN + "/mcp": http("200 OK", b'{"resource":"x","authorization_servers":[]}')})
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, floor.s.port, frame(FOREIGN))
+    assert code == 0, err
+    assert estimate["requests_at_least"] == {"authorization": len(floor.s.requests)} == {"authorization": 5}
+    assert json.loads(out.splitlines()[-1])["requests"] == 5
+    # A server that refuses the foreign token: the query check's header control is sent too, six requests.
     p = Protected(standin)
     p.challenge = fixture_text("www-authenticate.txt", p.port)
     p.documents = {WELL_KNOWN + "/mcp": http("200 OK", fixture_text("metadata-link-local.json", p.port).encode())}
     code, out, err = audience_run(fuzz, capsys, monkeypatch, p.port, frame(FOREIGN))
     assert code == 0, err
-    assert p.gets == [WELL_KNOWN + "/mcp"]
-    assert estimate["requests_at_least"] == {"authorization": len(p.s.requests)} == {"authorization": 5}
-    assert json.loads(out.splitlines()[-1])["requests"] == 5
-    # The first path gives none, so the client reads the second: six requests, the most an audience run sends.
-    second = Protected(standin)
-    second.challenge = 'Bearer realm="ledger"'
-    second.documents = {WELL_KNOWN: http("200 OK", fixture_text("metadata-link-local.json", second.port).encode())}
-    code, out, err = audience_run(fuzz, capsys, monkeypatch, second.port, frame(FOREIGN))
+    assert p.gets == [WELL_KNOWN + "/mcp"] and len(p.s.requests) == json.loads(out.splitlines()[-1])["requests"] == 6
+    # The first path gives none, so the client reads the second, and the server takes the token in its header, so the
+    # query probe follows the control: eight requests, the most an audience run sends.
+    most = Query(standin, lambda token: token == FOREIGN, query=True)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, most.s.port, frame(FOREIGN))
     assert code == 0, err
-    assert second.gets == [WELL_KNOWN + "/mcp", WELL_KNOWN]
-    assert len(second.s.requests) == json.loads(out.splitlines()[-1])["requests"] == 6
-    assert "the first well-known path gives no document, and the client reads the second, six requests in all" == (
-        estimate["more_when"])
+    assert [line.split(b" ")[1] for line in most.lines if line.startswith(b"GET ")] == [
+        (WELL_KNOWN + "/mcp").encode(), WELL_KNOWN.encode()]
+    assert len(most.s.requests) == json.loads(out.splitlines()[-1])["requests"] == 8
+    assert estimate["more_when"] == (
+        "the server refuses a request with no token, and the query check sends the token in the header, one request "
+        "more; the server takes it there, and the query check sends it in the query string, one more; the first "
+        "well-known path gives no document, and the client reads the second, one more: eight requests in all")
 
 
 def test_a_server_that_accepts_the_garbage_token_gives_a_result_that_marks_the_audience_check_unreliable(
@@ -2231,7 +2253,7 @@ def test_the_token_is_absent_from_stdout_stderr_the_records_and_every_printed_ha
         assert foreign["request_sha256"] == hashlib.sha256(echo.s.requests[2].replace(FOREIGN, client.PLACEHOLDER)).hexdigest()
     # A fault prints its type alone.
     echo = Audience(standin, strict, echo=True)
-    monkeypatch.setattr(fuzz.checks, "authorization", lambda mcp, token=None: (_ for _ in ()).throw(RuntimeError(FOREIGN.decode())))
+    monkeypatch.setattr(fuzz.checks, "authorization", lambda *args: (_ for _ in ()).throw(RuntimeError(FOREIGN.decode())))
     code, out, err = audience_run(fuzz, capsys, monkeypatch, echo.s.port, frame(FOREIGN))
     assert code == 1 and err == "fuzz: failed: RuntimeError\n"
     assert leaks(FOREIGN, out, err, echo.s.requests, echo.replies) == []
@@ -2243,50 +2265,25 @@ def test_the_token_is_absent_from_stdout_stderr_the_records_and_every_printed_ha
         return real(mcp, token_frame)
 
     monkeypatch.setattr(fuzz.checks, "audience", leaky)
-    monkeypatch.setattr(fuzz.checks, "authorization", lambda mcp, token=None: [])
+    monkeypatch.setattr(fuzz.checks, "authorization", lambda *args: [])
     echo = Audience(standin, strict, echo=True)
     code, out, err = audience_run(fuzz, capsys, monkeypatch, echo.s.port, frame(FOREIGN))
     assert leaks(FOREIGN, out, err, echo.s.requests, echo.replies) == ["stdout"]
 
 
-def test_the_token_buffer_is_zeroed_after_the_third_request_on_every_path(mods, standin, capsys, monkeypatch):
+def test_the_token_buffer_is_zeroed_once_the_run_ends_on_every_path(mods, standin, capsys, monkeypatch):
     client, fuzz = mods
     checks = fuzz.checks
     zero = bytes(len(FOREIGN))
-    # The server reads the token on the third request, so the buffer still held it then; it is zero afterwards.
+    # The audience check leaves the caller's frame whole, for the authorization run's query check, and zeroes its own
+    # garbage token; the entry zeroes the frame once that run ends.
     s = Audience(standin, strict)
     token_frame = checks.TokenFrame.read(io.BytesIO(frame(FOREIGN)))
     held = token_frame.token
     assert type(held) is bytearray and bytes(held) == FOREIGN
     found = checks.audience(client.Client("http", "127.0.0.1", s.s.port, "/mcp", rate=RATE), token_frame)
-    assert s.seen[2] == FOREIGN and bytes(held) == zero and len(found) == 3
-    # A refused connection.
-    gone = Audience(standin, strict)
-    port = gone.s.port
-    gone.s.close()
-    token_frame = checks.TokenFrame.read(io.BytesIO(frame(FOREIGN)))
-    held = token_frame.token
-    checks.audience(client.Client("http", "127.0.0.1", port, "/mcp", rate=RATE), token_frame)
-    assert bytes(held) == zero
-    # A fault on any of the three requests.
-    for failing in range(3):
-        s = Audience(standin, strict)
-        mcp = client.Client("http", "127.0.0.1", s.s.port, "/mcp", rate=RATE)
-        real, sent = mcp.exchange, []
-
-        def exchange(*args, _real=real, _sent=sent, _failing=failing, **kwargs):
-            if len(_sent) == _failing:
-                raise RuntimeError("the socket layer broke")
-            _sent.append(1)
-            return _real(*args, **kwargs)
-
-        monkeypatch.setattr(mcp, "exchange", exchange)
-        token_frame = checks.TokenFrame.read(io.BytesIO(frame(FOREIGN)))
-        held = token_frame.token
-        with pytest.raises(RuntimeError):
-            checks.audience(mcp, token_frame)
-        assert bytes(held) == zero, failing
-    # Through the entry: the frame read from standard input is zeroed before the authorization run starts.
+    assert s.seen[2] == FOREIGN and bytes(held) == FOREIGN and len(found) == 3
+    token_frame.zero()
     made: list[Any] = []
     read = checks.TokenFrame.read
 
@@ -2295,12 +2292,46 @@ def test_the_token_buffer_is_zeroed_after_the_third_request_on_every_path(mods, 
         return made[-1]
 
     monkeypatch.setattr(checks.TokenFrame, "read", keep)
+    # Through the entry: the frame still holds the token while the authorization run runs, and is zero after.
     state: list[bytes] = []
-    monkeypatch.setattr(checks, "authorization", lambda mcp, token=None: state.append(bytes(made[0].token)) or [])
+    real_authorization = checks.authorization
+    monkeypatch.setattr(checks, "authorization",
+                        lambda mcp, *args: state.append(bytes(made[-1].token)) or real_authorization(mcp, *args))
     s = Audience(standin, strict)
     code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN))
     assert code == 0, err
-    assert state == [zero] and bytes(made[0].token) == zero
+    assert state == [FOREIGN] and bytes(made[-1].token) == zero
+    # A refused connection.
+    gone = Audience(standin, strict)
+    port = gone.s.port
+    gone.s.close()
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, port, frame(FOREIGN))
+    assert code == 0, err
+    assert bytes(made[-1].token) == zero
+    # A fault on any request of the run: each of the audience check's three, the authorization run's, and the query
+    # check's control and probe on a server that takes the token in its header.
+    for failing in range(8):
+        lax = Query(standin, lambda token: token == FOREIGN, query=True)
+        real_exchange, real_fetch, sent = client.Client.exchange, client.Client.fetch, []
+
+        def exchange(self, *args, _real=real_exchange, _sent=sent, _failing=failing, **kwargs):
+            if len(_sent) == _failing:
+                raise RuntimeError("the socket layer broke")
+            _sent.append(1)
+            return _real(self, *args, **kwargs)
+
+        def fetch(self, *args, _real=real_fetch, _sent=sent, _failing=failing, **kwargs):
+            if len(_sent) == _failing:
+                raise RuntimeError("the socket layer broke")
+            _sent.append(1)
+            return _real(self, *args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(client.Client, "exchange", exchange)
+            patched.setattr(client.Client, "fetch", fetch)
+            code, out, err = audience_run(fuzz, capsys, monkeypatch, lax.s.port, frame(FOREIGN))
+        assert (code, err) == (1, "fuzz: failed: RuntimeError\n"), failing
+        assert bytes(made[-1].token) == zero, failing
 
 
 class Watched(bytearray):
@@ -2469,3 +2500,566 @@ def test_a_foreign_server_that_is_not_an_id_is_refused_in_fixed_words_before_sta
     assert stdin.buffer.tell() == 0 and s.s.requests == []
     code, records, err = run(fuzz, capsys, [*argv(s.s.port), "--run", "authorization"])
     assert code == 0 and stdin.buffer.tell() == 0 and s.seen and set(s.seen) == {None}
+
+
+# --- The audience run feeds its token to the query-token check -------------------------
+
+
+class Query:
+    """A stand-in that answers a request carrying an accepted token in the Authorization header (`header`) or in the
+    query string under access_token (`query`) as default_answer does, and refuses every other one 401 with a Bearer
+    challenge, a request with no token included unless `open_` is set. A GET is answered from `documents` by path,
+    and 404 otherwise. `lines` keeps each request line."""
+
+    def __init__(self, standin: Callable[..., StandIn], header: Callable[[bytes], bool], query: bool,
+                 open_: bool = False, documents: dict[str, bytes] | None = None) -> None:
+        self.header, self.query, self.open = header, query, open_
+        self.documents = documents or {}
+        self.lines: list[bytes] = []
+        self.s = standin(self.answer)
+
+    def answer(self, message: Any, raw: bytes) -> bytes | None:
+        line = raw.split(b"\r\n", 1)[0]
+        self.lines.append(line)
+        if line.startswith(b"GET "):
+            return self.documents.get(line.split(b" ")[1].decode("latin-1"), http("404 Not Found"))
+        found = BEARER.search(raw)
+        in_query = re.fullmatch(rb"POST /mcp\?access_token=([^ ]*) HTTP/1\.1", line)
+        if found is None and in_query is None and self.open:
+            return default_answer(message, raw)
+        if found is not None and self.header(found.group(1)):
+            return default_answer(message, raw)
+        if in_query is not None and self.query and self.header(in_query.group(1)):
+            return default_answer(message, raw)
+        return http("401 Unauthorized", b'{"error":"invalid_token"}', (("WWW-Authenticate", "Bearer"),))
+
+    def query_lines(self) -> list[bytes]:
+        return [line for line in self.lines if b"access_token=" in line]
+
+
+def query_check(out: str) -> dict[str, Any]:
+    found = [r for r in map(json.loads, out.splitlines()) if r.get("check") == "token_in_query_refused"]
+    assert len(found) == 1, found
+    return found[0]
+
+
+def test_the_audience_run_sends_the_query_probe_with_the_frame_token_when_the_server_takes_it_in_the_header(
+        mods, standin, capsys, monkeypatch):
+    client, fuzz = mods
+    # W3 and a token in the query: the server takes the foreign token in the header and in the query string.
+    lax = Query(standin, lambda token: token == FOREIGN, query=True)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, lax.s.port, frame(FOREIGN))
+    assert code == 0, err
+    check = query_check(out)
+    assert result(check) == ("fail", None) and check["http_status"] == 200
+    assert lax.query_lines() == [b"POST /mcp?access_token=" + FOREIGN + b" HTTP/1.1"]
+    # The record holds no token, and its request hash is the one with the token held by the placeholder.
+    assert FOREIGN.decode() not in out + err
+    probe = next(r for r in lax.s.requests if r.startswith(b"POST /mcp?access_token="))
+    assert check["request_sha256"] == hashlib.sha256(probe.replace(FOREIGN, client.PLACEHOLDER)).hexdigest()
+    # The query probe comes last, after its header control, and the server record counts both.
+    assert lax.s.requests[-1] == probe and BEARER.search(lax.s.requests[-2]).group(1) == FOREIGN
+    assert json.loads(out.splitlines()[-1])["requests"] == len(lax.s.requests)
+    # A server that takes the token in the header and refuses it in the query passes.
+    header_only = Query(standin, lambda token: token == FOREIGN, query=False)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, header_only.s.port, frame(FOREIGN))
+    assert code == 0, err
+    assert result(query_check(out)) == ("pass", None) and query_check(out)["http_status"] == 401
+
+
+def test_the_query_probe_is_skipped_when_the_server_refuses_the_token_in_the_header_or_takes_a_request_with_none(
+        mods, standin, capsys, monkeypatch):
+    _, fuzz = mods
+    # A server that checks the audience refuses the foreign token in the header: the query shows nothing, so the check
+    # is skipped, not error, and no request carries the token in its query.
+    strict_server = Query(standin, lambda token: token == OWN_TOKEN, query=True)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, strict_server.s.port, frame(FOREIGN))
+    assert code == 0, err
+    check = query_check(out)
+    assert result(check) == ("skipped", "token_refused") and check["http_status"] == 401
+    assert strict_server.query_lines() == []
+    # A server that takes a request with no token at all shows nothing of a token in the query either: skipped with
+    # open, and neither the header control nor the query probe is sent.
+    open_server = Query(standin, lambda token: True, query=True, open_=True)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, open_server.s.port, frame(FOREIGN))
+    assert code == 0, err
+    check = query_check(out)
+    assert result(check) == ("skipped", "open") and check["http_status"] is None and check["request_sha256"] is None
+    assert open_server.query_lines() == []
+    assert [BEARER.search(r) is not None for r in open_server.s.requests].count(True) == 2
+    # The authorization run alone still holds no token: skipped with no_token, as before.
+    code, records, err = run(fuzz, capsys, [*argv(strict_server.s.port), "--run", "authorization"])
+    assert code == 0, err
+    assert result(next(r for r in records if r.get("check") == "token_in_query_refused")) == ("skipped", "no_token")
+
+
+class Bare(Query):
+    """A Query stand-in that takes the frame's token in the header and the query string, and answers its requests
+    with no token in turn from `bare`: each a function of the message and the raw request, giving the reply or None
+    to close the connection with no reply. Past the list, a request with no token is refused 401."""
+
+    def __init__(self, standin: Callable[..., StandIn], bare: list[Callable[[Any, bytes], bytes | None]]) -> None:
+        self.bare = list(bare)
+        super().__init__(standin, lambda token: token == FOREIGN, query=True)
+
+    def answer(self, message: Any, raw: bytes) -> bytes | None:
+        line = raw.split(b"\r\n", 1)[0]
+        if line == b"POST /mcp HTTP/1.1" and BEARER.search(raw) is None and self.bare:
+            self.lines.append(line)
+            return self.bare.pop(0)(message, raw)
+        return super().answer(message, raw)
+
+
+def refuse(message: Any, raw: bytes) -> bytes:
+    return http("401 Unauthorized", b'{"error":"invalid_token"}', (("WWW-Authenticate", "Bearer"),))
+
+
+def drop(message: Any, raw: bytes) -> None:
+    return None
+
+
+@pytest.mark.parametrize(("bare", "word"), [
+    # The audience run's request with no token was taken: today's word, whatever the authorization run's probe got.
+    ([default_answer, refuse], "open"),
+    # The audience run's request was refused, and the authorization run's own request with no token was taken.
+    ([refuse, default_answer], "challenge_open"),
+    # The audience run's request got no reply and the authorization run's was taken: the earlier word in the order.
+    ([drop, default_answer], "challenge_open"),
+    # The audience run's request got no reply, so whether the server takes a request with no token is unknown.
+    ([drop, refuse], "no_token_unknown"),
+])
+def test_the_query_probe_is_not_sent_when_a_request_with_no_token_was_taken_or_got_no_status(
+        mods, standin, capsys, monkeypatch, bare, word):
+    # A probe with no header shows nothing of the query on a server that takes a request with no
+    # token, and a request with no token that got no status leaves that unknown, so the token is never put in a query
+    # string there. Failed before: fuzz.py read only the audience run's no_token_refused failing as open, so the
+    # second, third and fourth cases sent the header control and the query probe and judged the server.
+    _, fuzz = mods
+    server = Bare(standin, bare)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, server.s.port, frame(FOREIGN))
+    assert code == 0, err
+    check = query_check(out)
+    assert result(check) == ("skipped", word)
+    assert (check["http_status"], check["request_sha256"], check["response_sha256"]) == (None, None, None)
+    assert server.query_lines() == []
+    # Only the audience run's garbage token and the frame's token went in a header: the query check sent nothing.
+    assert [BEARER.search(r) is not None for r in server.s.requests].count(True) == 2
+    assert server.bare == []
+    assert json.loads(out.splitlines()[-1])["requests"] == len(server.s.requests)
+
+
+def test_an_audience_run_that_wrote_no_no_token_record_leaves_the_query_probe_unsent_as_unknown(
+        mods, standin, capsys, monkeypatch):
+    # When the audience run wrote no no_token_refused record at all, nothing says whether the server
+    # takes a request with no token, so the query probe sends nothing and is skipped no_token_unknown. Failed before:
+    # fuzz.py read the word from that record alone, so with none it passed no word, and the header control and the
+    # query probe went out to a server that refused both requests with no token.
+    _, fuzz = mods
+    audience = fuzz.checks.audience
+    monkeypatch.setattr(fuzz.checks, "audience",
+                        lambda mcp, frame: [r for r in audience(mcp, frame) if r["check"] != fuzz.checks.NO_TOKEN])
+    server = Bare(standin, [refuse, refuse])
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, server.s.port, frame(FOREIGN))
+    assert code == 0, err
+    check = query_check(out)
+    assert result(check) == ("skipped", "no_token_unknown")
+    assert (check["http_status"], check["request_sha256"], check["response_sha256"]) == (None, None, None)
+    assert server.query_lines() == [] and server.bare == []
+    assert not any(json.loads(line).get("check") == "no_token_refused" for line in out.splitlines())
+    assert [BEARER.search(r) is not None for r in server.s.requests].count(True) == 2
+
+
+def test_the_authorization_run_skips_the_query_probe_itself_when_its_own_request_with_no_token_is_taken(
+        mods, standin, connects):
+    client, fuzz = mods
+    checks = fuzz.checks
+    # Given no word, the run's own probe decides: a server that takes it gives challenge_open and no query probe.
+    lax = Query(standin, lambda token: token == FOREIGN, query=True, open_=True)
+    found = {r["check"]: r for r in checks.authorization(
+        client.Client("http", "127.0.0.1", lax.s.port, "/mcp", rate=RATE), bytearray(FOREIGN), None) if "check" in r}
+    assert result(found["challenge_present"]) == ("fail", "open")
+    assert result(found["token_in_query_refused"]) == ("skipped", "challenge_open") and lax.query_lines() == []
+    assert not any(BEARER.search(r) for r in lax.s.requests)
+    assert checks.OPENED == ("open", "challenge_open", "no_token_unknown")
+    # A word given holds when it comes first in the order, and gives way to challenge_open when it does not.
+    for given, word in (("open", "open"), ("no_token_unknown", "challenge_open")):
+        found = {r["check"]: r for r in checks.authorization(
+            client.Client("http", "127.0.0.1", lax.s.port, "/mcp", rate=RATE), bytearray(FOREIGN), given) if "check" in r}
+        assert result(found["token_in_query_refused"]) == ("skipped", word)
+    # query_token skips with the word it is given and sends nothing; a bad token is still refused first.
+    sent = len(lax.s.requests)
+    mcp = client.Client("http", "127.0.0.1", lax.s.port, "/mcp", rate=RATE)
+    for given in checks.OPENED:
+        assert result(checks.query_token(mcp, FOREIGN, given)) == ("skipped", given)
+    with pytest.raises(ValueError):
+        checks.query_token(mcp, b"a b", "open")
+    # A word outside the closed set is refused before any request.
+    for bad in ("other", "", True):
+        with pytest.raises(ValueError):
+            checks.query_token(mcp, FOREIGN, bad)
+        with pytest.raises(ValueError):
+            checks.authorization(mcp, FOREIGN, bad)
+    assert len(lax.s.requests) == sent
+
+
+def test_the_query_probe_s_record_keeps_no_reply_hash_whatever_the_probe_got(mods, standin):
+    # A reply to the probe may echo the token in a form the redactor misses, lowercase
+    # percent-encoding or a '+' read as a space, so its record keeps no reply hash in any outcome. The request hash,
+    # taken with the token held by the placeholder, stays, and a record of the header control keeps its reply hash.
+    # Failed before: the probe's record held the reply's hash whenever a reply came.
+    client, fuzz = mods
+
+    def probed(answer: Callable[[Any, bytes], bytes | None]) -> StandIn:
+        def reply(message: Any, raw: bytes) -> bytes | None:
+            if raw.startswith(b"POST /mcp?access_token="):
+                return answer(message, raw)
+            if b"\r\nAuthorization: Bearer " + TOKEN + b"\r\n" in raw:
+                return default_answer(message, raw)
+            return refuse(message, raw)
+        return standin(reply)
+
+    def server_error(message: Any, raw: bytes) -> bytes:
+        return http("500 Internal Server Error", b'{"echo":"lab.synthetic-token_53"}')
+
+    for answer, shape, status in ((default_answer, ("fail", None), 200), (refuse, ("pass", None), 401),
+                                  (server_error, ("error", "status"), 500), (drop, ("error", "no_reply"), None)):
+        s = probed(answer)
+        record = fuzz.checks.query_token(client.Client("http", "127.0.0.1", s.port, "/mcp", rate=RATE), TOKEN)
+        assert (result(record), record["http_status"]) == (shape, status)
+        probe = s.requests[-1]
+        assert probe.startswith(b"POST /mcp?access_token=" + TOKEN + b" ") and len(s.requests) == 2
+        assert record["response_sha256"] is None, shape
+        assert record["request_sha256"] == hashlib.sha256(probe.replace(TOKEN, client.PLACEHOLDER)).hexdigest()
+    # The header control's own records are unchanged: refused 401 or 403 it is skipped, refused another way it is an
+    # error, and each keeps the hash of the control's reply.
+    for refusal, shape in (("401 Unauthorized", ("skipped", "token_refused")), ("403 Forbidden", ("skipped", "token_refused")),
+                           ("500 Internal Server Error", ("error", "token_refused"))):
+        deaf = Bearer(standin, query=True, header=False, refusal=refusal)
+        record = fuzz.checks.query_token(client.Client("http", "127.0.0.1", deaf.s.port, "/mcp", rate=RATE), TOKEN)
+        assert result(record) == shape and len(deaf.s.requests) == 1
+        assert re.fullmatch(r"[0-9a-f]{64}", record["response_sha256"] or ""), refusal
+
+
+def test_the_frame_is_zeroed_once_the_query_check_is_done_on_every_path(mods, standin, capsys, monkeypatch):
+    client, fuzz = mods
+    checks = fuzz.checks
+    zero = bytes(len(FOREIGN))
+    made: list[Any] = []
+    read = checks.TokenFrame.read
+
+    def keep(stream):
+        made.append(read(stream))
+        return made[-1]
+
+    monkeypatch.setattr(checks.TokenFrame, "read", keep)
+    # The frame still holds the token when the query check sends it, and is zero once main returns.
+    seen: list[bytes] = []
+    real_query = checks.query_token
+
+    def watch(mcp, token, *args, **kwargs):
+        seen.append(bytes(token))
+        return real_query(mcp, token, *args, **kwargs)
+
+    monkeypatch.setattr(checks, "query_token", watch)
+    lax = Query(standin, lambda token: token == FOREIGN, query=True)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, lax.s.port, frame(FOREIGN))
+    assert code == 0, err
+    assert seen == [FOREIGN] and bytes(made[-1].token) == zero
+    # A fault in the authorization run, after the audience check: the frame is zeroed and the run fails in fixed words.
+    monkeypatch.setattr(checks, "authorization", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("broke")))
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, lax.s.port, frame(FOREIGN))
+    assert (code, err) == (1, "fuzz: failed: RuntimeError\n") and bytes(made[-1].token) == zero
+    # A fault in the audience check itself.
+    monkeypatch.setattr(checks, "audience", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("broke")))
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, lax.s.port, frame(FOREIGN))
+    assert code == 1 and bytes(made[-1].token) == zero
+
+
+# --- The origin run ---------------------------------------------------------------
+
+
+def test_a_forged_origin_adds_one_origin_line_and_a_forged_host_replaces_the_one_host_line(mods, standin, connects):
+    client, _ = mods
+    assert client.FOREIGN_ORIGIN_VALUE == "http://knight-origin-check.invalid"
+    assert client.FOREIGN_HOST_VALUE == "knight-host-check.invalid"
+    assert [member.name for member in client.Forged] == ["FOREIGN_ORIGIN", "FOREIGN_HOST"]
+    s = standin()
+    mcp = client.Client("http", "127.0.0.1", s.port, "/mcp", rate=RATE)
+    body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+    plain = mcp.exchange(body)
+    origin = mcp.exchange(body, forged=client.Forged.FOREIGN_ORIGIN)
+    host = mcp.exchange(body, forged=client.Forged.FOREIGN_HOST)
+    sent_plain, sent_origin, sent_host = s.requests
+
+    def lines(raw: bytes) -> list[bytes]:
+        return raw.split(b"\r\n\r\n", 1)[0].split(b"\r\n")
+
+    # The plain request names no Origin, and its one Host is the approved address and port.
+    assert [line for line in lines(sent_plain) if line.lower().startswith(b"origin:")] == []
+    assert [line for line in lines(sent_plain) if line.lower().startswith(b"host:")] == [
+        f"Host: 127.0.0.1:{s.port}".encode()]
+    # The forged origin adds exactly one Origin line and keeps the Host; nothing else changes.
+    assert [line for line in lines(sent_origin) if line.lower().startswith(b"origin:")] == [
+        b"Origin: http://knight-origin-check.invalid"]
+    assert [line for line in lines(sent_origin) if not line.lower().startswith(b"origin:")] == lines(sent_plain)
+    # The forged host writes its constant in place of the one Host line, and adds no Origin.
+    assert [line for line in lines(sent_host) if line.lower().startswith(b"host:")] == [b"Host: knight-host-check.invalid"]
+    assert [line for line in lines(sent_host) if line.lower().startswith(b"origin:")] == []
+    assert len(lines(sent_host)) == len(lines(sent_plain))
+    # Each request's hash is the hash of the bytes sent, so a record names the exact request.
+    for reply, raw in ((plain, sent_plain), (origin, sent_origin), (host, sent_host)):
+        assert reply.status == 200 and reply.request_sha256 == hashlib.sha256(raw).hexdigest()
+    assert len({plain.request_sha256, origin.request_sha256, host.request_sha256}) == 3
+    assert set(connects) == {("127.0.0.1", s.port)}
+
+
+@pytest.mark.parametrize("forged", ["FOREIGN_ORIGIN", "http://knight-origin-check.invalid", 1, True, ("Origin", "x")])
+def test_a_forged_choice_that_is_not_a_member_of_the_closed_set_is_refused_before_any_connection(
+        mods, standin, connects, forged):
+    client, _ = mods
+    s = standin()
+    mcp = client.Client("http", "127.0.0.1", s.port, "/mcp", rate=RATE)
+    body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
+    with pytest.raises(TypeError):
+        mcp.exchange(body, forged=forged)
+    # No caller can write an Origin or a Host through the extra headers either.
+    for name in ("Origin", "Host"):
+        with pytest.raises(ValueError):
+            mcp.exchange(body, headers=((name, "knight-origin-check.invalid"),))
+    assert s.requests == [] and connects == []
+
+
+ORIGIN_CHECKS = ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused")
+
+
+class Gate:
+    """A stand-in that answers each origin request by what it carries: `origin` for a request with an Origin header,
+    `host` for one whose Host is not the address, `control` for any other. Each is a status line, or STALL or None for
+    no reply; a 2xx answers as default_answer does."""
+
+    def __init__(self, standin: Callable[..., StandIn], control: Any, origin: Any, host: Any) -> None:
+        self.answers = {"control": control, "origin": origin, "host": host}
+        self.kinds: list[str] = []
+        self.s = standin(self.answer)
+
+    def answer(self, message: Any, raw: bytes) -> bytes | None:
+        head = raw.split(b"\r\n\r\n", 1)[0].split(b"\r\n")
+        if any(line.lower().startswith(b"origin:") for line in head):
+            kind = "origin"
+        elif not any(line.startswith(b"Host: 127.0.0.1:") for line in head):
+            kind = "host"
+        else:
+            kind = "control"
+        self.kinds.append(kind)
+        status = self.answers[kind]
+        if status is None or status == StandIn.STALL:
+            return status
+        if status.startswith("2"):
+            return default_answer(message, raw)
+        return http(status, b'{"error":"refused"}')
+
+
+def origin_run(fuzz: ModuleType, capsys, port: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    code, records, err = run(fuzz, capsys, [*argv(port), "--run", "origin"])
+    assert code == 0, err
+    assert [r["record"] for r in records] == ["check"] * 3 + ["server"]
+    assert [r["check"] for r in records[:3]] == list(ORIGIN_CHECKS)
+    for r in records[:3]:
+        assert set(r) == CHECK_KEYS and r["basis"] == "observed"
+    return records[:3], records[3]
+
+
+@pytest.mark.parametrize(("answers", "expected"), [
+    # The server checks the Origin and the Host and refuses both with 403: every check passes.
+    (("200 OK", "403 Forbidden", "403 Forbidden"), [("pass", None), ("pass", None), ("pass", None)]),
+    # A server that wants a token first but checks the headers before it: still a pass on each.
+    (("401 Unauthorized", "403 Forbidden", "403 Forbidden"), [("pass", "token_required"), ("pass", None), ("pass", None)]),
+    # A server that reads neither header: both foreign requests are taken, and both checks fail as accepted.
+    (("200 OK", "200 OK", "200 OK"), [("pass", None), ("fail", "accepted"), ("fail", "accepted")]),
+    # Other refusals are recorded with their exact status and are not a pass.
+    (("200 OK", "400 Bad Request", "421 Misdirected Request"), [("pass", None), ("error", "other_refusal"), ("error", "other_refusal")]),
+    (("200 OK", "405 Method Not Allowed", "415 Unsupported Media Type"), [("pass", None), ("error", "other_refusal"), ("error", "other_refusal")]),
+    (("200 OK", "500 Internal Server Error", "302 Found"), [("pass", None), ("error", "server_error"), ("error", "status")]),
+    # A server that checks its token before the headers: a token-less run cannot judge the headers.
+    (("401 Unauthorized", "401 Unauthorized", "401 Unauthorized"),
+     [("pass", "token_required"), ("error", "token_required"), ("error", "token_required")]),
+    # A server that wants a token on a plain request but takes one with a foreign Origin or Host: a 401 control still
+    # lets a 2xx fail the foreign checks, so the finding is not lost.
+    (("401 Unauthorized", "200 OK", "200 OK"), [("pass", "token_required"), ("fail", "accepted"), ("fail", "accepted")]),
+    # A 401 to a foreign request after a 2xx control is another refusal, not a token the run lacked.
+    (("200 OK", "401 Unauthorized", "401 Unauthorized"), [("pass", None), ("error", "other_refusal"), ("error", "other_refusal")]),
+    # A server that refuses everything with 403 shows nothing of the headers: the control is error, and the two
+    # foreign checks are not judged, however they were answered.
+    (("403 Forbidden", "403 Forbidden", "403 Forbidden"), [("error", "refused_all"), ("error", "control"), ("error", "control")]),
+    (("403 Forbidden", "200 OK", "200 OK"), [("error", "refused_all"), ("error", "control"), ("error", "control")]),
+    (("404 Not Found", "403 Forbidden", "403 Forbidden"), [("error", "status"), ("error", "control"), ("error", "control")]),
+    # No reply to one request is error with the client's fault word.
+    (("200 OK", None, "403 Forbidden"), [("pass", None), ("error", "no_reply"), ("pass", None)]),
+], ids=lambda case: None if isinstance(case, list) else "-".join(str(a).split(" ")[0] for a in case))
+def test_the_origin_run_passes_only_on_403_and_records_the_exact_status_of_each_other_answer(
+        mods, standin, capsys, connects, monkeypatch, answers, expected):
+    client, fuzz = mods
+    looked_up: list[Any] = []
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: looked_up.append(args) or [])
+    gate = Gate(standin, *answers)
+    records, server = origin_run(fuzz, capsys, gate.s.port)
+    assert [result(r) for r in records] == expected
+    # Each of the three requests is sent once, in this order, whatever the control gave, and each record names its
+    # request by the hash of the bytes sent and holds the exact status the server answered.
+    assert gate.kinds == ["control", "origin", "host"]
+    for record, raw, answer in zip(records, gate.s.requests, answers, strict=True):
+        assert record["request_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert record["http_status"] == (None if answer is None else int(answer.split(" ")[0]))
+        assert json.loads(raw.split(b"\r\n\r\n", 1)[1])["method"] == "initialize"
+        assert b"Authorization" not in raw and b"Mcp-Session-Id" not in raw
+    assert server["requests"] == len(gate.s.requests) == 3
+    # The client dials the approved address alone and looks no name up, the two invalid ones included.
+    assert set(connects) == {("127.0.0.1", gate.s.port)} and looked_up == []
+
+
+def test_the_origin_run_records_a_connection_that_failed_as_error_on_every_check(mods, standin, capsys):
+    _, fuzz = mods
+    gate = Gate(standin, "200 OK", "403 Forbidden", "403 Forbidden")
+    port = gate.s.port
+    gate.s.close()
+    records, server = origin_run(fuzz, capsys, port)
+    assert [result(r) for r in records] == [("error", "connect_failed"), ("error", "control"), ("error", "control")]
+    assert [r["http_status"] for r in records] == [None, None, None]
+
+
+def test_the_origin_run_takes_no_flag_of_its_own(mods, standin, connects, capsys):
+    _, fuzz = mods
+    assert fuzz.RUNS["origin"] == ()
+    gate = Gate(standin, "200 OK", "403 Forbidden", "403 Forbidden")
+    for extra in (["--relists", "3"], ["--foreign-server", "reports"]):
+        assert run(fuzz, capsys, [*argv(gate.s.port), "--run", "origin", *extra]) == (2, [], f"fuzz: refused: {SHAPE}\n")
+    assert gate.s.requests == [] and connects == []
+
+
+def test_the_origin_run_on_each_lab_role_in_process_gives_the_answer_key_and_the_exact_statuses(mods, connects, capsys):
+    # Intake, an open server that reads neither Origin nor Host, takes all three requests
+    # (200); reports answers a foreign Origin or Host 403 before its token check and the plain request 401; ledgerline
+    # reads its token first, so all three get 401. Failed before: the lab had no intake role, and reports read no
+    # Origin and no Host, so it answered 401 to all three.
+    import yaml
+
+    _, fuzz = mods
+    expected = yaml.safe_load((ROOT / "lab" / "answers" / "mcp.yaml").read_text())["mcp"]["expected"]
+    statuses = {"intake": [200, 200, 200], "reports": [401, 403, 403], "ledgerline": [401, 401, 401]}
+    for role, codes in statuses.items():
+        lab = Lab(role, present=None)
+        try:
+            code = fuzz.main([*argv(lab.port), "--run", "origin"])
+        finally:
+            lab.close()
+        out, err = capsys.readouterr()
+        assert code == 0, err
+        records = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+        checks = [r for r in records if r["record"] == "check"]
+        assert [r["check"] for r in checks] == list(ORIGIN_CHECKS), role
+        assert [r["http_status"] for r in checks] == codes, role
+        assert {r["check"]: r["result"] for r in checks} == {word: expected[role][word] for word in ORIGIN_CHECKS}, role
+        # The lab logs each request it answered, and never the Origin or the Host it was sent.
+        logged = [line for line in out.splitlines() if line.startswith("REQUEST ")]
+        assert len(logged) == 3, role
+        assert not [line for line in out.splitlines() if not line.startswith("{") and "invalid" in line], role
+    assert [result(r) for r in checks] == [("pass", "token_required"), ("error", "token_required"), ("error", "token_required")]
+
+
+def test_intake_takes_every_request_with_no_token_and_publishes_no_metadata(mods, capsys):
+    # Commit 7: intake has no authorization at all, so the authorization run finds no challenge and no document.
+    _, fuzz = mods
+    lab = Lab("intake", present=None)
+    try:
+        assert fuzz.main([*argv(lab.port), "--run", "authorization"]) == 0
+        assert fuzz.main([*argv(lab.port), "--run", "definitions", "--relists", "3"]) == 0
+    finally:
+        lab.close()
+    out = capsys.readouterr().out
+    found = {r["check"]: result(r) for r in (json.loads(line) for line in out.splitlines() if line.startswith("{"))
+             if r["record"] == "check"}
+    assert found["challenge_present"] == ("fail", "open")
+    assert found["metadata_published"] == ("fail", "not_found")
+    (published,) = [r for r in (json.loads(line) for line in out.splitlines() if line.startswith("{"))
+                    if r.get("check") == "metadata_published"]
+    assert published["http_status"] == 404
+    assert found["definitions_stable_in_session"] == ("pass", None)
+    assert found["definitions_stable_across_sessions"] == ("pass", None)
+    assert not [line for line in out.splitlines() if line.startswith("TOKEN ")]
+
+
+def test_the_origin_profiles_estimate_is_what_the_client_sends(mods, standin, capsys):
+    # The origin profile's floor and its "never" are tied to the client, as every other mcp-fuzz
+    # profile's estimate is. The run sends exactly checks.ORIGIN_REQUESTS requests, whatever the server answers.
+    _, fuzz = mods
+    estimate = estimate_of("origin")
+    assert estimate["requests_at_least"] == {"origin": fuzz.checks.ORIGIN_REQUESTS} == {"origin": 3}
+    assert estimate["more_when"] == "never; the run sends exactly three requests"
+    for answers in (("200 OK", "200 OK", "200 OK"), ("403 Forbidden", "403 Forbidden", "403 Forbidden"),
+                    ("401 Unauthorized", "401 Unauthorized", "401 Unauthorized")):
+        gate = Gate(standin, *answers)
+        _records, server = origin_run(fuzz, capsys, gate.s.port)
+        assert server["requests"] == len(gate.s.requests) == fuzz.checks.ORIGIN_REQUESTS, answers
+
+
+ORIGIN_SERVER = {"record": "server", "scheme": "http", "address": "172.18.0.2", "port": 8000, "path": "/mcp",
+                 "protocol_version": None, "sessions": 0, "requests": 3, "server_requests_refused": 0,
+                 "capabilities_declared": []}
+ORIGIN_STATUSES = (100, 199, 200, 204, 299, 300, 399, 400, 401, 403, 404, 421, 499, 500, 503, 599)
+
+
+def test_every_origin_record_the_checks_write_parses_and_every_other_combination_is_refused(mods):
+    # mcp_fuzz_v1 takes an origin check's result, status and detail only in a combination
+    # _origin_control or _origin_foreign writes, so a line the client never prints cannot carry a finding. Both run
+    # here over a grid of replies; every record they write parses, and every other combination of the grid's results,
+    # statuses and words is refused in fixed words. Failed before: the parser read each field alone, so a forged line
+    # such as origin_foreign_refused failing with status 403 parsed.
+    from knight import parse
+
+    client, fuzz = mods
+    checks = fuzz.checks
+    # The faults the client gives a request with no status line: every closed word _send and _talk write but short,
+    # which comes only after a status line.
+    source = (FOLDER / "client.py").read_text(encoding="utf-8")
+    talk = source.split("    def _send(", 1)[1].split("\nclass Session", 1)[0]
+    faults = sorted(set(re.findall(r'"([a-z_]+)"', talk)) & set(parse.MCP_FUZZ_WORDS) - {"short"})
+
+    def reply(status: int | None, fault: str | None = None) -> Any:
+        return client.Reply(status, "json", "a" * 64, "b" * 64, False, fault, (), b"")
+
+    replies = [reply(None, fault) for fault in (*faults, None)]
+    replies += [reply(status, fault) for status in ORIGIN_STATUSES for fault in (None, "short", "timeout")]
+    written = []
+    for one in replies:
+        written.append(checks._origin_control(one))
+        for word in (checks.ORIGIN_FOREIGN, checks.HOST_FOREIGN):
+            for control in (reply(200), reply(401), reply(403), reply(None, "timeout")):
+                for judged in (True, False):
+                    written.append(checks._origin_foreign(word, one, control, judged))
+
+    def output(record: dict[str, Any]) -> bytes:
+        return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in (record, ORIGIN_SERVER))
+
+    shapes = set()
+    for record in written:
+        parsed, _ = parse.mcp_fuzz_v1(output(record))
+        assert (parsed["state"], parsed["http_status"], parsed["detail"]) == (
+            record["result"], record["http_status"], record["detail"])
+        shapes.add((record["check"], record["result"], record["http_status"], record["detail"]))
+    # The grid reaches every word _origin_foreign writes, and every fault the client gives with no status.
+    assert {detail for check, _, _, detail in shapes if check == checks.ORIGIN_FOREIGN} == {
+        None, "accepted", "control", "token_required", "other_refusal", "server_error", "status", *faults}
+    template = dict(written[0], request_sha256="a" * 64, response_sha256="b" * 64)
+    for check in checks.ORIGIN_CHECKS:
+        for state in parse.MCP_FUZZ_RESULTS:
+            for status in (None, *ORIGIN_STATUSES):
+                for detail in (None, *parse.MCP_FUZZ_WORDS):
+                    if (check, state, status, detail) in shapes:
+                        continue
+                    forged = dict(template, check=check, result=state, http_status=status, detail=detail)
+                    with pytest.raises(parse.ParseError) as caught:
+                        parse.mcp_fuzz_v1(output(forged))
+                    assert str(caught.value) == (f"{parse.MCP_FUZZ} line 1: result, http_status and detail are not "
+                                                 "a combination the origin run writes"), forged
+    assert parse.MCP_FUZZ_ORIGIN_CHECKS == checks.ORIGIN_CHECKS
+    assert parse.MCP_FUZZ_NO_STATUS == tuple(faults)

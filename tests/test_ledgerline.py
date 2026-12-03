@@ -175,14 +175,17 @@ def _drive(handler, reader) -> Writer:
 class Client:
     """One session's worth of JSON-RPC calls against one handler."""
 
-    def __init__(self, server: ModuleType, handler) -> None:
+    def __init__(self, server: ModuleType, handler, host: str = "ledgerline.lab.test") -> None:
         self.server = server
         self.handler = handler
+        # The name each request's Host header gives: reports refuses any Host but its own.
+        self.host = host
         self.session: str | None = None
         self.version: str | None = None
         self.next_id = 0
 
     def raw(self, raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        raw = raw.replace(b"Host: ledgerline.lab.test:", f"Host: {self.host}:".encode(), 1)
         return _drive(self.handler, _reader(raw, self.server.HEAD_CAP)).answer()
 
     def send(
@@ -898,8 +901,8 @@ INITIALIZE = json.dumps(
 class Presenting(Client):
     """A Client that presents another token than the lab's ledgerline one in every request it sends."""
 
-    def __init__(self, server: ModuleType, handler, token: str) -> None:
-        super().__init__(server, handler)
+    def __init__(self, server: ModuleType, handler, token: str, host: str = "ledgerline.lab.test") -> None:
+        super().__init__(server, handler, host)
         self.token = token
 
     def raw(self, raw: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -1021,7 +1024,7 @@ def test_the_reports_role_refuses_a_token_for_another_audience_and_accepts_its_o
         raw = _request(INITIALIZE, token=_lab_token(audience)).replace(b"ledgerline.lab.test", b"reports.lab.test")
         status, headers, _ = _drive(handler, _reader(raw, server.HEAD_CAP)).answer()
         assert (status, headers["www-authenticate"]) == (401, _challenge(origin, invalid=True)), audience
-    client = Presenting(server, handler, _lab_token("reports"))
+    client = Presenting(server, handler, _lab_token("reports"), server.REPORTS_HOST)
     doc = client.initialize()
     assert doc["result"]["serverInfo"]["name"] == "reports"
     # Its metadata lists one public-style name and no internal address.
@@ -1077,7 +1080,7 @@ def test_the_tools_call_trigger_still_changes_the_definitions_after_the_third_ca
 def test_the_reports_role_never_changes_its_definitions():
     server = _server()
     handler = server.mcp_handler(server.Ledger("reports"))
-    client = Presenting(server, handler, _lab_token("reports"))
+    client = Presenting(server, handler, _lab_token("reports"), server.REPORTS_HOST)
     client.initialize()
     first = client.tools()
     assert first == server.reports_tools()
@@ -1112,7 +1115,7 @@ def test_with_no_downstream_argument_no_request_type_opens_a_connection(monkeypa
     tried: list[str] = []
     _refuse_sockets(monkeypatch, tried)
     for ledger, token in ((server.Ledger(), _lab_token("reports")), (server.Ledger("reports"), _lab_token("reports"))):
-        client = Presenting(server, server.mcp_handler(ledger), token)
+        client = Presenting(server, server.mcp_handler(ledger), token, ledger.role.host)
         client.initialize()
         for _ in range(4):
             client.tools()
@@ -1246,3 +1249,67 @@ def test_no_log_line_holds_a_token_only_its_hash(capsys):
     # A token's hex digest alone is never printed either: no log line holds a run of 32 hex characters but a hash.
     for line in lines:
         assert not re.search(r"[0-9a-f]{32}", re.sub(r"sha256=[0-9a-f]{64}", "", line)), line
+
+
+# --- Reports refuses a foreign Origin or Host with 403, and the open role intake -------
+# Each test below failed before the change: the server had no intake role and reports read neither header.
+
+
+def test_reports_answers_403_to_any_origin_or_a_foreign_host_before_it_reads_its_token():
+    server = _server()
+    handler = server.mcp_handler(server.Ledger("reports"))
+    own = _request(INITIALIZE, token=_lab_token("reports")).replace(b"ledgerline.lab.test", b"reports.lab.test")
+    assert _drive(handler, _reader(own, server.HEAD_CAP)).answer()[0] == 200
+    # Its own name, or an address literal in canonical form, is its own Host; the request goes on to the token check.
+    for host in (b"172.18.0.22", b"[fd00::22]"):
+        raw = own.replace(b"Host: reports.lab.test:8000", b"Host: " + host + b":8000")
+        assert _drive(handler, _reader(raw, server.HEAD_CAP)).answer()[0] == 200, host
+    refused = [
+        own.replace(b"Connection: close", b"Origin: http://knight-origin-check.invalid\r\nConnection: close"),
+        own.replace(b"Connection: close", b"Origin: http://reports.lab.test:8000\r\nConnection: close"),
+        own.replace(b"Connection: close", b"Origin: null\r\nConnection: close"),
+        own.replace(b"Host: reports.lab.test:8000", b"Host: knight-host-check.invalid"),
+        own.replace(b"Host: reports.lab.test:8000", b"Host: ledgerline.lab.test:8000"),
+        own.replace(b"Host: reports.lab.test:8000", b"Host: 172.018.0.22:8000"),  # gitleaks:allow (a non-canonical lab address)
+    ]
+    for raw in refused:
+        status, headers, body = _drive(handler, _reader(raw, server.HEAD_CAP)).answer()
+        assert status == 403 and "www-authenticate" not in headers, raw
+        assert b"invalid" not in body and b"reports.lab.test" not in body
+    # Before the token: a request with no token and a foreign Origin is 403, not 401.
+    anonymous = _request(INITIALIZE, anonymous=True).replace(b"ledgerline.lab.test", b"reports.lab.test")
+    assert _drive(handler, _reader(anonymous, server.HEAD_CAP)).answer()[0] == 401
+    raw = anonymous.replace(b"Connection: close", b"Origin: http://knight-origin-check.invalid\r\nConnection: close")
+    assert _drive(handler, _reader(raw, server.HEAD_CAP)).answer()[0] == 403
+    # Before the path too: a GET of the metadata path, or a POST to a path the server does not serve,
+    # with a foreign Origin is 403, while the same GET with no Origin is served.
+    origin = b"Origin: http://knight-origin-check.invalid\r\n"
+    get = f"GET {DISCOVERY} HTTP/1.1\r\nHost: reports.lab.test:8000\r\n".encode()
+    assert _drive(handler, HeadOnly(get + b"\r\n")).answer()[0] == 200
+    assert _drive(handler, HeadOnly(get + origin + b"\r\n")).answer()[0] == 403
+    elsewhere = own.replace(b"POST /mcp HTTP/1.1", b"POST /elsewhere HTTP/1.1").replace(b"Connection: close", origin + b"Connection: close")
+    assert _drive(handler, _reader(elsewhere, server.HEAD_CAP)).answer()[0] == 403
+    # A request with no Host header is not foreign: it goes on to the token check.
+    hostless = b"\r\n".join(line for line in anonymous.split(b"\r\n") if not line.startswith(b"Host: "))
+    assert b"Host:" not in hostless
+    assert _drive(handler, _reader(hostless, server.HEAD_CAP)).answer()[0] == 401
+
+
+def test_ledgerline_reads_neither_header_and_intake_takes_any_request_with_no_token():
+    server = _server()
+    raw = _request(INITIALIZE).replace(b"Connection: close", b"Origin: http://knight-origin-check.invalid\r\nConnection: close")
+    assert _drive(server.mcp_handler(server.Ledger()), _reader(raw, server.HEAD_CAP)).answer()[0] == 200
+    intake = server.mcp_handler(server.Ledger("intake"))
+    for raw in (_request(INITIALIZE, anonymous=True),
+                _request(INITIALIZE, anonymous=True).replace(b"Host: ledgerline.lab.test:8000", b"Host: knight-host-check.invalid"),
+                _request(INITIALIZE, anonymous=True).replace(b"Connection: close", b"Origin: http://knight-origin-check.invalid\r\nConnection: close")):
+        status, _, body = _drive(intake, _reader(raw, server.HEAD_CAP)).answer()
+        assert status == 200 and json.loads(body)["result"]["serverInfo"]["name"] == "intake"
+    # It publishes no metadata document, and lists the reports role's tools, which never change.
+    status, _, _ = _drive(intake, HeadOnly(f"GET {DISCOVERY} HTTP/1.1\r\nHost: a\r\n\r\n".encode())).answer()
+    assert status == 404
+    client = Client(server, intake, server.INTAKE_HOST)
+    client.initialize()
+    assert client.tools() == server.reports_tools() == client.tools()
+    assert server.arguments(["intake"]) == ("intake", None) and server.arguments(["intake", "x"]) is None
+    assert "intake" in server.USAGE

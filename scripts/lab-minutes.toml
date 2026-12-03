@@ -12,10 +12,10 @@
 # the jobs before the real timeout bites, and holds timeout-minutes at 45 or less and runs-on to ubuntu-24.04.
 #
 # Every number below is measured on run 47091893550 (the dispatch run of 92720f40, 2026-12-03, lab, lab-2 and lab-3 all
-# green), none projected: setup_seconds is the job's wall clock less its live step's, both from the run's step times;
-# install_seconds is the top --durations setup line, which the job's first module paid; each module row is its
-# knight-shard seconds, the first module's less that install. tests/test_run.py moved from lab to lab-3 after the run,
-# with the seconds it took in lab.
+# green), projected only where a row's comment says so: setup_seconds is the job's wall clock less its live step's, both
+# from the run's step times; install_seconds is the top --durations setup line, which the job's first module paid; each
+# module row is its knight-shard seconds, the first module's less that install. tests/test_run.py moved from lab to
+# lab-3 after the run, with the seconds it took in lab.
 [source]
 run = "47091893550"
 head = "92720f40"
@@ -54,10 +54,12 @@ install_seconds = 450.44
 "tests/test_plan.py" = 166.078
 "tests/test_tools.py" = 148.978
 "tests/test_zap.py" = 350.167
-"tests/live/test_m5_exit.py" = 373.315
+# Measured on run 47091893550: 373.315 s. Plus 60 s, projected, for a later change's origin live test: three
+# mcp-fuzz origin calls of three requests each, a container start apiece, and the intake service started beside
+# reports by the mcp profile. The 60 s is a projection, replaced after lab-2's first run with it.
+"tests/live/test_m5_exit.py" = 433.315
 "tests/live/test_memory_record_live.py" = 15.511
 "tests/live/test_guard_counts_live.py" = 102.341
-"tests/live/test_egress_live.py" = 17.579
 
 [lab-3]
 # Measured on run 47091893550: the job's 1332 s less its live step's 1272 s.
@@ -76,3 +78,4 @@ install_seconds = 421.6
 "tests/live/test_m5_canary_exit.py" = 123.122
 "tests/live/test_m5_harmful_exit.py" = 83.752
 "tests/test_run.py" = 551.266  # measured in the lab job, which ran it before it moved here
+"tests/live/test_egress_live.py" = 17.579  # measured in lab-2 on run 47091893550; moved here

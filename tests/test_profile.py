@@ -1738,7 +1738,7 @@ def test_the_probe_profile_path_list_equals_the_table():
 # run a bounded relist count, so no text from a model or a server reaches the command line; and each names ATLAS ids
 # under `atlas` and no ATT&CK list, since an `attack` list reaches call entries, Joust verdicts and the Navigator layer
 # (decision 14). Failed before: no mcp-fuzz profile existed.
-FUZZ_RUNS = ("authorization", "definitions", "protocol")
+FUZZ_RUNS = ("authorization", "definitions", "origin", "protocol")
 
 
 def test_no_fuzz_profile_input_is_free_text_and_none_names_an_attack_list():
@@ -2220,7 +2220,8 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # Each profile defaults its run input, and audience shares the value authorization with the authorization profile.
     # A separate fix, fix/done-job-profile, removes this entry.
     "mcp-fuzz": ("mcp-fuzz/authorization has a default 'authorization'", "mcp-fuzz/protocol has a default 'protocol'",
-                 "mcp-fuzz/audience has a default 'authorization'", "mcp-fuzz/audience shares the value 'authorization' with authorization"),
+                 "mcp-fuzz/audience has a default 'authorization'", "mcp-fuzz/audience shares the value 'authorization' with authorization",
+                 "mcp-fuzz/origin has a default 'origin'"),
     # zap and replay came with the active profiles. Their mode input is the
     # scheme, which no profile owns, so a call's inputs never tell baseline from active, or request from active. No
     # rule set reads a zap or replay job. A finding's replay profile is fixed by its source (findings.web_replay_call),

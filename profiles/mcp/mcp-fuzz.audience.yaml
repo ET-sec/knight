@@ -4,7 +4,9 @@
 # the authorization run with --foreign-server: three initialize requests with
 # no token, with a garbage token the client makes and with the token read from
 # one frame on standard input, then the requests of the authorization run, on
-# the approved address and port only. Field reference: docs/tools/mcp.md.
+# the approved address and port only. The authorization run's query check
+# then presents that token in the Authorization header, and when the server
+# takes it there, in the query string too. Field reference: docs/tools/mcp.md.
 #
 # Built by Knight from mcpfuzz/, the same image as the other mcp-fuzz
 # profiles. The client never connects to the server the token was made for,
@@ -19,7 +21,7 @@
 # the slot at the call's commit and zeroes the three buffers it can; the row
 # "An MCP token slot's token is the operator's word" in LIMITATIONS.md names
 # them and the three plaintext copies that are never zeroed. The client reads
-# the frame once and zeroes it once the third request is sent; that it reads
+# the frame once and zeroes it once the authorization run ends; that it reads
 # the key once is this profile's promise, which Knight cannot check inside the
 # tool. No broker, no key file and no environment variable carries the token,
 # and no argument names it. The audience the token was made for is what the
@@ -73,14 +75,17 @@ argv_by_profile:
 forbidden_flags: []
 capabilities: []
 parser: mcp_fuzz_v1
-# At most six requests, each cut at 30 seconds (client.REQUEST_SECONDS).
+# At most eight requests, each cut at 30 seconds (client.REQUEST_SECONDS).
 timeout_seconds: 300
 memory: 128m
 pids: 16
 evidence: [stdout_jsonl, stderr_summary]
 # What `knight plan --estimate` counts (decision 0017): the three initialize
 # requests of the audience check, then the initialize with no token and one
-# metadata read of the authorization run, so five at the least.
+# metadata read of the authorization run, so five at the least, when the
+# server takes a request with no token and the query check sends nothing.
+# Otherwise the query check sends the frame's token in the header, and when
+# the server takes it there, in the query string too.
 estimate:
   requests_at_least: {authorization: 5}
-  more_when: the first well-known path gives no document, and the client reads the second, six requests in all
+  more_when: "the server refuses a request with no token, and the query check sends the token in the header, one request more; the server takes it there, and the query check sends it in the query string, one more; the first well-known path gives no document, and the client reads the second, one more: eight requests in all"

@@ -800,16 +800,16 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
 def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_later(tmp_path, keys):
     sweep()
     fake = Fake()
-    # The prompt, with the menu of every runnable profile (twelve now: the agent probe from M5 part 7 and replay.active
-    # from M3b part 1b both joined the tip's menu), is larger than either side's before the merge; 8500 sits above its
-    # worst-case input tokens plus 256 to answer and below input plus 4096.
-    first = make(tmp_path, keys, fake, limits={"tokens_max": 8500}, config={**GEMMA, "max_tokens": 4096})
+    # The prompt, with the menu of every runnable profile (the agent probe, replay.active and the mcp-fuzz origin profile
+    # among them), is about 8322 worst-case input tokens; 9500 sits above that plus
+    # 256 to answer and below it plus 4096.
+    first = make(tmp_path, keys, fake, limits={"tokens_max": 9500}, config={**GEMMA, "max_tokens": 4096})
     rec = first["recorded"]["advisor"]
     assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"] is None
     text = "\n".join(advisor.lines(rec))
     assert "checked again before each plan's call" in text and "rest of" not in text and "every later plan" not in text
     fake = gemma_says(job())
-    second = make(tmp_path, keys, fake, limits={"tokens_max": 8500}, config={**GEMMA, "max_tokens": 256})
+    second = make(tmp_path, keys, fake, limits={"tokens_max": 9500}, config={**GEMMA, "max_tokens": 256})
     assert len(fake.calls) == 1 and second["recorded"]["advisor"]["status"] == "answered"
 
 

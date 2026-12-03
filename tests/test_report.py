@@ -1211,6 +1211,7 @@ def test_each_mcp_fuzz_title_is_a_constant_and_the_sanitized_tier_prints_it_byte
     fuzz_scan("f1")
     fuzz_scan("f2", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
     fuzz_scan("f3", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    fuzz_scan("f4", fuzz_bytes("fuzz-origin.jsonl"), profile="origin")
     assert sorted(f["standards"]["type"] for f in findings.collect(ENGAGEMENT)) == sorted(findings.MCP_FUZZ_TYPES)
     _full, clean = mcp_both_tiers(verified)
     six = section(clean, 6).encode()

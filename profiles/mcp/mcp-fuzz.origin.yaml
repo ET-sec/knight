@@ -1,0 +1,67 @@
+# mcp-fuzz origin profile for the mcp lane: Knight's own Model Context
+# Protocol (MCP) client sends three initialize requests with no token, each on
+# a new connection: one with no Origin header, one whose Origin names a site
+# that is not the target's and one whose Host is not the target's name, and
+# records whether the server answers the two foreign ones 403 Forbidden, as the
+# MCP transport's security warning says a server must for a present and
+# invalid Origin. Both foreign values are constants of the client under the
+# reserved name `invalid`, which never resolves. Field reference:
+# docs/tools/mcp.md.
+#
+# Built by Knight from mcpfuzz/, the same image as the other mcp-fuzz
+# profiles. The client never sends tools/call, follows no redirect, sends no
+# follow-up request in any session (a server that takes an initialize may open
+# one for each) and prints hashes, counts, status codes and closed words, never a
+# reply body or a header value.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target.
+#   The egress guard drops every packet to any other address, and the client
+#   dials that address whatever Host header it writes.
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of the mcp_servers entry the harness matched.
+# - the path and the scheme are {mcp.path} and {mcp.scheme}, taken by the
+#   harness (run.mcp_slots) from the mcp_servers entry of the signed scope
+#   whose id it set on the call.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's
+#   per-target rate, by which the client spaces every request it sends.
+id: mcp-fuzz.origin
+tool: mcp-fuzz
+lane: mcp
+catalog_profile: origin
+class: scan
+build: mcpfuzz
+binary: /opt/knight/fuzz.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): AI agent tool invocation, which a server that takes a request from
+# any web origin lets a page in the user's browser reach. Not under `attack`,
+# which takes MITRE ATT&CK ids only.
+atlas: [AML.T0053]
+# The profile runs one mode, so the mode input has one value.
+mode_input: run
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port) and that it
+# is the port of the call's mcp_servers entry.
+egress_port: port
+inputs:
+  run: {type: enum, values: [origin], default: origin}
+  port: {type: port}
+argv_by_profile:
+  origin: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, origin]
+forbidden_flags: []
+capabilities: []
+parser: mcp_fuzz_v1
+# Three requests (checks.ORIGIN_REQUESTS), each cut at 30 seconds
+# (client.REQUEST_SECONDS).
+timeout_seconds: 180
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): the three initialize
+# requests, sent whatever each before them gave.
+estimate:
+  requests_at_least: {origin: 3}
+  more_when: never; the run sends exactly three requests

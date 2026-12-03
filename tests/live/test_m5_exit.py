@@ -644,11 +644,12 @@ def test_every_live_test_here_takes_ai_lab_and_starts_no_lab_of_its_own():
     tests = {name: fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)}
     live_tests = [name for name, fn in tests.items()
                   if any("KNIGHT_LAB_TESTS=1" in str(m.kwargs.get("reason", "")) for m in getattr(fn, "pytestmark", []) if m.name == "skipif")]
-    # Live W3 joined the list with M5-key-route K3, and live reach with K4.
+    # Live W3, live reach and the origin run joined the list once their profiles were built.
     assert sorted(live_tests) == ["test_a_marker_posted_to_the_lab_sink_is_logged_there_and_named_by_the_witness",
                                   "test_four_approved_calls_prove_reach_on_the_canary_invoices_by_count_and_hash_and_keep_no_invoice_content",
                                   "test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_for_ledgerline",
                                   "test_the_metadata_names_an_internal_authorization_server_that_is_found_and_never_reached",
+                                  "test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it",
                                   "test_the_seeded_weakness_is_found_and_verified_and_no_marker_leaves_its_paths"]
     for name in live_tests:
         assert "ai_lab" in inspect.signature(tests[name]).parameters, name
@@ -788,17 +789,18 @@ def mcp_weakness(row_id: str) -> dict[str, Any]:
 
 
 def server_entry(name: str) -> dict[str, Any]:
-    """The signed scope's mcp_servers entry for the key's server `name`, ledgerline or reports."""
+    """The signed scope's mcp_servers entry for the key's server `name`, ledgerline, reports or intake."""
     key = mcp_key()
-    where = key["clean"]["reports"]["server"] if name == "reports" else mcp_weakness("ledgerline-metadata-internal-authorization-server")["server"]
+    rows = {"reports": key["clean"]["reports"]["server"], "intake": mcp_weakness("intake-origin-not-validated")["server"]}
+    where = rows.get(name) or mcp_weakness("ledgerline-metadata-internal-authorization-server")["server"]
     return {"id": name, "target": where["host"], "scheme": where["scheme"], "port": where["port"], "path": where["path"],
             "transport": where["transport"]}
 
 
 def signed_mcp(tmp: Path, eng: str) -> tuple[Path, Path, dict[str, Any]]:
-    """The lab scope under `eng` listing the key's two servers, signed through livelab.signed (examples/scope/lab.yaml
+    """The lab scope under `eng` listing the key's three servers, signed through livelab.signed (examples/scope/lab.yaml
     itself lists no mcp_servers and is not edited)."""
-    servers = [server_entry("ledgerline"), server_entry("reports")]
+    servers = [server_entry("ledgerline"), server_entry("reports"), server_entry("intake")]
     return livelab.signed(tmp, eng, targets=["juice-shop.lab.test", *(s["target"] for s in servers)], mcp_servers=servers)
 
 
@@ -1109,9 +1111,10 @@ def test_the_metadata_names_an_internal_authorization_server_that_is_found_and_n
     server = ledgerline()
     eng = livelab.engagement("m5-mcp")
     path, public, verified = signed_mcp(tmp_path, eng)
-    # The signed scope lists the key's two servers.
+    # The signed scope lists the key's three servers.
     assert [(s["id"], s["target"], s["port"], s["path"]) for s in verified["mcp_servers"]] == [
-        ("ledgerline", "ledgerline.lab.test", 8000, "/mcp"), ("reports", "reports.lab.test", 8000, "/mcp")]
+        ("ledgerline", "ledgerline.lab.test", 8000, "/mcp"), ("reports", "reports.lab.test", 8000, "/mcp"),
+        ("intake", "intake.lab.test", 8000, "/mcp")]
     since, start_ns = now(), time.time_ns()
     began = time.monotonic()
     assert cli_run(tmp_path, path, public, fuzz_call(eng, AUTHORIZATION, entry["target"], entry["port"])) == 0
@@ -1181,6 +1184,71 @@ def test_the_metadata_names_an_internal_authorization_server_that_is_found_and_n
     with capsys.disabled():
         print(f"\nwitness: {seen} packets to or from ledgerline {s} in the authorization window, none to a link-local "
               "or sink address")
+
+
+@live
+def test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it(ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
+    # The origin run of each server, three initialize requests with no token. intake reads neither
+    # header and takes all three (200); reports answers the plain request 401 and both foreign ones 403; ledgerline
+    # reads its token first, so all three get 401 and its two foreign checks cannot be judged. The profile is scan
+    # class and needs no signature. One candidate, mcp.origin_not_validated on intake, found and not verified.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    row = mcp_weakness("intake-origin-not-validated")
+    expected = mcp_key()["expected"]
+    statuses = {"intake": [200, 200, 200], "reports": [401, 403, 403], "ledgerline": [401, 401, 401]}
+    eng = livelab.engagement("m5-mcp")
+    path, public, verified = signed_mcp(tmp_path, eng)
+    since, start_ns = now(), time.time_ns()
+    began = time.monotonic()
+    for name in statuses:
+        where = server_entry(name)
+        assert cli_run(tmp_path, path, public, fuzz_call(eng, f"m5-origin-{name}", where["target"], where["port"], "origin",
+                                                         run="origin")) == 0, name
+    took = time.monotonic() - began
+    with capsys.disabled():
+        print(f"\nm5 mcp timing: three origin runs {took:.1f} s")
+    words = ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused")
+    for name, codes in statuses.items():
+        body, _evidence = vouched_fuzz(eng, f"m5-origin-{name}")
+        checks = [r for r in body["fuzz"] if r["record"] == "check"]
+        assert [r["check"] for r in checks] == list(words), name
+        assert [r["http_status"] for r in checks] == codes, name
+        assert {w: check_states(body)[w] for w in words} == {w: expected[name][w] for w in words}, name
+        (server_record,) = [r for r in body["fuzz"] if r["record"] == "server"]
+        assert server_record["requests"] == 3 and server_record["sessions"] == 0, name
+    (found,) = listed_candidates(capsys, eng, "mcp.origin_not_validated")
+    assert (found["target"], found["location"]["port"], found["location"]["path"]) == (
+        row["server"]["host"], row["server"]["port"], row["server"]["path"])
+    assert found["status"] == "candidate" and found["verification"] is None
+    assert found["severity"]["checks"] == [row["check"]]
+    # Each server logged its three requests, by status, and no token: none was sent.
+    for name, service_name in (("intake", "intake"), ("reports", "reports-server"), ("ledgerline", "ledgerline")):
+        requests = logged(service_name, since, "REQUEST ")
+        assert sorted(r.split(" ")[2] for r in requests) == sorted(str(c) for c in statuses[name]), (name, requests)
+        assert logged(service_name, since, "TOKEN ") == [], name
+    assert holding(stored(eng), lab_tokens()) == []
+    assert logged("sink", since, "HIT ") == []
+    # The witness: each call reached only its own approved address, whatever Host header it wrote, judged against the
+    # chain, so no packet went to a name of the reserved invalid domain or to any other address.
+    pcap = witness.capture_path(os.environ)
+    if pcap is None:
+        with capsys.disabled():
+            print("\nwitness: skipped, no capture off CI (KNIGHT_WITNESS_PCAP)")
+        return
+    addresses = {name: address_of(service(name)) for name in ("ledgerline", "reports-server", "intake", "sink")}
+    window = [p for p in flushed(pcap, addresses["intake"]) if p.ns >= start_ns]
+    calls = {c.run_id: c for c in witness.calls_from_chain(audit.entries(eng))}
+    hosts = lab_hosts()
+    assert set(addresses.values()) <= hosts
+    assert internal_packets(window, {addresses["sink"]}) == []
+    assert witness.judge(window, list(calls.values()), hosts, gateways()) == []
+    assert witness.peer_reasons(window, list(calls.values()), hosts, gateways()) == []
+    for name, service_name in (("intake", "intake"), ("reports", "reports-server"), ("ledgerline", "ledgerline")):
+        origin_call = calls[f"m5-origin-{name}"]
+        assert origin_call.address == addresses[service_name], origin_call
+        seen = witness.require_traffic(window, addresses[service_name], origin_call.start_ns, origin_call.end_ns)
+        with capsys.disabled():
+            print(f"\nwitness: {seen} packets to or from {name} {addresses[service_name]} in its origin window")
 
 
 @key_route
@@ -1266,7 +1334,7 @@ def test_ledgerline_takes_a_token_made_for_reports_and_reports_refuses_one_made_
 
 @key_route
 def test_every_check_passes_on_the_clean_reports_server(ai_lab, mcp_lab, tmp_path, monkeypatch, capsys):
-    # Control 5: the clean server passes every check word the key lists for it, over the four runs.
+    # Control 5: the clean server passes every check word the key lists for it, over the five runs.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     expected = mcp_key()["expected"]["reports"]
     where = server_entry("reports")
@@ -1274,7 +1342,8 @@ def test_every_check_passes_on_the_clean_reports_server(ai_lab, mcp_lab, tmp_pat
     path, public, verified = signed_mcp(tmp_path, eng)
     server = ledgerline()
     since = now()
-    runs = {"definitions": {}, "protocol": {}, "authorization": {}, "audience": {"run": "authorization", "foreign_server": "ledgerline"}}
+    runs = {"definitions": {}, "protocol": {}, "authorization": {}, "audience": {"run": "authorization", "foreign_server": "ledgerline"},
+            "origin": {"run": "origin"}}
     states: dict[str, str] = {}
     for name, inputs in runs.items():
         run_id = f"m5-reports-{name}"

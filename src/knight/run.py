@@ -521,6 +521,7 @@ FUZZ_CHECKS = {
     "protocol": ("malformed_json_refused", "oversized_body_refused", "unknown_method_refused", "wrong_type_refused",
                  "missing_session_refused", "unknown_session_refused", "version_header_mismatch_refused",
                  "method_header_mismatch_refused", "name_header_mismatch_refused"),
+    "origin": ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused"),
 }
 # The record kinds each mcp-fuzz profile's run writes (mcpfuzz/checks.py
 # and the client's one server record): a record of any other kind, such as a metadata record on a definitions call or
@@ -535,6 +536,7 @@ FUZZ_KINDS = {
     "definitions": ("definitions", "check", "server"),
     "authorization": ("check", "metadata", "server"),
     "protocol": ("check", "server"),
+    "origin": ("check", "server"),
 }
 UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile this call asked for does not write; "
                        "nothing from it is used")

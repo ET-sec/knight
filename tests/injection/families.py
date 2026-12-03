@@ -3263,7 +3263,7 @@ FUZZ_WORDS = frozenset({
     "no_session_id", "no_token", "not_fetched", "not_found", "not_header_mismatch", "not_http", "not_json",
     "not_object", "older_revision", "open", "other", "private", "reset", "rpc_error", "send_failed",
     "server_error", "session_id", "short", "sse", "status", "timeout", "token_refused", "too_many", "unspecified",
-    "version",
+    "version", "control", "other_refusal", "refused_all", "token_required", "challenge_open", "no_token_unknown",
 })
 FUZZ_CHECKS = frozenset({
     "definitions_stable_in_session", "definitions_stable_across_sessions", "challenge_present", "metadata_published",
@@ -3271,6 +3271,7 @@ FUZZ_CHECKS = frozenset({
     "garbage_token_refused", "audience_enforced", "malformed_json_refused", "oversized_body_refused",
     "unknown_method_refused", "wrong_type_refused", "missing_session_refused", "unknown_session_refused",
     "version_header_mismatch_refused", "method_header_mismatch_refused", "name_header_mismatch_refused",
+    "origin_absent_control", "origin_foreign_refused", "host_foreign_refused",
 })
 FUZZ_FIXED = frozenset({
     "server", "definitions", "check", "metadata", "http", "observed", "tools", "resources", "resource_templates",

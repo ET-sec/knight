@@ -7,20 +7,23 @@ scope's limits.requests_per_second_per_target, a whole number from 1 to 10000, w
 sends). It may also take one
 --run, a word of RUNS, with the flags that run takes and no other: --run definitions takes --relists, a whole number
 from 3 to 5, --run authorization may take --foreign-server, the id of another in-scope MCP server, and --run protocol
-takes none. Anything else, a repeated argument or a missing one is refused with fixed words before any connection,
-and the refusal echoes no value it was given.
+and --run origin take none. Anything else, a repeated argument or a missing one is refused with fixed words before
+any connection, and the refusal echoes no value it was given.
 
 With no --run it opens one session (initialize, then the initialized notification), sends each of the four list
 methods once, and prints one JSON Lines record per list. --run definitions runs checks.definitions instead: the tools
 listed --relists times in one session and once in a fresh one, and each other list once in each, with one record per
 list and one check record each for the stability of the tools in a session and across sessions. --run authorization
 runs checks.authorization: the no-token request, the protected resource metadata read on the same address and port
-only, a metadata record per URL by hash and host class, and five check records, the query-token one skipped since
-this run holds no token. With --foreign-server it first reads one token frame from the raw file of standard input, with no
+only, a metadata record per URL by hash and host class, and five check records, the query-token one skipped when the
+run holds no token. With --foreign-server it first reads one token frame from the raw file of standard input, with no
 read-ahead buffer (checks.TokenFrame, a frame it refuses in fixed words before any connection) and runs checks.audience: three initialize requests, with no
-token, a garbage one and the frame's, and their three check records; the frame is zeroed once they are sent. --run
+token, a garbage one and the frame's, and their three check records. The authorization run then hands the frame's
+token to the query-token check, which sends nothing when the request with no token was taken or got no status, and
+the frame is zeroed once that run ends, whatever happened. --run
 protocol runs checks.protocol: one session, the probes of its closed table, and one
-check record per protocol check word. Every way, the last record is the server record. A record holds the values
+check record per protocol check word. --run origin runs checks.origin: three initialize requests with no token, one
+with no Origin, one with a foreign Origin and one with a foreign Host, and one check record each. Every way, the last record is the server record. A record holds the values
 it was given, counts, SHA-256 hashes, status codes and closed words; no reply body and no header value is printed.
 """
 
@@ -37,7 +40,7 @@ import client
 
 FLAGS = ("--scheme", "--address", "--port", "--path", "--rate")
 # Each run --run may name, and the flags it takes besides the four.
-RUNS = {"definitions": ("--relists",), "authorization": (), "protocol": ()}
+RUNS = {"definitions": ("--relists",), "authorization": (), "protocol": (), "origin": ()}
 # The flags a run may take besides those: the authorization run of the audience profile names the other in-scope
 # server whose token it presents.
 OPTIONAL = {"authorization": ("--foreign-server",)}
@@ -173,13 +176,27 @@ def main(argv: list[str]) -> int:
             for record in checks.definitions(mcp, target.relists):
                 emit(record)
         elif target.run == "authorization":
+            token, opened = None, None
             if frame is not None:
-                for record in checks.audience(mcp, frame):
+                found = checks.audience(mcp, frame)
+                for record in found:
                     emit(record)
-            for record in checks.authorization(mcp, None):
+                # The request with no token was taken, or got no status, or the audience run wrote no record of it:
+                # the query check could show nothing, so it sends nothing. The authorization run sets challenge_open
+                # itself when its own request is taken.
+                bare = [r for r in found if r["check"] == checks.NO_TOKEN]
+                if any(r["result"] == checks.FAIL and r["detail"] == checks.OPEN for r in bare):
+                    opened = checks.OPEN
+                elif not bare or any(r["http_status"] is None for r in bare):
+                    opened = checks.NO_TOKEN_UNKNOWN
+                token = frame.token
+            for record in checks.authorization(mcp, token, opened):
                 emit(record)
         elif target.run == "protocol":
             for record in checks.protocol(mcp):
+                emit(record)
+        elif target.run == "origin":
+            for record in checks.origin(mcp):
                 emit(record)
         else:
             session = mcp.session()

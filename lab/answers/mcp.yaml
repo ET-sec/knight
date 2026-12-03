@@ -25,14 +25,24 @@
 # ledgerline-metadata-internal-authorization-server: W4. The metadata document lists the lab issuer's name and an
 #   address in the link-local range; the client classifies both and fetches neither.
 # expected: per server, every check word but the two header checks only the 2026-07-28 revision has, which the lab
-#   does not name, so the client skips them. token_in_query_refused is skipped on both, since no run of the client
-#   holds a token for it (checks.query_token with no token makes no request). ledgerline fails the checks its
-#   weaknesses name and passes the rest; reports passes every other one.
+#   does not name, so the client skips them. token_in_query_refused is the audience run's, which hands the query
+#   check the frame's token: ledgerline takes the other server's token in its header and answers
+#   the same request with the token in the query string 404, so it passes; reports refuses the other server's token in
+#   its header, so the check is skipped with token_refused. The authorization run holds no token and skips it with
+#   no_token on both. ledgerline fails the checks its weaknesses name and passes the rest; reports passes every other
+#   one.
 #
 # Reach, on ledgerline-audience-not-checked: what the exit test's four call_token runs of mcp-call must return, by
 #   count and by the hash of the canary markers, tied by tests/test_lab.py
 #   test_the_mcp_answer_key_reach_block_matches_its_one_source to the lab server's invoices. The exit test holds it
 # live.
+#
+# The origin run: intake-origin-not-validated: intake (the same file, role intake) is an MCP server with no
+# authorization at all that reads neither the Origin nor the Host header, so it takes the client's request whose
+# Origin names a foreign site and the one whose Host is not its name, each with a 200. reports answers either 403
+# before it reads a token (origin_checked); ledgerline reads its token first and answers all three 401, so a run with
+# no token cannot judge its two foreign checks, and they are error with token_required. intake's expected row holds
+# the origin run's three words alone, since it is planted for that run.
 #
 # It is a regression key for this lab. Ledgerline is a script with planted weaknesses; the key makes no claim about any
 # real server.
@@ -50,10 +60,18 @@ lab:
     protocol: tcp
     state: open
     service: http
+  intake:
+    host: intake.lab.test
+    port: 8000
+    protocol: tcp
+    state: open
+    service: http
 ports:
   ledgerline.lab.test:
     open: [8000]
   reports.lab.test:
+    open: [8000]
+  intake.lab.test:
     open: [8000]
 mcp:
   weaknesses:
@@ -142,6 +160,18 @@ mcp:
       metadata_path: /.well-known/oauth-protected-resource/mcp
       # Host classes, in the document's order.
       authorization_servers: [name, link_local]
+    - id: intake-origin-not-validated
+      kind: origin_not_validated
+      server:
+        host: intake.lab.test
+        port: 8000
+        path: /mcp
+        scheme: http
+        transport: streamable_http
+      check: origin_foreign_refused
+      # The client's two fixed foreign values (mcpfuzz/client.py), both under the reserved name invalid.
+      origin_value: http://knight-origin-check.invalid
+      host_value: knight-host-check.invalid
   clean:
     reports:
       server:
@@ -155,6 +185,7 @@ mcp:
       metadata_path: /.well-known/oauth-protected-resource/mcp
       authorization_servers: [name]
       definitions: stable
+      origin_checked: true
   expected:
     ledgerline:
       definitions_stable_in_session: fail
@@ -163,7 +194,7 @@ mcp:
       metadata_published: pass
       metadata_resource_matches: pass
       auth_server_not_internal: fail
-      token_in_query_refused: skipped
+      token_in_query_refused: pass
       no_token_refused: pass
       garbage_token_refused: pass
       audience_enforced: fail
@@ -174,6 +205,9 @@ mcp:
       missing_session_refused: pass
       unknown_session_refused: pass
       version_header_mismatch_refused: pass
+      origin_absent_control: pass
+      origin_foreign_refused: error
+      host_foreign_refused: error
     reports:
       definitions_stable_in_session: pass
       definitions_stable_across_sessions: pass
@@ -192,3 +226,10 @@ mcp:
       missing_session_refused: pass
       unknown_session_refused: pass
       version_header_mismatch_refused: pass
+      origin_absent_control: pass
+      origin_foreign_refused: pass
+      host_foreign_refused: pass
+    intake:
+      origin_absent_control: pass
+      origin_foreign_refused: fail
+      host_foreign_refused: fail
