@@ -59,7 +59,36 @@ def _lab_modules(doc, job="lab"):
 
 
 def _set_live_modules(job, modules):
-    _live_step(job["steps"])["run"] = "python -m pytest -q -rs " + " ".join(modules) + " --durations=15"
+    """The job's live step runs `modules`, in the form it holds (today's or the hang dump form)."""
+    step = _live_step(job["steps"])
+    step["run"] = _live_run(modules, 15, dump=str(step["run"]).startswith(DUMP_OPEN))
+
+
+def _live_run(modules, durations, dump):
+    """The live step's run over `modules` in one of the two forms check_lab_list takes, built from constants."""
+    if dump:
+        return DUMP_OPEN + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
+    return "python -m pytest -q -rs " + " ".join(modules) + f" --durations={durations}"
+
+
+def _put_form(doc, form):
+    """Every lab job of `doc` in one of the two forms, whatever ci.yml holds: "today" is
+    today's live step, LAB_RUN_8 and no listing step; "dump" is the hang dump live step with its unbuffered env,
+    LAB_RUN_8_NEW and the listing step right before the lab goes down."""
+    mod = _module(REPO)
+    dump = form == "dump"
+    for job in _lab_jobs(doc).values():
+        step = _live_step(job["steps"])
+        run = str(step["run"])
+        durations = int(re.search(r"--durations=(\d+)", run).group(1))
+        step["run"] = _live_run([w for w in shlex.split(run) if w.endswith(".py")], durations, dump)
+        env = {k: v for k, v in step["env"].items() if k != "PYTHONUNBUFFERED"}
+        step["env"] = {**env, "PYTHONUNBUFFERED": "1"} if dump else env
+        _start_step(job)["run"] = mod.LAB_RUN_8_NEW if dump else mod.LAB_RUN_8
+        job["steps"] = [s for s in job["steps"] if s != mod.LAB_LISTING_STEP]
+        if dump:
+            at = next(i for i, s in enumerate(job["steps"]) if s.get("name") == "Take the lab down")
+            job["steps"].insert(at, dict(mod.LAB_LISTING_STEP))
 
 
 def _add_lab_job(doc, name, modules, break_step=None):
@@ -81,12 +110,17 @@ def _add_lab_job(doc, name, modules, break_step=None):
     doc["jobs"][name] = job
 
 
-@pytest.fixture
-def lab_list(tmp_path):
-    """A tree with the real ci.yml and test modules. `edit(doc)` rewrites the loaded ci.yml before the check;
+@pytest.fixture(params=["today", "dump"])
+def lab_list(tmp_path, request):
+    """A tree with the real ci.yml, its lab jobs put in one of the two forms check_lab_list takes (each test runs on
+    both, whichever ci.yml holds), and the test modules. `edit(doc)` rewrites the loaded ci.yml before the check;
     `run(line_edit)` is the shorthand that rewrites the single lab job's live step run line."""
     mod = _module(tmp_path)
     _copy(tmp_path, [CI, *_tests()])
+    path = tmp_path / CI
+    doc = yaml.safe_load(path.read_text())
+    _put_form(doc, request.param)
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
 
@@ -1564,15 +1598,17 @@ def _start_step(job):
     return next(s for s in job["steps"] if s.get("name") == START_STEP)
 
 
-def _dump_form(run):
-    """Today's live run in the hang dump form: the same modules and durations."""
-    assert run.startswith("python -m pytest -q -rs ")
-    return DUMP_OPEN + run[len("python -m pytest -q -rs "):] + DUMP_CLOSE
+def _form_run(job, dump):
+    """The job's live run rebuilt in one form from its own modules and durations, whichever form it holds."""
+    run = str(_live_step(job["steps"])["run"])
+    durations = int(re.search(r"--durations=(\d+)", run).group(1))
+    return _live_run([w for w in shlex.split(run) if w.endswith(".py")], durations, dump)
 
 
 def _with_dump(job, run_change=lambda r: r, env=("PYTHONUNBUFFERED", "1")):
     step = _live_step(job["steps"])
-    step["run"] = run_change(_dump_form(str(step["run"])))
+    step["run"] = run_change(_form_run(job, dump=True))
+    step["env"] = {k: v for k, v in step["env"].items() if k != "PYTHONUNBUFFERED"}
     if env is not None:
         step["env"] = {**step["env"], env[0]: env[1]}
 
@@ -1617,7 +1653,9 @@ def test_the_hang_dump_form_without_its_unbuffered_env_is_refused(lab_list, env)
 
 def test_todays_form_with_the_unbuffered_env_is_refused(lab_list):
     def unbuffered(d):
-        step = _live_step(d["jobs"]["lab"]["steps"])
+        job = d["jobs"]["lab"]
+        step = _live_step(job["steps"])
+        step["run"] = _form_run(job, dump=False)
         step["env"] = {**step["env"], "PYTHONUNBUFFERED": "1"}
 
     errors = lab_list.edit(unbuffered)
@@ -1648,6 +1686,7 @@ def test_a_capture_start_with_any_other_buffer_is_refused(lab_list, change):
 
 def _listing(job, step=None, before="Take the lab down", times=1):
     mod = _module(REPO)
+    job["steps"] = [s for s in job["steps"] if s != mod.LAB_LISTING_STEP]
     steps = job["steps"]
     at = next(i for i, s in enumerate(steps) if s.get("name") == before)
     for _ in range(times):

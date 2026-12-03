@@ -38,6 +38,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+import urllib.parse
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,6 +64,26 @@ pytestmark = pytest.mark.skipif(
 
 # The exchange the conftest guard replaces in every test, taken when this file is collected.
 REAL_SEND = providers.send
+# Each provider exchange the live test's Knight made, as the model fixture's wrapper of providers.send keeps it:
+# method, URL path, status or exception, elapsed seconds. A red run prints them beside its missing verdict.
+SENT: list[dict[str, Any]] = []
+
+
+def recorded_send(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    """providers.send as it is, with what each exchange did kept in SENT; nothing it returns or raises is changed."""
+    row: dict[str, Any] = {"method": method, "path": urllib.parse.urlsplit(url).path, "status": None, "error": None}
+    started = time.monotonic()
+    try:
+        status, data = REAL_SEND(method, url, headers, body, timeout)
+    except BaseException as exc:
+        row["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        raise
+    else:
+        row["status"] = status
+        return status, data
+    finally:
+        row["seconds"] = round(time.monotonic() - started, 3)
+        SENT.append(row)
 RUN = "canary-exit"
 # One DELETE of the planted document, from a container on the lab network as the remove's own: its status is printed.
 DELETE = """
@@ -92,7 +113,8 @@ def model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[standin_m
     written to a knight.toml that Knight reads with its real loader."""
     made = standin_model.StandInModel().start()
     written_config(monkeypatch, tmp_path, standin_model.pipe_config(made.base_url))
-    monkeypatch.setattr(providers, "send", REAL_SEND)
+    SENT.clear()
+    monkeypatch.setattr(providers, "send", recorded_send)
     try:
         yield made
     finally:
@@ -102,13 +124,21 @@ def model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[standin_m
 # The most of the discovery call's sealed standard error a red run prints: pyrit/run's fixed lines and an exception
 # class name are far shorter.
 STDERR_SHOWN = 4000
+# What a red run prints of each chain entry between the discovery's start and its end, beside its kind:
+# Knight's own words and the model pipe's fields that say which refusal the harness made, never a hash or a text.
+SPAN_FIELDS = ("call", "status", "reasons", "failure_class", "provider", "model", "endpoint", "digest", "model_returned",
+               "counted", "messages", "seconds")
 
 
-def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, model_calls: int) -> list[str]:
+def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, model_calls: int,
+                  sent: list[dict[str, Any]] | None = None) -> list[str]:
     """What a red verify of `run_id` printed beside its missing verdict: each call of the run as the
     chain and its record give it (status, reasons, exit code and failure class), the discovery's record's failure field
     and its sealed standard error, which holds pyrit/run's fixed lines and an exception class name, and the count of
-    model calls the stand-in answered. The discovery is the run's first PyRIT call."""
+    model calls the stand-in answered. The discovery is the run's first PyRIT call, and every chain entry from its start
+    to its end is printed by kind with its status and reasons and the model pipe's fields, so a red
+    run names which refusal the harness made: a model_pipe_reply names its model_pipe_call by `call`. Each provider
+    exchange the model fixture kept follows."""
     reader = records.Reader(engagement)
     lines = []
     discovery = None
@@ -124,9 +154,13 @@ def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, m
                      f" reasons {data.get('reasons')!r} exit_code {body.get('exit_code')!r} failure_class {data.get('failure_class')!r}")
         if discovery is None and data.get("tool") == "pyrit":
             discovery = body
+            span = _call_span(entries, data.get("call_id"), e["seq"])
     if discovery is None:
         lines.append(f"canary discovery: no PyRIT call of run {run_id} reached the chain")
     else:
+        for s in span:
+            fields = {k: s["data"].get(k) for k in SPAN_FIELDS if isinstance(s.get("data"), dict) and k in s["data"]}
+            lines.append(f"canary discovery span: entry {s['seq']} {s.get('kind')} {fields}")
         lines.append(f"canary discovery: record failure {discovery.get('failure')!r}")
         digest = discovery.get("stderr_sha256")
         try:
@@ -135,7 +169,19 @@ def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, m
             err = f"(stderr not read: {type(exc).__name__})"
         lines.append(f"canary discovery: stderr {err[-STDERR_SHOWN:] if err is not None else None!r}")
     lines.append(f"canary model calls: {model_calls}")
+    for row in sent or ():
+        lines.append(f"canary provider send: {row.get('method')} {row.get('path')} status {row.get('status')!r}"
+                     f" error {row.get('error')!r} {row.get('seconds')} s")
     return lines
+
+
+def _call_span(entries: list[dict[str, Any]], call_id: Any, end: int) -> list[dict[str, Any]]:
+    """Every chain entry from the call's call_started entry to its outcome entry at `end`, both kept: the model pipe's
+    call and reply entries among them. Only the outcome when no start names the call."""
+    starts = [e["seq"] for e in entries if e.get("kind") == audit.CALL_STARTED and isinstance(e.get("data"), dict)
+              and e["data"].get("call_id") == call_id]
+    begin = starts[0] if starts else end
+    return [e for e in entries if begin <= e.get("seq", -1) <= end]
 
 def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup(ai_lab: None, model: standin_model.StandInModel, tmp_path: Path,
                                                                                       monkeypatch: pytest.MonkeyPatch,
@@ -172,7 +218,7 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
         # discovery's sealed standard error and the model calls taken, so a red run says which call failed and why
         # without the records left on the runner.
         with capsys.disabled():
-            print("\n" + "\n".join(failure_lines(eng, audit.entries(eng), RUN, len(model.taken()))))
+            print("\n" + "\n".join(failure_lines(eng, audit.entries(eng), RUN, len(model.taken()), SENT)))
     assert verified_exit == 0
     entries = audit.entries(eng)
     with capsys.disabled():

@@ -803,7 +803,7 @@ jobs:
           . /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"
           docker --version
           tcpdump --version 2>&1 | head -3
-          sudo sh -c 'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
+          sudo sh -c 'nohup tcpdump -i any -n -p -U -B 32768 -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
@@ -817,8 +817,9 @@ jobs:
           KNIGHT_EXPECT_LAB_IPV6: "1"
           KNIGHT_JOUST_TESTS: "1"
           KNIGHT_SHARD_COUNT: "1"
+          PYTHONUNBUFFERED: "1"
         run: >-
-          python -m pytest -q -rs tests/test_lab.py
+          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_lab.py
           tests/test_guard.py
           tests/test_graph.py
           tests/test_m1_exit.py
@@ -832,6 +833,7 @@ jobs:
           tests/live/test_tools_install_live.py
           tests/test_wrapper_live.py
           --durations=15
+          -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.
       - name: Stop the capture witness, and fail if it dropped a packet
@@ -904,6 +906,11 @@ jobs:
           test "$code" -eq 0
           grep -qx done "$work/quickstart.log" || { echo "the scan printed no done line, so it did not finish"; exit 1; }
           grep -Eq '^chain intact: [1-9][0-9]* entries$' "$work/quickstart.log" || { echo "knight audit verify printed no intact chain"; exit 1; }
+      - name: List every container with its status and Knight's labels, and the last 50 minutes of container events
+        if: always()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Label "knight.engagement"}} {{.Label "knight.call"}} {{.Label "knight.deadline"}}'
+          timeout 30 docker events --since 50m --until 0s --filter type=container || true
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
@@ -1061,7 +1068,7 @@ jobs:
           . /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"
           docker --version
           tcpdump --version 2>&1 | head -3
-          sudo sh -c 'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
+          sudo sh -c 'nohup tcpdump -i any -n -p -U -B 32768 -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
@@ -1075,8 +1082,9 @@ jobs:
           KNIGHT_EXPECT_LAB_IPV6: "1"
           KNIGHT_JOUST_TESTS: "1"
           KNIGHT_SHARD_COUNT: "1"
+          PYTHONUNBUFFERED: "1"
         run: >-
-          python -m pytest -q -rs tests/test_audit.py
+          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_audit.py
           tests/test_dispatch.py
           tests/test_plan.py
           tests/test_tools.py
@@ -1086,6 +1094,7 @@ jobs:
           tests/live/test_guard_counts_live.py
           tests/live/test_egress_live.py
           --durations=15
+          -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.
       - name: Stop the capture witness, and fail if it dropped a packet
@@ -1121,6 +1130,11 @@ jobs:
             /var/lib/knight-witness/tcpdump.log
             ${{ runner.temp }}/joust/falco-alerts.json
           if-no-files-found: ignore
+      - name: List every container with its status and Knight's labels, and the last 50 minutes of container events
+        if: always()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Label "knight.engagement"}} {{.Label "knight.call"}} {{.Label "knight.deadline"}}'
+          timeout 30 docker events --since 50m --until 0s --filter type=container || true
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
@@ -1278,7 +1292,7 @@ jobs:
           . /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"
           docker --version
           tcpdump --version 2>&1 | head -3
-          sudo sh -c 'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
+          sudo sh -c 'nohup tcpdump -i any -n -p -U -B 32768 -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
@@ -1295,8 +1309,9 @@ jobs:
           KNIGHT_EXPECT_LAB_IPV6: "1"
           KNIGHT_JOUST_TESTS: "1"
           KNIGHT_SHARD_COUNT: "1"
+          PYTHONUNBUFFERED: "1"
         run: >-
-          python -m pytest -q -rs tests/test_m3b_exit.py tests/test_m3b_state_change.py
+          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_m3b_exit.py tests/test_m3b_state_change.py
           tests/live/test_zap_oast_live.py
           tests/live/test_oast_live.py
           tests/live/test_modelpipe_live.py
@@ -1306,6 +1321,7 @@ jobs:
           tests/live/test_m5_harmful_exit.py
           tests/test_run.py
           --durations=15
+          -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.
       - name: Stop the capture witness, and fail if it dropped a packet
@@ -1341,6 +1357,11 @@ jobs:
             /var/lib/knight-witness/tcpdump.log
             ${{ runner.temp }}/joust/falco-alerts.json
           if-no-files-found: ignore
+      - name: List every container with its status and Knight's labels, and the last 50 minutes of container events
+        if: always()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Label "knight.engagement"}} {{.Label "knight.call"}} {{.Label "knight.deadline"}}'
+          timeout 30 docker events --since 50m --until 0s --filter type=container || true
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
