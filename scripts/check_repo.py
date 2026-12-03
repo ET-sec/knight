@@ -2508,11 +2508,14 @@ SHARD_JOB = {"runs-on": "ubuntu-latest",
 # The shapes the shards may take: how many shards the policy job needs, and the timeout-minutes every one of them has.
 # Three of 30 is the shape ci.yml held until the unit suite outgrew it (CI run 46540025582, 2026-11-30: unit-3 ran for
 # 46 minutes 36 seconds, and one runner took up to 1.72 times as long as another over the same modules). Four of 45
-# gives every shard about 15 minutes of room on the slowest module times seen. Both are accepted while ci.yml moves from
-# one to the other, since the workflow guard judges a pull request with main's copy of this rule; a later change
-# narrows it to the new shape alone (docs/maintenance.md, "The workflow guard"). Every other count, every other limit
-# and a limit that differs between shards is refused.
-SHARD_SHAPES = {3: 30, 4: 45}
+# gave every shard about 15 minutes of room on the slowest module times seen, until full runs on 2026-12-03 drew runners
+# 1.15 to 1.67 times as slow as the green run before them, on modules that had not changed, and cut unit-3 and unit-4 at
+# 45 minutes. Five of 60 puts each shard at about 24 to 34 minutes on the usual runners and about 37 on those, so a
+# runner 1.65 times as slow on every module still ends inside the limit. All three are accepted while ci.yml moves from
+# one to the next, since the workflow guard judges a pull request with main's copy of this rule; a later change narrows
+# it to the new shape alone (docs/maintenance.md, "The workflow guard"). Every other count, every other limit and a
+# limit that differs between shards is refused.
+SHARD_SHAPES = {3: 30, 4: 45, 5: 60}
 SHARD_ENV = {"PYTHONPATH": "src", "KNIGHT_SEMGREP": "${{ runner.temp }}/semgrep/bin/semgrep", "KNIGHT_SHARD_COUNT": "1"}
 # The setup steps of the policy job and of every shard, held whole: name, run, with and env. Only the ref after the
 # `@` of an action is taken from the policy job, so a Dependabot bump that moves one pin in every job alike passes.

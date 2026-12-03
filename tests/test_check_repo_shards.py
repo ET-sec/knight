@@ -26,9 +26,11 @@ SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4")
 # balancing the shards. No other option is accepted, so a shard cannot add -k, -m, --deselect and the like.
 RUN = "python -m pytest -q -n auto --dist worksteal --durations=30"
 # The shapes the shards may take: how many there are, and the timeout-minutes each of them has. Three of 30 is what
-# ci.yml held until the unit suite outgrew it; four of 45 gives every shard about 15 minutes of room on the slowest
-# module times seen. Both are accepted while ci.yml moves from one to the other (docs/maintenance.md, the workflow guard).
-SHAPES = {3: 30, 4: 45}
+# ci.yml held until the unit suite outgrew it; four of 45 gave every shard about 15 minutes of room on the slowest
+# module times seen, until runners 1.15 to 1.67 times as slow cut two of them; five of 60 gives
+# every shard about 24 minutes of room on those runners. All three are accepted while ci.yml moves from one to the next
+# (docs/maintenance.md, the workflow guard).
+SHAPES = {3: 30, 4: 45, 5: 60}
 
 
 def _module(root):
@@ -474,7 +476,7 @@ def _differs_at_limit(*names):
             " (scripts/check_repo.py shard_job)" for name in names]
 
 
-def test_the_shapes_are_three_shards_of_30_minutes_and_four_of_45():
+def test_the_shapes_are_three_shards_of_30_minutes_four_of_45_and_five_of_60():
     assert _module(REPO).SHARD_SHAPES == SHAPES
 
 
@@ -493,14 +495,15 @@ def test_each_shape_passes(shards, count, minutes):
 @pytest.mark.parametrize("count, minutes", [
     (3, 29), (3, 31), (3, 40), (3, 45), (3, 60), (3, "30"), (3, None), (3, DROPPED),
     (4, 30), (4, 40), (4, 44), (4, 46), (4, 60), (4, "45"), (4, None), (4, DROPPED),
+    (5, 30), (5, 45), (5, 59), (5, 61), (5, 90), (5, "60"), (5, None), (5, DROPPED),
 ])
 def test_a_limit_off_the_shape_is_reported_on_every_shard(shards, count, minutes):
-    # Three shards have 30 minutes and four have 45, so neither limit passes with the other count.
+    # Three shards have 30 minutes, four have 45 and five have 60, so no limit passes with another count.
     errors = shards(lambda doc: _reshape(doc, count, minutes))
     assert errors == _differs_at_limit(*(f"unit-{n}" for n in range(1, count + 1)))
 
 
-@pytest.mark.parametrize("count, odd", [(3, 1), (3, 3), (4, 1), (4, 4)])
+@pytest.mark.parametrize("count, odd", [(3, 1), (3, 3), (4, 1), (4, 4), (5, 1), (5, 5)])
 @pytest.mark.parametrize("other", [30, 45, 40, 60])
 def test_a_limit_that_differs_between_shards_is_reported(shards, count, odd, other):
     if other == SHAPES[count]:
@@ -515,11 +518,11 @@ def test_a_limit_that_differs_between_shards_is_reported(shards, count, odd, oth
 
 def _count_error(count):
     return (f"{CI}: the policy job needs {count} unit test shards; there are 3 shards of 30 minutes each or 4 shards of"
-            " 45 minutes each (scripts/check_repo.py SHARD_SHAPES)")
+            " 45 minutes each or 5 shards of 60 minutes each (scripts/check_repo.py SHARD_SHAPES)")
 
 
-@pytest.mark.parametrize("count", [1, 2, 5, 6])
-@pytest.mark.parametrize("minutes", [30, 45, 40, None, DROPPED])
+@pytest.mark.parametrize("count", [1, 2, 6, 7])
+@pytest.mark.parametrize("minutes", [30, 45, 60, 40, None, DROPPED])
 def test_any_other_number_of_shards_is_reported(shards, count, minutes):
     # The count's one finding stands for the limit, which no shape gives that count.
     errors = shards(lambda doc: _reshape(doc, count, minutes))
